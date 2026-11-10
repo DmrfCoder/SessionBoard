@@ -70,11 +70,17 @@ def remote_board_url():
         return None
 
 
+HOST_NAMES = {"claude": "Claude", "trae": "TRAE"}
+
+
 def reminder(task):
     sid = task["session_id"]
-    title = f"{task.get('project_name') or 'Codex'}-{task.get('title') or sid[:8]}"[:200]
-    board_url = remote_board_url() or BOARD + "/"
-    return f"Codex 会话已完成：{title}\n看板：{board_url}"
+    host = HOST_NAMES.get(task.get("provider"), "Codex")
+    title = f"{task.get('project_name') or host}-{task.get('title') or sid[:8]}"[:200]
+    base = remote_board_url() or BOARD + "/"
+    # The personal link redirects with its query kept, so the reminder opens this task.
+    board_url = base + ("&" if "?" in base else "?") + "task=" + sid
+    return f"{host} 会话已完成：{title}\n看板：{board_url}"
 
 
 class Notifier:
