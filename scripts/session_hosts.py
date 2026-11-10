@@ -23,9 +23,17 @@ TRAE_ID = re.compile(r'[0-9a-f]{24}')
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,100}')
 
 
+CLAUDE_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+
+
 def canonical(provider, native_id):
     if provider == 'codex':
         return str(uuid.UUID(native_id))
+    if provider == 'claude':
+        if not isinstance(native_id, str) or not CLAUDE_ID.fullmatch(native_id):
+            raise ValueError('无效的 Claude 会话 ID')
+        # Separate namespace: a Claude UUID can never alias a Codex thread.
+        return str(uuid.uuid5(NAMESPACE, 'claude:'+native_id))
     if provider != 'trae' or not isinstance(native_id, str) or not TRAE_ID.fullmatch(native_id):
         raise ValueError('不支持的会话平台或原生会话 ID')
     return str(uuid.uuid5(NAMESPACE, 'trae:'+native_id))

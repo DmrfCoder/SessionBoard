@@ -1,6 +1,6 @@
 # SessionBoard 接入 Claude 桌面 App：实施方案
 
-> 状态：决策已定，补充实验 S4–S7 全部完成，可以进入 P1 · 2026-11-10 · 依据 `spikes/claude-host/` 的实测结果（Claude Code 2.1.319 / 桌面 App 会话 `b1608b2c`、`e1c1924a`）
+> 状态：P1（观测）已完成，待 P4 安装后真机接入；下一步 P2（追问） · 2026-11-10 · 依据 `spikes/claude-host/` 的实测结果（Claude Code 2.1.319 / 桌面 App 会话 `b1608b2c`、`e1c1924a`）
 
 ## 1. 目标与边界
 
@@ -191,7 +191,14 @@ queued ──Stop 认领──► delivered ──续写段 PreToolUse/输出─
 | P4 安装与文档 | 安装/升级/卸载/回滚、文档、AGENTS.md | 2 天 |
 | P5 真机验收 | 桌面 App 和命令行逐项验收 | 1 天 |
 
-合计约 **12–14 个工作日**。每个阶段结束都可以单独交付：P1 完成后看板就能"只看"Claude 会话。
+合计约 **12–14 个工作日**。
+
+**P1 完成情况（2026-11-10）**：
+- 新增 `claude_hook_dispatch.py`（钩子规范化，仅观测）、`claude_sessions.py`（会话记录解析、图片、本轮用量、桌面元数据）、`claude_hook.py` 和插件 `plugins/session-board-claude/`。
+- `server.py`：新增 `/internal/claude-hooks`；Claude 会话的消息和图片从原会话记录读取；只对 Codex 生效的后台任务（宿主核对、App Server 元数据）跳过 Claude 会话；追问、终止、审批、提问、上传对 Claude 会话返回 409 并说明原因。
+- 前端：Claude 标识、"等待你处理"状态、本机访问时显示"在 Claude 中打开"。
+- 测试：新增 17 个用例，全量 173 个 Python 用例和 3 个 Node 用例通过；另用临时端口的看板读入真实会话 `e1c1924a`，确认标题、用量、看板追问标记和深链接都正确。
+- 还没做：插件安装（P4）。在那之前，真实的 Claude 会话不会自动上报到看板。每个阶段结束都可以单独交付：P1 完成后看板就能"只看"Claude 会话。
 
 ## 8. 测试与验收
 

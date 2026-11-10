@@ -26,6 +26,7 @@ from confirmation_gate import read_enabled, set_enabled, begin_board_request, ma
 import feishu_bridge
 import session_hosts
 import observed_sessions
+import claude_sessions
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('BOARD_PORT', '50544'))
 SERVICE = 'session-board'
@@ -69,6 +70,27 @@ def image_prompt(question, paths):
 ASSETS_DIR = Path(__file__).resolve().parents[1] / 'assets'
 PAGE = (ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
 VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
+
+def codex_task(task):
+    """Only Codex tasks may be checked against the Codex App or its rollouts."""
+    return task.get('provider') in {None, 'codex'}
+
+
+CLAUDE_UNSUPPORTED = {
+    'followup': 'Claude 会话暂不支持从看板追问，请在 Claude App 中继续',
+    'interrupt': '请在 Claude App 中点"停止"终止当前任务',
+    'questions': '请在 Claude App 中回答提问',
+    'approval': '请在 Claude App 中处理审批',
+    'upload': 'Claude 会话暂不支持从看板上传图片',
+}
+
+
+def claude_status(board):
+    with board.lock:
+        count = sum(1 for task in board.sessions.values() if task.get('provider') == 'claude')
+    return {'provider': 'claude', 'transport': 'hooks', 'status': 'hooks_observed' if count else 'not_connected',
+            'sessions': count, 'followup': False}
+
 
 def relay_connected(path=RELAY_SOCKET):
     """Report whether the board can open the local companion socket now."""
@@ -168,6 +190,7 @@ class Board(ThreadingHTTPServer):
                 'status': 'running' if row['open'] else 'completed', 'observed_by_board': True,
                 'status_pending': bool(row['open'])}
         self.rollout_paths = {}
+        self.claude_transcripts = {}
         self.transcripts = {}
         self.followups = {}
         self.questions = QuestionService()
@@ -426,9 +449,51 @@ def presented_prompt(content):
                     pass
     return (text, quote, stage, images)
 
+def read_claude_transcript(board, session_id):
+    """Incrementally read the original Claude host's own transcript."""
+    with board.lock:
+        task = dict(board.sessions.get(session_id) or {})
+    native = task.get('native_session_id')
+    path = claude_sessions.find_transcript(native, getattr(board, 'claude_transcripts', {}).get(session_id))
+    if path is None:
+        return {'messages': [], 'revision': 0, 'source': 'claude_transcript'}
+    with board.transcript_lock:
+        cache = board.transcripts.get(session_id)
+        if cache is None or cache['path'] != path:
+            cache = {'path': path, 'offset': 0, 'messages': [], 'images': {}}
+            board.transcripts[session_id] = cache
+        try:
+            if path.stat().st_size < cache['offset']:
+                cache.update(offset=0, messages=[], images={})
+        except OSError:
+            return {'messages': claude_sessions.with_phases(cache['messages']), 'revision': len(cache['messages']), 'source': 'claude_transcript'}
+        items, cache['offset'] = claude_sessions.read_messages(path, cache['offset'])
+        for item in items:
+            message_index = len(cache['messages'])
+            images = []
+            for (part_index, _media) in item['images']:
+                image_index = len(images)
+                cache['images'][message_index, image_index] = ('claude', item['line'], part_index)
+                images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
+            (text, quote, stage) = (item['text'], None, None)
+            if item['role'] == 'user' and item['board']:
+                (text, quote, stage, board_images) = presented_prompt(text)
+                images.extend(board_images)
+            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), DATA_DIR)
+            cache['images'].update(locations)
+            cache['messages'].append({'role': item['role'], 'text': text, 'timestamp': item['timestamp'],
+                'images': images, 'inline_images': inline_images, 'quote': quote,
+                'confirmation_stage': stage, 'from_board': item['board']})
+        messages = claude_sessions.with_phases(cache['messages'])
+        return {'messages': messages, 'revision': len(messages), 'source': 'claude_transcript'}
+
+
 def read_transcript(board, session_id):
-    if session_hosts.owner(session_id)['provider'] == 'trae':
+    provider = session_hosts.owner(session_id)['provider']
+    if provider == 'trae':
         return session_hosts.transcript(session_id)
+    if provider == 'claude':
+        return read_claude_transcript(board, session_id)
     with board.lock:
         path = board.rollout_paths.get(session_id)
     if path is None:
@@ -507,6 +572,8 @@ def read_transcript_image(board, session_id, message_index, image_index):
         return None
     if isinstance(location, dict) and location.get('kind') == 'file':
         return read_saved_image(location)
+    if isinstance(location, tuple) and location[0] == 'claude':
+        return claude_sessions.read_image(path, location[1], location[2])
     (offset, length, part_index) = location
     if length > 20 * 1024 * 1024:
         return None
@@ -648,7 +715,7 @@ def reconcile_observed_status(board):
     """A restored running record remains running until its original host is read."""
     with board.lock:
         pending = [(sid, row.get('turn_id'), row.get('updated_at')) for sid, row in board.sessions.items()
-            if row.get('status') == 'running' and row.get('status_pending') and row.get('provider') != 'trae']
+            if row.get('status') == 'running' and row.get('status_pending') and codex_task(row)]
     for sid, turn, updated in pending:
         try:
             native_session_idle(sid)
@@ -717,7 +784,7 @@ def refresh_display_metadata(board):
     while True:
         try:
             with board.lock:
-                session_ids = [sid for (sid, task) in board.sessions.items() if task.get('provider') != 'trae']
+                session_ids = [sid for (sid, task) in board.sessions.items() if codex_task(task)]
             if session_ids:
                 try:
                     state = json.loads(GLOBAL_STATE.read_text(encoding='utf-8'))
@@ -752,7 +819,7 @@ def refresh_display_metadata(board):
                             task['last_activity_at'] = max(task.get('last_activity_at', 0), updated_at)
             cutoff = time.time() - 180
             with board.lock:
-                transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and task.get('provider') != 'trae' and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
+                transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
             for session_id in transient_ids:
                 if next(SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
                     continue
@@ -766,6 +833,36 @@ def refresh_display_metadata(board):
             with (DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
         time.sleep(20)
+
+def apply_claude_metadata(board, metadata):
+    """Desktop App titles and local ids for observed Claude sessions (best effort)."""
+    changed = False
+    with board.lock:
+        for task in board.sessions.values():
+            if task.get('provider') != 'claude':
+                continue
+            item = metadata.get(task.get('native_session_id')) or {}
+            for key in ('title', 'desktop_local_id'):
+                if item.get(key) and task.get(key) != item[key]:
+                    task[key] = item[key]
+                    changed = True
+    if changed:
+        persist_observed(board)
+    return changed
+
+
+def refresh_claude_metadata(board):
+    while True:
+        try:
+            with board.lock:
+                wanted = any(task.get('provider') == 'claude' for task in board.sessions.values())
+            if wanted:
+                apply_claude_metadata(board, claude_sessions.desktop_metadata())
+        except Exception as exc:
+            with (DATA_DIR / 'metadata.log').open('a') as output:
+                output.write(f'{time.time():.0f} claude: {type(exc).__name__}: {exc}\n')
+        time.sleep(20)
+
 
 class Handler(BaseHTTPRequestHandler):
     server: Board
@@ -803,7 +900,8 @@ class Handler(BaseHTTPRequestHandler):
                 'observed_since': self.server.observed_since}
             if parse_qs(urlsplit(self.path).query).get('scope') != ['runtime']:
                 status.update(native_relay=relay_health(),
-                    session_hosts={'codex': {'transport': 'native_relay'}, 'trae': session_hosts.status()})
+                    session_hosts={'codex': {'transport': 'native_relay'}, 'trae': session_hosts.status(),
+                                   'claude': claude_status(self.server)})
             self.send_json(200, status)
         elif path == '/api/sessions':
             with self.server.lock:
@@ -814,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
                     seen_at = self.server.read_markers.get(task['session_id'], 0)
                     task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
                     task.pop('app_unread', None)
-            self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status()})
+            self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server)})
         elif path == '/api/models':
             try:
                 self.send_json(200, {'models': self.server.available_models()})
@@ -894,6 +992,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_board_hook()
         elif path == '/internal/trae-hooks':
             self.handle_trae_hook()
+        elif path == '/internal/claude-hooks':
+            self.handle_claude_hook()
         elif path == '/api/threads':
             self.handle_create_thread()
         elif (match := UPLOAD_PATH_RE.fullmatch(path)):
@@ -914,6 +1014,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def handle_question_answer(self, session_id):
+        if self.reject_claude(session_id, 'questions'):
+            return
         try:
             payload = self.read_browser_json(32768)
             with self.server.lock:
@@ -1015,7 +1117,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send_json(503, {'error': f'创建任务失败：{str(exc)[:300]}'})
 
+    def reject_claude(self, session_id, action):
+        if session_hosts.owner(session_id)['provider'] != 'claude':
+            return False
+        self.send_json(409, {'error': CLAUDE_UNSUPPORTED[action]})
+        return True
+
     def handle_interrupt(self, session_id):
+        if self.reject_claude(session_id, 'interrupt'):
+            return
         if session_hosts.owner(session_id)['provider'] == 'trae':
             self.send_json(409, {'error': '请在 TRAE 原对话中终止当前任务'})
             return
@@ -1099,6 +1209,8 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length))
 
     def handle_image_upload(self, session_id):
+        if self.reject_claude(session_id, 'upload'):
+            return
         with self.server.lock:
             known = session_id in self.server.sessions
         if not known:
@@ -1163,6 +1275,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
 
     def handle_followup(self, session_id):
+        if self.reject_claude(session_id, 'followup'):
+            return
         try:
             payload = self.read_browser_json(65536)
             prompt = payload.get('prompt')
@@ -1316,6 +1430,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(202, {'ok': True, 'decision': 'confirm'})
 
     def handle_approval(self, session_id):
+        if self.reject_claude(session_id, 'approval'):
+            return
         try:
             payload = self.read_browser_json(256)
             decision = payload.get('decision')
@@ -1384,6 +1500,78 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {'error': str(exc)[:500]})
         except Exception as exc:
             self.send_json(503, {'error': str(exc)[:500]})
+
+    def handle_claude_hook(self):
+        try:
+            import claude_hook_dispatch
+            (event, output) = claude_hook_dispatch.dispatch(self.read_plugin_json())
+            self.record_claude_activity(event)
+            self.send_json(200, {'output': output, 'session_id': event['session_id']})
+        except PermissionError:
+            self.send_error(403)
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:500]})
+        except Exception as exc:
+            self.send_json(503, {'error': str(exc)[:500]})
+
+    def record_claude_activity(self, event):
+        """Observation only: the Claude host's own Hooks drive the board state."""
+        name, sid = event['hook_event_name'], event['session_id']
+        if event['subagent']:
+            return  # child agents never change the owning conversation's state
+        now = time.time()
+        changed = False
+        stats_path = None
+        with self.server.lock:
+            if sid in self.server.excluded_sessions:
+                return
+            if event.get('transcript_path'):
+                transcripts = getattr(self.server, 'claude_transcripts', None)
+                if transcripts is None:
+                    transcripts = self.server.claude_transcripts = {}
+                transcripts[sid] = event['transcript_path']
+            current = self.server.sessions.get(sid)
+            person_prompt = name == 'UserPromptSubmit' and not event['injected_prompt']
+            if current is None:
+                if not person_prompt:
+                    return  # a session joins the board with its first real prompt
+                prompt = (event.get('prompt') or '').strip()
+                current = {'session_id': sid, 'created_at': now,
+                           'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
+                self.server.sessions[sid] = current
+            cwd = event.get('cwd') or current.get('cwd')
+            current.update(provider='claude', native_session_id=event['native_session_id'], observed_by_board=True)
+            if cwd:
+                current.update(cwd=cwd, project_name=Path(cwd).name)
+            if event.get('session_title'):
+                current['title'] = event['session_title']
+            if name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
+                if name == 'UserPromptSubmit' and current.get('status') != 'running':
+                    current['turn_started_at'] = now
+                current.update(status='running', status_pending=False, needs_input=name == 'PermissionRequest',
+                               updated_at=now, last_activity_at=now, last_event=name, app_unread=False)
+                if event.get('prompt_id'):
+                    current['turn_id'] = event['prompt_id']
+                changed = True
+            elif name == 'Notification' and event.get('notification_type') == 'permission_prompt':
+                current.update(needs_input=True, last_activity_at=now, last_event=name)
+                changed = True
+            elif name in {'Stop', 'SessionEnd'} and (name == 'Stop' or current.get('status') == 'running'):
+                started = current.pop('turn_started_at', None)
+                current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
+                               last_activity_at=now, last_event=name, app_unread=name == 'Stop')
+                if isinstance(started, (int, float)) and name == 'Stop':
+                    current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
+                changed = True
+        if stats_path:
+            stats = claude_sessions.turn_stats(stats_path)
+            with self.server.lock:
+                current = self.server.sessions.get(sid)
+                if current is not None:
+                    current.update(stats)
+        if changed:
+            persist_observed(self.server)
 
     def record_plugin_activity(self, payload):
         import hashlib
@@ -1472,6 +1660,7 @@ def main():
         os.chmod(token_path, 384)
         threading.Thread(target=watch_rollouts, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_display_metadata, args=(board,), daemon=True).start()
+        threading.Thread(target=refresh_claude_metadata, args=(board,), daemon=True, name='board-claude-metadata').start()
         threading.Thread(target=watch_observed_status, args=(board,), daemon=True, name='board-status-verification').start()
         threading.Thread(target=watch_waiting_followups, args=(board,), daemon=True, name='board-followup-retry').start()
         import trae_native_transport
