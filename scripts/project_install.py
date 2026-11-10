@@ -116,11 +116,12 @@ def package_info(project, name):
             "source": str(source), "files": files, "content_hash": manifest_hash(files)}
 
 
-def make_plan(project, data, home):
+def make_plan(project, data, home, codex=True):
+    """codex=False installs the shared runtime and service without the Codex plugin."""
     project, data, home = Path(project).resolve(), Path(data).resolve(), Path(home).resolve()
     files = backend_manifest(project)
     content_hash = manifest_hash(files)
-    packages = [package_info(project, name) for name in PLUGIN_NAMES]
+    packages = [package_info(project, name) for name in PLUGIN_NAMES] if codex else []
     for item in packages:
         item["snapshot"] = str(data / "runtime/plugin-packages" / item["name"] / item["content_hash"])
         item["registration"] = str(home / "plugins" / item["name"])
@@ -131,7 +132,7 @@ def make_plan(project, data, home):
             "release_hash": content_hash, "runtime_version": build_version(project), "files": files,
             "locator": str(data / "runtime-location.json"),
             "marketplace": str(home / ".agents/plugins/marketplace.json"), "packages": packages,
-            "app_restart_required": True}
+            "app_restart_required": bool(packages), "codex_plugin": bool(packages)}
 
 
 def atomic_bytes(path, body, mode=0o600):
@@ -632,6 +633,17 @@ def _apply_locked(plan, report_dir, report, timeout):
         raise InstallError("Shared runtime version changed while staging")
     for package in plan["packages"]:
         stage_tree(Path(package["source"]), Path(package["snapshot"]), package["files"])
+    if not plan["packages"]:
+        # Runtime and service only (e.g. Claude-only hosts): Codex config is untouched.
+        report["service"] = migrate_service(plan, report_dir, timeout, locked=True)
+        import tunnel_control
+        report["tunnel"] = tunnel_control.install(plan["release_root"], plan["data_dir"], report_dir)
+        _backup(Path(plan["locator"]), report_dir, "runtime-location-before.json")
+        atomic_json(Path(plan["locator"]), {"schema": 1, "root": plan["release_root"],
+                    "version": plan["runtime_version"], "content_hash": plan["release_hash"]})
+        (data/'service-disabled.json').unlink(missing_ok=True)
+        report["ok"] = True
+        return
     report["packages_before"] = snapshot_packages(plan, report_dir)
     report["registrations"] = register_packages(plan, report_dir)
     _backup(Path(plan["home"]) / ".codex/config.toml", report_dir, "config-before.toml")
@@ -710,7 +722,7 @@ def rollback_runtime(plan, report_dir, report, timeout):
 def apply_plan(plan, timeout=45):
     report_dir = Path(plan["data_dir"]) / "install-reports" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
     report_dir.mkdir(mode=0o700, parents=True)
-    report = {"schema": 1, "ok": False, "plan": plan, "app_restart_required": True}
+    report = {"schema": 1, "ok": False, "plan": plan, "app_restart_required": bool(plan["packages"])}
     atomic_json(report_dir / "report.json", report)
     try:
         # Hold the same admission lock through the whole migration, so a new
@@ -762,11 +774,13 @@ def main(argv=None):
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".codex/session-board-ui")
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--timeout", type=float, default=45)
+    parser.add_argument("--no-codex-plugin", action="store_true",
+                        help="Install the shared runtime and service only; leave Codex config untouched")
     args = parser.parse_args(argv)
     if not 5 <= args.timeout <= 300:
         parser.error("--timeout must be between 5 and 300 seconds")
     try:
-        plan = make_plan(args.project_root, args.data_dir, args.home)
+        plan = make_plan(args.project_root, args.data_dir, args.home, codex=not args.no_codex_plugin)
         if not args.apply:
             print(json.dumps({"ok": True, "mode": "plan", "plan": plan}, ensure_ascii=False, indent=2))
             return 0
@@ -774,7 +788,7 @@ def main(argv=None):
             raise InstallError("--apply is restricted to this user's existing board home/data directory")
         report_dir, report = apply_plan(plan, args.timeout)
         print(json.dumps({"ok": report["ok"], "mode": "apply", "report": str(report_dir / "report.json"),
-                          "app_restart_required": True}, ensure_ascii=False))
+                          "app_restart_required": report["app_restart_required"]}, ensure_ascii=False))
         return 0
     except (InstallError, control.ServiceControlError, OSError, ValueError, subprocess.SubprocessError) as exc:
         failure = {"ok": False, "error": str(exc)[:1000]}

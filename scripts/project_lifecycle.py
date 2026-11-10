@@ -73,6 +73,12 @@ def _uninstall_locked(data, *, plugins=True, timeout=30, state=None):
             connection_lifecycle.ensure_idle(data)
             import trae_integration
             trae_integration.ensure_idle(data)
+            import claude_integration
+            claude_cli = None
+            if claude_integration.owned_here(data):
+                # Only an installation that set up Claude ever calls the Claude CLI.
+                claude_cli = claude_integration.cli_path()
+                claude_integration.ownership(claude_cli, data)  # refuse foreign same-name entries first
         data.mkdir(parents=True,exist_ok=True,mode=0o700)
         if state is not None:
             state['changed'] = True
@@ -98,9 +104,14 @@ def _uninstall_locked(data, *, plugins=True, timeout=30, state=None):
             trae_result=trae_integration.uninstall(data)
             if (trae_result.get('extension') or {}).get('removed'):
                 removed.append(trae_result['extension']['extension'])
-            from app_server_bridge import resolve_codex_cli
-            cli = resolve_codex_cli()
-            for name in install.PLUGIN_NAMES:
+            claude_result = claude_integration.uninstall(data, claude_cli) if claude_cli else {'removed': []}
+            removed.extend(claude_result['removed'])
+            # A runtime-only (Claude-only) install never registered the Codex plugin.
+            installed = list(install.PLUGIN_NAMES) if previous_codex_choice(data) else []
+            if installed:
+                from app_server_bridge import resolve_codex_cli
+                cli = resolve_codex_cli()
+            for name in installed:
                 r = subprocess.run([str(cli), 'plugin', 'remove', name+'@personal', '--json'],
                                    capture_output=True, text=True, timeout=45)
                 if r.returncode:
@@ -146,7 +157,8 @@ def retained_distribution_plan(data):
         if install.build_version(runtime) != plan['runtime_version']:
             raise RuntimeError('Retained runtime version changed')
         packages = plan.get('packages')
-        if not isinstance(packages, list) or {item.get('name') for item in packages} != set(install.PLUGIN_NAMES) or len(packages) != len(install.PLUGIN_NAMES):
+        names = {item.get('name') for item in packages} if isinstance(packages, list) else None
+        if names not in ({*()}, set(install.PLUGIN_NAMES)) or len(packages) != len(names):
             raise RuntimeError('Retained distribution includes another project package')
         restored = []
         for package in packages:
@@ -173,12 +185,28 @@ def retained_distribution_plan(data):
     raise RuntimeError('No successful own installation report matches the retained runtime')
 
 
-def install_with_integrations(data, *, retained=False):
-    """Finish backend installation, then restore retained own TRAE selections."""
+def previous_codex_choice(data):
+    """Whether the last successful install included the Codex plugin (default: yes)."""
+    reports = sorted((Path(data) / 'install-reports').glob('*/report.json'),
+                     key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in reports:
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if saved.get('ok') is True and isinstance(saved.get('plan'), dict):
+            return bool(saved['plan'].get('packages'))
+    return True
+
+
+def install_with_integrations(data, *, retained=False, codex=None, enable_claude=False):
+    """Finish backend installation, then restore retained own TRAE/Claude selections."""
     from contextlib import redirect_stdout
     from io import StringIO
     output=StringIO()
     source_root = Path(__file__).resolve().parents[1]
+    if codex is None:
+        codex = previous_codex_choice(data)
     use_retained = retained or any(not (source_root / 'plugins' / name).is_dir() for name in install.PLUGIN_NAMES)
     with redirect_stdout(output):
         if use_retained:
@@ -189,7 +217,7 @@ def install_with_integrations(data, *, retained=False):
                 'retained_distribution': True}, ensure_ascii=False))
             code = 0 if result.get('ok') is True else 1
         else:
-            code=install.main(['--apply','--data-dir',str(data)])
+            code=install.main(['--apply','--data-dir',str(data)] + ([] if codex else ['--no-codex-plugin']))
     text=output.getvalue().strip()
     if code:
         if text:print(text)
@@ -201,21 +229,54 @@ def install_with_integrations(data, *, retained=False):
     import trae_integration
     restored=trae_integration.reinstall_registered(data)
     report['trae_restoration']=restored
-    report['ok']=report.get('ok',True) and restored.get('ok') is True
+    import claude_integration
+    if enable_claude:
+        try:
+            claude=claude_integration.apply(data)
+            claude_restored={'ok':True,'restored':True,'version':claude['version']}
+        except Exception as exc:
+            claude_restored={'ok':False,'restored':False,'error':str(exc)[:1000]}
+    else:
+        claude_restored=claude_integration.reinstall_registered(data)
+    report['claude_restoration']=claude_restored
+    report['ok']=report.get('ok',True) and restored.get('ok') is True and claude_restored.get('ok') is True
     if not report['ok']:
-        report['error']='Backend installed, but retained TRAE integrations were not fully restored'
+        report['error']='Backend installed, but retained TRAE/Claude integrations were not fully restored'
     print(json.dumps(report,ensure_ascii=False))
     return 0 if report['ok'] else 1
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['status', 'restart', 'uninstall', 'install'])
+    p.add_argument('action', choices=['status', 'restart', 'uninstall', 'install',
+                                      'claude-enable', 'claude-disable', 'claude-status'])
     p.add_argument('--data-dir', type=Path, default=control._default_data_dir())
     p.add_argument('--service-only', action='store_true')
+    codex = p.add_mutually_exclusive_group()
+    codex.add_argument('--codex-plugin', dest='codex', action='store_true', default=None,
+                       help='Install the Codex plugin with the backend')
+    codex.add_argument('--no-codex-plugin', dest='codex', action='store_false',
+                       help='Install the backend without the Codex plugin (Codex config untouched)')
+    p.add_argument('--claude', action='store_true', help='Also enable the Claude Code plugin during install')
     args = p.parse_args()
     if args.action == 'install':
-        return install_with_integrations(args.data_dir)
+        return install_with_integrations(args.data_dir, codex=args.codex, enable_claude=args.claude)
+    if args.action.startswith('claude-'):
+        import claude_integration
+        try:
+            if args.action == 'claude-enable':
+                result = claude_integration.apply(args.data_dir)
+                result = {'ok': True, 'plugin_id': result['plugin_id'], 'version': result['version'],
+                          'restart_claude_sessions': 'New Claude sessions load the plugin; running ones pick it up too'}
+            elif args.action == 'claude-disable':
+                result = {'ok': True, **claude_integration.uninstall(args.data_dir, forget=True)}
+            else:
+                result = {'ok': True, **claude_integration.status(args.data_dir)}
+        except Exception as exc:
+            print(json.dumps({'ok': False, 'error': str(exc)[:2000]}, ensure_ascii=False))
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.action == 'uninstall':
         try:
             result = uninstall(args.data_dir, plugins=not args.service_only)

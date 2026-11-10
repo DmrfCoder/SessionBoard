@@ -1,20 +1,32 @@
 # SessionBoard
 
-独立的 Codex / TRAE 会话看板。代码、运行时、插件、数据和发布均不依赖 LarkAI。
+独立的 Codex / TRAE / Claude 会话看板。代码、运行时、插件、数据和发布均不依赖 LarkAI。
 
 ## 运行与安装
 
 - 本地地址：`http://127.0.0.1:50544/`。
-- 数据：`~/.codex/session-board-ui/`，保留图片、未读、确认设置、请求记录与 TRAE 历史。
+- 数据：`~/.codex/session-board-ui/`，保留图片、未读、确认设置、请求记录、TRAE 历史与 Claude 集成登记。
 - 自启项：`com.codex.session-board-ui`。
-- 完整安装/升级：`python3 scripts/project_lifecycle.py install`；恢复此前登记的 TRAE 集成。仅更新后台与 Codex 插件可使用 `python3 scripts/project_install.py --apply`。
+- 完整安装/升级：`python3 scripts/project_lifecycle.py install`；恢复此前登记的 TRAE 与 Claude 集成。仅更新后台与 Codex 插件可使用 `python3 scripts/project_install.py --apply`。
+  - `--no-codex-plugin`：只装后台服务和运行时，不改 Codex 配置（例如只用 Claude 的机器）。之后的 `install` 沿用上次的选择；`--codex-plugin` 可重新加上。
+  - `--claude`：安装时同时启用 Claude 插件。
+- Claude 插件单独管理：
+  - 启用 / 升级：`python3 scripts/project_lifecycle.py claude-enable`
+  - 停用：`python3 scripts/project_lifecycle.py claude-disable`（之后的 `install` 不再恢复它）
+  - 状态：`python3 scripts/project_lifecycle.py claude-status`
 - 重启：`python3 scripts/project_lifecycle.py restart`。
-- 卸载：`python3 scripts/project_lifecycle.py uninstall`；保留用户数据。
+- 卸载：`python3 scripts/project_lifecycle.py uninstall`；保留用户数据，Claude 选择也保留，重新 `install` 时恢复。
 - 重新安装沿用原数据，独立回滚使用安装报告中前一不可变运行时。
+
+### Claude 接入方式
+
+插件 `session-board-claude` 通过本项目自己的本地插件市场 `session-board-local`（目录 `~/.codex/session-board-ui/claude-marketplace`）以用户级安装，对所有 Claude 会话生效，包括已在运行的会话。钩子只连接本机看板；看板不在线或出错时静默放行，原会话不受影响。
+
+当前阶段只观测：Claude 会话的追问、终止、审批、回答提问需在 Claude App 中完成。方案与进度见 `docs/claude-host-plan.md`。
 
 ## 边界
 
-仅展示会话、消息、图片、用量，并向原会话提交操作。它不读取问题档案或工作流数据库，不拥有章节、评审、业务产物或发布器。原会话执行仍由 Codex App / TRAE 持有。
+仅展示会话、消息、图片、用量，并向原会话提交操作。它不读取问题档案或工作流数据库，不拥有章节、评审、业务产物或发布器。原会话执行仍由 Codex App / TRAE / Claude 持有。
 
 “先确认需求”仅约束本看板发起的网页请求，不接管原会话中的其他业务工作流。
 
