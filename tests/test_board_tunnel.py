@@ -29,6 +29,19 @@ class TunnelScriptTests(unittest.TestCase):
         self.assertIn('StrictHostKeyChecking=yes', value)
         self.assertEqual(value[-1], 'root@47.113.223.247')
 
+    def test_per_mac_remote_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / 'data'
+            data.mkdir()
+            (data / 'tunnel-remote-port').write_text('50552\n')
+            self.assertIn('127.0.0.1:50552:127.0.0.1:50544', args(data))
+            for bad in ('80', '5055x', '70000', ''):
+                (data / 'tunnel-remote-port').write_text(bad)
+                result = subprocess.run(['/bin/sh', str(SCRIPT)], capture_output=True, text=True, timeout=10,
+                                        env={'PATH': '/usr/bin:/bin', 'HOME': tmp, 'BOARD_DATA_DIR': str(data),
+                                             'BOARD_TUNNEL_DRY_RUN': '1'})
+                self.assertEqual(result.returncode, 64, bad)
+
     def test_without_dedicated_key_behaviour_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / 'data'
