@@ -55,10 +55,34 @@ def _board_followup(text):
 
 
 def _human(record):
-    """True for a line the person typed (or a board follow-up), not host plumbing."""
-    if record.get('isSidechain') or record.get('type') != 'user':
+    """True for a user line from the person, not host plumbing.
+
+    Desktop sessions mark these origin.kind == 'human'; `claude -p` writes no
+    origin at all (turnOrigin 'sdk'). Other origins (channels, host-injected
+    notices) and meta lines are never the person's words.
+    """
+    if record.get('isSidechain') or record.get('type') != 'user' or record.get('isMeta'):
         return False
-    return (record.get('origin') or {}).get('kind') == 'human'
+    return (record.get('origin') or {}).get('kind') in {None, 'human'}
+
+
+def _person_prompt(record):
+    """A human line that actually carries prompt text or an image (not a tool result)."""
+    if not _human(record):
+        return False
+    content = (record.get('message') or {}).get('content')
+    if isinstance(content, str):
+        return bool(content.strip()) and not content.strip().startswith(HIDDEN_USER_PREFIXES)
+    for part in content if isinstance(content, list) else []:
+        if not isinstance(part, dict):
+            continue
+        if part.get('type') == 'image':
+            return True
+        if part.get('type') == 'text' and isinstance(part.get('text'), str):
+            value = part['text'].strip()
+            if value and not value.startswith(HIDDEN_USER_PREFIXES):
+                return True
+    return False
 
 
 def parse_line(record):
@@ -203,7 +227,7 @@ def turn_stats(path):
             record = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if _human(record):
+        if _person_prompt(record):
             usage_by_id = {}
             continue
         if record.get('type') != 'assistant' or record.get('isSidechain'):

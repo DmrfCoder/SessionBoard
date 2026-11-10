@@ -48,6 +48,13 @@ class ParseLineTests(unittest.TestCase):
         for record in hidden:
             self.assertIsNone(cs.parse_line(record), record)
 
+    def test_print_mode_prompt_without_origin_is_the_persons(self):
+        record = {'type': 'user', 'turnOrigin': 'sdk', 'promptSource': 'sdk',
+                  'message': {'role': 'user', 'content': '只回复 OK'}}
+        self.assertEqual(cs.parse_line(record)['text'], '只回复 OK')
+        channel = {'type': 'user', 'origin': {'kind': 'channel'}, 'message': {'role': 'user', 'content': '外部推送'}}
+        self.assertIsNone(cs.parse_line(channel))
+
     def test_assistant_text_blocks_join(self):
         item = cs.parse_line(assistant([{'type': 'text', 'text': '甲'}, {'type': 'tool_use'}, {'type': 'text', 'text': '乙'}]))
         self.assertEqual((item['role'], item['text']), ('assistant', '甲\n\n乙'))
@@ -96,8 +103,9 @@ class FileTests(unittest.TestCase):
 
     def test_turn_stats_count_each_request_once_since_last_prompt(self):
         usage = {'input_tokens': 1, 'cache_creation_input_tokens': 10, 'cache_read_input_tokens': 100, 'output_tokens': 5}
+        tool_result = {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'x'}]}}
         self.write(human('旧问题'), assistant([{'type': 'text', 'text': 'a'}], 'old', usage),
-                   human('新问题'),
+                   human('新问题'), tool_result,
                    assistant([{'type': 'thinking'}], 'm1', usage), assistant([{'type': 'text', 'text': 'b'}], 'm1', usage),
                    assistant([{'type': 'text', 'text': 'c'}], 'm2', usage, model='claude-sonnet-5-5'))
         self.assertEqual(cs.turn_stats(self.path), {'model': 'claude-sonnet-5-5', 'last_turn_tokens': 232})
