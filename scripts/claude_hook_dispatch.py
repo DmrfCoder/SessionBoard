@@ -1,9 +1,10 @@
-"""Normalize Claude Code Hook events for this board (P1: observation only).
+"""Normalize Claude Code Hook events for this board.
 
-The original Claude desktop App / CLI session keeps execution. This module never
-returns a Hook decision yet; follow-up delivery and remote approval arrive in
-later phases and will reuse the same normalized event.
+The original Claude desktop App / CLI session keeps execution. Decisions
+(follow-up delivery, standby, remote approval/answers) are made by the server
+from this normalized event; see server.Handler.claude_decide.
 """
+import json
 from pathlib import Path
 import re
 
@@ -49,6 +50,9 @@ def normalize(raw):
     cwd = raw.get('cwd') if isinstance(raw.get('cwd'), str) and raw['cwd'].startswith('/') else None
     sid = session_hosts.register('claude', native, cwd)
     prompt = _text(raw.get('prompt'), 16000)
+    tool_input = raw.get('tool_input') if isinstance(raw.get('tool_input'), dict) else None
+    if tool_input is not None and len(json.dumps(tool_input, ensure_ascii=False)) > 256 * 1024:
+        tool_input = None  # oversized inputs are observed but never echoed back to the host
     agent_id = _text(raw.get('agent_id'), 100)
     return {
         'hook_event_name': name, 'provider': 'claude', 'session_id': sid,
@@ -59,6 +63,7 @@ def normalize(raw):
         'session_title': _text(raw.get('session_title'), 500),
         'permission_mode': _text(raw.get('permission_mode'), 40),
         'tool_name': _text(raw.get('tool_name'), 200),
+        'tool_input': tool_input,
         'notification_type': _text(raw.get('notification_type'), 80),
         'stop_hook_active': raw.get('stop_hook_active') is True,
         'last_assistant_message': _text(raw.get('last_assistant_message'), 16000),

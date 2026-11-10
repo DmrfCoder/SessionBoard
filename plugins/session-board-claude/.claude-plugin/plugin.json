@@ -1,5 +1,5 @@
 {
   "name": "session-board-claude",
-  "version": "1.0.0",
-  "description": "独立会话看板：观测 Claude 原会话，只访问看板自身的本机服务。"
+  "version": "1.1.0",
+  "description": "独立会话看板：观测 Claude 原会话、投递看板追问、外出模式远程审批与作答；只访问看板自身的本机服务。"
 }

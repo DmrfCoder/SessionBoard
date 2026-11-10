@@ -63,6 +63,7 @@ class ClaudeIntegrationTests(unittest.TestCase):
         project_install.atomic_json(self.data / 'runtime-location.json', {'root': str(runtime)})
         self.source = self.tmp / 'source'
         shutil.copytree(ROOT / 'plugins' / ci.PLUGIN, self.source)
+        self.version = json.loads((self.source / '.claude-plugin/plugin.json').read_text())['version']
         self.cli = self.tmp / 'claude'
         self.cli.write_text(FAKE_CLI)
         self.cli.chmod(0o755)
@@ -82,7 +83,7 @@ class ClaudeIntegrationTests(unittest.TestCase):
         self.assertTrue(report['ok'])
         state = self.fake()
         self.assertEqual(state['markets'], {ci.MARKETPLACE: str((self.data / 'claude-marketplace').resolve())})
-        self.assertEqual(state['plugins'], {ci.PLUGIN_ID: '1.0.0'})
+        self.assertEqual(state['plugins'], {ci.PLUGIN_ID: self.version})
         market = self.data / 'claude-marketplace'
         self.assertEqual(json.loads((market / '.claude-plugin/marketplace.json').read_text())['plugins'][0]['source'],
                          './' + ci.PLUGIN)
@@ -118,18 +119,18 @@ class ClaudeIntegrationTests(unittest.TestCase):
         ci.apply(self.data, self.source, self.cli)
         manifest = self.source / '.claude-plugin/plugin.json'
         value = json.loads(manifest.read_text())
-        value['version'] = '1.1.0'
+        value['version'] = self.version + '.1'
         manifest.write_text(json.dumps(value))
         with patch.dict(os.environ, {'FAKE_CLAUDE_FAIL_INSTALL': '1'}):
             with self.assertRaises(ci.ClaudeIntegrationError):
                 ci.apply(self.data, self.source, self.cli)
         # Rollback reinstall also "fails" under the same flag; the old tree is back for a retry.
         market = json.loads((self.data / 'claude-marketplace' / ci.PLUGIN / '.claude-plugin/plugin.json').read_text())
-        self.assertEqual(market['version'], '1.0.0')
-        self.assertEqual(ci.read_registration(self.data)['version'], '1.0.0')
+        self.assertEqual(market['version'], self.version)
+        self.assertEqual(ci.read_registration(self.data)['version'], self.version)
         report = ci.apply(self.data, self.source, self.cli)
-        self.assertEqual(self.fake()['plugins'], {ci.PLUGIN_ID: '1.1.0'})
-        self.assertEqual(report['version'], '1.1.0')
+        self.assertEqual(self.fake()['plugins'], {ci.PLUGIN_ID: self.version + '.1'})
+        self.assertEqual(report['version'], self.version + '.1')
 
     def test_uninstall_keeps_selection_and_disable_forgets_it(self):
         ci.apply(self.data, self.source, self.cli)

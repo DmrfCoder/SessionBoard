@@ -1,5 +1,5 @@
 {
-  "description": "独立会话观测，仅访问看板自身服务；看板不在线时不影响原会话。",
+  "description": "独立会话观测、看板追问投递与外出模式，仅访问看板自身的本机服务；看板不在线时不影响原会话。",
   "hooks": {
     "SessionStart": [
       {
@@ -34,17 +34,6 @@
         ]
       }
     ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
     "SubagentStop": [
       {
         "hooks": [
@@ -67,14 +56,13 @@
         ]
       }
     ],
-    "PreToolUse": [
+    "Stop": [
       {
-        "matcher": "*",
         "hooks": [
           {
             "type": "command",
             "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 3780
           }
         ]
       }
@@ -91,6 +79,18 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
+            "timeout": 3780
+          }
+        ]
+      }
+    ],
     "PermissionRequest": [
       {
         "matcher": "*",
@@ -98,7 +98,7 @@
           {
             "type": "command",
             "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 10
+            "timeout": 3780
           }
         ]
       }

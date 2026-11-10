@@ -22,11 +22,12 @@ from inline_images import capture_images, read_saved_image
 from app_questions import QuestionService, QuestionError, answer_display
 from app_controls import interrupt_app_turn, StaleTurnError
 from app_server_bridge import AppServerBridge
-from confirmation_gate import read_enabled, set_enabled, begin_board_request, make_confirmation_prompt, finish_board_restatement, approve_board_request, cancel_board_request, finish_board_execution, pending_board_request, bind_board_turn
+from confirmation_gate import read_enabled, set_enabled, begin_board_request, make_confirmation_prompt, finish_board_restatement, approve_board_request, cancel_board_request, finish_board_execution, pending_board_request, bind_board_turn, should_block_tool
 import feishu_bridge
 import session_hosts
 import observed_sessions
 import claude_sessions
+import claude_followups as claude_queue
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('BOARD_PORT', '50544'))
 SERVICE = 'session-board'
@@ -62,11 +63,11 @@ def uploaded_image_path(session_id, image_id):
         raise ValueError('image missing')
     return path
 
-def image_prompt(question, paths):
+def image_prompt(question, paths, tool='view_image'):
     if not paths:
         return question
     payload = {'images': [{'id': path.name, 'path': str(path)} for path in paths]}
-    return (question or '请查看并描述附件图片。') + BOARD_IMAGES_MARKER + '以下是本轮用户上传的图片。请先使用 view_image 读取这些本机文件，再回答用户：\n' + json.dumps(payload, ensure_ascii=False) + '\n</codex-board-images>'
+    return (question or '请查看并描述附件图片。') + BOARD_IMAGES_MARKER + f'以下是本轮用户上传的图片。请先使用 {tool} 读取这些本机文件，再回答用户：\n' + json.dumps(payload, ensure_ascii=False) + '\n</codex-board-images>'
 ASSETS_DIR = Path(__file__).resolve().parents[1] / 'assets'
 PAGE = (ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
 VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
@@ -85,11 +86,25 @@ CLAUDE_UNSUPPORTED = {
 }
 
 
+def claude_waits(board):
+    waits = getattr(board, 'claude_waits', None)
+    if waits is None:
+        waits = board.claude_waits = claude_queue.Waits()
+    return waits
+
+
+def claude_prefs(board):
+    prefs = getattr(board, 'claude_prefs', None)
+    if prefs is None:
+        prefs = board.claude_prefs = claude_queue.Preferences(DATA_DIR / 'claude-prefs.json')
+    return prefs
+
+
 def claude_status(board):
     with board.lock:
         count = sum(1 for task in board.sessions.values() if task.get('provider') == 'claude')
     return {'provider': 'claude', 'transport': 'hooks', 'status': 'hooks_observed' if count else 'not_connected',
-            'sessions': count, 'followup': False}
+            'sessions': count, 'followup': True}
 
 
 def relay_connected(path=RELAY_SOCKET):
@@ -921,7 +936,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/projects':
             self.handle_projects()
         elif (match := CONFIRMATION_PATH_RE.fullmatch(path)):
-            self.send_json(200, {'enabled': read_enabled(match.group(1))})
+            value = {'enabled': read_enabled(match.group(1))}
+            if session_hosts.owner(match.group(1))['provider'] == 'claude':
+                value.update(claude_prefs(self.server).get(match.group(1)), claude=True,
+                             local=self.from_local_browser())
+            self.send_json(200, value)
         elif path == '/api/usage-limits':
             try:
                 self.send_json(200, self.server.available_usage_limits())
@@ -973,10 +992,16 @@ class Handler(BaseHTTPRequestHandler):
                         self.server.followups[match.group(1)] = state
                 known = match.group(1) in self.server.sessions
                 public = {key: value for (key, value) in state.items() if key != 'bridge'} if state else None
+            if known and session_hosts.owner(match.group(1))['provider'] == 'claude':
+                public = self.claude_public_followup(match.group(1), public)
             self.send_json(200 if known else 404, {'followup': public} if known else {'error': 'task not observed'})
         elif (match := QUESTIONS_PATH_RE.fullmatch(path)):
             with self.server.lock:
                 known = match.group(1) in self.server.sessions
+            if known and session_hosts.owner(match.group(1))['provider'] == 'claude':
+                groups = [claude_queue.question_group(t) for t in claude_waits(self.server).pending(match.group(1), 'question')]
+                self.send_json(200, {'connected': True, 'pending': groups})
+                return
             self.send_json(200 if known else 404, self.server.questions.get(match.group(1)) if known else {'error': 'task not observed'})
         else:
             self.send_error(404)
@@ -994,6 +1019,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_trae_hook()
         elif path == '/internal/claude-hooks':
             self.handle_claude_hook()
+        elif path == '/internal/claude-hooks/wait':
+            self.handle_claude_wait()
         elif path == '/api/threads':
             self.handle_create_thread()
         elif (match := UPLOAD_PATH_RE.fullmatch(path)):
@@ -1013,8 +1040,37 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def handle_claude_answer(self, session_id):
+        try:
+            payload = self.read_browser_json(32768)
+            answers = payload.get('answers')
+            if not isinstance(answers, dict) or any(not isinstance(v, str) or not v.strip() or len(v) > 4000 for v in answers.values()):
+                raise ValueError('answers')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '答案格式不正确'})
+            return
+        waits = claude_waits(self.server)
+        ticket = next((t for t in waits.pending(session_id, 'question') if t['id'] == payload.get('question_id')), None)
+        if ticket is None:
+            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Claude App 处理），请刷新看板'})
+            return
+        group = claude_queue.question_group(ticket)
+        if set(answers) != {q['id'] for q in group['questions']}:
+            self.send_json(400, {'error': '请回答本组所有问题'})
+            return
+        originals = [q for q in ticket['detail'].get('questions') or [] if isinstance(q, dict) and isinstance(q.get('question'), str)]
+        result = {originals[int(qid[1:])]['question']: answers[qid].strip() for qid in answers}
+        if not waits.resolve(session_id, 'question', ticket['id'], result):
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+            return
+        self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，Claude 继续执行'})
+
     def handle_question_answer(self, session_id):
-        if self.reject_claude(session_id, 'questions'):
+        if session_hosts.owner(session_id)['provider'] == 'claude':
+            self.handle_claude_answer(session_id)
             return
         try:
             payload = self.read_browser_json(32768)
@@ -1173,7 +1229,50 @@ class Handler(BaseHTTPRequestHandler):
         except (QuestionError, OSError, ValueError, KeyError) as exc:
             self.send_json(503, {'error': str(exc)[:400]})
 
+    def handle_claude_settings(self, session_id):
+        """Confirmation plus Claude standby/away options; remote allow is local-only."""
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError('payload')
+            if 'enabled' in payload and not isinstance(payload['enabled'], bool):
+                raise ValueError('enabled 必须为布尔值')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        with self.server.lock:
+            known = session_id in self.server.sessions
+        if not known:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        if payload.get('remote_allow') is True and not self.from_local_browser():
+            self.send_json(403, {'error': '"允许远程放行"只能在本机看板开启'})
+            return
+        try:
+            prefs = claude_prefs(self.server).update(session_id, {k: payload[k] for k in ('standby_minutes', 'away', 'remote_allow') if k in payload})
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)})
+            return
+        if 'enabled' in payload:
+            set_enabled(session_id, payload['enabled'])
+            if not payload['enabled']:
+                with self.server.lock:
+                    state = self.server.followups.get(session_id)
+                    if state:
+                        state['confirmation_pending'] = False
+        if not prefs['standby_minutes']:
+            claude_waits(self.server).drop_session(session_id, {'standby'})
+        if not prefs['away']:
+            claude_waits(self.server).drop_session(session_id, {'permission', 'question'})
+        self.send_json(200, {'enabled': read_enabled(session_id), **prefs, 'claude': True, 'local': self.from_local_browser()})
+
     def handle_confirmation_setting(self, session_id):
+        if session_hosts.owner(session_id)['provider'] == 'claude':
+            self.handle_claude_settings(session_id)
+            return
         try:
             payload = self.read_browser_json(1024)
             enabled = payload.get('enabled')
@@ -1209,8 +1308,6 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length))
 
     def handle_image_upload(self, session_id):
-        if self.reject_claude(session_id, 'upload'):
-            return
         with self.server.lock:
             known = session_id in self.server.sessions
         if not known:
@@ -1274,8 +1371,127 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
 
+    def from_local_browser(self):
+        """True for a browser on this Mac; False for requests relayed by the remote gateway.
+
+        The gateway (scripts/remote_gateway.py) forwards only Host, Accept, Origin
+        and Content-Type, so a relayed request never carries a User-Agent, while
+        every browser sends one. tests/test_claude_followups.py pins this contract.
+        """
+        return bool(self.headers.get('User-Agent'))
+
+    def claude_public_followup(self, session_id, public):
+        """Overlay live Claude waits (remote approval) and queue notices on the follow-up state."""
+        if public and public.get('status') == 'waiting_session':
+            public['notice'] = self.claude_followup_notice(session_id)
+        approvals = claude_waits(self.server).pending(session_id, 'permission')
+        if approvals:
+            ticket = approvals[0]
+            remote_ok = claude_prefs(self.server).get(session_id)['remote_allow']
+            public = dict(public or {})
+            public.update(status='needs_approval', approval={
+                'detail': ticket['detail'].get('text'), 'ticket': ticket['id'],
+                'can_accept': self.from_local_browser() or remote_ok,
+                'expires_at': ticket['deadline']}, claude_overlay=True)
+        return public
+
+    def claude_followup_notice(self, session_id):
+        waiting = bool(claude_waits(self.server).pending(session_id, 'standby'))
+        with self.server.lock:
+            running = (self.server.sessions.get(session_id) or {}).get('status') == 'running'
+        if waiting:
+            return '会话待命中，追问即将送达…'
+        if running:
+            return '已排队：Claude 当前这一轮结束时送达。'
+        return '会话已空闲：请在 Claude App 中继续，或开启"待命"；该会话下一轮结束时送达。'
+
+    def handle_claude_followup(self, session_id):
+        try:
+            payload = self.read_browser_json(65536)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效请求'})
+            return
+        with self.server.lock:
+            known = session_id in self.server.sessions
+        if not known:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        if payload.get('cancel') is True:
+            canceled = claude_queue.cancel(session_id)
+            if not canceled:
+                self.send_json(409, {'error': '没有可取消的排队追问（已送达的追问无法撤回）'})
+                return
+            if (pending_board_request(session_id) or {}).get('phase') == 'restating':
+                cancel_board_request(session_id)
+            with self.server.lock:
+                state = self.server.followups.get(session_id)
+                if state and state.get('client_request_id') == canceled['request_id']:
+                    state.update(status='canceled', notice='已取消排队的追问', updated_at=time.time())
+            self.send_json(200, {'ok': True, 'canceled': canceled['request_id']})
+            return
+        try:
+            prompt = payload.get('prompt')
+            image_ids = payload.get('image_ids', [])
+            if not isinstance(image_ids, list) or len(image_ids) > 4 or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
+                raise ValueError('image_ids')
+            image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
+            if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > 16000:
+                raise ValueError('prompt')
+            prompt = prompt.strip()
+            quote = payload.get('quote')
+            question = quoted_followup(image_prompt(prompt, image_paths, tool='Read'), quote)
+            if len(question) > 30000:
+                raise ValueError('quote')
+            request_id = payload.get('client_request_id') or str(uuid.uuid4())
+            if not isinstance(request_id, str) or not re.fullmatch('[A-Za-z0-9_-]{8,100}', request_id):
+                raise ValueError('client_request_id')
+        except (ValueError, TypeError, AttributeError):
+            self.send_json(400, {'error': '请输入不超过 16000 字的追问'})
+            return
+        if payload.get('model') or payload.get('effort'):
+            self.send_json(400, {'error': '请在 Claude App 中选择模型；看板追问沿用原会话设置'})
+            return
+        with self.server.lock:
+            if f'{session_id}:{request_id}' in self.server.followup_requests:
+                state = self.server.followups.get(session_id)
+                public = {k: v for (k, v) in state.items() if k != 'bridge'} if state and state.get('client_request_id') == request_id else None
+                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public})
+                return
+            previous = self.server.followups.get(session_id)
+            if previous and (previous.get('status') in {'waiting_session', 'running', 'starting'} or previous.get('confirmation_pending')):
+                self.send_json(409, {'error': '已有一条追问在排队、执行或等待确认'})
+                return
+        stage = None
+        request_prompt = question
+        if read_enabled(session_id):
+            if pending_board_request(session_id):
+                self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                return
+            request_prompt, stage = make_confirmation_prompt(question), 'restating'
+        try:
+            claude_queue.enqueue(session_id, request_id, request_prompt)
+        except LookupError as exc:
+            self.send_json(409, {'error': str(exc)})
+            return
+        if stage == 'restating':
+            begin_board_request(session_id, question)
+        now = time.time()
+        with self.server.lock:
+            self.server.followups[session_id] = {'status': 'waiting_session', 'error': None, 'approval': None,
+                'updated_at': now, 'submitted_at': now, 'client_request_id': request_id,
+                'confirmation_stage': stage, 'confirmation_pending': False, 'original_prompt': prompt,
+                'provider': 'claude'}
+            self.server.record_followup_request(session_id, request_id)
+        self.send_json(202, {'ok': True, 'client_request_id': request_id})
+
     def handle_followup(self, session_id):
-        if self.reject_claude(session_id, 'followup'):
+        if session_hosts.owner(session_id)['provider'] == 'claude':
+            self.handle_claude_followup(session_id)
             return
         try:
             payload = self.read_browser_json(65536)
@@ -1412,6 +1628,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         request_prompt = original
         execution_request_id = "confirm_" + uuid.uuid4().hex
+        if session_hosts.owner(session_id)['provider'] == 'claude':
+            try:
+                claude_queue.enqueue(session_id, execution_request_id, request_prompt)
+            except LookupError as exc:
+                cancel_board_request(session_id)
+                self.send_json(409, {'error': str(exc)})
+                return
+            with self.server.lock:
+                state = self.server.followups.get(session_id)
+                if state is not None:
+                    state.update(client_request_id=execution_request_id, status='waiting_session', error=None,
+                                 approval=None, confirmation_pending=False, confirmation_stage='executing',
+                                 submitted_at=time.time(), updated_at=time.time())
+                self.server.record_followup_request(session_id, execution_request_id)
+            self.send_json(202, {'ok': True, 'decision': 'confirm'})
+            return
         with self.server.lock:
             task = self.server.sessions.get(session_id)
             state = self.server.followups.get(session_id)
@@ -1429,8 +1661,38 @@ class Handler(BaseHTTPRequestHandler):
         bridge.start()
         self.send_json(202, {'ok': True, 'decision': 'confirm'})
 
+    def handle_claude_approval(self, session_id):
+        try:
+            payload = self.read_browser_json(256)
+            decision = payload.get('decision')
+            if decision not in {'accept', 'decline'}:
+                raise ValueError('decision')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效的操作'})
+            return
+        waits = claude_waits(self.server)
+        pending = waits.pending(session_id, 'permission')
+        if not pending:
+            self.send_json(409, {'error': '当前没有待处理的批准请求（可能已回到 Claude App 处理）'})
+            return
+        if decision == 'accept' and not self.from_local_browser() and not claude_prefs(self.server).get(session_id)['remote_allow']:
+            self.send_json(403, {'error': '远程放行未开启：只能拒绝。如需远程放行，请先在本机看板为该会话开启"允许远程放行"'})
+            return
+        if not waits.resolve(session_id, 'permission', pending[0]['id'], 'allow' if decision == 'accept' else 'deny'):
+            self.send_json(409, {'error': '批准请求已处理或已过期'})
+            return
+        with (DATA_DIR / 'claude-remote-decisions.log').open('a', encoding='utf-8') as audit:
+            audit.write(json.dumps({'at': time.time(), 'session_id': session_id, 'decision': decision,
+                                    'tool': pending[0]['detail'].get('tool_name'),
+                                    'via': 'local' if self.from_local_browser() else 'remote'}, ensure_ascii=False) + '\n')
+        self.send_json(200, {'ok': True})
+
     def handle_approval(self, session_id):
-        if self.reject_claude(session_id, 'approval'):
+        if session_hosts.owner(session_id)['provider'] == 'claude':
+            self.handle_claude_approval(session_id)
             return
         try:
             payload = self.read_browser_json(256)
@@ -1504,9 +1766,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_claude_hook(self):
         try:
             import claude_hook_dispatch
-            (event, output) = claude_hook_dispatch.dispatch(self.read_plugin_json())
-            self.record_claude_activity(event)
-            self.send_json(200, {'output': output, 'session_id': event['session_id']})
+            event = claude_hook_dispatch.normalize(self.read_plugin_json())
+            (output, wait, continuing, standby_until) = self.claude_decide(event)
+            self.record_claude_activity(event, continuing=continuing, standby_until=standby_until)
+            self.send_json(200, {'output': output, 'wait': wait, 'session_id': event['session_id']})
         except PermissionError:
             self.send_error(403)
         except (ValueError, TypeError, KeyError) as exc:
@@ -1514,8 +1777,136 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send_json(503, {'error': str(exc)[:500]})
 
-    def record_claude_activity(self, event):
-        """Observation only: the Claude host's own Hooks drive the board state."""
+    def claude_followup_event(self, session_id, request, **values):
+        """Update the board follow-up state only if it is still this request's."""
+        with self.server.lock:
+            state = self.server.followups.get(session_id)
+            mine = bool(state and state.get('client_request_id') == request['request_id'])
+        if mine:
+            self.server.update_followup(session_id, **values)
+
+    def claude_delivered(self, session_id, request):
+        state = None
+        with self.server.lock:
+            state = dict(self.server.followups.get(session_id) or {})
+            task = self.server.sessions.get(session_id)
+            if task:
+                now = time.time()
+                task.pop('standby_until', None)
+                task.update(status='running', status_pending=False, needs_input=False, updated_at=now,
+                            last_activity_at=now, last_event='board_followup', app_unread=False,
+                            turn_started_at=now)
+        if state.get('client_request_id') == request['request_id'] and state.get('confirmation_stage') == 'restating':
+            bind_board_turn(session_id, 'claude-req:' + request['request_id'])
+        self.claude_followup_event(session_id, request, status='running', notice=None)
+
+    def claude_decide(self, event):
+        """Hook decision for the original Claude session: (output, wait, continuing, standby_until).
+
+        Only this board's own queued follow-ups, the person's explicit standby and
+        away-mode choices ever produce an output. Everything else lets the host
+        proceed exactly as without the board.
+        """
+        name, sid = event['hook_event_name'], event['session_id']
+        none = (None, None, False, None)
+        if event['subagent']:
+            return none
+        waits, prefs = claude_waits(self.server), claude_prefs(self.server).get(sid)
+        if name == 'UserPromptSubmit' and not event['injected_prompt']:
+            waits.drop_session(sid, {'standby'})
+            lost = claude_queue.mark_uncertain(sid, '未观察到续写：原会话直接开始了新的一轮') if claude_queue.delivered(sid) else None
+            if lost:
+                self.claude_followup_event(sid, lost, status='failed', error='投递结果不确定：未观察到原会话执行这条追问，未重新发送；请在 Claude App 中核对')
+            return none
+        if name == 'SessionEnd':
+            waits.drop_session(sid)
+            lost = claude_queue.mark_uncertain(sid, '原会话已结束') if claude_queue.delivered(sid) else None
+            if lost:
+                self.claude_followup_event(sid, lost, status='failed', error='投递结果不确定：原会话已结束，未重新发送')
+            return none
+        if name == 'Stop':
+            waits.drop_session(sid, {'permission', 'question'})
+            if claude_queue.delivered(sid):
+                if event['stop_hook_active']:
+                    done = claude_queue.complete(sid, event.get('last_assistant_message'))
+                    if done:
+                        self.claude_followup_event(sid, done, status='completed', notice=None)
+                else:
+                    lost = claude_queue.mark_uncertain(sid, '未观察到续写')
+                    if lost:
+                        self.claude_followup_event(sid, lost, status='failed', error='投递结果不确定：未观察到原会话执行这条追问，未重新发送；请在 Claude App 中核对')
+            request = claude_queue.claim(sid)
+            if request:
+                self.claude_delivered(sid, request)
+                return (claude_queue.block_output(request['prompt']), None, True, None)
+            if prefs['standby_minutes']:
+                ticket = waits.open(sid, 'standby', prefs['standby_minutes'] * 60)
+                return (None, {'ticket': ticket['id'], 'kind': 'standby'}, False, ticket['deadline'])
+            return none
+        if name == 'PreToolUse':
+            active = claude_queue.delivered(sid)
+            if active and should_block_tool(sid, 'claude-req:' + active['request_id']):
+                return (claude_queue.deny_tool_output('这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'), None, False, None)
+            if event.get('tool_name') == 'AskUserQuestion' and prefs['away'] and isinstance(event.get('tool_input'), dict):
+                questions = event['tool_input'].get('questions')
+                if isinstance(questions, list) and questions:
+                    ticket = waits.open(sid, 'question', claude_queue.DECISION_TIMEOUT,
+                                        {'questions': questions, 'tool_input': event['tool_input']})
+                    return (None, {'ticket': ticket['id'], 'kind': 'question'}, False, None)
+            return none
+        if name == 'PermissionRequest' and prefs['away']:
+            tool = event.get('tool_name') or '工具'
+            ticket = waits.open(sid, 'permission', claude_queue.DECISION_TIMEOUT,
+                                {'tool_name': tool, 'text': claude_queue.describe_permission(tool, event.get('tool_input'))})
+            return (None, {'ticket': ticket['id'], 'kind': 'permission'}, False, None)
+        return none
+
+    def handle_claude_wait(self):
+        """A Claude Hook process polls its ticket; it holds the host only while polling."""
+        try:
+            payload = self.read_plugin_json()
+            ticket_id = payload.get('ticket')
+            if not isinstance(ticket_id, str):
+                raise ValueError('ticket')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        waits = claude_waits(self.server)
+        ticket = waits.poll(ticket_id)
+        if ticket is None:
+            self.send_json(200, {'done': True, 'output': None})
+            return
+        sid, kind, now = ticket['session_id'], ticket['kind'], time.time()
+        output, done = None, False
+        if kind == 'standby':
+            request = claude_queue.claim(sid)
+            if request:
+                self.claude_delivered(sid, request)
+                output, done = claude_queue.block_output(request['prompt']), True
+            elif now > ticket['deadline']:
+                done = True
+        elif ticket['result'] is not None:
+            result = ticket['result']
+            output = (claude_queue.permission_output(result) if kind == 'permission'
+                      else claude_queue.answer_output(ticket['detail'].get('tool_input'), result))
+            done = True
+        elif now > ticket['deadline']:
+            done = True  # the App's own dialog takes over
+        if done:
+            waits.close(ticket_id)
+            with self.server.lock:
+                task = self.server.sessions.get(sid)
+                if task and kind == 'standby' and output is None:
+                    task.pop('standby_until', None)
+                if task and kind in {'permission', 'question'}:
+                    task['needs_input'] = False
+        self.send_json(200, {'done': done, 'output': output})
+
+    def record_claude_activity(self, event, continuing=False, standby_until=None):
+        """The Claude host's own Hooks (and this board's decisions) drive the board state."""
         name, sid = event['hook_event_name'], event['session_id']
         if event['subagent']:
             return  # child agents never change the owning conversation's state
@@ -1548,6 +1939,8 @@ class Handler(BaseHTTPRequestHandler):
             if name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
                 if name == 'UserPromptSubmit' and current.get('status') != 'running':
                     current['turn_started_at'] = now
+                if name == 'UserPromptSubmit':
+                    current.pop('standby_until', None)
                 current.update(status='running', status_pending=False, needs_input=name == 'PermissionRequest',
                                updated_at=now, last_activity_at=now, last_event=name, app_unread=False)
                 if event.get('prompt_id'):
@@ -1556,12 +1949,20 @@ class Handler(BaseHTTPRequestHandler):
             elif name == 'Notification' and event.get('notification_type') == 'permission_prompt':
                 current.update(needs_input=True, last_activity_at=now, last_event=name)
                 changed = True
+            elif name == 'Stop' and continuing:
+                # The board handed a follow-up to this session: it keeps running.
+                current.update(status='running', needs_input=False, last_activity_at=now, last_event='board_followup')
+                changed = True
             elif name in {'Stop', 'SessionEnd'} and (name == 'Stop' or current.get('status') == 'running'):
                 started = current.pop('turn_started_at', None)
                 current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
                                last_activity_at=now, last_event=name, app_unread=name == 'Stop')
                 if isinstance(started, (int, float)) and name == 'Stop':
                     current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                if standby_until:
+                    current['standby_until'] = standby_until
+                else:
+                    current.pop('standby_until', None)
                 stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
                 changed = True
         if stats_path:

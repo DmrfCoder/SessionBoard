@@ -69,7 +69,7 @@
     .settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px;margin:0 0 11px;padding:12px;border:1px solid #dce7ef;border-radius:10px;background:#f5f9fc}
     .settings label{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0}
     .settings select{width:100%;min-width:0;max-width:none;background:#fff}
-    .composer-preferences{display:flex;align-items:center;gap:18px;min-width:0;margin:0 0 9px;white-space:nowrap}
+    .composer-preferences{display:flex;align-items:center;gap:18px;min-width:0;margin:0 0 9px;white-space:nowrap}.claude-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:0 0 9px;font-size:12px;color:#526b7f}.claude-controls[hidden]{display:none}.claude-controls label{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;cursor:pointer}.claude-controls select{font:inherit;font-size:12px;border:1px solid #cbd8e2;border-radius:6px;padding:2px 4px;background:#fff;color:#253545}.claude-controls input{margin:0;accent-color:#184a75}.claude-controls .remote-allow.disabled{opacity:.55;cursor:not-allowed}.claude-standby-live{color:#2274c4;font-weight:600}
     .composer-preferences .toggle-label,.composer-preferences .confirm-toggle{display:inline-flex;flex-direction:row;align-items:center;gap:7px;margin:0;white-space:nowrap;line-height:1.3;cursor:pointer}
     .composer-preferences input{width:16px;height:16px;margin:0;flex:none;accent-color:#184a75}
     .compose-box{display:flex;flex-direction:row;align-items:center;gap:9px;padding:8px;border-radius:14px;box-shadow:0 3px 14px #18334e0a}
@@ -113,9 +113,10 @@
       <div class="followup-state" id="followup-state" role="status"></div>
       <div class="approval" id="confirmation-review" hidden><div>请先查看上方 Codex 对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div></div>
-      <section class="question-panel" id="question-panel" hidden aria-label="Codex 等待回答的问题"><h3>Codex 正在等待你的回答</h3><div id="question-forms"></div><div class="question-notice" id="question-notice" role="status"></div></section>
+      <section class="question-panel" id="question-panel" hidden aria-label="等待回答的问题"><h3 id="question-title">Codex 正在等待你的回答</h3><div id="question-forms"></div><div class="question-notice" id="question-notice" role="status"></div></section>
       <div class="settings" id="settings-panel" hidden><label>模型 <select id="model-select" aria-label="追问模型"></select></label><label>思考深度 <select id="effort-select" aria-label="思考深度"></select></label></div>
       <div class="composer-preferences"><label class="toggle-label"><input type="checkbox" id="final-only">只看最终回复</label><label class="confirm-toggle" title="每次新需求先由 Codex 复述，待确认后执行"><input type="checkbox" id="confirm-before"><span>先确认需求</span></label></div>
+      <div class="claude-controls" id="claude-controls" hidden><label title="一轮结束后保持会话，这段时间内的看板追问会立即送达">待命 <select id="standby-select" aria-label="待命时长"><option value="0">关</option><option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label><label title="开启后，Claude 的审批和提问会在看板等待你处理（10 分钟内无人处理则回到 App）"><input type="checkbox" id="away-mode">外出模式</label><label class="remote-allow" id="remote-allow-wrap" title="只能在本机看板开启；开启后远程也能批准操作"><input type="checkbox" id="remote-allow">允许远程放行</label><span class="claude-standby-live" id="standby-live"></span></div>
       <div class="quote-preview" id="quote-preview" hidden><div class="quote-preview-text" id="quote-preview-text"></div><button type="button" id="clear-quote" aria-label="取消引用">取消引用</button></div>
       <div class="pending-photos" id="pending-photos" hidden></div><div class="photo-error" id="photo-error" role="alert"></div>
       <form class="compose-box" id="form"><input id="photo-input" type="file" accept="image/*" multiple hidden><button class="photo-picker" id="photo-picker" type="button" aria-label="从相册选择图片">＋ 图片</button><textarea id="prompt" maxlength="16000" rows="2" placeholder="任务完成后可在这里继续追问…" aria-label="追问内容"></textarea><button class="send" id="send" type="submit">发送</button></form>
@@ -240,6 +241,39 @@
     $('open-app').href='codex://threads/'+encodeURIComponent(selected);
     renderComposer(task);
   }
+  function claudeSettings(){return confirmationBySession.get(selected)||{}}
+  function standbyLeft(task){const left=(task?.standby_until||0)-Date.now()/1000;return left>0?Math.ceil(left/60):0}
+  function claudeStateText(task){
+    const s=claudeSettings(),left=standbyLeft(task);
+    if(followup?.status==='needs_approval')return followup.approval?.can_accept===false?'Claude 在等待批准：远程只能拒绝。':'Claude 在等待批准，请在上方处理。';
+    if(questionGroups.length)return 'Claude 正在等待回答，请在问题框中选择或填写。';
+    if(followup?.status==='waiting_session')return followup.notice||'追问已排队。';
+    if(followup?.status==='running')return '追问已送达 Claude，回复会自动显示在上方。';
+    if(followup?.status==='failed')return '上次追问：'+(followup.error||'失败');
+    if(followup?.status==='canceled')return '已取消排队的追问。';
+    if(task?.needs_input)return s.away?'Claude 正在等待处理，稍候会出现在看板上。':'Claude 正在等待你在 App 中处理（审批或提问）；开启"外出模式"后可在看板处理。';
+    if(left)return '会话待命中（剩余约 '+left+' 分钟）：现在追问会立即送达。';
+    if(task?.status==='running')return 'Claude 正在执行：现在发送的追问会在本轮结束时送达。';
+    return followup?.notice||'会话空闲：发送的追问会在下一轮结束时送达；开启"待命"后一轮结束会等你追问。';
+  }
+  function renderClaudeComposer(task,action){
+    const waiting=followup?.status==='waiting_session',blocked=busy||!task||followup?.status==='running'||followup?.status==='needs_approval'||!!followup?.confirmation_pending;
+    $('prompt').disabled=blocked||waiting;$('photo-picker').disabled=blocked||waiting;
+    action.dataset.mode=waiting?'cancel':'send';action.classList.toggle('stop-mode',waiting);
+    action.disabled=busy||(blocked&&!waiting);
+    action.textContent=busy?'发送中…':waiting?'取消排队':'发送';
+    const left=standbyLeft(task);
+    $('prompt').placeholder=waiting?'追问已排队，送达后可继续追问…':left?'会话待命中，追问会立即送达…':task?.status==='running'?'Claude 执行中，可先发送追问，本轮结束时送达…':'输入追问，Claude 下一轮结束时送达…';
+    const s=claudeSettings();
+    $('standby-select').value=String(s.standby_minutes||0);$('standby-select').disabled=!!s.loading;
+    $('away-mode').checked=!!s.away;$('away-mode').disabled=!!s.loading;
+    const local=s.local===true;
+    $('remote-allow').checked=!!s.remote_allow;$('remote-allow').disabled=!!s.loading||!s.away||(!local&&!s.remote_allow);
+    $('remote-allow-wrap').classList.toggle('disabled',$('remote-allow').disabled);
+    $('standby-live').textContent=left?'待命中 · 剩余约 '+left+' 分钟':'';
+  }
+  async function saveClaudeSetting(values){const id=selected;if(!id)return;const before=claudeSettings();confirmationBySession.set(id,{...before,...values,loading:true});showTask();try{const response=await fetch('/api/sessions/'+id+'/confirmation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});const data=await response.json();if(!response.ok)throw Error(data.error||'保存失败');confirmationBySession.set(id,data)}catch(e){confirmationBySession.set(id,before);followup={...followup,notice:'设置保存失败：'+e.message}}finally{if(selected===id){await refreshFollowup();showTask()}}}
+  async function cancelQueued(){const id=selected;if(!id||busy)return;busy=true;showTask();try{const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true})});const data=await response.json();if(!response.ok)throw Error(data.error||'取消失败')}catch(e){followup={...followup,notice:e.message}}finally{busy=false;await refreshFollowup();showTask()}}
   function renderComposer(task){
     const trae=task?.provider==='trae',claude=task?.provider==='claude';
     document.querySelector('.brand h1').textContent='Codex / TRAE / Claude 任务';
@@ -258,8 +292,7 @@
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
     action.disabled=busy||interruptBusy||(!running&&active);
-    if((trae||claude)&&running)action.disabled=true;
-    if(claude){$('prompt').disabled=true;$('photo-picker').disabled=true;action.disabled=true}
+    if(trae&&running)action.disabled=true;
     action.textContent=interruptBusy?'正在终止…':busy?'发送中…':running?'终止任务':'发送';
     $('prompt').placeholder=running?'任务正在执行，完成后可继续追问…':'输入消息，继续追问…';
     const state=$('followup-state');
@@ -271,6 +304,8 @@
     $('confirmation-review').hidden=!followup?.confirmation_pending;
     $('approval').hidden=followup?.status!=='needs_approval';
     $('approval-detail').textContent=followup?.approval?.detail||'Codex 请求批准下一步操作';
+    $('approve').disabled=followup?.approval?.can_accept===false;
+    $('approve').title=followup?.approval?.can_accept===false?'远程放行未开启：只能拒绝（可在本机看板为该会话开启"允许远程放行"）':'';
     renderSettings(task);
     $('model-select').disabled=active||!modelCatalog.length;
     $('effort-select').disabled=active||!modelCatalog.length;
@@ -287,12 +322,14 @@
       $('model-select').disabled=true;$('effort-select').disabled=true;
       $('settings-panel').hidden=true;
       $('settings-toggle').hidden=true;
-      $('relay-state').textContent='Claude：通过原会话 Hook 观测';
+      $('relay-state').textContent='Claude：通过原会话 Hook 接入';
       $('relay-state').className='relay-state connected';
-      $('prompt').placeholder='Claude 会话暂不支持从看板追问';
-      state.className='followup-state';
-      state.textContent=task?.needs_input?'Claude 正在等待你在 App 中处理（审批或提问）。':running?'请在 Claude App 中继续、批准操作或终止任务。':'Claude 会话暂不支持从看板追问，请在 Claude App 中继续。';
+      state.className='followup-state'+(followup?.status==='failed'?' error':'');
+      state.textContent=claudeStateText(task);
+      renderClaudeComposer(task,action);
     }else $('settings-toggle').hidden=false;
+    $('claude-controls').hidden=!claude;
+    $('question-title').textContent=providerName(task?.provider)+' 正在等待你的回答';
     const confirmation=confirmationBySession.get(selected);
     $('confirm-before').checked=!!confirmation?.enabled;
     $('confirm-before').disabled=!task||!!confirmation?.loading;
@@ -388,7 +425,7 @@
   function clearPendingPhotos(){for(const photo of pendingPhotos)URL.revokeObjectURL(photo.url);pendingPhotos=[];$('photo-input').value='';renderPendingPhotos();$('photo-error').textContent=''}
   $('photo-picker').addEventListener('click',()=>$('photo-input').click());
   $('photo-input').addEventListener('change',event=>{const files=[...event.target.files];$('photo-error').textContent='';for(const file of files){if(pendingPhotos.length>=4){$('photo-error').textContent='每次最多选择 4 张图片';break}const type=file.type||(/\.heic$/i.test(file.name)?'image/heic':/\.heif$/i.test(file.name)?'image/heif':'');if(!['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(type)){$('photo-error').textContent='请选 JPEG、PNG、WebP、GIF 或 HEIC 图片';continue}if(file.size>8*1024*1024){$('photo-error').textContent='单张图片不能超过 8 MB';continue}pendingPhotos.push({file,type,url:URL.createObjectURL(file)})}event.target.value='';renderPendingPhotos()});
-  $('form').addEventListener('submit',event=>{event.preventDefault();if($('send').dataset.mode==='interrupt'){interruptCurrent();return}const id=selected,prompt=$('prompt').value.trim();if(!id||(!prompt&&!pendingPhotos.length)||busy)return;const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:chosenModel,effort:chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length};optimisticItems(id).push(item);pendingPhotos=[];$('photo-input').value='';renderPendingPhotos();$('prompt').value='';schedulePromptResize();quote=null;renderConversation();conversationScroller.latest();showTask();sendFollowup(item)});
+  $('form').addEventListener('submit',event=>{event.preventDefault();if($('send').dataset.mode==='interrupt'){interruptCurrent();return}if($('send').dataset.mode==='cancel'){cancelQueued();return}const id=selected,prompt=$('prompt').value.trim();if(!id||(!prompt&&!pendingPhotos.length)||busy)return;const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:chosenModel,effort:chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length};optimisticItems(id).push(item);pendingPhotos=[];$('photo-input').value='';renderPendingPhotos();$('prompt').value='';schedulePromptResize();quote=null;renderConversation();conversationScroller.latest();showTask();sendFollowup(item)});
   let promptMeasureSignature='';
   function resizePrompt(){
     const input=$('prompt'),scrollTop=input.scrollTop,atBottom=input.scrollHeight-input.clientHeight-scrollTop<4;
@@ -447,8 +484,11 @@
   async function decide(decision){const id=selected;try{const response=await fetch('/api/sessions/'+id+'/approval',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision})});const data=await response.json();if(!response.ok)throw Error(data.error||'操作失败');await refreshFollowup()}catch(e){followup={status:'failed',error:e.message};showTask()}}
   $('final-only').addEventListener('change',event=>{if(!selected)return;finalOnly=event.target.checked;localStorage.setItem(finalOnlyKey+selected,String(finalOnly));for(const detail of messages.querySelectorAll('.process-details'))detail.open=!finalOnly});
   $('clear-quote').addEventListener('click',()=>{quote=null;showTask()});
-  async function refreshConfirmation(){const id=selected;if(!id)return;try{const response=await fetch('/api/sessions/'+id+'/confirmation',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();if(selected!==id)return;confirmationBySession.set(id,{enabled:!!data.enabled});showTask()}catch(e){if(selected===id){confirmationBySession.set(id,{enabled:false,error:e.message});showTask()}}}
-  $('confirm-before').addEventListener('change',async event=>{const id=selected,enabled=event.target.checked;if(!id)return;confirmationBySession.set(id,{enabled,loading:true});showTask();try{const response=await fetch('/api/sessions/'+id+'/confirmation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});const data=await response.json();if(!response.ok)throw Error(data.error||'保存失败');confirmationBySession.set(id,{enabled:!!data.enabled})}catch(e){confirmationBySession.set(id,{enabled:!enabled});followup={...followup,notice:'确认开关保存失败：'+e.message}}finally{if(selected===id)showTask()}});
+  async function refreshConfirmation(){const id=selected;if(!id)return;try{const response=await fetch('/api/sessions/'+id+'/confirmation',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();if(selected!==id)return;confirmationBySession.set(id,{...data,enabled:!!data.enabled});showTask()}catch(e){if(selected===id){confirmationBySession.set(id,{enabled:false,error:e.message});showTask()}}}
+  $('confirm-before').addEventListener('change',async event=>{const id=selected,enabled=event.target.checked;if(!id)return;confirmationBySession.set(id,{...(confirmationBySession.get(id)||{}),enabled,loading:true});showTask();try{const response=await fetch('/api/sessions/'+id+'/confirmation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});const data=await response.json();if(!response.ok)throw Error(data.error||'保存失败');confirmationBySession.set(id,{...(confirmationBySession.get(id)||{}),...data,enabled:!!data.enabled,loading:false})}catch(e){confirmationBySession.set(id,{...(confirmationBySession.get(id)||{}),enabled:!enabled,loading:false});followup={...followup,notice:'确认开关保存失败：'+e.message}}finally{if(selected===id)showTask()}});
+  $('standby-select').addEventListener('change',event=>saveClaudeSetting({standby_minutes:Number(event.target.value)}));
+  $('away-mode').addEventListener('change',event=>saveClaudeSetting({away:event.target.checked}));
+  $('remote-allow').addEventListener('change',event=>saveClaudeSetting({remote_allow:event.target.checked}));
   async function resolveConfirmation(decision){const id=selected;if(!id)return false;const buttons=[$('confirm-execute'),$('edit-requirement'),$('cancel-execute')];buttons.forEach(button=>button.disabled=true);try{const response=await fetch('/api/sessions/'+id+'/confirmation/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision})});const data=await response.json();if(!response.ok)throw Error(data.error||'操作失败');await refreshFollowup();await refreshMessages();return true}catch(e){followup={...followup,notice:'需求确认失败：'+e.message};showTask();return false}finally{buttons.forEach(button=>button.disabled=false)}};
   $('confirm-execute').addEventListener('click',()=>resolveConfirmation('confirm'));$('cancel-execute').addEventListener('click',()=>resolveConfirmation('cancel'));$('edit-requirement').addEventListener('click',async()=>{const text=followup?.original_prompt||optimisticItems(selected).at(-1)?.text||'';if(await resolveConfirmation('cancel')){$('prompt').value=text;schedulePromptResize();$('prompt').focus()}});
   async function interruptCurrent(){const id=selected,turnId=tasks.find(x=>x.session_id===id)?.turn_id;if(!id||interruptBusy||busy)return;if(!turnId){interruptNotice='请刷新看板，获取当前运行轮次后再终止。';showTask();return}interruptBusy=true;interruptNotice='';showTask();try{const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({turn_id:turnId})});const data=await response.json();if(!response.ok)throw Error(data.error||'终止失败');if(selected===id)interruptNotice=data.notice||'已请求终止，等待任务停止。';await refresh()}catch(e){if(selected===id)interruptNotice='终止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}}

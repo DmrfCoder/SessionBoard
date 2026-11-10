@@ -43,6 +43,7 @@ class ClaudeHTTPTests(unittest.TestCase):
         board.transcript_lock = threading.Lock()
         board.sessions, board.excluded_sessions, board.transcripts = {}, set(), {}
         board.claude_transcripts, board.followups, board.rollout_paths = {}, {}, {}
+        board.followup_requests = {}
         self.board = board
         self.thread = threading.Thread(target=board.serve_forever, daemon=True)
         self.thread.start()
@@ -163,13 +164,12 @@ class ClaudeHTTPTests(unittest.TestCase):
         status, body = self.call('GET', f'/api/sessions/{self.sid}/images/0/0')
         self.assertEqual((status, body), (200, PNG))
 
-    def test_board_actions_are_refused_for_claude_sessions(self):
+    def test_interrupt_is_refused_for_claude_sessions(self):
         self.hook('UserPromptSubmit', prompt='x')
-        for suffix in ('followup', 'interrupt', 'approval', 'questions', 'uploads'):
-            status, value = self.call('POST', f'/api/sessions/{self.sid}/{suffix}', {'prompt': 'hi'},
-                                      origin=f'http://127.0.0.1:{server.PORT}')
-            self.assertEqual(status, 409, suffix)
-            self.assertIn('Claude', value['error'])
+        status, value = self.call('POST', f'/api/sessions/{self.sid}/interrupt', {'turn_id': 'p'},
+                                  origin=f'http://127.0.0.1:{server.PORT}')
+        self.assertEqual(status, 409)
+        self.assertIn('Claude', value['error'])
 
     def test_codex_only_maintenance_skips_claude_sessions(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'status': 'running',
