@@ -1,6 +1,6 @@
 # SessionBoard 接入 Claude 桌面 App：实施方案
 
-> 状态：P1（观测）已完成，待 P4 安装后真机接入；下一步 P2（追问） · 2026-11-10 · 依据 `spikes/claude-host/` 的实测结果（Claude Code 2.1.319 / 桌面 App 会话 `b1608b2c`、`e1c1924a`）
+> 状态：P1（观测）与 P4（安装）已完成，2026-11-10 已在本机安装（含 Codex 插件）并用真实 Claude 会话验收；下一步 P2（追问） · 2026-11-10 · 依据 `spikes/claude-host/` 的实测结果（Claude Code 2.1.319 / 桌面 App 会话 `b1608b2c`、`e1c1924a`）
 
 ## 1. 目标与边界
 
