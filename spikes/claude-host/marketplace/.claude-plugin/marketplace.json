@@ -1,0 +1,13 @@
+{
+ "name": "sessionboard-spike",
+ "owner": {
+  "name": "local"
+ },
+ "plugins": [
+  {
+   "name": "sb-spike",
+   "source": "./sb-spike",
+   "description": "SessionBoard spike hooks (test only)"
+  }
+ ]
+}
