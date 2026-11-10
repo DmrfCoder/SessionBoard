@@ -18,6 +18,13 @@
 - 卸载：`python3 scripts/project_lifecycle.py uninstall`；保留用户数据，Claude 选择也保留，重新 `install` 时恢复。
 - 重新安装沿用原数据，独立回滚使用安装报告中前一不可变运行时。
 
+### 外网访问（每台 Mac 一个地址）
+
+- 每台 Mac 通过 SSH 反向隧道把本机看板（50544）转发到 jofun.net 服务器上自己的端口，服务器上的网关按路径区分：原 Mac 为 `/condex/`（隧道端口 50542），Mac mini 为 `/condex-mini/`（隧道端口 50552、网关 50553）。
+- 本机配置都在数据目录：`remote-personal-url`（本机个人链接；存在时安装程序会创建隧道自启项 `com.codex.session-board-tunnel`）、`tunnel-remote-port`（服务器端口，默认 50542）、`tunnel-ed25519`（隧道专用密钥；服务器 `authorized_keys` 中限制为只能监听本机端口、不能登录 shell）。
+- 新增一台 Mac：在服务器上执行 `deploy/add_mac_gateway.sh`（可用 `NAME`、`GW_PORT`、`TUNNEL_PORT` 指定路径和端口），再在该 Mac 写好上述三个文件后执行 `install`。
+- 查看本机个人链接：`cat ~/.codex/session-board-ui/remote-personal-url`。
+
 ### Claude 接入方式
 
 插件 `session-board-claude` 通过本项目自己的本地插件市场 `session-board-local`（目录 `~/.codex/session-board-ui/claude-marketplace`）以用户级安装，对所有 Claude 会话生效，包括已在运行的会话。钩子只连接本机看板；看板不在线或出错时静默放行，原会话不受影响。
