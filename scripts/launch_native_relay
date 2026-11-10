@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+for candidate in \
+  "${CODEX_MCP_NODE_PATH:-}" \
+  "${CODEX_BROWSER_USE_NODE_PATH:-}" \
+  "${CODEX_ELECTRON_RESOURCES_PATH:-}/cua_node/bin/node" \
+  "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
+do
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    exec "$candidate" "$@"
+  fi
+done
+
+printf '%s\n' 'Codex App bundled Node runtime is unavailable.' >&2
+exit 127

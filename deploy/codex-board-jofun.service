@@ -1,0 +1,24 @@
+[Unit]
+Description=Codex board gateway under jofun.net/condex
+After=network-online.target
+
+[Service]
+Type=simple
+User=codex-board
+Group=codex-board
+Environment=BOARD_GATEWAY_HOST=127.0.0.1
+Environment=BOARD_GATEWAY_PORT=50543
+Environment=BOARD_TUNNEL_PORT=50542
+Environment=BOARD_BASE_PATH=/condex
+Environment=BOARD_PUBLIC_ORIGINS=http://jofun.net,https://jofun.net
+Environment=BOARD_TOKEN_HASH_FILE=/etc/codex-session-board/access.sha256
+ExecStart=/usr/bin/python3 /opt/codex-session-board/remote_gateway.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

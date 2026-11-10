@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Codex / TRAE 任务看板</title>
+  <style>
+    :root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#202a35;background:#eef1f5}*{box-sizing:border-box}body{margin:0}[hidden]{display:none!important}button,textarea{font:inherit}
+    .shell{width:min(1500px,100%);height:100dvh;min-height:580px;margin:auto;display:grid;grid-template-columns:minmax(290px,360px) minmax(0,1fr);background:#fff;box-shadow:0 0 45px #2634430c}
+    .sidebar{display:flex;flex-direction:column;min-height:0;border-right:1px solid #dfe5eb;background:#f8fafc}.brand{padding:26px 22px 20px;border-bottom:1px solid #e4e9ee}.eyebrow{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:700;color:#55708c;letter-spacing:.1em}.mark{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:7px;background:#184a75;color:white;font-size:13px;letter-spacing:0}h1{font-size:21px;letter-spacing:-.035em;margin:12px 0 5px}p{margin:0}.hint{color:#788594;font-size:12px;line-height:1.5}.counts{display:flex;align-items:center;gap:14px;margin-top:17px;color:#66798b;font-size:12px}.counts strong{font-variant-numeric:tabular-nums;color:#263646}.connection{margin-left:auto;color:#27835d}.connection.loading{color:#788594}.connection.error{color:#b3453b}.connection:before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;vertical-align:2px}
+    .quota{margin-top:16px;padding:10px 12px;border:1px solid #dce8f1;border-radius:10px;background:#f0f6fb}.quota-title{font-size:11px;font-weight:700;color:#57718a;margin-bottom:5px}.quota-windows{display:flex;flex-wrap:wrap;gap:5px 15px}.quota-window{font-size:12px;color:#4f667a;font-variant-numeric:tabular-nums}.quota-window strong{font-size:18px;color:#184a75}.quota-unavailable{font-size:12px;color:#8492a0}
+    .listlabel{padding:18px 22px 9px;font-size:11px;font-weight:700;color:#8492a0;letter-spacing:.08em}.task-list{min-height:0;overflow-y:auto;padding:0 9px 18px}.task{display:block;width:100%;border:1px solid transparent;background:transparent;text-align:left;text-decoration:none;color:inherit;padding:14px 13px;margin:3px 0;border-radius:11px;cursor:pointer}.task:hover{background:#edf3f8}.task.selected{background:#e8f1fa;border-color:#c9dced}.task-top{display:flex;align-items:flex-start;gap:12px}.task-title{font-size:13px;font-weight:650;line-height:1.45;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;min-width:0;flex:1}.task.unread .task-title{font-weight:750}.task-time{font-size:11px;color:#91a0ae;white-space:nowrap;padding-top:2px}.task-bottom{display:flex;align-items:center;gap:7px;margin-top:9px;color:#8392a0;font-size:11px}.unread-badge{border-radius:5px;background:#e4f0ff;color:#1d6ab2;padding:2px 5px;font-weight:700;font-size:10px;line-height:1.2}.task-id{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.task-stats{margin-top:7px;color:#6f8495;font-size:11px;font-variant-numeric:tabular-nums}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#92a0ab;flex:none}.dot.running,.dot.unread{background:#3687e4;box-shadow:0 0 0 3px #3687e419}.sidebar-empty{padding:27px 20px;color:#7c8996;font-size:13px;line-height:1.7}
+    .detail{display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff}.detail-head{display:flex;align-items:center;gap:15px;padding:22px 30px;border-bottom:1px solid #e8edf1;min-height:91px}.detail-title-wrap{min-width:0;flex:1}.detail-title{font-size:18px;line-height:1.35;letter-spacing:-.02em;margin:0 0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.detail-meta{display:flex;gap:11px;align-items:center;color:#8b98a5;font-size:11px}.status{font-weight:700;color:#677786}.status.running{color:#2274c4}.open-app{flex:none;color:#184a75;background:#eef5fb;text-decoration:none;padding:9px 13px;border-radius:8px;font-size:12px;font-weight:700}.open-app:hover{background:#dcecf8}
+    .conversation{flex:1;min-height:0;overflow-y:auto;overflow-anchor:none;padding:29px clamp(22px,5vw,72px);background:#fff}.conversation-inner{max-width:850px;margin:0 auto;display:flex;flex-direction:column;gap:23px}.message{max-width:min(90%,720px);min-width:0}.message.user{align-self:flex-end}.message.assistant{align-self:flex-start}.message-head{display:flex;gap:8px;align-items:center;color:#91a0ac;font-size:11px;margin-bottom:7px}.message.user .message-head{justify-content:flex-end}.message-head strong{color:#607184;font-weight:700}.bubble{border:1px solid #e4e9ee;background:#fafbfc;border-radius:12px 12px 12px 3px;padding:13px 16px;color:#293543;font-size:13px;line-height:1.72;white-space:pre-wrap;overflow-wrap:anywhere}.message.user .bubble{background:#eaf2fa;border-color:#d8e8f6;border-radius:12px 12px 3px 12px}.detail-empty{margin:auto;max-width:360px;text-align:center;color:#91a0ae;font-size:13px;line-height:1.7;padding:30px}.detail-empty strong{display:block;color:#4c6072;font-size:16px;margin-bottom:5px}
+    .bubble.markdown{white-space:normal;overflow-x:auto}.markdown>*:first-child,.process-content>*:first-child{margin-top:0}.markdown>*:last-child,.process-content>*:last-child{margin-bottom:0}.markdown p,.process-content p{margin:0 0 .8em}.markdown h1,.markdown h2,.markdown h3,.markdown h4,.markdown h5,.markdown h6,.process-content h1,.process-content h2,.process-content h3{line-height:1.35;margin:1.1em 0 .5em;color:#203449}.markdown h1{font-size:1.55em}.markdown h2{font-size:1.35em}.markdown h3{font-size:1.17em}.markdown ul,.markdown ol,.process-content ul,.process-content ol{padding-left:1.6em;margin:.45em 0 .85em}.markdown li+li,.process-content li+li{margin-top:.25em}.markdown li p,.process-content li p{margin:0}.markdown li input[type=checkbox]{margin-right:.4em}.markdown blockquote,.process-content blockquote{border-left:3px solid #abc4dc;margin:.8em 0;padding:.1em 0 .1em 1em;color:#627487}.markdown hr{border:0;border-top:1px solid #dae3eb;margin:1.2em 0}.markdown a,.process-content a{color:#17659c;text-decoration:underline;text-underline-offset:2px}.markdown img,.process-content img{max-width:100%;height:auto}.markdown pre,.process-content pre{background:#172535;color:#e6edf5;padding:12px 14px;border-radius:8px;overflow-x:auto;white-space:pre;margin:.7em 0 1em;line-height:1.5}.markdown code,.process-content code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#eaf0f5;padding:.1em .3em;border-radius:4px;font-size:.91em}.markdown pre code,.process-content pre code{background:transparent;padding:0;color:inherit}.markdown table,.process-content table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse;margin:.8em 0 1em;white-space:normal}.markdown th,.markdown td,.process-content th,.process-content td{border:1px solid #dce4ec;padding:7px 10px;min-width:70px;text-align:left;vertical-align:top}.markdown th,.process-content th{background:#edf3f8;font-weight:700}.markdown tr:nth-child(even),.process-content tr:nth-child(even){background:#f7f9fb}.message.process{max-width:min(95%,800px)}.message.process .bubble{background:#f6f8fa}.process-entry{display:grid;grid-template-columns:56px minmax(0,1fr);gap:8px}.process-entry+.process-entry{border-top:1px solid #e0e6ec;margin-top:10px;padding-top:10px}.process-time{color:#688198;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;white-space:nowrap}.process-content{min-width:0;overflow-wrap:anywhere}
+    .attachments{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:10px;margin-top:12px}.attachments:first-child{margin-top:0}.attachment{display:block;border:1px solid #d4e0eb;background:#fff;border-radius:9px;overflow:hidden;text-decoration:none;color:#64788a}.attachment img{display:block;width:100%;max-height:340px;object-fit:contain;background:#f4f7fa}.attachment span{display:block;padding:5px 9px;font-size:11px}.attachment:hover{border-color:#81abd0}
+    .composer-area{padding:15px clamp(22px,5vw,72px) 20px;border-top:1px solid #e7ecf0;background:#fbfcfd}.composer-inner{max-width:850px;margin:auto}.relay-state{font-size:11px;color:#748292;margin-bottom:7px}.relay-state.connected{color:#27835d}.relay-state.disconnected{color:#a05b36}.followup-state{font-size:12px;color:#667a8c;margin-bottom:8px}.followup-state:empty{display:none}.followup-state.error{color:#b3453b}.approval{border:1px solid #e7cb90;background:#fffaf0;border-radius:10px;padding:12px 14px;margin-bottom:12px;color:#5d4b2b;font-size:12px;line-height:1.6;overflow-wrap:anywhere}.approval-actions{display:flex;gap:8px;margin-top:10px}.approval button{border:1px solid #d8bd85;border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer;color:#574726}.approval button:first-child{background:#7a5520;color:#fff;border-color:#7a5520}.settings{display:flex;gap:12px;align-items:center;margin-bottom:10px}.settings label{display:flex;align-items:center;gap:7px;color:#62778a;font-size:12px;font-weight:600}.settings select{max-width:200px;min-width:105px;border:1px solid #ccd8e2;border-radius:7px;background:#fff;color:#2d4155;padding:7px 9px;font-size:12px}.settings select:disabled{color:#9aa7b3;background:#f2f4f6}.compose-box{display:flex;gap:10px;align-items:flex-end;border:1px solid #ccd8e2;background:#fff;border-radius:12px;padding:9px;box-shadow:0 2px 8px #26344308}.compose-box:focus-within{border-color:#6da7d4;box-shadow:0 0 0 3px #8bc0e22b}.compose-box textarea{resize:none;flex:1;min-height:55px;max-height:180px;padding:9px 10px;border:0;outline:0;background:transparent;color:#253545;font-size:13px;line-height:1.6}.compose-box textarea:disabled{color:#8997a4}.send{border:0;border-radius:8px;background:#184a75;color:#fff;padding:9px 16px;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap}.send:hover{background:#0c3c65}.send:disabled{background:#b6c3ce;cursor:not-allowed}.compose-note{font-size:11px;color:#98a4af;margin-top:8px;line-height:1.5}
+    .photo-picker{border:1px solid #ccd8e2;border-radius:8px;background:#fff;color:#31536d;padding:9px 11px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}.photo-picker:disabled{opacity:.5;cursor:not-allowed}.pending-photos{display:flex;gap:8px;overflow-x:auto;margin:0 0 9px}.pending-photo{position:relative;flex:none;width:86px;height:86px;border:1px solid #d4e0eb;border-radius:9px;overflow:hidden;background:#fff}.pending-photo img{width:100%;height:100%;object-fit:cover}.pending-photo button{position:absolute;top:3px;right:3px;border:0;border-radius:50%;width:22px;height:22px;background:#142b3dcc;color:#fff;cursor:pointer}.photo-error{font-size:12px;color:#b3453b;margin:0 0 7px}.photo-error:empty{display:none}
+    .board-actions{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}.subtle-button{border:1px solid #ccd8e2;background:#fff;color:#31536d;border-radius:8px;padding:7px 10px;font-size:12px;font-weight:650;cursor:pointer}.subtle-button:hover{background:#edf5fb}.subtle-button:disabled{opacity:.55;cursor:not-allowed}.toggle-label{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:#526b7f;font-size:12px;cursor:pointer}.toggle-label input{margin:0;accent-color:#184a75}.detail-actions{display:flex;gap:8px;align-items:center}.message-head .quote-button{border:0;background:none;color:#547999;font-size:11px;padding:2px 4px;cursor:pointer}.message-head .quote-button:hover{text-decoration:underline}.process-details{min-width:0}.process-details summary{cursor:pointer;color:#637b8e;font-size:12px;font-weight:650;list-style-position:inside}.process-details[open] summary{margin-bottom:10px}.process-list{min-width:0}.quote-preview{display:flex;align-items:flex-start;gap:9px;margin-bottom:9px;border-left:3px solid #6b9ac2;background:#f0f6fb;border-radius:5px;padding:8px 10px;color:#4e6477;font-size:12px}.quote-preview-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:65px;overflow:hidden}.quote-preview button{border:0;background:none;color:#547999;cursor:pointer;font-size:12px}.message-send-state{color:#728398;font-size:11px}.message-send-state.failed{color:#b3453b}.retry-button{border:0;background:none;color:#a9473d;font-size:11px;cursor:pointer;text-decoration:underline}.message.optimistic .bubble{opacity:.8}.confirm-toggle{display:flex;align-items:center;gap:6px;font-size:12px;color:#526b7f;font-weight:600;cursor:pointer}.confirm-toggle input{accent-color:#184a75}.modal-backdrop{position:fixed;inset:0;background:#172b3d88;display:grid;place-items:center;padding:18px;z-index:10}.modal{width:min(480px,100%);background:#fff;border-radius:14px;padding:22px;box-shadow:0 22px 65px #14293d44}.modal h2{margin:0 0 7px;font-size:18px}.modal p{font-size:12px;color:#6b7c8d;line-height:1.5;margin-bottom:16px}.modal label{display:block;color:#485e72;font-size:12px;font-weight:700;margin:13px 0 5px}.modal select,.modal textarea{display:block;width:100%;border:1px solid #cbd8e2;border-radius:8px;padding:9px;color:#253545;background:#fff;font:inherit;font-size:13px}.modal textarea{min-height:110px;resize:vertical}.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:17px}.modal-error{color:#b3453b;font-size:12px;min-height:1.2em;margin-top:9px}
+    .mobile-back{display:none}
+    @media(max-width:760px){
+      html,body{width:100%;height:100%;min-width:0;overflow:hidden;overscroll-behavior:none}
+      .shell{position:fixed;left:0;right:0;top:var(--board-viewport-top,0px);bottom:0;display:block;width:100%;height:var(--board-viewport-height,100%);min-height:0;overflow:hidden;box-shadow:none}
+      .sidebar,.detail{width:100%;height:100%;min-width:0;min-height:0}
+      .sidebar{border:0}
+      .detail{display:none;overflow:hidden}
+      .shell.mobile-detail .sidebar{display:none}
+      .shell.mobile-detail .detail{display:flex}
+      .brand{padding:18px 18px 15px}
+      .brand h1{font-size:21px;margin:10px 0 4px}
+      .counts{margin-top:12px;flex-wrap:wrap;gap:8px 16px}
+      .listlabel{padding:19px 18px 8px}
+      .task-list{display:block;overflow-x:hidden;overflow-y:auto;padding:0 10px max(18px,env(safe-area-inset-bottom))}
+      .task{width:100%;margin:3px 0;padding:14px 13px}
+      .task-title{-webkit-line-clamp:2;font-size:14px}
+      .task-bottom{margin-top:9px}
+      .detail-head{gap:8px 10px;padding:12px 15px;min-height:0;align-items:flex-start}
+      .mobile-back{display:block;flex:none;border:0;border-radius:8px;background:#eef5fb;color:#184a75;padding:8px 10px;font-size:13px;font-weight:700;cursor:pointer}
+      .detail-title-wrap{min-width:0;padding-top:2px}
+      .detail-title{font-size:15px;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+      .detail-meta{min-width:0;flex-wrap:wrap;gap:3px 9px;font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+      .detail-meta span{min-width:0}
+      .open-app{display:none}.detail-actions{align-self:center}
+      .conversation{min-width:0;padding:15px 12px;overscroll-behavior:contain}
+      .conversation-inner{width:100%;min-width:0;gap:18px}
+      .message,.message.process{max-width:100%;min-width:0}
+      .message.user{max-width:95%}
+      .bubble{padding:11px 13px;font-size:14px;max-width:100%}
+      .process-entry{grid-template-columns:minmax(0,1fr);gap:2px}
+      .composer-area{flex:none;max-height:52dvh;overflow-y:auto;padding:10px 12px calc(10px + env(safe-area-inset-bottom))}
+      .settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-bottom:9px}
+      .settings label{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0}
+      .settings select{width:100%;min-width:0;max-width:none;font-size:16px}
+      .compose-box{gap:5px;padding:6px}
+      .compose-box textarea{min-width:0;min-height:45px;max-height:120px;padding:7px 6px;font-size:16px}
+      .send{padding:10px 11px}
+      .compose-note{display:none}
+    }
+    /* The conversation composer keeps the message first; controls stay available on demand. */
+    .composer-area{padding-top:12px;background:#fff;box-shadow:0 -8px 24px #18334e08}
+    .composer-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+    .relay-state{display:flex;align-items:center;gap:6px;margin:0;font-size:11px;white-space:nowrap}
+    .relay-state:before{content:"";width:7px;height:7px;flex:none;border-radius:50%;background:currentColor}
+    .settings-toggle{display:flex;align-items:center;gap:7px;min-width:0;max-width:65%;border:0;background:transparent;color:#5c7286;padding:4px 0 4px 8px;font-size:11px;font-weight:650;cursor:pointer}
+    .settings-toggle span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .settings-toggle .chevron{font-size:16px;line-height:1;transition:transform .15s ease}
+    .settings-toggle[aria-expanded="true"] .chevron{transform:rotate(180deg)}
+    .settings-toggle:hover{color:#184a75}
+    .settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px;margin:0 0 11px;padding:12px;border:1px solid #dce7ef;border-radius:10px;background:#f5f9fc}
+    .settings label{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0}
+    .settings select{width:100%;min-width:0;max-width:none;background:#fff}
+    .composer-preferences{display:flex;align-items:center;gap:18px;min-width:0;margin:0 0 9px;white-space:nowrap}
+    .composer-preferences .toggle-label,.composer-preferences .confirm-toggle{display:inline-flex;flex-direction:row;align-items:center;gap:7px;margin:0;white-space:nowrap;line-height:1.3;cursor:pointer}
+    .composer-preferences input{width:16px;height:16px;margin:0;flex:none;accent-color:#184a75}
+    .compose-box{display:flex;flex-direction:row;align-items:center;gap:9px;padding:8px;border-radius:14px;box-shadow:0 3px 14px #18334e0a}
+    .compose-box textarea{flex:1;width:auto;min-width:0;min-height:72px;max-height:320px;padding:8px 4px;font-size:14px;line-height:1.5;overflow-y:auto;overscroll-behavior-y:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch;scrollbar-width:thin}
+    .photo-picker{flex:none;border:0;background:#eef5fb;color:#315a7b;border-radius:8px;padding:9px 11px;font-size:12px}
+    .photo-picker:hover:not(:disabled){background:#e2eff9}
+    .compose-box .send{flex:none;min-width:70px;padding:9px 13px;border-radius:8px}
+    .compose-box .send.stop-mode{border:1px solid #d7aaa4;background:#fff4f2;color:#9c413a;padding:8px 12px}
+    .compose-box .send.stop-mode:hover:not(:disabled){background:#fde9e6}
+    .compose-note{margin-top:7px}
+    .settings-toggle:focus-visible,.photo-picker:focus-visible,.send:focus-visible,.settings select:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
+    @media(max-width:760px){
+      .composer-area{max-height:calc(var(--board-viewport-height,100dvh) * .7);padding:9px 12px calc(9px + env(safe-area-inset-bottom))}
+      .composer-toolbar{margin-bottom:7px}
+      .relay-state,.settings-toggle{font-size:11px}
+      .settings{gap:9px;margin-bottom:8px;padding:10px}
+      .settings label{gap:5px}
+      .settings select{font-size:16px;padding:8px}
+      .compose-box{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px;padding:8px}
+      .compose-box .photo-picker{grid-column:1;grid-row:2;justify-self:start}
+      .compose-box .send{grid-column:2;grid-row:2}
+      .compose-box textarea{grid-column:1 / -1;grid-row:1;width:100%;min-height:72px;max-height:min(320px,calc(var(--board-viewport-height,100dvh) * .38));padding:7px 3px;font-size:16px}
+      .compose-note{display:none}
+      .compose-box .send{min-width:64px;padding:9px 10px;font-size:12px}
+      .keyboard-open .composer-toolbar,.keyboard-open .composer-preferences{display:none}
+      .keyboard-open .composer-area{max-height:calc(var(--board-viewport-height,100dvh) * .65);padding-bottom:8px}
+      .keyboard-open .compose-box textarea{min-height:64px;max-height:min(240px,calc(var(--board-viewport-height,100dvh) * .45))}
+      .keyboard-open .question-panel{max-height:calc(var(--board-viewport-height,100dvh) * .45)}
+      .composer-preferences{gap:14px}
+      .composer-preferences .toggle-label,.composer-preferences .confirm-toggle{font-size:11px}
+    }
+    @media(prefers-reduced-motion:reduce){.settings-toggle .chevron{transition:none}}
+  .question-panel{border:1px solid #b4d0e5;background:#f3f8fc;border-radius:12px;padding:14px;margin-bottom:12px;max-height:45dvh;overflow:auto}.question-panel h3{font-size:14px;margin:0 0 10px;color:#254e70}.question-panel fieldset{border:0;padding:0;margin:12px 0;min-width:0}.question-panel legend{font-size:13px;line-height:1.6;font-weight:600;overflow-wrap:anywhere}.question-option{display:flex;gap:8px;align-items:flex-start;font-size:13px;padding:9px;border:1px solid #d4e1eb;border-radius:7px;margin:6px 0;background:#fff;cursor:pointer;overflow-wrap:anywhere}.question-option input{margin-top:3px;flex-shrink:0}.question-option small{display:block;color:#65798b;margin-top:3px}.question-panel textarea,.question-panel input[type=password]{box-sizing:border-box;width:100%;padding:9px;border:1px solid #bfcedb;border-radius:7px;font:inherit;font-size:13px;margin-top:6px;resize:vertical}.question-submit{background:#1d4f76;color:#fff;border:0;border-radius:8px;padding:9px 14px;cursor:pointer}.question-submit:disabled{opacity:.5;cursor:default}.question-notice{font-size:12px;line-height:1.6;color:#42617a;margin-top:8px;overflow-wrap:anywhere}
+</style>
+</head>
+<body><main class="shell" id="shell">
+  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="eyebrow"><span class="mark">C</span> LOCAL SESSION BOARD</div><h1>Codex 任务</h1><p class="hint">启动后收到新指令的任务会出现在这里。</p><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title">Codex 配额剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="counts"><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span><span id="connection" class="connection loading">看板服务连接中…</span></div><div class="board-actions"><button class="subtle-button" id="new-task" type="button">＋ 新建任务</button></div></div><div class="listlabel">最近任务</div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹ 任务</button><div class="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><div class="detail-meta"><span class="status" id="detail-status"></span><span id="detail-id"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><a class="open-app" id="open-app" href="#">在 Codex 中打开 ↗</a></div></header><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div></div>
+    <div class="composer-area" id="composer-area" hidden><div class="composer-inner">
+      <div class="composer-toolbar"><div class="relay-state" id="relay-state" role="status" title="仅表示看板能连接本机伴随进程；每次追问的结果见下方">伴随进程：检测中…</div><button class="settings-toggle" id="settings-toggle" type="button" aria-expanded="false" aria-controls="settings-panel" aria-label="调整模型和思考深度"><span id="settings-summary">任务默认设置</span><span class="chevron" aria-hidden="true">⌄</span></button></div>
+      <div class="followup-state" id="followup-state" role="status"></div>
+      <div class="approval" id="confirmation-review" hidden><div>请先查看上方 Codex 对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
+      <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div></div>
+      <section class="question-panel" id="question-panel" hidden aria-label="Codex 等待回答的问题"><h3>Codex 正在等待你的回答</h3><div id="question-forms"></div><div class="question-notice" id="question-notice" role="status"></div></section>
+      <div class="settings" id="settings-panel" hidden><label>模型 <select id="model-select" aria-label="追问模型"></select></label><label>思考深度 <select id="effort-select" aria-label="思考深度"></select></label></div>
+      <div class="composer-preferences"><label class="toggle-label"><input type="checkbox" id="final-only">只看最终回复</label><label class="confirm-toggle" title="每次新需求先由 Codex 复述，待确认后执行"><input type="checkbox" id="confirm-before"><span>先确认需求</span></label></div>
+      <div class="quote-preview" id="quote-preview" hidden><div class="quote-preview-text" id="quote-preview-text"></div><button type="button" id="clear-quote" aria-label="取消引用">取消引用</button></div>
+      <div class="pending-photos" id="pending-photos" hidden></div><div class="photo-error" id="photo-error" role="alert"></div>
+      <form class="compose-box" id="form"><input id="photo-input" type="file" accept="image/*" multiple hidden><button class="photo-picker" id="photo-picker" type="button" aria-label="从相册选择图片">＋ 图片</button><textarea id="prompt" maxlength="16000" rows="2" placeholder="任务完成后可在这里继续追问…" aria-label="追问内容"></textarea><button class="send" id="send" type="submit">发送</button></form>
+      <div class="compose-note">模型和思考深度默认沿用当前任务；展开右上角可调整本轮设置。Enter 发送，Shift + Enter 换行。</div>
+    </div></div></section>
+</main>
+<div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建 Codex 任务</h2><p>选择已有项目，并输入新任务的第一条消息。</p><label for="project-select">项目</label><select id="project-select"></select><label for="new-task-prompt">任务内容</label><textarea id="new-task-prompt" maxlength="16000" placeholder="描述你希望 Codex 完成的任务"></textarea><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">创建任务</button></div></div></div>
+<script src="/assets/vendor/marked.umd.js"></script>
+<script src="/assets/vendor/purify.min.js"></script>
+<script>
+  const boardBase=document.querySelector('meta[name="board-base-path"]')?.content||'';
+  const boardPath=path=>typeof path==='string'&&(/^\/(?:api\/|assets\/|tasks\/|\?|$)/).test(path)?boardBase+path:path;
+  const originalFetch=window.fetch.bind(window);
+  const fetch=(path,options)=>originalFetch(boardPath(path),options);
+  const $=id=>document.getElementById(id), list=$('list'), messages=$('messages'), conversation=$('conversation');
+  // Keep one scroll policy across renders and asynchronous image/layout changes.
+  function createConversationScroller(view, content){
+    let following=true,frame=0,writtenTop=null,anchor=null,touching=false;
+    let contentHeight=0,viewWidth=0,viewHeight=0;
+    const gap=()=>view.scrollHeight-view.clientHeight-view.scrollTop;
+    function capture(){
+      const top=view.getBoundingClientRect().top;
+      const node=[...content.children].find(node=>node.getBoundingClientRect().bottom>top);
+      return {key:node?.dataset.scrollKey,offset:node?node.getBoundingClientRect().top-top:0,top:view.scrollTop};
+    }
+    function write(top){
+      const target=Math.max(0,Math.min(top,view.scrollHeight-view.clientHeight));
+      // Rewriting an already-clamped bottom on iOS can move the visual viewport
+      // and feed another resize/scroll cycle. Leave a stable position untouched.
+      if(Math.abs(view.scrollTop-target)>1)view.scrollTop=target;
+      writtenTop=view.scrollTop;
+    }
+    function apply(){
+      if(touching)return;
+      if(following){write(view.scrollHeight);anchor=null}
+      else if(anchor){
+        const node=[...content.children].find(node=>node.dataset.scrollKey===anchor.key);
+        if(node)write(view.scrollTop+node.getBoundingClientRect().top-view.getBoundingClientRect().top-anchor.offset);
+        else write(anchor.top);
+      }
+    }
+    function schedule(){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{frame=0;apply()})}
+    function stopFollowing(){following=false;anchor=capture();writtenTop=null;cancelAnimationFrame(frame);frame=0}
+    view.addEventListener('scroll',()=>{
+      if(writtenTop!==null&&Math.abs(view.scrollTop-writtenTop)<1)return;
+      writtenTop=null;following=gap()<2;anchor=following?null:capture();
+    },{passive:true});
+    view.addEventListener('wheel',event=>{if(event.deltaY<0)stopFollowing()},{passive:true});
+    view.addEventListener('touchstart',()=>{touching=true;stopFollowing()},{passive:true});
+    const finishTouch=()=>{touching=false;anchor=capture()};
+    view.addEventListener('touchend',finishTouch,{passive:true});
+    view.addEventListener('touchcancel',finishTouch,{passive:true});
+    view.addEventListener('keydown',event=>{if(['ArrowUp','PageUp','Home'].includes(event.key))stopFollowing()});
+    content.addEventListener('load',schedule,true);content.addEventListener('error',schedule,true);
+    if(typeof ResizeObserver!=='undefined'){
+      const observer=new ResizeObserver(()=>{
+        const rect=content.getBoundingClientRect(),width=view.clientWidth,height=view.clientHeight;
+        const geometryChanged=width!==viewWidth||height!==viewHeight;
+        const grew=Math.abs(rect.height-contentHeight)>1;
+        contentHeight=rect.height;viewWidth=width;viewHeight=height;
+        // Browser chrome, keyboard and composer resize are not new messages.
+        // Writing scrollTop here can cause WKWebView to resize its viewport again.
+        if(geometryChanged){if(!following)anchor=capture();return}
+        if(grew)schedule();
+      });
+      observer.observe(view);observer.observe(content);
+    }
+    return {
+      reset(){cancelAnimationFrame(frame);frame=0;following=true;touching=false;anchor=null;writtenTop=null},
+      beforeRender(){if(!following)anchor=capture()},
+      afterRender(){apply();schedule()},
+      latest(){following=true;anchor=null;apply();schedule()}
+    };
+  }
+  const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map();
+  let selectionGeneration=0;
+  const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,listSignature='',followup=null,busy=false,pendingRead=false;
+  let serverMessages=[],quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[];
+  const finalOnlyKey='codex-session-board-final-only:';let finalOnly=false;
+  let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
+  let questionGroups=[],questionSignature="",questionConnected=false,questionLoading=false;const questionDrafts=new Map(),questionSends=new Map();
+  function pathSelection(){const path=location.pathname.slice(boardBase.length).match(/^\/tasks\/([^/]+)$/);const id=path?.[1]||new URLSearchParams(location.search).get('task');return idPattern.test(id||'')?id:null}
+  function empty(text){const div=document.createElement('div');div.className='detail-empty';div.textContent=text;return div}
+  const numberFormat=new Intl.NumberFormat('zh-CN');
+  function durationText(ms){if(!Number.isFinite(ms))return '';const seconds=Math.max(0,ms/1000);if(seconds<60)return (seconds<10?seconds.toFixed(1):Math.round(seconds))+'秒';const minutes=Math.floor(seconds/60);return minutes<60?minutes+'分'+Math.round(seconds%60)+'秒':Math.floor(minutes/60)+'小时'+minutes%60+'分'}
+  function usageText(task){if(!task||task.status!=='completed')return '';const bits=[];if(Number.isFinite(task.last_turn_tokens))bits.push(numberFormat.format(task.last_turn_tokens)+' Token');if(Number.isFinite(task.last_turn_duration_ms))bits.push(durationText(task.last_turn_duration_ms));return bits.length?'最近一轮 · '+bits.join(' · '):''}
+  function quotaWindowName(minutes){if(minutes%1440===0)return minutes/1440+' 天';if(minutes%60===0)return minutes/60+' 小时';return minutes+' 分钟'}
+  async function loadUsageLimits(){const container=$('quota-windows');try{const response=await fetch('/api/usage-limits',{cache:'no-store'});if(!response.ok)throw Error('usage limits');const data=await response.json();if(!data.windows?.length)throw Error('no quota windows');container.replaceChildren(...data.windows.map(window=>{const line=document.createElement('span');line.className='quota-window';const value=document.createElement('strong');value.textContent=numberFormat.format(Math.round(window.remainingPercent))+'%';line.append(quotaWindowName(window.windowDurationMins)+' ',value);if(Number.isFinite(window.resetsAt))line.title='重置时间：'+new Date(window.resetsAt*1000).toLocaleString('zh-CN');return line}))}catch(e){container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}))}}
+  async function loadModels(){try{const response=await fetch('/api/models',{cache:'no-store'});if(!response.ok)throw Error('model list');modelCatalog=(await response.json()).models||[];settingsSignature='';showTask()}catch(e){modelCatalog=[];settingsSignature='';showTask()}}
+  function renderSettings(task){
+    const modelName=chosenModel||task?.model||'任务模型',effortName=chosenEffort||task?.effort||'默认深度';
+    $('settings-summary').textContent=modelName+' · '+effortName;
+    const signature=[selected,task?.model,task?.effort,chosenModel,chosenEffort,modelCatalog.map(x=>x.id+':'+x.efforts.join(',')).join('|')].join('/');
+    if(signature===settingsSignature)return;settingsSignature=signature;
+    const model=$('model-select'),effort=$('effort-select');
+    model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+task.model:''),''),...modelCatalog.map(x=>new Option(x.name,x.id)));
+    model.value=chosenModel;
+    const selectedModel=modelCatalog.find(x=>x.id===(chosenModel||task?.model));
+    const currentLabel=chosenModel?'模型默认 · '+(selectedModel?.default_effort||'自动'):'沿用当前'+(task?.effort?' · '+task.effort:'');
+    effort.replaceChildren(new Option(currentLabel,''),...(selectedModel?.efforts||[]).map(x=>new Option(x,x)));
+    effort.value=chosenEffort;
+  }
+  $('model-select').addEventListener('change',event=>{chosenModel=event.target.value;chosenEffort=chosenModel?(modelCatalog.find(x=>x.id===chosenModel)?.default_effort||''):'';settingsSignature='';showTask()});
+  $('effort-select').addEventListener('change',event=>{chosenEffort=event.target.value;settingsSignature='';showTask()});
+  $('settings-toggle').addEventListener('click',()=>{const panel=$('settings-panel'),expanded=panel.hidden;panel.hidden=!expanded;$('settings-toggle').setAttribute('aria-expanded',String(expanded))});
+  function taskRow(task){const a=document.createElement('a');a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'');a.href=boardPath('/?task='+encodeURIComponent(task.session_id));a.setAttribute('aria-current',task.session_id===selected?'true':'false');const top=document.createElement('div');top.className='task-top';const title=document.createElement('div');title.className='task-title';title.textContent=(task.project_name||'本地任务')+'-'+(task.title||'未命名任务');const time=document.createElement('span');time.className='task-time';time.textContent=dateTime.format(new Date((task.last_activity_at||task.updated_at)*1000));top.append(title,time);const bottom=document.createElement('div');bottom.className='task-bottom';const dot=document.createElement('i');dot.className='dot '+(task.status==='running'?'running':task.unread?'unread':'');const status=document.createElement('span');status.textContent=task.status_pending?'状态待核对':task.status==='running'?'正在执行':'已完成';bottom.append(dot,status);if(task.unread){const badge=document.createElement('span');badge.className='unread-badge';badge.textContent='未读';bottom.append(badge)}const id=document.createElement('span');id.className='task-id';id.textContent='· '+task.session_id.slice(0,8);bottom.append(id);a.append(top,bottom);const usage=usageText(task);if(usage){const stats=document.createElement('div');stats.className='task-stats';stats.textContent=usage;a.append(stats)}a.addEventListener('click',event=>{if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();history.pushState({},'',a.href);select(task.session_id,true)});return a}
+  function renderList(){const signature=tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.status,x.status_pending,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms].join(':')).join('|')+'@'+selected;if(signature===listSignature)return;listSignature=signature;list.replaceChildren(...(tasks.length?tasks.map(task=>{const row=taskRow(task);row.querySelector('.task-id').textContent='· '+(task.provider==='trae'?'TRAE':'Codex')+' '+task.session_id.slice(0,8);return row}):[Object.assign(document.createElement('div'),{className:'sidebar-empty',textContent:'还没有新任务。在已接入的 Codex 或 TRAE 对话中发送指令后，这里会自动出现。'})]))}
+  function showTask(){
+    const task=tasks.find(x=>x.session_id===selected);
+    if(!selected){$('detail-head').hidden=true;$('composer-area').hidden=true;return}
+    $('detail-head').hidden=false;$('composer-area').hidden=false;
+    $('detail-title').textContent=(task?.project_name||'本地任务')+'-'+(task?.title||'正在读取任务…');
+    $('detail-id').textContent=selected.slice(0,8);
+    $('detail-status').textContent=task?.status_pending?'状态待核对':task?.status==='running'?'正在执行':'已完成';
+    $('detail-status').className='status '+(task?.status==='running'?'running':'');
+    $('detail-usage').textContent=usageText(task);
+    $('open-app').href='codex://threads/'+encodeURIComponent(selected);
+    renderComposer(task);
+  }
+  function renderComposer(task){
+    const trae=task?.provider==='trae';
+    document.querySelector('.brand h1').textContent='Codex / TRAE 任务';
+    $('open-app').hidden=trae;
+    $('detail-id').textContent=(trae?'TRAE':'Codex')+' · '+(task?.native_session_id||selected||'').slice(0,8);
+    if(trae){chosenModel='';chosenEffort=''}
+    const running=task?.status==='running'||['starting','running','needs_approval'].includes(followup?.status);
+    const waiting=['waiting_relay','waiting_session'].includes(followup?.status);
+    const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
+    $('prompt').disabled=active;
+    $('photo-picker').disabled=active;
+    const action=$('send');
+    action.dataset.mode=running?'interrupt':'send';
+    action.classList.toggle('stop-mode',running);
+    action.disabled=busy||interruptBusy||(!running&&active);
+    if(trae&&running)action.disabled=true;
+    action.textContent=interruptBusy?'正在终止…':busy?'发送中…':running?'终止任务':'发送';
+    $('prompt').placeholder=running?'任务正在执行，完成后可继续追问…':'输入消息，继续追问…';
+    const state=$('followup-state');
+    if(task?.status==='completed'&&!running&&interruptNotice.startsWith('已请求终止'))interruptNotice='';
+    const stopNotice=interruptNotice;
+    state.className='followup-state'+(followup?.status==='failed'||stopNotice.startsWith('终止失败')?' error':'');
+    state.textContent=stopNotice||(
+      waiting?(followup.notice||followup.error||'请求已登记，等待原会话空闲并连接后发送。'):followup?.status==='failed'?('上次追问失败：'+(followup.error||'未知错误')):followup?.status==='starting'?'正在连接 Codex…':followup?.status==='needs_approval'?'Codex 正在等待操作批准。':followup?.status==='running'?'追问正在执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'当前任务仍在执行；完成后才能从看板追问。现在可在 Codex App 中继续输入。':followup?.notice||'');
+    $('confirmation-review').hidden=!followup?.confirmation_pending;
+    $('approval').hidden=followup?.status!=='needs_approval';
+    $('approval-detail').textContent=followup?.approval?.detail||'Codex 请求批准下一步操作';
+    renderSettings(task);
+    $('model-select').disabled=active||!modelCatalog.length;
+    $('effort-select').disabled=active||!modelCatalog.length;
+    if(trae){
+      $('model-select').disabled=true;$('effort-select').disabled=true;
+      $('settings-panel').hidden=true;
+      $('settings-toggle').hidden=true;
+      $('relay-state').textContent='TRAE：通过原对话 Hook 接入';
+      $('relay-state').className='relay-state connected';
+      if(running)state.textContent='请在 TRAE 原对话中继续、批准操作或终止任务。';
+      else if(followup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 对话继续后领取。';
+      else state.textContent='沿用 TRAE 原对话的模型和思考深度；新请求在该对话继续时领取。';
+    }else $('settings-toggle').hidden=false;
+    const confirmation=confirmationBySession.get(selected);
+    $('confirm-before').checked=!!confirmation?.enabled;
+    $('confirm-before').disabled=!task||!!confirmation?.loading;
+    const preview=$('quote-preview');
+    preview.hidden=!quote;
+    $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':trae?'TRAE':'Codex')+'：'+quote.text):'';
+  }
+  function select(id,markAsRead=false){selectionGeneration++;conversationScroller.reset();messageNodes.clear();if(selected!==id)clearPendingPhotos();selected=id;finalOnly=!!id&&localStorage.getItem(finalOnlyKey+id)==='true';$('final-only').checked=finalOnly;pendingRead=markAsRead;interruptNotice='';$('settings-panel').hidden=true;$('settings-toggle').setAttribute('aria-expanded','false');$('shell').classList.toggle('mobile-detail',!!id);schedulePromptResize();shownRevision=-1;renderedCount=0;lastWasProcess=false;serverMessages=[];followup=null;quote=null;questionGroups=[];questionSignature="";renderQuestions();chosenModel='';chosenEffort='';settingsSignature='';listSignature='';renderList();if(id){messages.replaceChildren(empty('正在读取对话…'));showTask();refreshMessages();refreshFollowup();refreshQuestions();refreshConfirmation();}else{messages.replaceChildren(empty('请选择左侧任务'));showTask()}}
+  function renderMarkdown(element,source,inlineImages=[]){if(typeof marked==='undefined'||typeof DOMPurify==='undefined'){element.textContent=source;return}const html=marked.parse(source,{gfm:true,breaks:true});element.innerHTML=DOMPurify.sanitize(html,{USE_PROFILES:{html:true}});for(const link of element.querySelectorAll('a[href]')){if(/^https?:$/.test(link.protocol)){link.target='_blank';link.rel='noopener noreferrer'}}for(const checkbox of element.querySelectorAll('input[type="checkbox"]'))checkbox.disabled=true;for(const image of element.querySelectorAll('img')){const source=image.getAttribute('src');const decode=value=>{try{return decodeURIComponent(value)}catch{return value}};const mapped=inlineImages.find(ref=>decode(ref.source)===decode(source));image.setAttribute('src',boardPath(mapped?.url||source));image.loading='lazy'}}
+  function setQuote(item){quote={text:item.text||'',role:item.role,timestamp:item.timestamp||null,phase:item.phase||null};showTask();$('prompt').focus();$('prompt').scrollIntoView({block:'nearest'})}
+  function quoteButton(item){const button=document.createElement('button');button.className='quote-button';button.type='button';button.textContent='引用此条';button.title='点击后才将此消息加入追问';button.setAttribute('aria-label','点击引用此消息追问');button.addEventListener('click',()=>setQuote(item));return button}
+  function processEntry(item){const line=document.createElement('div');line.className='process-entry';const stamp=document.createElement('span');stamp.className='process-time';const d=new Date(item.timestamp);stamp.textContent=Number.isNaN(d.getTime())?'[--:--]':'['+dateTime.format(d)+']';const content=document.createElement('div');content.className='process-content';renderMarkdown(content,item.text,item.inline_images||[]);const action=document.createElement('div');action.append(quoteButton(item));content.append(action);line.append(stamp,content);return line}
+  function messageNode(item){const process=item.role==='assistant'&&item.phase!=='final_answer';const section=document.createElement('section');section.className='message '+item.role+(process?' process':'');const head=document.createElement('div');head.className='message-head';const label=document.createElement('strong');label.textContent=item.role==='user'?(item.confirmation_stage==='preview'?'使用者 · 待确认':'使用者'):process?'Codex · 过程记录':'Codex · 最终回复';head.append(label);if(item.quote){const badge=document.createElement('span');badge.className='message-context';badge.textContent='含引用';badge.title='用户主动选择的引用消息';head.append(badge)}if(item.timestamp&&!process){const d=new Date(item.timestamp);if(!Number.isNaN(d.getTime())){const when=document.createElement('span');when.textContent=dateTime.format(d);head.append(when)}}if(!process)head.append(quoteButton(item));const body=document.createElement('div');body.className='bubble markdown';if(process){const details=document.createElement('details');details.className='process-details';details.open=!finalOnly;const summary=document.createElement('summary');summary.textContent='过程记录 · 点击展开或收起';const entries=document.createElement('div');entries.className='process-list';entries.append(processEntry(item));details.append(summary,entries);body.append(details)}else{if(item.quote){const cited=document.createElement('div');cited.className='quote-preview';const quoted=document.createElement('div');quoted.className='quote-preview-text';quoted.textContent='引用 '+(item.quote.role==='user'?'使用者':'Codex')+'：'+item.quote.text;cited.append(quoted);body.append(cited)}const content=document.createElement('div');renderMarkdown(content,item.text,item.inline_images||[]);body.append(content)}if(item.images?.length){const attachments=document.createElement('div');attachments.className='attachments';for(const image of item.images){const link=document.createElement('a');link.className='attachment';link.href=boardPath(image.url);link.target='_blank';link.rel='noopener noreferrer';const preview=document.createElement('img');preview.src=boardPath(image.url);preview.alt=image.alt;preview.loading='lazy';const caption=document.createElement('span');caption.textContent=image.alt;link.append(preview,caption);attachments.append(link)}body.append(attachments)}section.append(head,body);return section}
+  function optimisticItems(id){if(!optimisticBySession.has(id))optimisticBySession.set(id,[]);return optimisticBySession.get(id)}
+  function optimisticNode(item){const section=document.createElement('section');section.className='message user optimistic';const head=document.createElement('div');head.className='message-head';const label=document.createElement('strong');label.textContent='使用者';const state=document.createElement('span');state.className='message-send-state'+(item.state==='failed'?' failed':'');state.textContent=item.state==='sending'?'发送中…':item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';head.append(label,state);if(item.state==='failed'){const retry=document.createElement('button');retry.className='retry-button';retry.type='button';retry.textContent='重试';retry.addEventListener('click',()=>sendFollowup(item));head.append(retry)}const bubble=document.createElement('div');bubble.className='bubble';if(item.quote){const cited=document.createElement('div');cited.className='quote-preview';const text=document.createElement('div');text.className='quote-preview-text';text.textContent='引用 '+(item.quote.role==='user'?'使用者':'Codex')+'：'+item.quote.text;cited.append(text);bubble.append(cited)}const content=document.createElement('div');content.textContent=item.text;bubble.append(content);if(item.photos?.length){const attachments=document.createElement('div');attachments.className='attachments';for(const photo of item.photos){const image=document.createElement('img');image.src=photo.url;image.alt=photo.file.name;const wrap=document.createElement('div');wrap.className='attachment';wrap.append(image);attachments.append(wrap)}bubble.append(attachments)}section.append(head,bubble);return section}
+  function renderConversation(){
+    if(!selected)return;
+    conversationScroller.beforeRender();messages.className='conversation-inner';
+    const groups=[];
+    for(const [index,item] of serverMessages.entries()){
+      const process=item.role==='assistant'&&item.phase!=='final_answer',last=groups.at(-1);
+      if(process&&last?.process)last.items.push(item);
+      else groups.push({key:'server-'+index,process,items:[item]});
+    }
+    for(const item of optimisticItems(selected))groups.push({key:'pending-'+item.requestId,optimistic:item});
+    const nodes=[],keep=new Set();
+    for(const group of groups){
+      keep.add(group.key);
+      const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>key==='file'?undefined:value));
+      let cached=messageNodes.get(group.key);
+      if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){nodes.push(cached.node);continue}
+      if(cached&&group.process&&cached.signatures.length<=signatures.length&&cached.signatures.every((sig,index)=>sig===signatures[index])){
+        const entries=cached.node.querySelector('.process-list');
+        for(const item of group.items.slice(cached.signatures.length))entries.append(processEntry(item));
+        cached.signatures=signatures;
+      }else{
+        const open=cached?.node.querySelector('.process-details')?.open;
+        const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0]);
+        if(tasks.find(task=>task.session_id===selected)?.provider==='trae'&&!group.optimistic){
+          const label=node.querySelector('.message-head strong');
+          if(label&&group.items[0].role==='assistant')label.textContent=group.process?'TRAE · 过程记录':'TRAE · 最终回复';
+        }
+        if(group.process){for(const item of group.items.slice(1))node.querySelector('.process-list').append(processEntry(item));if(open!==undefined)node.querySelector('.process-details').open=open}
+        node.dataset.scrollKey=group.key;cached={node,signatures};messageNodes.set(group.key,cached);
+      }
+      nodes.push(cached.node);
+    }
+    if(!nodes.length)nodes.push(empty('还没有可显示的文字消息。'));
+    // Retain existing nodes and loaded images; only insert/remove changed groups.
+    let cursor=messages.firstChild;
+    for(const node of nodes){if(node===cursor)cursor=cursor.nextSibling;else messages.insertBefore(node,cursor)}
+    while(cursor){const next=cursor.nextSibling;cursor.remove();cursor=next}
+    for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
+    conversationScroller.afterRender();
+  }
+  async function markRead(id){try{const response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(!response.ok)return;const task=tasks.find(x=>x.session_id===id);if(task){task.unread=false;renderList()}}catch(e){}}
+  async function refreshMessages(){const id=selected,generation=selectionGeneration;if(!id)return;try{const response=await fetch('/api/sessions/'+id+'/messages',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();if(selected!==id||generation!==selectionGeneration||data.revision<=shownRevision)return;shownRevision=data.revision;serverMessages=data.messages||[];const optimistic=optimisticItems(id);for(let index=optimistic.length-1;index>=0;index--){const item=optimistic[index];if(item.state==='failed')continue;const appears=serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):(item.photos?.length&&message.images?.length)));if(appears){for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);optimistic.splice(index,1)}}renderConversation();if(pendingRead&&tasks.find(x=>x.session_id===id)?.status==='completed'){pendingRead=false;markRead(id)}}catch(e){if(selected===id&&shownRevision<0&&!optimisticItems(id).length)messages.replaceChildren(empty('暂时无法读取对话。'))}}
+  function renderQuestions(){
+    $('question-panel').hidden=!questionGroups.length;
+    const signature=JSON.stringify([selected,questionGroups,questionConnected,questionGroups.map(g=>questionSends.get(selected+':'+g.id)?.state)]);
+    if(signature===questionSignature)return;questionSignature=signature;
+    const forms=$('question-forms');forms.replaceChildren();renderComposer(tasks.find(task=>task.session_id===selected));
+    for(const group of questionGroups){
+      const form=document.createElement('form'),sendKey=selected+':'+group.id,sending=questionSends.get(sendKey);form.dataset.questionId=group.id;
+      for(const question of group.questions){
+        const field=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=question.question;field.append(legend);
+        const draftKey=selected+':'+question.id,draft=questionDrafts.get(draftKey)||{option:'',custom:''};questionDrafts.set(draftKey,draft);
+        for(const [index,option] of question.options.entries()){
+          const value=typeof option==='string'?option:option.label,label=document.createElement('label');label.className='question-option';
+          const radio=document.createElement('input');radio.type='radio';radio.name=question.id;radio.value=value;radio.checked=draft.option===value&&!draft.custom;radio.disabled=!!sending||!questionConnected;
+          const text=document.createElement('span');text.textContent=value;if(typeof option==='object'&&option.description){const small=document.createElement('small');small.textContent=option.description;text.append(small)}
+          radio.addEventListener('change',()=>{draft.option=value;draft.custom='';custom.value=''});label.append(radio,text);field.append(label);
+        }
+        const custom=document.createElement(question.secret?'input':'textarea');if(question.secret)custom.type='password';else custom.rows=2;custom.placeholder='自定义回答';custom.setAttribute('aria-label','自定义回答：'+question.question);custom.maxLength=4000;custom.value=draft.custom;custom.disabled=!!sending||!questionConnected;
+        custom.addEventListener('input',()=>{draft.custom=custom.value;if(custom.value)for(const radio of field.querySelectorAll('input[type=radio]'))radio.checked=false});field.append(custom);form.append(field);
+      }
+      const submit=document.createElement('button');submit.type='submit';submit.className='question-submit';submit.disabled=!!sending||!questionConnected;submit.textContent=sending?.state==='sending'?'提交中…':sending?'已提交 · 等待 App 同步':'提交答案并继续';
+      const notice=document.createElement('div');notice.className='question-notice';notice.textContent=sending?.notice||'';form.append(submit,notice);
+      form.addEventListener('submit',async event=>{event.preventDefault();const id=selected;if(questionSends.has(sendKey))return;const answers={};for(const q of group.questions){const d=questionDrafts.get(id+':'+q.id);const answer=(d?.custom||d?.option||'').trim();if(!answer){notice.textContent='请回答每个问题，也可以填写自定义回答';return}answers[q.id]=answer}
+        const payload={question_id:group.id,turn_id:group.turn_id,answers,client_request_id:newRequestId()};questionSends.set(sendKey,{state:'sending'});questionSignature='';renderQuestions();
+        try{const response=await fetch('/api/sessions/'+id+'/questions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const data=await response.json();if(!response.ok){if(!data.uncertain)questionSends.delete(sendKey);else questionSends.set(sendKey,{state:'uncertain',notice:data.error});throw Error(data.error||'答案提交失败')}questionSends.set(sendKey,{state:'sent',notice:data.notice});if(selected===id){$('question-notice').textContent=data.notice;await refreshQuestions();await refreshMessages()}}
+        catch(error){if(questionSends.get(sendKey)?.state==='sending')questionSends.set(sendKey,{state:'uncertain',notice:'提交结果待核对，请先在 App 查看，避免重复提交'});if(selected===id){questionSignature='';renderQuestions();$('question-notice').textContent=error.message}}});forms.append(form);
+    }
+  }
+  async function refreshQuestions(){const id=selected;if(!id||questionLoading)return;questionLoading=true;try{const response=await fetch('/api/sessions/'+id+'/questions',{cache:'no-store'});if(!response.ok)throw Error('无法读取问题');const data=await response.json();if(selected!==id)return;questionConnected=!!data.connected;if(data.connected){questionGroups=data.pending||[];$('question-notice').textContent=''}renderQuestions();if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'}catch(e){if(selected===id&&questionGroups.length){questionConnected=false;renderQuestions();$('question-notice').textContent='问题连接暂不可用，已保留填写内容'}}finally{questionLoading=false}}
+  async function refreshFollowup(){const id=selected;if(!id)return;try{const response=await fetch('/api/sessions/'+id+'/followup',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();if(selected!==id)return;followup=data.followup;const optimistic=optimisticItems(id);const matched=optimistic.find(item=>item.requestId===followup?.client_request_id);if(matched&&matched.state==='sending'){matched.state=followup?.status==='failed'?'failed':'sent';renderConversation()}if(matched&&followup?.status==='failed')matched.error=followup.error||'提交失败';showTask()}catch(e){}}
+  async function refresh(){try{const response=await fetch('/api/sessions',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();tasks=data.sessions;$('total').textContent=tasks.length;$('running').textContent=tasks.filter(x=>x.status==='running').length;$('connection').textContent='看板服务已连接';$('connection').className='connection';const relay=$('relay-state');relay.textContent=data.relay_connected?'伴随进程：当前可连接':'伴随进程：当前未连接';relay.className='relay-state '+(data.relay_connected?'connected':'disconnected');if(!selected&&tasks.length&&matchMedia('(min-width:761px)').matches){const wanted=pathSelection();select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:tasks[0].session_id)}else{renderList();showTask();await Promise.all([refreshMessages(),refreshFollowup(),refreshQuestions()])}}catch(e){$('connection').textContent='看板服务连接中断';$('connection').className='connection error';$('relay-state').textContent='伴随进程：状态未知';$('relay-state').className='relay-state'}}
+  async function sendFollowup(item){if(busy||item.state==='sending')return;const id=item.sessionId;if(selected!==id)return;interruptNotice='';busy=true;item.state='sending';item.error='';renderConversation();showTask();try{if(!item.imageIds)item.imageIds=[];for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){const photo=item.photos[i];const uploaded=await fetch('/api/sessions/'+id+'/uploads',{method:'POST',headers:{'Content-Type':photo.type},body:photo.file});const result=await uploaded.json();if(!uploaded.ok)throw Error(result.error||'图片上传失败');item.imageIds.push(result.image_id)}const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};if(item.quote)body.quote=item.quote;if(item.model)body.model=item.model;if(item.effort)body.effort=item.effort;const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw Error(data.error||'提交失败');if(data.delivery_uncertain)throw Error('上次请求可能已送达，未再次发送。请核查任务消息后决定是否重新发起。');item.state='sent';followup=data.followup||{status:'starting',client_request_id:item.requestId};chosenModel='';chosenEffort='';settingsSignature='';await refreshFollowup()}catch(e){item.state='failed';item.error=e.message||'网络状态不确定';followup={status:'failed',error:item.error}}finally{busy=false;if(selected===id){renderConversation();showTask()}}}
+  function newRequestId(){const bytes=new Uint8Array(16);if(globalThis.crypto?.getRandomValues)crypto.getRandomValues(bytes);else for(let i=0;i<bytes.length;i++)bytes[i]=Math.floor(Math.random()*256);return 'req_'+Date.now().toString(36)+'_'+Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')}
+  function renderPendingPhotos(){const container=$('pending-photos');container.hidden=!pendingPhotos.length;container.replaceChildren(...pendingPhotos.map((photo,index)=>{const tile=document.createElement('div');tile.className='pending-photo';const image=document.createElement('img');image.src=photo.url;image.alt=photo.file.name;const remove=document.createElement('button');remove.type='button';remove.textContent='×';remove.setAttribute('aria-label','移除图片 '+(index+1));remove.addEventListener('click',()=>{URL.revokeObjectURL(photo.url);pendingPhotos.splice(index,1);renderPendingPhotos()});tile.append(image,remove);return tile}))}
+  function clearPendingPhotos(){for(const photo of pendingPhotos)URL.revokeObjectURL(photo.url);pendingPhotos=[];$('photo-input').value='';renderPendingPhotos();$('photo-error').textContent=''}
+  $('photo-picker').addEventListener('click',()=>$('photo-input').click());
+  $('photo-input').addEventListener('change',event=>{const files=[...event.target.files];$('photo-error').textContent='';for(const file of files){if(pendingPhotos.length>=4){$('photo-error').textContent='每次最多选择 4 张图片';break}const type=file.type||(/\.heic$/i.test(file.name)?'image/heic':/\.heif$/i.test(file.name)?'image/heif':'');if(!['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(type)){$('photo-error').textContent='请选 JPEG、PNG、WebP、GIF 或 HEIC 图片';continue}if(file.size>8*1024*1024){$('photo-error').textContent='单张图片不能超过 8 MB';continue}pendingPhotos.push({file,type,url:URL.createObjectURL(file)})}event.target.value='';renderPendingPhotos()});
+  $('form').addEventListener('submit',event=>{event.preventDefault();if($('send').dataset.mode==='interrupt'){interruptCurrent();return}const id=selected,prompt=$('prompt').value.trim();if(!id||(!prompt&&!pendingPhotos.length)||busy)return;const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:chosenModel,effort:chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length};optimisticItems(id).push(item);pendingPhotos=[];$('photo-input').value='';renderPendingPhotos();$('prompt').value='';schedulePromptResize();quote=null;renderConversation();conversationScroller.latest();showTask();sendFollowup(item)});
+  let promptMeasureSignature='';
+  function resizePrompt(){
+    const input=$('prompt'),scrollTop=input.scrollTop,atBottom=input.scrollHeight-input.clientHeight-scrollTop<4;
+    const style=getComputedStyle(input),minHeight=parseFloat(style.minHeight)||72,maxHeight=parseFloat(style.maxHeight)||320;
+    const signature=JSON.stringify([input.value,input.clientWidth,minHeight,maxHeight,style.font,style.lineHeight]);
+    if(signature===promptMeasureSignature)return;
+    promptMeasureSignature=signature;
+    input.style.height='auto';
+    const borders=(parseFloat(style.borderTopWidth)||0)+(parseFloat(style.borderBottomWidth)||0);
+    input.style.height=Math.min(maxHeight,Math.max(minHeight,input.scrollHeight+borders))+'px';
+    input.scrollTop=atBottom?input.scrollHeight:scrollTop;
+  }
+  // Keyboard geometry is independent of 100dvh on iOS/WKWebView.
+  function mobileViewportGeometry(viewHeight,layoutHeight,baselineHeight,focused,scale,offsetTop){
+    if(Math.abs(scale-1)>.05||!Number.isFinite(viewHeight)||viewHeight<=0)return null;
+    return {height:Math.round(viewHeight),top:Math.max(0,offsetTop||0),keyboard:focused&&Math.max(layoutHeight,baselineHeight)-viewHeight>100};
+  }
+  let mobileBaselineHeight=0,promptResizeFrame=0;
+  function textEntryFocused(){return !!document.activeElement?.matches('textarea,input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=file])')}
+  function updateViewportPixels(root,name,value){
+    const current=parseFloat(root.style.getPropertyValue(name));
+    if(!Number.isFinite(current)||Math.abs(current-value)>1)root.style.setProperty(name,Math.round(value)+'px');
+  }
+  function syncMobileViewport(){
+    const root=document.documentElement,shell=$('shell'),viewport=window.visualViewport;
+    if(!matchMedia('(max-width:760px)').matches){root.style.removeProperty('--board-viewport-height');root.style.removeProperty('--board-viewport-top');shell.classList.remove('keyboard-open');mobileBaselineHeight=0;resizePrompt();return}
+    const focused=textEntryFocused();
+    const layoutHeight=Math.max(innerHeight,root.clientHeight),viewHeight=viewport?.height||innerHeight;
+    if(!focused)mobileBaselineHeight=layoutHeight;
+    else mobileBaselineHeight=Math.max(mobileBaselineHeight,layoutHeight);
+    const geometry=mobileViewportGeometry(viewHeight,layoutHeight,mobileBaselineHeight,focused,viewport?.scale||1,viewport?.offsetTop||0);
+    if(!geometry)return;
+    // Let the fixed CSS container follow host bounds while reading. Only the
+    // on-screen keyboard requires a visual-viewport override in WKWebView.
+    if(geometry.keyboard){
+      updateViewportPixels(root,'--board-viewport-height',geometry.height);
+      updateViewportPixels(root,'--board-viewport-top',geometry.top);
+    }else{
+      root.style.removeProperty('--board-viewport-height');
+      root.style.removeProperty('--board-viewport-top');
+    }
+    shell.classList.toggle('keyboard-open',geometry.keyboard);
+    resizePrompt();
+  }
+  function schedulePromptResize(){cancelAnimationFrame(promptResizeFrame);promptResizeFrame=requestAnimationFrame(syncMobileViewport)}
+  $('prompt').addEventListener('input',schedulePromptResize);
+  addEventListener('resize',schedulePromptResize);
+  window.visualViewport?.addEventListener('resize',schedulePromptResize);
+  // Page/address-bar scrolling must not remeasure the composer or reposition
+  // the fixed shell. Only a focused input needs keyboard pan compensation.
+  window.visualViewport?.addEventListener('scroll',()=>{if(textEntryFocused())schedulePromptResize()});
+  document.addEventListener('focusin',schedulePromptResize);
+  document.addEventListener('focusout',schedulePromptResize);
+  addEventListener('orientationchange',schedulePromptResize);
+  $('prompt').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$('form').requestSubmit()}});
+  async function decide(decision){const id=selected;try{const response=await fetch('/api/sessions/'+id+'/approval',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision})});const data=await response.json();if(!response.ok)throw Error(data.error||'操作失败');await refreshFollowup()}catch(e){followup={status:'failed',error:e.message};showTask()}}
+  $('final-only').addEventListener('change',event=>{if(!selected)return;finalOnly=event.target.checked;localStorage.setItem(finalOnlyKey+selected,String(finalOnly));for(const detail of messages.querySelectorAll('.process-details'))detail.open=!finalOnly});
+  $('clear-quote').addEventListener('click',()=>{quote=null;showTask()});
+  async function refreshConfirmation(){const id=selected;if(!id)return;try{const response=await fetch('/api/sessions/'+id+'/confirmation',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();if(selected!==id)return;confirmationBySession.set(id,{enabled:!!data.enabled});showTask()}catch(e){if(selected===id){confirmationBySession.set(id,{enabled:false,error:e.message});showTask()}}}
+  $('confirm-before').addEventListener('change',async event=>{const id=selected,enabled=event.target.checked;if(!id)return;confirmationBySession.set(id,{enabled,loading:true});showTask();try{const response=await fetch('/api/sessions/'+id+'/confirmation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});const data=await response.json();if(!response.ok)throw Error(data.error||'保存失败');confirmationBySession.set(id,{enabled:!!data.enabled})}catch(e){confirmationBySession.set(id,{enabled:!enabled});followup={...followup,notice:'确认开关保存失败：'+e.message}}finally{if(selected===id)showTask()}});
+  async function resolveConfirmation(decision){const id=selected;if(!id)return false;const buttons=[$('confirm-execute'),$('edit-requirement'),$('cancel-execute')];buttons.forEach(button=>button.disabled=true);try{const response=await fetch('/api/sessions/'+id+'/confirmation/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision})});const data=await response.json();if(!response.ok)throw Error(data.error||'操作失败');await refreshFollowup();await refreshMessages();return true}catch(e){followup={...followup,notice:'需求确认失败：'+e.message};showTask();return false}finally{buttons.forEach(button=>button.disabled=false)}};
+  $('confirm-execute').addEventListener('click',()=>resolveConfirmation('confirm'));$('cancel-execute').addEventListener('click',()=>resolveConfirmation('cancel'));$('edit-requirement').addEventListener('click',async()=>{const text=followup?.original_prompt||optimisticItems(selected).at(-1)?.text||'';if(await resolveConfirmation('cancel')){$('prompt').value=text;schedulePromptResize();$('prompt').focus()}});
+  async function interruptCurrent(){const id=selected,turnId=tasks.find(x=>x.session_id===id)?.turn_id;if(!id||interruptBusy||busy)return;if(!turnId){interruptNotice='请刷新看板，获取当前运行轮次后再终止。';showTask();return}interruptBusy=true;interruptNotice='';showTask();try{const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({turn_id:turnId})});const data=await response.json();if(!response.ok)throw Error(data.error||'终止失败');if(selected===id)interruptNotice=data.notice||'已请求终止，等待任务停止。';await refresh()}catch(e){if(selected===id)interruptNotice='终止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}}
+  $('new-task').addEventListener('click',async()=>{const modal=$('new-task-modal'),projectSelect=$('project-select');modal.hidden=false;$('new-task-error').textContent='';projectSelect.replaceChildren(new Option('正在读取项目…',''));$('new-task-prompt').value='';$('new-task-prompt').focus();try{const response=await fetch('/api/projects',{cache:'no-store'});const data=await response.json();if(!response.ok)throw Error(data.error||'读取项目失败');const projects=data.projects||[];projectSelect.replaceChildren(...(projects.length?projects.map(project=>new Option(project.name||project.rootPath||project.projectId,project.projectId)):[new Option('没有可用项目','')]));$('create-new-task').disabled=!projects.length}catch(e){projectSelect.replaceChildren(new Option('无法读取项目',''));$('create-new-task').disabled=true;$('new-task-error').textContent=e.message}});
+  $('cancel-new-task').addEventListener('click',()=>{$('new-task-modal').hidden=true});$('new-task-modal').addEventListener('click',event=>{if(event.target===$('new-task-modal'))$('new-task-modal').hidden=true});
+  $('create-new-task').addEventListener('click',async()=>{const projectId=$('project-select').value,prompt=$('new-task-prompt').value.trim();if(!projectId||!prompt){$('new-task-error').textContent='请选择项目并填写任务内容';return}const button=$('create-new-task');button.disabled=true;button.textContent='创建中…';$('new-task-error').textContent='';try{const response=await fetch('/api/threads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId,prompt})});const data=await response.json();if(!response.ok)throw Error(data.error||'创建失败');$('new-task-modal').hidden=true;await refresh();if(data.threadId&&idPattern.test(data.threadId)){history.pushState({},'',boardPath('/?task='+encodeURIComponent(data.threadId)));select(data.threadId,true);refresh()}else if(data.clientThreadId){$('new-task-error').textContent='任务正在创建，稍后会出现在列表中。'}}catch(e){$('new-task-error').textContent=e.message}finally{button.disabled=false;button.textContent='创建任务'}});
+  $('approve').addEventListener('click',()=>decide('accept'));$('decline').addEventListener('click',()=>decide('decline'));$('mobile-back').addEventListener('click',()=>{history.pushState({},'',boardPath('/'));select(null)});addEventListener('popstate',()=>{select(pathSelection(),true);refresh()});select(pathSelection(),!!pathSelection());refresh();loadModels();loadUsageLimits();setInterval(refresh,2000);setInterval(loadModels,300000);setInterval(loadUsageLimits,60000);
+</script></body></html>

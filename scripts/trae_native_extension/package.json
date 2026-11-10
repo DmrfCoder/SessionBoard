@@ -1,0 +1,20 @@
+{
+  "name": "session-board-original-session",
+  "displayName": "Session Board Original Session Channel",
+  "description": "Authenticated original-session channel for the independent Session Board",
+  "publisher": "session-board-local",
+  "version": "0.1.1",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "main": "./extension.cjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "license": "UNLICENSED"
+}

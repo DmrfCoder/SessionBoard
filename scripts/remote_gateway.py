@@ -1,0 +1,164 @@
+"""Private-network HTTP gateway for a loopback Codex board over SSH -R.
+
+Run on a trusted relay host. The board itself and its hook token stay on Mac.
+"""
+
+import hashlib
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+
+LISTEN_HOST = os.environ.get("BOARD_GATEWAY_HOST", "10.37.0.157")
+LISTEN_PORT = int(os.environ.get("BOARD_GATEWAY_PORT", "50543"))
+UPSTREAM_HOST = "127.0.0.1"
+UPSTREAM_PORT = int(os.environ.get("BOARD_TUNNEL_PORT", "50542"))
+BOARD_ORIGIN = os.environ.get("BOARD_LOCAL_ORIGIN", "http://127.0.0.1:50544")
+PUBLIC_ORIGIN = f"http://{LISTEN_HOST}:{LISTEN_PORT}"
+PUBLIC_ORIGINS = set(os.environ.get("BOARD_PUBLIC_ORIGINS", PUBLIC_ORIGIN).split(","))
+PUBLIC_HOSTS = {urlsplit(origin).netloc for origin in PUBLIC_ORIGINS}
+BASE_PATH = os.environ.get("BOARD_BASE_PATH", "").rstrip("/")
+if BASE_PATH and not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", BASE_PATH):
+    raise ValueError("Invalid board base path")
+TOKEN_HASH = Path(os.environ["BOARD_TOKEN_HASH_FILE"]).read_text().strip()
+PERSONAL_LINK = re.compile(r"^/([A-Za-z0-9_-]{16})/?$")
+TASK_WRITE = re.compile(r"^/api/sessions/[0-9a-f-]{36}/(?:followup|questions|approval|read|interrupt|confirmation(?:/resolve)?)$")
+IMAGE_UPLOAD = re.compile(r"^/api/sessions/[0-9a-f-]{36}/uploads$")
+
+
+class Gateway(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # URLs can carry task identifiers; avoid writing request lines to logs.
+        return
+
+    def reply(self, status, body=b"", headers=()):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def valid_token(self, token):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{16}", token):
+            return False
+        actual = hashlib.sha256(token.encode("ascii")).hexdigest()
+        return hmac.compare_digest(actual, TOKEN_HASH)
+
+    def authenticated(self):
+        try:
+            cookies = SimpleCookie()
+            cookies.load(self.headers.get("Cookie", ""))
+            return self.valid_token(cookies["board_access"].value)
+        except (KeyError, ValueError):
+            return False
+
+    def do_GET(self):
+        self.proxy()
+
+    def do_HEAD(self):
+        self.proxy()
+
+    def do_POST(self):
+        self.proxy()
+
+    def do_PUT(self):
+        self.proxy()
+
+    def proxy(self):
+        if self.headers.get("Host") not in PUBLIC_HOSTS:
+            self.reply(403)
+            return
+        parsed = urlsplit(self.path)
+        if BASE_PATH and not parsed.path.startswith(BASE_PATH + "/"):
+            self.reply(404)
+            return
+        path = parsed.path[len(BASE_PATH):]
+        upstream_path = path + ("?" + parsed.query if parsed.query else "")
+        if match := PERSONAL_LINK.fullmatch(path):
+            token = match.group(1)
+            if self.command != "GET" or not self.valid_token(token):
+                self.reply(403)
+                return
+            # Feishu/browser messages initiate a cross-site top-level GET.
+            # Strict suppresses this freshly set cookie on the 303 redirect,
+            # making a valid personal link land on a 403 page. Lax admits that
+            # navigation; writes still require an exact approved Origin below.
+            cookie = f"board_access={token}; Path={BASE_PATH or '/'}; HttpOnly; SameSite=Lax"
+            self.reply(303, headers=(("Location", BASE_PATH + "/" + ("?" + parsed.query if parsed.query else "")), ("Set-Cookie", cookie)))
+            return
+        if not self.authenticated():
+            self.reply(403, b"Open your personal board URL", (("Content-Type", "text/plain; charset=utf-8"),))
+            return
+        if path == "/api/hook":
+            self.reply(404)
+            return
+        uploading = False
+        if self.command in {"POST", "PUT"}:
+            uploading = self.command == "POST" and bool(IMAGE_UPLOAD.fullmatch(path))
+            allowed = bool(TASK_WRITE.fullmatch(path) or (self.command == "POST" and path == "/api/threads") or uploading)
+            if not allowed or self.headers.get("Origin") not in PUBLIC_ORIGINS:
+                self.reply(403)
+                return
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
+            if content_type not in ({"image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"} if uploading else {"application/json"}):
+                self.reply(415)
+                return
+        elif self.command not in {"GET", "HEAD"}:
+            self.reply(405)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > (8 * 1024 * 1024 if uploading else 65536):
+                self.reply(413)
+                return
+            body = self.rfile.read(length) if length else None
+            connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=25)
+            headers = {"Host": urlsplit(BOARD_ORIGIN).netloc, "Accept": self.headers.get("Accept", "*/*")}
+            if self.command in {"POST", "PUT"}:
+                headers.update({"Origin": BOARD_ORIGIN, "Content-Type": content_type})
+            connection.request(self.command, upstream_path, body=body, headers=headers)
+            response = connection.getresponse()
+            content = response.read()
+            if BASE_PATH and response.getheader("Content-Type", "").startswith("text/html"):
+                content = content.replace(b"<head>", ("<head><meta name=\"board-base-path\" content=\"" + BASE_PATH + "\">").encode(), 1)
+                content = content.replace(b'src="/assets/', ('src="' + BASE_PATH + '/assets/').encode())
+            response_headers = []
+            for name in ("Content-Type", "Location"):
+                value = response.getheader(name)
+                if value:
+                    if name == "Location" and value.startswith("/") and not value.startswith("//"):
+                        value = BASE_PATH + value
+                    response_headers.append((name, value))
+            self.reply(response.status, content, response_headers)
+            connection.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            self.reply(502, b"Mac board is unavailable", (("Content-Type", "text/plain; charset=utf-8"),))
+
+
+def main():
+    if not re.fullmatch(r"[0-9a-f]{64}", TOKEN_HASH):
+        raise ValueError("Invalid token hash")
+    with Gateway((LISTEN_HOST, LISTEN_PORT), Handler) as server:
+        server.serve_forever(poll_interval=0.5)
+
+
+if __name__ == "__main__":
+    main()

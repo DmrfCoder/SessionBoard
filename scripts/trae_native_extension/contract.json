@@ -1,0 +1,23 @@
+{
+  "files": {
+    "index.mjs": "09e25c60a5e66d2cabd2cf95d0bda9a5bd5fa8ed4e70d7d751ada3ebef243f99",
+    "6170.9a5e19ed.mjs": "c1ea7754d3c721252ef3411f0eb98fad6fee8e9a35668d135a46aca895a889b1",
+    "7841.72bf3ef2.mjs": "6d540b3e48cfeb152c96e5f801683bdda583358dd0583bc3221309d849178254"
+  },
+  "sendCommand": "workbench.action.chat.icube.send.internal",
+  "selectionCommand": "icube.chat.localThread.readSelection",
+  "idleCommand": "icube.chat.getWindowTaskState",
+  "review": {
+    "app_version": "3.4.17",
+    "reviewed_on": "2026-11-10",
+    "method": "read-only inspection of installed native implementation",
+    "confirmed": [
+      "send.internal uses V2 when the host enables V2",
+      "explicit sessionId selects the original session without creating one",
+      "native per-session pending reservation and busy checks precede sendMessage",
+      "omitted agentName/agentId/modelName preserves the original selection",
+      "selection read returns threadId/connectionId/agentId/models including thinking",
+      "native send returns original sessionId plus requestMessageId and responseMessageId"
+    ]
+  }
+}

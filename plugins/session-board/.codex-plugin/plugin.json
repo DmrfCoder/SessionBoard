@@ -1,0 +1,14 @@
+{
+  "name": "session-board",
+  "version": "1.0.0",
+  "description": "独立会话看板：会话展示、原会话操作和远程访问。",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "独立会话看板",
+    "shortDescription": "独立会话看板：会话展示、原会话操作和远程访问。",
+    "longDescription": "独立会话看板：会话展示、原会话操作和远程访问。",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": []
+  }
+}

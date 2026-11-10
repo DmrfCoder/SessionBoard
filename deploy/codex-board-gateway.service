@@ -1,0 +1,20 @@
+[Unit]
+Description=Codex session board private-network HTTP gateway
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=BOARD_GATEWAY_HOST=10.37.0.157
+Environment=BOARD_GATEWAY_PORT=50543
+Environment=BOARD_TUNNEL_PORT=50542
+Environment=BOARD_TOKEN_HASH_FILE=/home/xuefanggang/.config/codex-session-board/access.sha256
+ExecStart=/usr/bin/python3 /home/xuefanggang/.local/share/codex-session-board/remote_gateway.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target

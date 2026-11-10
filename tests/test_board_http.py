@@ -1,0 +1,99 @@
+"""Run the standalone HTTP surface without opening a real host or sending messages."""
+import base64
+import http.client
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import server
+
+SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
+PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=')
+
+
+class BoardHTTPTest(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.folder=Path(self.temp.name)
+        values={'DATA_DIR':self.folder,'READ_MARKERS_FILE':self.folder/'read-markers.json',
+            'FOLLOWUP_REQUESTS_FILE':self.folder/'followup-requests.json','CREATED_THREADS_FILE':self.folder/'created-threads.json',
+            'UPLOADS_DIR':self.folder/'uploads'}
+        for name,value in values.items():
+            item=patch.object(server,name,value);item.start();self.addCleanup(item.stop)
+        for item in [patch.object(server.session_hosts,'observed_sessions',return_value=[]),
+                     patch.object(server.session_hosts,'owner',return_value={'provider':'codex'}),
+                     patch.object(server.session_hosts,'status',return_value={}),
+                     patch.object(server,'observation_boundary',return_value=1),
+                     patch.object(server,'relay_health',return_value={'connected':False}),
+                     patch.object(server,'relay_connected',return_value=False),
+                     patch.object(server,'read_enabled',return_value=False)]:
+            item.start();self.addCleanup(item.stop)
+        self.board=server.Board(('127.0.0.1',0),server.Handler)
+        self.port=self.board.server_address[1]
+        item=patch.object(server,'PORT',self.port);item.start();self.addCleanup(item.stop)
+        self.board.sessions[SID]={'session_id':SID,'title':'测试会话','status':'completed','updated_at':1,
+                                  'last_activity_at':1,'created_by_board':True,'app_unread':True}
+        self.board.available_models=Mock(return_value=[{'id':'test-model','efforts':['high'],'default_effort':'high'}])
+        self.board.available_usage_limits=Mock(return_value={'windows':[{'remainingPercent':50}]})
+        self.board.questions=Mock()
+        self.board.questions.get.return_value={'connected':True,'pending':[]}
+        self.board.questions.answer.return_value={'ok':True}
+        self.thread=threading.Thread(target=self.board.serve_forever,daemon=True);self.thread.start()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.board.shutdown();self.board.server_close();self.thread.join(timeout=2)
+
+    def call(self,path,method='GET',payload=None,content_type='application/json'):
+        conn=http.client.HTTPConnection('127.0.0.1',self.port,timeout=3)
+        data=json.dumps(payload).encode() if payload is not None and content_type=='application/json' else payload
+        headers={'Origin':f'http://127.0.0.1:{self.port}'}
+        if data is not None:headers['Content-Type']=content_type
+        conn.request(method,path,body=data,headers=headers)
+        response=conn.getresponse();raw=response.read();conn.close()
+        return response.status,raw
+
+    def test_read_surfaces_and_removed_business_routes(self):
+        for path in ['/','/assets/vendor/marked.umd.js','/health','/api/sessions','/api/models',
+                     '/api/usage-limits',f'/api/sessions/{SID}/questions']:
+            status,body=self.call(path);self.assertEqual(status,200,path)
+        status,body=self.call('/health');self.assertEqual(json.loads(body)['service'],'session-board')
+        status,body=self.call('/api/sessions');self.assertEqual(json.loads(body)['sessions'][0]['title'],'测试会话')
+        for path in ['/internal/topic-context','/api/workflow-transfer',f'/api/sessions/{SID}/delivery']:
+            self.assertEqual(self.call(path,'POST',{})[0],404,path)
+
+    def test_runtime_health_does_not_probe_external_host_connections(self):
+        with patch.object(server,'relay_health',return_value={}) as relay, patch.object(server.session_hosts,'status',return_value={}) as hosts:
+            status,body=self.call('/health?scope=runtime')
+            self.assertEqual(status,200)
+            value=json.loads(body)
+            self.assertEqual(set(value),{'service','pid','runtime','booted_at','observed_since'})
+            self.assertEqual(value['service'],'session-board')
+            relay.assert_not_called();hosts.assert_not_called()
+            self.call('/health')
+            relay.assert_called_once();hosts.assert_called_once()
+
+    def test_image_followup_questions_read_markers_and_new_task(self):
+        status,body=self.call(f'/api/sessions/{SID}/uploads','POST',PNG,'image/png')
+        self.assertEqual(status,201);image_id=json.loads(body)['image_id']
+        self.assertEqual(self.call(f'/api/sessions/{SID}/uploads/{image_id}'),(200,PNG))
+        with patch.object(server,'AppNativeBridge') as bridge:
+            status,body=self.call(f'/api/sessions/{SID}/followup','POST',
+                {'prompt':'查看图片','image_ids':[image_id],'client_request_id':'http-photo-request'})
+            self.assertEqual(status,202);bridge.return_value.start.assert_called_once()
+        self.assertTrue((self.folder/'followup-requests.json').is_file())
+        self.assertEqual(self.call(f'/api/sessions/{SID}/questions','POST',{'answers':{}})[0],200)
+        self.assertEqual(self.call(f'/api/sessions/{SID}/read','POST',{})[0],200)
+        self.assertIn(SID,json.loads((self.folder/'read-markers.json').read_text()))
+        result={'project':{'name':'项目','roots':[{'path':str(self.folder)}]}}
+        with patch.object(server,'query_app_server',side_effect=[[result],[{'thread':{'id':'01a13323-1f19-7ec2-af68-1fe2ce0cd6af'}}]]),patch.object(server,'AppServerBridge') as bridge:
+            status,body=self.call('/api/threads','POST',{'projectId':SID,'prompt':'新任务'})
+            self.assertEqual(status,201);bridge.return_value.start.assert_called_once()
+        self.assertEqual(json.loads(body)['threadId'],'01a13323-1f19-7ec2-af68-1fe2ce0cd6af')
+
+
+if __name__=='__main__':unittest.main()

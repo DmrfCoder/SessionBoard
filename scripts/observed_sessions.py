@@ -1,0 +1,102 @@
+"""Persist only this board's observed conversation display metadata."""
+from contextlib import contextmanager
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+
+SESSION_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+TEXT_FIELDS = {'title': 1000, 'cwd': 4096, 'project_name': 500, 'native_session_id': 100,
+               'turn_id': 150, 'last_event': 150, 'model': 150, 'effort': 80}
+NUMBER_FIELDS = {'created_at', 'updated_at', 'last_activity_at', 'last_turn_tokens',
+                 'last_turn_duration_ms', 'total_tokens'}
+BOOL_FIELDS = {'created_by_board', 'app_unread', 'status_pending'}
+
+
+def metadata(row, *, restoring=False):
+    """Discard transcripts, instructions, deliverables and in-memory adapters."""
+    if not isinstance(row, dict) or not isinstance(row.get('session_id'), str) or not SESSION_RE.fullmatch(row['session_id']):
+        raise ValueError('invalid observed session identity')
+    result = {'session_id': row['session_id'], 'provider': 'trae' if row.get('provider') == 'trae' else 'codex',
+              'observed_by_board': True}
+    for key, limit in TEXT_FIELDS.items():
+        value = row.get(key)
+        if isinstance(value, str):
+            result[key] = value[:limit]
+    for key in NUMBER_FIELDS:
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+            result[key] = value
+    for key in BOOL_FIELDS:
+        if isinstance(row.get(key), bool):
+            result[key] = row[key]
+    if 'app_unread' not in result and isinstance(row.get('unread'), bool):
+        result['app_unread'] = row['unread']
+    result.setdefault('native_session_id', row['session_id'])
+    result.setdefault('created_at', result.get('updated_at', 0))
+    result.setdefault('updated_at', result['created_at'])
+    result.setdefault('last_activity_at', result['updated_at'])
+    # An unknown or restored running state must never be invented as completed.
+    result['status'] = row.get('status') if row.get('status') in {'running', 'completed'} else 'running'
+    if restoring and result['status'] == 'running' or row.get('status') not in {'running', 'completed'}:
+        result['status_pending'] = True
+    return result
+
+
+def read(path, *, restoring=False):
+    path = Path(path)
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text())
+    if not isinstance(raw, dict) or raw.get('version') != 1 or not isinstance(raw.get('sessions'), dict):
+        raise ValueError('invalid observed session metadata file')
+    result = {}
+    for sid, value in raw['sessions'].items():
+        item = metadata(value, restoring=restoring)
+        if item['session_id'] != sid:
+            raise ValueError('observed session metadata identity mismatch')
+        result[sid] = item
+    return result
+
+
+@contextmanager
+def locked(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with path.with_suffix('.lock').open('a+') as lock:
+        os.chmod(lock.name, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def upsert(path, rows, *, excluded=(), prefer_newer=True):
+    """Merge under an own-file lock, including imports unknown to a live process."""
+    path = Path(path)
+    incoming = {row['session_id']: metadata(row) for row in rows}
+    excluded = set(excluded)
+    with locked(path):
+        previous = read(path)
+        merged = dict(previous)
+        for sid, item in incoming.items():
+            current = merged.get(sid)
+            if current is None or not prefer_newer or item['updated_at'] >= current['updated_at']:
+                merged[sid] = item
+        for sid in excluded:
+            merged.pop(sid, None)
+        added = sum(sid not in previous for sid in merged)
+        updated = sum(sid in previous and previous[sid] != value for sid, value in merged.items())
+        if merged != previous or not path.exists():
+            temporary = path.with_name('.' + path.name + '.' + secrets.token_hex(8))
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(descriptor, 'w') as output:
+                    json.dump({'version': 1, 'sessions': merged}, output, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return {'added': added, 'updated': updated, 'total': len(merged)}
