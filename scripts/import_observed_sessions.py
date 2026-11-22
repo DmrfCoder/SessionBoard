@@ -27,7 +27,7 @@ def import_snapshot(snapshot, data_dir, *, apply=False):
     if apply:
         result.update(observed_sessions.upsert(path, rows))
     else:
-        existing = observed_sessions.read(path)
+        existing = observed_sessions.read(path, readonly=True)
         result.update(existing=len(existing), missing=sum(row['session_id'] not in existing for row in rows))
     return result
 

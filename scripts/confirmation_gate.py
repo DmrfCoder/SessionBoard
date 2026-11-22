@@ -9,16 +9,42 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+from tatai import storage as _board_storage
+
 DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex' / 'session-board-ui')
 SETTINGS_FILE = DATA_DIR / 'confirmation-settings.json'
 PENDING_FILE = DATA_DIR / 'confirmation-pending.json'
 LOCK_FILE = DATA_DIR / '.confirmation.lock'
+_INITIAL_SETTINGS_FILE = SETTINGS_FILE
+_INITIAL_PENDING_FILE = PENDING_FILE
 CONFIRM_WORDS = {'确认', '确认执行', '按上述理解执行', '同意执行', '开始执行'}
 CANCEL_WORDS = {'取消', '取消执行', '不用了', '暂不执行'}
 SESSION_RE = re.compile('^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 
 def _valid_session(session_id):
     return isinstance(session_id, str) and bool(SESSION_RE.fullmatch(session_id))
+
+def _storage_target():
+    cur_s = Path(SETTINGS_FILE)
+    cur_p = Path(PENDING_FILE)
+    if cur_s != _INITIAL_SETTINGS_FILE:
+        data_dir = cur_s.parent
+    elif cur_p != _INITIAL_PENDING_FILE:
+        data_dir = cur_p.parent
+    else:
+        data_dir = Path(DATA_DIR)
+    extra = {}
+    if cur_s != _INITIAL_SETTINGS_FILE:
+        extra['confirmation_settings'] = cur_s
+    if cur_p != _INITIAL_PENDING_FILE:
+        extra['confirmation_pending'] = cur_p
+    return data_dir, (extra or None)
 
 def _read(path):
     try:
@@ -38,23 +64,14 @@ def _write(path, value):
         temporary.unlink(missing_ok=True)
 
 def _transaction(callback):
-    DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
-    with LOCK_FILE.open('a+') as lock:
-        os.chmod(LOCK_FILE, 384)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        settings = _read(SETTINGS_FILE)
-        pending = _read(PENDING_FILE)
-        (result, settings_changed, pending_changed) = callback(settings, pending)
-        if settings_changed:
-            _write(SETTINGS_FILE, settings)
-        if pending_changed:
-            _write(PENDING_FILE, pending)
-        return result
+    data_dir, extra = _storage_target()
+    return _board_storage.confirmation_transaction(data_dir, callback, extra_sources=extra)
 
 def read_enabled(session_id):
     if not _valid_session(session_id):
         return False
-    return _read(SETTINGS_FILE).get(session_id) is True
+    data_dir, extra = _storage_target()
+    return _board_storage.read_confirmation_enabled(data_dir, session_id, extra_sources=extra)
 
 def set_enabled(session_id, enabled):
     if not _valid_session(session_id) or not isinstance(enabled, bool):
@@ -130,8 +147,8 @@ def finish_board_execution(session_id):
 def pending_board_request(session_id):
     if not _valid_session(session_id):
         return None
-    state = _read(PENDING_FILE).get(session_id)
-    return state.copy() if isinstance(state, dict) and state.get('source') == 'board' else None
+    data_dir, extra = _storage_target()
+    return _board_storage.read_confirmation_pending(data_dir, session_id, extra_sources=extra)
 
 
 def bind_board_turn(session_id, turn_id):

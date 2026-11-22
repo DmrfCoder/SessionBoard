@@ -12,7 +12,7 @@ import antigravity_sessions
 import cli_continuations
 from confirmation_gate import pending_board_request
 
-from tatai import identity, paths
+from tatai import identity, paths, storage
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.sidecar import AntigravitySidecarQueue
 from tatai.hosts.origins import antigravity_transport_for_origin, resolve_session_origin
@@ -51,9 +51,9 @@ ANTIGRAVITY_TRANSPORT_MODES = frozenset({'app', 'cli'})
 
 def get_antigravity_transport_mode(data_dir=None):
     """Read Antigravity transport mode ('app' default, or 'cli'); never writes on read."""
-    path = (Path(data_dir) if data_dir is not None else paths.DATA_DIR) / 'antigravity-transport.json'
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
     try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
+        raw = storage.get_kv(base, 'antigravity_transport')
         mode = raw.get('mode') if isinstance(raw, dict) else None
         if mode in ANTIGRAVITY_TRANSPORT_MODES:
             return mode
@@ -85,18 +85,7 @@ def set_antigravity_transport_mode(mode, data_dir=None):
     if mode not in ANTIGRAVITY_TRANSPORT_MODES:
         raise ValueError('Antigravity 通道只能是 app 或 cli')
     base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target = base / 'antigravity-transport.json'
-    temporary = target.with_name(f'.{target.name}.{os.getpid()}.{secrets.token_hex(4)}')
-    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as out:
-            json.dump({'mode': mode, 'updated_at': time.time()}, out, ensure_ascii=False)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    storage.set_kv(base, 'antigravity_transport', {'mode': mode, 'updated_at': time.time()})
     return mode
 
 

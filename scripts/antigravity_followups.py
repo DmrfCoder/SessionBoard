@@ -23,11 +23,17 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
 from claude_followups import Waits
 import session_hosts
+from tatai import storage as _board_storage
 
 BOARD_MARKER = '【看板追问】'
 BOARD_QUESTION_GUIDANCE = (
@@ -165,11 +171,16 @@ def delivery_text(prompt, request_id=None):
 
 
 class Preferences:
-    """Per-session Antigravity options persisted in the board data directory."""
+    """Per-session Antigravity options persisted in board-state.sqlite3 (or custom JSON path)."""
+
+    STANDARD_FILENAME = 'antigravity-prefs.json'
 
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.Lock()
+
+    def _use_sqlite(self):
+        return self.path.name == self.STANDARD_FILENAME
 
     def _read(self):
         try:
@@ -184,7 +195,10 @@ class Preferences:
 
     def get(self, session_id, *, headless=False):
         with self.lock:
-            item = self._read().get(session_id) or {}
+            if self._use_sqlite():
+                item = _board_storage.get_session_prefs(self.path.parent, 'antigravity', session_id)
+            else:
+                item = self._read().get(session_id) or {}
         default_minutes = self._default_standby(headless)
         minutes = item.get('standby_minutes', default_minutes)
         return {'standby_minutes': minutes if minutes in STANDBY_CHOICES else default_minutes,
@@ -201,9 +215,9 @@ class Preferences:
                 if not isinstance(values[key], bool):
                     raise ValueError(key + ' 必须为布尔值')
                 clean[key] = values[key]
-        with self.lock:
-            data = self._read()
-            current = data.get(session_id) or {}
+
+        def compute(current):
+            current = current or {}
             default_minutes = self._default_standby(headless)
             was_away = current.get('away') is True
             current_minutes = current.get('standby_minutes', default_minutes)
@@ -221,13 +235,20 @@ class Preferences:
                     item.pop('standby_auto_by_away', None)
             if not item.get('away'):
                 item['remote_allow'] = False
-            data[session_id] = item
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            temporary = self.path.with_name('.' + self.path.name + '.' + secrets.token_hex(4))
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                json.dump(data, output, ensure_ascii=False)
-            os.replace(temporary, self.path)
+            return item
+
+        with self.lock:
+            if self._use_sqlite():
+                _board_storage.update_session_prefs(self.path.parent, 'antigravity', session_id, compute)
+            else:
+                data = self._read()
+                data[session_id] = compute(data.get(session_id))
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                temporary = self.path.with_name('.' + self.path.name + '.' + secrets.token_hex(4))
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                    json.dump(data, output, ensure_ascii=False)
+                os.replace(temporary, self.path)
         return self.get(session_id, headless=headless)
 
 

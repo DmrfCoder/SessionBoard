@@ -25,7 +25,7 @@ import folder_picker
 import project_groups
 import session_hosts
 
-from tatai import identity, paths
+from tatai import identity, paths, storage
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
@@ -268,12 +268,46 @@ def get_host_icon(self, path, match):
         self.send_bytes(200, icon, 'image/png', cache='private, max-age=86400')
 
 
+_INITIAL_CLAUDE_USAGE_PATH = paths.CLAUDE_USAGE_PATH
+_INITIAL_ANTIGRAVITY_USAGE_PATH = paths.ANTIGRAVITY_USAGE_PATH
+
+
+def _merge_usage_snapshot(snapshot, db_snap):
+    """Merge fresher SQLite usage snapshot into a probe_snapshot dict while keeping probe flags."""
+    if not isinstance(db_snap, dict) or not db_snap.get('windows'):
+        return snapshot
+    cur_sampled = snapshot.get('sampledAt') if isinstance(snapshot, dict) else None
+    cur_windows = snapshot.get('windows') if isinstance(snapshot, dict) else None
+    db_sampled = db_snap.get('sampledAt')
+    if (
+        not cur_windows
+        or not isinstance(cur_sampled, (int, float))
+        or (isinstance(db_sampled, (int, float)) and db_sampled > cur_sampled)
+    ):
+        merged = dict(db_snap)
+        if isinstance(snapshot, dict):
+            if snapshot.get('sampling'):
+                merged['sampling'] = True
+        return merged
+    return snapshot
+
+
 def get_claude_usage_limits(self, path, match):
     force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    usage_dir = storage.resolve_patched_data_dir(paths.CLAUDE_USAGE_PATH, _INITIAL_CLAUDE_USAGE_PATH, paths.DATA_DIR)
     if force:
         snapshot = claude_statusline.sample_now(paths.DATA_DIR, force=True)
+        try:
+            storage.save_usage_snapshot(usage_dir, 'claude', snapshot)
+        except Exception:
+            pass
     else:
         snapshot = claude_statusline.probe_snapshot(paths.CLAUDE_USAGE_PATH)
+        try:
+            db_snap = storage.sync_usage_from_json(usage_dir, 'claude', paths.CLAUDE_USAGE_PATH)
+            snapshot = _merge_usage_snapshot(snapshot, db_snap)
+        except Exception:
+            pass
         sampled_at = snapshot.get('sampledAt')
         windows = snapshot.get('windows') or []
         has_resets = any(isinstance(w, dict) and isinstance(w.get('resetsAt'), (int, float)) for w in windows)
@@ -292,10 +326,20 @@ def get_antigravity_transport(self, path, match):
 
 def get_antigravity_usage_limits(self, path, match):
     force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    usage_dir = storage.resolve_patched_data_dir(paths.ANTIGRAVITY_USAGE_PATH, _INITIAL_ANTIGRAVITY_USAGE_PATH, paths.DATA_DIR)
     if force:
         snapshot = antigravity_statusline.sample_now(paths.DATA_DIR, force=True)
+        try:
+            storage.save_usage_snapshot(usage_dir, 'antigravity', snapshot)
+        except Exception:
+            pass
     else:
         snapshot = antigravity_statusline.probe_Snapshot(paths.ANTIGRAVITY_USAGE_PATH)
+        try:
+            db_snap = storage.sync_usage_from_json(usage_dir, 'antigravity', paths.ANTIGRAVITY_USAGE_PATH)
+            snapshot = _merge_usage_snapshot(snapshot, db_snap)
+        except Exception:
+            pass
         sampled_at = snapshot.get('sampledAt')
         if not snapshot.get('windows') or not isinstance(sampled_at, (int, float)) or time.time() - sampled_at > 600:
             if antigravity_statusline.trigger_background_sample(paths.DATA_DIR):

@@ -21,6 +21,7 @@ import observed_sessions
 import session_hosts
 
 from tatai import identity, paths
+from tatai import storage
 from tatai.core.dispatch import dispatch_ready_cli_followups
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
@@ -29,17 +30,27 @@ from tatai.core.prompts import editable_prompt
 from tatai.hosts.codex.app import cached_codex_suggestions
 from tatai.web.auth import AuthManager, load_or_create_connector_token
 
+_INITIAL_CREATED_THREADS_FILE = paths.CREATED_THREADS_FILE
+_INITIAL_READ_MARKERS_FILE = paths.READ_MARKERS_FILE
+_INITIAL_ARCHIVED_FILE = paths.ARCHIVED_FILE
+_INITIAL_FOLLOWUP_REQUESTS_FILE = paths.FOLLOWUP_REQUESTS_FILE
+
+
+def _state_target(kind, current_path, initial_path):
+    data_dir = storage.resolve_patched_data_dir(current_path, initial_path, paths.DATA_DIR)
+    extra = {kind: Path(current_path)} if Path(current_path) != Path(initial_path) else None
+    return data_dir, extra
+
 
 def observation_boundary(now):
     """Keep the task window across service restarts, but reset after a Mac reboot."""
-    state_path = paths.DATA_DIR / 'observation-boundary.json'
     try:
         boot = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.boottime'], text=True, timeout=1)
         boot_id = int(re.search('sec = (\\d+)', boot).group(1))
     except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
         boot_id = None
     try:
-        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state = storage.get_kv(paths.DATA_DIR, 'observation_boundary')
     except (OSError, ValueError):
         state = {}
     if not isinstance(state, dict):
@@ -56,11 +67,7 @@ def observation_boundary(now):
     if not (boot_id is not None and boot_id <= start <= now):
         start = now
     if boot_id is not None:
-        temporary = state_path.with_name(f'.{state_path.name}.{os.getpid()}')
-        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-            json.dump({'boot_id': boot_id, 'observed_since': start}, output)
-        os.replace(temporary, state_path)
+        storage.set_kv(paths.DATA_DIR, 'observation_boundary', {'boot_id': boot_id, 'observed_since': start})
     return start
 
 
@@ -76,8 +83,20 @@ class Board(ThreadingHTTPServer):
         self.sessions = {}
         self.observed_sessions_path = paths.DATA_DIR / 'observed-sessions.json'
         self.excluded_sessions = set()
+        extra_sources = {}
+        for kind, cur_path, init_path in (
+            ('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE),
+            ('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE),
+            ('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE),
+            ('followup_requests', paths.FOLLOWUP_REQUESTS_FILE, _INITIAL_FOLLOWUP_REQUESTS_FILE),
+        ):
+            cur = Path(cur_path)
+            if cur != Path(init_path) and cur.parent == Path(paths.DATA_DIR):
+                extra_sources[kind] = cur
+        storage.ensure_migrated(paths.DATA_DIR, extra_sources=extra_sources or None)
         try:
-            created = json.loads(paths.CREATED_THREADS_FILE.read_text(encoding='utf-8'))
+            ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+            created = storage.load_created_threads(ct_dir, extra_sources=ct_extra)
             if isinstance(created, dict):
                 self.sessions = {sid: task for (sid, task) in created.items() if isinstance(task, dict) and SESSION_ID_RE.fullmatch(f'{sid}.jsonl')}
         except (OSError, ValueError):
@@ -123,17 +142,20 @@ class Board(ThreadingHTTPServer):
         self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
         self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
         try:
-            markers = json.loads(paths.READ_MARKERS_FILE.read_text(encoding='utf-8'))
+            rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
+            markers = storage.load_read_markers(rm_dir, extra_sources=rm_extra)
             self.read_markers = markers if isinstance(markers, dict) else {}
         except (OSError, ValueError):
             self.read_markers = {}
         try:
-            archived = json.loads(paths.ARCHIVED_FILE.read_text(encoding='utf-8'))
+            ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
+            archived = storage.load_archived_sessions(ar_dir, extra_sources=ar_extra)
             self.archived_sessions = {k: v for k, v in archived.items() if isinstance(v, (int, float))} if isinstance(archived, dict) else {}
         except (OSError, ValueError):
             self.archived_sessions = {}
         try:
-            requests = json.loads(paths.FOLLOWUP_REQUESTS_FILE.read_text(encoding='utf-8'))
+            fr_dir, fr_extra = _state_target('followup_requests', paths.FOLLOWUP_REQUESTS_FILE, _INITIAL_FOLLOWUP_REQUESTS_FILE)
+            requests = storage.load_followup_requests(fr_dir, extra_sources=fr_extra)
             self.followup_requests = requests if isinstance(requests, dict) else {}
         except (OSError, ValueError):
             self.followup_requests = {}
@@ -150,23 +172,18 @@ class Board(ThreadingHTTPServer):
 
     def record_followup_request(self, session_id, request_id):
         """Persist accepted IDs before dispatch so retries cannot deliver twice."""
-        self.followup_requests[f'{session_id}:{request_id}'] = time.time()
+        now = time.time()
+        self.followup_requests[f'{session_id}:{request_id}'] = now
         if len(self.followup_requests) > 2000:
             latest = sorted(self.followup_requests.items(), key=lambda pair: pair[1], reverse=True)[:1000]
             self.followup_requests = dict(latest)
-        temporary = paths.FOLLOWUP_REQUESTS_FILE.with_name(f'.{paths.FOLLOWUP_REQUESTS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
-        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-            json.dump(self.followup_requests, output)
-        os.replace(temporary, paths.FOLLOWUP_REQUESTS_FILE)
+        fr_dir, fr_extra = _state_target('followup_requests', paths.FOLLOWUP_REQUESTS_FILE, _INITIAL_FOLLOWUP_REQUESTS_FILE)
+        storage.record_followup_request(fr_dir, session_id, request_id, now, extra_sources=fr_extra)
 
     def save_created_threads(self):
         created = {sid: task for (sid, task) in self.sessions.items() if task.get('created_by_board')}
-        temporary = paths.CREATED_THREADS_FILE.with_name(f'.{paths.CREATED_THREADS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
-        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-            json.dump(created, output, ensure_ascii=False)
-        os.replace(temporary, paths.CREATED_THREADS_FILE)
+        ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+        storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
         persist_observed(self)
 
     def mark_read(self, session_id):
@@ -175,12 +192,10 @@ class Board(ThreadingHTTPServer):
             if task is None:
                 return False
             seen_at = task.get('last_activity_at', task.get('updated_at', 0))
-            self.read_markers[session_id] = max(self.read_markers.get(session_id, 0), seen_at)
-            temporary = paths.READ_MARKERS_FILE.with_name(f'.{paths.READ_MARKERS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
-            descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                json.dump(self.read_markers, output)
-            os.replace(temporary, paths.READ_MARKERS_FILE)
+            new_seen = max(self.read_markers.get(session_id, 0), seen_at)
+            self.read_markers[session_id] = new_seen
+            rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
+            storage.save_read_marker(rm_dir, session_id, new_seen, extra_sources=rm_extra)
             return True
 
     def set_archived(self, session_id, archived):
@@ -198,11 +213,8 @@ class Board(ThreadingHTTPServer):
                 marks[session_id] = time.time()
             else:
                 marks.pop(session_id, None)
-            temporary = paths.ARCHIVED_FILE.with_name(f'.{paths.ARCHIVED_FILE.name}.{os.getpid()}.{threading.get_ident()}')
-            descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                json.dump(marks, output)
-            os.replace(temporary, paths.ARCHIVED_FILE)
+            ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
+            storage.set_archived_session(ar_dir, session_id, marks.get(session_id) if archived else None, extra_sources=ar_extra)
             return True
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
