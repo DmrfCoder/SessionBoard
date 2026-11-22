@@ -21,6 +21,8 @@ python3 agy_acp_permission.py --resume <会话ID> --mode accept-edits --decide r
 python3 agy_acp_permission.py --resume <会话ID> --decide allow_once --delay 900 --prompt '...'   # 挂起 15 分钟
 python3 agy_acp_permission.py --resume <会话ID> --decide never --cancel-after 20 --prompt '...'  # 挂起时 session/cancel
 python3 agy_acp_permission.py --resume <会话ID> --decide never --crash-after 15 --prompt '...'   # 模拟看板进程崩溃
+python3 agy_acp_permission.py --resume <会话ID> --inspect                                       # 不调用模型：恢复后 10 秒内收到什么
+python3 agy_acp_permission.py --skip-permissions --resume <会话ID> --prompt '...'               # turbo：agy acp --dangerously-skip-permissions
 ```
 
 - `--mode`：`default` / `accept-edits` / `auto` / `plan`（来自 `session/new` 返回的 `availableModes`）。
