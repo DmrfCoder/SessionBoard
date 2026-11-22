@@ -14,6 +14,7 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.core import events
 from tatai.core import transcripts
 from tatai import paths
 import session_hosts
@@ -181,7 +182,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         image_id = up_body['image_id']
 
         stamp_before = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
-        sig_before = server.board_signature(self.harness.board)
+        sig_before = events.board_signature(self.harness.board)
 
         # 2. Mobile sends follow-up; agy CLI fails immediately with Eligibility check failed
         started_runners = []
@@ -213,14 +214,14 @@ class CrossDeviceSyncTests(unittest.TestCase):
             })
         self.assertEqual(st, 202, res)
         stamp_delivered = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
-        sig_delivered = server.board_signature(self.harness.board)
+        sig_delivered = events.board_signature(self.harness.board)
         self.assertNotEqual(stamp_delivered, stamp_before)
         self.assertNotEqual(sig_delivered, sig_before)
 
         # Simulate agy CLI failing immediately before writing USER_INPUT to transcript
         self.harness.board.update_followup(sid, status='failed', error='Eligibility check failed')
         stamp_failed = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
-        sig_failed = server.board_signature(self.harness.board)
+        sig_failed = events.board_signature(self.harness.board)
         self.assertNotEqual(stamp_failed, stamp_delivered)
         self.assertNotEqual(sig_failed, sig_delivered)
 

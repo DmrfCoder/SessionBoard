@@ -1,5 +1,4 @@
 """Small, in-memory loopback board for Codex hook events."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +45,8 @@ from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, UPLOADED_IMAGE_PA
 from tatai.core.workspace import chat_folder
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
+from tatai.core.events import content_stamp, watch_board_events
+from tatai.core.outbox import _synthetic_followup_id, build_session_outbox
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup, set_antigravity_transport_mode
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
@@ -1258,98 +1259,8 @@ def codex_project_for(folder):
     return project['id']
 
 
-def content_stamp(board, task):
-    """Cheap marker of a session's conversation, including any bound CLI continuation files."""
-    session_id = task.get('session_id')
-    provider = task.get('provider', 'codex')
-    paths = []
-    if provider == 'claude':
-        p = claude_sessions.known_transcript(task.get('native_session_id'),
-                                             getattr(board, 'claude_transcripts', {}).get(session_id))
-        if p is not None:
-            paths.append(p)
-    elif provider == 'antigravity':
-        p = antigravity_sessions.known_transcript(task.get('native_session_id'),
-                                                  getattr(board, 'antigravity_transcripts', {}).get(session_id))
-        if p is not None:
-            paths.append(p)
-    elif provider == 'codex':
-        p = getattr(board, 'rollout_paths', {}).get(session_id)
-        if p is not None:
-            paths.append(p)
-    cont = cli_continuations.get(session_id) if session_id else None
-    if cont:
-        seen_cli = set()
-        for seg in cont.get('cli_chain') or []:
-            cid = seg.get('cli_id')
-            if not cid or cid in seen_cli:
-                continue
-            seen_cli.add(cid)
-            csid = seg.get('child_session_id')
-            cp = None
-            if provider == 'claude':
-                cp = claude_sessions.find_transcript(cid, getattr(board, 'claude_transcripts', {}).get(csid))
-            elif provider == 'antigravity':
-                cp = antigravity_sessions.find_transcript(cid, getattr(board, 'antigravity_transcripts', {}).get(csid))
-            elif provider == 'codex':
-                cp = getattr(board, 'rollout_paths', {}).get(cid)
-            if cp is not None:
-                paths.append(cp)
-    sizes = []
-    for path in paths:
-        try:
-            sizes.append(str(Path(path).stat().st_size))
-        except OSError:
-            continue
-    marker = '+'.join(sizes) if sizes else 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
-    base = '%s:%s' % (marker, task.get('status', ''))
-    outbox_part = followup_outbox.session_stamp(session_id) if session_id else ''
-    return f'{base}:o{outbox_part}' if outbox_part else base
-
-
-def board_signature(board):
-    """Everything a watching browser should react to at once: conversations, states, waits."""
-    with board.lock:
-        rows = sorted([
-            sid,
-            task.get('status'),
-            task.get('last_activity_at'),
-            content_stamp(board, task),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('status'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('stopped'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('error'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('client_request_id'),
-            (getattr(board, 'followups', {}).get(sid) or {}).get('dismissed'),
-        ] for (sid, task) in board.sessions.items())
-    waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
-    outbox_sig = followup_outbox.global_stamp()
-    agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected()]
-    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig], default=str).encode('utf-8')).hexdigest()[:16]
-
-
-EVENT_INTERVAL = 0.5
 EVENT_PING = 15
 EVENT_STREAM_SECONDS = 300
-
-
-def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
-    """One shared poller bumps board.event_seq when anything visible changes; streams only wait on it."""
-    last = None
-    while rounds is None or rounds > 0:
-        try:
-            signature = board_signature(board)
-        except Exception:
-            signature = last
-        if signature != last:
-            with board.events:
-                board.event_seq += 1
-                board.events.notify_all()
-            last = signature
-        if rounds is not None:
-            rounds -= 1
-            if rounds == 0:
-                break
-        time.sleep(interval)
 
 
 def board_archived(task, archived_at):
@@ -1361,78 +1272,6 @@ def board_archived(task, archived_at):
     if not isinstance(archived_at, (int, float)):
         return False
     return task.get('status') == 'running' or task.get('last_activity_at', task.get('updated_at', 0)) <= archived_at
-
-
-def _synthetic_followup_id(session_id, state):
-    req_id = state.get('client_request_id')
-    if isinstance(req_id, str) and req_id:
-        return req_id
-    ts = int(float(state.get('submitted_at') or state.get('updated_at') or 0.0) * 1000)
-    return f'mem_{session_id[:8]}_{ts}'
-
-
-def build_session_outbox(board, session_id, state_snap=None):
-    """Return reconciled cross-device unlanded outbox items for `session_id`."""
-    has_db_unlanded = followup_outbox.has_unlanded(session_id)
-    synth_candidate = None
-    if (
-        isinstance(state_snap, dict)
-        and not state_snap.get('dismissed')
-        and state_snap.get('original_prompt')
-        and state_snap.get('status') in {'waiting_session', 'waiting_relay', 'starting', 'running', 'failed', 'canceled'}
-    ):
-        req_id = _synthetic_followup_id(session_id, state_snap)
-        if not followup_outbox.has_request(session_id, req_id):
-            synth_candidate = (req_id, state_snap)
-    messages = None
-    if has_db_unlanded or synth_candidate is not None:
-        messages = read_transcript(board, session_id).get('messages') or []
-    items = followup_outbox.list_unlanded(session_id)
-    if synth_candidate is not None:
-        req_id, st = synth_candidate
-        if not any(item.get('requestId') == req_id for item in items):
-            mapped = followup_outbox.map_followup_status(
-                st.get('status'),
-                stopped=bool(st.get('stopped')),
-                error=st.get('error'),
-            )
-            if mapped is not None:
-                m_state, m_stopped, m_error = mapped
-                text = st.get('original_prompt') or ''
-                raw_paths = st.get('image_paths') or []
-                image_ids = [Path(p).name for p in raw_paths if isinstance(p, str) and p]
-                exact = any(
-                    isinstance(m, dict) and m.get('role') == 'user' and m.get('request_id') == req_id
-                    for m in (messages or [])
-                )
-                already_landed = exact or (
-                    m_state != 'failed'
-                    and followup_outbox.count_matches(messages or [], text, image_ids) > 0
-                )
-                if not already_landed:
-                    ts = float(st.get('submitted_at') or st.get('updated_at') or 0.0)
-                    upd = float(st.get('updated_at') or ts)
-                    items.append({
-                        'requestId': req_id,
-                        'text': text,
-                        'imageIds': image_ids,
-                        'images': [
-                            {'url': f'/api/sessions/{session_id}/uploads/{iid}', 'alt': f'图片 {i + 1}'}
-                            for i, iid in enumerate(image_ids)
-                        ],
-                        'quote': st.get('quote') if isinstance(st.get('quote'), dict) else None,
-                        'model': st.get('model') or '',
-                        'effort': st.get('effort') or '',
-                        'state': m_state,
-                        'stopped': m_stopped,
-                        'error': m_error or '',
-                        'baselineCount': len(messages or []),
-                        'baselineMatches': 0,
-                        'createdAt': ts,
-                        'updatedAt': upd,
-                    })
-                    items.sort(key=lambda x: x.get('createdAt') or 0.0)
-    return items
 
 
 def watch_rollouts(board):

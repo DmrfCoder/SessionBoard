@@ -1,0 +1,110 @@
+"""The board's change signal: a cheap stamp per session and one shared poller that wakes event streams.
+
+board_signature reads the Claude and Antigravity wait queues and the
+Antigravity transport state directly; the host adapter interface (M1-4) will
+let each host contribute its part instead.
+"""
+import hashlib
+import json
+from pathlib import Path
+import time
+
+import antigravity_sessions
+import claude_sessions
+import cli_continuations
+import followup_outbox
+
+from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
+from tatai.hosts.claude.state import claude_waits
+
+
+def content_stamp(board, task):
+    """Cheap marker of a session's conversation, including any bound CLI continuation files."""
+    session_id = task.get('session_id')
+    provider = task.get('provider', 'codex')
+    paths = []
+    if provider == 'claude':
+        p = claude_sessions.known_transcript(task.get('native_session_id'),
+                                             getattr(board, 'claude_transcripts', {}).get(session_id))
+        if p is not None:
+            paths.append(p)
+    elif provider == 'antigravity':
+        p = antigravity_sessions.known_transcript(task.get('native_session_id'),
+                                                  getattr(board, 'antigravity_transcripts', {}).get(session_id))
+        if p is not None:
+            paths.append(p)
+    elif provider == 'codex':
+        p = getattr(board, 'rollout_paths', {}).get(session_id)
+        if p is not None:
+            paths.append(p)
+    cont = cli_continuations.get(session_id) if session_id else None
+    if cont:
+        seen_cli = set()
+        for seg in cont.get('cli_chain') or []:
+            cid = seg.get('cli_id')
+            if not cid or cid in seen_cli:
+                continue
+            seen_cli.add(cid)
+            csid = seg.get('child_session_id')
+            cp = None
+            if provider == 'claude':
+                cp = claude_sessions.find_transcript(cid, getattr(board, 'claude_transcripts', {}).get(csid))
+            elif provider == 'antigravity':
+                cp = antigravity_sessions.find_transcript(cid, getattr(board, 'antigravity_transcripts', {}).get(csid))
+            elif provider == 'codex':
+                cp = getattr(board, 'rollout_paths', {}).get(cid)
+            if cp is not None:
+                paths.append(cp)
+    sizes = []
+    for path in paths:
+        try:
+            sizes.append(str(Path(path).stat().st_size))
+        except OSError:
+            continue
+    marker = '+'.join(sizes) if sizes else 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
+    base = '%s:%s' % (marker, task.get('status', ''))
+    outbox_part = followup_outbox.session_stamp(session_id) if session_id else ''
+    return f'{base}:o{outbox_part}' if outbox_part else base
+
+
+def board_signature(board):
+    """Everything a watching browser should react to at once: conversations, states, waits."""
+    with board.lock:
+        rows = sorted([
+            sid,
+            task.get('status'),
+            task.get('last_activity_at'),
+            content_stamp(board, task),
+            (getattr(board, 'followups', {}).get(sid) or {}).get('status'),
+            (getattr(board, 'followups', {}).get(sid) or {}).get('stopped'),
+            (getattr(board, 'followups', {}).get(sid) or {}).get('error'),
+            (getattr(board, 'followups', {}).get(sid) or {}).get('client_request_id'),
+            (getattr(board, 'followups', {}).get(sid) or {}).get('dismissed'),
+        ] for (sid, task) in board.sessions.items())
+    waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
+    outbox_sig = followup_outbox.global_stamp()
+    agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected()]
+    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig], default=str).encode('utf-8')).hexdigest()[:16]
+
+
+EVENT_INTERVAL = 0.5
+
+
+def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
+    """One shared poller bumps board.event_seq when anything visible changes; streams only wait on it."""
+    last = None
+    while rounds is None or rounds > 0:
+        try:
+            signature = board_signature(board)
+        except Exception:
+            signature = last
+        if signature != last:
+            with board.events:
+                board.event_seq += 1
+                board.events.notify_all()
+            last = signature
+        if rounds is not None:
+            rounds -= 1
+            if rounds == 0:
+                break
+        time.sleep(interval)
