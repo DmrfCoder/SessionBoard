@@ -82,6 +82,10 @@ class LaunchUnitTests(unittest.TestCase):
             native = claude_launch.launch(str(self.project), '看图', run=lambda c, **k: calls.append(c) or Result(),
                                           claude='/bin/claude', config_path=self.config,
                                           native='7a7a7a7a-0000-4000-8000-000000000003', readable=['/data/uploads/s1/a.png'])
+            # Still with screen present: the folder must be rejected, not the missing terminal.
+            with self.assertRaises(ValueError):
+                claude_launch.launch(str(self.project), '看图', run=lambda c, **k: Result(), claude='/bin/claude',
+                                     config_path=self.config, readable=['relative.png'])
         self.assertEqual(native, '7a7a7a7a-0000-4000-8000-000000000003')
         command = calls[0]
         # An added directory would stop the background terminal on a trust question; a Read rule does not.
@@ -89,9 +93,6 @@ class LaunchUnitTests(unittest.TestCase):
         settings = json.loads(command[command.index('--settings') + 1])
         self.assertEqual(settings['permissions'], {'allow': ['Read(//data/uploads/s1/a.png)']})
         self.assertLess(command.index('--settings'), command.index('--'))
-        with self.assertRaises(ValueError):
-            claude_launch.launch(str(self.project), '看图', run=lambda c, **k: Result(), claude='/bin/claude',
-                                 config_path=self.config, readable=['relative.png'])
 
     def test_launch_exempts_board_image_folders_from_read_block(self):
         calls = []
@@ -99,13 +100,14 @@ class LaunchUnitTests(unittest.TestCase):
             claude_launch.launch(str(self.project), '看图', run=lambda c, **k: calls.append(c) or Result(),
                                  claude='/bin/claude', config_path=self.config,
                                  readable=['/data/uploads/s1/a.png'], upload_dirs=['/data/uploads/s1'])
+            # Still with screen present: the folder must be rejected, not the missing terminal.
+            with self.assertRaises(ValueError):
+                claude_launch.launch(str(self.project), '看图', run=lambda c, **k: Result(), claude='/bin/claude',
+                                     config_path=self.config, upload_dirs=['uploads/s1'])
         command = calls[0]
         settings = json.loads(command[command.index('--settings') + 1])
         self.assertEqual(settings['permissions']['allow'], ['Read(//data/uploads/s1/a.png)'])
         self.assertEqual(settings['permissions']['blockReadsExemptPaths'], ['/data/uploads/s1'])
-        with self.assertRaises(ValueError):
-            claude_launch.launch(str(self.project), '看图', run=lambda c, **k: Result(), claude='/bin/claude',
-                                 config_path=self.config, upload_dirs=['uploads/s1'])
 
     def test_launch_passes_chosen_model_and_effort(self):
         calls = []
