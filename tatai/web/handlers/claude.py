@@ -28,6 +28,7 @@ from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft
 from tatai.core.workspace import chat_folder
 from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
 from tatai.hosts.claude.state import claude_prefs, claude_stops, claude_waits
+from tatai.hosts.origins import apply_session_origin, read_claude_first_entrypoint
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.limits import MAX_PROMPT_CHARS
 
@@ -159,6 +160,8 @@ class ClaudeHandlers:
                     'status_pending': False,
                     'created_by_board': True,
                     'observed_by_board': True,
+                    'origin': 'board',
+                    'endpoint': 'claude_cli',
                     **({'model': model} if model else {}),
                     **({'effort': effort} if effort else {}),
                 }
@@ -489,6 +492,9 @@ class ClaudeHandlers:
                     self.server.sessions[sid] = current
                 cwd = event.get('cwd') or current.get('cwd')
                 current.update(provider='claude', native_session_id=event['native_session_id'], observed_by_board=True)
+                tpath_hint = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
+                if apply_session_origin(current, entrypoint=event.get('entrypoint'), transcript_path=tpath_hint):
+                    changed = True
                 if cwd:
                     current.update(cwd=cwd, project_name=Path(cwd).name)
                 if event.get('session_title'):
@@ -531,14 +537,18 @@ class ClaudeHandlers:
                     changed = True
         if stats_path:
             stats = dict(claude_sessions.turn_stats(stats_path))
+            first_ep = read_claude_first_entrypoint(stats_path)
             if 'model' in stats:
                 cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
                 if cleaned_stat_model:
                     stats['model'] = cleaned_stat_model
-            if stats:
+            if stats or first_ep:
                 with self.server.lock:
                     current = self.server.sessions.get(sid)
                     if current is not None:
-                        current.update(stats)
+                        if stats:
+                            current.update(stats)
+                        if first_ep and apply_session_origin(current, entrypoint=first_ep):
+                            changed = True
         if changed:
             persist_observed(self.server)

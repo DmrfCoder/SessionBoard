@@ -30,6 +30,7 @@ from tatai.hosts.antigravity.app import _bind_antigravity_app_launch, wake_antig
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, set_antigravity_transport_mode
 from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, mark_claude_stopped
+from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.limits import MAX_PROMPT_CHARS
 
@@ -364,6 +365,8 @@ class AntigravityHandlers:
                         'status_pending': False,
                         'created_by_board': True,
                         'observed_by_board': True,
+                        'origin': 'board',
+                        'endpoint': 'antigravity_cli',
                         **({'model': model} if model else {}),
                         **({'effort': effort} if effort else {}),
                     }
@@ -808,11 +811,16 @@ class AntigravityHandlers:
                         title = hook_prompt.splitlines()[0][:120]
                     if title:
                         current['title'] = title
-                launch_cwd = (antigravity_launches(self.server).get(event.get('launch_id')) or {}).get('cwd') if event.get('launch_id') else None
+                launch_info = (antigravity_launches(self.server).get(event.get('launch_id')) or {}) if event.get('launch_id') else {}
+                launch_cwd = launch_info.get('cwd')
                 cwd = launch_cwd or event.get('cwd') or current.get('cwd')
                 current.update(provider='antigravity', native_session_id=event['native_session_id'], observed_by_board=True)
                 if event.get('launch_id'):
                     current['launch_id'] = event['launch_id']
+                tpath_for_origin = transcript_hint or (getattr(self.server, 'antigravity_transcripts', None) or {}).get(sid)
+                launch_transport = launch_info.get('transport') or ('cli' if event.get('launch_id') and launch_info.get('runner') else None)
+                if apply_session_origin(current, transcript_path=tpath_for_origin, launch_transport=launch_transport):
+                    changed = True
                 if cwd:
                     current.update(cwd=cwd, project_name=Path(cwd).name)
                 hook_model = observed_sessions.clean_model_name(event.get('model'))

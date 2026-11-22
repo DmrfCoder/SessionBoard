@@ -100,7 +100,13 @@ def read_antigravity_transcript(board, session_id):
                 is_cli = (
                     bool(item.get('via_cli'))
                     or (bool(item_path) and 'antigravity-cli' in Path(item_path).parts)
-                    or (item_path is None and bool(task.get('created_by_board')))
+                    or (
+                        item_path is None
+                        and (
+                            task.get('endpoint') == 'antigravity_cli'
+                            or (task.get('endpoint') is None and bool(task.get('created_by_board')))
+                        )
+                    )
                 )
                 msg['reply_source'] = 'cli' if is_cli else 'app'
             if item.get('request_id'):

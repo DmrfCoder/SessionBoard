@@ -614,6 +614,7 @@ def desktop_summaries(gemini_home=None):
                 'prompt_at': _parse_timestamp(data.get('last_user_input_time')),
                 'running': status == 'CASCADE_RUN_STATUS_RUNNING' or not_idle,
                 'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
+                'app_dir': app,
             }
     return summaries, subagents
 
@@ -681,6 +682,7 @@ def discover_sessions(gemini_home=None):
             'running': bool(summary.get('running')),
             'idle': bool(summary.get('idle')) if summary else True,
             'transcript_path': str(chosen) if chosen else None,
+            'app_dir': next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir'),
             **stats,
         }
         sessions.append(item)

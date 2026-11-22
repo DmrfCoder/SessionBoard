@@ -10,6 +10,7 @@ from inline_images import capture_images
 from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import _transcript_lock
+from tatai.hosts.origins import apply_session_origin
 
 
 def is_subagent_meta(payload):
@@ -82,12 +83,12 @@ def _read_codex_file_items(board, cache_key, path):
         file_caches = board._codex_file_caches = {}
     entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None}
+        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None, 'originator': None, 'source': None}
         file_caches[cache_key] = entry
     try:
         size = path.stat().st_size
         if size < entry['offset']:
-            entry.update(offset=0, items=[], file_source=None, turn_source=None)
+            entry.update(offset=0, items=[], file_source=None, turn_source=None, originator=None, source=None)
         if size > entry['offset']:
             with path.open('rb') as stream:
                 stream.seek(entry['offset'])
@@ -111,9 +112,12 @@ def _read_codex_file_items(board, cache_key, path):
                             originator = payload.get('originator')
                             source = payload.get('source')
                             if isinstance(originator, str) and originator.strip():
+                                entry['originator'] = originator.strip()
                                 entry['file_source'] = 'app' if originator.strip() == 'Codex Desktop' else 'cli'
-                            elif source == 'vscode':
-                                entry['file_source'] = 'app'
+                            if isinstance(source, str) and source.strip():
+                                entry['source'] = source.strip()
+                                if entry.get('file_source') is None and source == 'vscode':
+                                    entry['file_source'] = 'app'
                         continue
                     if kind != 'response_item':
                         continue
@@ -195,6 +199,12 @@ def _read_codex_transcript(board, session_id):
         return {'messages': [], 'revision': 0}
     with _transcript_lock(board):
         root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
+        root_entry = (getattr(board, '_codex_file_caches', None) or {}).get(f'codex:{session_id}:root') or {}
+        if root_entry.get('originator') is not None or root_entry.get('source') is not None:
+            with board.lock:
+                live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
+                if live_task is not None:
+                    apply_session_origin(live_task, originator=root_entry.get('originator'), source=root_entry.get('source'))
         segment_pairs = []
         for seg in chain:
             cli_id = seg.get('cli_id')

@@ -88,6 +88,8 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
             'status_pending': False,
             'created_by_board': True,
             'observed_by_board': True,
+            'origin': 'board',
+            'endpoint': 'antigravity_app',
         }
         if sid not in board.followups:
             board.followups[sid] = {

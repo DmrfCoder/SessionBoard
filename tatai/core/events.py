@@ -73,6 +73,7 @@ def board_signature(board):
         rows = sorted([
             sid,
             task.get('status'),
+            task.get('endpoint'),
             task.get('last_activity_at'),
             content_stamp(board, task),
             (getattr(board, 'followups', {}).get(sid) or {}).get('status'),

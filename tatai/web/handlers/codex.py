@@ -23,6 +23,7 @@ from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
 from tatai.hosts.codex.projects import codex_project_for
+from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
@@ -109,7 +110,7 @@ class CodexHandlers:
             paths = adopt_draft_images(images, session_id)
             question = image_prompt(prompt, paths)
             with self.server.lock:
-                self.server.sessions[session_id] = {'session_id': session_id, 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'), 'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'running' if question else 'completed', 'prompt_at': now, 'project_name': project.get('name') or Path(root).name, 'cwd': root, 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True, 'status_pending': False}
+                self.server.sessions[session_id] = {'session_id': session_id, 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'), 'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'running' if question else 'completed', 'prompt_at': now, 'project_name': project.get('name') or Path(root).name, 'cwd': root, 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True, 'status_pending': False, 'origin': 'board', 'endpoint': 'codex_cli'}
                 try:
                     self.server.save_created_threads()
                 except OSError:
@@ -177,7 +178,7 @@ class CodexHandlers:
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 cwd = payload.get('cwd')
-                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop')
+                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop', origin='app', endpoint='trae')
             if name == 'UserPromptSubmit':
                 if current is None:
                     title = payload.get('prompt')
@@ -185,6 +186,7 @@ class CodexHandlers:
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name, prompt_at=now)
+                apply_session_origin(current, rollout_path=getattr(self.server, 'rollout_paths', {}).get(sid))
             elif name == 'PreToolUse' and payload.get('provider') == 'trae' and current:
                 current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
             elif current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
@@ -230,6 +232,7 @@ class CodexHandlers:
                         current = {'session_id': session_id, 'title': title[:120], 'created_at': now}
                         self.server.sessions[session_id] = current
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=now, last_activity_at=now, last_event=event, prompt_at=now)
+                    apply_session_origin(current, rollout_path=getattr(self.server, 'rollout_paths', {}).get(session_id))
                 elif current is not None and (not current.get('turn_id') or not turn_id or current['turn_id'] == turn_id):
                     current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=event)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
