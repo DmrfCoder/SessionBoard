@@ -15,6 +15,7 @@ from tatai.web.handlers.antigravity import AntigravityHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
 from tatai.web.handlers.followups import FollowupHandlers
+from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.sessions import SessionHandlers
 from tatai.web.handlers.trae import TraeHandlers
 from tatai.web.routes import GET_ROUTES, POST_ROUTES, PUT_ROUTES, route
@@ -173,7 +174,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

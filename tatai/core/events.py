@@ -14,6 +14,8 @@ import claude_sessions
 import cli_continuations
 import followup_outbox
 
+from tatai.core.approvals.store import ApprovalStore
+from tatai.core.permissions import PermissionSettings
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.claude.state import claude_waits
 
@@ -85,7 +87,11 @@ def board_signature(board):
     waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
     outbox_sig = followup_outbox.global_stamp()
     agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected()]
-    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig], default=str).encode('utf-8')).hexdigest()[:16]
+    approvals = getattr(board, 'approvals', None)
+    approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
+    perms = getattr(board, 'permissions', None)
+    perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
+    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig, approvals_sig, perms_sig], default=str).encode('utf-8')).hexdigest()[:16]
 
 
 EVENT_INTERVAL = 0.5

@@ -85,6 +85,12 @@ class HostRegistry:
             merged.update(adapter.capabilities(board=board, data_dir=data_dir))
         return {ep: merged[ep] for ep in ENDPOINTS if ep in merged}
 
+    def endpoint_capabilities(self, endpoint, *, board=None, data_dir=None):
+        """Return the capability dict for one of the seven `ENDPOINTS`."""
+        adapter = self.for_endpoint(endpoint)
+        caps = adapter.capabilities(board=board, data_dir=data_dir)
+        return caps[endpoint]
+
     def snapshot(
         self,
         *,
@@ -161,6 +167,10 @@ def get_adapter(host_id):
 
 def adapter_for_endpoint(endpoint):
     return DEFAULT_REGISTRY.for_endpoint(endpoint)
+
+
+def endpoint_capabilities(endpoint, *, board=None, data_dir=None):
+    return DEFAULT_REGISTRY.endpoint_capabilities(endpoint, board=board, data_dir=data_dir)
 
 
 def snapshot(*, board=None, data_dir=None, home=None, refresh=False, detect=True, **detect_kwargs):

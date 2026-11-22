@@ -25,6 +25,7 @@ from tatai.core.dispatch import dispatch_ready_cli_followups
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.codex.app import cached_codex_suggestions
 from tatai.web.auth import AuthManager, load_or_create_connector_token
@@ -122,6 +123,8 @@ class Board(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(32)
         self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
         self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
+        self.permissions = PermissionSettings(paths.DATA_DIR / PERMISSIONS_FILENAME, board=self)
+        self.approvals = create_board_approvals(self, self.permissions)
         try:
             markers = json.loads(paths.READ_MARKERS_FILE.read_text(encoding='utf-8'))
             self.read_markers = markers if isinstance(markers, dict) else {}
@@ -137,6 +140,15 @@ class Board(ThreadingHTTPServer):
             self.followup_requests = requests if isinstance(requests, dict) else {}
         except (OSError, ValueError):
             self.followup_requests = {}
+
+    def server_close(self):
+        approvals = getattr(self, 'approvals', None)
+        if approvals is not None and hasattr(approvals, 'close'):
+            try:
+                approvals.close()
+            except Exception:
+                pass
+        super().server_close()
 
     def save_observed_sessions(self):
         with self.lock:
