@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai import paths
 
 SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=')
@@ -23,7 +24,7 @@ class BoardHTTPTest(unittest.TestCase):
             'FOLLOWUP_REQUESTS_FILE':self.folder/'followup-requests.json','CREATED_THREADS_FILE':self.folder/'created-threads.json',
             'UPLOADS_DIR':self.folder/'uploads'}
         for name,value in values.items():
-            item=patch.object(server,name,value);item.start();self.addCleanup(item.stop)
+            item=patch.object(paths,name,value);item.start();self.addCleanup(item.stop)
         for item in [patch.object(server.session_hosts,'DATA_DIR',self.folder),
                      patch.object(server.session_hosts,'DB',self.folder/'hosts.sqlite3'),
                      patch.object(server.session_hosts,'observed_sessions',return_value=[]),
@@ -36,7 +37,7 @@ class BoardHTTPTest(unittest.TestCase):
             item.start();self.addCleanup(item.stop)
         self.board=server.Board(('127.0.0.1',0),server.Handler)
         self.port=self.board.server_address[1]
-        item=patch.object(server,'PORT',self.port);item.start();self.addCleanup(item.stop)
+        item=patch.object(paths,'PORT',self.port);item.start();self.addCleanup(item.stop)
         self.board.sessions[SID]={'session_id':SID,'title':'测试会话','status':'completed','updated_at':1,
                                   'last_activity_at':1,'created_by_board':True,'app_unread':True}
         self.board.available_models=Mock(return_value=[{'id':'test-model','efforts':['high'],'default_effort':'high'}])

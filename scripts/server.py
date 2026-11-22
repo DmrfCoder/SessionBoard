@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from service_runtime import capture_runtime
 RUNTIME = capture_runtime(Path(__file__).resolve().parents[1])
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(1, str(Path(__file__).resolve().parents[1]))  # tatai/ sits beside scripts/ in a checkout and in a release
 import shlex
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server
 from app_native_bridge import AppNativeBridge, NativeUnavailable, RELAY_SOCKET, delegated_prompt, native_session_idle, relay_health
@@ -43,15 +45,9 @@ import antigravity_sessions
 import antigravity_statusline
 import antigravity_followups as antigravity_queue
 import project_groups
-HOST = '127.0.0.1'
-PORT = int(os.environ.get('BOARD_PORT', '50544'))
-SERVICE = 'session-board'
-DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex' / 'session-board-ui')
-RUNTIME['data_dir'] = str(DATA_DIR.resolve())
-SESSIONS_DIR = Path.home() / '.codex' / 'sessions'
-CLAUDE_USAGE_PATH = DATA_DIR / 'claude-plan-usage.json'
-ANTIGRAVITY_USAGE_PATH = DATA_DIR / 'antigravity-plan-usage.json'
-GLOBAL_STATE = Path.home() / '.codex' / '.codex-global-state.json'
+from tatai import identity, paths
+import tatai.paths  # for functions whose own local variable is called `paths`
+RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 UUID_TEXT = re.compile('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
@@ -69,13 +65,7 @@ ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
-READ_MARKERS_FILE = DATA_DIR / 'read-markers.json'
-ARCHIVED_FILE = DATA_DIR / 'archived-sessions.json'
-FOLLOWUP_REQUESTS_FILE = DATA_DIR / 'followup-requests.json'
-CREATED_THREADS_FILE = DATA_DIR / 'created-threads.json'
 BOARD_IMAGES_MARKER = '\n\n<codex-board-images>\n'
-UPLOADS_DIR = DATA_DIR / 'uploads'
-DRAFTS_DIR = UPLOADS_DIR / '.drafts'  # images pasted into a session that does not exist yet
 DRAFT_KEEP_SECONDS = 24 * 60 * 60
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 IMAGE_FORMATS = {'image/jpeg': ('jpg', lambda data: data.startswith(b'\xff\xd8\xff')), 'image/png': ('png', lambda data: data.startswith(b'\x89PNG\r\n\x1a\n')), 'image/webp': ('webp', lambda data: data.startswith(b'RIFF') and data[8:12] == b'WEBP'), 'image/gif': ('gif', lambda data: data.startswith((b'GIF87a', b'GIF89a'))), 'image/heic': ('heic', lambda data: data[4:8] == b'ftyp' and data[8:12] in (b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1')), 'image/heif': ('heic', lambda data: data[4:8] == b'ftyp' and data[8:12] in (b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1'))}
@@ -83,7 +73,7 @@ IMAGE_FORMATS = {'image/jpeg': ('jpg', lambda data: data.startswith(b'\xff\xd8\x
 def uploaded_image_path(session_id, image_id):
     if not UPLOADED_IMAGE_PATH_RE.fullmatch(f'/api/sessions/{session_id}/uploads/{image_id}'):
         raise ValueError('image id')
-    path = UPLOADS_DIR / session_id / image_id
+    path = paths.UPLOADS_DIR / session_id / image_id
     if not path.is_file():
         raise ValueError('image missing')
     return path
@@ -101,7 +91,7 @@ def claude_can_read_upload(session_id, tool_input):
             return False
         info = expected.lstat()
         return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and expected.resolve(strict=True) == UPLOADS_DIR.parent.resolve() / UPLOADS_DIR.name / session_id / path.name)
+                and expected.resolve(strict=True) == paths.UPLOADS_DIR.parent.resolve() / paths.UPLOADS_DIR.name / session_id / path.name)
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -122,7 +112,7 @@ def antigravity_can_read_upload(session_id, tool_name, tool_input, launch_id=Non
                 continue
             info = expected.lstat()
             if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                    and expected.resolve(strict=True) == UPLOADS_DIR.parent.resolve() / UPLOADS_DIR.name / owner_id / path.name):
+                    and expected.resolve(strict=True) == paths.UPLOADS_DIR.parent.resolve() / paths.UPLOADS_DIR.name / owner_id / path.name):
                 return True
         except (OSError, ValueError, RuntimeError):
             continue
@@ -136,7 +126,7 @@ CHAT_NAME = '纯聊天'
 
 def chat_folder():
     """The board's own empty working folder for "no project" chats (both hosts need a cwd)."""
-    folder = DATA_DIR / CHAT_NAME
+    folder = paths.DATA_DIR / CHAT_NAME
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return claude_launch.real_path(str(folder)) or str(folder)
 
@@ -151,7 +141,7 @@ def draft_images(draft_id, image_ids):
     for image_id in image_ids:
         if not isinstance(image_id, str) or not UPLOADED_IMAGE_PATH_RE.fullmatch(f'/api/sessions/{draft_id}/uploads/{image_id}'):
             raise ValueError('image id')
-        path = DRAFTS_DIR / draft_id / image_id
+        path = tatai.paths.DRAFTS_DIR / draft_id / image_id
         if not path.is_file():
             raise ValueError('image missing')
         paths.append(path)
@@ -162,7 +152,7 @@ def adopt_draft_images(paths, session_id):
     """File a draft's images under the session they started, where the board serves them."""
     if not paths:
         return []
-    directory = UPLOADS_DIR / session_id
+    directory = tatai.paths.UPLOADS_DIR / session_id
     directory.mkdir(mode=448, parents=True, exist_ok=True)
     adopted = []
     for path in paths:
@@ -179,7 +169,7 @@ def adopt_draft_images(paths, session_id):
 def prune_drafts(now=None):
     now = time.time() if now is None else now
     try:
-        drafts = list(DRAFTS_DIR.iterdir())
+        drafts = list(paths.DRAFTS_DIR.iterdir())
     except OSError:
         return
     for draft in drafts:
@@ -202,9 +192,8 @@ def image_prompt(question, paths, tool='view_image'):
         return question
     payload = {'images': [{'id': path.name, 'path': str(path)} for path in paths]}
     return (question or '请查看并描述附件图片。') + BOARD_IMAGES_MARKER + f'以下是本轮用户上传的图片。请先使用 {tool} 读取这些本机文件，再回答用户：\n' + json.dumps(payload, ensure_ascii=False) + '\n</codex-board-images>'
-ASSETS_DIR = Path(__file__).resolve().parents[1] / 'assets'
-PAGE = (ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
-VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
+PAGE = (paths.ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
+VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (paths.ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (paths.ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
 
 def codex_task(task):
     """Only Codex tasks may be checked against the Codex App or its rollouts."""
@@ -223,7 +212,7 @@ def cached_codex_suggestions(restored, created_ids):
                   if sid not in created_ids and codex_task(row) and not row.get('created_by_board')
                   and row.get('last_event') in {'UserPromptSubmit', 'Interrupt'}
                   and row.get('title') == CODEX_SUGGESTION_HEADER}
-    for directory in (SESSIONS_DIR, SESSIONS_DIR.with_name('archived_sessions')):
+    for directory in (paths.SESSIONS_DIR, paths.SESSIONS_DIR.with_name('archived_sessions')):
         if not candidates:
             break
         for path in directory.rglob('*.jsonl'):
@@ -275,7 +264,7 @@ def wake_claude_app_sessions(board, now=None, opener=None):
             if opener(local_id):
                 opened.append(sid)
         except Exception as exc:
-            with (DATA_DIR / 'companion.log').open('a') as output:
+            with (paths.DATA_DIR / 'companion.log').open('a') as output:
                 output.write(f'{time.time():.0f} claude app wake: {type(exc).__name__}: {exc}\n')
     return opened
 
@@ -341,13 +330,13 @@ def hand_off_stale_claude_followups(board, now=None, launcher=None):
                     claude_handoffs(board).pop(request_id, None)  # delivered or canceled meanwhile
                 continue
             images = [path for path in BOARD_IMAGE_PATH.findall(request['prompt'])
-                      if path.startswith(str(UPLOADS_DIR) + '/') and os.path.isfile(path)]
+                      if path.startswith(str(paths.UPLOADS_DIR) + '/') and os.path.isfile(path)]
             title = editable_prompt(request['prompt']).strip().splitlines()[0][:70] if editable_prompt(request['prompt']).strip() else '查看图片'
             try:
-                upload_dirs = [UPLOADS_DIR / target] + sorted({str(Path(path).parent) for path in images})
+                upload_dirs = [paths.UPLOADS_DIR / target] + sorted({str(Path(path).parent) for path in images})
                 launcher(folder, handoff_prompt(task, request['prompt']), native=native, readable=images,
                          upload_dirs=upload_dirs,
-                         title='续：' + title, log_dir=DATA_DIR / 'claude-launch', usage_path=CLAUDE_USAGE_PATH)
+                         title='续：' + title, log_dir=paths.DATA_DIR / 'claude-launch', usage_path=paths.CLAUDE_USAGE_PATH)
             except Exception:
                 claude_queue.unmove(request_id)
                 raise
@@ -362,7 +351,7 @@ def hand_off_stale_claude_followups(board, now=None, launcher=None):
         except Exception as exc:
             with board.lock:
                 claude_handoffs(board)[request_id] = {'target': None, 'error': str(exc)[:300], 'at': now}
-            with (DATA_DIR / 'companion.log').open('a') as output:
+            with (paths.DATA_DIR / 'companion.log').open('a') as output:
                 output.write(f'{time.time():.0f} claude handoff {sid}: {type(exc).__name__}: {exc}\n')
     return moved
 
@@ -423,7 +412,7 @@ def mark_claude_stopped(task, now=None):
 def claude_prefs(board):
     prefs = getattr(board, 'claude_prefs', None)
     if prefs is None:
-        prefs = board.claude_prefs = claude_queue.Preferences(DATA_DIR / 'claude-prefs.json')
+        prefs = board.claude_prefs = claude_queue.Preferences(paths.DATA_DIR / 'claude-prefs.json')
     return prefs
 
 
@@ -479,7 +468,7 @@ def antigravity_stops(board):
 def antigravity_prefs(board):
     prefs = getattr(board, 'antigravity_prefs', None)
     if prefs is None:
-        prefs = board.antigravity_prefs = antigravity_queue.Preferences(DATA_DIR / 'antigravity-prefs.json')
+        prefs = board.antigravity_prefs = antigravity_queue.Preferences(paths.DATA_DIR / 'antigravity-prefs.json')
     return prefs
 
 
@@ -503,7 +492,7 @@ _antigravity_last_wake = 0.0
 
 def get_antigravity_transport_mode(data_dir=None):
     """Read Antigravity transport mode ('app' default, or 'cli'); never writes on read."""
-    path = (Path(data_dir) if data_dir is not None else DATA_DIR) / 'antigravity-transport.json'
+    path = (Path(data_dir) if data_dir is not None else paths.DATA_DIR) / 'antigravity-transport.json'
     try:
         raw = json.loads(path.read_text(encoding='utf-8'))
         mode = raw.get('mode') if isinstance(raw, dict) else None
@@ -518,7 +507,7 @@ def set_antigravity_transport_mode(mode, data_dir=None):
     """Validate and atomically persist Antigravity transport mode ('app' or 'cli')."""
     if mode not in ANTIGRAVITY_TRANSPORT_MODES:
         raise ValueError('Antigravity 通道只能是 app 或 cli')
-    base = Path(data_dir) if data_dir is not None else DATA_DIR
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = base / 'antigravity-transport.json'
     temporary = target.with_name(f'.{target.name}.{os.getpid()}.{secrets.token_hex(4)}')
@@ -931,7 +920,7 @@ def antigravity_is_headless(board, session_id, launch_id=None):
     """
     task = board.sessions.get(session_id) or {}
     effective_launch = launch_id or task.get('launch_id')
-    return antigravity_launch.board_launched(effective_launch, DATA_DIR / 'antigravity-launch')
+    return antigravity_launch.board_launched(effective_launch, paths.DATA_DIR / 'antigravity-launch')
 
 
 def restore_antigravity_followup(board, session_id):
@@ -1167,7 +1156,7 @@ def launch_cli_followup_spec(board, session_id, spec):
             target_thread_id,
             effective_prompt,
             board.update_followup,
-            DATA_DIR / 'companion.log',
+            paths.DATA_DIR / 'companion.log',
             model=model,
             effort=effort,
             root_session_id=session_id,
@@ -1269,8 +1258,8 @@ def launch_cli_followup_spec(board, session_id, spec):
             effort=effort,
             read_only=read_only,
             readable=image_paths,
-            upload_dirs=[UPLOADS_DIR / session_id],
-            usage_path=CLAUDE_USAGE_PATH,
+            upload_dirs=[paths.UPLOADS_DIR / session_id],
+            usage_path=paths.CLAUDE_USAGE_PATH,
         )
         turn_id = f'claude-cli-{request_id[:16]}'
         if read_only:
@@ -1301,12 +1290,12 @@ def launch_cli_followup_spec(board, session_id, spec):
             root_session_id=session_id,
             cwd=cwd,
             command=cmd,
-            env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=DATA_DIR, port=PORT),
+            env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
             target_native_id=target_native_id,
             clean_prompt=clean_prompt,
             read_only=read_only,
             turn_id=turn_id,
-            data_dir=DATA_DIR,
+            data_dir=paths.DATA_DIR,
             on_change=board.update_followup,
             on_complete=_on_claude_complete,
         )
@@ -1346,7 +1335,7 @@ def launch_cli_followup_spec(board, session_id, spec):
         root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
         is_cli_root = bool(task.get('created_by_board') or (root_path and 'antigravity-cli' in root_path.parts))
         cont = cli_continuations.get(session_id)
-        extra_dirs = [UPLOADS_DIR / session_id] if image_paths or (UPLOADS_DIR / session_id).is_dir() else []
+        extra_dirs = [paths.UPLOADS_DIR / session_id] if image_paths or (paths.UPLOADS_DIR / session_id).is_dir() else []
         if is_cli_root and not (cont and cont.get('active_cli_id')):
             mode = 'resume'
             target_native_id = native
@@ -1390,7 +1379,7 @@ def launch_cli_followup_spec(board, session_id, spec):
                     cwd=cwd,
                     root_transcript_path=root_path,
                     root_messages=root_rendered,
-                    data_dir=DATA_DIR,
+                    data_dir=paths.DATA_DIR,
                 )
                 effective_prompt = cli_continuations.wrap_with_handoff(handoff_text, prompt)
                 extra_dirs.append(handoff_file.parent)
@@ -1403,7 +1392,7 @@ def launch_cli_followup_spec(board, session_id, spec):
             model=model,
             effort=effort,
             extra_dirs=extra_dirs,
-            data_dir=DATA_DIR,
+            data_dir=paths.DATA_DIR,
         )
         turn_id = f'agy-cli-{request_id[:16]}'
         if read_only:
@@ -1446,12 +1435,12 @@ def launch_cli_followup_spec(board, session_id, spec):
             root_session_id=session_id,
             cwd=cwd,
             command=cmd,
-            env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=DATA_DIR, port=PORT),
+            env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
             target_native_id=target_native_id,
             clean_prompt=clean_prompt,
             read_only=read_only,
             turn_id=turn_id,
-            data_dir=DATA_DIR,
+            data_dir=paths.DATA_DIR,
             on_change=board.update_followup,
             on_session_id=_on_agy_session,
             on_complete=_on_agy_complete,
@@ -1491,7 +1480,7 @@ def launch_cli_followup_spec(board, session_id, spec):
 
 def antigravity_status(board):
     try:
-        state = json.loads((DATA_DIR / 'antigravity-integration.json').read_text(encoding='utf-8'))
+        state = json.loads((paths.DATA_DIR / 'antigravity-integration.json').read_text(encoding='utf-8'))
         plugin_enabled = bool(isinstance(state, dict) and (state.get('enabled') or state.get('desired_enabled')))
     except (OSError, ValueError):
         plugin_enabled = False
@@ -1543,7 +1532,7 @@ def app_unread_ids(state):
 
 def observation_boundary(now):
     """Keep the task window across service restarts, but reset after a Mac reboot."""
-    state_path = DATA_DIR / 'observation-boundary.json'
+    state_path = paths.DATA_DIR / 'observation-boundary.json'
     try:
         boot = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.boottime'], text=True, timeout=1)
         boot_id = int(re.search('sec = (\\d+)', boot).group(1))
@@ -1561,7 +1550,7 @@ def observation_boundary(now):
             return float(value)
     previous_boot = state.get('boot_id') is not None and state.get('boot_id') != boot_id
     try:
-        start = float(os.environ['BOARD_OBSERVED_SINCE']) if not previous_boot else now
+        start = float(os.environ[identity.ENV_OBSERVED_SINCE]) if not previous_boot else now
     except (KeyError, ValueError):
         start = now
     if not (boot_id is not None and boot_id <= start <= now):
@@ -1584,10 +1573,10 @@ class Board(ThreadingHTTPServer):
         self.event_seq = 0
         self.observed_since = observation_boundary(self.booted_at)
         self.sessions = {}
-        self.observed_sessions_path = DATA_DIR / 'observed-sessions.json'
+        self.observed_sessions_path = paths.DATA_DIR / 'observed-sessions.json'
         self.excluded_sessions = set()
         try:
-            created = json.loads(CREATED_THREADS_FILE.read_text(encoding='utf-8'))
+            created = json.loads(paths.CREATED_THREADS_FILE.read_text(encoding='utf-8'))
             if isinstance(created, dict):
                 self.sessions = {sid: task for (sid, task) in created.items() if isinstance(task, dict) and SESSION_ID_RE.fullmatch(f'{sid}.jsonl')}
         except (OSError, ValueError):
@@ -1631,17 +1620,17 @@ class Board(ThreadingHTTPServer):
         self.usage_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         try:
-            markers = json.loads(READ_MARKERS_FILE.read_text(encoding='utf-8'))
+            markers = json.loads(paths.READ_MARKERS_FILE.read_text(encoding='utf-8'))
             self.read_markers = markers if isinstance(markers, dict) else {}
         except (OSError, ValueError):
             self.read_markers = {}
         try:
-            archived = json.loads(ARCHIVED_FILE.read_text(encoding='utf-8'))
+            archived = json.loads(paths.ARCHIVED_FILE.read_text(encoding='utf-8'))
             self.archived_sessions = {k: v for k, v in archived.items() if isinstance(v, (int, float))} if isinstance(archived, dict) else {}
         except (OSError, ValueError):
             self.archived_sessions = {}
         try:
-            requests = json.loads(FOLLOWUP_REQUESTS_FILE.read_text(encoding='utf-8'))
+            requests = json.loads(paths.FOLLOWUP_REQUESTS_FILE.read_text(encoding='utf-8'))
             self.followup_requests = requests if isinstance(requests, dict) else {}
         except (OSError, ValueError):
             self.followup_requests = {}
@@ -1662,19 +1651,19 @@ class Board(ThreadingHTTPServer):
         if len(self.followup_requests) > 2000:
             latest = sorted(self.followup_requests.items(), key=lambda pair: pair[1], reverse=True)[:1000]
             self.followup_requests = dict(latest)
-        temporary = FOLLOWUP_REQUESTS_FILE.with_name(f'.{FOLLOWUP_REQUESTS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
+        temporary = paths.FOLLOWUP_REQUESTS_FILE.with_name(f'.{paths.FOLLOWUP_REQUESTS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
         descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
             json.dump(self.followup_requests, output)
-        os.replace(temporary, FOLLOWUP_REQUESTS_FILE)
+        os.replace(temporary, paths.FOLLOWUP_REQUESTS_FILE)
 
     def save_created_threads(self):
         created = {sid: task for (sid, task) in self.sessions.items() if task.get('created_by_board')}
-        temporary = CREATED_THREADS_FILE.with_name(f'.{CREATED_THREADS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
+        temporary = paths.CREATED_THREADS_FILE.with_name(f'.{paths.CREATED_THREADS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
         descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
             json.dump(created, output, ensure_ascii=False)
-        os.replace(temporary, CREATED_THREADS_FILE)
+        os.replace(temporary, paths.CREATED_THREADS_FILE)
         persist_observed(self)
 
     def mark_read(self, session_id):
@@ -1684,11 +1673,11 @@ class Board(ThreadingHTTPServer):
                 return False
             seen_at = task.get('last_activity_at', task.get('updated_at', 0))
             self.read_markers[session_id] = max(self.read_markers.get(session_id, 0), seen_at)
-            temporary = READ_MARKERS_FILE.with_name(f'.{READ_MARKERS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
+            temporary = paths.READ_MARKERS_FILE.with_name(f'.{paths.READ_MARKERS_FILE.name}.{os.getpid()}.{threading.get_ident()}')
             descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
                 json.dump(self.read_markers, output)
-            os.replace(temporary, READ_MARKERS_FILE)
+            os.replace(temporary, paths.READ_MARKERS_FILE)
             return True
 
     def set_archived(self, session_id, archived):
@@ -1706,11 +1695,11 @@ class Board(ThreadingHTTPServer):
                 marks[session_id] = time.time()
             else:
                 marks.pop(session_id, None)
-            temporary = ARCHIVED_FILE.with_name(f'.{ARCHIVED_FILE.name}.{os.getpid()}.{threading.get_ident()}')
+            temporary = paths.ARCHIVED_FILE.with_name(f'.{paths.ARCHIVED_FILE.name}.{os.getpid()}.{threading.get_ident()}')
             descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
                 json.dump(marks, output)
-            os.replace(temporary, ARCHIVED_FILE)
+            os.replace(temporary, paths.ARCHIVED_FILE)
             return True
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
@@ -1977,7 +1966,7 @@ def host_app_icon(bundles, name):
             if car.is_file():
                 try:
                     stamp = int(car.stat().st_mtime)
-                    cache = DATA_DIR / 'host-icons' / f'antigravity-logo-{stamp}.png'
+                    cache = paths.DATA_DIR / 'host-icons' / f'antigravity-logo-{stamp}.png'
                     if not cache.is_file():
                         cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                         temporary = cache.with_suffix('.tmp.png')
@@ -1996,7 +1985,7 @@ def host_app_icon(bundles, name):
             icon_name = info.get('CFBundleIconFile') or ''
             source = app / 'Contents' / 'Resources' / (icon_name if icon_name.endswith('.icns') else icon_name + '.icns')
             stamp = int(source.stat().st_mtime)
-            cache = DATA_DIR / 'host-icons' / f'{name}-{stamp}.png'
+            cache = paths.DATA_DIR / 'host-icons' / f'{name}-{stamp}.png'
             if not cache.is_file():
                 cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 temporary = cache.with_suffix('.tmp.png')
@@ -2149,7 +2138,7 @@ def read_claude_transcript(board, session_id):
             if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
-            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), DATA_DIR)
+            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), paths.DATA_DIR)
             images_map.update(locations)
             msg = {
                 'role': item['role'],
@@ -2251,7 +2240,7 @@ def read_antigravity_transcript(board, session_id):
                     if (message_index, image_index) in images_map:
                         images_map[actual_idx, image_index] = images_map.pop((message_index, image_index))
                         images[image_index]['url'] = f'/api/sessions/{session_id}/images/{actual_idx}/{image_index}'
-            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], actual_idx, len(images), DATA_DIR)
+            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], actual_idx, len(images), paths.DATA_DIR)
             images_map.update(locations)
             msg = {
                 'role': item['role'],
@@ -2546,7 +2535,7 @@ def _find_codex_rollout(board, thread_id):
     with board.lock:
         path = board.rollout_paths.get(thread_id)
     if path is None:
-        path = next(SESSIONS_DIR.rglob(f'*{thread_id}.jsonl'), None)
+        path = next(paths.SESSIONS_DIR.rglob(f'*{thread_id}.jsonl'), None)
         if path is not None:
             with board.lock:
                 board.rollout_paths[thread_id] = path
@@ -2608,7 +2597,7 @@ def _read_codex_transcript(board, session_id):
                 images.extend(board_images)
             if not content and not images:
                 continue
-            (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), DATA_DIR)
+            (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), paths.DATA_DIR)
             images_map.update(locations)
             msg = {
                 'role': role,
@@ -2764,7 +2753,7 @@ def watch_rollouts(board):
     stats_by_session = {}
     while True:
         try:
-            for (root, _, names) in os.walk(SESSIONS_DIR):
+            for (root, _, names) in os.walk(paths.SESSIONS_DIR):
                 for name in names:
                     match = SESSION_ID_RE.search(name)
                     if not match:
@@ -2870,7 +2859,7 @@ def watch_rollouts(board):
                                 task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
             persist_observed(board)
         except Exception as exc:
-            with (DATA_DIR / 'watcher.log').open('a') as output:
+            with (paths.DATA_DIR / 'watcher.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
         time.sleep(2)
 
@@ -2976,7 +2965,7 @@ def watch_waiting_followups(board):
             dispatch_ready_cli_followups(board)
             expire_stale_sidecar_jobs(board)
         except Exception as exc:
-            with (DATA_DIR / 'companion.log').open('a') as output:
+            with (paths.DATA_DIR / 'companion.log').open('a') as output:
                 output.write(f'{time.time():.0f} retry: {type(exc).__name__}: {exc}\n')
         time.sleep(1.5)
 
@@ -2989,7 +2978,7 @@ def refresh_display_metadata(board):
                 session_ids = [sid for (sid, task) in board.sessions.items() if codex_task(task)]
             if session_ids:
                 try:
-                    state = json.loads(GLOBAL_STATE.read_text(encoding='utf-8'))
+                    state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     state = {}
                 projects = state.get('local-projects') or {}
@@ -3028,7 +3017,7 @@ def refresh_display_metadata(board):
             with board.lock:
                 transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
             for session_id in transient_ids:
-                if next(SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
+                if next(paths.SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
                     continue
                 with board.lock:
                     task = board.sessions.get(session_id)
@@ -3037,7 +3026,7 @@ def refresh_display_metadata(board):
                         board.followups.pop(session_id, None)
             persist_observed(board)
         except Exception as exc:
-            with (DATA_DIR / 'metadata.log').open('a') as output:
+            with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
         time.sleep(20)
 
@@ -3046,13 +3035,13 @@ _codex_roots_cache = {'mtime': None, 'roots': {}}
 def codex_project_roots():
     """Codex App project folders and their names, re-read only when the state file changes."""
     try:
-        mtime = GLOBAL_STATE.stat().st_mtime
+        mtime = paths.GLOBAL_STATE.stat().st_mtime
     except OSError:
         return _codex_roots_cache['roots']
     if mtime != _codex_roots_cache['mtime']:
         roots = {}
         try:
-            state = json.loads(GLOBAL_STATE.read_text(encoding='utf-8'))
+            state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
             for project in (state.get('local-projects') or {}).values():
                 if isinstance(project, dict) and isinstance(project.get('name'), str):
                     for root in project.get('rootPaths') or []:
@@ -3088,7 +3077,7 @@ def refresh_claude_metadata(board):
             if wanted:
                 apply_claude_metadata(board, claude_sessions.desktop_metadata())
         except Exception as exc:
-            with (DATA_DIR / 'metadata.log').open('a') as output:
+            with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} claude: {type(exc).__name__}: {exc}\n')
         time.sleep(20)
 
@@ -3220,7 +3209,7 @@ def refresh_antigravity_metadata(board):
         try:
             sync_antigravity_sessions(board)
         except Exception as exc:
-            with (DATA_DIR / 'metadata.log').open('a') as output:
+            with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} antigravity: {type(exc).__name__}: {exc}\n')
         time.sleep(5)
 
@@ -3278,7 +3267,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(status, json.dumps(value, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
     def valid_host(self):
-        return self.headers.get('Host') in {f'{HOST}:{PORT}', HOST}
+        return self.headers.get('Host') in {f'{paths.HOST}:{paths.PORT}', paths.HOST}
 
     def do_GET(self):
         if not self.valid_host():
@@ -3290,7 +3279,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path in VENDOR_SCRIPTS:
             self.send_bytes(200, VENDOR_SCRIPTS[path], 'text/javascript; charset=utf-8')
         elif path == '/health':
-            status = {'service': SERVICE, 'pid': RUNTIME['pid'],
+            status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
                 'runtime': dict(RUNTIME), 'booted_at': self.server.booted_at,
                 'observed_since': self.server.observed_since}
             if parse_qs(urlsplit(self.path).query).get('scope') != ['runtime']:
@@ -3376,7 +3365,7 @@ class Handler(BaseHTTPRequestHandler):
         elif (match := CLAUDE_LAUNCH_PATH_RE.fullmatch(path)):
             native = match.group(1)
             self.send_json(200, {'screen': claude_launch.screen_name(native),
-                                 'terminal': claude_launch.startup_screen(native, DATA_DIR / 'claude-launch')})
+                                 'terminal': claude_launch.startup_screen(native, paths.DATA_DIR / 'claude-launch')})
         elif (match := ANTIGRAVITY_LAUNCH_PATH_RE.fullmatch(path)):
             launch_id = match.group(1)
             with self.server.lock:
@@ -3384,7 +3373,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {'launchId': launch_id,
                                  'screen': antigravity_launch.screen_name(launch_id),
                                  'threadId': info.get('session_id'),
-                                 'terminal': antigravity_launch.launch_terminal(launch_id, DATA_DIR / 'antigravity-launch')})
+                                 'terminal': antigravity_launch.launch_terminal(launch_id, paths.DATA_DIR / 'antigravity-launch')})
         elif path == '/api/folders':
             query = parse_qs(urlsplit(self.path).query)
             try:
@@ -3441,7 +3430,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_bytes(200, icon, 'image/png', cache='private, max-age=86400')
         elif path == '/api/claude-usage-limits':
-            usage = claude_sessions.latest_plan_usage(CLAUDE_USAGE_PATH)
+            usage = claude_sessions.latest_plan_usage(paths.CLAUDE_USAGE_PATH)
             self.send_json(200, usage or {'windows': [], 'sampledAt': None})
         elif path == '/api/antigravity-transport':
             self.send_json(200, {'mode': get_antigravity_transport_mode(),
@@ -3449,12 +3438,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/antigravity-usage-limits':
             force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
             if force:
-                snapshot = antigravity_statusline.sample_now(DATA_DIR, force=True)
+                snapshot = antigravity_statusline.sample_now(paths.DATA_DIR, force=True)
             else:
-                snapshot = antigravity_statusline.probe_Snapshot(ANTIGRAVITY_USAGE_PATH)
+                snapshot = antigravity_statusline.probe_Snapshot(paths.ANTIGRAVITY_USAGE_PATH)
                 sampled_at = snapshot.get('sampledAt')
                 if not snapshot.get('windows') or not isinstance(sampled_at, (int, float)) or time.time() - sampled_at > 600:
-                    if antigravity_statusline.trigger_background_sample(DATA_DIR):
+                    if antigravity_statusline.trigger_background_sample(paths.DATA_DIR):
                         snapshot = dict(snapshot, sampling=True)
             self.send_json(200, snapshot)
         elif path == '/api/usage-limits':
@@ -3787,8 +3776,8 @@ class Handler(BaseHTTPRequestHandler):
                 model=model,
                 effort=effort,
                 readable=paths,
-                upload_dirs=[UPLOADS_DIR / session_id],
-                usage_path=CLAUDE_USAGE_PATH,
+                upload_dirs=[tatai.paths.UPLOADS_DIR / session_id],
+                usage_path=tatai.paths.CLAUDE_USAGE_PATH,
             )
             now = time.time()
             turn_id = f'claude-new-{native[:8]}'
@@ -3797,11 +3786,11 @@ class Handler(BaseHTTPRequestHandler):
                 root_session_id=session_id,
                 cwd=root,
                 command=cmd,
-                env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=DATA_DIR, port=PORT),
+                env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
                 target_native_id=native,
                 clean_prompt=prompt,
                 turn_id=turn_id,
-                data_dir=DATA_DIR,
+                data_dir=tatai.paths.DATA_DIR,
                 on_change=self.server.update_followup,
             )
             with self.server.lock:
@@ -4093,7 +4082,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             paths = adopt_draft_images(images, launch_id)
-            extra_dirs = [UPLOADS_DIR / launch_id] if paths else []
+            extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
             full_prompt = image_prompt(prompt, paths, tool='read_file')
             cmd = cli_turn_runner.build_antigravity_command(
                 root,
@@ -4102,7 +4091,7 @@ class Handler(BaseHTTPRequestHandler):
                 model=model,
                 effort=effort,
                 extra_dirs=extra_dirs,
-                data_dir=DATA_DIR,
+                data_dir=tatai.paths.DATA_DIR,
             )
             turn_id = f'agy-new-{launch_id[:8]}'
 
@@ -4157,10 +4146,10 @@ class Handler(BaseHTTPRequestHandler):
                 root_session_id=None,
                 cwd=root,
                 command=cmd,
-                env=cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=DATA_DIR, port=PORT),
+                env=cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
                 clean_prompt=prompt,
                 turn_id=turn_id,
-                data_dir=DATA_DIR,
+                data_dir=tatai.paths.DATA_DIR,
                 on_change=self.server.update_followup,
                 on_session_id=_bind_new_agy,
             )
@@ -4241,7 +4230,7 @@ class Handler(BaseHTTPRequestHandler):
             bridge = None
             if prompt or images:
                 # One app-server process creates the thread and runs its first turn.
-                bridge = AppServerBridge(None, '', self.server.update_followup, DATA_DIR / 'companion.log',
+                bridge = AppServerBridge(None, '', self.server.update_followup, tatai.paths.DATA_DIR / 'companion.log',
                                          start_params={'projectId': project_id, 'cwd': root})
                 bridge.start()
                 if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
@@ -4529,7 +4518,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {'enabled': enabled})
 
     def read_browser_json(self, limit):
-        if self.headers.get('Origin') != f'http://{HOST}:{PORT}':
+        if self.headers.get('Origin') != f'http://{paths.HOST}:{paths.PORT}':
             raise PermissionError('origin')
         if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
             raise ValueError('content type')
@@ -4545,7 +4534,7 @@ class Handler(BaseHTTPRequestHandler):
             if not known:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
-        if self.headers.get('Origin') != f'http://{HOST}:{PORT}':
+        if self.headers.get('Origin') != f'http://{paths.HOST}:{paths.PORT}':
             self.send_json(403, {'error': '来源无效'})
             return
         content_type = self.headers.get('Content-Type', '').split(';', 1)[0]
@@ -4567,7 +4556,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if draft:
             prune_drafts()
-        directory = (DRAFTS_DIR if draft else UPLOADS_DIR) / session_id
+        directory = (paths.DRAFTS_DIR if draft else paths.UPLOADS_DIR) / session_id
         directory.mkdir(mode=448, parents=True, exist_ok=True)
         if draft and len(list(directory.iterdir())) >= 8:
             self.send_json(413, {'error': '一次最多附 4 张图片'})
@@ -5097,7 +5086,7 @@ class Handler(BaseHTTPRequestHandler):
                     begin_board_request(session_id, request_question)
                 from trae_native_bridge import TraeNativeBridge
                 now = time.time()
-                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
+                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
                 self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'bridge': bridge}
                 self.server.record_followup_request(session_id, request_id)
                 followup_outbox.upsert(
@@ -5261,7 +5250,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
                     return
                 from trae_native_bridge import TraeNativeBridge
-                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), DATA_DIR / 'companion.log', request_id=execution_request_id)
+                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', request_id=execution_request_id)
                 state.update(client_request_id=execution_request_id, not_sent=False, status='starting', error=None, approval=None, confirmation_pending=False, confirmation_stage='executing', bridge=bridge, submitted_at=time.time(), updated_at=time.time())
                 self.server.record_followup_request(session_id, execution_request_id)
             bridge.start()
@@ -5331,7 +5320,7 @@ class Handler(BaseHTTPRequestHandler):
         via = 'local' if self.from_local_browser() else 'remote'
 
         def audit(result, tool=None):
-            with (DATA_DIR / 'claude-remote-decisions.log').open('a', encoding='utf-8') as out:
+            with (paths.DATA_DIR / 'claude-remote-decisions.log').open('a', encoding='utf-8') as out:
                 out.write(json.dumps({'at': time.time(), 'session_id': session_id, 'decision': decision,
                                       'tool': tool, 'via': via, 'result': result}, ensure_ascii=False) + '\n')
 
@@ -5373,7 +5362,7 @@ class Handler(BaseHTTPRequestHandler):
         via = 'local' if self.from_local_browser() else 'remote'
 
         def audit(result, tool=None):
-            with (DATA_DIR / 'antigravity-remote-decisions.log').open('a', encoding='utf-8') as out:
+            with (paths.DATA_DIR / 'antigravity-remote-decisions.log').open('a', encoding='utf-8') as out:
                 out.write(json.dumps({'at': time.time(), 'session_id': session_id, 'decision': decision,
                                       'tool': tool, 'via': via, 'result': result}, ensure_ascii=False) + '\n')
 
@@ -6122,7 +6111,7 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
 
     def handle_hook(self):
-        if self.headers.get('Origin') not in {None, f'http://{HOST}:{PORT}'}:
+        if self.headers.get('Origin') not in {None, f'http://{paths.HOST}:{paths.PORT}'}:
             self.send_error(403)
             return
         if self.headers.get('X-Board-Token') != self.server.token:
@@ -6166,9 +6155,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {'ok': True})
 
 def main():
-    DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
-    with Board((HOST, PORT), Handler) as board:
-        token_path = DATA_DIR / 'token'
+    paths.DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
+    with Board((paths.HOST, paths.PORT), Handler) as board:
+        token_path = paths.DATA_DIR / 'token'
         descriptor = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 384)
         with os.fdopen(descriptor, 'w') as output:
             output.write(board.token)
@@ -6191,7 +6180,7 @@ def main():
                         time.sleep(0.5)
                         feishu_bridge.Notifier(config).run()
                 except Exception as exc:
-                    with (DATA_DIR / 'feishu-bridge.log').open('a') as output:
+                    with (paths.DATA_DIR / 'feishu-bridge.log').open('a') as output:
                         output.write(f'{time.time():.0f} notifier: {exc}\n')
                 time.sleep(10)
         threading.Thread(target=notify_completions, daemon=True, name='feishu-notifier').start()
@@ -6203,7 +6192,7 @@ def main():
                     if config.get('profile') and config.get('chat_id') and config.get('card_replies', True) is not False:
                         feishu_bridge.CardReplies(config).run()
                 except Exception as exc:
-                    with (DATA_DIR / 'feishu-bridge.log').open('a') as output:
+                    with (paths.DATA_DIR / 'feishu-bridge.log').open('a') as output:
                         output.write(f'{time.time():.0f} card replies: {exc}\n')
                 time.sleep(30)
         threading.Thread(target=listen_card_replies, daemon=True, name='feishu-card-replies').start()

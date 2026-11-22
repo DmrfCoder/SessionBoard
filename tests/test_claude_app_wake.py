@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import claude_app_wake as wake
 import claude_followups as cf
 import server
+from tatai import paths
 import session_hosts as hosts
 
 LOCAL_ID = 'local_d3014aa7-5502-47aa-8222-c0b02151f286'
@@ -65,7 +66,7 @@ class BoardWakeTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         for target, name, value in [(hosts, 'DATA_DIR', root), (hosts, 'DB', root / 'hosts.sqlite3'),
-                                    (server, 'DATA_DIR', root)]:
+                                    (paths, 'DATA_DIR', root)]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)

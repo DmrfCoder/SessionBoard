@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai import paths
 import observed_sessions as observations
 import import_observed_sessions as importer
 from app_native_bridge import NativeBusy, NativeUnavailable
@@ -35,7 +36,7 @@ class ObservedSessionsTest(unittest.TestCase):
         for name,value in [('DATA_DIR',self.data),('CREATED_THREADS_FILE',self.data/'created.json'),
                            ('READ_MARKERS_FILE',self.data/'read.json'),('FOLLOWUP_REQUESTS_FILE',self.data/'requests.json'),
                            ('GLOBAL_STATE',self.data/'app-state.json'),('SESSIONS_DIR',self.data/'rollouts')]:
-            q=patch.object(server,name,value);q.start();self.addCleanup(q.stop)
+            q=patch.object(paths,name,value);q.start();self.addCleanup(q.stop)
         for q in [patch.object(server,'observation_boundary',return_value=1),
                   patch.object(server.session_hosts,'observed_sessions',return_value=[])]:
             q.start();self.addCleanup(q.stop)
@@ -57,7 +58,7 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertEqual(second.sessions[SID]['title'],'Observed conversation')
         self.assertEqual(second.sessions[SID]['model'],'model')
         self.assertEqual(second.followups,{})
-        handler.server=second;handler.path='/api/sessions';handler.headers={'Host':server.HOST}
+        handler.server=second;handler.path='/api/sessions';handler.headers={'Host':paths.HOST}
         handler.send_json=Mock()
         with patch.object(server,'relay_connected',return_value=False),patch.object(server.session_hosts,'status',return_value={}):
             handler.do_GET()
@@ -112,8 +113,8 @@ class ObservedSessionsTest(unittest.TestCase):
     def test_restored_suggestion_is_removed_but_same_title_with_rollout_stays(self):
         observations.upsert(self.path,[dict(item(SID),title=SUGGESTION,last_event='Interrupt'),
                                        dict(item(OTHER),title=SUGGESTION,last_event='Interrupt')])
-        server.SESSIONS_DIR.mkdir()
-        (server.SESSIONS_DIR/f'rollout-{OTHER}.jsonl').write_text('{}\n')
+        paths.SESSIONS_DIR.mkdir()
+        (paths.SESSIONS_DIR/f'rollout-{OTHER}.jsonl').write_text('{}\n')
 
         board=self.board()
         board.save_observed_sessions()

@@ -14,6 +14,7 @@ import antigravity_sessions
 import claude_sessions
 import cli_continuations
 import server
+from tatai import paths
 import session_hosts
 
 
@@ -38,8 +39,8 @@ class ReplySourceTests(unittest.TestCase):
         for target, attr, val in [
             (session_hosts, 'DATA_DIR', self.data),
             (session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
-            (server, 'DATA_DIR', self.data),
-            (server, 'SESSIONS_DIR', self.codex_sessions),
+            (paths, 'DATA_DIR', self.data),
+            (paths, 'SESSIONS_DIR', self.codex_sessions),
             (claude_sessions, 'PROJECTS_DIR', self.claude_projects),
             (antigravity_sessions, 'GEMINI_HOME', self.gemini),
         ]:

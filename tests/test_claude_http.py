@@ -15,6 +15,7 @@ import claude_hook_dispatch
 import claude_sessions
 import observed_sessions
 import server
+from tatai import paths
 import session_hosts as hosts
 
 NATIVE = '1a2b3c4d-0000-4000-8000-0000000000aa'
@@ -32,7 +33,7 @@ class ClaudeHTTPTests(unittest.TestCase):
         for target, name, value in [(hosts, 'DATA_DIR', self.root), (hosts, 'DB', self.root / 'hosts.sqlite3'),
                                     (claude_hook_dispatch, 'PROJECTS_DIR', self.projects),
                                     (claude_sessions, 'PROJECTS_DIR', self.projects),
-                                    (server, 'DATA_DIR', self.root)]:
+                                    (paths, 'DATA_DIR', self.root)]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -237,7 +238,7 @@ class ClaudeHTTPTests(unittest.TestCase):
     def test_interrupt_requests_a_hook_stop_for_claude_sessions(self):
         self.hook('UserPromptSubmit', prompt='x')
         status, value = self.call('POST', f'/api/sessions/{self.sid}/interrupt', {'turn_id': 'p'},
-                                  origin=f'http://127.0.0.1:{server.PORT}')
+                                  origin=f'http://127.0.0.1:{paths.PORT}')
         self.assertEqual((status, value['status']), (202, 'stopping'))
         self.assertIn(self.sid, server.claude_stops(self.board))
 

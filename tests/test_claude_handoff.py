@@ -13,6 +13,7 @@ import claude_app_wake as wake
 import claude_followups as cf
 import claude_launch
 import server
+from tatai import paths
 import session_hosts as hosts
 
 LOCAL_ID = 'local_d3014aa7-5502-47aa-8222-c0b02151f286'
@@ -55,7 +56,7 @@ class BoardHandoffTests(unittest.TestCase):
         root = Path(claude_launch.real_path(temporary.name))
         self.root = root
         for target, name, value in [(hosts, 'DATA_DIR', root), (hosts, 'DB', root / 'hosts.sqlite3'),
-                                    (server, 'DATA_DIR', root), (server, 'UPLOADS_DIR', root / 'uploads')]:
+                                    (paths, 'DATA_DIR', root), (paths, 'UPLOADS_DIR', root / 'uploads')]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -94,7 +95,7 @@ class BoardHandoffTests(unittest.TestCase):
         self.assertIn(NATIVE, sent)
         self.assertEqual((options['readable'], options['title']), ([str(image)], '续：看看这个报告'))
         self.assertEqual(hosts.canonical('claude', options['native']), target)
-        self.assertEqual(options['upload_dirs'], [server.UPLOADS_DIR / target, str(image.parent)],
+        self.assertEqual(options['upload_dirs'], [paths.UPLOADS_DIR / target, str(image.parent)],
                          'its own later follow-up images and the moved images pass the read block')
         self.assertEqual(cf.latest_request(self.sid)['state'], 'moved')
         self.assertIsNone(cf.open_request(self.sid), 'the original session can take a new follow-up')

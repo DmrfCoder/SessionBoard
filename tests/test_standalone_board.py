@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai import paths
 import confirmation_gate as gate
 import board_hook_dispatch
 import feishu_bridge
@@ -33,7 +34,7 @@ class StandaloneBoardTest(unittest.TestCase):
             patch.object(server.session_hosts, 'DATA_DIR', self.data),
             patch.object(server.session_hosts, 'DB', self.data/'hosts.sqlite3'),
             patch.object(server.session_hosts, 'owner', return_value={'provider': 'codex'}),
-            patch.object(server, 'DATA_DIR', self.data)]
+            patch.object(paths, 'DATA_DIR', self.data)]
         for item in self.patches:
             item.start()
             self.addCleanup(item.stop)
@@ -42,7 +43,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler = server.Handler.__new__(server.Handler)
         handler.read_browser_json = Mock(return_value=payload or {'prompt': QUESTION, 'client_request_id': 'board-test-request'})
         handler.send_json, handler.send_error = Mock(), Mock()
-        handler.headers = {'Host': f'{server.HOST}:{server.PORT}'}
+        handler.headers = {'Host': f'{paths.HOST}:{paths.PORT}'}
         handler.server = SimpleNamespace(lock=threading.Lock(), sessions={SID:{'status':'completed'}},
             followups={}, followup_requests={}, rollout_paths={}, update_followup=Mock(), record_followup_request=Mock())
         return handler
@@ -168,8 +169,8 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertTrue(handler.send_json.call_args.args[1]['delivery_uncertain'])
 
     def test_photo_prompt_restores_original_message_and_only_indexed_attachments(self):
-        with patch.object(server,'UPLOADS_DIR',self.data/'uploads'):
-            path=server.UPLOADS_DIR/SID/'abcdefghijklmnopqrstuvwx.png';path.parent.mkdir(parents=True);path.write_bytes(b'png')
+        with patch.object(paths,'UPLOADS_DIR',self.data/'uploads'):
+            path=paths.UPLOADS_DIR/SID/'abcdefghijklmnopqrstuvwx.png';path.parent.mkdir(parents=True);path.write_bytes(b'png')
             sent=server.image_prompt(QUESTION,[path])
             text, quote, stage, images=server.presented_prompt(sent)
             self.assertEqual(text,QUESTION);self.assertIsNone(quote)
