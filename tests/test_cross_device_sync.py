@@ -14,6 +14,7 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.core import transcripts
 from tatai import paths
 import session_hosts
 
@@ -545,7 +546,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         ]
         # Verify UTF-16 code unit length for emoji 🚀 (2 UTF-16 units, so '你好🚀' -> 4)
         self.assertEqual(
-            server.transcript_prefix_sig(cached_messages[:2]),
+            transcripts.transcript_prefix_sig(cached_messages[:2]),
             '2:6:u,aaf',
         )
 
@@ -556,7 +557,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         ]
         normal_slice = server.transcript_since({'messages': appended, 'revision': 8}, '6')
         self.assertEqual(normal_slice['start'], 4)
-        self.assertEqual(normal_slice['prefix_sig'], server.transcript_prefix_sig(cached_messages[:4]))
+        self.assertEqual(normal_slice['prefix_sig'], transcripts.transcript_prefix_sig(cached_messages[:4]))
 
         # CLI continuation spliced at anchor=2 (BEFORE start=4!): prefix_sig MUST mismatch!
         spliced = cached_messages[:2] + [
@@ -567,7 +568,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(spliced_slice['start'], 4)
         self.assertNotEqual(
             spliced_slice['prefix_sig'],
-            server.transcript_prefix_sig(cached_messages[:4]),
+            transcripts.transcript_prefix_sig(cached_messages[:4]),
             'splicing earlier than `start` must change prefix_sig to force full reload',
         )
 

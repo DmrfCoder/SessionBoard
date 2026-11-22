@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai.core import prompts
 from tatai import paths
 import confirmation_gate as gate
 import board_hook_dispatch
@@ -87,7 +88,7 @@ class StandaloneBoardTest(unittest.TestCase):
         with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(server,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         sent = bridge.call_args.args[1]
-        self.assertEqual(server.presented_prompt(sent)[:2], (QUESTION,quote))
+        self.assertEqual(prompts.presented_prompt(sent)[:2], (QUESTION,quote))
         self.assertEqual(handler.send_json.call_args.args[0], 202)
 
     def test_confirm_modify_cancel_and_execute_remain_board_owned(self):
@@ -123,8 +124,8 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_reply_language_note_is_sent_but_never_shown(self):
         sent = server.with_reply_language(QUESTION)
         self.assertTrue(sent.endswith('</board-reply-language>'))
-        self.assertEqual(server.presented_prompt(sent)[:3], (QUESTION, None, None))
-        self.assertEqual(server.presented_prompt(gate.make_confirmation_prompt(sent))[:3], (QUESTION, None, 'preview'))
+        self.assertEqual(prompts.presented_prompt(sent)[:3], (QUESTION, None, None))
+        self.assertEqual(prompts.presented_prompt(gate.make_confirmation_prompt(sent))[:3], (QUESTION, None, 'preview'))
         self.assertEqual(server.editable_prompt(sent), QUESTION)
         self.assertIsNone(server.editable_prompt(None))
 
@@ -172,7 +173,7 @@ class StandaloneBoardTest(unittest.TestCase):
         with patch.object(paths,'UPLOADS_DIR',self.data/'uploads'):
             path=paths.UPLOADS_DIR/SID/'abcdefghijklmnopqrstuvwx.png';path.parent.mkdir(parents=True);path.write_bytes(b'png')
             sent=server.image_prompt(QUESTION,[path])
-            text, quote, stage, images=server.presented_prompt(sent)
+            text, quote, stage, images=prompts.presented_prompt(sent)
             self.assertEqual(text,QUESTION);self.assertIsNone(quote)
             self.assertEqual(images,[{'url':f'/api/sessions/{SID}/uploads/abcdefghijklmnopqrstuvwx.png','alt':'图片 1'}])
 

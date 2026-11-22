@@ -27,6 +27,7 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.core import prompts
 from tatai import paths
 import session_hosts
 
@@ -849,7 +850,7 @@ sys.exit(1)
 
         # 1) presented_prompt strips workspace prefix & launch upload stays accessible after restart
         raw_new = f'请在工作目录 {self.workspace} 下处理以下任务：\n\n分析核心模块'
-        self.assertEqual(server.presented_prompt(raw_new)[0], '分析核心模块')
+        self.assertEqual(prompts.presented_prompt(raw_new)[0], '分析核心模块')
 
         draft_id = '88888888-7777-4666-8555-444444444444'
         up_st, up = self.browser('POST', f'/api/drafts/{draft_id}/uploads', PNG_BYTES, content_type='image/png')

@@ -1,6 +1,4 @@
 """Small, in-memory loopback board for Codex hook events."""
-import base64
-import binascii
 import hashlib
 import json
 import os
@@ -13,7 +11,6 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from service_runtime import capture_runtime
@@ -22,8 +19,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(1, str(Path(__file__).resolve().parents[1]))  # tatai/ sits beside scripts/ in a checkout and in a release
 import shlex
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server
-from app_native_bridge import AppNativeBridge, NativeUnavailable, RELAY_SOCKET, delegated_prompt, native_session_idle, relay_health
-from inline_images import capture_images, read_saved_image
+from app_native_bridge import AppNativeBridge, NativeUnavailable, RELAY_SOCKET, native_session_idle, relay_health
 from app_questions import QuestionService, QuestionError
 from app_controls import interrupt_app_turn, StaleTurnError
 from confirmation_gate import read_enabled, set_enabled, begin_board_request, make_confirmation_prompt, finish_board_restatement, approve_board_request, cancel_board_request, finish_board_execution, pending_board_request, bind_board_turn, should_block_tool
@@ -46,9 +42,14 @@ import project_groups
 from tatai import identity, paths
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
-from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, editable_prompt, image_prompt, presented_prompt, quoted_followup, with_reply_language
+from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, UPLOADED_IMAGE_PATH_RE, adopt_draft_images, antigravity_can_read_upload, claude_can_read_upload, draft_images, prune_drafts, uploaded_image_path
 from tatai.core.workspace import chat_folder
+from tatai.core.transcript_cache import _transcript_lock
+from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
+from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
+from tatai.hosts.claude.transcript import _read_claude_file_items
+from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items, is_subagent_meta, rollout_time, rollout_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -834,13 +835,6 @@ def pending_cli_followups(board):
     return pending
 
 
-def _transcript_lock(board):
-    lock = getattr(board, 'transcript_lock', None)
-    if lock is None:
-        lock = board.transcript_lock = threading.RLock()
-    return lock
-
-
 def _is_cli_runner(obj):
     if obj is None:
         return False
@@ -1393,9 +1387,6 @@ def relay_connected(path=RELAY_SOCKET):
     except OSError:
         return False
 
-def is_subagent_meta(payload):
-    source = payload.get('source')
-    return payload.get('thread_source') == 'subagent' or (isinstance(source, dict) and 'subagent' in source)
 
 def app_unread_ids(state):
     """Read the local Codex App's unread IDs from its persisted sidebar state."""
@@ -1724,51 +1715,6 @@ class Board(ThreadingHTTPServer):
             self.usage_updated_at = time.time()
             return self.usage_limits.copy()
 
-def rollout_time(value):
-    try:
-        return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-def rollout_title(payload):
-    for part in payload.get('content', []):
-        if isinstance(part, dict) and part.get('type') == 'input_text':
-            value = part.get('text', '').strip()
-            if value.startswith(('<recommended_plugins>', '# AGENTS.md instructions', '<environment_context>')):
-                continue
-            if '## My request:' in value:
-                value = value.split('## My request:', 1)[1]
-            first = next((line.strip() for line in value.splitlines() if line.strip()), '')
-            if first:
-                return first[:120]
-    return None
-
-def message_text(payload):
-    """Keep the visible user text, not injected app or project context."""
-    role = payload.get('role')
-    parts = []
-    for part in payload.get('content', []):
-        if not isinstance(part, dict):
-            continue
-        kind = part.get('type')
-        if role == 'user' and kind != 'input_text' or (role == 'assistant' and kind != 'output_text'):
-            continue
-        value = part.get('text')
-        if not isinstance(value, str):
-            continue
-        value = value.strip()
-        if role == 'user':
-            if value.startswith(('<recommended_plugins>', '# AGENTS.md instructions', '<environment_context>', '<in-app-browser-context', '<session-board-app-sync>')):
-                continue
-            if value == '</image>' or re.fullmatch('<image name=.* path="[^"]+">', value):
-                continue
-            if '## My request:' in value:
-                value = value.split('## My request:', 1)[1].strip()
-            value = cli_continuations.strip_handoff(value).strip()
-        if value:
-            parts.append(value)
-    return '\n\n'.join(parts)
-
 
 def codex_project_for(folder):
     """The Codex project whose root is this folder, created when there is none yet."""
@@ -1793,207 +1739,6 @@ def codex_project_for(folder):
     if not isinstance(project.get('id'), str):
         raise RuntimeError('Codex 未返回项目 ID')
     return project['id']
-
-
-def transcript_revision(messages, open_turn):
-    """Grows with new messages and also when the latest turn ends, which settles its final answer."""
-    return len(messages) * 2 + (0 if open_turn else 1)
-
-
-def _read_claude_file_items(board, cache_key, path):
-    """Incrementally parse raw Claude message items from a single JSONL file."""
-    if path is None:
-        return []
-    file_caches = getattr(board, '_claude_file_caches', None)
-    if file_caches is None:
-        file_caches = board._claude_file_caches = {}
-    entry = file_caches.get(cache_key)
-    if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'last_entrypoint': None}
-        file_caches[cache_key] = entry
-    try:
-        if path.stat().st_size < entry['offset']:
-            entry.update(offset=0, items=[], last_entrypoint=None)
-    except OSError:
-        return [dict(item, _path=path) for item in entry['items']]
-    new_items, entry['offset'] = claude_sessions.read_messages(
-        path, entry['offset'], last_entrypoint=entry.get('last_entrypoint'), state=entry
-    )
-    entry['items'].extend(new_items)
-    return [dict(item, _path=path) for item in entry['items']]
-
-
-def read_claude_transcript(board, session_id):
-    """Read and splice the root Claude transcript with any forked board CLI continuations."""
-    with board.lock:
-        task = dict(board.sessions.get(session_id) or {})
-        hints = dict(getattr(board, 'claude_transcripts', {}))
-    native = task.get('native_session_id')
-    open_turn = task.get('status') == 'running'
-    root_path = claude_sessions.find_transcript(native, hints.get(session_id)) if native else None
-    cont = cli_continuations.get(session_id)
-    chain = (cont or {}).get('cli_chain') or []
-    if root_path is None and not chain:
-        return {'messages': [], 'revision': 0, 'source': 'claude_transcript'}
-    with _transcript_lock(board):
-        root_items = _read_claude_file_items(board, f'claude:{session_id}:root', root_path) if root_path else []
-        segment_pairs = []
-        for idx, seg in enumerate(chain):
-            cli_id = seg.get('cli_id')
-            if not cli_id:
-                continue
-            child_sid = seg.get('child_session_id') or session_hosts.canonical('claude', cli_id)
-            child_path = claude_sessions.find_transcript(cli_id, hints.get(child_sid))
-            if child_path is None:
-                continue
-            child_items = _read_claude_file_items(board, f'claude:{cli_id}', child_path)
-            start = max(0, int(seg.get('fork_msg_count') or 0))
-            end = seg.get('child_end_msg')
-            sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
-            segment_pairs.append((seg, sliced))
-        merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
-        formatted = []
-        images_map = {}
-        for message_index, item in enumerate(merged_items):
-            item_path = item.get('_path') or root_path
-            images = []
-            for (part_index, _media) in item['images']:
-                image_index = len(images)
-                images_map[message_index, image_index] = ('claude', item_path, item['line'], part_index)
-                images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
-            (text, quote, stage) = (cli_continuations.strip_handoff(item['text'] or ''), None, None)
-            if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
-                (text, quote, stage, board_images) = presented_prompt(text)
-                images.extend(board_images)
-            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), paths.DATA_DIR)
-            images_map.update(locations)
-            msg = {
-                'role': item['role'],
-                'text': text,
-                'timestamp': item['timestamp'],
-                'images': images,
-                'inline_images': inline_images,
-                'quote': quote,
-                'confirmation_stage': stage,
-                'from_board': bool(item.get('board') or item.get('from_board')),
-                'via_cli': bool(item.get('via_cli')),
-                'next_step': item.get('next_step'),
-            }
-            if item['role'] == 'assistant':
-                entrypoint = item.get('entrypoint')
-                if item.get('via_cli') or entrypoint in {'cli', 'sdk-cli'}:
-                    reply_source = 'cli'
-                elif entrypoint == 'claude-desktop':
-                    reply_source = 'app'
-                else:
-                    reply_source = 'cli' if (task.get('created_by_board') and not task.get('desktop_local_id')) else 'app'
-                msg['reply_source'] = reply_source
-            if item.get('request_id'):
-                msg['request_id'] = item['request_id']
-            formatted.append(msg)
-        board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
-        messages = claude_sessions.with_phases(formatted, open_turn)
-        return {'messages': messages, 'revision': transcript_revision(messages, open_turn), 'source': 'claude_transcript'}
-
-
-def _read_antigravity_file_items(board, cache_key, path):
-    """Incrementally parse raw Antigravity message items from a single JSONL file."""
-    if path is None:
-        return []
-    file_caches = getattr(board, '_agy_file_caches', None)
-    if file_caches is None:
-        file_caches = board._agy_file_caches = {}
-    entry = file_caches.get(cache_key)
-    if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': []}
-        file_caches[cache_key] = entry
-    try:
-        if path.stat().st_size < entry['offset']:
-            entry.update(offset=0, items=[])
-    except OSError:
-        return [dict(item, _path=path) for item in entry['items']]
-    new_items, entry['offset'] = antigravity_sessions.read_messages(path, entry['offset'])
-    entry['items'].extend(new_items)
-    return [dict(item, _path=path) for item in entry['items']]
-
-
-def read_antigravity_transcript(board, session_id):
-    """Read and splice the root Antigravity transcript with any bound CLI continuations."""
-    with board.lock:
-        task = dict(board.sessions.get(session_id) or {})
-        hints = dict(getattr(board, 'antigravity_transcripts', {}))
-    native = task.get('native_session_id')
-    open_turn = task.get('status') == 'running'
-    root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
-    cont = cli_continuations.get(session_id)
-    chain = (cont or {}).get('cli_chain') or []
-    if root_path is None and not chain:
-        return {'messages': [], 'revision': 0, 'source': 'antigravity_transcript'}
-    with _transcript_lock(board):
-        root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
-        segment_pairs = []
-        for seg in chain:
-            cli_id = seg.get('cli_id')
-            if not cli_id:
-                continue
-            child_sid = seg.get('child_session_id') or session_hosts.canonical('antigravity', cli_id)
-            child_path = antigravity_sessions.find_transcript(cli_id, hints.get(child_sid))
-            if child_path is None:
-                continue
-            child_items = _read_antigravity_file_items(board, f'agy:{cli_id}', child_path)
-            start = max(0, int(seg.get('fork_msg_count') or 0))
-            end = seg.get('child_end_msg')
-            sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
-            segment_pairs.append((seg, sliced))
-        merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
-        formatted = []
-        images_map = {}
-        for message_index, item in enumerate(merged_items):
-            item_path = item.get('_path') or root_path
-            images = []
-            for (uri, media_type) in item['images']:
-                image_index = len(images)
-                images_map[message_index, image_index] = ('antigravity', uri, media_type)
-                images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
-            (text, quote, stage) = (cli_continuations.strip_handoff(item['text'] or ''), None, None)
-            if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
-                (text, quote, stage, board_images) = presented_prompt(text)
-                images.extend(board_images)
-            if item['role'] == 'user' and not text and not images:
-                continue
-            actual_idx = len(formatted)
-            if actual_idx != message_index:
-                for image_index in range(len(images)):
-                    if (message_index, image_index) in images_map:
-                        images_map[actual_idx, image_index] = images_map.pop((message_index, image_index))
-                        images[image_index]['url'] = f'/api/sessions/{session_id}/images/{actual_idx}/{image_index}'
-            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], actual_idx, len(images), paths.DATA_DIR)
-            images_map.update(locations)
-            msg = {
-                'role': item['role'],
-                'text': text,
-                'timestamp': item['timestamp'],
-                'images': images,
-                'inline_images': inline_images,
-                'quote': quote,
-                'confirmation_stage': stage,
-                'from_board': bool(item.get('board') or item.get('from_board')),
-                'via_cli': bool(item.get('via_cli')),
-                'tool_only': item.get('tool_only', False),
-            }
-            if item['role'] == 'assistant':
-                is_cli = (
-                    bool(item.get('via_cli'))
-                    or (bool(item_path) and 'antigravity-cli' in Path(item_path).parts)
-                    or (item_path is None and bool(task.get('created_by_board')))
-                )
-                msg['reply_source'] = 'cli' if is_cli else 'app'
-            if item.get('request_id'):
-                msg['request_id'] = item['request_id']
-            formatted.append(msg)
-        board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
-        messages = antigravity_sessions.with_phases(formatted, open_turn)
-        return {'messages': messages, 'revision': transcript_revision(messages, open_turn), 'source': 'antigravity_transcript'}
 
 
 def content_stamp(board, task):
@@ -2101,268 +1846,6 @@ def board_archived(task, archived_at):
     return task.get('status') == 'running' or task.get('last_activity_at', task.get('updated_at', 0)) <= archived_at
 
 
-def transcript_prefix_sig(messages):
-    """Deterministic prefix signature matching dashboard JS `prefixSig` (UTF-16 code unit length)."""
-    total_len = 0
-    tags = []
-    for m in messages:
-        if not isinstance(m, dict):
-            tags.append('')
-            continue
-        text = m.get('text') or ''
-        if isinstance(text, str):
-            total_len += len(text.encode('utf-16-le')) // 2
-        role = (m.get('role') or '')[:1]
-        src = (m.get('reply_source') or '')[:1]
-        phase = (m.get('phase') or '')[:1]
-        tags.append(role + src + phase)
-    return f"{len(messages)}:{total_len}:{','.join(tags)}"
-
-
-def transcript_since(data, since):
-    """Only what a browser holding `since` messages lacks.
-
-    Earlier turns never change, but the latest turn's final-answer phase and
-    next-step box are settled again as it grows, so the reply restarts at the
-    last user message the browser already has. `start` tells it where to splice,
-    and `prefix_sig` verifies `messages[:start]` has not shifted (e.g. from an
-    earlier CLI continuation splice).
-    """
-    messages = data.get('messages') or []
-    try:
-        since = int(since)
-    except (TypeError, ValueError):
-        return data
-    if since <= 0 or since > len(messages):
-        return data
-    start = 0
-    for index in range(since - 1, -1, -1):
-        if messages[index].get('role') == 'user':
-            start = index
-            break
-    return dict(
-        data,
-        messages=messages[start:],
-        start=start,
-        total=len(messages),
-        prefix_sig=transcript_prefix_sig(messages[:start]),
-    )
-
-
-_CODEX_CLI_USER_MARKERS = (
-    REPLY_LANGUAGE_NOTE,
-    BOARD_IMAGES_MARKER,
-    '<待确认的用户需求>',
-    '<session-board-context-handoff>',
-)
-
-
-def _read_codex_file_items(board, cache_key, path):
-    """Incrementally parse raw Codex rollout items from a single JSONL file."""
-    if path is None:
-        return []
-    file_caches = getattr(board, '_codex_file_caches', None)
-    if file_caches is None:
-        file_caches = board._codex_file_caches = {}
-    entry = file_caches.get(cache_key)
-    if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None}
-        file_caches[cache_key] = entry
-    try:
-        size = path.stat().st_size
-        if size < entry['offset']:
-            entry.update(offset=0, items=[], file_source=None, turn_source=None)
-        if size > entry['offset']:
-            with path.open('rb') as stream:
-                stream.seek(entry['offset'])
-                data = stream.read()
-            last_newline = data.rfind(b'\n')
-            if last_newline >= 0:
-                line_offset = entry['offset']
-                for raw in data[:last_newline + 1].splitlines(keepends=True):
-                    current_offset = line_offset
-                    line_offset += len(raw)
-                    try:
-                        record = json.loads(raw)
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        continue
-                    payload = record.get('payload') or {}
-                    if not isinstance(payload, dict):
-                        continue
-                    kind = record.get('type')
-                    if kind == 'session_meta':
-                        if not is_subagent_meta(payload) and entry.get('file_source') is None:
-                            originator = payload.get('originator')
-                            source = payload.get('source')
-                            if isinstance(originator, str) and originator.strip():
-                                entry['file_source'] = 'app' if originator.strip() == 'Codex Desktop' else 'cli'
-                            elif source == 'vscode':
-                                entry['file_source'] = 'app'
-                        continue
-                    if kind != 'response_item':
-                        continue
-                    delegation = delegated_prompt(payload)
-                    if delegation is not None:
-                        entry['turn_source'] = 'app'
-                        entry['items'].append({
-                            'kind': 'delegation',
-                            'text': delegation,
-                            'timestamp': record.get('timestamp'),
-                            '_path': path,
-                        })
-                        continue
-                    if payload.get('type') != 'message':
-                        continue
-                    role = payload.get('role')
-                    if role not in {'user', 'assistant'}:
-                        continue
-                    content = message_text(payload)
-                    raw_images = []
-                    if role == 'user':
-                        raw_texts = []
-                        for (part_index, part) in enumerate(payload.get('content', [])):
-                            if not isinstance(part, dict):
-                                continue
-                            if part.get('type') == 'input_text' and isinstance(part.get('text'), str):
-                                raw_texts.append(part['text'])
-                            elif part.get('type') == 'input_image':
-                                image_url = part.get('image_url')
-                                if not isinstance(image_url, str) or not re.match('^data:image/(?:png|jpeg|webp|gif);base64,', image_url):
-                                    continue
-                                raw_images.append((path, current_offset, len(raw), part_index))
-                        if any(marker in raw_text for raw_text in raw_texts for marker in _CODEX_CLI_USER_MARKERS):
-                            entry['turn_source'] = 'cli'
-                        elif content or raw_images:
-                            entry['turn_source'] = entry.get('file_source') or 'app'
-                    if content or raw_images:
-                        item_dict = {
-                            'kind': 'message',
-                            'role': role,
-                            'phase': payload.get('phase') if role == 'assistant' else None,
-                            'text': content,
-                            'timestamp': record.get('timestamp'),
-                            'raw_images': raw_images,
-                            '_path': path,
-                        }
-                        if role == 'assistant':
-                            item_dict['reply_source'] = (
-                                'cli'
-                                if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
-                                else 'app'
-                            )
-                        entry['items'].append(item_dict)
-                entry['offset'] += last_newline + 1
-    except OSError:
-        pass
-    file_source = entry.get('file_source')
-    return [dict(item, _file_source=file_source) for item in entry['items']]
-
-
-def _find_codex_rollout(board, thread_id):
-    with board.lock:
-        path = board.rollout_paths.get(thread_id)
-    if path is None:
-        path = next(paths.SESSIONS_DIR.rglob(f'*{thread_id}.jsonl'), None)
-        if path is not None:
-            with board.lock:
-                board.rollout_paths[thread_id] = path
-    return path
-
-
-def _read_codex_transcript(board, session_id):
-    with board.lock:
-        task = dict((getattr(board, 'sessions', None) or {}).get(session_id) or {})
-    root_path = _find_codex_rollout(board, session_id)
-    cont = cli_continuations.get(session_id)
-    chain = (cont or {}).get('cli_chain') or []
-    if root_path is None and not chain:
-        return {'messages': [], 'revision': 0}
-    with _transcript_lock(board):
-        root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
-        segment_pairs = []
-        for seg in chain:
-            cli_id = seg.get('cli_id')
-            if not cli_id:
-                continue
-            child_path = _find_codex_rollout(board, cli_id)
-            if child_path is None:
-                continue
-            child_items = _read_codex_file_items(board, f'codex:{cli_id}', child_path)
-            start = max(0, int(seg.get('fork_msg_count') or 0))
-            end = seg.get('child_end_msg')
-            sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
-            segment_pairs.append((seg, sliced))
-        merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
-        formatted = []
-        images_map = {}
-        for item in merged_items:
-            message_index = len(formatted)
-            if item.get('kind') == 'delegation':
-                (delegation, quote, stage, board_images) = presented_prompt(item['text'])
-                formatted.append({
-                    'role': 'user',
-                    'phase': None,
-                    'text': delegation,
-                    'timestamp': item.get('timestamp'),
-                    'images': board_images,
-                    'quote': quote,
-                    'confirmation_stage': stage,
-                    'from_board': True,
-                    'via_cli': bool(item.get('via_cli')),
-                })
-                continue
-            role = item['role']
-            content = item['text']
-            images = []
-            for (img_path, offset, length, part_index) in item.get('raw_images') or []:
-                image_index = len(images)
-                images_map[message_index, image_index] = ('codex', img_path, offset, length, part_index)
-                images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
-            (quote, stage) = (None, None)
-            if role == 'user':
-                (content, quote, stage, board_images) = presented_prompt(content)
-                images.extend(board_images)
-            if not content and not images:
-                continue
-            (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), paths.DATA_DIR)
-            images_map.update(locations)
-            msg = {
-                'role': role,
-                'phase': item.get('phase') if role == 'assistant' else None,
-                'text': content,
-                'timestamp': item.get('timestamp'),
-                'images': images,
-                'inline_images': inline_images,
-                'quote': quote,
-                'confirmation_stage': stage,
-                'from_board': bool(item.get('from_board')),
-                'via_cli': bool(item.get('via_cli')),
-            }
-            if role == 'assistant':
-                entry_file_source = item.get('_file_source')
-                reply_source = item.get('reply_source') or ('cli' if entry_file_source == 'cli' else 'app')
-                if item.get('via_cli') or (task.get('created_by_board') and entry_file_source != 'app'):
-                    reply_source = 'cli'
-                msg['reply_source'] = reply_source
-            formatted.append(msg)
-        board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
-        return {'messages': formatted.copy(), 'revision': len(formatted)}
-
-
-def read_transcript(board, session_id):
-    provider = session_hosts.owner(session_id)['provider']
-    if provider == 'trae':
-        result = session_hosts.transcript(session_id)
-    elif provider == 'claude':
-        result = read_claude_transcript(board, session_id)
-    elif provider == 'antigravity':
-        result = read_antigravity_transcript(board, session_id)
-    else:
-        result = _read_codex_transcript(board, session_id)
-    followup_outbox.reconcile(session_id, result.get('messages') or [])
-    return result
-
-
 def _synthetic_followup_id(session_id, state):
     req_id = state.get('client_request_id')
     if isinstance(req_id, str) and req_id:
@@ -2434,44 +1917,6 @@ def build_session_outbox(board, session_id, state_snap=None):
                     items.sort(key=lambda x: x.get('createdAt') or 0.0)
     return items
 
-def read_transcript_image(board, session_id, message_index, image_index):
-    read_transcript(board, session_id)
-    with _transcript_lock(board):
-        cache = board.transcripts.get(session_id)
-        location = cache['images'].get((message_index, image_index)) if cache else None
-        fallback_path = cache['path'] if cache else None
-    if location is None:
-        return None
-    if isinstance(location, dict) and location.get('kind') == 'file':
-        return read_saved_image(location)
-    if isinstance(location, tuple) and location[0] == 'claude':
-        if len(location) == 4:
-            (_, claude_path, line, part_index) = location
-        else:
-            claude_path, line, part_index = fallback_path, location[1], location[2]
-        return claude_sessions.read_image(claude_path, line, part_index) if claude_path else None
-    if isinstance(location, tuple) and location[0] == 'antigravity':
-        return antigravity_sessions.read_image(location[1], location[2])
-    if isinstance(location, tuple) and location[0] == 'codex':
-        (_, codex_path, offset, length, part_index) = location
-    else:
-        codex_path = fallback_path
-        (offset, length, part_index) = location
-    if codex_path is None or length > 20 * 1024 * 1024:
-        return None
-    try:
-        with Path(codex_path).open('rb') as stream:
-            stream.seek(offset)
-            record = json.loads(stream.read(length))
-        part = record['payload']['content'][part_index]
-        url = part.get('image_url', '')
-        match = re.match('^data:(image/(?:png|jpeg|webp|gif));base64,', url)
-        if not match:
-            return None
-        raw = base64.b64decode(url[match.end():], validate=True)
-        return (match.group(1), raw) if len(raw) <= 15 * 1024 * 1024 else None
-    except (OSError, ValueError, KeyError, IndexError, TypeError, binascii.Error):
-        return None
 
 def watch_rollouts(board):
     """Observe new turns in already-open App tasks whose hooks predate install."""
