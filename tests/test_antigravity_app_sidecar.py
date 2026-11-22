@@ -27,6 +27,7 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.hosts.antigravity import state as antigravity_state
 from tatai.core import prompts
 from tatai import paths
 import session_hosts
@@ -373,9 +374,9 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         cfg_dir.mkdir(parents=True)
         cfg_path = cfg_dir / 'config.json'
         cfg_path.write_text(json.dumps({'sidecars': {'session-board-antigravity/app_bridge': {'schemaVersion': 1}}}), encoding='utf-8')
-        self.assertTrue(server._antigravity_sidecar_configured(gemini_home=self.gemini))
+        self.assertTrue(antigravity_state._antigravity_sidecar_configured(gemini_home=self.gemini))
         cfg_path.write_text(json.dumps({'sidecars': {}}), encoding='utf-8')
-        self.assertFalse(server._antigravity_sidecar_configured(gemini_home=self.gemini))
+        self.assertFalse(antigravity_state._antigravity_sidecar_configured(gemini_home=self.gemini))
 
         # Invalid mode rejected with 400
         bad_status, _ = self.browser('POST', '/api/antigravity-transport', {'mode': 'bogus'})

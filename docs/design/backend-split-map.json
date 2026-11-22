@@ -27,6 +27,7 @@
     {"literal": "BOARD_DATA_DIR", "to": "identity.ENV_DATA_DIR", "where": ["tatai.paths:DATA_DIR"]},
     {"literal": ".codex", "to": "identity.DATA_DIR_PARENT", "where": ["tatai.paths:DATA_DIR"]},
     {"literal": "session-board-ui", "to": "identity.DATA_DIR_NAME", "where": ["tatai.paths:DATA_DIR"]},
+    {"literal": "session-board-antigravity/app_bridge", "to": "identity.ANTIGRAVITY_SIDECAR_ID", "where": ["tatai.hosts.antigravity.state:_antigravity_sidecar_configured"]},
     {"literal": "session-board.antigravity.logo", "to": "identity.LOGO_BUNDLE_ID", "where": ["tatai.web.icons:_extract_antigravity_logo"]},
     {"literal": "BOARD_OBSERVED_SINCE", "to": "identity.ENV_OBSERVED_SINCE", "where": ["server:observation_boundary", "tatai.core.board:observation_boundary"]}
   ],

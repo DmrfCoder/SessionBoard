@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import socket
 import sys
 import subprocess
 import threading
@@ -19,7 +18,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(1, str(Path(__file__).resolve().parents[1]))  # tatai/ sits beside scripts/ in a checkout and in a release
 import shlex
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server
-from app_native_bridge import AppNativeBridge, NativeUnavailable, RELAY_SOCKET, native_session_idle, relay_health
+from app_native_bridge import AppNativeBridge, NativeUnavailable, native_session_idle, relay_health
 from app_questions import QuestionService, QuestionError
 from app_controls import interrupt_app_turn, StaleTurnError
 from confirmation_gate import read_enabled, set_enabled, begin_board_request, make_confirmation_prompt, finish_board_restatement, approve_board_request, cancel_board_request, finish_board_execution, pending_board_request, bind_board_turn, should_block_tool
@@ -47,8 +46,12 @@ from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, UPLOADED_IMAGE_PA
 from tatai.core.workspace import chat_folder
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
+from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
+from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup, set_antigravity_transport_mode
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
+from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.claude.transcript import _read_claude_file_items
+from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, app_unread_ids, cached_codex_suggestions, codex_project_roots, codex_task, relay_connected
 from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items, is_subagent_meta, rollout_time, rollout_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
@@ -75,31 +78,6 @@ MAX_PROMPT_BODY = 256 * 1024  # 20000 CJK characters are about 60 KB of JSON, pl
 
 PAGE = (paths.ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
 VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (paths.ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (paths.ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
-
-def codex_task(task):
-    """Only Codex tasks may be checked against the Codex App or its rollouts."""
-    return task.get('provider') in {None, 'codex'}
-
-
-CODEX_SUGGESTION_HEADER = (
-    'This is an app-generated request for a suggested next user message. '
-    'The user did not write this message.'
-)
-
-
-def cached_codex_suggestions(restored, created_ids):
-    """Identify cached hook-only suggestions, preserving real and archived chats."""
-    candidates = {sid for sid, row in restored.items()
-                  if sid not in created_ids and codex_task(row) and not row.get('created_by_board')
-                  and row.get('last_event') in {'UserPromptSubmit', 'Interrupt'}
-                  and row.get('title') == CODEX_SUGGESTION_HEADER}
-    for directory in (paths.SESSIONS_DIR, paths.SESSIONS_DIR.with_name('archived_sessions')):
-        if not candidates:
-            break
-        for path in directory.rglob('*.jsonl'):
-            if match := SESSION_ID_RE.search(path.name):
-                candidates.discard(match.group(1))
-    return candidates
 
 
 CLAUDE_UNSUPPORTED = {
@@ -237,21 +215,6 @@ def hand_off_stale_claude_followups(board, now=None, launcher=None):
     return moved
 
 
-def claude_waits(board):
-    waits = getattr(board, 'claude_waits', None)
-    if waits is None:
-        waits = board.claude_waits = claude_queue.Waits()
-    return waits
-
-
-def claude_stops(board):
-    """Sessions whose running turn the person asked to stop: {session_id: requested_at}."""
-    stops = getattr(board, 'claude_stop_requests', None)
-    if stops is None:
-        stops = board.claude_stop_requests = {}
-    return stops
-
-
 CLAUDE_STOP_REASON = '已在看板上停止本轮任务'
 
 
@@ -290,134 +253,12 @@ def mark_claude_stopped(task, now=None):
                 updated_at=now, last_activity_at=now, last_event='board_stopped')
 
 
-def claude_prefs(board):
-    prefs = getattr(board, 'claude_prefs', None)
-    if prefs is None:
-        prefs = board.claude_prefs = claude_queue.Preferences(paths.DATA_DIR / 'claude-prefs.json')
-    return prefs
-
-
-def restore_claude_followup(board, session_id):
-    """Rebuild request tracking from our durable queue while holding board.lock."""
-    state = board.followups.get(session_id)
-    if state is not None:
-        return state
-    item = claude_queue.latest_request(session_id)
-    if item is None:
-        return None
-    pending = pending_board_request(session_id) or {}
-    phase = pending.get('phase')
-    status = {'queued': 'waiting_session', 'delivered': 'running', 'completed': 'completed',
-              'canceled': 'canceled', 'uncertain': 'failed', 'moved': 'moved'}[item['state']]
-    state = {'provider': 'claude', 'status': status, 'client_request_id': item['request_id'],
-             'submitted_at': item['created_at'], 'updated_at': item['updated_at'],
-             'original_prompt': editable_prompt(pending.get('prompt', item['prompt'])), 'approval': None,
-             'confirmation_stage': 'restating' if phase in {'restating', 'awaiting'} else
-                                   'executing' if phase == 'approved' else None,
-             'confirmation_pending': phase == 'awaiting',
-             'error': ('投递结果不确定：请在 Claude App 核对，系统已停止重发'
-                       if item['state'] == 'uncertain' else item.get('error'))}
-    if item['state'] == 'moved':
-        state.update(moved_to=item.get('answer'), notice='原会话已收不到追问，这条追问已转到同一项目下的新会话处理。')
-    board.followups[session_id] = state
-    return state
-
-
-def claude_status(board):
-    child_ids = cli_continuations.all_child_ids()
-    with board.lock:
-        count = sum(1 for task in board.sessions.values()
-                    if task.get('provider') == 'claude' and task.get('session_id') not in child_ids)
-    return {'provider': 'claude', 'transport': 'cli+hooks', 'status': 'hooks_observed' if count else 'not_connected',
-            'sessions': count, 'followup': True}
-
-
-def antigravity_waits(board):
-    waits = getattr(board, 'antigravity_waits', None)
-    if waits is None:
-        waits = board.antigravity_waits = antigravity_queue.Waits()
-    return waits
-
-
-def antigravity_stops(board):
-    stops = getattr(board, 'antigravity_stop_requests', None)
-    if stops is None:
-        stops = board.antigravity_stop_requests = {}
-    return stops
-
-
-def antigravity_prefs(board):
-    prefs = getattr(board, 'antigravity_prefs', None)
-    if prefs is None:
-        prefs = board.antigravity_prefs = antigravity_queue.Preferences(paths.DATA_DIR / 'antigravity-prefs.json')
-    return prefs
-
-
-def antigravity_launches(board):
-    launches = getattr(board, 'antigravity_launches', None)
-    if launches is None:
-        launches = board.antigravity_launches = {}
-    return launches
-
-
-ANTIGRAVITY_TRANSPORT_MODES = frozenset({'app', 'cli'})
 ANTIGRAVITY_APP_PATH = '/Applications/Antigravity.app'
 ANTIGRAVITY_WAKE_ENABLED = True
-SIDECAR_POLL_WAIT = 12.0
-SIDECAR_CONNECTED_TTL = 30.0
 SIDE_CAR_CLAIM_TIMEOUT = 15.0
 SIDECAR_NEW_TIMEOUT = 12.0
 _antigravity_wake_lock = threading.Lock()
 _antigravity_last_wake = 0.0
-
-
-def get_antigravity_transport_mode(data_dir=None):
-    """Read Antigravity transport mode ('app' default, or 'cli'); never writes on read."""
-    path = (Path(data_dir) if data_dir is not None else paths.DATA_DIR) / 'antigravity-transport.json'
-    try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        mode = raw.get('mode') if isinstance(raw, dict) else None
-        if mode in ANTIGRAVITY_TRANSPORT_MODES:
-            return mode
-    except (OSError, ValueError):
-        pass
-    return 'app'
-
-
-def set_antigravity_transport_mode(mode, data_dir=None):
-    """Validate and atomically persist Antigravity transport mode ('app' or 'cli')."""
-    if mode not in ANTIGRAVITY_TRANSPORT_MODES:
-        raise ValueError('Antigravity 通道只能是 app 或 cli')
-    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target = base / 'antigravity-transport.json'
-    temporary = target.with_name(f'.{target.name}.{os.getpid()}.{secrets.token_hex(4)}')
-    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as out:
-            json.dump({'mode': mode, 'updated_at': time.time()}, out, ensure_ascii=False)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return mode
-
-
-def _antigravity_sidecar_configured(gemini_home=None):
-    """Read-only check of ~/.gemini/config/config.json for session-board-antigravity/app_bridge."""
-    try:
-        base = Path(gemini_home) if gemini_home is not None else (Path.home() / '.gemini')
-        cfg = json.loads((base / 'config' / 'config.json').read_text(encoding='utf-8'))
-        sidecars = cfg.get('sidecars') if isinstance(cfg, dict) else None
-        if not isinstance(sidecars, dict):
-            return False
-        entry = sidecars.get('session-board-antigravity/app_bridge')
-        if isinstance(entry, dict):
-            return entry.get('enabled') is not False
-        return bool(entry)
-    except (OSError, ValueError):
-        return False
 
 
 def wake_antigravity_app(now=None):
@@ -443,225 +284,9 @@ def wake_antigravity_app(now=None):
         return False
 
 
-class AntigravitySidecarQueue:
-    """Thread-safe long-poll job queue and heartbeat tracker for Antigravity Sidecar."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.cond = threading.Condition(self.lock)
-        self.active_polls = 0
-        self.last_poll_at = 0.0
-        self.has_agentapi = False
-        self.last_worker = None
-        self.jobs = {}
-        self.pending_order = []
-        self.done_events = {}
-        self.results = {}
-        self.launch_requests = {}
-
-    def _is_connected_locked(self, now):
-        return self.active_polls > 0 or (self.last_poll_at > 0 and (now - self.last_poll_at) < SIDECAR_CONNECTED_TTL)
-
-    def is_connected(self, now=None):
-        ts = time.time() if now is None else float(now)
-        with self.lock:
-            return self._is_connected_locked(ts)
-
-    def _claim_next_locked(self, worker_id):
-        while self.pending_order:
-            job_id = self.pending_order.pop(0)
-            job = self.jobs.get(job_id)
-            if job is None or job.get('claimed_at') is not None:
-                continue
-            job['claimed_at'] = time.time()
-            job['worker_id'] = worker_id
-            return {
-                'job_id': job['job_id'],
-                'kind': job['kind'],
-                'native_session_id': job.get('native_session_id'),
-                'prompt': job.get('prompt') or '',
-            }
-        return None
-
-    def poll(self, *, worker_id=None, pid=None, has_agentapi=True, wait_seconds=SIDECAR_POLL_WAIT, on_connect=None):
-        with self.cond:
-            now = time.time()
-            was_connected = self._is_connected_locked(now)
-            self.active_polls += 1
-            self.last_poll_at = now
-            self.has_agentapi = bool(has_agentapi)
-            self.last_worker = {'worker_id': worker_id, 'pid': pid, 'has_agentapi': bool(has_agentapi)}
-        if not was_connected and on_connect:
-            on_connect()
-        try:
-            deadline = time.monotonic() + max(0.0, float(wait_seconds))
-            with self.cond:
-                while True:
-                    job = self._claim_next_locked(worker_id)
-                    if job is not None:
-                        return job
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return None
-                    self.cond.wait(timeout=remaining)
-        finally:
-            with self.cond:
-                self.active_polls = max(0, self.active_polls - 1)
-                self.last_poll_at = time.time()
-
-    def enqueue(self, kind, *, job_id=None, session_id=None, native_session_id=None, prompt='',
-                request_id=None, launch_id=None, launch_req_id=None, now=None):
-        jid = job_id or ('sc_' + secrets.token_hex(8))
-        ts = time.time() if now is None else float(now)
-        job = {
-            'job_id': jid,
-            'kind': kind,
-            'session_id': session_id,
-            'native_session_id': native_session_id,
-            'prompt': prompt,
-            'request_id': request_id,
-            'launch_id': launch_id,
-            'launch_req_id': launch_req_id,
-            'created_at': ts,
-            'claimed_at': None,
-            'completed_at': None,
-            'worker_id': None,
-        }
-        with self.cond:
-            self.jobs[jid] = job
-            self.pending_order.append(jid)
-            self.done_events[jid] = threading.Event()
-            self.cond.notify()
-        return dict(job)
-
-    def complete(self, job_id, result, *, notify=True):
-        with self.cond:
-            job = self.jobs.pop(job_id, None)
-            if job_id in self.pending_order:
-                self.pending_order = [item for item in self.pending_order if item != job_id]
-            if job is None:
-                return None
-            job['completed_at'] = time.time()
-            self.results[job_id] = dict(result)
-            if notify:
-                event = self.done_events.get(job_id)
-                if event is not None:
-                    event.set()
-            if len(self.results) > 200:
-                for old_id in list(self.results.keys())[:-100]:
-                    self.results.pop(old_id, None)
-                    self.done_events.pop(old_id, None)
-            return dict(job)
-
-    def notify_done(self, job_id):
-        with self.cond:
-            event = self.done_events.get(job_id)
-            if event is not None:
-                event.set()
-
-    def cancel_unclaimed(self, job_id):
-        if not job_id:
-            return False
-        with self.cond:
-            job = self.jobs.get(job_id)
-            if job is None or job.get('claimed_at') is not None:
-                return False
-            self.jobs.pop(job_id, None)
-            self.pending_order = [item for item in self.pending_order if item != job_id]
-            self.done_events.pop(job_id, None)
-            return True
-
-    def is_job_claimed_or_done(self, job_id):
-        if not job_id:
-            return True
-        with self.lock:
-            job = self.jobs.get(job_id)
-            if job is None:
-                return True
-            return job.get('claimed_at') is not None
-
-    def wait_result(self, job_id, timeout):
-        with self.lock:
-            event = self.done_events.get(job_id)
-        if event is None:
-            with self.lock:
-                res = self.results.get(job_id)
-                return (res is not None, res, True)
-        done = event.wait(timeout=max(0.0, float(timeout)))
-        with self.lock:
-            res = self.results.get(job_id)
-            job = self.jobs.get(job_id)
-            claimed = (res is not None) or (job is None) or (job.get('claimed_at') is not None)
-        return (done and res is not None, res, claimed)
-
-    def expire_unclaimed_send_jobs(self, max_age, now=None):
-        ts = time.time() if now is None else float(now)
-        expired = []
-        with self.cond:
-            kept = []
-            for jid in self.pending_order:
-                job = self.jobs.get(jid)
-                if job is None:
-                    continue
-                if job.get('kind') == 'send_message' and job.get('claimed_at') is None and (ts - job['created_at']) >= max_age:
-                    self.jobs.pop(jid, None)
-                    self.done_events.pop(jid, None)
-                    expired.append(dict(job))
-                else:
-                    kept.append(jid)
-            self.pending_order = kept
-        return expired
-
-    def register_launch_request(self, launch_req_id, launch_id):
-        if not launch_req_id or not launch_id:
-            return
-        with self.lock:
-            self.launch_requests[launch_req_id] = (launch_id, time.time())
-            if len(self.launch_requests) > 200:
-                cutoff = time.time() - 3600
-                self.launch_requests = {k: v for k, v in self.launch_requests.items() if v[1] >= cutoff}
-
-    def lookup_launch_request(self, launch_req_id):
-        if not launch_req_id:
-            return None
-        with self.lock:
-            entry = self.launch_requests.get(launch_req_id)
-            return entry[0] if entry else None
-
-    def remove_launch_request(self, launch_req_id):
-        if not launch_req_id:
-            return
-        with self.lock:
-            self.launch_requests.pop(launch_req_id, None)
-
-
-def antigravity_sidecar(board):
-    queue = getattr(board, 'antigravity_sidecar', None)
-    if queue is None:
-        queue = board.antigravity_sidecar = AntigravitySidecarQueue()
-    return queue
-
-
 def mark_awaiting_confirmation(session_id, restatement=''):
     """Transition a pending board confirmation request from restating to awaiting."""
     return finish_board_restatement(session_id, summary=restatement if isinstance(restatement, str) else '')
-
-
-def _latest_antigravity_assistant_text(board, session_id, native_id=None, transcript_hint=None):
-    path = transcript_hint
-    if not path:
-        with board.lock:
-            path = getattr(board, 'antigravity_transcripts', {}).get(session_id)
-            if not native_id:
-                native_id = (board.sessions.get(session_id) or {}).get('native_session_id')
-    chosen = antigravity_sessions.find_transcript(native_id, path) if native_id else antigravity_sessions.preferred_transcript(path)
-    if chosen is None:
-        return ''
-    items, _ = antigravity_sessions.read_messages(chosen, 0)
-    for item in reversed(items):
-        if item.get('role') == 'assistant' and not item.get('tool_only') and isinstance(item.get('text'), str) and item['text'].strip():
-            return item['text'].strip()
-    return ''
 
 
 def _bind_antigravity_app_launch(board, launch_id, conv_id):
@@ -794,40 +419,6 @@ def expire_stale_sidecar_jobs(board, now=None):
     return failed
 
 
-def antigravity_is_headless(board, session_id, launch_id=None):
-    """Whether this Antigravity session was launched in background CLI (`agy`) by this board.
-
-    Caller must hold `board.lock`.
-    """
-    task = board.sessions.get(session_id) or {}
-    effective_launch = launch_id or task.get('launch_id')
-    return antigravity_launch.board_launched(effective_launch, paths.DATA_DIR / 'antigravity-launch')
-
-
-def restore_antigravity_followup(board, session_id):
-    """Rebuild Antigravity request tracking from our durable queue while holding board.lock."""
-    state = board.followups.get(session_id)
-    if state is not None:
-        return state
-    item = antigravity_queue.latest_request(session_id)
-    if item is None:
-        return None
-    pending = pending_board_request(session_id) or {}
-    phase = pending.get('phase')
-    status = {'queued': 'waiting_session', 'delivered': 'running', 'completed': 'completed',
-              'canceled': 'canceled', 'uncertain': 'failed'}[item['state']]
-    state = {'provider': 'antigravity', 'status': status, 'client_request_id': item['request_id'],
-             'submitted_at': item['created_at'], 'updated_at': item['updated_at'],
-             'original_prompt': editable_prompt(pending.get('prompt', item['prompt'])), 'approval': None,
-             'confirmation_stage': 'restating' if phase in {'restating', 'awaiting'} else
-                                   'executing' if phase == 'approved' else None,
-             'confirmation_pending': phase == 'awaiting',
-             'error': ('投递结果不确定：请在 Antigravity 中核对，系统已停止重发'
-                       if item['state'] == 'uncertain' else item.get('error'))}
-    board.followups[session_id] = state
-    return state
-
-
 def pending_cli_followups(board):
     pending = getattr(board, 'pending_cli_followups', None)
     if pending is None:
@@ -909,31 +500,6 @@ def _set_followup_state(board, session_id, new_state):
         existing.update(new_state)
     else:
         board.followups[session_id] = new_state
-
-
-def backfill_claude_effort(board, limit=4):
-    """Claude sessions observed before effort was recorded learn the level they actually ran at
-    from their transcript, a few per request, once each, so the picker can show 中/高 instead of "默认"."""
-    probed = getattr(board, 'effort_probed', None)
-    if probed is None:
-        probed = board.effort_probed = set()
-    with board.lock:
-        hints = dict(getattr(board, 'claude_transcripts', {}))
-        todo = [
-            (sid, task.get('native_session_id'))
-            for sid, task in board.sessions.items()
-            if task.get('provider') == 'claude' and not task.get('effort') and sid not in probed
-        ][:limit]
-    for sid, native in todo:
-        probed.add(sid)
-        native = cli_continuations.active_native_id(sid, native)
-        path = claude_sessions.find_transcript(native, hints.get(sid)) if native else None
-        effort = claude_sessions.turn_stats(path).get('effort') if path else None
-        if effort:
-            with board.lock:
-                task = board.sessions.get(sid)
-                if task is not None and not task.get('effort'):
-                    task['effort'] = effort
 
 
 def sticky_model_effort(provider, task, model, effort):
@@ -1351,55 +917,6 @@ def launch_cli_followup_spec(board, session_id, spec):
 
     raise ValueError(f'unsupported CLI continuation provider: {provider}')
 
-
-def antigravity_status(board):
-    try:
-        state = json.loads((paths.DATA_DIR / 'antigravity-integration.json').read_text(encoding='utf-8'))
-        plugin_enabled = bool(isinstance(state, dict) and (state.get('enabled') or state.get('desired_enabled')))
-    except (OSError, ValueError):
-        plugin_enabled = False
-    mode = get_antigravity_transport_mode()
-    sidecar_connected = antigravity_sidecar(board).is_connected()
-    sidecar_configured = _antigravity_sidecar_configured()
-    child_ids = cli_continuations.all_child_ids()
-    with board.lock:
-        tasks = [task for task in board.sessions.values()
-                 if task.get('provider') == 'antigravity' and task.get('session_id') not in child_ids]
-        count = len(tasks)
-        running = sum(1 for task in tasks if task.get('status') == 'running')
-    return {'provider': 'antigravity',
-            'transport_mode': mode,
-            'transport': 'app+hooks' if mode == 'app' else 'cli+hooks',
-            'sidecar_connected': sidecar_connected,
-            'sidecar_configured': sidecar_configured,
-            'plugin_enabled': plugin_enabled,
-            'status': 'hooks_observed' if count else ('plugin_enabled' if plugin_enabled else 'not_connected'),
-            'sessions': count, 'running': running, 'standby': 0, 'followup': True}
-
-
-def relay_connected(path=RELAY_SOCKET):
-    """Report whether the board can open the local companion socket now."""
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(0.2)
-            client.connect(str(path))
-        return True
-    except OSError:
-        return False
-
-
-def app_unread_ids(state):
-    """Read the local Codex App's unread IDs from its persisted sidebar state."""
-    read_state = state.get('electron-thread-read-state-v1') or {}
-    identity = (read_state.get('legacyMigration') or {}).get('identityKey')
-    hosts = (read_state.get('unreadByIdentity') or {}).get(identity)
-    if not isinstance(hosts, dict):
-        return None
-    unread = set()
-    for (host, ids) in hosts.items():
-        if isinstance(host, str) and host.startswith('local:') and isinstance(ids, list):
-            unread.update((item for item in ids if isinstance(item, str)))
-    return unread
 
 def observation_boundary(now):
     """Keep the task window across service restarts, but reset after a Mac reboot."""
@@ -2202,27 +1719,6 @@ def refresh_display_metadata(board):
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
         time.sleep(20)
 
-_codex_roots_cache = {'mtime': None, 'roots': {}}
-
-def codex_project_roots():
-    """Codex App project folders and their names, re-read only when the state file changes."""
-    try:
-        mtime = paths.GLOBAL_STATE.stat().st_mtime
-    except OSError:
-        return _codex_roots_cache['roots']
-    if mtime != _codex_roots_cache['mtime']:
-        roots = {}
-        try:
-            state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
-            for project in (state.get('local-projects') or {}).values():
-                if isinstance(project, dict) and isinstance(project.get('name'), str):
-                    for root in project.get('rootPaths') or []:
-                        if isinstance(root, str):
-                            roots.setdefault(root, project['name'])
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-            return _codex_roots_cache['roots']
-        _codex_roots_cache.update(mtime=mtime, roots=roots)
-    return _codex_roots_cache['roots']
 
 def apply_claude_metadata(board, metadata):
     """Desktop App titles and local ids for observed Claude sessions (best effort)."""
