@@ -41,6 +41,7 @@ from tatai.hosts.origins import effective_session_transport, resolve_session_ori
 from tatai.hosts import registry as host_registry
 from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate_next_path
 from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.handlers.sessions import load_pinned_sessions
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import PAGE, VENDOR_SCRIPTS
 from tatai.web.summary import get_service_activity, get_summary
@@ -56,6 +57,7 @@ APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
+PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/pin$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
@@ -111,6 +113,7 @@ def get_sessions(self, path, match):
         )
         project_groups.apply(sessions, codex_project_roots())
         agy_mode = get_antigravity_transport_mode()
+        pinned_map = load_pinned_sessions(self.server)
         for task in sessions:
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
@@ -130,6 +133,10 @@ def get_sessions(self, path, match):
             seen_at = self.server.read_markers.get(sid, 0)
             task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
             task['board_archived'] = board_archived(task, getattr(self.server, 'archived_sessions', {}).get(sid))
+            pinned_at = pinned_map.get(sid)
+            task['pinned'] = isinstance(pinned_at, (int, float))
+            if task['pinned']:
+                task['pinned_at'] = pinned_at
             task.pop('app_unread', None)
             task['content_stamp'] = content_stamp(self.server, task)
             cont = cli_continuations.get(sid)
@@ -501,6 +508,10 @@ def post_archive(self, path, match):
     self.handle_archive(match.group(1))
 
 
+def post_pin(self, path, match):
+    self.handle_pin_session(match.group(1))
+
+
 def put_confirmation(self, path, match):
     self.handle_confirmation_setting(match.group(1))
 
@@ -648,6 +659,7 @@ POST_ROUTES = [
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
+    (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
     (lambda path: path == '/internal/auth/bootstrap-ticket', post_auth_bootstrap_ticket),
 ]
 

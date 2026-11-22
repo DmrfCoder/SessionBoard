@@ -1,6 +1,7 @@
 """Codex rollouts: reading the JSONL session files and turning them into the board's transcript."""
 from datetime import datetime
 import json
+from pathlib import Path
 import re
 
 from app_native_bridge import delegated_prompt
@@ -11,6 +12,150 @@ from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.origins import apply_session_origin
+
+_MAX_TOOL_SUMMARY = 160
+_MAX_TOOL_STEPS = 30
+_APPLY_PATCH_FILE_RE = re.compile(r'^\*{3}\s+(?:Update|Add|Delete)\s+File:\s*(.+)$', re.MULTILINE)
+_TOOL_KIND_MAP = {
+    'command': {'bash', 'exec_command', 'shell', 'shell_command', 'run_command', 'write_stdin', 'send_command_input', 'command_status', 'container.exec', 'terminal'},
+    'read': {'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'ls', 'open_file', 'read_resource', 'list_resources', 'read_terminal'},
+    'edit': {'edit', 'edit_file', 'write', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch', 'multiedit', 'notebookedit', 'create_file', 'delete_file'},
+    'search': {'grep', 'glob', 'grep_search', 'find_by_name', 'find_files', 'ripgrep', 'search_files', 'search_code'},
+    'web': {'web_search', 'websearch', 'webfetch', 'search_web', 'read_url_content', 'open_browser_url', 'browser_subagent', 'fetch_url'},
+    'agent': {'agent', 'task', 'invoke_subagent', 'subagent', 'swarm', 'spawn_agent', 'send_message', 'manage_task', 'manage_subagents', 'schedule'},
+    'question': {'ask_question', 'askuserquestion', 'request_user_input'},
+}
+
+
+def _clean_one_line(value, limit=_MAX_TOOL_SUMMARY):
+    if not isinstance(value, str):
+        return ''
+    first = next((line.strip() for line in value.splitlines() if line.strip()), '')
+    compact = ' '.join(first.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit - 1].rstrip() + '…'
+
+
+def _short_path(value):
+    if not isinstance(value, str):
+        return ''
+    text = value.strip()
+    if not text:
+        return ''
+    if '/' in text:
+        return Path(text).name or text
+    return text
+
+
+def _codex_tool_kind(name):
+    low = (name or '').strip().lower()
+    if '.' in low and not low.startswith('container.'):
+        low = low.rsplit('.', 1)[-1]
+    for kind, names in _TOOL_KIND_MAP.items():
+        if low in names:
+            return kind
+    return 'tool'
+
+
+def _summarize_patch_files(raw_text):
+    files = []
+    for match in _APPLY_PATCH_FILE_RE.finditer(raw_text):
+        item = _short_path(match.group(1))
+        if item and item not in files:
+            files.append(item)
+    if not files:
+        return ''
+    shown = ', '.join(files[:4])
+    if len(files) > 4:
+        shown += f' 等 {len(files)} 个文件'
+    return _clean_one_line(shown)
+
+
+def _summarize_codex_args(name, args):
+    if isinstance(args, str):
+        stripped = args.strip()
+        if not stripped:
+            return ''
+        if name == 'apply_patch' or '*** Begin Patch' in stripped:
+            patched = _summarize_patch_files(stripped)
+            if patched:
+                return patched
+        if stripped.startswith('{') and stripped.endswith('}'):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return _summarize_codex_args(name, parsed)
+            except ValueError:
+                pass
+        return _clean_one_line(stripped)
+    if not isinstance(args, dict):
+        return ''
+    for key in ('cmd', 'command', 'shell_command'):
+        val = args.get(key)
+        if isinstance(val, list):
+            joined = ' '.join(str(part) for part in val if part is not None).strip()
+            if joined:
+                return _clean_one_line(joined)
+        elif isinstance(val, str) and val.strip():
+            return _clean_one_line(val)
+    for key in ('patch', 'input'):
+        val = args.get(key)
+        if isinstance(val, str) and ('*** Begin Patch' in val or '*** Update File:' in val or '*** Add File:' in val or '*** Delete File:' in val):
+            patched = _summarize_patch_files(val)
+            if patched:
+                return patched
+    for key in ('file_path', 'path', 'target_file', 'file', 'filename', 'directory', 'dir_path'):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return _clean_one_line(_short_path(val))
+    for key in ('pattern', 'query', 'q', 'url', 'description', 'prompt', 'message', 'title'):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return _clean_one_line(val)
+    for key in ('workdir', 'cwd'):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return _clean_one_line(_short_path(val))
+    for val in args.values():
+        if isinstance(val, str) and val.strip():
+            return _clean_one_line(val)
+    return ''
+
+
+def _codex_tool_step(payload):
+    ptype = payload.get('type')
+    if ptype == 'web_search_call':
+        action = payload.get('action') if isinstance(payload.get('action'), dict) else {}
+        summary = _clean_one_line(action.get('query') or action.get('url') or '')
+        return {'name': 'web_search', 'kind': 'web', 'summary': summary, 'count': 1}
+    if ptype == 'function_call':
+        name = payload.get('name')
+        if not isinstance(name, str) or not name.strip():
+            return None
+        clean_name = name.strip()[:64]
+        summary = _summarize_codex_args(clean_name, payload.get('arguments'))
+        return {'name': clean_name, 'kind': _codex_tool_kind(clean_name), 'summary': summary, 'count': 1}
+    if ptype == 'custom_tool_call':
+        name = payload.get('name')
+        if not isinstance(name, str) or not name.strip():
+            return None
+        clean_name = name.strip()[:64]
+        summary = _summarize_codex_args(clean_name, payload.get('input'))
+        return {'name': clean_name, 'kind': _codex_tool_kind(clean_name), 'summary': summary, 'count': 1}
+    return None
+
+
+def _merge_tool_step(steps, step):
+    if not step:
+        return
+    key = (step['name'], step['kind'], step['summary'])
+    for existing in steps:
+        if (existing['name'], existing['kind'], existing['summary']) == key:
+            existing['count'] = int(existing.get('count') or 1) + int(step.get('count') or 1)
+            return
+    if len(steps) < _MAX_TOOL_STEPS:
+        steps.append(dict(step))
 
 
 def is_subagent_meta(payload):
@@ -131,6 +276,36 @@ def _read_codex_file_items(board, cache_key, path):
                             '_path': path,
                         })
                         continue
+                    if payload.get('type') in {'function_call', 'custom_tool_call', 'web_search_call'}:
+                        step = _codex_tool_step(payload)
+                        if step is not None:
+                            reply_source = (
+                                'cli'
+                                if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
+                                else 'app'
+                            )
+                            prev = entry['items'][-1] if entry['items'] else None
+                            if (
+                                prev is not None
+                                and prev.get('kind') == 'message'
+                                and prev.get('role') == 'assistant'
+                                and prev.get('phase') != 'final_answer'
+                                and prev.get('reply_source') == reply_source
+                            ):
+                                _merge_tool_step(prev.setdefault('tool_steps', []), step)
+                            else:
+                                entry['items'].append({
+                                    'kind': 'message',
+                                    'role': 'assistant',
+                                    'phase': 'commentary',
+                                    'text': '',
+                                    'timestamp': record.get('timestamp'),
+                                    'raw_images': [],
+                                    'reply_source': reply_source,
+                                    'tool_steps': [step],
+                                    '_path': path,
+                                })
+                        continue
                     if payload.get('type') != 'message':
                         continue
                     role = payload.get('role')
@@ -175,7 +350,13 @@ def _read_codex_file_items(board, cache_key, path):
     except OSError:
         pass
     file_source = entry.get('file_source')
-    return [dict(item, _file_source=file_source) for item in entry['items']]
+    out = []
+    for item in entry['items']:
+        copied = dict(item, _file_source=file_source)
+        if item.get('tool_steps'):
+            copied['tool_steps'] = [dict(step) for step in item['tool_steps']]
+        out.append(copied)
+    return out
 
 
 def _find_codex_rollout(board, thread_id):
@@ -248,7 +429,8 @@ def _read_codex_transcript(board, session_id):
             if role == 'user':
                 (content, quote, stage, board_images) = presented_prompt(content)
                 images.extend(board_images)
-            if not content and not images:
+            tool_steps = [dict(step) for step in (item.get('tool_steps') or ())]
+            if not content and not images and not tool_steps:
                 continue
             (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), paths.DATA_DIR)
             images_map.update(locations)
@@ -264,6 +446,8 @@ def _read_codex_transcript(board, session_id):
                 'from_board': bool(item.get('from_board')),
                 'via_cli': bool(item.get('via_cli')),
             }
+            if tool_steps:
+                msg['tool_steps'] = tool_steps
             if role == 'assistant':
                 entry_file_source = item.get('_file_source')
                 reply_source = item.get('reply_source') or ('cli' if entry_file_source == 'cli' else 'app')
@@ -272,4 +456,5 @@ def _read_codex_transcript(board, session_id):
                 msg['reply_source'] = reply_source
             formatted.append(msg)
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
-        return {'messages': formatted.copy(), 'revision': len(formatted)}
+        tool_total = sum(int(step.get('count') or 1) for m in formatted for step in (m.get('tool_steps') or ()))
+        return {'messages': formatted.copy(), 'revision': len(formatted) + tool_total}
