@@ -309,6 +309,53 @@ class DefinitionsAndStatementsTest(unittest.TestCase):
         self.assertEqual(report['issues'], [])
 
 
+class ModuleMoveTest(unittest.TestCase):
+    OLD = {'scripts/claude_sessions.py': 'def main():\n    return 1\n\n\ndef find(native):\n    return native\n',
+           'scripts/hook.py': 'def main():\n    return 2\n',
+           'scripts/server.py': src('''
+               import claude_sessions
+
+
+               def lookup(native):
+                   return claude_sessions.find(native)
+
+
+               def lazy(native):
+                   import claude_sessions as sessions
+                   from claude_sessions import find
+                   return sessions.find(native) or find(native)
+               ''')}
+    NEW = {'scripts/hook.py': 'def main():\n    return 2\n',
+           'tatai/__init__.py': '', 'tatai/hosts/__init__.py': '', 'tatai/hosts/claude/__init__.py': '',
+           'tatai/hosts/claude/sessions.py': 'def main():\n    return 1\n\n\ndef find(native):\n    return native\n',
+           'scripts/server.py': src('''
+               from tatai.hosts.claude import sessions as claude_sessions
+
+
+               def lookup(native):
+                   return claude_sessions.find(native)
+
+
+               def lazy(native):
+                   from tatai.hosts.claude import sessions as sessions
+                   from tatai.hosts.claude.sessions import find
+                   return sessions.find(native) or find(native)
+               ''')}
+    MAP = {'module_moves': {'claude_sessions': 'tatai.hosts.claude.sessions'}}
+
+    def test_a_whole_module_moved_with_its_lazy_imports(self):
+        report = analyse(self.OLD, self.NEW, self.MAP)
+        self.assertEqual(item(report, 'claude_sessions:main')['new'], 'tatai.hosts.claude.sessions:main')
+        self.assertEqual(item(report, 'claude_sessions:find')['status'], 'identical')
+        self.assertEqual(item(report, 'server:lazy')['status'], 'renamed')
+        self.assertEqual(report['issues'], [])
+
+    def test_without_the_module_move_the_new_bindings_are_reported(self):
+        report = analyse(self.OLD, self.NEW, {})
+        self.assertEqual(item(report, 'server:lookup')['status'], 'other')
+        self.assertIn('server:lookup → server:lookup', report['issues'])
+
+
 class FragmentTest(unittest.TestCase):
     OLD = src('''
         import time

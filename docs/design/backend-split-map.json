@@ -36,6 +36,8 @@
   "fragments": [],
   "explained": [
     {"statement": "server", "contains": "sys.path.insert(1, str(Path(__file__).resolve().parents[1]))", "reason": "Import bootstrap of the entry script: puts the checkout or release root (the directory holding scripts/ and tatai/) on sys.path so `import tatai` works when server.py runs by path. See plan section 5."},
+    {"def": "project_install:PAYLOAD_DIRS", "reason": "Intended: the installer copies tatai/ into each release, its files enter the release manifest and hash. tests/test_runtime_package.py stages a release and starts the service from it."},
+    {"def": "service_runtime:BUILD_DIRECTORIES", "reason": "Intended: the runtime version (/health, install, rollback and recovery checks) covers tatai/. A release without tatai/ hashes exactly as before, so older releases keep their version (tests/test_runtime_package.py)."},
     {"def": "tatai.identity:DEFAULT_PORT", "reason": "Not a copy of moved code: identity is the one source of the default port from now on. scripts/antigravity_app_sidecar.py still has its own DEFAULT_PORT with the same value; it switches to identity when M1-2 moves it (plan appendix B)."},
     {"def": "tatai.paths:ASSETS_DIR", "reason": "Moved verbatim; it reads __file__, which is now tatai/paths.py instead of scripts/server.py. Both files sit one level below the checkout or release root, so parents[1] is the same directory (tests/test_runtime_package.py starts the service from a staged release)."}
   ]

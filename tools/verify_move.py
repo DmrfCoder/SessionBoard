@@ -506,6 +506,26 @@ class _Rewriter(ast.NodeTransformer):
                 return self._replace(node, rule[0], f"{'.'.join(parts)} → {rule[1]}")
         return self.generic_visit(node)
 
+    def visit_Import(self, node):
+        """`import old [as a]` of a moved module -> `from parent import leaf as (a or old)`."""
+        moves = self.ctx.mapping.module_moves
+        if len(node.names) == 1 and node.names[0].name in moves:
+            alias = node.names[0]
+            parent, _, leaf = moves[alias.name].rpartition('.')
+            self.applied[f'import {alias.name} → {moves[alias.name]}'] += 1
+            replacement = ast.ImportFrom(module=parent, names=[ast.alias(name=leaf, asname=alias.asname or alias.name)],
+                                         level=0)
+            return ast.copy_location(replacement, node)
+        return node
+
+    def visit_ImportFrom(self, node):
+        """`from old import x` of a moved module -> `from new import x`."""
+        moves = self.ctx.mapping.module_moves
+        if node.level == 0 and node.module in moves:
+            self.applied[f'from {node.module} → {moves[node.module]}'] += 1
+            return ast.copy_location(ast.ImportFrom(module=moves[node.module], names=node.names, level=0), node)
+        return node
+
     def visit_Constant(self, node):
         module = self.location.split(':', 1)[0]
         for value, target, where, label in self.ctx.mapping.literals:
@@ -687,9 +707,12 @@ def _match_moves(old, new, mapping):
     for key in gone:
         definition = old.modules[key[0]].defs[key[1]]
         explicit = mapping.moves.get(f'{key[0]}:{key[1]}')
+        moved_module = (mapping.module_moves.get(key[0]), key[1])
         if explicit:
             target = tuple(explicit.split(':', 1))
             candidates = [target] if target in fresh else []
+        elif moved_module in fresh and moved_module not in taken:
+            candidates = [moved_module]  # a whole module moved: its definitions go with it
         else:
             candidates = [k for k in by_qualname.get(key[1], []) if k not in taken]
             if not candidates and definition.kind == 'method':
