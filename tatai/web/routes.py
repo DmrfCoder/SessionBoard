@@ -37,6 +37,8 @@ from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
+from tatai.hosts.origins import effective_session_transport, resolve_session_origin
+from tatai.hosts import registry as host_registry
 from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate_next_path
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
@@ -108,10 +110,23 @@ def get_sessions(self, path, match):
             reverse=True,
         )
         project_groups.apply(sessions, codex_project_roots())
+        agy_mode = get_antigravity_transport_mode()
         for task in sessions:
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
+            tpath_hint = (
+                getattr(self.server, 'antigravity_transcripts', {}).get(sid) if task['provider'] == 'antigravity'
+                else getattr(self.server, 'claude_transcripts', {}).get(sid) if task['provider'] == 'claude'
+                else None
+            )
+            rpath_hint = getattr(self.server, 'rollout_paths', {}).get(sid) if task['provider'] == 'codex' else None
+            origin_info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
+            task['origin'] = origin_info['origin']
+            task['endpoint'] = origin_info['endpoint']
+            if origin_info.get('sub_origin'):
+                task['sub_origin'] = origin_info['sub_origin']
+            task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
             seen_at = self.server.read_markers.get(sid, 0)
             task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
             task['board_archived'] = board_archived(task, getattr(self.server, 'archived_sessions', {}).get(sid))
@@ -152,6 +167,15 @@ def get_sessions(self, path, match):
                 if bridge_qs:
                     task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
     self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server)})
+
+
+def get_hosts(self, path, match):
+    query = parse_qs(urlsplit(self.path).query)
+    refresh = query.get('refresh') == ['1']
+    registry = getattr(self.server, 'host_registry', None) or host_registry.get_registry()
+    probe_param = (query.get('probe') or [None])[0]
+    probe = False if probe_param == '0' else True if probe_param == '1' else host_registry.default_probe_enabled(registry)
+    self.send_json(200, registry.snapshot(board=self.server, data_dir=paths.DATA_DIR, refresh=refresh, detect=probe))
 
 
 def get_events(self, path, match):
@@ -578,6 +602,7 @@ GET_ROUTES = [
     (lambda path: path == '/health', get_health),
     (lambda path: path == '/internal/service/activity', get_service_activity),
     (lambda path: path == '/api/summary', get_summary),
+    (lambda path: path == '/api/hosts', get_hosts),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),

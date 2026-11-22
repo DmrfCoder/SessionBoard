@@ -81,6 +81,7 @@ def normalize(raw):
         'subagent': agent_id is not None or name == 'SubagentStop',
         'cli_runner': raw.get('cliRunner') is True,
         'root_session_id': root_sid,
+        'entrypoint': _text(raw.get('entrypoint'), 80),
         'transcript_path': transcript_path(raw, native),
     }
 

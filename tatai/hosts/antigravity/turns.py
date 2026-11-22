@@ -15,6 +15,7 @@ from tatai.core.followup_state import _set_followup_state
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.antigravity.state import antigravity_stops
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
+from tatai.hosts.origins import resolve_session_origin
 
 
 def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task):
@@ -22,7 +23,8 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
     root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
-    is_cli_root = bool(task.get('created_by_board') or (root_path and 'antigravity-cli' in root_path.parts))
+    resolved_origin = resolve_session_origin(task, transcript_path=root_path)
+    is_cli_root = resolved_origin['endpoint'] == 'antigravity_cli'
     cont = cli_continuations.get(session_id)
     extra_dirs = [paths.UPLOADS_DIR / session_id] if image_paths or (paths.UPLOADS_DIR / session_id).is_dir() else []
     if is_cli_root and not (cont and cont.get('active_cli_id')):

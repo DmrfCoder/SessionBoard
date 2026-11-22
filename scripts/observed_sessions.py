@@ -7,6 +7,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+from tatai.hosts.origins import resolve_session_origin
 
 SESSION_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 TEXT_FIELDS = {'title': 1000, 'cwd': 4096, 'project_name': 500, 'native_session_id': 100,
@@ -60,6 +67,11 @@ def metadata(row, *, restoring=False):
     result['status'] = row.get('status') if row.get('status') in {'running', 'completed'} else 'running'
     if restoring and result['status'] == 'running' or row.get('status') not in {'running', 'completed'}:
         result['status_pending'] = True
+    origin_info = resolve_session_origin(row)
+    result['origin'] = origin_info['origin']
+    result['endpoint'] = origin_info['endpoint']
+    if origin_info.get('sub_origin'):
+        result['sub_origin'] = origin_info['sub_origin']
     return result
 
 

@@ -1,7 +1,6 @@
 """Dispatching board follow-ups across hosts: the CLI or App Server turn for a queued or typed
 follow-up, the queue that waits for a session to go idle, mapping child continuations back to their
 root session, terminal resume commands and the confirmation hand-off."""
-import shlex
 import time
 
 import cli_continuations
@@ -12,10 +11,12 @@ from tatai import paths
 from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, expire_stale_sidecar_jobs
+from tatai.hosts.antigravity.state import effective_antigravity_transport
 from tatai.hosts.antigravity.turns import launch_antigravity_followup
 from tatai.hosts.claude.turns import launch_claude_followup
 from tatai.hosts.codex.turns import launch_codex_followup
 from tatai.hosts.codex.watch import retry_waiting_followups
+from tatai.hosts import registry as host_registry
 
 
 def mark_awaiting_confirmation(session_id, restatement=''):
@@ -28,20 +29,11 @@ def terminal_resume_command(task):
     if not isinstance(task, dict):
         return None
     provider = task.get('provider') or 'codex'
-    if provider == 'trae':
+    try:
+        adapter = host_registry.get_adapter(provider)
+    except KeyError:
         return None
-    sid = task.get('session_id')
-    fallback = task.get('native_session_id') or sid
-    active_id = cli_continuations.active_native_id(sid, fallback) if sid else fallback
-    if not isinstance(active_id, str) or not active_id:
-        return None
-    cwd = task.get('cwd')
-    prefix = f'cd {shlex.quote(cwd)} && ' if isinstance(cwd, str) and cwd.strip() else ''
-    if provider == 'antigravity':
-        return f'{prefix}agy --conversation {shlex.quote(active_id)}'
-    if provider == 'claude':
-        return f'{prefix}claude --resume {shlex.quote(active_id)}'
-    return f'{prefix}codex resume {shlex.quote(active_id)}'
+    return adapter.terminal_resume_command(task)
 
 
 def resolve_board_session(board, provider, sid, native_id=None, root_hint=None, cwd=None):
@@ -147,7 +139,16 @@ def dispatch_ready_cli_followups(board):
                 ready.append((sid, queued.pop(sid)))
     for sid, spec in ready:
         try:
-            if spec.get('transport') == 'app_sidecar':
+            use_sidecar = spec.get('transport') == 'app_sidecar'
+            if use_sidecar:
+                with board.lock:
+                    task_snap = dict(board.sessions.get(sid) or {})
+                    agy_hint = getattr(board, 'antigravity_transcripts', {}).get(sid)
+                if task_snap and effective_antigravity_transport(task_snap, transcript_hint=agy_hint) != 'app':
+                    use_sidecar = False
+                    spec = dict(spec, prompt=spec.get('raw_prompt') or spec['prompt'])
+                    spec.pop('transport', None)
+            if use_sidecar:
                 dispatch_antigravity_sidecar_followup(board, sid, spec)
             else:
                 launch_cli_followup_spec(board, sid, spec)

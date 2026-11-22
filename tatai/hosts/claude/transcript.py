@@ -7,6 +7,7 @@ import session_hosts
 from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import _transcript_lock, transcript_revision
+from tatai.hosts.origins import apply_session_origin
 
 
 def _read_claude_file_items(board, cache_key, path):
@@ -46,6 +47,12 @@ def read_claude_transcript(board, session_id):
         return {'messages': [], 'revision': 0, 'source': 'claude_transcript'}
     with _transcript_lock(board):
         root_items = _read_claude_file_items(board, f'claude:{session_id}:root', root_path) if root_path else []
+        first_ep = next((item.get('entrypoint') for item in root_items if item.get('entrypoint')), None)
+        if first_ep:
+            with board.lock:
+                live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
+                if live_task is not None:
+                    apply_session_origin(live_task, entrypoint=first_ep)
         segment_pairs = []
         for idx, seg in enumerate(chain):
             cli_id = seg.get('cli_id')

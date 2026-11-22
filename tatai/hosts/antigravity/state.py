@@ -15,6 +15,7 @@ from confirmation_gate import pending_board_request
 from tatai import identity, paths
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.sidecar import AntigravitySidecarQueue
+from tatai.hosts.origins import antigravity_transport_for_origin, resolve_session_origin
 
 
 def antigravity_waits(board):
@@ -59,6 +60,24 @@ def get_antigravity_transport_mode(data_dir=None):
     except (OSError, ValueError):
         pass
     return 'app'
+
+
+def effective_antigravity_transport(task, *, transcript_hint=None, lookup_transcript=True, data_dir=None, global_mode=None):
+    """Resolve effective follow-up transport ('app' or 'cli') for one Antigravity session (G1).
+
+    `antigravity_cli` sessions and IDE (`sub_origin='ide'`) sessions always route
+    to `'cli'` regardless of the global transport switch; regular Desktop 2.0
+    App sessions follow `global_mode` (or `get_antigravity_transport_mode`).
+    """
+    row = task if isinstance(task, dict) else {}
+    tpath = transcript_hint or row.get('transcript_path')
+    if tpath is None and lookup_transcript and row.get('endpoint') != 'antigravity_cli':
+        native = row.get('native_session_id')
+        if native:
+            tpath = antigravity_sessions.find_transcript(native)
+    info = resolve_session_origin(row, transcript_path=tpath)
+    mode = global_mode if global_mode in ANTIGRAVITY_TRANSPORT_MODES else get_antigravity_transport_mode(data_dir=data_dir)
+    return antigravity_transport_for_origin(info, global_mode=mode)
 
 
 def set_antigravity_transport_mode(mode, data_dir=None):

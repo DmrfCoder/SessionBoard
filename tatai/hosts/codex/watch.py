@@ -16,6 +16,7 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.hosts.codex.app import app_unread_ids, codex_task
 from tatai.hosts.codex.transcript import is_subagent_meta, rollout_time, rollout_title
+from tatai.hosts.origins import apply_session_origin
 
 
 def watch_rollouts(board):
@@ -77,6 +78,10 @@ def watch_rollouts(board):
                                 continue
                             if isinstance(payload.get('cwd'), str):
                                 stats['cwd'] = payload['cwd']
+                            if isinstance(payload.get('originator'), str) and payload['originator'].strip():
+                                stats['originator'] = payload['originator'].strip()
+                            if isinstance(payload.get('source'), str) and payload['source'].strip():
+                                stats['source'] = payload['source'].strip()
                         if session_id in board.excluded_sessions:
                             continue
                         if kind == 'turn_context':
@@ -127,6 +132,8 @@ def watch_rollouts(board):
                             for key in ('cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens', 'last_turn_duration_ms'):
                                 if key in stats and (key != 'cwd' or not task.get('cwd')):
                                     task[key] = stats[key]
+                            if not root_for_codex and ('originator' in stats or 'source' in stats):
+                                apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
                             if latest_activity is not None:
                                 task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
             persist_observed(board)

@@ -24,8 +24,9 @@ from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, w
 from tatai.core.transcripts import read_transcript
 from tatai.core.uploads import uploaded_image_path
 from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, wake_antigravity_app
-from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, get_antigravity_transport_mode
+from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, effective_antigravity_transport
 from tatai.hosts.claude.state import claude_stops
+from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
 
@@ -188,7 +189,6 @@ class FollowupHandlers:
     def _handle_cli_host_followup(self, session_id, provider):
         image_tool = 'Read' if provider == 'claude' else 'read_file'
         host_label = 'Claude' if provider == 'claude' else 'Antigravity'
-        use_app_sidecar = (provider == 'antigravity' and get_antigravity_transport_mode() == 'app')
         try:
             payload = self.read_browser_json(MAX_PROMPT_BODY)
             if not isinstance(payload, dict):
@@ -200,10 +200,15 @@ class FollowupHandlers:
             self.send_json(400, {'error': '无效请求'})
             return
         with self.server.lock:
-            known = session_id in self.server.sessions
-        if not known:
+            task_snap = dict(self.server.sessions[session_id]) if session_id in self.server.sessions else None
+            agy_hint = getattr(self.server, 'antigravity_transcripts', {}).get(session_id) if provider == 'antigravity' else None
+        if task_snap is None:
             self.send_json(404, {'error': '任务未被看板收录'})
             return
+        use_app_sidecar = (
+            provider == 'antigravity'
+            and effective_antigravity_transport(task_snap, transcript_hint=agy_hint) == 'app'
+        )
         if payload.get('cancel') is True:
             self._cancel_queued_cli_followup(session_id, provider)
             return
@@ -750,6 +755,8 @@ class FollowupHandlers:
                 cancel_board_request(session_id)
                 self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
                 return
+            task_snap = dict(task)
+            agy_hint = getattr(self.server, 'antigravity_transcripts', {}).get(session_id) if owner_provider == 'antigravity' else None
             saved_model = state.get('model')
             saved_effort = state.get('effort')
             saved_transport = state.get('transport')
@@ -757,7 +764,14 @@ class FollowupHandlers:
             state.update(client_request_id=execution_request_id, not_sent=False, status='starting', error=None, approval=None, confirmation_pending=False, confirmation_stage='executing', submitted_at=time.time(), updated_at=time.time())
             self.server.record_followup_request(session_id, execution_request_id)
         try:
-            if owner_provider == 'antigravity' and (saved_transport == 'app_sidecar' or get_antigravity_transport_mode() == 'app'):
+            if owner_provider == 'antigravity':
+                agy_eff = effective_antigravity_transport(task_snap, transcript_hint=agy_hint)
+                agy_origin = resolve_session_origin(task_snap, transcript_path=agy_hint)
+                can_sidecar = agy_origin['endpoint'] == 'antigravity_app' and agy_origin.get('sub_origin') != 'ide'
+                confirm_use_sidecar = can_sidecar and (saved_transport == 'app_sidecar' or agy_eff == 'app')
+            else:
+                confirm_use_sidecar = False
+            if confirm_use_sidecar:
                 envelope = antigravity_queue.delivery_text(request_prompt, execution_request_id)
                 dispatch_antigravity_sidecar_followup(self.server, session_id, {
                     'provider': 'antigravity',

@@ -105,7 +105,7 @@ class Board(ThreadingHTTPServer):
                 'created_at': row['updated_at'], 'updated_at': row['updated_at'],
                 'last_activity_at': row['updated_at'], 'turn_id': row['turn_id'],
                 'status': 'running' if row['open'] else 'completed', 'observed_by_board': True,
-                'status_pending': bool(row['open'])}
+                'status_pending': bool(row['open']), 'origin': 'app', 'endpoint': 'trae'}
         self.rollout_paths = {}
         self.claude_transcripts = {}
         self.antigravity_transcripts = {}

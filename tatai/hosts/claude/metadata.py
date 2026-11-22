@@ -5,6 +5,7 @@ import claude_sessions
 
 from tatai import paths
 from tatai.core.observed import persist_observed
+from tatai.hosts.origins import apply_session_origin
 
 
 def apply_claude_metadata(board, metadata):
@@ -19,6 +20,8 @@ def apply_claude_metadata(board, metadata):
                 if item.get(key) and task.get(key) != item[key]:
                     task[key] = item[key]
                     changed = True
+            if item.get('desktop_local_id') and apply_session_origin(task):
+                changed = True
     if changed:
         persist_observed(board)
     return changed
