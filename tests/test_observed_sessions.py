@@ -5,12 +5,14 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.web import handler as web_handler
 from tatai.web import routes as web_routes
 import session_hosts
 from tatai.core import board as core_board
@@ -46,12 +48,12 @@ class ObservedSessionsTest(unittest.TestCase):
             q.start();self.addCleanup(q.stop)
 
     def board(self):
-        board=server.Board(('127.0.0.1',0),server.Handler);self.boards.append(board)
+        board=core_board.Board(('127.0.0.1',0),web_handler.Handler);self.boards.append(board)
         return board
 
     def test_hook_only_observation_survives_restart_and_remains_visible_without_rollout(self):
         first=self.board()
-        handler=server.Handler.__new__(server.Handler);handler.server=first
+        handler=web_handler.Handler.__new__(web_handler.Handler);handler.server=first
         handler.record_plugin_activity({'hook_event_name':'UserPromptSubmit','session_id':SID,
             'turn_id':'original-turn','prompt':'Observed conversation','cwd':'/own/project'})
         self.assertTrue(self.path.is_file())
@@ -109,8 +111,8 @@ class ObservedSessionsTest(unittest.TestCase):
 
     def test_metadata_refresh_does_not_prune_persisted_hook_only_sessions(self):
         observations.upsert(self.path,[item()]);board=self.board()
-        with patch.object(codex_watch,'query_app_server',return_value=[{}]),patch.object(server.time,'sleep',side_effect=StopIteration):
-            with self.assertRaises(StopIteration):server.refresh_display_metadata(board)
+        with patch.object(codex_watch,'query_app_server',return_value=[{}]),patch.object(time,'sleep',side_effect=StopIteration):
+            with self.assertRaises(StopIteration):codex_watch.refresh_display_metadata(board)
         self.assertIn(SID,board.sessions)
         self.assertIn(SID,observations.read(self.path))
 
@@ -128,7 +130,7 @@ class ObservedSessionsTest(unittest.TestCase):
 
     def test_suggestion_hook_does_not_create_a_task(self):
         board=self.board()
-        handler=server.Handler.__new__(server.Handler);handler.server=board
+        handler=web_handler.Handler.__new__(web_handler.Handler);handler.server=board
         event={'hook_event_name':'UserPromptSubmit','turn_id':'original-turn','cwd':'/own/project'}
         handler.record_plugin_activity(dict(event,session_id=SID,prompt=SUGGESTION+'\n\nSuggest the next message.'))
         handler.record_plugin_activity(dict(event,session_id=OTHER,prompt='Explain this message:\n'+SUGGESTION))

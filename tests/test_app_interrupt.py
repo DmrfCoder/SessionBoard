@@ -9,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from app_questions import QuestionError
 from app_controls import interrupt_app_turn, StaleTurnError
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
 from tatai.web.handlers import followups as followup_handlers
 
 
@@ -56,7 +58,7 @@ class AppInterruptTest(unittest.TestCase):
         self.assertEqual(len(c.calls), 1)
 
     def handler(self, payload=None):
-        h = server.Handler.__new__(server.Handler)
+        h = web_handler.Handler.__new__(web_handler.Handler)
         h.read_browser_json = Mock(return_value=payload if payload is not None else {'turn_id': 'turn-1'})
         h.send_json = Mock()
         h.server = SimpleNamespace(lock=threading.Lock(), sessions={
@@ -94,7 +96,7 @@ class AppInterruptTest(unittest.TestCase):
     def test_native_start_updates_board_to_the_actual_new_turn(self):
         board = SimpleNamespace(lock=threading.Lock(), sessions={'session': {'turn_id': 'old'}},
                                 followups={'session': {}})
-        server.Board.update_followup(board, 'session', status='running', turn_id='new')
+        core_board.Board.update_followup(board, 'session', status='running', turn_id='new')
         self.assertEqual(board.sessions['session']['turn_id'], 'new')
 
 

@@ -27,6 +27,8 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
 from tatai.web.handlers import antigravity as antigravity_handlers
 import claude_statusline
 import antigravity_statusline
@@ -282,7 +284,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
             agy_sessions._paths.clear()
         self.addCleanup(lambda: agy_sessions._paths.clear())
 
-        self.board = server.Board(('127.0.0.1', 0), server.Handler)
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
         (self.data / 'token').write_text(self.board.token, encoding='utf-8')

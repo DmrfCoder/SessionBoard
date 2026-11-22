@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.web import handler as web_handler
 from tatai.web import routes as web_routes
 from tatai.web.handlers import antigravity as antigravity_handlers
 from tatai.web.handlers import claude as claude_handlers
@@ -46,7 +47,7 @@ class BoardHTTPTest(unittest.TestCase):
                      patch.object(claude_handlers,'read_enabled',return_value=False),
                      patch.object(antigravity_handlers,'read_enabled',return_value=False)]:
             item.start();self.addCleanup(item.stop)
-        self.board=server.Board(('127.0.0.1',0),server.Handler)
+        self.board=core_board.Board(('127.0.0.1',0),web_handler.Handler)
         self.port=self.board.server_address[1]
         item=patch.object(paths,'PORT',self.port);item.start();self.addCleanup(item.stop)
         self.board.sessions[SID]={'session_id':SID,'title':'测试会话','status':'completed','updated_at':1,

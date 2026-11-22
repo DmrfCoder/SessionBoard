@@ -14,6 +14,8 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
 import claude_statusline
 import antigravity_statusline
 import antigravity_sessions
@@ -41,7 +43,7 @@ class _BoardHarness:
 
     def __init__(self, data_dir):
         self.data_dir = data_dir
-        self.board = server.Board(('127.0.0.1', 0), server.Handler)
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
         self.port_patch = patch.object(paths, 'PORT', self.port)

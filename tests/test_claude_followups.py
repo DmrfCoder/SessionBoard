@@ -22,6 +22,8 @@ import claude_sessions
 import cli_continuations
 import confirmation_gate
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
 import claude_statusline
 import cli_turn_runner
 from tatai.hosts.claude import state as claude_state
@@ -52,14 +54,14 @@ class ClaudeFollowupTests(unittest.TestCase):
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
-        board = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        board = ThreadingHTTPServer(('127.0.0.1', 0), web_handler.Handler)
         board.token = 'test-token'
         board.lock = threading.RLock()
         board.transcript_lock = threading.RLock()
         board.sessions, board.excluded_sessions, board.transcripts = {}, set(), {}
         board.claude_transcripts, board.followups, board.rollout_paths, board.followup_requests = {}, {}, {}, {}
-        board.update_followup = types.MethodType(server.Board.update_followup, board)
-        board.record_followup_request = types.MethodType(server.Board.record_followup_request, board)
+        board.update_followup = types.MethodType(core_board.Board.update_followup, board)
+        board.record_followup_request = types.MethodType(core_board.Board.record_followup_request, board)
         self.board = board
         self.thread = threading.Thread(target=board.serve_forever, daemon=True)
         self.thread.start()

@@ -9,6 +9,7 @@ import server
 import claude_sessions
 import cli_continuations
 from tatai.hosts.claude import state as claude_state
+from tatai.core import board as core_board
 from tatai.core import dispatch as core_dispatch
 
 
@@ -104,10 +105,10 @@ class BackfillEffortTests(unittest.TestCase):
         with patch.object(cli_continuations, 'active_native_id', return_value='n1'), \
                 patch.object(claude_sessions, 'find_transcript', return_value=Path('/n1.jsonl')), \
                 patch.object(claude_sessions, 'turn_stats', return_value={'last_turn_tokens': 42}):
-            server.Board.update_followup(board, 's1', status='running', model='<synthetic>')
+            core_board.Board.update_followup(board, 's1', status='running', model='<synthetic>')
             self.assertEqual(board.sessions['s1']['model'], 'claude-fable-5-2')
             self.assertNotEqual(board.followups['s1'].get('model'), '<synthetic>')
-            server.Board.update_followup(board, 's1', status='completed', model='<synthetic>')
+            core_board.Board.update_followup(board, 's1', status='completed', model='<synthetic>')
             self.assertEqual(board.sessions['s1']['model'], 'claude-fable-5-2')
             self.assertEqual(board.sessions['s1']['last_turn_tokens'], 42)
 

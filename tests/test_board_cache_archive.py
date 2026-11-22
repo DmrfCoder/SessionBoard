@@ -54,10 +54,10 @@ class ArchiveTests(unittest.TestCase):
             path = Path(root) / 'archived-sessions.json'
             board = SimpleNamespace(lock=threading.RLock(), sessions={'s1': {}})
             with patch.object(paths, 'ARCHIVED_FILE', path):
-                self.assertTrue(server.Board.set_archived(board, 's1', True))
+                self.assertTrue(core_board.Board.set_archived(board, 's1', True))
                 self.assertIn('s1', json.loads(path.read_text()))
-                self.assertFalse(server.Board.set_archived(board, 'unknown', True))
-                self.assertTrue(server.Board.set_archived(board, 's1', False))
+                self.assertFalse(core_board.Board.set_archived(board, 'unknown', True))
+                self.assertTrue(core_board.Board.set_archived(board, 's1', False))
                 self.assertEqual(json.loads(path.read_text()), {})
 
 

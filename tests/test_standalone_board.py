@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
 from tatai.web.handlers import followups as followup_handlers
 import session_hosts
 from tatai.hosts.codex import turns as codex_turns
@@ -45,7 +47,7 @@ class StandaloneBoardTest(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def handler(self, payload=None):
-        handler = server.Handler.__new__(server.Handler)
+        handler = web_handler.Handler.__new__(web_handler.Handler)
         handler.read_browser_json = Mock(return_value=payload or {'prompt': QUESTION, 'client_request_id': 'board-test-request'})
         handler.send_json, handler.send_error = Mock(), Mock()
         handler.headers = {'Host': f'{paths.HOST}:{paths.PORT}'}
@@ -104,11 +106,11 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertTrue(bridge.call_args.kwargs['read_only'])
         state = handler.server.followups[SID]
         handler.server.sessions[SID]['status'] = 'running'
-        server.Board.update_followup(handler.server,SID,status='running',turn_id='board-preview')
+        core_board.Board.update_followup(handler.server,SID,status='running',turn_id='board-preview')
         self.assertTrue(gate.should_block_tool(SID,'board-preview'))
         self.assertFalse(gate.should_block_tool(SID,'workflow-original-turn'))
         self.assertFalse(gate.should_block_tool(SID))
-        server.Board.update_followup(handler.server,SID,status='completed')
+        core_board.Board.update_followup(handler.server,SID,status='completed')
         self.assertTrue(state['confirmation_pending'])
         self.assertFalse(gate.should_block_tool(SID,'board-preview'))
         handler.read_browser_json.return_value = {'decision':'confirm'}
@@ -117,7 +119,7 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertEqual(confirmed.call_args.args[1],prompts.with_reply_language(QUESTION))
         self.assertFalse(confirmed.call_args.kwargs['read_only'])
         self.assertFalse(state['confirmation_pending'])
-        server.Board.update_followup(handler.server,SID,status='completed')
+        core_board.Board.update_followup(handler.server,SID,status='completed')
         self.assertIsNone(gate.pending_board_request(SID))
         gate.begin_board_request(SID,QUESTION);gate.finish_board_restatement(SID)
         state.update(status='completed',confirmation_pending=True)
@@ -155,7 +157,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler.record_plugin_activity.assert_not_called()
         self.assertEqual(handler.server.sessions[SID]['status'],'running')
         handler.server.excluded_sessions=set()
-        server.Board.record_rollout_event(handler.server,SID,'task_complete',2,'actual-turn')
+        core_board.Board.record_rollout_event(handler.server,SID,'task_complete',2,'actual-turn')
         self.assertEqual(handler.server.sessions[SID]['status'],'completed')
 
     def test_completed_confirmation_is_restored_after_server_restart(self):

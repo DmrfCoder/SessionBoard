@@ -161,8 +161,10 @@ class CliContinuationsTests(unittest.TestCase):
         import json
         import server
         from tatai import paths
+        from tatai.core import board as core_board
         from tatai.core import transcript_cache
         from tatai.hosts.codex import watch as codex_watch
+        from tatai.web import handler as web_handler
         import threading
         import time
         from unittest.mock import patch
@@ -189,7 +191,7 @@ class CliContinuationsTests(unittest.TestCase):
                 patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
                 patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
                 patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'):
-            board = server.Board(('127.0.0.1', 0), server.Handler)
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
             self.addCleanup(board.server_close)
             self.assertIs(type(board.transcript_lock), type(threading.RLock()))
 
@@ -209,17 +211,17 @@ class CliContinuationsTests(unittest.TestCase):
                 pass
 
             with patch.object(codex_watch, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
-                    patch.object(server.time, 'sleep', side_effect=StopLoop):
+                    patch.object(time, 'sleep', side_effect=StopLoop):
                 with self.assertRaises(StopLoop):
-                    server.refresh_display_metadata(board)
+                    codex_watch.refresh_display_metadata(board)
             self.assertTrue(board.sessions[codex_sid]['app_unread'])
 
             # Once marked read past last_activity_at, refresh_display_metadata clears app_unread
             board.read_markers[codex_sid] = 250.0
             with patch.object(codex_watch, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
-                    patch.object(server.time, 'sleep', side_effect=StopLoop):
+                    patch.object(time, 'sleep', side_effect=StopLoop):
                 with self.assertRaises(StopLoop):
-                    server.refresh_display_metadata(board)
+                    codex_watch.refresh_display_metadata(board)
             self.assertFalse(board.sessions[codex_sid]['app_unread'])
 
             # Verify handle_confirmation_resolve forwards saved image_paths to launch_cli_followup_spec
@@ -251,7 +253,7 @@ class CliContinuationsTests(unittest.TestCase):
                 'image_paths': [str(img_path)],
             }
             captured_specs = []
-            handler = server.Handler.__new__(server.Handler)
+            handler = web_handler.Handler.__new__(web_handler.Handler)
             handler.server = board
             handler.read_browser_json = lambda _limit: {'decision': 'confirm'}
             responses = []

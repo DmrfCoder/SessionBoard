@@ -20,6 +20,7 @@ import claude_launch
 import claude_sessions
 import claude_statusline
 import server
+from tatai.web import handler as web_handler
 from tatai import paths
 import session_hosts as hosts
 
@@ -400,7 +401,7 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-        board = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        board = ThreadingHTTPServer(('127.0.0.1', 0), web_handler.Handler)
         board.token = 'tok'
         board.lock = threading.RLock()
         board.transcript_lock = threading.Lock()
