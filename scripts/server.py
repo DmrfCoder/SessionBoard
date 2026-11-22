@@ -59,30 +59,10 @@ from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claud
 from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_project_roots, codex_task, relay_connected
 from tatai.hosts.codex.watch import refresh_display_metadata, watch_observed_status, watch_rollouts
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
+from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
+from tatai.web.routes import ANTIGRAVITY_LAUNCH_PATH_RE, APPROVAL_PATH_RE, ARCHIVE_PATH_RE, CLAUDE_LAUNCH_PATH_RE, CONFIRMATION_PATH_RE, CONFIRMATION_RESOLVE_PATH_RE, DRAFT_UPLOAD_PATH_RE, FOLLOWUP_PATH_RE, IMAGE_PATH_RE, INTERRUPT_PATH_RE, MESSAGE_PATH_RE, QUESTIONS_PATH_RE, READ_PATH_RE, UPLOAD_PATH_RE
+from tatai.web.static import PAGE, VENDOR_SCRIPTS
 RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
-CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
-ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
-MESSAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
-IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
-UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
-DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
-FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
-APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
-QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
-READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
-ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
-INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
-CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
-CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
-
-
-MAX_PROMPT_CHARS = 20000      # one follow-up or new task, as typed
-MAX_QUESTION_CHARS = 34000    # follow-up plus a quoted message
-MAX_PROMPT_BODY = 256 * 1024  # 20000 CJK characters are about 60 KB of JSON, plus a quote
-
-
-PAGE = (paths.ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
-VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (paths.ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (paths.ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
 
 
 SIDECAR_NEW_TIMEOUT = 12.0

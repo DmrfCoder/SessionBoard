@@ -9,7 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
 from tatai import paths
-from tatai.web import icons
+from tatai.web import icons, static
 
 PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 8
 
@@ -61,8 +61,8 @@ class HostIconTests(unittest.TestCase):
         self.assertEqual(server.HOST_ICON_APPS['/api/host-icons/claude.png'], (('Claude.app',), 'claude'))
         self.assertEqual(server.HOST_ICON_APPS['/api/host-icons/codex.png'][0][0], 'ChatGPT.app')
         self.assertIn('Gemini.app', server.HOST_ICON_APPS['/api/host-icons/antigravity.png'][0])
-        self.assertIn('<link rel="icon" type="image/png" href="api/host-icons/claude.png">', server.PAGE)
-        self.assertIn('<title>AI SessionBoard</title>', server.PAGE)
+        self.assertIn('<link rel="icon" type="image/png" href="api/host-icons/claude.png">', static.PAGE)
+        self.assertIn('<title>AI SessionBoard</title>', static.PAGE)
 
     def test_gemini_app_uses_antigravity_logo_bundle_not_gemini_star(self):
         self.app('Gemini.app', icon='AppIcon')
