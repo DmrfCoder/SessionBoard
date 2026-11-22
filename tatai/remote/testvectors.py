@@ -14,7 +14,7 @@ from .keys import FixedRandomness, Identity
 from .messages import encode_alert, parse_reply
 from .pairing import AgentPairing, DevicePairing, PairingOffer, parse_pairing_link
 from .schedule import (Transcript, agent_id_for, derive_phase_keys, derive_traffic_keys, device_id_for,
-                       finished_mac, nonce_for, pairing_id_for)
+                       finished_mac, format_verification_code, kdf, nonce_for, pairing_id_for, verification_code)
 from .session import SecureSession
 from .wire import b64url_encode
 
@@ -116,9 +116,12 @@ def build_vectors():
     pair_reply = agent_pairing.receive_hello(pair_hello)
     pair_auth = device_pairing.receive_reply(pair_reply)
     paired = agent_pairing.receive_auth(pair_auth)
+    pair_wait = agent_pairing.wait(120)
+    _check(device_pairing.receive_wait(pair_wait) == 120, 'confirmation timeout')
     pair_done = agent_pairing.done(ErrorCode.OK, agent_name)
     result = device_pairing.receive_done(pair_done)
     _check(paired.device_id == device_id and paired.name == device_name, 'paired device')
+    _check(paired.verification_code == device_pairing.verification_code, 'both sides derive the same code')
     _check(result.agent_public == agent.public_raw and result.agent_name == agent_name, 'pairing result')
 
     reply = parse_reply(pair_reply, InnerType.PAIR_REPLY)
@@ -141,14 +144,23 @@ def build_vectors():
     th_device_finished = transcript.digest()
     device_fin = finished_mac(keys.finished_device, th_device_finished)
     _check(auth_plain[-32:] == device_fin, 'pairing device finished')
+    transcript.add(device_fin)
+    th_complete = transcript.digest()
+    pair_ikm = pair_shared + inputs['pairing_secret']
+    code_bytes = kdf(pair_ikm, 'pair verification code', th_complete, 8)
+    code = verification_code(pair_ikm, th_complete)
+    _check(code == paired.verification_code == int.from_bytes(code_bytes, 'big') % 10 ** 6, 'verification code')
     pairing = {
         'ecdh_shared': pair_shared.hex(), 'th_keys': th_keys.hex(), 'keys': _keys_json(keys),
         'th_agent_sig': th_agent_sig.hex(), 'agent_signature': agent_sig.hex(),
         'th_agent_finished': th_agent_finished.hex(), 'agent_finished': agent_fin.hex(),
         'th_device_sig': th_device_sig.hex(), 'device_signature': device_sig.hex(),
         'th_device_finished': th_device_finished.hex(), 'device_finished': device_fin.hex(),
+        'th_complete': th_complete.hex(),
+        'verification_code': {'kdf_output': code_bytes.hex(), 'code': code, 'display': format_verification_code(code)},
+        'confirmation_timeout': 120,
         'messages': {'pair_hello': pair_hello.hex(), 'pair_reply': pair_reply.hex(), 'pair_auth': pair_auth.hex(),
-                     'pair_done': pair_done.hex()},
+                     'pair_wait': pair_wait.hex(), 'pair_done': pair_done.hex()},
     }
 
     # ----- handshake -----
@@ -298,6 +310,8 @@ def build_vectors():
         'frames': frames,
         'relay_auth': {'message': relay_message.hex(), 'signature': parsed_auth.signature.hex()},
         'envelopes': envelopes,
-        'alerts': [{'code': code, 'encoded': encode_alert(code).hex()}
-                   for code in (ErrorCode.PAIRING_INVALID, ErrorCode.UNSUPPORTED_VERSION)],
+        'alerts': [{'code': alert, 'encoded': encode_alert(alert).hex()}
+                   for alert in (ErrorCode.PAIRING_INVALID, ErrorCode.UNSUPPORTED_VERSION)],
+        'verification_code_formatting': [{'code': value, 'display': format_verification_code(value)}
+                                         for value in (0, 7, 42917, 123456, 999999)],
     }

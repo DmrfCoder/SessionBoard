@@ -36,6 +36,14 @@ PAIRING_TTL_SECONDS = 600
 MAX_PAIRING_FAILURES = 3
 MAX_PAIRING_ATTEMPTS = 4
 HANDSHAKE_TIMEOUT_SECONDS = 20
+CONFIRMATION_TIMEOUT_SECONDS = 120     # how long an authenticated pairing waits for the user's confirmation
+MAX_CONFIRMATION_TIMEOUT_SECONDS = 3600
+VERIFICATION_CODE_DIGITS = 6
+VERIFICATION_CODE_SIZE = 8             # KDF output bytes reduced modulo 10**6
+
+# Link keepalive (envelope PING) while no end-to-end session carries heartbeats.
+CLIENT_LINK_PING_SECONDS = 20
+AGENT_LINK_PING_SECONDS = 30
 MAX_NAME_BYTES = 96
 MAX_VERSIONS = 8
 
@@ -80,6 +88,7 @@ class InnerType:
     PAIR_REPLY = 0x02
     PAIR_AUTH = 0x03
     PAIR_DONE = 0x04
+    PAIR_WAIT = 0x05
     HELLO = 0x10
     HELLO_REPLY = 0x11
     AUTH = 0x12
@@ -145,6 +154,9 @@ class ErrorCode:
     DEVICE_LIMIT = 32
     DEVICE_NOT_RECOGNIZED = 33
     REVOKED = 34
+    PAIRING_REJECTED = 35
+    PAIRING_UNCONFIRMED = 36
+    PAIRING_SUPERSEDED = 37
     AGENT_OFFLINE = 40
     AGENT_AUTH_FAILED = 41
     RATE_LIMITED = 42

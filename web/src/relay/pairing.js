@@ -2,8 +2,8 @@
 // the agent side exists for test vectors and in-process tests.
 
 import {
-  ErrorCode, FINISHED_SIZE, ID_SIZE, InnerType, LINK_VERSION, PAIRING_CONTEXT, PAIRING_SECRET_SIZE,
-  PUBLIC_KEY_SIZE, SIGNATURE_SIZE, SUPPORTED_VERSIONS,
+  ErrorCode, FINISHED_SIZE, ID_SIZE, InnerType, LINK_VERSION, MAX_CONFIRMATION_TIMEOUT_SECONDS, PAIRING_CONTEXT,
+  PAIRING_SECRET_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE, SUPPORTED_VERSIONS,
 } from './constants.js';
 import { Reader, b64urlDecode, b64urlEncode, concat, decodeName, nameField, readName, u16 } from './bytes.js';
 import { aesGcmOpen, aesGcmSeal, constantTimeEqual, ecdsaVerify, importAesKey, importPublicKey } from './crypto.js';
@@ -11,8 +11,21 @@ import { RelayProtocolError } from './errors.js';
 import { encodeHello, encodeReplyPrefix, header, parseHello, parseReply, splitSealed } from './messages.js';
 import {
   Transcript, agentIdFor, checkSelectedVersion, derivePhaseKeys, deviceIdFor, finishedMac, nonceFor, pairingIdFor,
-  selectVersion, signatureMessage, validateVersions,
+  selectVersion, signatureMessage, validateVersions, verificationCode,
 } from './schedule.js';
+
+// Fixed AES-GCM sequence numbers under the pairing keys, one per message type.
+const A2D_REPLY = 0;
+const A2D_WAIT = 1;
+const A2D_DONE = 2;
+const D2A_AUTH = 0;
+
+function checkTimeout(seconds) {
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_CONFIRMATION_TIMEOUT_SECONDS) {
+    throw new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'confirmation timeout out of range');
+  }
+  return seconds;
+}
 
 // Parse the QR link (full URL or just the fragment). Throws TypeError on anything malformed.
 export function parsePairingLink(text) {
@@ -41,7 +54,7 @@ const fail = (detail) => new RelayProtocolError(ErrorCode.PAIRING_FAILED, detail
 
 // Agent side of one attempt. `offer` is { secret, pairingId }.
 export class AgentPairing {
-  #identity; #offer; #randomness; #versions; #state = 'start'; #transcript; #keys; #a2d; #d2a;
+  #identity; #offer; #randomness; #versions; #state = 'start'; #transcript; #keys; #a2d; #d2a; #ikm;
 
   constructor(identity, offer, randomness, versions = SUPPORTED_VERSIONS) {
     this.#identity = identity;
@@ -65,7 +78,8 @@ export class AgentPairing {
     const shared = await ephemeral.exchange(hello.ephemeral);
     this.#transcript = new Transcript(PAIRING_CONTEXT);
     this.#transcript.add(data, prefix);
-    this.#keys = await derivePhaseKeys(concat(shared, this.#offer.secret), 'pair', await this.#transcript.digest());
+    this.#ikm = concat(shared, this.#offer.secret);
+    this.#keys = await derivePhaseKeys(this.#ikm, 'pair', await this.#transcript.digest());
     this.#a2d = await importAesKey(this.#keys.a2d.key);
     this.#d2a = await importAesKey(this.#keys.d2a.key);
     this.#transcript.add(this.#identity.publicRaw);
@@ -73,7 +87,7 @@ export class AgentPairing {
     this.#transcript.add(signature);
     const finished = await finishedMac(this.#keys.finishedAgent, await this.#transcript.digest());
     this.#transcript.add(finished);
-    const sealed = await aesGcmSeal(this.#a2d, nonceFor(this.#keys.a2d.iv, 0), concat(this.#identity.publicRaw, signature, finished), prefix);
+    const sealed = await aesGcmSeal(this.#a2d, nonceFor(this.#keys.a2d.iv, A2D_REPLY), concat(this.#identity.publicRaw, signature, finished), prefix);
     this.#state = 'replied';
     return concat(prefix, sealed);
   }
@@ -82,7 +96,7 @@ export class AgentPairing {
     if (this.#state !== 'replied') throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting auth');
     this.#state = 'failed';
     const [aad, ciphertext] = splitSealed(data, InnerType.PAIR_AUTH, this.version);
-    const plaintext = await aesGcmOpen(this.#d2a, nonceFor(this.#keys.d2a.iv, 0), ciphertext, aad, ErrorCode.PAIRING_FAILED);
+    const plaintext = await aesGcmOpen(this.#d2a, nonceFor(this.#keys.d2a.iv, D2A_AUTH), ciphertext, aad, ErrorCode.PAIRING_FAILED);
     const reader = new Reader(plaintext);
     const devicePublic = reader.take(PUBLIC_KEY_SIZE);
     await importPublicKey(devicePublic, 'ecdsa');
@@ -99,20 +113,36 @@ export class AgentPairing {
     if (!constantTimeEqual(finished, await finishedMac(this.#keys.finishedDevice, await this.#transcript.digest()))) {
       throw fail('device finished mismatch');
     }
+    this.#transcript.add(finished);
+    const code = await verificationCode(this.#ikm, await this.#transcript.digest());
     this.#state = 'authenticated';
-    return { publicRaw: devicePublic, deviceId: await deviceIdFor(devicePublic), name };
+    return { publicRaw: devicePublic, deviceId: await deviceIdFor(devicePublic), name, verificationCode: code };
+  }
+
+  get authenticated() {
+    return this.#state === 'authenticated' || this.#state === 'waiting';
+  }
+
+  // PAIR_WAIT: the device's proof was accepted; its user now has `timeoutSeconds` to confirm on the computer.
+  async wait(timeoutSeconds) {
+    if (this.#state !== 'authenticated') throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not authenticated');
+    checkTimeout(timeoutSeconds);
+    this.#state = 'waiting';
+    const aad = header(this.version, InnerType.PAIR_WAIT);
+    return concat(aad, await aesGcmSeal(this.#a2d, nonceFor(this.#keys.a2d.iv, A2D_WAIT), u16(timeoutSeconds), aad));
   }
 
   async done(status, agentName) {
-    if (this.#state !== 'authenticated') throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not authenticated');
+    if (!this.authenticated) throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not authenticated');
     this.#state = 'done';
     const aad = header(this.version, InnerType.PAIR_DONE);
-    const sealed = await aesGcmSeal(this.#a2d, nonceFor(this.#keys.a2d.iv, 1), concat(u16(status), nameField(agentName)), aad);
+    const sealed = await aesGcmSeal(this.#a2d, nonceFor(this.#keys.a2d.iv, A2D_DONE), concat(u16(status), nameField(agentName)), aad);
     return concat(aad, sealed);
   }
 }
 
-// Device side: start() -> PAIR_HELLO, receiveReply() -> PAIR_AUTH, receiveDone() -> result.
+// Device side: start() -> PAIR_HELLO, receiveReply() -> PAIR_AUTH (then `verificationCode` is known),
+// receiveWait() for an optional PAIR_WAIT, receiveDone() -> result.
 export class DevicePairing {
   #link; #identity; #nameField; #randomness; #versions; #state = 'start'; #ephemeral; #hello; #keys; #a2d; #agentPublic;
 
@@ -146,11 +176,12 @@ export class DevicePairing {
     this.#ephemeral = null;
     const transcript = new Transcript(PAIRING_CONTEXT);
     transcript.add(this.#hello, reply.prefix);
-    const keys = await derivePhaseKeys(concat(shared, this.#link.secret), 'pair', await transcript.digest());
+    const ikm = concat(shared, this.#link.secret);
     shared.fill(0);
+    const keys = await derivePhaseKeys(ikm, 'pair', await transcript.digest());
     this.#a2d = await importAesKey(keys.a2d.key);
     const d2a = await importAesKey(keys.d2a.key);
-    const plaintext = await aesGcmOpen(this.#a2d, nonceFor(keys.a2d.iv, 0), reply.ciphertext, reply.prefix, ErrorCode.PAIRING_FAILED);
+    const plaintext = await aesGcmOpen(this.#a2d, nonceFor(keys.a2d.iv, A2D_REPLY), reply.ciphertext, reply.prefix, ErrorCode.PAIRING_FAILED);
     const agentPublic = plaintext.slice(0, PUBLIC_KEY_SIZE);
     const signature = plaintext.slice(PUBLIC_KEY_SIZE, PUBLIC_KEY_SIZE + SIGNATURE_SIZE);
     const finished = plaintext.slice(PUBLIC_KEY_SIZE + SIGNATURE_SIZE);
@@ -165,19 +196,36 @@ export class DevicePairing {
     const deviceSignature = await this.#identity.sign(signatureMessage('pair device-sig', await transcript.digest()));
     transcript.add(deviceSignature);
     const deviceFinished = await finishedMac(keys.finishedDevice, await transcript.digest());
+    transcript.add(deviceFinished);
+    this.verificationCode = await verificationCode(ikm, await transcript.digest());
+    ikm.fill(0);
     const aad = header(this.version, InnerType.PAIR_AUTH);
-    const sealed = await aesGcmSeal(d2a, nonceFor(keys.d2a.iv, 0), concat(this.#identity.publicRaw, this.#nameField, deviceSignature, deviceFinished), aad);
+    const sealed = await aesGcmSeal(d2a, nonceFor(keys.d2a.iv, D2A_AUTH), concat(this.#identity.publicRaw, this.#nameField, deviceSignature, deviceFinished), aad);
     this.#keys = keys;
     this.#agentPublic = agentPublic;
     this.#state = 'authenticated';
     return concat(aad, sealed);
   }
 
+  // PAIR_WAIT: the computer verified this device and asks its user to confirm; resolves to the timeout in seconds.
+  async receiveWait(data) {
+    if (this.#state !== 'authenticated') throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting confirmation');
+    this.#state = 'failed';
+    const [aad, ciphertext] = splitSealed(data, InnerType.PAIR_WAIT, this.version);
+    const reader = new Reader(await aesGcmOpen(this.#a2d, nonceFor(this.#keys.a2d.iv, A2D_WAIT), ciphertext, aad, ErrorCode.PAIRING_FAILED));
+    const timeout = checkTimeout(reader.u16());
+    reader.end();
+    this.#state = 'waiting';
+    return timeout;
+  }
+
   async receiveDone(data) {
-    if (this.#state !== 'authenticated') throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting done');
+    if (this.#state !== 'authenticated' && this.#state !== 'waiting') {
+      throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting done');
+    }
     this.#state = 'failed';
     const [aad, ciphertext] = splitSealed(data, InnerType.PAIR_DONE, this.version);
-    const plaintext = await aesGcmOpen(this.#a2d, nonceFor(this.#keys.a2d.iv, 1), ciphertext, aad, ErrorCode.PAIRING_FAILED);
+    const plaintext = await aesGcmOpen(this.#a2d, nonceFor(this.#keys.a2d.iv, A2D_DONE), ciphertext, aad, ErrorCode.PAIRING_FAILED);
     const reader = new Reader(plaintext);
     const status = reader.u16();
     const agentName = readName(reader);

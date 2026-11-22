@@ -164,6 +164,11 @@ test('vectors: pairing messages and intermediates reproduce byte for byte', asyn
   const paired = await agent.receiveAuth(auth);
   assert.equal(toHex(paired.deviceId), V.ids.device_id);
   assert.equal(paired.name, V.inputs.device_name);
+  assert.equal(paired.verificationCode, P.verification_code.code);
+  assert.equal(device.verificationCode, P.verification_code.code);
+  const wait = await agent.wait(P.confirmation_timeout);
+  assert.equal(toHex(wait), P.messages.pair_wait);
+  assert.equal(await device.receiveWait(wait), P.confirmation_timeout);
   const done = await agent.done(ErrorCode.OK, V.inputs.agent_name);
   assert.equal(toHex(done), P.messages.pair_done);
   const result = await device.receiveDone(done);
@@ -189,6 +194,13 @@ test('vectors: pairing messages and intermediates reproduce byte for byte', asyn
   transcript.add(hex(P.device_signature));
   assert.equal(toHex(await transcript.digest()), P.th_device_finished);
   assert.equal(toHex(await R.finishedMac(keys.finishedDevice, hex(P.th_device_finished))), P.device_finished);
+  transcript.add(hex(P.device_finished));
+  assert.equal(toHex(await transcript.digest()), P.th_complete);
+  const ikm = R.concat(shared, link.secret);
+  assert.equal(toHex(await R.kdf(ikm, 'pair verification code', hex(P.th_complete), 8)), P.verification_code.kdf_output);
+  assert.equal(await R.verificationCode(ikm, hex(P.th_complete)), P.verification_code.code);
+  assert.equal(R.formatVerificationCode(P.verification_code.code), P.verification_code.display);
+  for (const { code, display } of V.verification_code_formatting) assert.equal(R.formatVerificationCode(code), display);
 });
 
 test('vectors: handshake messages, intermediates and traffic keys reproduce byte for byte', async () => {
@@ -349,8 +361,27 @@ test('pairing: happy path, wrong secret, and a substituted agent key', async () 
   const reply = await happy.agentPairing.receiveHello(await happy.devicePairing.start());
   const device = await happy.agentPairing.receiveAuth(await happy.devicePairing.receiveReply(reply));
   assert.deepEqual(device.deviceId, await R.deviceIdFor(happy.device.publicRaw));
+  // Both screens show the same code, derived independently.
+  assert.equal(device.verificationCode, happy.devicePairing.verificationCode);
+  assert.match(R.formatVerificationCode(device.verificationCode), /^\d{3} \d{3}$/);
+  await assert.rejects(happy.agentPairing.wait(0));
+  assert.equal(await happy.devicePairing.receiveWait(await happy.agentPairing.wait(120)), 120);
   const result = await happy.devicePairing.receiveDone(await happy.agentPairing.done(ErrorCode.OK, 'Mac'));
   assert.equal(result.agentName, 'Mac');
+
+  // A refusal after authentication is an encrypted PAIR_DONE carrying the reason.
+  const refused = await jsPair();
+  await refused.agentPairing.receiveAuth(await refused.devicePairing.receiveReply(await refused.agentPairing.receiveHello(await refused.devicePairing.start())));
+  await refused.devicePairing.receiveWait(await refused.agentPairing.wait(120));
+  assert.equal((await refused.devicePairing.receiveDone(await refused.agentPairing.done(ErrorCode.PAIRING_REJECTED, 'Mac'))).status, ErrorCode.PAIRING_REJECTED);
+
+  // The code depends on the whole transcript and on the pairing secret.
+  const ikm = R.concat(hex(V.pairing.ecdh_shared), hex(V.inputs.pairing_secret));
+  const th = hex(V.pairing.th_complete);
+  const tampered = th.slice();
+  tampered[0] ^= 1;
+  const codes = new Set([await R.verificationCode(ikm, th), await R.verificationCode(ikm, tampered), await R.verificationCode(R.concat(ikm.slice(0, 32), new Uint8Array(16)), th)]);
+  assert.equal(codes.size, 3);
 
   const wrong = await jsPair({ linkSecret: R.randomBytes(16) });
   await rejectsWith(wrong.agentPairing.receiveHello(await wrong.devicePairing.start()), ErrorCode.PAIRING_INVALID);
@@ -581,6 +612,7 @@ class FakeRelay {
     this.clients = new Map();
     this.nextConn = 1;
     this.tamper = null;
+    this.clientPings = 0;
     agent.onEnvelope = (bytes) => this.#fromAgent(bytes);
   }
 
@@ -644,6 +676,7 @@ class FakeRelay {
       const payloads = this.tamper ? this.tamper(conn.id, message.payload) : [message.payload];
       for (const payload of payloads) this.agent.sendEnvelope(R.envelope.encodeData(conn.id, payload));
     } else if (message.type === EnvelopeType.PING) {
+      this.clientPings += 1;
       conn.deliver(R.envelope.encodePing(EnvelopeType.PONG, message.payload));
     }
   }
@@ -651,6 +684,28 @@ class FakeRelay {
 
 function closedPromise(client) {
   return new Promise((resolve) => { client.onclose = (code, info) => resolve({ code, ...info }); });
+}
+
+async function until(predicate, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('condition not reached');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+// Pair through the relay, playing the user: compare the two codes, then confirm (or reject) on the computer.
+async function pairWithConfirmation(agent, client, url, name, decision = 'confirm') {
+  let shown = null;
+  const pairing = client.pair(url, name, { onConfirmationRequired: (info) => { shown = info; } });
+  pairing.catch(() => {});
+  const request = await agent.event('confirm_request');
+  assert.equal(request.name, name);
+  await until(() => shown !== null);
+  assert.deepEqual([shown.code, shown.display, shown.timeoutSeconds], [request.code, request.display, 120]);
+  assert.equal(client.phase, 'awaitingConfirmation');
+  agent.cmd(decision, { attempt_id: request.attempt_id });
+  return { pairing, request };
 }
 
 test('interop: JS device <-> Python agent through a byte-forwarding relay', { timeout: 120000 }, async (t) => {
@@ -669,13 +724,27 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
   const store = new R.MemoryKeyStore();
   const newClient = () => relay.connectClient((link) => new R.RelayClient({ link, store }));
 
-  // 1. Pairing from the QR link, then a handshake on the same connection.
+  // 1. Pairing from the QR link, confirmed on the computer after comparing codes; then a handshake on the same
+  //    connection. While waiting, the device keeps its relay link alive with envelope PINGs.
   agent.cmd('pair');
   const { url } = await agent.event('pairing');
   assert.ok(url.startsWith('https://relay.test/pair#v=1&a='));
   const client = newClient();
-  const record = await client.pair(url, '集成测试手机');
+  let shown = null;
+  const pairing = client.pair(url, '集成测试手机', { onConfirmationRequired: (info) => { shown = info; } });
+  const request = await agent.event('confirm_request');
+  await until(() => shown !== null);
+  assert.deepEqual([shown.code, shown.display, shown.timeoutSeconds], [request.code, request.display, 120]);
+  assert.match(shown.display, /^\d{3} \d{3}$/);
+  const pings = relay.clientPings;
+  await client.tick(Date.now() / 1000 + R.CLIENT_LINK_PING_SECONDS + 1);
+  assert.equal(relay.clientPings, pings + 1);
+  assert.equal(await store.get(R.b64urlEncode(relay.agentId)), null);   // nothing is stored before confirmation
+  agent.cmd('confirm', { attempt_id: request.attempt_id });
+  assert.equal((await agent.event('confirmed')).ok, true);
+  const record = await pairing;
   const paired = await agent.event('paired');
+  assert.equal(paired.device_id, request.device_id);
   assert.equal(paired.name, '集成测试手机');
   assert.equal(paired.device_id, toHex(R.b64urlDecode(record.deviceId)));
   assert.equal((await store.get(record.agentId)).devicePrivateKey.extractable, false);
@@ -746,7 +815,22 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
     return true;
   });
 
-  // 6. A wrong pairing secret is refused, and a used QR code cannot be reused.
+  // 6. A used QR code cannot be reused.
   const reused = newClient();
   await rejectsWith(reused.pair(url, '重复使用'), ErrorCode.PAIRING_INVALID);
+
+  // 7. A request the user rejects on the computer ends with an authenticated pairing_rejected on the phone.
+  agent.cmd('pair');
+  const fresh = (await agent.event('pairing')).url;
+  const stranger = newClient();
+  const { pairing: refused } = await pairWithConfirmation(agent, stranger, fresh, '陌生设备', 'reject');
+  assert.equal((await agent.event('rejected')).ok, true);
+  await assert.rejects(refused, (err) => {
+    assert.deepEqual([err.code, err.authenticated], [ErrorCode.PAIRING_REJECTED, true]);
+    return true;
+  });
+  assert.equal((await agent.event('confirm_ended')).code, ErrorCode.PAIRING_REJECTED);
+  const second = newClient();
+  const { pairing: accepted2 } = await pairWithConfirmation(agent, second, fresh, '第二台手机');
+  assert.equal((await accepted2).agentName, 'Interop Mac');
 });
