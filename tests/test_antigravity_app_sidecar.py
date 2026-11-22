@@ -27,6 +27,7 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.core import watchers as core_watchers
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai.hosts.antigravity import state as antigravity_state
 from tatai.core import prompts
@@ -529,7 +530,7 @@ sys.exit(1)
         self.assertEqual(f_wait['outbox'][0]['state'], 'queued')
 
         # Deterministically expire after SIDE_CAR_CLAIM_TIMEOUT
-        expired = server.expire_stale_sidecar_jobs(self.board, now=time.time() + antigravity_app.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
+        expired = antigravity_app.expire_stale_sidecar_jobs(self.board, now=time.time() + antigravity_app.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
         self.assertEqual(expired, 1)
         _, f_fail = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(f_fail['followup']['status'], 'failed')
@@ -843,7 +844,7 @@ sys.exit(1)
         ))
         con.commit()
         con.close()
-        server.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
+        core_watchers.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
         self.assertEqual(self.board.sessions[sid]['status'], 'completed')
         _, f_sync = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(f_sync['followup']['status'], 'completed')

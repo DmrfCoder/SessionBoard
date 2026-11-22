@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.core import board as core_board
 from tatai.hosts.codex import turns as codex_turns
 from tatai import paths
 
@@ -31,7 +32,7 @@ class BoardHTTPTest(unittest.TestCase):
                      patch.object(server.session_hosts,'observed_sessions',return_value=[]),
                      patch.object(server.session_hosts,'owner',return_value={'provider':'codex'}),
                      patch.object(server.session_hosts,'status',return_value={}),
-                     patch.object(server,'observation_boundary',return_value=1),
+                     patch.object(core_board,'observation_boundary',return_value=1),
                      patch.object(server,'relay_health',return_value={'connected':False}),
                      patch.object(server,'relay_connected',return_value=False),
                      patch.object(server,'read_enabled',return_value=False)]:

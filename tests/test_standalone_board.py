@@ -196,14 +196,14 @@ class WaitingFollowupTest(unittest.TestCase):
     def test_busy_original_host_is_not_retried(self):
         from app_native_bridge import NativeBusy
         with patch.object(codex_watch,'native_session_idle',side_effect=NativeBusy('busy')):
-            server.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
         self.bridge.start.assert_not_called()
         self.assertEqual(self.state['status'],'waiting_session')
 
     def test_idle_original_host_reuses_frozen_bridge_and_request_once(self):
         with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
-            server.retry_waiting_followups(self.board)
-            server.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
         idle.assert_called_once_with(SID)
         self.bridge.start.assert_called_once()
         self.assertEqual(self.state['client_request_id'],'queued-board-request')
@@ -214,13 +214,13 @@ class WaitingFollowupTest(unittest.TestCase):
             before=dict(self.state)
             self.state[field]=value
             with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
-                server.retry_waiting_followups(self.board)
+                codex_watch.retry_waiting_followups(self.board)
             idle.assert_not_called();self.bridge.start.assert_not_called()
             self.state.update(before)
 
     def test_downstream_disconnected_never_queries_or_sends(self):
         with patch.object(codex_watch,'relay_health',return_value={'status':'reconnecting','app_connected':False}),patch.object(codex_watch,'native_session_idle') as idle:
-            server.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
         idle.assert_not_called();self.bridge.start.assert_not_called()
 
 

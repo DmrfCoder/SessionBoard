@@ -237,8 +237,8 @@ class CliContinuationsTests(unittest.TestCase):
             }
             confirmation_gate.set_enabled(claude_sid, True)
             server.begin_board_request(claude_sid, '结合截图修改按钮')
-            server.bind_board_turn(claude_sid, 'turn-restate-1')
-            server.finish_board_restatement(claude_sid)
+            confirmation_gate.bind_board_turn(claude_sid, 'turn-restate-1')
+            confirmation_gate.finish_board_restatement(claude_sid)
             board.followups[claude_sid] = {
                 'provider': 'claude',
                 'status': 'completed',

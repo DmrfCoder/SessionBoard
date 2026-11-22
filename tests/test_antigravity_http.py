@@ -14,6 +14,7 @@ import cli_continuations
 import confirmation_gate
 import feishu_bridge
 import server
+from tatai.core import watchers as core_watchers
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai import paths
 import session_hosts
@@ -395,7 +396,7 @@ class AntigravityHttpTests(unittest.TestCase):
                 'title': 'sub', 'created_at': 1, 'updated_at': 1, 'last_activity_at': 1,
                 'status': 'running', 'observed_by_board': True,
             }
-        server.sync_antigravity_sessions(self.board, gemini_home=gemini_dir)
+        core_watchers.sync_antigravity_sessions(self.board, gemini_home=gemini_dir)
         _, listing = self.browser('GET', '/api/sessions')
         by_sid = {row['session_id']: row for row in listing['sessions']}
         self.assertIn(pre_sid, by_sid)

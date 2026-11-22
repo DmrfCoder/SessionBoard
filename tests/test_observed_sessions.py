@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.core import board as core_board
 from tatai.hosts.codex import watch as codex_watch
 from tatai import paths
 import observed_sessions as observations
@@ -38,7 +39,7 @@ class ObservedSessionsTest(unittest.TestCase):
                            ('READ_MARKERS_FILE',self.data/'read.json'),('FOLLOWUP_REQUESTS_FILE',self.data/'requests.json'),
                            ('GLOBAL_STATE',self.data/'app-state.json'),('SESSIONS_DIR',self.data/'rollouts')]:
             q=patch.object(paths,name,value);q.start();self.addCleanup(q.stop)
-        for q in [patch.object(server,'observation_boundary',return_value=1),
+        for q in [patch.object(core_board,'observation_boundary',return_value=1),
                   patch.object(server.session_hosts,'observed_sessions',return_value=[])]:
             q.start();self.addCleanup(q.stop)
 

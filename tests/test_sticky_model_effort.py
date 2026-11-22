@@ -6,25 +6,26 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import server
+from tatai.core import dispatch as core_dispatch
 
 
 class StickyModelEffortTests(unittest.TestCase):
     def test_claude_reuses_last_model_and_effort_when_not_chosen(self):
         task = {'model': 'claude-opus-5-5', 'effort': 'xhigh'}
-        self.assertEqual(server.sticky_model_effort('claude', task, None, None), ('claude-opus-5-5', 'xhigh'))
+        self.assertEqual(core_dispatch.sticky_model_effort('claude', task, None, None), ('claude-opus-5-5', 'xhigh'))
 
     def test_explicit_choice_wins(self):
         task = {'model': 'claude-opus-5-5', 'effort': 'xhigh'}
-        self.assertEqual(server.sticky_model_effort('claude', task, 'sonnet', 'low'), ('sonnet', 'low'))
+        self.assertEqual(core_dispatch.sticky_model_effort('claude', task, 'sonnet', 'low'), ('sonnet', 'low'))
 
     def test_invalid_or_missing_previous_values_are_dropped(self):
         task = {'model': '<synthetic>', 'effort': 'turbo'}
-        self.assertEqual(server.sticky_model_effort('claude', task, None, None), (None, None))
-        self.assertEqual(server.sticky_model_effort('claude', {}, None, None), (None, None))
+        self.assertEqual(core_dispatch.sticky_model_effort('claude', task, None, None), (None, None))
+        self.assertEqual(core_dispatch.sticky_model_effort('claude', {}, None, None), (None, None))
 
     def test_antigravity_only_reuses_effort(self):
         task = {'model': 'Gemini 4 Neon', 'effort': 'high'}
-        self.assertEqual(server.sticky_model_effort('antigravity', task, None, None), (None, 'high'))
+        self.assertEqual(core_dispatch.sticky_model_effort('antigravity', task, None, None), (None, 'high'))
 
 
 class BackfillEffortTests(unittest.TestCase):
