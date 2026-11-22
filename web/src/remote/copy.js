@@ -42,7 +42,7 @@ export const COPY = Object.freeze({
 
   // ----- explanation pages -----------------------------------------------------------------------------
   needPairingTitle: '需要先在电脑上扫码配对',
-  needPairingBody: '在电脑上打开塔台，进入「远程访问」生成配对二维码，然后用这个浏览器扫码。'
+  needPairingBody: '在电脑上打开塔台，生成手机配对二维码，然后用这个浏览器扫码。'
     + '配对按浏览器计：在哪个浏览器里扫码，就在哪个浏览器里使用（微信、飞书里的内置浏览器各算一个）。',
   needPairingHint: '二维码只在 10 分钟内有效，并且只能用一次。',
   removedTitle: '这台设备已被电脑移除',
@@ -57,7 +57,7 @@ export const COPY = Object.freeze({
   pairTitle: '配对这个浏览器',
   pairIntro: '配对后，就可以在这个浏览器里通过中继访问电脑上的塔台。内容端到端加密，中继看不到。',
   deviceNameLabel: '设备名称（电脑上会显示这个名字）',
-  deviceNameInvalid: '设备名称需要 1–32 个字，不能包含控制字符',
+  deviceNameInvalid: '设备名称不能为空，最长 96 字节（约 32 个汉字），不能包含控制字符',
   startPairing: '开始配对',
   cancel: '取消',
   connectingTitle: '正在连接电脑…',

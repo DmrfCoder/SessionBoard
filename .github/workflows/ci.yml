@@ -39,6 +39,8 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Check that the built page matches its sources
         run: make build-check
+      - name: Build the relay web shell and list its hashes
+        run: make build-shell SHELL_OUT="$RUNNER_TEMP/shell" && cat "$RUNNER_TEMP/shell/SHA256SUMS"
       - name: Run all tests in the isolated environment
         run: make test
 

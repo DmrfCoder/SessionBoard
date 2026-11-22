@@ -156,7 +156,7 @@ async function pair() {
       if (entered) return;
       entered = true;
       layer.close();
-      win.history.replaceState(null, '', '/');
+      win.history.replaceState(win.history.state, '', '/');
       enterBoard(record, await listRecords(keys).catch(() => [record]));
     },
   });

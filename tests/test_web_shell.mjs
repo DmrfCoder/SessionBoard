@@ -39,15 +39,19 @@ test('the shell has no inline script, inline style, inline handler or javascript
   assert.doesNotMatch(html, /api\/host-icons/, 'no static icon pointing at the board API');
   const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)];
   assert.equal(scripts.length, 4, 'marked, DOMPurify, the shell bundle, the legacy scripts');
+  const integrity = (name) => `sha256-${createHash('sha256').update(files.get(name)).digest('base64')}`;
   for (const [, attrs, body] of scripts) {
     assert.equal(body, '', 'an empty element: the code is in the file');
     const src = /src="\/([^"]+)"/.exec(attrs)?.[1];
     assert.ok(files.has(src), `${src} is part of the build`);
+    assert.equal(/integrity="([^"]+)"/.exec(attrs)?.[1], integrity(src), `${src}: Subresource Integrity pins the full hash`);
   }
   assert.deepEqual(scripts.map(([, attrs]) => /src="\/assets\/(?:vendor\/)?([a-z]+)-/.exec(attrs)[1]), ['marked', 'purify', 'shell', 'board']);
-  const sheets = [...html.matchAll(/<link rel="stylesheet" href="\/([^"]+)">/g)].map((m) => m[1]);
+  const sheets = [...html.matchAll(/<link rel="stylesheet" href="\/([^"]+)" integrity="([^"]+)">/g)];
   assert.equal(sheets.length, 1);
-  assert.ok(files.has(sheets[0]));
+  assert.ok(files.has(sheets[0][1]));
+  assert.equal(sheets[0][2], integrity(sheets[0][1]));
+  assert.equal((html.match(/<link\b/g) ?? []).length, 1, 'no other links (the static icon is gone)');
   // Nothing the CSP would block inside the scripts either (eval-like code, string timers).
   for (const [name, data] of files) {
     if (!name.endsWith('.js')) continue;

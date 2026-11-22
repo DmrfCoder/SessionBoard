@@ -23,7 +23,8 @@ export function describeStatus(status, {agentName = null, now = Date.now()} = {}
       if (seconds > 0) detail += `（${COPY.retryIn(seconds)}）`;
     }
   } else tone = 'busy';
-  const label = COPY.state[status.state] ?? status.state;
+  // The line itself says when the computer is known to be offline; "已连接" implies it is online.
+  const label = status.agentOnline === false && status.state !== 'connected' ? COPY.agentOffline : COPY.state[status.state] ?? status.state;
   return {
     tone,
     line: `${COPY.via} · ${name} · ${label}`,

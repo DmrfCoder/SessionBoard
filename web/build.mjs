@@ -71,7 +71,8 @@ export async function build({src = SRC} = {}) {
 // The same page for the relay's domain (docs/design/relay-web-shell.md). Specification 16.10 requires a
 // strict CSP there (no inline script or style), so nothing is inlined: index.html links one style sheet,
 // the two vendor scripts, the shell's module bundle (web/src/shell.js, which brings the relay transport and
-// the pairing page) and the legacy scripts, each a file under /assets/ named after its content hash. The
+// the pairing page) and the legacy scripts, each a file under /assets/ named after its content hash and
+// linked with an integrity="sha256-..." attribute, so the hash of index.html pins all of them. The
 // output is a directory (not committed; never under assets/, which the installer ships) with:
 //   index.html, assets/*, licenses/*   the files to serve
 //   csp.txt                            the Content-Security-Policy header to send with every response
@@ -104,7 +105,12 @@ export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets
   if (!shell?.modules || !Array.isArray(shell.styles)) throw new Error('manifest.json: "shell" must name modules and styles');
   const page = assemble({src, modules: null});
   const files = new Map();
-  const add = (name, data) => { files.set(name, Buffer.from(data)); return '/' + name; };
+  // The address plus a Subresource Integrity attribute: index.html then pins every file by its full SHA-256.
+  const add = (name, data) => {
+    const bytes = Buffer.from(data);
+    files.set(name, bytes);
+    return `/${name}" integrity="sha256-${createHash('sha256').update(bytes).digest('base64')}`;
+  };
 
   const css = [page.styles, ...shell.styles.map((file) => fs.readFileSync(path.join(src, file), 'utf8').replace(/\n$/, ''))].join('\n') + '\n';
   const js = await bundleModules({src, entry: shell.modules});
@@ -120,7 +126,7 @@ export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets
   }
   html = replaceOnce(html, `\n${PLACEHOLDERS.modules}\n`, `\n<script src="${add('assets/' + hashedName('shell', '.js', js), js)}"></script>\n`, 'the modules placeholder');
   html = replaceOnce(html, `<script>\n${PLACEHOLDERS.legacy}\n</script>`, `<script src="${add('assets/' + hashedName('board', '.js', legacy), legacy)}"></script>`, 'the legacy placeholder');
-  for (const file of VENDOR_LICENSES) add('licenses/' + file, fs.readFileSync(path.join(vendorDir, file)));
+  for (const file of VENDOR_LICENSES) files.set('licenses/' + file, fs.readFileSync(path.join(vendorDir, file)));
   files.set('index.html', Buffer.from(html));
   return {files: new Map([...files.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))), csp: SHELL_CSP};
 }

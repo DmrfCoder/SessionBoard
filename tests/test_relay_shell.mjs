@@ -182,7 +182,7 @@ test('the status line says relay, computer and state; the banner explains proble
   assert.equal(offline.agent, '电脑不在线');
   assert.equal(offline.detail, `${COPY.reason.offline}（7 秒后重试）`);
   assert.equal(offline.retry, true);
-  assert.equal(offline.line, '经中继连接 · Mac mini · 已断开，正在重试');
+  assert.equal(offline.line, '经中继连接 · Mac mini · 电脑不在线');
   const rekey = describeStatus({ ...base, state: 'waiting', reason: 'rekey', agentName: null }, { agentName: '书房的 Mac' });
   assert.deepEqual([rekey.tone, rekey.retry, rekey.line], ['busy', false, '经中继连接 · 书房的 Mac · 已断开，正在重试']);
   const revoked = describeStatus({ ...base, state: 'stopped', reason: 'revoked', agentOnline: null });
