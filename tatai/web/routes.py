@@ -26,10 +26,12 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
+from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
 from tatai.core.outbox import build_session_outbox
+from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
@@ -59,6 +61,9 @@ ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
+SESSION_PERMISSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/permission$')
+APPROVAL_TICKET_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})$')
+APPROVAL_DECIDE_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})/decide$')
 FILE_PREVIEW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file$')
 FILE_RAW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file-raw$')
 REMOTE_PAIRING_CONFIRM_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/confirm$')
@@ -95,6 +100,13 @@ def get_sessions(self, path, match):
     child_ids = cli_continuations.all_child_ids()
     is_local = self.from_local_browser()
     backfill_claude_effort(self.server)
+    perms = board_permissions(self.server)
+    approvals = board_approvals(self.server)
+    pending_counts = {}
+    for ticket in approvals.pending():
+        tsid = ticket.get('session_id')
+        if tsid:
+            pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
     with self.server.lock:
         for cid in child_ids:
             self.server.sessions.pop(cid, None)
@@ -130,6 +142,11 @@ def get_sessions(self, path, match):
             task['endpoint'] = origin_info['endpoint']
             if origin_info.get('sub_origin'):
                 task['sub_origin'] = origin_info['sub_origin']
+            ep = origin_info['endpoint']
+            task['permission_tier'] = perms.effective_tier_for(ep, sid)
+            task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(sid)
+            pcount = pending_counts.get(sid, 0)
+            task['pending_approvals'] = pcount
             task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
             seen_at = self.server.read_markers.get(sid, 0)
             task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
@@ -170,6 +187,8 @@ def get_sessions(self, path, match):
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
                 if bridge_qs:
                     task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
+            if pcount > 0:
+                task['needs_approval'] = True
     self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server)})
 
 
@@ -509,6 +528,30 @@ def put_confirmation(self, path, match):
     self.handle_confirmation_setting(match.group(1))
 
 
+def get_permissions(self, path, match):
+    self.handle_get_permissions()
+
+
+def put_permissions(self, path, match):
+    self.handle_put_permissions()
+
+
+def put_session_permission(self, path, match):
+    self.handle_put_session_permission(match.group(1))
+
+
+def get_approvals(self, path, match):
+    self.handle_get_approvals()
+
+
+def get_approval_detail(self, path, match):
+    self.handle_get_approval_detail(match.group(1))
+
+
+def post_approval_decide(self, path, match):
+    self.handle_post_approval_decide(match.group(1))
+
+
 def get_auth_bootstrap(self, path, match):
     auth = getattr(self.server, 'auth', None)
     if auth is None:
@@ -663,6 +706,9 @@ GET_ROUTES = [
     (lambda path: path == '/internal/service/activity', get_service_activity),
     (lambda path: path == '/api/summary', get_summary),
     (lambda path: path == '/api/hosts', get_hosts),
+    (lambda path: path == '/api/permissions', get_permissions),
+    (lambda path: path == '/api/approvals', get_approvals),
+    (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
@@ -709,6 +755,7 @@ POST_ROUTES = [
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), post_followup),
     (lambda path: INTERRUPT_PATH_RE.fullmatch(path), post_interrupt),
     (lambda path: CONFIRMATION_RESOLVE_PATH_RE.fullmatch(path), post_confirmation_resolve),
+    (lambda path: APPROVAL_DECIDE_PATH_RE.fullmatch(path), post_approval_decide),
     (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
@@ -726,6 +773,8 @@ POST_ROUTES = [
 
 
 PUT_ROUTES = [
+    (lambda path: path == '/api/permissions', put_permissions),
+    (lambda path: SESSION_PERMISSION_PATH_RE.fullmatch(path), put_session_permission),
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
     (lambda path: path == '/api/remote/settings', put_remote_settings),
 ]

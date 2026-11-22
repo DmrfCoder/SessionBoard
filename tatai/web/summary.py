@@ -10,6 +10,7 @@ import cli_continuations
 import cli_turn_runner
 
 from tatai import paths
+from tatai.core.approvals.store import ApprovalStore
 from tatai.core.board import board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
 from tatai.hosts.antigravity.state import get_antigravity_transport_mode
@@ -155,6 +156,13 @@ def build_summary(board):
     unread_count = 0
     total_count = 0
 
+    approvals = getattr(board, 'approvals', None)
+    pending_approval_sids = (
+        {t['session_id'] for t in approvals.pending() if t.get('session_id')}
+        if isinstance(approvals, ApprovalStore)
+        else set()
+    )
+
     with board.lock:
         rollout_paths = getattr(board, 'rollout_paths', {})
         read_markers = getattr(board, 'read_markers', {})
@@ -225,6 +233,8 @@ def build_summary(board):
                 needs_input = bool(item.get('needs_input'))
                 needs_approval = bool(item.get('needs_approval'))
 
+            if sid in pending_approval_sids:
+                needs_approval = True
             if needs_input or needs_approval:
                 needs_action_count += 1
 

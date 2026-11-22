@@ -1,4 +1,13 @@
-"""Run new or follow-up Codex turns through `codex app-server` in Turbo mode."""
+"""Run new or follow-up Codex turns through `codex app-server`.
+
+Supports all three D7 permission tiers (`ask`, `auto_edit`, `turbo`):
+- `turbo` (default): `approvalPolicy: "never"` + `sandbox: "danger-full-access"`.
+- `ask` / `auto_edit`: `approvalPolicy: "untrusted"` + `sandbox: "workspace-write"`
+  (automatically degrading to `on-request` + `read-only` if a newer Codex version
+  rejects `untrusted`), mapping all five Codex approval RPCs onto `ApprovalStore`
+  tickets, correlating `item/started` file diffs by `itemId`, and performing
+  board-side `auto_edit` approval for workspace file changes.
+"""
 
 import json
 import os
@@ -7,8 +16,28 @@ import queue
 import selectors
 import shutil
 import subprocess
+import sys
 import threading
 import time
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
+
+STOPPED_ERROR = "这条追问已在看板上停止，没有执行完"
+DENY_STOPPED_ERROR = "已在看板上拒绝这次操作并停止这一轮"
+CODEX_PROCESS_GONE_REASON = "Codex 进程已退出，请重新发起"
+
+APPROVAL_METHODS = frozenset({
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+    "item/permissions/requestApproval",
+    "execCommandApproval",
+    "applyPatchApproval",
+})
+LEGACY_APPROVAL_METHODS = frozenset({"execCommandApproval", "applyPatchApproval"})
 
 
 class BridgeError(Exception):
@@ -37,19 +66,133 @@ def _active_writer_conflict(message):
     return "already has an active writer" in text or "active writer" in text
 
 
+def _is_untrusted_rejected(message):
+    text = (message or "").lower()
+    if "untrusted" in text:
+        return True
+    return "approval" in text and any(
+        word in text for word in ("invalid", "unsupported", "unknown", "deprecated", "removed", "variant")
+    )
+
+
+def _map_change_kind(raw_kind):
+    if isinstance(raw_kind, dict):
+        ktype = raw_kind.get("type")
+        move_path = raw_kind.get("move_path") or raw_kind.get("movePath")
+    else:
+        ktype = raw_kind
+        move_path = None
+    k = str(ktype or "").lower()
+    if k in {"add", "create", "new"}:
+        return "add", move_path
+    if k in {"delete", "remove"}:
+        return "delete", move_path
+    if k in {"move", "rename"}:
+        return "move", move_path
+    return "update", move_path
+
+
+def _normalize_codex_file_changes(raw_changes):
+    """Normalize Codex v2 `changes` lists or v1 `fileChanges` dicts into ticket `detail.files`."""
+    files = []
+    if isinstance(raw_changes, list):
+        for ch in raw_changes:
+            if not isinstance(ch, dict):
+                continue
+            path = ch.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            change, move_path = _map_change_kind(ch.get("kind"))
+            entry = {"path": path, "change": change}
+            if ch.get("diff") is not None:
+                entry["diff"] = ch.get("diff")
+            if ch.get("newText") is not None:
+                entry["new_text"] = ch.get("newText")
+            elif ch.get("content") is not None:
+                entry["new_text"] = ch.get("content")
+            if ch.get("oldText") is not None:
+                entry["old_text"] = ch.get("oldText")
+            if move_path:
+                entry["move_path"] = move_path
+            files.append(entry)
+    elif isinstance(raw_changes, dict):
+        for path, info in raw_changes.items():
+            if not isinstance(path, str) or not path:
+                continue
+            if not isinstance(info, dict):
+                files.append({"path": path, "change": "update"})
+                continue
+            if "add" in info and isinstance(info["add"], dict):
+                entry = {"path": path, "change": "add"}
+                if info["add"].get("content") is not None:
+                    entry["new_text"] = info["add"]["content"]
+            elif "delete" in info:
+                entry = {"path": path, "change": "delete"}
+                if isinstance(info["delete"], dict) and info["delete"].get("content") is not None:
+                    entry["old_text"] = info["delete"]["content"]
+            elif "update" in info and isinstance(info["update"], dict):
+                upd = info["update"]
+                move_path = upd.get("move_path") or upd.get("movePath")
+                entry = {"path": path, "change": "move" if move_path else "update"}
+                if upd.get("unified_diff") is not None:
+                    entry["diff"] = upd["unified_diff"]
+                elif upd.get("diff") is not None:
+                    entry["diff"] = upd["diff"]
+                if move_path:
+                    entry["move_path"] = move_path
+            else:
+                change, move_path = _map_change_kind(info.get("type") or info.get("kind"))
+                entry = {"path": path, "change": change}
+                if info.get("diff") is not None:
+                    entry["diff"] = info["diff"]
+                elif info.get("unified_diff") is not None:
+                    entry["diff"] = info["unified_diff"]
+                if info.get("content") is not None:
+                    entry["new_text"] = info["content"]
+                if move_path:
+                    entry["move_path"] = move_path
+            files.append(entry)
+    return files
+
+
 class AppServerBridge:
-    def __init__(self, task_id, prompt, on_change, log_path, model=None, effort=None,
-                 start_params=None, *, root_session_id=None, read_only=False,
-                 cwd=None, on_fork=None, on_complete=None, clean_prompt=None):
+    def __init__(
+        self,
+        task_id,
+        prompt,
+        on_change,
+        log_path,
+        model=None,
+        effort=None,
+        start_params=None,
+        *,
+        root_session_id=None,
+        read_only=False,
+        cwd=None,
+        on_fork=None,
+        on_complete=None,
+        clean_prompt=None,
+        permission_tier=apolicy.TURBO,
+        approval_store=None,
+        endpoint="codex_cli",
+        ticket_ttl=None,
+        workspace_roots=(),
+    ):
         self.task_id = task_id
         self.root_session_id = root_session_id or task_id
         # New task: this same process creates the thread and runs its first turn.
         self.start_params = start_params
         self.read_only = bool(read_only)
-        self.cwd = cwd
+        self.cwd = cwd or ((start_params or {}).get("cwd") if isinstance(start_params, dict) else None)
         self.on_fork = on_fork
         self.on_complete = on_complete
         self.clean_prompt = clean_prompt
+        self.permission_tier = permission_tier if permission_tier in apolicy.TIERS else apolicy.TURBO
+        self.approval_store = approval_store
+        self.endpoint = endpoint or "codex_cli"
+        self.ticket_ttl = ticket_ttl
+        self.workspace_roots = tuple(workspace_roots or ())
+
         self.forked = False
         self.forked_from = None
         self.latest_agent_text = ""
@@ -71,6 +214,48 @@ class AppServerBridge:
         self.completed = False
         self.active_turn_id = None
         self.interrupt_requested = threading.Event()
+
+        self.untrusted_degraded = False
+        self.degrade_notice = None
+        self.waiting_on_approval = False
+        self.denied_and_stopped = False
+        self._stopped_by_user = False
+        self.tickets = []
+        self.auto_approvals = []
+        self._send_lock = threading.Lock()
+        self._open_lock = threading.Lock()
+        self._open_approvals = {}       # rpc_id -> dict
+        self._file_changes_by_item = {}  # itemId -> normalized list of file dicts
+        self._approval_policy, self._sandbox_mode, self._turn_sandbox = self._initial_policy()
+
+    def _effective_workspace_roots(self):
+        roots = []
+        for candidate in list(self.workspace_roots) + [self.cwd]:
+            if isinstance(candidate, str) and candidate.strip():
+                real = arules.resolve_path(candidate) or candidate.strip()
+                if real not in roots:
+                    roots.append(real)
+        return roots
+
+    def _initial_policy(self):
+        if self.read_only:
+            return ("never", "read-only", {"type": "readOnly", "networkAccess": True})
+        if self.permission_tier == apolicy.TURBO:
+            return ("never", "danger-full-access", {"type": "dangerFullAccess"})
+        roots = self._effective_workspace_roots()
+        turn_sb = {"type": "workspaceWrite", "writableRoots": roots} if roots else {"type": "workspaceWrite"}
+        return ("untrusted", "workspace-write", turn_sb)
+
+    def _degrade_untrusted(self, reason=""):
+        self._approval_policy = "on-request"
+        self._sandbox_mode = "read-only"
+        self._turn_sandbox = {"type": "readOnly", "networkAccess": True}
+        self.untrusted_degraded = True
+        self.degrade_notice = "当前 Codex 版本不支持 untrusted 审批策略，已自动降级为 on-request + read-only"
+        if reason:
+            self.degrade_notice += f"（{reason[:120]}）"
+        if self.board_session_id:
+            self.changed(degrade_notice=self.degrade_notice)
 
     @property
     def board_session_id(self):
@@ -107,8 +292,14 @@ class AppServerBridge:
 
     def send(self, message):
         data = (json.dumps(message, ensure_ascii=False) + "\n").encode()
-        self.process.stdin.write(data)
-        self.process.stdin.flush()
+        with self._send_lock:
+            if self.process is None or self.process.stdin is None:
+                raise BridgeError("Codex App Server 连接已关闭")
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise BridgeError(f"写入 Codex App Server 失败：{exc}") from exc
 
     def receive(self, timeout=60):
         deadline = time.monotonic() + timeout
@@ -124,7 +315,7 @@ class AppServerBridge:
                 raise BridgeError("等待 Codex App Server 响应超时")
             with selectors.DefaultSelector() as selector:
                 selector.register(self.process.stdout, selectors.EVENT_READ)
-                if not selector.select(min(remaining, 1)):
+                if not selector.select(min(remaining, 0.25)):
                     if self.process.poll() is not None:
                         raise BridgeError("Codex App Server 已退出")
                     continue
@@ -145,6 +336,15 @@ class AppServerBridge:
                     raise BridgeError(error.get("message", str(error)) if isinstance(error, dict) else str(error))
                 return message.get("result", {})
             self.handle_message(message)
+
+    def _request_with_policy_fallback(self, method, build_params, timeout=60):
+        try:
+            return self.request(method, build_params(), timeout=timeout)
+        except BridgeError as exc:
+            if self._approval_policy == "untrusted" and _is_untrusted_rejected(str(exc)):
+                self._degrade_untrusted(str(exc))
+                return self.request(method, build_params(), timeout=timeout)
+            raise
 
     def _handle_user_input_request(self, message):
         params = message.get("params") or {}
@@ -200,47 +400,342 @@ class AppServerBridge:
         formatted = {qid: {"answers": [val]} for qid, val in answers.items()}
         self.send({"id": message["id"], "result": {"answers": formatted}})
 
+    # -- approvals ---------------------------------------------------------
+
+    def _close_open_approvals(self, state, reason):
+        with self._open_lock:
+            open_map, self._open_approvals = self._open_approvals, {}
+        if self.approval_store is None:
+            return
+        for entry in open_map.values():
+            tid = entry.get("ticket_id")
+            if tid:
+                if state == amodel.CANCELLED:
+                    self.approval_store.cancel(tid, reason)
+                else:
+                    self.approval_store.supersede(tid, reason)
+
+    def _record_item_started(self, params):
+        item = params.get("item") if isinstance(params.get("item"), dict) else params
+        if not isinstance(item, dict) or item.get("type") != "fileChange":
+            return
+        item_id = item.get("id") or params.get("itemId")
+        if not isinstance(item_id, str) or not item_id:
+            return
+        changes = _normalize_codex_file_changes(item.get("changes"))
+        if changes:
+            self._file_changes_by_item[item_id] = changes
+
+    def _handle_server_request_resolved(self, params):
+        req_id = params.get("requestId") if "requestId" in params else params.get("id")
+        item_id = params.get("itemId")
+        approval_id = params.get("approvalId")
+        matched = []
+        with self._open_lock:
+            if req_id is not None and req_id in self._open_approvals:
+                matched.append(self._open_approvals.pop(req_id))
+            else:
+                for rid, entry in list(self._open_approvals.items()):
+                    if (
+                        (item_id and entry.get("item_id") == item_id)
+                        or (approval_id and entry.get("approval_id") == approval_id)
+                    ):
+                        matched.append(self._open_approvals.pop(rid))
+        if self.approval_store is not None:
+            for entry in matched:
+                if entry.get("ticket_id"):
+                    self.approval_store.supersede(entry["ticket_id"], amodel.REASON_WITHDRAWN)
+
+    def _handle_thread_status_changed(self, params):
+        status = params.get("status") if isinstance(params.get("status"), dict) else {}
+        flags = status.get("activeFlags") if isinstance(status.get("activeFlags"), list) else []
+        waiting = "waitingOnApproval" in flags
+        if waiting != self.waiting_on_approval:
+            self.waiting_on_approval = waiting
+            if self.board_session_id and not self.completed:
+                self.changed(status="running", waiting_on_approval=waiting)
+
+    def _immediate_approval_result(self, method, params, *, allow):
+        if method == "item/permissions/requestApproval":
+            return {"permissions": (params.get("permissions") or {}) if allow else {}, "scope": "turn"}
+        if method in LEGACY_APPROVAL_METHODS:
+            return {"decision": "approved" if allow else "denied"}
+        return {"decision": "accept" if allow else "decline"}
+
+    def _build_approval_draft(self, method, params):
+        is_legacy = method in LEGACY_APPROVAL_METHODS
+        item_id = params.get("itemId")
+        cwd = params.get("cwd") or self.cwd or ""
+        if method in {"item/commandExecution/requestApproval", "execCommandApproval"}:
+            kind = "command"
+            tool = "commandExecution"
+            raw_cmd = params.get("command")
+            if isinstance(raw_cmd, list):
+                cmd_text = " ".join(str(x) for x in raw_cmd)
+            elif isinstance(raw_cmd, str):
+                cmd_text = raw_cmd
+            else:
+                cmd_text = ""
+            actions = params.get("commandActions") if isinstance(params.get("commandActions"), list) else []
+            detail = {"command": cmd_text, "cwd": cwd, "actions": actions, "files": [], "raw": params}
+            title = cmd_text or "执行命令"
+            summary = params.get("reason") or ""
+            flags = []
+            net = params.get("networkApprovalContext")
+            if isinstance(net, dict):
+                host = net.get("host") or ""
+                proto = net.get("protocol") or ""
+                flags.append(f"network:{proto}://{host}" if proto and host else f"network:{host or proto}")
+            if params.get("additionalPermissions"):
+                flags.append("additional_permissions")
+            risk = {
+                "reason": params.get("reason") or "",
+                "reason_type": "network" if isinstance(net, dict) else "",
+                "flags": flags,
+            }
+        elif method in {"item/fileChange/requestApproval", "applyPatchApproval"}:
+            kind = "file_change"
+            tool = "fileChange"
+            files = []
+            if isinstance(item_id, str) and item_id in self._file_changes_by_item:
+                files = list(self._file_changes_by_item[item_id])
+            if not files:
+                files = _normalize_codex_file_changes(params.get("changes") or params.get("fileChanges"))
+            detail = {"command": "", "cwd": cwd, "actions": [], "files": files, "raw": params}
+            title = files[0]["path"] if files else (params.get("grantRoot") or "修改文件")
+            summary = params.get("reason") or ""
+            flags = [f"grantRoot:{params['grantRoot']}"] if params.get("grantRoot") else []
+            risk = {"reason": params.get("reason") or "", "reason_type": "file_change", "flags": flags}
+        else:  # item/permissions/requestApproval
+            kind = "permission_grant"
+            tool = "permissions"
+            req_perms = params.get("permissions") if isinstance(params.get("permissions"), dict) else {}
+            detail = {"command": "", "cwd": cwd, "actions": [], "files": [], "raw": params}
+            title = params.get("reason") or "申请额外权限"
+            summary = params.get("reason") or ""
+            risk = {
+                "reason": params.get("reason") or "",
+                "reason_type": "permission_grant",
+                "flags": list(req_perms.keys()),
+            }
+        draft = {
+            "session_id": self.board_session_id or "codex",
+            "turn_id": params.get("turnId") or self.active_turn_id,
+            "endpoint": self.endpoint,
+            "kind": kind,
+            "tool": tool,
+            "title": title,
+            "summary": summary,
+            "detail": detail,
+        }
+        return draft, risk, is_legacy
+
+    def _handle_approval_request(self, message):
+        rpc_id = message["id"]
+        method = message["method"]
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+
+        if self.read_only:
+            self.send({"id": rpc_id, "result": self._immediate_approval_result(method, params, allow=False)})
+            return
+        if self.permission_tier == apolicy.TURBO or self.approval_store is None:
+            self.send({"id": rpc_id, "result": self._immediate_approval_result(method, params, allow=True)})
+            return
+
+        draft, risk, is_legacy = self._build_approval_draft(method, params)
+        roots = self._effective_workspace_roots()
+        auto = self.approval_store.auto_resolve(
+            draft,
+            tier=self.permission_tier,
+            workspace_roots=roots,
+            board_auto_edit=True,
+        )
+        if auto is not None:
+            self.auto_approvals.append({
+                "rpc_id": rpc_id,
+                "item_id": params.get("itemId"),
+                "method": method,
+                "cause": auto["cause"],
+            })
+            self.send({"id": rpc_id, "result": self._immediate_approval_result(method, params, allow=True)})
+            return
+
+        raw_avail = params.get("availableDecisions") if isinstance(params.get("availableDecisions"), list) else None
+        avail_strs = [d for d in (raw_avail or ()) if isinstance(d, str)]
+        remember = arules.rule_for_request(draft)
+
+        options = [amodel.ALLOW_ONCE]
+        if (
+            method == "item/permissions/requestApproval"
+            or "acceptForSession" in avail_strs
+            or bool(remember)
+        ):
+            options.append(amodel.ALLOW_SESSION)
+        options.append(amodel.DENY)
+        options.append(amodel.DENY_AND_STOP)
+
+        host_ref = {
+            "rpc_id": rpc_id,
+            "method": method,
+            "itemId": params.get("itemId"),
+            "approvalId": params.get("approvalId"),
+        }
+        with self._open_lock:
+            self._open_approvals[rpc_id] = {
+                "ticket_id": None,
+                "method": method,
+                "item_id": params.get("itemId"),
+                "approval_id": params.get("approvalId"),
+                "available_decisions": avail_strs if raw_avail is not None else None,
+                "legacy": is_legacy,
+                "requested_permissions": params.get("permissions") if isinstance(params.get("permissions"), dict) else {},
+            }
+        ticket = self.approval_store.open(
+            session_id=draft["session_id"],
+            turn_id=draft["turn_id"],
+            endpoint=self.endpoint,
+            channel="codex_app_server",
+            kind=draft["kind"],
+            tool=draft["tool"],
+            title=draft["title"],
+            summary=draft["summary"],
+            detail=draft["detail"],
+            risk=risk,
+            options=options,
+            host_ref=host_ref,
+            remember=remember,
+            resumable=False,
+            ttl=self.ticket_ttl,
+            on_decide=lambda res, rid=rpc_id: self._answer_approval(rid, res),
+        )
+        with self._open_lock:
+            still_open = rpc_id in self._open_approvals
+            if still_open:
+                self._open_approvals[rpc_id]["ticket_id"] = ticket["id"]
+            self.tickets.append(ticket["id"])
+        if not still_open:
+            self.approval_store.supersede(ticket["id"], amodel.REASON_STOPPED)
+            return
+        if self.board_session_id:
+            self.changed(status="running", waiting_on_approval=True, pending_approval=ticket["id"])
+
+    def _answer_approval(self, rpc_id, resolution):
+        with self._open_lock:
+            entry = self._open_approvals.pop(rpc_id, None)
+        if entry is None:
+            raise RuntimeError("权限请求已失效")
+
+        decision = resolution.decision
+        method = entry["method"]
+        is_legacy = entry["legacy"]
+        avail = entry["available_decisions"]
+
+        if method == "item/permissions/requestApproval":
+            if decision == amodel.ALLOW_ONCE:
+                result = {"permissions": entry.get("requested_permissions") or {}, "scope": "turn"}
+            elif decision == amodel.ALLOW_SESSION:
+                result = {"permissions": entry.get("requested_permissions") or {}, "scope": "session"}
+            elif decision == amodel.DENY_AND_STOP:
+                self.denied_and_stopped = True
+                self.send({"id": rpc_id, "result": {"permissions": {}, "scope": "turn"}})
+                self._close_open_approvals(amodel.SUPERSEDED, amodel.REASON_STOPPED)
+                self.interrupt_requested.set()
+                return
+            else:
+                result = {"permissions": {}, "scope": "turn"}
+            self.send({"id": rpc_id, "result": result})
+            return
+
+        if decision == amodel.ALLOW_ONCE:
+            reply = "approved" if is_legacy else "accept"
+        elif decision == amodel.ALLOW_SESSION:
+            if is_legacy:
+                reply = "approved_for_session"
+            elif isinstance(avail, list) and "acceptForSession" in avail:
+                reply = "acceptForSession"
+            else:
+                # Never use `acceptWithExecpolicyAmendment` (it writes persistent host rules).
+                reply = "accept"
+        elif decision == amodel.DENY_AND_STOP:
+            self.denied_and_stopped = True
+            reply = "abort" if is_legacy else "cancel"
+            self.send({"id": rpc_id, "result": {"decision": reply}})
+            self._close_open_approvals(amodel.SUPERSEDED, amodel.REASON_STOPPED)
+            self.interrupt_requested.set()
+            return
+        else:  # deny / deny_with_message / expiry
+            if is_legacy:
+                reply = "denied"
+            elif isinstance(avail, list) and avail and "decline" not in avail:
+                reply = "cancel" if "cancel" in avail else "decline"
+            else:
+                reply = "decline"
+
+        self.send({"id": rpc_id, "result": {"decision": reply}})
+
     def handle_message(self, message):
         method = message.get("method")
-        if method in {
-            "item/commandExecution/requestApproval",
-            "item/fileChange/requestApproval",
-            "execCommandApproval",
-            "applyPatchApproval",
-        } and "id" in message:
-            # Default Turbo mode: auto-approve without blocking on human intervention.
-            decision = "deny" if self.read_only else "accept"
-            self.send({"id": message["id"], "result": {"decision": decision}})
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method in APPROVAL_METHODS and "id" in message:
+            self._handle_approval_request(message)
         elif method == "item/tool/requestUserInput" and "id" in message:
             self._handle_user_input_request(message)
         elif method and "id" in message:
             self.send({"id": message["id"], "error": {"code": -32601, "message": "不支持的交互请求"}})
+        elif method == "item/started":
+            self._record_item_started(params)
+        elif method == "serverRequest/resolved":
+            self._handle_server_request_resolved(params)
+        elif method == "thread/status/changed":
+            self._handle_thread_status_changed(params)
         elif method == "item/agentMessage/delta":
-            delta = (message.get("params") or {}).get("delta")
+            delta = params.get("delta")
             if isinstance(delta, str):
                 self.latest_agent_text = (self.latest_agent_text + delta)[-8000:]
         elif method == "item/completed":
-            item = (message.get("params") or {}).get("item") or {}
+            item = params.get("item") or {}
             if item.get("type") == "agentMessage" and isinstance(item.get("text"), str) and item["text"].strip():
                 self.latest_agent_text = item["text"].strip()[-8000:]
         elif method == "turn/started":
             self.changed(status="running")
-        elif method == "turn/completed" and (message.get("params") or {}).get("threadId") in {None, self.task_id}:
+        elif method == "turn/completed" and params.get("threadId") in {None, self.task_id}:
             self.completed = True
-            self.changed(status="completed", approval=None, awaiting_question=False)
+            self.waiting_on_approval = False
+            self._close_open_approvals(amodel.SUPERSEDED, amodel.REASON_TURN_ENDED)
+            if self.approval_store is not None and self.board_session_id:
+                self.approval_store.close_turn(
+                    self.board_session_id,
+                    self.active_turn_id,
+                    state=amodel.SUPERSEDED,
+                    reason=amodel.REASON_TURN_ENDED,
+                )
+            if self.denied_and_stopped or self._stopped_by_user:
+                self.changed(
+                    status="failed",
+                    stopped=True,
+                    approval=None,
+                    awaiting_question=False,
+                    waiting_on_approval=False,
+                    error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
+                )
+            else:
+                self.changed(status="completed", approval=None, awaiting_question=False, waiting_on_approval=False)
 
-    def _fork_thread(self, source_thread_id, sandbox_mode):
-        fork_params = {
-            "threadId": source_thread_id,
-            "approvalPolicy": "never",
-            "sandbox": sandbox_mode,
-            "excludeTurns": True,
-        }
-        if self.cwd:
-            fork_params["cwd"] = self.cwd
-        if self.model:
-            fork_params["model"] = self.model
-        forked = self.request("thread/fork", fork_params).get("thread") or {}
+    def _fork_thread(self, source_thread_id):
+        def _build_fork():
+            fork_params = {
+                "threadId": source_thread_id,
+                "approvalPolicy": self._approval_policy,
+                "sandbox": self._sandbox_mode,
+                "excludeTurns": True,
+            }
+            if self.cwd:
+                fork_params["cwd"] = self.cwd
+            if self.model:
+                fork_params["model"] = self.model
+            return fork_params
+
+        forked = self._request_with_policy_fallback("thread/fork", _build_fork).get("thread") or {}
         forked_id = forked.get("id")
         if not isinstance(forked_id, str) or not forked_id:
             raise BridgeError("Codex 分叉续写未返回有效会话 ID")
@@ -253,12 +748,6 @@ class AppServerBridge:
     def run(self):
         try:
             codex = resolve_codex_cli()
-            sandbox_mode = "read-only" if self.read_only else "danger-full-access"
-            turn_sandbox = (
-                {"type": "readOnly", "networkAccess": True}
-                if self.read_only
-                else {"type": "dangerFullAccess"}
-            )
             env = dict(os.environ)
             env["SESSION_BOARD_CLI_RUNNER"] = "1"
             if self.board_session_id:
@@ -276,14 +765,17 @@ class AppServerBridge:
                 )
                 self.send({"method": "initialized", "params": {}})
                 if self.start_params:
-                    start_req = {
-                        "approvalPolicy": "never",
-                        "sandbox": sandbox_mode,
-                        **self.start_params,
-                    }
-                    if self.model:
-                        start_req.setdefault("model", self.model)
-                    thread = self.request("thread/start", start_req).get("thread") or {}
+                    def _build_start():
+                        start_req = {
+                            "approvalPolicy": self._approval_policy,
+                            "sandbox": self._sandbox_mode,
+                            **self.start_params,
+                        }
+                        if self.model:
+                            start_req.setdefault("model", self.model)
+                        return start_req
+
+                    thread = self._request_with_policy_fallback("thread/start", _build_start).get("thread") or {}
                     if not isinstance(thread.get("id"), str):
                         raise BridgeError("Codex 未返回有效任务 ID")
                     self.task_id = thread["id"]
@@ -293,29 +785,32 @@ class AppServerBridge:
                     if not self.proceed.wait(timeout=30) or not self.prompt:
                         return  # the board did not register the task; send nothing
                 else:
-                    resume_req = {
-                        "threadId": self.task_id,
-                        "approvalPolicy": "never",
-                        "sandbox": sandbox_mode,
-                        "excludeTurns": True,
-                    }
-                    if self.cwd:
-                        resume_req["cwd"] = self.cwd
-                    if self.model:
-                        resume_req["model"] = self.model
+                    def _build_resume():
+                        resume_req = {
+                            "threadId": self.task_id,
+                            "approvalPolicy": self._approval_policy,
+                            "sandbox": self._sandbox_mode,
+                            "excludeTurns": True,
+                        }
+                        if self.cwd:
+                            resume_req["cwd"] = self.cwd
+                        if self.model:
+                            resume_req["model"] = self.model
+                        return resume_req
+
                     try:
-                        self.request("thread/resume", resume_req)
+                        self._request_with_policy_fallback("thread/resume", _build_resume)
                     except BridgeError as exc:
                         if not _active_writer_conflict(str(exc)):
                             raise
-                        self._fork_thread(self.task_id, sandbox_mode)
+                        self._fork_thread(self.task_id)
 
                 def _build_turn_params():
                     params = {
                         "threadId": self.task_id,
                         "input": [{"type": "text", "text": self.prompt}],
-                        "approvalPolicy": "never",
-                        "sandboxPolicy": turn_sandbox,
+                        "approvalPolicy": self._approval_policy,
+                        "sandboxPolicy": self._turn_sandbox,
                     }
                     if self.cwd:
                         params["cwd"] = self.cwd
@@ -326,12 +821,12 @@ class AppServerBridge:
                     return params
 
                 try:
-                    started = self.request("turn/start", _build_turn_params())
+                    started = self._request_with_policy_fallback("turn/start", _build_turn_params)
                 except BridgeError as exc:
                     if self.start_params or self.forked or not _active_writer_conflict(str(exc)):
                         raise
-                    self._fork_thread(self.task_id, sandbox_mode)
-                    started = self.request("turn/start", _build_turn_params())
+                    self._fork_thread(self.task_id)
+                    started = self._request_with_policy_fallback("turn/start", _build_turn_params)
 
                 self.active_turn_id = (started.get("turn") or {}).get("id")
                 if not self.completed:
@@ -339,21 +834,38 @@ class AppServerBridge:
                 while not self.completed:
                     if self.interrupt_requested.is_set():
                         self.interrupt_requested.clear()
+                        self._stopped_by_user = True
                         if self.active_turn_id:
                             try:
-                                self.request("turn/interrupt", {"threadId": self.task_id, "turnId": self.active_turn_id}, timeout=5)
+                                self.request(
+                                    "turn/interrupt",
+                                    {"threadId": self.task_id, "turnId": self.active_turn_id},
+                                    timeout=5,
+                                )
                             except BridgeError:
                                 break
                         else:
                             break
                     try:
-                        message = self.receive(timeout=1)
+                        message = self.receive(timeout=0.25)
                     except BridgeError as exc:
                         if "响应超时" in str(exc):
                             continue
                         raise
                     self.handle_message(message)
-                if self.completed and self.on_complete is not None:
+                if not self.completed and (self._stopped_by_user or self.denied_and_stopped):
+                    self.completed = True
+                    self.waiting_on_approval = False
+                    self._close_open_approvals(amodel.SUPERSEDED, amodel.REASON_STOPPED)
+                    self.changed(
+                        status="failed",
+                        stopped=True,
+                        approval=None,
+                        awaiting_question=False,
+                        waiting_on_approval=False,
+                        error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
+                    )
+                elif self.completed and not self._stopped_by_user and not self.denied_and_stopped and self.on_complete is not None:
                     try:
                         self.on_complete(self)
                     except Exception:
@@ -364,10 +876,44 @@ class AppServerBridge:
                 self.start_error = message[:300]
                 self.thread_ready.set()
                 return
-            self.changed(status="failed", approval=None, awaiting_question=False, error=message[:1000])
+            self._close_open_approvals(amodel.CANCELLED, CODEX_PROCESS_GONE_REASON)
+            if self.approval_store is not None and self.board_session_id:
+                self.approval_store.close_turn(
+                    self.board_session_id,
+                    self.active_turn_id,
+                    state=amodel.CANCELLED,
+                    reason=CODEX_PROCESS_GONE_REASON,
+                )
+            if self._stopped_by_user or self.denied_and_stopped:
+                self.changed(
+                    status="failed",
+                    stopped=True,
+                    approval=None,
+                    awaiting_question=False,
+                    waiting_on_approval=False,
+                    error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
+                )
+            else:
+                self.changed(
+                    status="failed",
+                    approval=None,
+                    awaiting_question=False,
+                    waiting_on_approval=False,
+                    error=message[:1000],
+                )
         finally:
             with self._question_lock:
                 self._pending_question = None
+            end_state = amodel.SUPERSEDED if self.completed else amodel.CANCELLED
+            end_reason = amodel.REASON_TURN_ENDED if self.completed else CODEX_PROCESS_GONE_REASON
+            self._close_open_approvals(end_state, end_reason)
+            if self.approval_store is not None and self.board_session_id:
+                self.approval_store.close_turn(
+                    self.board_session_id,
+                    self.active_turn_id,
+                    state=end_state,
+                    reason=end_reason,
+                )
             if self.process is not None:
                 if self.process.poll() is None:
                     self.process.terminate()
@@ -395,7 +941,16 @@ class AppServerBridge:
         """Interrupt the active turn or stop the bridge subprocess immediately."""
         if self.completed:
             return False
+        self._stopped_by_user = True
         self.interrupt_requested.set()
+        self._close_open_approvals(amodel.SUPERSEDED, amodel.REASON_STOPPED)
+        if self.approval_store is not None and self.board_session_id:
+            self.approval_store.close_turn(
+                self.board_session_id,
+                self.active_turn_id,
+                state=amodel.SUPERSEDED,
+                reason=amodel.REASON_STOPPED,
+            )
         if not self.active_turn_id and self.process is not None and self.process.poll() is None:
             try:
                 self.process.terminate()

@@ -59,7 +59,11 @@ def serve():
                         output.write(f'{time.time():.0f} card replies: {exc}\n')
                 time.sleep(30)
         threading.Thread(target=listen_card_replies, daemon=True, name='feishu-card-replies').start()
+        board.approvals.start_sweeper()
         try:
             board.serve_forever(poll_interval=0.2)
         finally:
-            board.stop_relay()
+            try:
+                board.approvals.close()
+            finally:
+                board.stop_relay()

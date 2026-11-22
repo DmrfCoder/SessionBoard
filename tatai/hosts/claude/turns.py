@@ -10,9 +10,11 @@ from confirmation_gate import bind_board_turn
 import followup_outbox
 
 from tatai import paths
+from tatai.core.approvals.policy import TURBO as TIER_TURBO
 from tatai.core.followup_state import _set_followup_state
+from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
-from tatai.hosts.claude.state import claude_stops
+from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.transcript import _read_claude_file_items
 
 
@@ -70,6 +72,17 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
             )
         is_app_continuation = True
 
+    perms = board_permissions(board)
+    approvals = board_approvals(board)
+    endpoint = effective_endpoint(board, session_id, task=task)
+    tier = effective_tier(board, session_id, task=task, endpoint=endpoint)
+    use_stdio = (tier != TIER_TURBO) or perms.configured
+    allowed_rules = cli_turn_runner.claude_settings_allow_rules(
+        approvals.rules,
+        session_id,
+        endpoint=endpoint,
+        cwd=cwd,
+    )
     cmd = cli_turn_runner.build_claude_command(
         cwd,
         effective_prompt,
@@ -82,6 +95,9 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         readable=image_paths,
         upload_dirs=[paths.UPLOADS_DIR / session_id],
         usage_path=paths.CLAUDE_USAGE_PATH,
+        permission_tier=tier,
+        stdio_control=use_stdio,
+        allowed_rules=allowed_rules,
     )
     turn_id = f'claude-cli-{request_id[:16]}'
     if read_only:
@@ -120,6 +136,14 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         data_dir=paths.DATA_DIR,
         on_change=board.update_followup,
         on_complete=_on_claude_complete,
+        prompt=effective_prompt if use_stdio else None,
+        permission_tier=tier,
+        stdio_control=use_stdio,
+        approval_store=approvals,
+        endpoint=endpoint,
+        question_waits=claude_waits(board),
+        workspace_roots=[cwd] if cwd else (),
+        ticket_ttl=perms.ttl_for(endpoint),
     )
     now = time.time()
     with board.lock:

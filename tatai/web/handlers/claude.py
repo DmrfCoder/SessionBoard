@@ -20,9 +20,11 @@ import observed_sessions
 import session_hosts
 
 from tatai import paths
+from tatai.core.approvals.policy import TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import image_prompt
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
@@ -118,6 +120,10 @@ class ClaudeHandlers:
                 claude_launch.ensure_trusted_folder(root)
             paths = adopt_draft_images(images, session_id)
             full_prompt = image_prompt(prompt, paths, tool='Read')
+            perms = board_permissions(self.server)
+            approvals = board_approvals(self.server)
+            tier = perms.effective_tier_for('claude_cli')
+            use_stdio = (tier != TIER_TURBO) or perms.configured
             cmd = cli_turn_runner.build_claude_command(
                 root,
                 full_prompt,
@@ -129,6 +135,8 @@ class ClaudeHandlers:
                 readable=paths,
                 upload_dirs=[tatai.paths.UPLOADS_DIR / session_id],
                 usage_path=tatai.paths.CLAUDE_USAGE_PATH,
+                permission_tier=tier,
+                stdio_control=use_stdio,
             )
             now = time.time()
             turn_id = f'claude-new-{native[:8]}'
@@ -143,6 +151,14 @@ class ClaudeHandlers:
                 turn_id=turn_id,
                 data_dir=tatai.paths.DATA_DIR,
                 on_change=self.server.update_followup,
+                prompt=full_prompt if use_stdio else None,
+                permission_tier=tier,
+                stdio_control=use_stdio,
+                approval_store=approvals,
+                endpoint='claude_cli',
+                question_waits=claude_waits(self.server),
+                workspace_roots=[root] if root else (),
+                ticket_ttl=perms.ttl_for('claude_cli'),
             )
             with self.server.lock:
                 self.server.sessions[session_id] = {
@@ -392,6 +408,11 @@ class ClaudeHandlers:
         if name in {'SessionStart', 'Stop', 'StopFailure', 'SessionEnd'}:
             waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
             return none
+        if name == 'PermissionRequest':
+            # Never return a permission decision from the plugin hook: board CLI turns
+            # are governed exclusively by the stdio permission host (`can_use_tool`),
+            # and desktop turns are governed by Claude Desktop itself.
+            return none
         if name == 'PreToolUse':
             fstate = self.server.followups.get(root_sid) or {}
             if cli_runner and fstate.get('confirmation_stage') == 'restating' and (pending_board_request(root_sid) or {}).get('phase') == 'restating':
@@ -400,7 +421,9 @@ class ClaudeHandlers:
                     and root_sid not in self.server.excluded_sessions and claude_can_read_upload(root_sid, event.get('tool_input'))):
                 return ({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}},
                         None, False, None)
-            if cli_runner and event.get('tool_name') == 'AskUserQuestion' and isinstance(event.get('tool_input'), dict):
+            active_bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
+            stdio_active = bool(getattr(active_bridge, 'stdio_control', False)) and fstate.get('status') in {'starting', 'running'}
+            if cli_runner and not stdio_active and event.get('tool_name') == 'AskUserQuestion' and isinstance(event.get('tool_input'), dict):
                 questions = event['tool_input'].get('questions')
                 if isinstance(questions, list) and questions:
                     ticket = waits.open(root_sid, 'question', claude_queue.HEADLESS_DECISION_TIMEOUT,

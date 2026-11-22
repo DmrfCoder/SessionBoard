@@ -208,12 +208,17 @@ class AcpTurnRunner:
         setup_timeout=120.0,
         cancel_grace=5.0,
         exit_grace=3.0,
+        clean_prompt='',
+        read_only=False,
     ):
         if tier not in TIER_MODES:
             raise ValueError('不支持的权限档位')
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError('prompt')
-        if tier != apolicy.TURBO and store is None:
+        self.read_only = bool(read_only)
+        self.clean_prompt = clean_prompt
+        effective_tier = apolicy.ASK if self.read_only else tier
+        if not self.read_only and tier != apolicy.TURBO and store is None:
             # Without a ticket store nobody could answer the agent's permission requests.
             raise ValueError('ask / auto_edit 档需要审批票据库')
         cli_turn_runner.validate_model_effort('antigravity', model, effort)
@@ -226,7 +231,7 @@ class AcpTurnRunner:
         self.model = model
         self.effort = effort
         self.extra_dirs = [str(d) for d in (extra_dirs or ()) if d]
-        self.command = list(command) if command else build_acp_command(tier, agy_bin=agy_bin)
+        self.command = list(command) if command else build_acp_command(effective_tier, agy_bin=agy_bin)
         self.env = env if env is not None else cli_turn_runner.clean_cli_env(root_session_id=root_session_id)
         self.active_turn_id = turn_id or 'antigravity-' + uuid.uuid4().hex[:12]
         self.data_dir = Path(data_dir) if data_dir else None
@@ -294,12 +299,12 @@ class AcpTurnRunner:
                 return False
             changed = self.native_session_id != native_id
             self.native_session_id = native_id
-        self.session_ready.set()
         if changed and self.on_session_id is not None:
             try:
                 self.on_session_id(native_id, self)
             except Exception:
                 pass
+        self.session_ready.set()
         return True
 
     def bind_external_native_id(self, native_id):
@@ -519,6 +524,11 @@ class AcpTurnRunner:
         if self.stop_requested.is_set():
             self._send_outcome(rid, {'outcome': 'cancelled'})
             return
+        if self.read_only:
+            oid = option_ids.get('reject_once')
+            self._send_outcome(rid, {'outcome': 'selected', 'optionId': oid} if oid else {'outcome': 'cancelled'})
+            self.notes.append('只读复述轮次已拒绝工具调用')
+            return
         if self.store is None:
             # Turbo without a ticket store (the turn runs with --dangerously-skip-permissions and the
             # agent still asked): approve once, which is what turbo means; never "always".
@@ -706,7 +716,7 @@ class AcpTurnRunner:
         sid = self.native_session_id
         modes = session.get('modes') if isinstance(session.get('modes'), dict) else {}
         available = [m.get('id') for m in modes.get('availableModes') or () if isinstance(m, dict)]
-        wanted = TIER_MODES[self.tier]
+        wanted = TIER_MODES[apolicy.ASK if self.read_only else self.tier]
         candidates = [wanted] + ([STRICTER_MODE[wanted]] if wanted in STRICTER_MODE else [])
         last_error = None
         for mode in candidates:

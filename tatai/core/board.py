@@ -25,6 +25,7 @@ from tatai.core.dispatch import dispatch_ready_cli_followups
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.codex.app import cached_codex_suggestions
 from tatai.remote import routes as remote_routes
@@ -136,6 +137,8 @@ class Board(ThreadingHTTPServer):
         self._relay_settings = None
         self._relay_settings_error = None
         self._relay_runtime_options = {}
+        self.permissions = PermissionSettings(paths.DATA_DIR / PERMISSIONS_FILENAME, board=self)
+        self.approvals = create_board_approvals(self, self.permissions)
         try:
             markers = json.loads(paths.READ_MARKERS_FILE.read_text(encoding='utf-8'))
             self.read_markers = markers if isinstance(markers, dict) else {}
@@ -646,10 +649,17 @@ class Board(ThreadingHTTPServer):
         }
 
     def server_close(self):
+        approvals = getattr(self, 'approvals', None)
+        if approvals is not None and hasattr(approvals, 'close'):
+            try:
+                approvals.close()
+            except Exception:
+                pass
         try:
             self.stop_relay()
-        finally:
-            super().server_close()
+        except Exception:
+            pass
+        super().server_close()
 
 
 def board_archived(task, archived_at):

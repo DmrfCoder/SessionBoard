@@ -23,12 +23,15 @@ from tatai.core.dispatch import dispatch_ready_cli_followups, mark_awaiting_conf
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import image_prompt
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
+from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.app import _bind_antigravity_app_launch, wake_antigravity_app
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, set_antigravity_transport_mode
+from tatai.hosts.antigravity.turns import _use_legacy_agy_cli
 from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, mark_claude_stopped
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
@@ -325,15 +328,6 @@ class AntigravityHandlers:
             paths = adopt_draft_images(images, launch_id)
             extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
             full_prompt = image_prompt(prompt, paths, tool='read_file')
-            cmd = cli_turn_runner.build_antigravity_command(
-                root,
-                full_prompt,
-                mode='new',
-                model=model,
-                effort=effort,
-                extra_dirs=extra_dirs,
-                data_dir=tatai.paths.DATA_DIR,
-            )
             turn_id = f'agy-new-{launch_id[:8]}'
 
             def _bind_new_agy(native_id, active_runner):
@@ -384,18 +378,51 @@ class AntigravityHandlers:
                     }
                     persist_observed(self.server)
 
-            runner = cli_turn_runner.CliTurnRunner(
-                'antigravity',
-                root_session_id=None,
-                cwd=root,
-                command=cmd,
-                env=cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
-                clean_prompt=prompt,
-                turn_id=turn_id,
-                data_dir=tatai.paths.DATA_DIR,
-                on_change=self.server.update_followup,
-                on_session_id=_bind_new_agy,
-            )
+            env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
+            if _use_legacy_agy_cli():
+                cmd = cli_turn_runner.build_antigravity_command(
+                    root,
+                    full_prompt,
+                    mode='new',
+                    model=model,
+                    effort=effort,
+                    extra_dirs=extra_dirs,
+                    data_dir=tatai.paths.DATA_DIR,
+                )
+                runner = cli_turn_runner.CliTurnRunner(
+                    'antigravity',
+                    root_session_id=None,
+                    cwd=root,
+                    command=cmd,
+                    env=env,
+                    clean_prompt=prompt,
+                    turn_id=turn_id,
+                    data_dir=tatai.paths.DATA_DIR,
+                    on_change=self.server.update_followup,
+                    on_session_id=_bind_new_agy,
+                )
+            else:
+                perms = board_permissions(self.server)
+                approvals = board_approvals(self.server)
+                acp_tier = perms.effective_tier_for('antigravity_cli')
+                runner = agy_acp.AcpTurnRunner(
+                    root_session_id=None,
+                    cwd=root,
+                    prompt=full_prompt,
+                    tier=acp_tier,
+                    model=model,
+                    effort=effort,
+                    extra_dirs=extra_dirs,
+                    env=env,
+                    turn_id=turn_id,
+                    data_dir=tatai.paths.DATA_DIR,
+                    store=approvals,
+                    endpoint='antigravity_cli',
+                    ticket_ttl=perms.ttl_for('antigravity_cli'),
+                    on_change=self.server.update_followup,
+                    on_session_id=_bind_new_agy,
+                    clean_prompt=prompt,
+                )
             with self.server.lock:
                 antigravity_launches(self.server)[launch_id] = {
                     'session_id': None,

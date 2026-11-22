@@ -1,6 +1,8 @@
 """The board's per-session follow-up state: replacing it in place, the CLI follow-ups queued until
-a session is idle, and whether a follow-up runs through a Turbo CLI runner."""
+a session is idle, and whether a follow-up runs through a CLI or ACP runner."""
 import cli_turn_runner
+
+from tatai.hosts.antigravity import acp as agy_acp
 
 
 def pending_cli_followups(board):
@@ -13,6 +15,9 @@ def pending_cli_followups(board):
 def _is_cli_runner(obj):
     if obj is None:
         return False
+    acp_cls = agy_acp.AcpTurnRunner
+    if isinstance(acp_cls, type) and isinstance(obj, acp_cls):
+        return True
     cls = cli_turn_runner.CliTurnRunner
     return isinstance(obj, cls) if isinstance(cls, type) else callable(getattr(obj, 'interrupt', None))
 
