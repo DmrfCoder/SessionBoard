@@ -1,0 +1,108 @@
+"""Board follow-up turns on Codex sessions: run through the official app-server, continuing the App
+task itself or its board fork, and recording the fork as a CLI continuation of the App task."""
+import time
+
+from app_server_bridge import AppServerBridge
+import cli_continuations
+import followup_outbox
+
+from tatai import paths
+from tatai.core.followup_state import _set_followup_state
+from tatai.core.transcript_cache import _transcript_lock
+from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items
+
+
+def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt, read_only, request_id, stage):
+    """Start a board follow-up turn on a Codex session through the official app-server (Turbo)."""
+    root_path = _find_codex_rollout(board, session_id)
+    with _transcript_lock(board):
+        root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
+    current_app_count = len(root_items)
+    cont = cli_continuations.get(session_id)
+    effective_prompt = prompt
+    if cont and cont.get('active_cli_id'):
+        if current_app_count > cont.get('synced_app_count', 0):
+            target_thread_id = session_id
+            fork_base_count = current_app_count
+            unsynced = cli_continuations.consume_unsynced_for_app(session_id)
+            if unsynced:
+                effective_prompt = cli_continuations.wrap_with_handoff(unsynced['system_message'], effective_prompt)
+        else:
+            target_thread_id = cont['active_cli_id']
+            child_path = _find_codex_rollout(board, target_thread_id)
+            with _transcript_lock(board):
+                fork_base_count = len(_read_codex_file_items(board, f'codex:{target_thread_id}', child_path)) if child_path else 0
+    else:
+        target_thread_id = session_id
+        fork_base_count = current_app_count
+
+    def _on_codex_fork(forked_id):
+        cli_continuations.bind_child(
+            session_id,
+            'codex',
+            forked_id,
+            fork_msg_count=fork_base_count,
+            app_anchor_count=current_app_count,
+            mode='fork',
+            cwd=cwd,
+        )
+
+    def _on_codex_complete(active_bridge):
+        if active_bridge.read_only:
+            return
+        if active_bridge.task_id != session_id:
+            cli_continuations.record_completed_cli_turn(
+                session_id,
+                'codex',
+                prompt=clean_prompt,
+                summary=active_bridge.latest_agent_text,
+                cli_id=active_bridge.task_id,
+            )
+        else:
+            latest_path = _find_codex_rollout(board, session_id)
+            with _transcript_lock(board):
+                new_count = len(_read_codex_file_items(board, f'codex:{session_id}:root', latest_path)) if latest_path else current_app_count
+            cli_continuations.advance_synced_app_count(session_id, 'codex', new_count)
+
+    bridge = AppServerBridge(
+        target_thread_id,
+        effective_prompt,
+        board.update_followup,
+        paths.DATA_DIR / 'companion.log',
+        model=model,
+        effort=effort,
+        root_session_id=session_id,
+        read_only=read_only,
+        cwd=cwd,
+        on_fork=_on_codex_fork,
+        on_complete=_on_codex_complete,
+        clean_prompt=clean_prompt,
+    )
+    now = time.time()
+    with board.lock:
+        cur_task = board.sessions.get(session_id)
+        if cur_task:
+            cur_task.update(status='running', status_pending=False, prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
+            if model:
+                cur_task['model'] = model
+            if effort:
+                cur_task['effort'] = effort
+        _set_followup_state(board, session_id, {
+            'provider': 'codex',
+            'status': 'starting',
+            'error': None,
+            'approval': None,
+            'updated_at': now,
+            'submitted_at': now,
+            'client_request_id': request_id,
+            'confirmation_stage': stage,
+            'confirmation_pending': False,
+            'original_prompt': clean_prompt,
+            'model': model,
+            'effort': effort,
+            'image_paths': [str(p) for p in image_paths],
+            'bridge': bridge,
+        })
+    followup_outbox.sync_from_followup(session_id, request_id, status='starting')
+    bridge.start()
+    return bridge

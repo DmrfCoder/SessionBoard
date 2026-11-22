@@ -33,8 +33,13 @@
   ],
   "moves": {},
   "module_moves": {},
-  "fragments": [],
+  "fragments": [
+    {"old": "server:launch_cli_followup_spec", "test": "provider == 'codex'", "new": "tatai.hosts.codex.turns:launch_codex_followup"},
+    {"old": "server:launch_cli_followup_spec", "test": "provider == 'claude'", "new": "tatai.hosts.claude.turns:launch_claude_followup"},
+    {"old": "server:launch_cli_followup_spec", "test": "provider == 'antigravity'", "new": "tatai.hosts.antigravity.turns:launch_antigravity_followup"}
+  ],
   "explained": [
+    {"def": "server:launch_cli_followup_spec", "reason": "Became the dispatching shell (plan section 4.2): the preamble that reads the spec, the task, cwd, native id and the sticky model/effort is unchanged, and each `if provider == ...:` branch is now one `return launch_<host>_followup(board, session_id, <every local the branch read>=...)`. The branch bodies moved verbatim into the host functions (the 'fragments' entries above check them); every branch ended with `return`, so nothing after a branch saw its locals. The final `raise ValueError` is unchanged."},
     {"statement": "server", "contains": "sys.path.insert(1, str(Path(__file__).resolve().parents[1]))", "reason": "Import bootstrap of the entry script: puts the checkout or release root (the directory holding scripts/ and tatai/) on sys.path so `import tatai` works when server.py runs by path. See plan section 5."},
     {"def": "project_install:PAYLOAD_DIRS", "reason": "Intended: the installer copies tatai/ into each release, its files enter the release manifest and hash. tests/test_runtime_package.py stages a release and starts the service from it."},
     {"def": "service_runtime:BUILD_DIRECTORIES", "reason": "Intended: the runtime version (/health, install, rollback and recovery checks) covers tatai/. A release without tatai/ hashes exactly as before, so older releases keep their version (tests/test_runtime_package.py)."},

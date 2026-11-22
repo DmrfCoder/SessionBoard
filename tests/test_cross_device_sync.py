@@ -14,6 +14,7 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.hosts.codex import turns as codex_turns
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai.core import events
 from tatai.core import transcripts
@@ -473,7 +474,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(up_st, 201)
         image_id = up['image_id']
 
-        with patch.object(server, 'AppServerBridge') as bridge_cls:
+        with patch.object(codex_turns, 'AppServerBridge') as bridge_cls:
             st, res = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': '',
                 'image_ids': [image_id],
