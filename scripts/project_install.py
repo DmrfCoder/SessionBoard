@@ -31,7 +31,7 @@ from service_runtime import build_version
 
 PLUGIN_NAMES = ("session-board",)
 OLD_PLUGIN = "session-board@personal"
-PAYLOAD_DIRS = ("scripts", "assets")
+PAYLOAD_DIRS = ("scripts", "assets", "tatai")
 EXCLUDED = {"__pycache__", "cache", ".cache", "tests", "artifacts", "plugins", "node_modules", ".git"}
 HASH_RE = re.compile(r"sha256:[0-9a-f]{64}(?:/sha256:[0-9a-f]{64})?$")
 

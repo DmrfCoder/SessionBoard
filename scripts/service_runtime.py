@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 
-BUILD_DIRECTORIES = ('scripts', 'assets')
+BUILD_DIRECTORIES = ('scripts', 'assets', 'tatai')
 
 
 def build_version(root):
