@@ -18,6 +18,7 @@ from tatai.core.dispatch import dispatch_ready_cli_followups
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import image_prompt
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
@@ -93,8 +94,22 @@ class CodexHandlers:
             bridge = None
             if prompt or images:
                 # One app-server process creates the thread and runs its first turn.
-                bridge = AppServerBridge(None, '', self.server.update_followup, tatai.paths.DATA_DIR / 'companion.log',
-                                         start_params={'projectId': project_id, 'cwd': root})
+                perms = board_permissions(self.server)
+                approvals = board_approvals(self.server)
+                codex_tier = perms.effective_tier_for('codex_cli')
+                bridge = AppServerBridge(
+                    None,
+                    '',
+                    self.server.update_followup,
+                    tatai.paths.DATA_DIR / 'companion.log',
+                    start_params={'projectId': project_id, 'cwd': root},
+                    cwd=root,
+                    permission_tier=codex_tier,
+                    approval_store=approvals,
+                    endpoint='codex_cli',
+                    ticket_ttl=perms.ttl_for('codex_cli'),
+                    workspace_roots=[root] if root else (),
+                )
                 bridge.start()
                 if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
                     raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')

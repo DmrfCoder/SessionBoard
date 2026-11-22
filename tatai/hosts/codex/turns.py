@@ -8,6 +8,7 @@ import followup_outbox
 
 from tatai import paths
 from tatai.core.followup_state import _set_followup_state
+from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items
 
@@ -64,6 +65,11 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
                 new_count = len(_read_codex_file_items(board, f'codex:{session_id}:root', latest_path)) if latest_path else current_app_count
             cli_continuations.advance_synced_app_count(session_id, 'codex', new_count)
 
+    perms = board_permissions(board)
+    approvals = board_approvals(board)
+    endpoint = effective_endpoint(board, session_id)
+    tier = effective_tier(board, session_id, endpoint=endpoint)
+
     bridge = AppServerBridge(
         target_thread_id,
         effective_prompt,
@@ -77,6 +83,11 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         on_fork=_on_codex_fork,
         on_complete=_on_codex_complete,
         clean_prompt=clean_prompt,
+        permission_tier=tier,
+        approval_store=approvals,
+        endpoint=endpoint,
+        ticket_ttl=perms.ttl_for(endpoint),
+        workspace_roots=[cwd] if cwd else (),
     )
     now = time.time()
     with board.lock:
