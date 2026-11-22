@@ -35,5 +35,9 @@ jobs:
       - name: Install development requirements
         if: hashFiles('requirements-dev.txt') != ''
         run: make venv
+      - name: Install frontend build dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Check that the built page matches its sources
+        run: make build-check
       - name: Run all tests in the isolated environment
         run: make test

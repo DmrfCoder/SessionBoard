@@ -6,6 +6,13 @@
 #   make test-js [T=tests/test_x.cjs]   frontend tests (tests/*.cjs and tests/*.mjs)
 #   make venv                           .venv from requirements-dev.txt, when it exists
 #
+# Frontend (web/README.md): the page assets/dashboard.html is built from web/src and committed.
+#
+#   make web-deps                       node_modules from package-lock.json (npm ci)
+#   make build                          rebuild assets/dashboard.html from web/src
+#   make build-check                    fail when assets/dashboard.html differs from a fresh build
+#   make verify-split                   check the page against the pre-split page (tatai-v1)
+#
 # Every suite runs through tests/harness/isolate.py: a throw-away HOME, an
 # environment rebuilt without host or board variables, stubs in front of real
 # host commands and a guard that fails the run when a test reaches the real
@@ -14,6 +21,7 @@
 
 SHELL = /bin/sh
 PYTHON3 = python3
+NODE = node
 VENV = .venv
 T =
 
@@ -21,7 +29,7 @@ T =
 TEST_PYTHON = `if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo $(PYTHON3); fi`
 ISOLATE = $(TEST_PYTHON) tests/harness/isolate.py
 
-.PHONY: test test-py test-js venv
+.PHONY: test test-py test-js venv web-deps build build-check verify-split
 
 test:
 	@$(ISOLATE) all
@@ -38,3 +46,21 @@ venv:
 	else \
 		echo "requirements-dev.txt not found; nothing to install"; \
 	fi
+
+web-deps:
+	npm ci --no-audit --no-fund
+
+build:
+	@$(NODE) web/build.mjs
+
+build-check:
+	@tmp=`mktemp -d` || exit 1; \
+	$(NODE) web/build.mjs --out "$$tmp/dashboard.html" >/dev/null || { rm -rf "$$tmp"; exit 1; }; \
+	if cmp -s "$$tmp/dashboard.html" assets/dashboard.html; then \
+		rm -rf "$$tmp"; echo "build-check: assets/dashboard.html matches web/src"; \
+	else \
+		rm -rf "$$tmp"; echo "build-check: assets/dashboard.html is out of date; run make build and commit it" >&2; exit 1; \
+	fi
+
+verify-split:
+	@$(NODE) web/tools/verify-split.mjs
