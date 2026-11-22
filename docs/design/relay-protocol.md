@@ -76,7 +76,7 @@
 | T7 | 中继看到 `pairing_id` 后抢先配对 | `pairing_id` 是配对密钥的单向派生值；没有密钥既读不了回复也完成不了认证；失败 3 次后配对作废 | 防住（最多让本次二维码作废） |
 | T8 | 降级：剥离设备声明的高版本、篡改所选版本 | 版本列表和所选版本都在签名的转录里；设备另外检查「所选 = 双方共同最高」 | 防住 |
 | T9 | 中继把发给 A 中继的挑战转给 agent 签名，冒充 agent 连到 B 中继 | 挑战签名绑定中继主机名（`relay_host`）与 `agent_id` | 防住 |
-| T10 | 二维码被偷拍、被扫码 App 上传（配对密钥泄露） | 10 分钟有效、单次使用；新建二维码即作废旧的；电脑端立即显示新设备并可撤销 | **部分**：有效期内抢先扫码的人能配对成功。见 18 节「配对确认」 |
+| T10 | 二维码被偷拍、被扫码 App 上传（配对密钥泄露） | 10 分钟有效、单次使用；新建二维码即作废旧的；**每次配对都必须由用户在电脑端（或已配对的设备上）确认**，电脑与手机各自显示由配对密钥材料和完整转录派生的 6 位校验码供比对（5.7、5.8）；被拒绝的尝试计入失败次数 | 防住，前提是用户只确认与自己手机校验码一致的请求。残余风险：用户不比对就点确认（界面须要求比对，见 16.9）；关闭确认选项则退回「部分防住」（5.8） |
 | T11 | 电脑端长期密钥日后泄露 | 会话密钥只来自临时 ECDH，用完即弃 | 过去的会话不受影响；泄露后攻击者可冒充电脑，需重置身份并让设备重新配对 |
 | T12 | 手机丢失 / 浏览器数据被拷走 | 设备私钥为 WebCrypto 不可导出密钥，脚本读不出私钥字节；电脑端撤销设备 | 部分：拿到已解锁浏览器的人在撤销前可以使用 |
 | T13 | 被撤销的设备 | 撤销即删记录并断开现有会话；之后握手得到经过认证的拒绝（`device_not_recognized`） | 防住 |
@@ -179,6 +179,7 @@ pairing_id = HKDF-SHA256(IKM = pairing_secret, salt = "tatai-relay-v1",
 | `finished_device` | `<phase> device finished` | 32 |
 
 - 会话流量密钥（traffic keys）：label 为 `app a2d key`、`app a2d iv`、`app d2a key`、`app d2a iv`。
+- 配对校验码：label 为 `pair verification code`，长度 8，IKM 与配对阶段相同，th 为完整配对转录（5.7 节）。
 - `a2d` 指 agent→device，`d2a` 指 device→agent。两个方向各有独立的密钥与 IV。
 
 ### 4.5 转录哈希
@@ -208,7 +209,7 @@ nonce(iv, seq) = iv XOR (0x00000000 ‖ u64be(seq))      // 12 字节
 ciphertext     = AES-256-GCM-Encrypt(key, nonce, plaintext, aad) = ct ‖ tag(16)
 ```
 
-nonce 不重复的论证：每个 (key, 方向) 只由一方使用；同一把 key 下 `seq` 严格递增且不回绕（第 7 节上限）；配对与握手阶段的 key 只用于固定的一两条消息（seq 0、1）；不同会话的 key 来自不同的临时 ECDH 与随机数，碰撞概率可忽略。
+nonce 不重复的论证：每个 (key, 方向) 只由一方使用；同一把 key 下 `seq` 严格递增且不回绕（第 7 节上限）；配对与握手阶段的 key 只用于按消息类型固定的序号（配对 a2d：0、1、2；其余：0），每个序号至多一条消息；不同会话的 key 来自不同的临时 ECDH 与随机数，碰撞概率可忽略。
 
 ### 4.8 随机数、比较与密钥材料
 
@@ -233,11 +234,13 @@ https://<relay-host>/pair#v=1&a=<agent_id, base64url 43 字符>&s=<pairing_secre
 
 agent 侧的配对记录（`PairingOffer`）：`pairing_secret`、`pairing_id`、创建时间、`expires_at = created_at + 600 s`、是否已用、失败次数、进行中的尝试数。规则：
 
-- 同一时间只有一个有效记录：新建二维码即作废旧的，屏幕上的二维码就是唯一有效的那个。
+- 同一时间只有一个有效记录：新建或取消二维码即作废旧的，屏幕上的二维码就是唯一有效的那个。旧记录上仍在进行或等待确认的尝试一并结束（`pairing_invalid`）。
 - 有效 = 未使用 且 失败次数 < 3 且 未过期。
-- 同一记录最多 4 个并发进行中的配对尝试。
-- 成功完成一次即作废；过期、取消、失败 3 次也作废。
-- 已配对设备数达到上限（默认 5，可被中继在 `AGENT_READY` 里调低）时拒绝新配对（`device_limit`）。
+- 同一记录最多 4 个并发进行中的尝试，「等待确认」也算在内；尝试无论以何种方式结束都归还名额。
+- 失败次数在以下情况加一：PAIR_AUTH 验证失败；用户在电脑上拒绝了一个请求。超时未确认不计为失败（多半是用户走开了）。
+- **确认**一次即作废（5.8 节）；过期、取消、失败 3 次也作废。
+- 10 分钟有效期约束的是「新的尝试」：PAIR_HELLO 与 PAIR_AUTH 到达时记录必须有效。在有效期内通过验证、已进入等待确认的尝试，不因记录随后过期而失效，只受自己的确认时限（默认 120 秒）约束。理由：配对密钥的作用（认证首次公钥交换）在 PAIR_AUTH 验证通过时已经完成，之后决定配对与否的是用户的明确确认；若随记录一起作废，用户在第 9 分 50 秒扫码就只剩 10 秒确认。因此从生成二维码到最后一次可能的确认，最长约 10 分钟 + 120 秒。
+- 已配对设备数达到上限（默认 5，可被中继在 `AGENT_READY` 里调低）时拒绝新配对（`device_limit`），确认时再查一次。
 
 ### 5.2 消息流程
 
@@ -258,10 +261,22 @@ sequenceDiagram
     A->>D: PAIR_REPLY(version, versions, eph_a, nonce_a, Enc{agent_pub, sig_a, fin_a})
     Note over D: 解密成功 ⇒ 对方知道 secret<br/>检查 H(agent_pub) == 二维码里的 agent_id<br/>验证 sig_a、fin_a
     D->>A: PAIR_AUTH(Enc{device_pub, name, sig_d, fin_d})
-    Note over A: 解密成功 ⇒ 设备知道 secret<br/>验证 sig_d（持有私钥）、fin_d<br/>作废配对记录，登记设备
-    A->>D: PAIR_DONE(Enc{status, agent_name})
+    Note over D: 计算校验码 code_d
+    Note over A: 解密成功 ⇒ 设备知道 secret<br/>验证 sig_d（持有私钥）、fin_d<br/>计算校验码 code_a（不登记、不作废记录）
+    A->>D: PAIR_WAIT(Enc{timeout = 120})
+    A->>R: CONN_READY(conn_id)（对端已认证，解除中继的握手计时）
+    A->>U: 「允许『张三的 iPhone』连接吗？校验码 315 135」
+    D->>U: 「请在电脑上确认，校验码 315 135」
+    loop 等待期间每 20 秒
+        D->>R: PING（信封层）
+        R->>D: PONG
+    end
+    U->>A: 核对两边校验码一致后点「允许」
+    Note over A: 再查一次设备数上限<br/>作废配对记录，登记设备<br/>同一记录上的其他尝试 → pairing_superseded
+    A->>D: PAIR_DONE(Enc{status = 0, agent_name})
     Note over D: 保存 {agent_id, agent_pub, agent_name, 设备私钥句柄}
     D->>A: HELLO …（同一连接上直接进入第 6 节握手）
+    Note over U,A: 拒绝 → PAIR_DONE(pairing_rejected)；120 秒未确认 → PAIR_DONE(pairing_unconfirmed)
 ```
 
 ### 5.3 字节布局
@@ -293,7 +308,13 @@ sequenceDiagram
 
 **PAIR_AUTH**（device→agent）：`version ‖ 0x03 ‖ ct`，其中 `ct = AES-GCM(pair.d2a.key, nonce(pair.d2a.iv, 0), device_pub(65) ‖ u8 L ‖ name(L) ‖ sig_d(64) ‖ fin_d(32), aad = 前 2 字节)`。
 
-**PAIR_DONE**（agent→device）：`version ‖ 0x04 ‖ ct`，其中 `ct = AES-GCM(pair.a2d.key, nonce(pair.a2d.iv, 1), u16 status ‖ u8 L ‖ agent_name(L), aad = 前 2 字节)`。`status = 0` 表示成功，否则为错误码（如 `device_limit`）。
+**PAIR_WAIT**（agent→device，需要确认时才发；长度 20）：`version ‖ 0x05 ‖ ct`，其中 `ct = AES-GCM(pair.a2d.key, nonce(pair.a2d.iv, 1), u16 timeout_seconds, aad = 前 2 字节)`。`timeout_seconds` 取 1–3600，是 agent 等待用户确认的时限。它告诉设备：电脑已验证了你，正在等用户确认。
+
+**PAIR_DONE**（agent→device）：`version ‖ 0x04 ‖ ct`，其中 `ct = AES-GCM(pair.a2d.key, nonce(pair.a2d.iv, 2), u16 status ‖ u8 L ‖ agent_name(L), aad = 前 2 字节)`。`status = 0` 表示成功，否则为错误码：`pairing_rejected`、`pairing_unconfirmed`、`pairing_superseded`、`pairing_invalid`、`device_limit` 等（第 12 节）。
+
+pairing 密钥下的 AES-GCM 序号按消息类型固定：a2d 方向 PAIR_REPLY = 0、PAIR_WAIT = 1、PAIR_DONE = 2（不发 PAIR_WAIT 时 1 不使用）；d2a 方向 PAIR_AUTH = 0。每个序号至多使用一次。
+
+设备在发出 PAIR_AUTH 后，下一条消息必须是 PAIR_WAIT 或 PAIR_DONE；收到 PAIR_WAIT 后，下一条必须是 PAIR_DONE。设备无法、也不需要判断 agent 是否开启了确认，两种顺序都接受。
 
 ### 5.4 转录与密钥（逐步）
 
@@ -310,6 +331,7 @@ T += fin_a
 T += device_pub
 T += name（UTF-8 字节，不含长度前缀）→ th_device_sig ; sig_d = Sign(device_priv, signature_message("pair device-sig", th_device_sig))
 T += sig_d              → th_device_finished ; fin_d = HMAC(keys.finished_device, th_device_finished)
+T += fin_d              → th_complete        ; 完整的配对转录，用于 5.7 节的校验码
 ```
 
 ### 5.5 双向认证的依据
@@ -324,9 +346,62 @@ T += sig_d              → th_device_finished ; fin_d = HMAC(keys.finished_devi
 2. 已配对设备数达到上限 → ALERT `device_limit`。
 3. 选版本（无共同版本 → `unsupported_version`），`agent_id` 必须是自己（否则 `pairing_invalid`）。
 4. 收到 PAIR_AUTH：解密、解析公钥、验签、验 finished；任一失败 → ALERT（解密与验证失败为 `pairing_failed`），失败次数 +1。连接无论以何种方式结束（失败、超时、被中继断开），都归还它占用的并发尝试名额。
-5. 再次检查记录仍有效（期间可能过期或被别的尝试用掉）→ 否则 `pairing_invalid`。
-6. 设备数上限复查：达到则发 PAIR_DONE(status=`device_limit`) 后关闭。
-7. 作废记录，登记 `{device_id, device_pub, name, paired_at}`，发 PAIR_DONE(status=0)。连接进入 `paired` 阶段，等待同一连接上的 HELLO。
+5. 从这里起设备已经通过认证，之后的任何拒绝都用加密的 PAIR_DONE(status) 而不是明文 ALERT，设备可以相信其中的原因。再次检查记录仍有效（期间可能过期或被别的尝试用掉）→ 否则 PAIR_DONE(`pairing_invalid`)。
+6. 设备数上限复查 → 否则 PAIR_DONE(`device_limit`)。
+7. 计算校验码（5.7），发 PAIR_WAIT(timeout)，向中继发 CONN_READY，进入「等待确认」，向应用层发出确认请求（5.8）。**此时不登记设备、不作废配对记录。**
+8. 用户确认 → 见 5.8；连接随后进入 `paired` 阶段，等待同一连接上的 HELLO（20 秒）。
+
+### 5.7 校验码
+
+电脑和手机各自独立算出同一个 6 位数字，各自显示，由用户比对。
+
+```
+code_bytes = KDF(IKM = shared ‖ pairing_secret, label = "pair verification code", th = th_complete, L = 8)
+code       = u64be(code_bytes) mod 1 000 000
+display    = 六位补零后分成两组，中间一个空格，例如 code = 42917 → "042 917"
+```
+
+- `IKM` 与派生配对密钥的相同，`th_complete` 是 5.4 节加入 `fin_d` 之后的完整转录哈希；标签 `pair verification code` 不与任何现有标签重复。设备在算出 `fin_d` 后即可算出校验码，agent 在验证完 `fin_d` 后算出。
+- **不同尝试互不相关**：每次尝试的临时密钥与随机数都不同，`shared` 与 `th_complete` 随之不同；HKDF 的输出在密码学意义上与其他尝试无关。
+- **中继算不出**：`IKM` 含 ECDH 共享秘密与配对密钥，中继两者都没有。即使配对密钥泄露，第三方也算不出另一台设备那次尝试的校验码（缺那次的 ECDH 私钥）。
+- **转录不同则校验码不同**：`th_complete` 覆盖双方看到的每一条配对消息、双方公钥、设备名、签名与 finished。实际上转录不一致时解密或 finished 校验会先失败，校验码是又一道独立的比对。
+- **取模偏差**：`2^64 mod 10^6 = 551616`，所以 0–551615 这些值比其余值多出现一次，即每个值的概率为 `⌊2^64/10^6⌋` 或 `⌊2^64/10^6⌋+1` 除以 `2^64`，相对偏差约 `10^6 / 2^64 ≈ 5.4 × 10^-14`（小于 `2^-44`），可以忽略，无需拒绝采样。
+- 校验码只用于人工比对，不参与任何密钥派生，也不在网络上传输。
+- 测试向量见 `relay_v1.json` 的 `pairing.verification_code` 与 `verification_code_formatting`。
+
+### 5.8 电脑端确认
+
+**为什么需要**：配对密钥只证明「对方看到过这张二维码」。二维码可能被偷拍，扫码 App 也可能把完整链接（含 `#` 之后的部分）上传到自家服务器（未验证），在 10 分钟内抢先扫码的人就能配对。确认步骤让配对必须经过用户在电脑上的明确同意，校验码让用户分辨出哪个请求来自自己手里的手机（设备名可以被冒充，校验码不能）。
+
+**状态**：PAIR_AUTH 验证通过后，连接进入「等待确认」。agent 向应用层给出确认请求事件，至少包含：
+
+| 字段 | 说明 |
+|---|---|
+| `attempt_id` | 本次尝试的标识（16 个十六进制字符，随机） |
+| `device_name` | 设备自报的显示名（未经核实，只作参考） |
+| `device_id` | 若确认，将登记的设备标识 |
+| `verification_code` | 6 位校验码（整数；显示形式见 5.7） |
+| `expires_at` | 等待截止时间（默认验证通过后 120 秒，可配置为 1–3600 秒） |
+
+应用层随后调用确认或拒绝。界面应当把所有等待中的请求都列出来（设备名加校验码），并提示「只确认与手机上显示的校验码一致的那一个」。
+
+**结局**：
+
+| 事件 | agent 的动作 | 设备收到 |
+|---|---|---|
+| 用户确认 | 再查设备数上限；作废配对记录；登记 `{device_id, device_pub, name, paired_at}`；同一记录上其余的尝试（无论在等确认还是尚未完成认证）全部结束 | PAIR_DONE(`ok`)；其余尝试收到 PAIR_DONE(`pairing_superseded`)，未认证的收到 ALERT(`pairing_superseded`) |
+| 用户拒绝 | 失败次数 +1，结束该尝试；配对记录仍然有效，真正的设备可以继续用同一二维码 | PAIR_DONE(`pairing_rejected`) |
+| 超过 `expires_at` 未确认 | 结束该尝试（不计失败） | PAIR_DONE(`pairing_unconfirmed`)，手机提示「未在电脑上确认」 |
+| 新建或取消二维码 | 结束该记录上的所有尝试 | PAIR_DONE(`pairing_invalid`) |
+| 确认时设备数已满 | 结束该尝试 | PAIR_DONE(`device_limit`) |
+| 设备断开（CONN_CLOSED）或发来 ALERT | 结束该尝试，确认请求随之撤下 | — |
+| 等待期间设备发来其他消息 | 结束该尝试（不计失败） | PAIR_DONE(`unexpected_message`) |
+
+除了确认成功（连接继续用于握手）和设备自己断开之外，每个结局之后 agent 都向中继发 CONN_CLOSE。凡是没有确认成功的结局，agent 都向应用层给出「请求已结束」事件（附原因码），让界面撤下对应的请求。
+
+**谁可以确认**：协议核心不关心，只提供确认与拒绝两个调用。本机服务可以把它们暴露给本机浏览器，也可以暴露给已配对的远程设备（第 11 节）。
+
+**关闭确认（不推荐）**：核心保留 `require_confirmation = false` 选项，仅供测试和将来没有界面的场景使用，默认必须开启。关闭后 PAIR_AUTH 验证通过即登记设备并直接发 PAIR_DONE（不发 PAIR_WAIT、不在此时发 CONN_READY）。安全后果：任何在 10 分钟内拿到二维码链接的人都能悄无声息地成为受信任设备，得到与主人相同的远程控制能力，直到被发现并撤销——也就是 T10 退回到没有确认步骤时的状态。
 
 ## 6. 会话握手
 
@@ -563,18 +638,28 @@ sequenceDiagram
 
 1. 第一条消息必须是 CLIENT_OPEN，5 秒内未收到即关闭。目标 agent 不在线 → ERROR(`agent_offline`)。
 2. 转发前分配 `conn_id`（同一 agent link 内单调递增、不复用），向 agent 发 CONN_OPEN，再回 CLIENT_OPENED。
-3. **未完成握手的连接**：从 CLIENT_OPEN 起 30 秒内没收到 agent 的 CONN_READY 即关闭（`timeout`）。每个 agent 同时处于未就绪状态的连接 ≤ 4；每个来源 IP 同时未就绪 ≤ 8，每分钟新建 ≤ 30。
+3. **未完成握手的连接**：从 CLIENT_OPEN 起 30 秒内没收到 agent 的 CONN_READY 即关闭（`timeout`）。每个 agent 同时处于未就绪状态的连接 ≤ 4；每个来源 IP 同时未就绪 ≤ 8，每分钟新建 ≤ 30。CONN_READY 的含义是「对端已通过 agent 的认证」，agent 在两种情况下发送：会话握手成功；或配对的 PAIR_AUTH 验证通过、进入等待确认（5.8）。每条连接 agent 只发一次；中继应当按幂等处理重复的 CONN_READY。就绪之后中继只按第 8 条的空闲规则管理这条连接，所以等待用户确认（最长 3600 秒，默认 120 秒）不会被 30 秒的未就绪超时切断。
 4. 每个 agent 的并发客户端连接上限（默认 8，可配置）；超出回 ERROR(`too_many_clients`)。
 5. 消息大小：任一信封 ≤ 16512 字节；client link 上 CLIENT_DATA 的 payload ≤ 16448 字节；超出即关闭（`message_too_large`）。
 6. 速率与流量：见 14、15 节。超限回 ERROR(`rate_limited` / `quota_exceeded`) 并关闭。
 7. 客户端断开时向 agent 发 CONN_CLOSED；agent link 断开时关闭其所有客户端连接（ERROR(`agent_offline`)）。
-8. 空闲：任一链路 90 秒无任何消息即关闭（端到端心跳 20 秒一次，正常不会触发）。
+8. 空闲：中继从某一端 90 秒没有收到任何消息，即关闭那条链路。中继收到信封层 PING 必须回 PONG（两种链路都是）。
 
-**agent 侧对应的自我保护**：每个阶段（新连接、配对、配对完成、握手）20 秒超时；单条 payload 超过 16448 字节只结束该连接（不拖垮整条 agent link）；未知 `conn_id` 的 DATA 静默丢弃（与自己刚发出的 CONN_CLOSE 赛跑时会出现）。
+**保活（谁发、多久一次）：**
+
+| 链路与阶段 | 由谁保活 | 方式与间隔 | 与 90 秒空闲超时的关系 |
+|---|---|---|---|
+| client link，会话建立后 | 双方 | 端到端 PING/PONG 记录（8.4），任一方 20 秒没发出记录就发 | 设备每 ≤ 20 秒有消息到中继 |
+| client link，会话建立前（配对、**等待确认**、握手） | 设备 | 信封层 PING，20 秒没发过任何消息就发一次；中继回 PONG | 同上；等待确认期间 agent 不需要在这条连接上发任何东西 |
+| agent link | agent | 信封层 PING，30 秒没发过任何消息就发一次；中继回 PONG | agent 每 ≤ 30 秒有消息到中继；中继也可以主动 PING，agent 回 PONG |
+
+所有间隔都远小于 90 秒，留出两次丢失的余量。等待确认期间设备断网，中继在 90 秒内判定空闲并发 CONN_CLOSED，agent 撤下确认请求。
+
+**agent 侧对应的自我保护**：除「等待确认」外的每个阶段（新连接、配对、配对完成、握手）20 秒超时；等待确认按 5.8 节的确认时限；单条 payload 超过 16448 字节只结束该连接（不拖垮整条 agent link）；未知 `conn_id` 的 DATA 静默丢弃（与自己刚发出的 CONN_CLOSE 赛跑时会出现）。
 
 ### 9.5 ALERT
 
-**ALERT**（端到端、明文、不认证）：`version ‖ 0x7F ‖ u16 code`。在会话建立之前由 agent 发出（如 `pairing_invalid`、`unsupported_version`、`handshake_failed`、`timeout`），设备也可以发给 agent 以便电脑端记录原因（例如设备发现转录不一致，可能有中间人）。接收方只把它当作失败提示。会话建立之后一律用加密的 CLOSE。
+**ALERT**（端到端、明文、不认证）：`version ‖ 0x7F ‖ u16 code`。在对端通过认证之前由 agent 发出（如 `pairing_invalid`、`unsupported_version`、`handshake_failed`、`timeout`），设备也可以发给 agent 以便电脑端记录原因（例如设备发现转录不一致，可能有中间人；或用户在手机上取消了等待）。接收方只把它当作失败提示。对端通过认证之后一律用加密消息说明原因：配对中是 PAIR_DONE(status)，会话中是 CLOSE。
 
 ## 10. 撤销
 
@@ -629,7 +714,7 @@ sequenceDiagram
 | GET | `/api/events` | — | — | 事件流，不缓冲，逐块转发 |
 | GET | `/api/models` | — | — | |
 | GET | `/api/projects` | `host=claude\|antigravity` | — | |
-| GET | `/api/folders` | `path=<编码后的绝对路径>` | — | 列出个人目录下的文件夹名，见 11.5 |
+| GET | `/api/folders` | `path=<编码后的绝对路径>` | — | 列出个人目录下的文件夹名；受开关 `remote.allow_folder_browse` 约束，**默认允许**（11.5） |
 | GET | `/api/usage-limits`、`/api/claude-usage-limits` | — | — | |
 | GET | `/api/antigravity-usage-limits` | `refresh=1` | — | |
 | GET | `/api/antigravity-transport` | — | — | |
@@ -640,7 +725,7 @@ sequenceDiagram
 | GET | `/api/sessions/<uuid>/uploads/[A-Za-z0-9_-]{24}.(jpg\|png\|webp\|gif)` | — | — | |
 | GET | `/api/sessions/<uuid>/followup`、`/questions`、`/confirmation` | — | — | |
 | POST | `/api/threads` | — | JSON ≤ 256 KiB | 新建会话 |
-| POST | `/api/antigravity-transport` | — | JSON ≤ 1 KiB | 全局设置，见 11.5 |
+| POST | `/api/antigravity-transport` | — | JSON ≤ 1 KiB | 修改全局设置；受开关 `remote.allow_global_settings` 约束，**默认不允许**（11.5） |
 | POST | `/api/sessions/<uuid>/followup` | — | JSON ≤ 256 KiB | |
 | POST | `/api/sessions/<uuid>/questions` | — | JSON ≤ 32 KiB | |
 | POST | `/api/sessions/<uuid>/approval` | — | JSON ≤ 1 KiB | 本机服务自己限 256 B |
@@ -664,12 +749,26 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
   4. 网关转发任意查询串；新规则只允许列出的参数。
 - 现有逻辑里依赖「本机/远程」区分的地方：`resume_command`（终端恢复命令）、`/api/folders` 与确认设置里的 `local` 字段。它们目前靠 `User-Agent` 判断（`from_local_browser()`），D8 之后应改为按主体判断。
 
-### 11.5 需要产品决定的两项
+### 11.5 远程能力开关（已决，开关的实现属于后续任务）
 
-- `/api/folders`：远程可以浏览个人目录下的文件夹名（只列目录，不读文件），这是「在手机上新建会话并选择文件夹」所必需的，但也扩大了暴露面。建议纳入「远程上限」开关。
-- `POST /api/antigravity-transport`：远程修改全局设置。网关现在允许；保留，但建议同样受远程上限约束。
+连接器按两个设置决定是否转发下面这两类请求，开关关闭时直接回 403，不转给本机服务：
 
-### 11.6 其他转发规则
+| 开关 | 默认 | 管辖的接口 | 理由 |
+|---|---|---|---|
+| `remote.allow_folder_browse` | 开 | `GET /api/folders` | 在手机上新建会话、选择文件夹必需；只列个人目录下的文件夹名，不读文件 |
+| `remote.allow_global_settings` | 关 | `POST /api/antigravity-transport`，以及今后新增的、会修改全局设置的接口 | 远程设备默认只能操作会话，不能改变整台电脑的行为；需要时由主人在本机打开 |
+
+今后新增的远程接口，凡是修改全局设置的，都**必须**归入 `remote.allow_global_settings`，不得默认放行。两个开关都只能由本机主体修改，远程设备不能改它们。
+
+### 11.6 配对确认接口
+
+配对确认与拒绝（5.8 节）在本机服务上的接口属于后续任务（M3-3）。规则：
+
+- 可以由本机浏览器调用，也可以由一台已配对的远程设备调用（例如人不在电脑旁、用已配对的手机批准平板）。远程调用走 11.3 的白名单，届时把具体路径加进表里。
+- 接口必须返回并展示每个等待中请求的设备名与校验码，让确认者比对；只确认 `attempt_id` 指定的那一个。
+- 远程设备不得确认它自己发起的配对（它此时还不是已配对设备，本来也无法建立会话）。
+
+### 11.7 其他转发规则
 
 - 普通请求：等待本机服务响应头最多 30 秒，超时回 504；响应体按 8.3 节背压读取，不整体缓冲。
 - 事件流：不缓冲、逐块转发；本机流 60 秒无数据视为断开。
@@ -700,6 +799,9 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 | 32 | `device_limit` | 已配对设备数达上限 | agent |
 | 33 | `device_not_recognized` | 未登记或已撤销的设备（经过认证） | agent |
 | 34 | `revoked` | 会话因撤销而关闭 | agent |
+| 35 | `pairing_rejected` | 用户在电脑上拒绝了这次配对（PAIR_DONE） | agent |
+| 36 | `pairing_unconfirmed` | 确认时限内无人确认（PAIR_DONE） | agent |
+| 37 | `pairing_superseded` | 同一二维码上的另一个请求已被确认（PAIR_DONE；未认证的尝试为 ALERT） | agent |
 | 40 | `agent_offline` | 目标电脑不在线 | 中继 |
 | 41 | `agent_auth_failed` | 挑战签名无效 | 中继 / agent |
 | 42 | `rate_limited` | 触发限流 | 中继 |
@@ -709,7 +811,7 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 | 51 | `refused_stream` | 超出并发流上限 | agent（CANCEL） |
 | 53 | `internal_error` | 实现内部错误 | 任意 |
 
-前端文案建议：`pairing_invalid` →「二维码已失效，请在电脑上刷新」；`device_not_recognized` / `revoked` →「该设备已被电脑移除，请重新扫码配对」；`agent_offline` →「电脑不在线」；`decrypt_failed` / `replay_or_reorder` / `handshake_failed` →「连接异常，已断开（可能被篡改）」并自动重试。
+前端文案建议：`pairing_invalid` →「二维码已失效，请在电脑上刷新」；`pairing_rejected` →「电脑端拒绝了这次配对」；`pairing_unconfirmed` →「未在电脑上确认，请重新扫码」；`pairing_superseded` →「这个二维码已被另一台设备使用，请在电脑上刷新」；`device_not_recognized` / `revoked` →「该设备已被电脑移除，请重新扫码配对」；`agent_offline` →「电脑不在线」；`decrypt_failed` / `replay_or_reorder` / `handshake_failed` →「连接异常，已断开（可能被篡改）」并自动重试。
 
 ## 13. 版本协商与防降级
 
@@ -727,10 +829,13 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 |---|---|---|
 | 配对密钥 | 128 位 | 决策 D6；中继离线穷举不可行 |
 | 配对有效期 | 600 秒 | 决策 D6；够用户走完扫码、改名 |
-| 配对失败作废 | 3 次 | 正常用户不会失败；也限制中继或旁观者反复试探 |
-| 每个配对记录并发尝试 | 4 | 允许网络抖动重试，限制资源消耗 |
-| 每阶段超时（agent） | 20 秒 | 一次握手两个往返，国内网络远小于此 |
-| 未就绪连接超时（中继） | 30 秒 | 覆盖配对 + 握手两个阶段 |
+| 配对失败作废 | 3 次（验证失败或被用户拒绝） | 正常用户不会失败；也限制中继或拿到二维码的人反复试探、反复弹出确认请求 |
+| 每个配对记录并发尝试 | 4（含等待确认） | 允许网络抖动重试和同时扫码；限制资源消耗和电脑上同时出现的确认请求数 |
+| 等待确认时限 | 默认 120 秒，可配置 1–3600 秒 | 够用户走到电脑前比对校验码；超过则按未确认处理（`pairing_unconfirmed`） |
+| 校验码 | 6 位十进制 | 人眼比对一次的负担与猜中概率（10^-6）的折中；配合 4 个并发尝试和 3 次拒绝上限 |
+| 每阶段超时（agent） | 20 秒（等待确认除外） | 一次握手两个往返，国内网络远小于此 |
+| 未就绪连接超时（中继） | 30 秒 | 覆盖从打开连接到 PAIR_AUTH 验证通过（或握手完成）；页面应在用户点「配对」后才打开连接 |
+| 信封层保活 | 设备 20 秒（会话前），agent 30 秒 | 远小于中继 90 秒空闲超时（9.4） |
 | 显示名 | 1–96 字节 UTF-8 | 32 个汉字；限制注册表与日志中的数据量 |
 | 信封上限 | 16512 字节 | 记录上限 + 64 字节余量 |
 | 端到端消息上限 | 16448 字节 | 记录头 10 + 明文 16384 + 标签 16，加余量 |
@@ -817,6 +922,10 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 
 中继可以伪造 ALERT 或直接断开，只能造成不可用（已在信任模型内）。
 
+### 16.9 配对确认依赖用户比对
+
+确认步骤的保护力取决于用户是否真的比对了校验码。界面应当：把校验码放大显示在确认按钮旁；同时有多个请求时逐个列出并要求选择其一；不提供「全部允许」；不在通知（如飞书卡片）里提供不看校验码就能点的「允许」按钮。用户不比对就确认，T10 的风险会回到「拿到二维码的人可能被放行」。设备显示名由设备自报，不能作为判断依据。
+
 ## 17. 调研结论
 
 > 只引用公开资料；查不到确切依据的标为「未验证」。浏览器结论都没有在真机上测过，须在 M3-4 / M3-5 的真机矩阵里逐项确认。
@@ -866,16 +975,22 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 
 ## 18. 未决问题
 
-1. **配对时是否要求电脑端确认。** 目前持有二维码即可配对（10 分钟、单次）。二维码可能被偷拍，扫码 App 也可能把完整 URL（含片段）上传到自家服务器做安全检查（未验证）。可选方案：agent 收到 PAIR_AUTH 后先在电脑上弹出「允许『张三的 iPhone』连接吗？」，用户确认后才发 PAIR_DONE（配对阶段超时需放宽到约 60 秒）。代价是多一步操作。建议默认开启，需要产品决定。
-2. **agent 身份密钥的存放。** 数据目录里 0600 的 PKCS#8 文件（实现已支持导入导出）还是 macOS 钥匙串。钥匙串更好，但会带来授权弹窗和打包签名的问题。留给 M3-3。
-3. **网页外壳的来源与完整性**（16.1）：是否在 v1 就提供哈希校验工具；子资源完整性（SRI）只能防 CDN，防不了中继本身。
-4. **`/api/folders` 与全局设置接口的远程可达性**（11.5）。
-5. **日志保留期的合规要求**（15.2）。
-6. **多标签页**：每个标签页各自握手、各占一个并发连接。是否用 SharedWorker 让同一浏览器共用一条连接（Safari 16+ 才支持 SharedWorker，且应用内置浏览器支持情况不明）。
-7. **是否允许同一设备同时有多个会话**：目前允许（多个标签页）；撤销时全部关闭。
-8. **agent 长期不在线的设备记录是否自动过期**（例如 90 天未连接自动删除），以收敛 iOS 7 天清理产生的孤儿记录。
-9. **事件流在 `rekey` 时的衔接**：设备重连后需要重新拉一次列表（现有前端在 EventSource 重连后已会刷新，M3-4 需确认）。
-10. **将来的套件迁移与 `agent_id` 连续性**（第 13 节末）。
+### 18.1 已决
+
+- **配对时要求电脑端确认**：已采纳（D6），默认开启，见 5.7、5.8。
+- **agent 身份密钥的存放**：v1 存在数据目录里权限 0600 的 PKCS#8 文件中（实现已支持导入导出）；钥匙串留到以后（D6）。
+- **`/api/folders` 与全局设置接口的远程可达性**：由 `remote.allow_folder_browse`（默认开）与 `remote.allow_global_settings`（默认关）两个开关决定（11.5，D6）。
+- **网页外壳**：如实保留 16.1 的已知局限；外壳独占一个源（16.2）；哈希公布放到发布阶段。
+
+### 18.2 仍未决
+
+1. **日志保留期的合规要求**（15.2）。
+2. **确认请求的推送**：确认请求是否也推到飞书（便于人不在电脑前时用已配对的手机批准），以及卡片上如何强制先看校验码（16.9）。属于 M3-3 / M4-4。
+3. **多标签页**：每个标签页各自握手、各占一个并发连接。是否用 SharedWorker 让同一浏览器共用一条连接（Safari 16+ 才支持 SharedWorker，且应用内置浏览器支持情况不明）。
+4. **是否允许同一设备同时有多个会话**：目前允许（多个标签页）；撤销时全部关闭。
+5. **agent 长期不在线的设备记录是否自动过期**（例如 90 天未连接自动删除），以收敛 iOS 7 天清理产生的孤儿记录。
+6. **事件流在 `rekey` 时的衔接**：设备重连后需要重新拉一次列表（现有前端在 EventSource 重连后已会刷新，M3-4 需确认）。
+7. **将来的套件迁移与 `agent_id` 连续性**（第 13 节末）。
 
 ## 19. 实现说明
 
@@ -896,14 +1011,30 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 
 两边都实现了配对与握手的双方角色（JS 的 agent 角色只用于测试向量和单元测试）。所有状态机都是「喂入字节、吐出字节与事件」，不碰网络、线程和时钟（时间作为参数传入）。`import tatai.remote` 不需要 `cryptography`；缺失时 `crypto_available()` 为假，需要密码学的调用抛出带中文说明的 `CryptoUnavailable`。
 
+**应用层如何接入配对确认（5.8）：**
+
+- 电脑端（`AgentConnector`）：
+  - 构造参数 `require_confirmation`（默认 `True`）、`confirmation_timeout`（默认 120 秒，1–3600）。
+  - 事件 `PairingConfirmationRequested(attempt_id, conn_id, device_id, device_name, verification_code, expires_at)`，另有属性 `display_code`（如 `"315 135"`）。收到后在界面上列出。
+  - 用户决定后调用 `confirm_pairing(attempt_id, now)` 或 `reject_pairing(attempt_id)`。确认成功返回 `True`，随后产生 `PairingCompleted`；请求已不存在或已无法成功时返回 `False`（后一种情况请求会带着原因结束）。
+  - 事件 `PairingConfirmationEnded(attempt_id, conn_id, code)`：请求因拒绝、超时、被顶替、二维码更换或设备离开而结束，界面撤下它。
+  - `pending_pairings()` 返回当前所有等待中的请求。
+  - `tick(now)` 需要约每秒调用一次，它负责确认超时和 agent link 的保活。
+- 浏览器端（`RelayClient`）：
+  - `pair(link, name, { onConfirmationRequired })`：收到 PAIR_WAIT 时回调 `{ code, display, timeoutSeconds }`，页面显示校验码，提示用户去电脑上核对并确认。
+  - `pair()` 在 PAIR_DONE 成功后才返回配对记录；被拒绝、超时、被顶替时抛出 `RelayProtocolError`，`code` 为对应错误码，`authenticated = true`。
+  - 等待期间页面应约每秒调用一次 `tick()`，以发送信封层保活。
+
 ### 19.2 测试向量
 
-- `tests/vectors/relay_v1.json`：由固定的密钥（从固定标签哈希得到的标量）、随机数和输入生成，包含标识、配对链接、配对与握手的每条消息和每个中间值（ECDH 结果、各转录哈希、各阶段密钥、签名、finished）、流量密钥、一段脚本化会话的全部记录（明文与密文）、额外的帧、全部信封类型、中继挑战签名、ALERT。
+- `tests/vectors/relay_v1.json`：由固定的密钥（从固定标签哈希得到的标量）、随机数和输入生成，包含标识、配对链接、配对与握手的每条消息（含 PAIR_WAIT）和每个中间值（ECDH 结果、各转录哈希、各阶段密钥、签名、finished、完整转录 `th_complete`、校验码的 KDF 输出与数值和显示形式）、流量密钥、一段脚本化会话的全部记录（明文与密文）、额外的帧、全部信封类型、中继挑战签名、ALERT、校验码显示格式的样例。
 - 重新生成：`.venv/bin/python tests/vectors/regenerate_relay_v1.py`；只检查是否最新：加 `--check`。
 - ECDSA 签名在生成时使用 RFC 6979 确定性签名，所以文件可逐字节重新生成；WebCrypto 的签名是随机化的，JS 测试对每个签名先验证「它对我复现出来的消息有效」，再用它继续，这样签名之前的每个字节都得到了验证。
 - 第三方实现可以按同样方式使用这份向量。
 
 ### 19.3 测试
 
-- `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路、缺依赖时可导入；并调用 Node 运行下面的 JS 测试。
-- `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量、JS 单元测试，以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对 → 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用。
+运行方式一律走统一入口：`make test`，或 `make test-py T=tests.test_relay_protocol`、`make test-js T=tests/test_relay_protocol.mjs`。
+
+- `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、配对确认（确认、拒绝、超时、等待期间配对记录过期、并发尝试中确认其一、更换二维码与设备离开、确认时设备数已满、等待期间的异常消息、关闭确认选项、校验码派生、agent link 保活）、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路、缺依赖时可导入；并调用 Node 运行下面的 JS 测试。
+- `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量（含 PAIR_WAIT 与校验码）、JS 单元测试，以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对（两边校验码一致、等待期间发信封层保活、在电脑端确认）→ 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用 → 电脑端拒绝时手机得到经过认证的 `pairing_rejected`。
