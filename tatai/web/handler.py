@@ -15,6 +15,7 @@ from tatai.web.handlers.antigravity import AntigravityHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
 from tatai.web.handlers.followups import FollowupHandlers
+from tatai.web.handlers.remote import RemoteHandlers
 from tatai.web.handlers.sessions import SessionHandlers
 from tatai.web.handlers.trae import TraeHandlers
 from tatai.web.routes import GET_ROUTES, POST_ROUTES, PUT_ROUTES, route
@@ -78,9 +79,17 @@ class BaseHandler(BaseHTTPRequestHandler):
     def send_json(self, status, value):
         self.send_bytes(status, json.dumps(value, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
+    def _allowed_ports(self):
+        ports = {paths.PORT}
+        server_port = getattr(getattr(self, 'server', None), 'server_port', None)
+        if isinstance(server_port, int) and not isinstance(server_port, bool) and server_port > 0:
+            ports.add(server_port)
+        return ports
+
     def valid_host(self):
         hosts = header_values(getattr(self, 'headers', None), 'Host')
-        return len(hosts) == 1 and hosts[0] in {f'{paths.HOST}:{paths.PORT}', paths.HOST}
+        allowed = {paths.HOST} | {f'{paths.HOST}:{p}' for p in self._allowed_ports()}
+        return len(hosts) == 1 and hosts[0] in allowed
 
     def _auth_enforce(self):
         auth = getattr(getattr(self, 'server', None), 'auth', None)
@@ -113,12 +122,12 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     def valid_write_origin(self):
         """Browser CSRF check for write endpoints; authenticated remote_device/local_tool may omit Origin."""
-        expected = f'http://{paths.HOST}:{paths.PORT}'
+        expected = {f'http://{paths.HOST}:{p}' for p in self._allowed_ports()}
         origins = header_values(getattr(self, 'headers', None), 'Origin')
         principal = self.current_principal()
         if principal.authenticated and principal.kind in {'remote_device', 'local_tool'}:
-            return not origins or (len(origins) == 1 and origins[0] == expected)
-        return len(origins) == 1 and origins[0] == expected
+            return not origins or (len(origins) == 1 and origins[0] in expected)
+        return len(origins) == 1 and origins[0] in expected
 
     def send_auth_error(self, err):
         if err.html:
@@ -173,7 +182,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

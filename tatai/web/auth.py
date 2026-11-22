@@ -62,6 +62,7 @@ _B64URL_RE = re.compile(r'^[A-Za-z0-9_-]{43}$')
 _COOKIE_NONCE_RE = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
 _COOKIE_MAC_RE = re.compile(r'^[0-9a-f]{64}$')
 _TASK_PAGE_RE = re.compile(r'^/tasks/[0-9a-f-]{36}$')
+_REMOTE_PAIRING_ACTION_RE = re.compile(r'^/api/remote/pairing/requests/[0-9a-f]{16}/(?:confirm|reject)$')
 
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 _FALSY = frozenset({'0', 'false', 'no', 'off'})
@@ -294,11 +295,13 @@ def validate_next_path(next_path):
 
 
 def remote_path_allowed(path):
-    """Defense-in-depth server-side path policy for authenticated remote devices (11.3)."""
+    """Defense-in-depth server-side path policy for authenticated remote devices (11.3 & 11.6)."""
     if not isinstance(path, str) or not path.startswith('/api/'):
         return False
     if path == '/api/hook' or path.startswith('/api/claude-launch/'):
         return False
+    if path == '/api/remote' or path.startswith('/api/remote/'):
+        return path == '/api/remote/pairing/requests' or bool(_REMOTE_PAIRING_ACTION_RE.fullmatch(path))
     return True
 
 

@@ -61,6 +61,10 @@ CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
 FILE_PREVIEW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file$')
 FILE_RAW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file-raw$')
+REMOTE_PAIRING_CONFIRM_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/confirm$')
+REMOTE_PAIRING_REJECT_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/reject$')
+REMOTE_DEVICE_RENAME_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/rename$')
+REMOTE_DEVICE_REVOKE_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/revoke$')
 
 # The code snapshot this process loaded (service_runtime.capture_runtime), reported by /health.
 # scripts/server.py computes it before it imports tatai and sets it here.
@@ -583,6 +587,62 @@ def post_auth_bootstrap_ticket(self, path, match):
     self.send_json(200, {'ok': True, 'url': auth.bootstrap_url(ticket, host=paths.HOST, port=port), 'expires_in': expires_in})
 
 
+def get_remote_status(self, path, match):
+    self.handle_remote_status()
+
+
+def get_remote_settings(self, path, match):
+    self.handle_remote_settings_get()
+
+
+def put_remote_settings(self, path, match):
+    self.handle_remote_settings_put()
+
+
+def get_remote_pairing(self, path, match):
+    self.handle_remote_pairing_get()
+
+
+def post_remote_pairing(self, path, match):
+    self.handle_remote_pairing_create()
+
+
+def post_remote_pairing_cancel(self, path, match):
+    self.handle_remote_pairing_cancel()
+
+
+def get_remote_pairing_requests(self, path, match):
+    self.handle_remote_pairing_requests()
+
+
+def post_remote_pairing_confirm(self, path, match):
+    self.handle_remote_pairing_confirm(match.group(1))
+
+
+def post_remote_pairing_reject(self, path, match):
+    self.handle_remote_pairing_reject(match.group(1))
+
+
+def get_remote_devices(self, path, match):
+    self.handle_remote_devices_list()
+
+
+def post_remote_device_rename(self, path, match):
+    self.handle_remote_device_rename(match.group(1))
+
+
+def post_remote_device_revoke(self, path, match):
+    self.handle_remote_device_revoke(match.group(1))
+
+
+def post_remote_identity_reset(self, path, match):
+    self.handle_remote_identity_reset()
+
+
+def post_remote_reconnect(self, path, match):
+    self.handle_remote_reconnect()
+
+
 def route(handler, routes, path):
     """Run the first route whose test accepts `path`, as the old if/elif chain did; 404 when none does.
 
@@ -623,6 +683,11 @@ GET_ROUTES = [
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), get_questions),
     (lambda path: FILE_PREVIEW_PATH_RE.fullmatch(path), get_file_preview),
     (lambda path: FILE_RAW_PATH_RE.fullmatch(path), get_file_raw),
+    (lambda path: path == '/api/remote/status', get_remote_status),
+    (lambda path: path == '/api/remote/settings', get_remote_settings),
+    (lambda path: path == '/api/remote/pairing', get_remote_pairing),
+    (lambda path: path == '/api/remote/pairing/requests', get_remote_pairing_requests),
+    (lambda path: path == '/api/remote/devices', get_remote_devices),
     (lambda path: path == '/auth/bootstrap', get_auth_bootstrap),
 ]
 
@@ -648,10 +713,19 @@ POST_ROUTES = [
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
+    (lambda path: path == '/api/remote/pairing', post_remote_pairing),
+    (lambda path: path == '/api/remote/pairing/cancel', post_remote_pairing_cancel),
+    (lambda path: REMOTE_PAIRING_CONFIRM_RE.fullmatch(path), post_remote_pairing_confirm),
+    (lambda path: REMOTE_PAIRING_REJECT_RE.fullmatch(path), post_remote_pairing_reject),
+    (lambda path: REMOTE_DEVICE_RENAME_RE.fullmatch(path), post_remote_device_rename),
+    (lambda path: REMOTE_DEVICE_REVOKE_RE.fullmatch(path), post_remote_device_revoke),
+    (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
+    (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
     (lambda path: path == '/internal/auth/bootstrap-ticket', post_auth_bootstrap_ticket),
 ]
 
 
 PUT_ROUTES = [
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
+    (lambda path: path == '/api/remote/settings', put_remote_settings),
 ]
