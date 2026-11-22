@@ -82,7 +82,15 @@ RUNTIME = None
 
 
 def get_page(self, path, match):
-    self.send_bytes(200, PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+    self.send_bytes(
+        200,
+        PAGE.encode('utf-8'),
+        'text/html; charset=utf-8',
+        extra_headers={
+            'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'no-referrer',
+        },
+    )
 
 
 def get_vendor_script(self, path, match):

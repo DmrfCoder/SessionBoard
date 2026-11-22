@@ -44,6 +44,7 @@ import antigravity_statusline  # noqa: E402
 import claude_statusline  # noqa: E402
 import confirmation_gate  # noqa: E402
 import file_preview  # noqa: E402
+import folder_picker  # noqa: E402
 import session_hosts  # noqa: E402
 from tatai import paths  # noqa: E402
 from tatai.core import board as core_board  # noqa: E402
@@ -905,6 +906,251 @@ class Surface4InjectionXssAndSecretStorageTests(unittest.TestCase):
             (sym_rs / remote_settings.SETTINGS_FILE).symlink_to(decoy)
             with self.assertRaises(StorageError):
                 remote_settings.load_remote_settings(data_dir=sym_rs)
+
+
+class CrossBoundaryHardeningAndAdminAuditTests(_BoardServerMixin, unittest.TestCase):
+    """Regression coverage for SEC-01 through SEC-08 and /api/admin/* security boundaries."""
+
+    def test_sec01_sec02_sec03_sec06_and_admin_boundaries(self):
+        self.start_isolated_board(enforce_auth=True)
+        cookie = self.mint_browser_cookie()
+
+        # SEC-06: local page HTML carries anti-clickjacking & privacy headers
+        st_page, hdrs_page, _ = self.raw_request('GET', '/', headers={'Cookie': cookie})
+        self.assertEqual(st_page, 200)
+        self.assertEqual(hdrs_page.get('x-frame-options'), 'DENY')
+        self.assertEqual(hdrs_page.get('referrer-policy'), 'no-referrer')
+        self.assertEqual(hdrs_page.get('x-content-type-options'), 'nosniff')
+
+        remote_hdrs = {
+            web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.REMOTE_PRINCIPAL_VALUE,
+            web_auth.HEADER_REMOTE_DEVICE_ID: 'C' * 43,
+            web_auth.HEADER_CONNECTOR_TOKEN: self.connector_token,
+            'Content-Type': 'application/json',
+        }
+
+        # SEC-01: Even with allow_remote_settings=True, remote cannot alter remote_cap (self-escalation blocked)
+        self.board.permissions.update(remote_cap=apolicy.ASK, allow_remote_settings=True)
+        for cap_val in (None, apolicy.TURBO, apolicy.AUTO_EDIT):
+            st_cap, _, _ = self.raw_request(
+                'PUT',
+                '/api/permissions',
+                headers=remote_hdrs,
+                body=json.dumps({'remote_cap': cap_val}).encode('utf-8'),
+            )
+            self.assertEqual(st_cap, 403, f'remote must not set remote_cap={cap_val!r}')
+        self.assertEqual(self.board.permissions.remote_cap(), apolicy.ASK)
+
+        # SEC-03: POST /api/antigravity-transport rejected for remote when allow_remote_settings=False
+        self.board.permissions.update(allow_remote_settings=False)
+        st_tr, _, _ = self.raw_request(
+            'POST',
+            '/api/antigravity-transport',
+            headers=remote_hdrs,
+            body=json.dumps({'mode': 'cli'}).encode('utf-8'),
+        )
+        self.assertEqual(st_tr, 403)
+
+        # SEC-02: PUT /api/sessions/<id>/confirmation rejects remote_allow from remote on both Claude & Antigravity
+        claude_native = '77777777-7777-4777-8777-777777777701'
+        claude_sid = session_hosts.register('claude', claude_native, str(self.workspace))
+        with self.board.lock:
+            self.board.sessions[claude_sid] = {
+                'session_id': claude_sid,
+                'provider': 'claude',
+                'native_session_id': claude_native,
+                'cwd': str(self.workspace),
+                'status': 'completed',
+                'observed_by_board': True,
+                'created_at': time.time(),
+                'updated_at': time.time(),
+                'last_activity_at': time.time(),
+            }
+        for target_sid in (self.sid, claude_sid):
+            st_ra, _, _ = self.raw_request(
+                'PUT',
+                f'/api/sessions/{target_sid}/confirmation',
+                headers=remote_hdrs,
+                body=json.dumps({'remote_allow': True}).encode('utf-8'),
+            )
+            self.assertEqual(st_ra, 403, f'remote_allow must be local-only for {target_sid}')
+
+        # /api/admin/* strictly rejects unauthenticated callers, remote devices, and cross-origin CSRF
+        admin_endpoints = (
+            ('GET', '/api/admin/health', None),
+            ('GET', '/api/admin/storage', None),
+            ('GET', '/api/admin/app-prefs', None),
+            ('POST', '/api/admin/hosts/claude/install', b'{}'),
+            ('POST', '/api/admin/storage/prune', b'{"dry_run":true}'),
+            ('POST', '/api/admin/storage/clear', b'{"confirm":"CLEAR"}'),
+            ('PUT', '/api/admin/app-prefs', b'{"onboarding_dismissed":true}'),
+        )
+        for method, path, body in admin_endpoints:
+            st_unauth, _, _ = self.raw_request(method, path, body=body)
+            self.assertIn(st_unauth, (401, 403), (method, path))
+            st_rem, _, _ = self.raw_request(method, path, headers=remote_hdrs, body=body)
+            self.assertEqual(st_rem, 403, f'remote must be 403 on {method} {path}')
+            if method in ('POST', 'PUT'):
+                st_csrf, _, _ = self.raw_request(
+                    method,
+                    path,
+                    headers={'Cookie': cookie, 'Origin': 'https://evil.com', 'Content-Type': 'application/json'},
+                    body=body,
+                )
+                self.assertEqual(st_csrf, 403, f'CSRF must be 403 on {method} {path}')
+
+        # Local admin clear rejects missing/wrong confirmation token
+        local_write_hdrs = {
+            'Cookie': cookie,
+            'Origin': f'http://127.0.0.1:{self.port}',
+            'Content-Type': 'application/json',
+        }
+        st_nocfm, _, _ = self.raw_request(
+            'POST', '/api/admin/storage/clear', headers=local_write_hdrs, body=b'{"confirm":"NO"}',
+        )
+        self.assertEqual(st_nocfm, 400)
+        st_badhost, _, _ = self.raw_request(
+            'POST', '/api/admin/hosts/evilhost/install', headers=local_write_hdrs, body=b'{}',
+        )
+        self.assertIn(st_badhost, (400, 404))
+
+    def test_sec04_keychain_passes_secret_via_stdin_never_argv(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data = Path(tmp.name).resolve()
+        fallback = feishu_settings.FileSecretStore(data)
+        recorded = []
+        tricky_secret = 'sec_"quote"\\slash_9876543210'
+
+        def fake_runner(argv, **kwargs):
+            recorded.append((list(argv), kwargs.get('input')))
+            return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+        store = feishu_settings.KeychainSecretStore(fallback=fallback, runner=fake_runner, platform_name='darwin')
+        self.assertEqual(store.set('cli_test_app_id', tricky_secret), 'keychain')
+        argv, stdin_data = recorded[0]
+        self.assertEqual(argv, ['/usr/bin/security', '-i'])
+        self.assertNotIn(tricky_secret, ' '.join(argv))
+        self.assertIn('add-generic-password', stdin_data)
+        self.assertIn(r'sec_\"quote\"\\slash_9876543210', stdin_data)
+
+        # Even if `security -i` returns exit code 0 with an error on stderr, fall back cleanly to 0600 file
+        def stderr_fail_runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout='', stderr='security: User interaction is not allowed.\n')
+
+        store2 = feishu_settings.KeychainSecretStore(fallback=fallback, runner=stderr_fail_runner, platform_name='darwin')
+        self.assertEqual(store2.set('cli_test_app_id', tricky_secret), 'file')
+        self.assertEqual(stat.S_IMODE(fallback.path.stat().st_mode), 0o600)
+
+    def test_sec05_folder_picker_blocks_dot_and_sensitive_home_dirs(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake_home = Path(tmp.name).resolve()
+        safe_dir = fake_home / 'work' / 'demo'
+        safe_dir.mkdir(parents=True)
+        sensitive_dirs = [
+            fake_home / '.ssh',
+            fake_home / '.gnupg',
+            fake_home / '.aws',
+            fake_home / '.kube',
+            fake_home / '.hidden' / 'nested',
+            fake_home / 'Library' / 'Keychains',
+            fake_home / 'Library' / 'Cookies',
+        ]
+        for sdir in sensitive_dirs:
+            sdir.mkdir(parents=True)
+
+        with patch.object(folder_picker, 'HOME', fake_home):
+            self.assertEqual(folder_picker.inside_home(str(fake_home)), str(fake_home))
+            self.assertEqual(folder_picker.inside_home(str(safe_dir)), str(safe_dir))
+            for sdir in sensitive_dirs:
+                self.assertIsNone(folder_picker.inside_home(str(sdir)), f'must reject {sdir}')
+                with self.assertRaises(ValueError):
+                    folder_picker.list_folders(str(sdir))
+                with self.assertRaises(ValueError):
+                    folder_picker.target_folder(str(sdir))
+
+    def test_sec07_symlink_refusal_and_0600_on_non_relay_stores(self):
+        from tatai.web.handlers import sessions as session_handlers
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data = Path(tmp.name).resolve()
+        decoy = data / 'decoy.txt'
+        decoy.write_text('DO_NOT_OVERWRITE', encoding='utf-8')
+
+        # 1) ApprovalStore refuses symlink on load and persist
+        sym_appr = data / 'sym-approvals.json'
+        sym_appr.symlink_to(decoy)
+        astore = ApprovalStore(sym_appr)
+        self.assertIsNotNone(astore.load_error)
+        astore.open(session_id=SID, turn_id='t-sym', endpoint='codex_cli', channel='codex_app_server',
+                    kind='command', tool='exec_command', title='ls', options=amodel.DECISIONS)
+        self.assertIsNotNone(astore.persist_error)
+        self.assertEqual(decoy.read_text(encoding='utf-8'), 'DO_NOT_OVERWRITE')
+
+        # 2) PermissionSettings refuses symlink on load and write
+        sym_perm = data / 'sym-permissions.json'
+        sym_perm.symlink_to(decoy)
+        pstore = core_permissions.PermissionSettings(sym_perm)
+        self.assertIsNotNone(pstore.load_error)
+        with self.assertRaises(PermissionError):
+            pstore.update(tiers={'codex_cli': apolicy.ASK}, configured=True)
+        self.assertEqual(decoy.read_text(encoding='utf-8'), 'DO_NOT_OVERWRITE')
+
+        # 3) session_hosts.sqlite3 enforces 0600 (including WAL/SHM) and refuses symlinks
+        ok_db = data / 'session-hosts.sqlite3'
+        with patch.object(session_hosts, 'DATA_DIR', data), patch.object(session_hosts, 'DB', ok_db):
+            session_hosts.register('codex', SID, str(data))
+            self.assertEqual(stat.S_IMODE(ok_db.stat().st_mode), 0o600)
+            for suffix in ('-wal', '-shm'):
+                sidecar = Path(str(ok_db) + suffix)
+                if sidecar.exists():
+                    self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
+
+        sym_db = data / 'sym-session-hosts.sqlite3'
+        sym_db.symlink_to(decoy)
+        with patch.object(session_hosts, 'DATA_DIR', data), patch.object(session_hosts, 'DB', sym_db):
+            with self.assertRaises(PermissionError):
+                session_hosts.database()
+
+        # 4) pinned-sessions.json enforces 0600 and refuses symlink target
+        class _MiniBoard:
+            lock = threading.RLock()
+            sessions = {SID: {'session_id': SID}}
+            events = None
+
+        b_ok = _MiniBoard()
+        with patch.object(paths, 'DATA_DIR', data):
+            ok_pin, _ = session_handlers.set_pinned_session(b_ok, SID, True)
+            self.assertTrue(ok_pin)
+            self.assertEqual(stat.S_IMODE((data / 'pinned-sessions.json').stat().st_mode), 0o600)
+
+        sym_dir = data / 'sym_pin'
+        sym_dir.mkdir(mode=0o700)
+        (sym_dir / 'pinned-sessions.json').symlink_to(decoy)
+        b_sym = _MiniBoard()
+        with patch.object(paths, 'DATA_DIR', sym_dir):
+            self.assertEqual(session_handlers.load_pinned_sessions(b_sym), {})
+            with self.assertRaises(PermissionError):
+                session_handlers.set_pinned_session(b_sym, SID, True)
+        self.assertEqual(decoy.read_text(encoding='utf-8'), 'DO_NOT_OVERWRITE')
+
+    def test_sec08_feishu_cards_strip_bidi_and_ansi_sequences(self):
+        poison = 'report\u202etxt.sh \u2066hidden\u2069 \x1b]0;spoof\x07\x1b[31mred\x1b[0m'
+        clipped = feishu_cards.clip(poison, 200)
+        self.assertNotIn('\u202e', clipped)
+        self.assertNotIn('\u2066', clipped)
+        self.assertNotIn('\u2069', clipped)
+        self.assertNotIn('\x1b', clipped)
+        self.assertNotIn('spoof', clipped)
+        self.assertIn('red', clipped)
+
+        comp = feishu_cards.completion_card({'title': poison, 'summary': poison, 'endpoint': 'codex_cli'})
+        raw_comp = json.dumps(comp, ensure_ascii=False)
+        self.assertNotIn('\\u202e', raw_comp)
+        self.assertNotIn('\\u001b', raw_comp)
+        self.assertNotIn('spoof', raw_comp)
 
 
 if __name__ == '__main__':

@@ -14,9 +14,12 @@ every change. Only metadata is written; ``detail`` (diffs, raw input),
 500, newest first); pending tickets are always kept.
 """
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
+import secrets
+import stat
 import threading
 import time
 
@@ -414,20 +417,47 @@ class ApprovalStore:
 
     # -- persistence ----------------------------------------------------
     def _load(self):
-        if self.path is None or not self.path.is_file():
+        if self.path is None:
+            return
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        try:
+            fd = os.open(str(self.path), flags)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                self.load_error = 'refusing symlinked approvals store'
+                return
+            self.load_error = str(exc)[:300]
             return
         try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                self.load_error = 'refusing unsafe approvals store file'
+                return
+            if info.st_size > 16 * 1024 * 1024:
+                raise ValueError('approvals store too large')
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                data = json.load(handle)
             records = data.get('tickets') if isinstance(data, dict) else None
             if not isinstance(records, list):
                 raise ValueError('no ticket list')
         except (OSError, ValueError) as exc:
+            if fd >= 0:
+                os.close(fd)
+                fd = -1
             self.load_error = str(exc)[:300]
             try:
-                self.path.replace(self.path.with_name(self.path.name + '.corrupt-%d' % int(time.time())))
+                linfo = os.lstat(str(self.path))
+                if stat.S_ISREG(linfo.st_mode) and not stat.S_ISLNK(linfo.st_mode):
+                    self.path.replace(self.path.with_name(self.path.name + '.corrupt-%d' % int(time.time())))
             except OSError:
                 pass
             return
+        finally:
+            if fd >= 0:
+                os.close(fd)
         for record in records:
             ticket = self._ticket_from_meta(record)
             if ticket is not None:
@@ -476,12 +506,36 @@ class ApprovalStore:
                                  ensure_ascii=False, indent=1)
             try:
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                tmp = self.path.with_name('.%s.%d.tmp' % (self.path.name, os.getpid()))
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                try:
+                    existing = os.lstat(str(self.path))
+                    if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+                        raise PermissionError('refusing unsafe approvals store target')
+                except FileNotFoundError:
+                    pass
+                tmp = self.path.with_name('.%s.%d.%s.tmp' % (self.path.name, os.getpid(), secrets.token_hex(6)))
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, 'O_NOFOLLOW', 0)
+                    | getattr(os, 'O_CLOEXEC', 0)
+                )
+                fd = os.open(str(tmp), flags, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                        fd = -1
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except BaseException:
+                    if fd >= 0:
+                        os.close(fd)
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
                 os.replace(str(tmp), str(self.path))
                 self.persist_error = None
             except OSError as exc:

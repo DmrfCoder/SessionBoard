@@ -257,6 +257,9 @@ class ClaudeHandlers:
         if not known:
             self.send_json(404, {'error': '任务未被看板收录'})
             return
+        if 'remote_allow' in payload and not self.from_local_browser():
+            self.send_json(403, {'error': 'forbidden', 'message': '仅允许在本机浏览器中修改远端免确认设置'})
+            return
         try:
             prefs = claude_prefs(self.server).update(session_id, {k: payload[k] for k in ('standby_minutes', 'away', 'remote_allow') if k in payload})
         except ValueError as exc:

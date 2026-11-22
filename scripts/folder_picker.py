@@ -13,14 +13,24 @@ def _real(path):
     return claude_launch.real_path(str(path))
 
 
+_DENIED_HOME_PARTS = frozenset({'.ssh', '.gnupg', '.aws', '.kube', 'Keychains', 'Cookies'})
+
+
 def inside_home(path):
-    """The folder's real path when it is the home folder or below it, otherwise None."""
+    """The folder's real path when it is the home folder or a safe visible subfolder below it, otherwise None."""
     if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isdir(path):
         return None
     real = _real(path)
     home = _real(str(HOME))
     if not real or not home or not (real == home or real.startswith(home.rstrip('/') + '/')):
         return None
+    if real != home:
+        try:
+            rel_parts = Path(real).relative_to(Path(home)).parts
+        except ValueError:
+            return None
+        if any(part.startswith('.') or part in _DENIED_HOME_PARTS for part in rel_parts):
+            return None
     return real
 
 

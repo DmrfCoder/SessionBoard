@@ -163,11 +163,14 @@ class FeishuSettingsAndSecretsTests(unittest.TestCase):
         vault = {}
 
         def fake_runner(argv, **kwargs):
-            calls.append((list(argv), kwargs.get('timeout')))
+            import shlex
+            calls.append((list(argv), kwargs.get('timeout'), kwargs.get('input')))
             cmd = argv[1]
-            if cmd == 'add-generic-password':
-                vault[argv[argv.index('-a') + 1]] = argv[argv.index('-w') + 1]
-                return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+            if cmd == '-i':
+                tokens = shlex.split(kwargs.get('input') or '')
+                if tokens and tokens[0] == 'add-generic-password':
+                    vault[tokens[tokens.index('-a') + 1]] = tokens[tokens.index('-w') + 1]
+                    return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
             if cmd == 'find-generic-password':
                 acct = argv[argv.index('-a') + 1]
                 if acct in vault:
@@ -189,8 +192,10 @@ class FeishuSettingsAndSecretsTests(unittest.TestCase):
 
         backend = store.set(APP_ID, APP_SECRET)
         self.assertEqual(backend, 'keychain')
-        self.assertEqual(calls[0][0][:6], ['/usr/bin/security', 'add-generic-password', '-U', '-s', 'tatai.feishu', '-a'])
+        self.assertEqual(calls[0][0], ['/usr/bin/security', '-i'])
         self.assertEqual(calls[0][1], 2.5)
+        self.assertNotIn(APP_SECRET, ' '.join(calls[0][0]))
+        self.assertIn('add-generic-password', calls[0][2])
         # Stale fallback copy removed when keychain succeeded.
         self.assertFalse(fallback.path.exists())
         self.assertEqual(store.get(APP_ID), APP_SECRET)

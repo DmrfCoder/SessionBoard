@@ -15,11 +15,13 @@ Smooth transition rule:
 - Once configured via ``PUT /api/permissions``, every endpoint's tier is validated
   against that endpoint's ``capabilities()['permission_tiers']``.
 """
+import errno
 from http.server import HTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import threading
 
 from tatai import paths
@@ -92,6 +94,12 @@ def _atomic_write_json(path, payload):
     """Atomically write JSON to ``path`` with 0600 permissions (no symlink following)."""
     target = Path(path)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        existing = os.lstat(str(target))
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+            raise PermissionError(f'refusing unsafe permissions file target: {target}')
+    except FileNotFoundError:
+        pass
     temporary = target.with_name(f'.{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
     flags = (
         os.O_WRONLY
@@ -184,15 +192,37 @@ class PermissionSettings:
         return _allowed_tiers(endpoint, registry=self._registry, board=self._board, data_dir=self._data_dir())
 
     def _load(self):
-        if self.path is None or not self.path.is_file():
+        if self.path is None:
+            return
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        try:
+            fd = os.open(str(self.path), flags)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                self.load_error = 'refusing symlinked permissions file'
+                return
+            self.load_error = str(exc)[:300]
             return
         try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                self.load_error = 'refusing unsafe permissions file'
+                return
+            if info.st_size > 1024 * 1024:
+                raise ValueError('permissions file too large')
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                data = json.load(handle)
             if not isinstance(data, dict):
                 raise ValueError('permissions root must be an object')
         except (OSError, ValueError) as exc:
             self.load_error = str(exc)[:300]
             return
+        finally:
+            if fd >= 0:
+                os.close(fd)
         configured = bool(data.get('configured', False))
         raw_tiers = data.get('tiers') if isinstance(data.get('tiers'), dict) else {}
         tiers = _default_runtime_tiers(registry=self._registry, board=self._board, data_dir=self._data_dir())
