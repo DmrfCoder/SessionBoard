@@ -15,9 +15,13 @@ public final class SystemProcessLauncher: ProcessLauncher {
         let log = try Self.appendHandle(command.logFile)
         process.standardOutput = log
         process.standardError = log
+        // The exit is recorded from Foundation's own monitoring queue, so it is
+        // seen whatever mode the main run loop is in.
+        let exit = ExitRecord()
+        process.terminationHandler = { finished in exit.record(finished.terminationStatus) }
         try process.run()
         try? log.close()  // the child holds its own copy
-        return ChildProcess(process)
+        return ChildProcess(process, exit: exit)
     }
 
     public func attach(pid: Int32) -> ManagedProcess? {
@@ -35,14 +39,41 @@ public final class SystemProcessLauncher: ProcessLauncher {
     }
 }
 
+/// Exit status written by the termination handler, read on the main actor.
+final class ExitRecord: @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: Int32?
+
+    func record(_ value: Int32) {
+        lock.lock()
+        status = value
+        lock.unlock()
+    }
+
+    var value: Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        return status
+    }
+}
+
 @MainActor
 final class ChildProcess: ManagedProcess {
+    let pid: Int32
     private let process: Process
-    init(_ process: Process) { self.process = process }
-    var pid: Int32 { process.processIdentifier }
-    var exitStatus: Int32? { process.isRunning ? nil : process.terminationStatus }
+    private let exit: ExitRecord
+
+    init(_ process: Process, exit: ExitRecord) {
+        self.process = process
+        self.exit = exit
+        pid = process.processIdentifier
+    }
+
+    var exitStatus: Int32? { exit.value }
+
     func send(signal: Int32) {
-        if process.isRunning { kill(process.processIdentifier, signal) }
+        // Never signal a PID after its exit was seen: it may belong to someone else by now.
+        if exit.value == nil { kill(pid, signal) }
     }
 }
 

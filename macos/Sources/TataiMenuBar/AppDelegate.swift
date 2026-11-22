@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
     private var lastStatusLine = ""
     private var logFile: FileHandle?
+    private var shuttingDown = false
+    private var readyToTerminate = false
 
     init(configuration: RuntimeConfiguration, options: RuntimeConfiguration.Options,
          environment: [String: String], home: URL) {
@@ -111,21 +113,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduleTick(after: 0)
     }
 
+    /// Quitting stops the service first (design 1.3). AppKit's `.terminateLater`
+    /// runs the run loop in a modal mode in which our main-actor tasks did not
+    /// run, so the first terminate request is cancelled, the service is stopped
+    /// in the normal run loop, and terminate is requested again once it is done.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let supervisor else { return .terminateNow }
-        // The service stops with the app (design 1.3).
+        guard let supervisor, !readyToTerminate else { return .terminateNow }
         supervisor.shutdown()
-        scheduleTick(after: 0)
         if supervisor.isQuiescent { return .terminateNow }
+        guard !shuttingDown else { return .terminateCancel }
+        shuttingDown = true
+        tickGeneration += 1  // retire the regular tick loop; this one drives the stop
         let deadline = Date().addingTimeInterval(Self.quitTimeout)
         Task { @MainActor in
             while !supervisor.isQuiescent && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                await supervisor.tick()
+                self.refreshMenu()
+                if !supervisor.isQuiescent { try? await Task.sleep(nanoseconds: 100_000_000) }
             }
             if !supervisor.isQuiescent { self.log("service did not stop within \(Int(Self.quitTimeout))s") }
-            NSApp.reply(toApplicationShouldTerminate: true)
+            self.readyToTerminate = true
+            NSApp.terminate(nil)
         }
-        return .terminateLater
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
