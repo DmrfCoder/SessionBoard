@@ -1,0 +1,13 @@
+# Development dependencies, pinned. Install into the repository-local virtualenv:
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+# All versions support Python 3.9 (the system python3 on macOS).
+# The local service itself stays standard-library only; these are allowed for the relay
+# feature (decisions.md D5) and are imported lazily.
+
+cryptography==50.0.2
+websockets==15.0.1        # reserved for the relay connector (later task); unused so far
+
+# Transitive dependencies of cryptography, pinned for reproducibility.
+cffi==2.0.0
+pycparser==2.23
+typing_extensions==4.16.0

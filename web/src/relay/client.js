@@ -1,0 +1,386 @@
+// Device-side driver for one client link to the relay: pairing, handshake, and HTTP-like requests over the
+// encrypted session. Network-agnostic: the caller supplies `link` ({ send(bytes), close(code) }) and feeds
+// every incoming WebSocket message to `receive(bytes)`; `linkClosed(code)` reports a closed socket.
+
+import { EnvelopeType, ErrorCode, InnerType, SUPPORTED_VERSIONS } from './constants.js';
+import { b64urlDecode, b64urlEncode, concat, toBytes } from './bytes.js';
+import { generateIdentity, identityFromKeys, systemRandomness } from './crypto.js';
+import { encodeClientData, encodeClientOpen, encodePing, parseEnvelope } from './envelope.js';
+import { RelayProtocolError } from './errors.js';
+import { DeviceHandshake } from './handshake.js';
+import { parseAlert, peekType } from './messages.js';
+import { DevicePairing, parsePairingLink } from './pairing.js';
+import { deviceIdFor } from './schedule.js';
+import { SecureSession } from './session.js';
+
+const encoder = new TextEncoder();
+
+async function bodyBytes(body) {
+  if (body === null || body === undefined) return null;
+  if (typeof body === 'string') return encoder.encode(body);
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
+  return toBytes(body);
+}
+
+function headerList(headers) {
+  const entries = headers instanceof Map || Array.isArray(headers) ? [...headers] : Object.entries(headers ?? {});
+  return entries.map(([name, value]) => [String(name).toLowerCase(), String(value)]);
+}
+
+function closedError(code, authenticated) {
+  const err = new RelayProtocolError(code, authenticated ? 'closed by the computer' : 'connection closed');
+  err.authenticated = authenticated;
+  return err;
+}
+
+class ResponseStream {
+  #controls; #chunks = []; #done = false; #error = null; #wake = null; #resolve; #reject;
+
+  constructor(controls) {
+    this.#controls = controls;
+    this.response = new Promise((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    this.response.catch(() => {});
+  }
+
+  #notify() {
+    const wake = this.#wake;
+    this.#wake = null;
+    wake?.();
+  }
+
+  onResponse(event) {
+    if (event.endStream) this.#done = true;
+    this.#resolve(new RelayResponse(this, event));
+  }
+
+  onData(event) {
+    if (event.data.length) this.#chunks.push(event.data);
+    if (event.endStream) this.#done = true;
+    this.#notify();
+  }
+
+  fail(err) {
+    if (this.#done && !this.#chunks.length) return;
+    this.#error = err;
+    this.#reject(err);
+    this.#notify();
+  }
+
+  async read() {
+    for (;;) {
+      if (this.#chunks.length) {
+        const chunk = this.#chunks.shift();
+        this.#controls.ack(chunk.length);
+        return { value: chunk, done: false };
+      }
+      if (this.#done) return { value: undefined, done: true };
+      if (this.#error) throw this.#error;
+      await new Promise((resolve) => { this.#wake = resolve; });
+    }
+  }
+
+  cancel() {
+    if (this.#done) return;
+    this.#done = true;
+    this.#chunks = [];
+    this.#controls.cancel();
+    this.#notify();
+  }
+}
+
+export class RelayResponse {
+  #stream;
+
+  constructor(stream, event) {
+    this.#stream = stream;
+    this.status = event.status;
+    this.ok = event.status >= 200 && event.status < 300;
+    this.headers = new Map(event.headers);
+  }
+
+  // Async iterator over body chunks; reading returns flow-control credit, so slow readers apply backpressure.
+  get body() {
+    const stream = this.#stream;
+    return {
+      [Symbol.asyncIterator]() {
+        return { next: () => stream.read(), return: async () => { stream.cancel(); return { value: undefined, done: true }; } };
+      },
+    };
+  }
+
+  async arrayBuffer() {
+    const chunks = [];
+    for await (const chunk of this.body) chunks.push(chunk);
+    return concat(...chunks).buffer;
+  }
+
+  async text() {
+    return new TextDecoder().decode(await this.arrayBuffer());
+  }
+
+  async json() {
+    return JSON.parse(await this.text());
+  }
+
+  cancel() {
+    this.#stream.cancel();
+  }
+}
+
+export class RelayClient {
+  #link; #store; #randomness; #versions; #clock;
+  #chain = Promise.resolve(); #out = Promise.resolve();
+  #inbox = []; #waiters = []; #opened = null; #accept = null;
+  #session = null; #streams = new Map(); #linkClosed = false;
+
+  constructor({ link, store, randomness = systemRandomness, versions = SUPPORTED_VERSIONS, clock = () => Date.now() / 1000 }) {
+    this.#link = link;
+    this.#store = store;
+    this.#randomness = randomness;
+    this.#versions = versions;
+    this.#clock = clock;
+    this.phase = 'idle';
+    this.closeCode = null;
+    this.onclose = null;
+  }
+
+  // ----- transport side -----------------------------------------------------------------------------------
+
+  receive(bytes) {
+    const data = toBytes(bytes).slice();
+    this.#chain = this.#chain.then(() => this.#process(data)).catch((err) => this.#fatal(err));
+  }
+
+  linkClosed(code = ErrorCode.SHUTDOWN) {
+    this.#chain = this.#chain.then(() => {
+      this.#linkClosed = true;
+      this.#terminate(code, false);
+    });
+  }
+
+  #send(bytes) {
+    if (!this.#linkClosed) this.#link.send(bytes);
+  }
+
+  async #process(bytes) {
+    if (this.phase === 'closed') return;
+    const envelope = parseEnvelope(bytes);
+    switch (envelope.type) {
+      case EnvelopeType.CLIENT_OPENED:
+        this.#opened?.resolve();
+        this.#opened = null;
+        return;
+      case EnvelopeType.ERROR:
+        this.#terminate(envelope.code, false);
+        return;
+      case EnvelopeType.PING:
+        this.#send(encodePing(EnvelopeType.PONG, envelope.payload));
+        return;
+      case EnvelopeType.PONG:
+        return;
+      case EnvelopeType.CLIENT_DATA:
+        await this.#onInner(envelope.payload);
+        return;
+      default:
+        throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected envelope');
+    }
+  }
+
+  async #onInner(payload) {
+    if (this.phase !== 'session') {
+      const waiter = this.#waiters.shift();
+      if (waiter) waiter.resolve(payload);
+      else this.#inbox.push(payload);
+      return;
+    }
+    const [, type] = peekType(payload);
+    if (type === InnerType.ALERT) {
+      this.#terminate(parseAlert(payload), false);
+      return;
+    }
+    const events = await this.#session.receive(payload, this.#clock());
+    await this.#flush();
+    this.#dispatch(events);
+  }
+
+  #fatal(err) {
+    this.#terminate(err instanceof RelayProtocolError ? err.code : ErrorCode.INTERNAL_ERROR, false);
+  }
+
+  #terminate(code, authenticated) {
+    if (this.phase === 'closed') return;
+    this.phase = 'closed';
+    this.closeCode = code;
+    const err = closedError(code, authenticated);
+    for (const waiter of this.#waiters.splice(0)) waiter.reject(err);
+    this.#opened?.reject(err);
+    this.#accept?.reject(err);
+    this.#opened = this.#accept = null;
+    for (const stream of this.#streams.values()) stream.fail(err);
+    this.#streams.clear();
+    if (!this.#linkClosed) {
+      this.#linkClosed = true;
+      try { this.#link.close?.(4000 + code); } catch { /* already closed */ }
+    }
+    this.onclose?.(code, { authenticated });
+  }
+
+  #nextInner() {
+    if (this.#inbox.length) return Promise.resolve(this.#inbox.shift());
+    if (this.phase === 'closed') return Promise.reject(closedError(this.closeCode, false));
+    return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
+  }
+
+  async #expect(kind) {
+    const payload = await this.#nextInner();
+    const [, type] = peekType(payload);
+    if (type === InnerType.ALERT) throw closedError(parseAlert(payload), false);
+    if (type !== kind) throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected message');
+    return payload;
+  }
+
+  #sendInner(payload) {
+    this.#send(encodeClientData(payload));
+  }
+
+  #flush() {
+    const run = this.#out.then(async () => {
+      if (!this.#session) return;
+      for (const record of await this.#session.drain()) this.#send(encodeClientData(record));
+    });
+    this.#out = run.catch(() => {});
+    return run;
+  }
+
+  #dispatch(events) {
+    for (const event of events) {
+      if (event.type === 'accepted') {
+        this.#accept?.resolve({ agentName: event.agentName, maxStreams: event.maxStreams, heartbeat: event.heartbeat, agentTimeMs: event.agentTimeMs });
+        this.#accept = null;
+      } else if (event.type === 'response') {
+        this.#streams.get(event.streamId)?.onResponse(event);
+        if (event.endStream) this.#streams.delete(event.streamId);
+      } else if (event.type === 'data') {
+        const stream = this.#streams.get(event.streamId);
+        stream?.onData(event);
+        if (event.endStream) this.#streams.delete(event.streamId);
+      } else if (event.type === 'cancelled') {
+        this.#streams.get(event.streamId)?.fail(closedError(event.code, true));
+        this.#streams.delete(event.streamId);
+      } else if (event.type === 'closed') {
+        this.#terminate(event.code, event.byPeer);
+      }
+    }
+  }
+
+  async #guard(action) {
+    try {
+      return await action();
+    } catch (err) {
+      this.#fatal(err);
+      throw err;
+    }
+  }
+
+  // ----- public API ---------------------------------------------------------------------------------------
+
+  async open(agentId) {
+    if (this.phase !== 'idle') throw new TypeError('link already opened');
+    this.phase = 'opening';
+    const id = typeof agentId === 'string' ? b64urlDecode(agentId, 32) : toBytes(agentId);
+    const opened = new Promise((resolve, reject) => { this.#opened = { resolve, reject }; });
+    this.#send(encodeClientOpen(id));
+    await opened;
+    this.phase = 'open';
+  }
+
+  // Pair from the QR link; stores and returns the pairing record. The link may then go on to connect().
+  async pair(linkText, deviceName) {
+    const link = parsePairingLink(linkText);
+    if (this.phase === 'idle') await this.open(link.agentId);
+    if (this.phase !== 'open') throw new TypeError('link not ready for pairing');
+    this.phase = 'pairing';
+    return this.#guard(async () => {
+      const identity = await generateIdentity();
+      const flow = new DevicePairing(link, identity, deviceName, this.#randomness, this.#versions);
+      this.#sendInner(await flow.start());
+      this.#sendInner(await flow.receiveReply(await this.#expect(InnerType.PAIR_REPLY)));
+      const result = await flow.receiveDone(await this.#expect(InnerType.PAIR_DONE));
+      if (result.status !== ErrorCode.OK) throw closedError(result.status, true);
+      const record = {
+        agentId: b64urlEncode(link.agentId), agentPublic: result.agentPublic, agentName: result.agentName,
+        deviceId: b64urlEncode(await deviceIdFor(identity.publicRaw)), devicePublic: identity.publicRaw,
+        devicePrivateKey: identity.privateKey, pairedAt: Date.now(),
+      };
+      await this.#store.put(record);
+      this.phase = 'open';
+      return record;
+    });
+  }
+
+  // Handshake with a paired computer; resolves with the agent's ACCEPT parameters.
+  async connect(agentId) {
+    const id = typeof agentId === 'string' ? agentId : b64urlEncode(agentId);
+    const record = await this.#store.get(id);
+    if (!record) throw new TypeError('this browser is not paired with that computer');
+    if (this.phase === 'idle') await this.open(id);
+    if (this.phase !== 'open') throw new TypeError('link not ready for a handshake');
+    this.phase = 'handshaking';
+    return this.#guard(async () => {
+      const identity = identityFromKeys(record.devicePrivateKey, record.devicePublic);
+      const flow = await DeviceHandshake.create(b64urlDecode(id, 32), record.agentPublic, identity, this.#randomness, this.#versions);
+      this.#sendInner(await flow.start());
+      this.#sendInner(await flow.receiveReply(await this.#expect(InnerType.HELLO_REPLY)));
+      this.#session = await SecureSession.create('device', flow.result.keys, flow.result.version, this.#clock());
+      const accepted = new Promise((resolve, reject) => { this.#accept = { resolve, reject }; });
+      // Switch to session mode in arrival order: anything buffered meanwhile goes through the session first.
+      this.#chain = this.#chain.then(async () => {
+        if (this.phase === 'closed') return;
+        this.phase = 'session';
+        for (const payload of this.#inbox.splice(0)) await this.#onInner(payload);
+      }).catch((err) => this.#fatal(err));
+      return accepted;
+    });
+  }
+
+  // fetch-like request. `body` may be a string, bytes or a Blob (at most 8 MiB). Resolves at the response head.
+  async request({ method = 'GET', path, headers = [], body = null } = {}) {
+    if (this.phase !== 'session' || !this.#session?.isOpen) throw new TypeError('not connected');
+    const bytes = await bodyBytes(body);
+    const streamId = this.#session.openRequest(method, path, headerList(headers), bytes ? bytes.length : 0);
+    const stream = new ResponseStream({
+      ack: (size) => {
+        try { this.#session.ack(streamId, size); } catch { return; }
+        this.#flush().catch(() => {});
+      },
+      cancel: () => {
+        this.#session.cancel(streamId);
+        this.#streams.delete(streamId);
+        this.#flush().catch(() => {});
+      },
+    });
+    this.#streams.set(streamId, stream);
+    if (bytes?.length) this.#session.sendData(streamId, bytes);
+    await this.#flush();
+    return stream.response;
+  }
+
+  // Drive heartbeats and idle timeouts; call about once a second.
+  async tick(now = this.#clock()) {
+    if (this.phase !== 'session') return;
+    const events = this.#session.tick(now);
+    await this.#flush();
+    this.#dispatch(events);
+  }
+
+  async close(code = ErrorCode.SHUTDOWN) {
+    if (this.#session?.isOpen) {
+      this.#session.close(code);
+      await this.#flush();
+    }
+    this.#terminate(code, false);
+  }
+}

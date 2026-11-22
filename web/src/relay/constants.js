@@ -1,0 +1,96 @@
+// Relay protocol v1 constants. The normative source is docs/design/relay-protocol.md;
+// tatai/remote/constants.py mirrors every value here, keep the two in sync.
+
+const ascii = (text) => new TextEncoder().encode(text);
+
+export const PROTOCOL_VERSION = 1;
+export const SUPPORTED_VERSIONS = Object.freeze([1]);
+export const ENVELOPE_VERSION = 1;
+export const HELLO_FRAMING = 1;
+export const LINK_VERSION = 1;
+
+export const LABEL_PREFIX = ascii('tatai-relay-v1 ');
+export const HKDF_SALT = ascii('tatai-relay-v1');
+export const AGENT_ID_LABEL = ascii('tatai-relay-v1 agent-id');
+export const DEVICE_ID_LABEL = ascii('tatai-relay-v1 device-id');
+export const PAIRING_ID_LABEL = ascii('tatai-relay-v1 pairing-id');
+export const PAIRING_CONTEXT = ascii('tatai-relay-v1 pairing');
+export const HANDSHAKE_CONTEXT = ascii('tatai-relay-v1 handshake');
+export const RELAY_AUTH_LABEL = ascii('tatai-relay-v1 relay-auth');
+
+export const PUBLIC_KEY_SIZE = 65;
+export const SIGNATURE_SIZE = 64;
+export const ID_SIZE = 32;
+export const NONCE_SIZE = 32;
+export const PAIRING_SECRET_SIZE = 16;
+export const PAIRING_ID_SIZE = 16;
+export const KEY_SIZE = 32;
+export const IV_SIZE = 12;
+export const TAG_SIZE = 16;
+export const FINISHED_SIZE = 32;
+export const PING_SIZE = 8;
+export const RECORD_HEADER_SIZE = 10;
+
+export const PAIRING_TTL_SECONDS = 600;
+export const HANDSHAKE_TIMEOUT_SECONDS = 20;
+export const MAX_NAME_BYTES = 96;
+export const MAX_VERSIONS = 8;
+
+export const MAX_ENVELOPE_SIZE = 16512;
+export const MAX_INNER_MESSAGE_SIZE = 16448;
+export const MAX_RECORD_PLAINTEXT = 16384;
+export const MUX_DATA_OVERHEAD = 6;
+export const MAX_DATA_CHUNK = MAX_RECORD_PLAINTEXT - MUX_DATA_OVERHEAD;
+
+export const MAX_RECORDS_PER_DIRECTION = 2 ** 24;
+export const MAX_SESSION_SECONDS = 24 * 3600;
+export const HEARTBEAT_SECONDS = 20;
+export const IDLE_TIMEOUT_SECONDS = 60;
+export const MAX_CONCURRENT_STREAMS = 32;
+export const MAX_STREAM_ID = 0xffffffff;
+export const STREAM_WINDOW = 256 * 1024;
+export const CONNECTION_WINDOW = 1024 * 1024;
+export const MAX_WINDOW = 0x7fffffff;
+export const MAX_PENDING_SEND = 16 * 1024 * 1024;
+
+export const MAX_REQUEST_BODY = 8 * 1024 * 1024;
+export const MAX_RESPONSE_BODY = 32 * 1024 * 1024;
+export const MAX_PATH_BYTES = 2048;
+export const MAX_HEADERS = 8;
+export const MAX_HEADER_NAME = 32;
+export const MAX_HEADER_VALUE = 512;
+export const REQUEST_HEADERS = Object.freeze(['accept', 'content-type', 'last-event-id']);
+export const RESPONSE_HEADERS = Object.freeze(['cache-control', 'content-length', 'content-type', 'retry-after']);
+export const EVENT_STREAM_TYPE = 'text/event-stream';
+
+export const InnerType = Object.freeze({
+  PAIR_HELLO: 0x01, PAIR_REPLY: 0x02, PAIR_AUTH: 0x03, PAIR_DONE: 0x04,
+  HELLO: 0x10, HELLO_REPLY: 0x11, AUTH: 0x12, RECORD: 0x20, ALERT: 0x7f,
+});
+
+export const EnvelopeType = Object.freeze({
+  CHALLENGE: 0x01, AGENT_AUTH: 0x02, AGENT_READY: 0x03,
+  CONN_OPEN: 0x10, CONN_READY: 0x11, CONN_CLOSE: 0x12, CONN_CLOSED: 0x13,
+  DATA: 0x20, PING: 0x30, PONG: 0x31, ERROR: 0x3f,
+  CLIENT_OPEN: 0x40, CLIENT_OPENED: 0x41, CLIENT_DATA: 0x42,
+});
+
+export const MuxType = Object.freeze({
+  ACCEPT: 0x01, CLOSE: 0x02, PING: 0x03, PONG: 0x04, WINDOW: 0x05,
+  REQUEST: 0x10, RESPONSE: 0x11, DATA: 0x12, CANCEL: 0x13,
+});
+
+export const FLAG_END_STREAM = 0x01;
+export const METHODS = Object.freeze({ GET: 1, HEAD: 2, POST: 3, PUT: 4 });
+export const METHOD_NAMES = Object.freeze(Object.fromEntries(Object.entries(METHODS).map(([k, v]) => [v, k])));
+
+export const ErrorCode = Object.freeze({
+  OK: 0, SHUTDOWN: 1, REKEY: 2, REPLACED: 3,
+  PROTOCOL_ERROR: 10, UNSUPPORTED_VERSION: 11, UNEXPECTED_MESSAGE: 12, MESSAGE_TOO_LARGE: 13,
+  DECRYPT_FAILED: 14, REPLAY_OR_REORDER: 15, HANDSHAKE_FAILED: 16, BAD_KEY: 17, FLOW_CONTROL_ERROR: 18,
+  TIMEOUT: 19, PAIRING_INVALID: 30, PAIRING_FAILED: 31, DEVICE_LIMIT: 32, DEVICE_NOT_RECOGNIZED: 33,
+  REVOKED: 34, AGENT_OFFLINE: 40, AGENT_AUTH_FAILED: 41, RATE_LIMITED: 42, TOO_MANY_CLIENTS: 43,
+  QUOTA_EXCEEDED: 44, CANCELLED: 50, REFUSED_STREAM: 51, INTERNAL_ERROR: 53,
+});
+
+export const ERROR_NAMES = Object.freeze(Object.fromEntries(Object.entries(ErrorCode).map(([k, v]) => [v, k.toLowerCase()])));

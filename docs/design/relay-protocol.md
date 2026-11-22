@@ -1,0 +1,909 @@
+# 塔台中继协议 v1（tatai-relay v1）
+
+> 状态：草案，待审查　｜　任务：M3-1　｜　日期：2026-11-21
+>
+> 本文是规范性文档：字段名、字节布局、标签字符串、上限取值都以本文为准。参考实现：`tatai/remote/`（Python，电脑端）与 `web/src/relay/`（浏览器 ES 模块）。共享测试向量：`tests/vectors/relay_v1.json`，两种实现都逐字节复现。
+>
+> 关键词：「必须」「不得」表示强制要求；「应当」表示除非有充分理由，否则照做；「可以」表示可选。
+
+## 目录
+
+1. 目标与非目标
+2. 威胁模型
+3. 角色与标识
+4. 密码学构造
+5. 配对
+6. 会话握手
+7. 记录层
+8. 应用层多路复用
+9. 外层信封与中继职责
+10. 撤销
+11. 远程主体与本机转发规则
+12. 错误码
+13. 版本协商与防降级
+14. 各类上限的取值及理由
+15. 隐私、日志与免费额度
+16. 已知局限
+17. 调研结论
+18. 未决问题
+19. 实现说明
+
+---
+
+## 1. 目标与非目标
+
+**目标**
+
+- 用户在任何网络下用手机浏览器打开中继域名，就能访问自己电脑上的看板；不装 App、不挂代理。
+- **中继看不到内容**：所有接口请求、事件流、图片、上传都在端到端加密通道里传输，中继只看到路由所需的最少元数据（第 9、15 节）。
+- **中继改不了内容**：任何篡改、重放、丢弃、重排都会被两端发现，连接随即失败（只能造成不可用，见第 2 节）。
+- 设备配对一次即长期可用；电脑端可以逐个撤销设备，撤销立即生效。
+- 每次连接都有前向保密：长期密钥将来泄露，也解不开过去录下的流量。
+- 协议核心与网络、线程无关（纯状态机），可以被不同的 I/O 层驱动。
+- 两端实现互通，可由第三方根据本文独立实现。
+
+**非目标（v1 不做）**
+
+- 防止中继拒绝服务、丢弃或拖慢流量（中继只被信任「可用性」，它本来就能断网）。
+- 防流量分析：不填充长度、不掩盖时序；中继能看到每条消息的大小和时间。
+- 防恶意中继下发篡改过的网页（第 16.1 节，已知局限）。
+- 账号体系、多用户、设备间互相通信、电脑之间互联、局域网直连（D6）。
+- 中继对设备做密码学认证（由 agent 在握手里认证设备，见第 9.4 节）。
+- 保护已被攻破的终端：电脑被入侵、手机浏览器被植入恶意扩展，不在保护范围内。
+
+## 2. 威胁模型
+
+### 2.1 信任假设
+
+| 对象 | 信任什么 | 不信任什么 |
+|---|---|---|
+| 中继（含运营方、被入侵的中继、云厂商） | 可用性：大体上会转发消息 | 机密性、完整性、身份声明、时序 |
+| 外层 TLS（WSS） | 防路径上的第三方窃听与篡改；保护元数据 | 不作为内容安全的依据（中继本身是 TLS 端点） |
+| 电脑端（agent）进程与本机数据目录 | 全部 | — |
+| 已配对的浏览器（device） | 是主人自己的设备 | 设备可能丢失、被撤销；受远程上限约束（4.4 节，属于 M2/M3-3） |
+| 浏览器下发的网页代码 | **必须**信任（见 16.1） | — |
+
+### 2.2 对手能力与应对
+
+| # | 对手与能力 | 应对 | 结论 |
+|---|---|---|---|
+| T1 | 中继被动读取所有转发字节 | 配对与握手之后的一切都在 AES-256-GCM 记录里；握手里设备身份（`device_pub`）也加密传输 | 防住 |
+| T2 | 中继篡改任意字节 | 握手消息被签名与转录哈希覆盖；记录有 GCM 认证标签，标签失败即断开（`decrypt_failed`） | 防住（表现为断开） |
+| T3 | 中继重放、丢弃、重排记录 | 每个方向独立的 64 位序号，必须严格等于下一个期望值；不同会话密钥不同，跨会话重放必然解密失败 | 防住（表现为断开） |
+| T4 | 中继冒充电脑（自己生成密钥） | 设备只接受哈希等于二维码里 `agent_id` 的公钥（配对时）或已固定的公钥（之后每次握手），并验证签名 | 防住 |
+| T5 | 中继冒充设备 | agent 只接受注册表里的设备公钥；握手要求设备签名转录并给出 finished MAC | 防住 |
+| T6 | 中继在配对时做中间人 | 配对密钥（128 位）只在二维码片段里，中继看不到；配对会话密钥由 ECDH 结果与配对密钥共同派生，中继算不出 | 防住 |
+| T7 | 中继看到 `pairing_id` 后抢先配对 | `pairing_id` 是配对密钥的单向派生值；没有密钥既读不了回复也完成不了认证；失败 3 次后配对作废 | 防住（最多让本次二维码作废） |
+| T8 | 降级：剥离设备声明的高版本、篡改所选版本 | 版本列表和所选版本都在签名的转录里；设备另外检查「所选 = 双方共同最高」 | 防住 |
+| T9 | 中继把发给 A 中继的挑战转给 agent 签名，冒充 agent 连到 B 中继 | 挑战签名绑定中继主机名（`relay_host`）与 `agent_id` | 防住 |
+| T10 | 二维码被偷拍、被扫码 App 上传（配对密钥泄露） | 10 分钟有效、单次使用；新建二维码即作废旧的；电脑端立即显示新设备并可撤销 | **部分**：有效期内抢先扫码的人能配对成功。见 18 节「配对确认」 |
+| T11 | 电脑端长期密钥日后泄露 | 会话密钥只来自临时 ECDH，用完即弃 | 过去的会话不受影响；泄露后攻击者可冒充电脑，需重置身份并让设备重新配对 |
+| T12 | 手机丢失 / 浏览器数据被拷走 | 设备私钥为 WebCrypto 不可导出密钥，脚本读不出私钥字节；电脑端撤销设备 | 部分：拿到已解锁浏览器的人在撤销前可以使用 |
+| T13 | 被撤销的设备 | 撤销即删记录并断开现有会话；之后握手得到经过认证的拒绝（`device_not_recognized`） | 防住 |
+| T14 | 恶意或被入侵的网页代码（来自中继域名） | 前端开源、可复现构建并公布哈希、支持自建中继（16.1） | **不设防** |
+| T15 | 同源下的其他页面或 XSS | 网页外壳必须独占一个源，严格 CSP，不加载第三方脚本（16.2） | 依赖部署约束 |
+| T16 | 中继或第三方让 agent 做大量 ECDH/签名（DoS） | 中继限流（9.4）；agent 侧每阶段 20 秒超时、配对并发上限 | 缓解，不保证 |
+| T17 | 流量分析（大小、时序、连接时间） | — | **不设防**（非目标） |
+| T18 | 伪造的明文 ALERT | 设备只把未认证的 ALERT 当作「连接失败」的提示，不据此改变本地状态；撤销等关键结论只来自加密的 CLOSE | 只能造成不可用 |
+| T19 | 本机其他进程调用本机服务 | 不属本协议；由 D8 本机鉴权解决 | 范围外 |
+
+## 3. 角色与标识
+
+### 3.1 角色
+
+- **agent**：电脑端连接器，内嵌在本机后台服务里（M3-3 实现 I/O），向中继建立一条出站 WSS 长连接（agent link），在上面多路复用所有设备的连接。持有长期身份密钥。
+- **device**：一个浏览器（准确说是「一个浏览器存储分区 × 一台电脑」），从中继域名加载网页外壳，每台被配对的电脑各有一把设备密钥。每个页面/标签页与中继建一条 WSS（client link）。
+- **relay**：中继，只做路由、限流和 agent 的签名挑战，看不到内容。
+- **local service**：本机看板服务（现在的 `scripts/server.py`）。agent 把远程请求按第 11 节的规则转给它。
+
+### 3.2 标识
+
+| 名字 | 长度 | 定义 | 谁能看到 |
+|---|---|---|---|
+| `agent_pub` | 65 | agent 长期 ECDSA P-256 公钥，未压缩 SEC1 点 `0x04‖X‖Y` | 中继、设备 |
+| `agent_id` | 32 | `SHA-256("tatai-relay-v1 agent-id" ‖ 0x00 ‖ agent_pub)`；自证明，不需注册 | 中继、设备、二维码 |
+| `device_pub` | 65 | 设备 ECDSA P-256 公钥（每次配对新生成，私钥不可导出） | 仅 agent（加密传输） |
+| `device_id` | 32 | `SHA-256("tatai-relay-v1 device-id" ‖ 0x00 ‖ device_pub)` | 仅 agent 与设备本身 |
+| `pairing_secret` | 16 | 配对密钥，CSPRNG 生成 | 仅二维码片段 |
+| `pairing_id` | 16 | `HKDF(pairing_secret, salt, "tatai-relay-v1 pairing-id", 16)`，见 4.4 | 中继可见，单向 |
+| `conn_id` | u32 | 中继在一条 agent link 上分配给每个客户端连接的编号；单调递增、不复用 | 中继、agent |
+| `stream_id` | u32 | 会话内请求流编号，由设备从 1 开始逐个递增分配 | 仅两端（加密） |
+
+文本中的 `agent_id`（二维码、存储键）用无填充 base64url（43 个字符）。base64url 解码**必须**拒绝非规范写法（多余位非零、带填充、非法字符），保证每个值只有一种拼写。
+
+**设备密钥按电脑分别生成。** 同一浏览器配对两台电脑会得到两个不相关的 `device_id`：电脑之间无法关联同一设备，撤销也互不影响。
+
+## 4. 密码学构造
+
+### 4.1 算法套件 v1（suite 1）
+
+| 用途 | 算法 |
+|---|---|
+| 密钥协商 | ECDH P-256（输出共享点的 32 字节 x 坐标；WebCrypto `deriveBits(ECDH, 256)` 与 Python `exchange(ECDH())` 一致） |
+| 签名 | ECDSA P-256 + SHA-256，签名编码为 64 字节 `r‖s`（IEEE P1363，即 WebCrypto 格式；Python 端与 DER 互转） |
+| 密钥派生 | HKDF-SHA256（RFC 5869） |
+| 认证加密 | AES-256-GCM，96 位 nonce，128 位标签 |
+| 哈希 / MAC | SHA-256 / HMAC-SHA256 |
+
+不使用 X25519 / Ed25519 / ChaCha20-Poly1305：WebCrypto 直到近几年才支持 X25519（Chrome 133、Safari 17）和 Ed25519（Chrome 137、Safari 17），ChaCha20-Poly1305 不在 WebCrypto 正式规范里；内核较旧的应用内置浏览器普遍没有（17.2 节）。协议版本号决定套件，v1 只有 suite 1；将来换套件即升版本（第 13 节）。
+
+### 4.2 公钥编码与校验
+
+- 线上所有公钥都是 65 字节未压缩点。实现**必须**先检查长度为 65 且首字节为 `0x04`，再交给密码库解析。理由：两个库都接受 33 字节压缩点（实测），而 Safari 的 WebCrypto 不支持压缩点；统一只收未压缩点，避免同一把密钥有两种编码。
+- 点必须在曲线上。各库的做法（查证与实测结论）：
+  - Python `cryptography` 50.0.2（OpenSSL 4.0.3）：`EllipticCurvePublicKey.from_encoded_point` 对曲线外的点抛 `ValueError("Invalid EC key")`，对压缩点则接受（实测）。Python 端依赖它做点校验。
+  - WebCrypto 规范：ECDSA / ECDH 的 `raw` 导入按 SEC1 2.3.4 转换，规定「解码错误或无穷远点抛 `DataError`」，但 `raw` 分支**没有**像 spki / jwk 分支那样显式要求「不在曲线上则 `DataError`」。
+  - Node v26 WebCrypto：`importKey('raw', …)` 对曲线外的点、全零坐标、单字节 `0x00`（无穷远点）都抛 `DataError`，对压缩点则接受（实测）。
+  - 浏览器：未在真机上实测。
+  - 因此 JS 端不依赖浏览器的导入校验，自己先检查曲线方程 `y² ≡ x³ − 3x + b (mod p)` 且 `x, y < p`（`isOnCurve()`，公钥不是秘密，无需常数时间），再交给 WebCrypto 导入。这是参数校验，不是新的密码原语。
+  - 补充：设备一侧用于 ECDSA 验证的只有 `agent_pub`，它先经过「哈希等于 `agent_id`」的检查；临时 ECDH 密钥只用一次，即使出现无效曲线攻击也拿不到可重复利用的秘密。点校验是纵深防御。
+- P-256 的余因子为 1，校验过的点不会产生小子群问题；共享秘密不会是无穷远点。
+- ECDSA 验证前检查签名长度为 64 字节、`0 < r, s < n`；任何解析失败都视为验证失败，不抛出携带输入的异常。
+
+### 4.3 常量与标签
+
+所有标签都是 ASCII 字节串，任何两个用途不共用标签：
+
+| 名字 | 字节 |
+|---|---|
+| `HKDF_SALT` | `tatai-relay-v1` |
+| `LABEL_PREFIX` | `tatai-relay-v1 `（末尾有一个空格） |
+| `AGENT_ID_LABEL` | `tatai-relay-v1 agent-id` |
+| `DEVICE_ID_LABEL` | `tatai-relay-v1 device-id` |
+| `PAIRING_ID_LABEL` | `tatai-relay-v1 pairing-id` |
+| `PAIRING_CONTEXT` | `tatai-relay-v1 pairing` |
+| `HANDSHAKE_CONTEXT` | `tatai-relay-v1 handshake` |
+| `RELAY_AUTH_LABEL` | `tatai-relay-v1 relay-auth` |
+
+### 4.4 派生函数
+
+```
+KDF(IKM, label, th, L) = HKDF-SHA256(IKM = IKM,
+                                     salt = "tatai-relay-v1",
+                                     info = LABEL_PREFIX ‖ ASCII(label) ‖ 0x00 ‖ th,
+                                     L = L)
+pairing_id = HKDF-SHA256(IKM = pairing_secret, salt = "tatai-relay-v1",
+                         info = "tatai-relay-v1 pairing-id", L = 16)
+```
+
+- 采用「常量 salt + info 里放标签与转录哈希」的形式，相当于 TLS 1.3 的 `Derive-Secret`。每次调用都用 HKDF 完整的 Extract+Expand，因为 WebCrypto 不单独提供 Expand。
+- 一个阶段（`phase` ∈ {`pair`, `hs`}）派生 6 个值：
+
+| 名字 | label | 长度 |
+|---|---|---|
+| `a2d.key` | `<phase> a2d key` | 32 |
+| `a2d.iv` | `<phase> a2d iv` | 12 |
+| `d2a.key` | `<phase> d2a key` | 32 |
+| `d2a.iv` | `<phase> d2a iv` | 12 |
+| `finished_agent` | `<phase> agent finished` | 32 |
+| `finished_device` | `<phase> device finished` | 32 |
+
+- 会话流量密钥（traffic keys）：label 为 `app a2d key`、`app a2d iv`、`app d2a key`、`app d2a iv`。
+- `a2d` 指 agent→device，`d2a` 指 device→agent。两个方向各有独立的密钥与 IV。
+
+### 4.5 转录哈希
+
+转录（transcript）是一串按顺序加入的字节串条目，第一个条目是上下文标签：
+
+```
+digest(entries) = SHA-256( ‖ over entries e:  u32be(len(e)) ‖ e )
+```
+
+每个条目带长度前缀，所以条目之间不会产生拼接歧义。实现可以每次重新计算（转录不超过 1 KB）。
+
+### 4.6 签名与 finished
+
+```
+signature_message(purpose, th) = LABEL_PREFIX ‖ ASCII(purpose) ‖ 0x00 ‖ th
+sig      = ECDSA-P256-SHA256(private_key, signature_message(purpose, th))
+finished = HMAC-SHA256(finished_key, th)
+```
+
+`purpose` 取值：`pair agent-sig`、`pair device-sig`、`hs agent-sig`、`hs device-sig`。finished 的比较**必须**常数时间。
+
+### 4.7 AEAD 与 nonce
+
+```
+nonce(iv, seq) = iv XOR (0x00000000 ‖ u64be(seq))      // 12 字节
+ciphertext     = AES-256-GCM-Encrypt(key, nonce, plaintext, aad) = ct ‖ tag(16)
+```
+
+nonce 不重复的论证：每个 (key, 方向) 只由一方使用；同一把 key 下 `seq` 严格递增且不回绕（第 7 节上限）；配对与握手阶段的 key 只用于固定的一两条消息（seq 0、1）；不同会话的 key 来自不同的临时 ECDH 与随机数，碰撞概率可忽略。
+
+### 4.8 随机数、比较与密钥材料
+
+- 随机数只来自系统 CSPRNG：Python `os.urandom`、浏览器 `crypto.getRandomValues`；临时密钥由 OpenSSL / WebCrypto 生成。测试向量通过可注入的随机源（`FixedRandomness`）实现确定性，生产代码路径里不存在固定随机数。
+- 所有与密钥有关的比较（`agent_id` 对公钥哈希、`pairing_id`、finished、注册表里的公钥）都用常数时间比较（Python `hmac.compare_digest`，JS 逐字节异或累加）。长度不是秘密。
+- 异常信息是固定字符串，不包含密钥、明文、对端数据；对象的 `repr` 不打印密钥。
+- 浏览器端会话密钥以不可导出的 `CryptoKey` 导入后立即清零原始字节；设备长期私钥从生成起就是不可导出的。Python 无法可靠清零 `bytes`，属于已知局限（16.6）。
+- 生产签名是随机化 ECDSA（与 WebCrypto 一致）。测试向量用 RFC 6979 确定性签名生成，以便重新生成时逐字节一致（19.2）。
+
+## 5. 配对
+
+### 5.1 二维码链接
+
+```
+https://<relay-host>/pair#v=1&a=<agent_id, base64url 43 字符>&s=<pairing_secret, base64url 22 字符>
+```
+
+- 参数全部在 URL 片段（`#` 之后），浏览器不会把它发给服务器。生成顺序固定为 `v`、`a`、`s`；解析时可接受任意顺序，**必须**拒绝重复键与缺失键，**应当**忽略未知键（为将来加字段）。
+- `v` 是链接格式版本，v1 为 `1`；未知版本提示「请刷新页面」。
+- 页面拿到参数后**应当**立刻用 `history.replaceState` 抹掉片段，避免它留在历史记录和书签同步里。
+- 设备显示名由设备在配对前确定（默认取「机型 · 浏览器」，可编辑），规则：UTF-8 编码 1–96 字节，不含 C0/C1 控制字符，不含孤立代理项。
+
+agent 侧的配对记录（`PairingOffer`）：`pairing_secret`、`pairing_id`、创建时间、`expires_at = created_at + 600 s`、是否已用、失败次数、进行中的尝试数。规则：
+
+- 同一时间只有一个有效记录：新建二维码即作废旧的，屏幕上的二维码就是唯一有效的那个。
+- 有效 = 未使用 且 失败次数 < 3 且 未过期。
+- 同一记录最多 4 个并发进行中的配对尝试。
+- 成功完成一次即作废；过期、取消、失败 3 次也作废。
+- 已配对设备数达到上限（默认 5，可被中继在 `AGENT_READY` 里调低）时拒绝新配对（`device_limit`）。
+
+### 5.2 消息流程
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant D as 浏览器(device)
+    participant R as 中继
+    participant A as 电脑(agent)
+    A->>U: 显示二维码 https://relay/pair#v=1&a=agent_id&s=secret
+    U->>D: 扫码打开（片段不发给服务器）
+    D->>D: 生成不可导出的设备密钥、临时密钥
+    D->>R: CLIENT_OPEN(agent_id)
+    R->>A: CONN_OPEN(conn_id)
+    R->>D: CLIENT_OPENED
+    D->>A: PAIR_HELLO(versions, agent_id, pairing_id, eph_d, nonce_d)
+    Note over A: 查找 pairing_id、检查有效期<br/>shared = ECDH(eph_a, eph_d)<br/>keys = KDF(shared ‖ secret, "pair", th)
+    A->>D: PAIR_REPLY(version, versions, eph_a, nonce_a, Enc{agent_pub, sig_a, fin_a})
+    Note over D: 解密成功 ⇒ 对方知道 secret<br/>检查 H(agent_pub) == 二维码里的 agent_id<br/>验证 sig_a、fin_a
+    D->>A: PAIR_AUTH(Enc{device_pub, name, sig_d, fin_d})
+    Note over A: 解密成功 ⇒ 设备知道 secret<br/>验证 sig_d（持有私钥）、fin_d<br/>作废配对记录，登记设备
+    A->>D: PAIR_DONE(Enc{status, agent_name})
+    Note over D: 保存 {agent_id, agent_pub, agent_name, 设备私钥句柄}
+    D->>A: HELLO …（同一连接上直接进入第 6 节握手）
+```
+
+### 5.3 字节布局
+
+所有整数为大端。`versions` 编码为 `u8 n ‖ n 个 u8`，见第 13 节。
+
+**PAIR_HELLO**（device→agent，无加密；示例长度 149）
+
+| 偏移 | 长度 | 字段 |
+|---|---|---|
+| 0 | 1 | `0x01`（hello 帧格式代号，固定） |
+| 1 | 1 | `0x01` 类型 PAIR_HELLO |
+| 2 | 1+n | `versions`（设备支持的版本，严格降序） |
+| 3+n | 32 | `agent_id`（来自二维码） |
+| … | 16 | `pairing_id` |
+| … | 65 | `eph_d`（设备临时 ECDH 公钥） |
+| … | 32 | `nonce_d` |
+
+**PAIR_REPLY**（agent→device；示例长度 278）
+
+| 字段 | 长度 | 说明 |
+|---|---|---|
+| `version` | 1 | 所选版本（首字节） |
+| 类型 | 1 | `0x02` |
+| `versions` | 1+n | agent 支持的版本 |
+| `eph_a` | 65 | agent 临时公钥 |
+| `nonce_a` | 32 | |
+| `ct` | 177 | `AES-GCM(pair.a2d.key, nonce(pair.a2d.iv, 0), agent_pub(65) ‖ sig_a(64) ‖ fin_a(32), aad = 本消息 ct 之前的全部字节)` |
+
+**PAIR_AUTH**（device→agent）：`version ‖ 0x03 ‖ ct`，其中 `ct = AES-GCM(pair.d2a.key, nonce(pair.d2a.iv, 0), device_pub(65) ‖ u8 L ‖ name(L) ‖ sig_d(64) ‖ fin_d(32), aad = 前 2 字节)`。
+
+**PAIR_DONE**（agent→device）：`version ‖ 0x04 ‖ ct`，其中 `ct = AES-GCM(pair.a2d.key, nonce(pair.a2d.iv, 1), u16 status ‖ u8 L ‖ agent_name(L), aad = 前 2 字节)`。`status = 0` 表示成功，否则为错误码（如 `device_limit`）。
+
+### 5.4 转录与密钥（逐步）
+
+```
+T  = [ PAIRING_CONTEXT ]
+T += PAIR_HELLO（完整字节）
+T += PAIR_REPLY 的前缀（ct 之前）
+th_keys = digest(T)
+shared  = ECDH(eph_priv, peer_eph_pub)                    // 32 字节
+keys    = 4.4 节的 6 个值，IKM = shared ‖ pairing_secret，phase = "pair"，th = th_keys
+T += agent_pub          → th_agent_sig      ;  sig_a = Sign(agent_priv, signature_message("pair agent-sig", th_agent_sig))
+T += sig_a              → th_agent_finished ;  fin_a = HMAC(keys.finished_agent, th_agent_finished)
+T += fin_a
+T += device_pub
+T += name（UTF-8 字节，不含长度前缀）→ th_device_sig ; sig_d = Sign(device_priv, signature_message("pair device-sig", th_device_sig))
+T += sig_d              → th_device_finished ; fin_d = HMAC(keys.finished_device, th_device_finished)
+```
+
+### 5.5 双向认证的依据
+
+- **设备确认拿到的是这台电脑的公钥**：`SHA-256(AGENT_ID_LABEL ‖ 0x00 ‖ agent_pub)` 必须等于二维码里的 `agent_id`（常数时间比较）；`sig_a` 证明对方持有该公钥的私钥；PAIR_REPLY 能用含 `pairing_secret` 的密钥解开，证明对方是展示二维码的那台电脑而不是只拿到 `agent_id` 的中继。
+- **电脑确认对方持有二维码**：PAIR_AUTH 能用含 `pairing_secret` 的密钥解开、`fin_d` 正确；`sig_d` 证明设备持有 `device_pub` 的私钥，`name` 被签名覆盖。
+- 中继能看到 `pairing_id`，但离线穷举 128 位配对密钥不可行。
+
+### 5.6 agent 侧检查顺序
+
+1. 解析 PAIR_HELLO；`pairing_id` 常数时间比较、记录有效、进行中尝试 < 4，否则 ALERT `pairing_invalid`（不区分不存在/过期/已用，前端统一提示「二维码已失效，请在电脑上刷新」）。
+2. 已配对设备数达到上限 → ALERT `device_limit`。
+3. 选版本（无共同版本 → `unsupported_version`），`agent_id` 必须是自己（否则 `pairing_invalid`）。
+4. 收到 PAIR_AUTH：解密、解析公钥、验签、验 finished；任一失败 → ALERT（解密与验证失败为 `pairing_failed`），失败次数 +1。连接无论以何种方式结束（失败、超时、被中继断开），都归还它占用的并发尝试名额。
+5. 再次检查记录仍有效（期间可能过期或被别的尝试用掉）→ 否则 `pairing_invalid`。
+6. 设备数上限复查：达到则发 PAIR_DONE(status=`device_limit`) 后关闭。
+7. 作废记录，登记 `{device_id, device_pub, name, paired_at}`，发 PAIR_DONE(status=0)。连接进入 `paired` 阶段，等待同一连接上的 HELLO。
+
+## 6. 会话握手
+
+每次连接（包括刚配对完的同一连接）都做一次握手。结构是 SIGMA-I / TLS 1.3 双向认证的简化版：临时 ECDH 提供前向保密，双方用长期密钥签名转录，用 finished MAC 证明持有握手密钥；设备身份加密传输（对主动攻击者也保密，因为设备在发出身份之前已验证过 agent 的签名）。
+
+### 6.1 消息流程
+
+```mermaid
+sequenceDiagram
+    participant D as 浏览器(device)
+    participant R as 中继
+    participant A as 电脑(agent)
+    D->>R: CLIENT_OPEN(agent_id)
+    R->>A: CONN_OPEN(conn_id)
+    R->>D: CLIENT_OPENED
+    D->>A: HELLO(versions, agent_id, eph_d, nonce_d)
+    Note over A: 选版本；shared = ECDH；hs keys = KDF(shared, "hs", th)
+    A->>D: HELLO_REPLY(version, versions, eph_a, nonce_a, Enc_hs{sig_a, fin_a})
+    Note over D: 用已固定的 agent_pub 验 sig_a、fin_a；检查无降级
+    D->>A: AUTH(Enc_hs{device_pub, sig_d, fin_d})
+    Note over A: 验 sig_d、fin_d；traffic keys = KDF(shared, "app", th_final)<br/>查注册表：device_id 已知且公钥一致？
+    alt 设备已登记
+        A->>D: RECORD#0 ACCEPT(max_streams, heartbeat, agent_time, agent_name)
+        A->>R: CONN_READY(conn_id)
+        D->>A: RECORD#0 REQUEST …（之后多路复用）
+    else 未知或已撤销
+        A->>D: RECORD#0 CLOSE(device_not_recognized)（经过认证的拒绝）
+        A->>R: CONN_CLOSE(conn_id, device_not_recognized)
+    end
+```
+
+### 6.2 字节布局
+
+**HELLO**（device→agent；示例长度 133）：`0x01 ‖ 0x10 ‖ versions ‖ agent_id(32) ‖ eph_d(65) ‖ nonce_d(32)`。
+
+**HELLO_REPLY**（agent→device；示例长度 213）：`version ‖ 0x11 ‖ versions ‖ eph_a(65) ‖ nonce_a(32) ‖ ct(112)`，其中 `ct = AES-GCM(hs.a2d.key, nonce(hs.a2d.iv, 0), sig_a(64) ‖ fin_a(32), aad = ct 之前的全部字节)`。
+
+**AUTH**（device→agent；长度 179）：`version ‖ 0x12 ‖ ct(177)`，其中 `ct = AES-GCM(hs.d2a.key, nonce(hs.d2a.iv, 0), device_pub(65) ‖ sig_d(64) ‖ fin_d(32), aad = 前 2 字节)`。
+
+### 6.3 转录与密钥（逐步）
+
+```
+T  = [ HANDSHAKE_CONTEXT ]
+T += HELLO（完整字节）
+T += HELLO_REPLY 前缀（ct 之前）
+th_keys = digest(T)
+shared  = ECDH(...)
+hs keys = 4.4 节的 6 个值，IKM = shared，phase = "hs"，th = th_keys
+T += agent_pub        → th_agent_sig       ; sig_a = Sign(agent_priv, signature_message("hs agent-sig", ·))
+T += sig_a            → th_agent_finished  ; fin_a = HMAC(hs.finished_agent, ·)
+T += fin_a
+T += device_pub       → th_device_sig      ; sig_d = Sign(device_priv, signature_message("hs device-sig", ·))
+T += sig_d            → th_device_finished ; fin_d = HMAC(hs.finished_device, ·)
+T += fin_d            → th_final
+traffic keys = KDF(shared, "app a2d key"/"app a2d iv"/"app d2a key"/"app d2a iv", th_final)
+```
+
+转录绑定了：协议上下文、双方声明与选定的版本、`agent_id`（在 HELLO 里）、`agent_pub`、`device_pub`（因而 `device_id`）、双方临时公钥与随机数、双方签名与 finished。任何一方看到的任何字节不同，后续的解密、验签或 finished 必然失败（「握手转录不一致」统一报 `handshake_failed`）。
+
+### 6.4 显式密钥确认
+
+- `fin_a` 证明 agent 推出了与设备相同的握手密钥；`fin_d` 反之。
+- agent 发出的第一条记录（seq 0）必须是 ACCEPT 或 CLOSE，用流量密钥加密，证明 agent 推出了相同的流量密钥；设备在收到 ACCEPT 之前不得发送请求。
+- 设备收到的第一条记录若不是 ACCEPT/CLOSE → `unexpected_message`。
+
+### 6.5 检查顺序
+
+设备（收到 HELLO_REPLY）：解析 → 版本检查（第 13 节）→ ECDH（校验点）→ 解密（失败 `handshake_failed`）→ 用**已固定**的 `agent_pub` 验签 → 验 finished → 签名、发 AUTH。
+
+agent（收到 HELLO）：解析 → 选版本（`unsupported_version`）→ `agent_id` 必须是自己（`handshake_failed`）→ ECDH（`bad_key`）。收到 AUTH：解密（`handshake_failed`）→ 解析 `device_pub`（`bad_key`）→ 验签、验 finished（`handshake_failed`）→ 推流量密钥 → 查注册表（未知或公钥不一致：加密 CLOSE `device_not_recognized`）→ 发 ACCEPT 与 CONN_READY，更新设备 `last_seen`。
+
+对未知设备也先验完签名与 finished 再拒绝：拒绝本身是加密且经过认证的，中继无法伪造「设备已被移除」来诱导用户。
+
+## 7. 记录层
+
+### 7.1 格式
+
+**RECORD**（双向）：
+
+| 偏移 | 长度 | 字段 |
+|---|---|---|
+| 0 | 1 | `version`（协商结果） |
+| 1 | 1 | `0x20` |
+| 2 | 8 | `seq`，u64 大端 |
+| 10 | N+16 | `AES-GCM(traffic.<dir>.key, nonce(traffic.<dir>.iv, seq), plaintext(N), aad = 前 10 字节)` |
+
+`plaintext` 是一个多路复用帧（第 8 节），`N ≤ 16384`。
+
+### 7.2 接收规则
+
+1. 长度检查：整条 ≤ 16448，`N ≤ 16384`，否则 `message_too_large`。
+2. 首字节等于会话版本，类型为 `0x20`。
+3. `seq` 必须**等于**本方向下一个期望值（从 0 开始），且小于上限；否则 `replay_or_reorder`。重放、丢失、乱序都落在这里。
+4. 解密失败 → `decrypt_failed`。只有解密成功后期望值才加一。
+
+任何一条违规都是致命错误：本端用自己的发送密钥发出 CLOSE(错误码)，丢弃会话，agent 同时通知中继关闭连接。传输是有序可靠的 WebSocket，正常情况下不会出现乱序，出现即说明被篡改。
+
+### 7.3 每会话上限与换钥
+
+- 每个方向最多 `2^24`（16,777,216）条记录。发送方在即将使用最后一个序号（`2^24 − 1`）时，**必须**改发 CLOSE(`rekey`) 并结束会话；接收方拒绝 `seq ≥ 2^24`。
+- agent 在会话存在满 24 小时后发 CLOSE(`rekey`)。
+- v1 不做会话内换钥；「换钥」就是设备自动重连、重新握手。设备收到 `rekey` 应当立即重连并重开事件流，用户无感。
+- 取值理由：记录明文最大 16 KiB，`2^24` 条 ≈ 2^38 字节、2^34 个 AES 块，GCM 的认证加密安全余量约 2^-60，优于 TLS 1.3 为 AES-GCM 设定的余量（RFC 8446 §5.5）。实际一个会话远远到不了这个数，24 小时上限会先触发。
+
+## 8. 应用层多路复用
+
+### 8.1 帧格式
+
+每条记录的明文是一个帧：`u8 type ‖ u32 stream_id ‖ body`。
+
+| type | 名字 | 方向 | stream_id | body |
+|---|---|---|---|---|
+| `0x01` | ACCEPT | a→d，仅第一条 | 0 | `u16 max_streams ‖ u16 heartbeat_s ‖ u64 agent_time_ms ‖ u8 L ‖ agent_name(L)` |
+| `0x02` | CLOSE | 双向 | 0 | `u16 code` |
+| `0x03` | PING | 双向 | 0 | 8 字节任意值 |
+| `0x04` | PONG | 双向 | 0 | 原样回送 PING 的 8 字节 |
+| `0x05` | WINDOW | 双向 | 0 = 连接级，否则流级 | `u32 increment`（1 … 2^31−1） |
+| `0x10` | REQUEST | d→a | ≥ 1 | `u8 method ‖ u32 body_length ‖ u16 P ‖ path(P) ‖ headers` |
+| `0x11` | RESPONSE | a→d | ≥ 1 | `u16 status ‖ u8 flags ‖ headers` |
+| `0x12` | DATA | 双向 | ≥ 1 | `u8 flags ‖ data`（data 到记录末尾，最多 16378 字节） |
+| `0x13` | CANCEL | 双向 | ≥ 1 | `u16 code` |
+
+- `flags`：bit0 = `END_STREAM`，其余位必须为 0。
+- `method`：`GET=1`、`HEAD=2`、`POST=3`、`PUT=4`，其他值非法。
+- `path`：ASCII `0x21–0x7E`，以 `/` 开头，不含 `#`，1–2048 字节，包含查询串。
+- `headers`：`u8 count ‖ count × (u8 nlen ‖ name ‖ u16 vlen ‖ value)`。最多 8 个；名字小写 `[a-z0-9-]{1,32}`；值为可打印 ASCII（`0x20–0x7E`），≤ 512 字节；不得重名。
+  - 请求头白名单：`accept`、`content-type`、`last-event-id`。
+  - 响应头白名单：`cache-control`、`content-length`、`content-type`、`retry-after`。
+  - 白名单在编解码层强制：编码端拒绝编码其他头，解码端遇到其他头即 `protocol_error`。Cookie、Authorization、Origin、User-Agent、各种令牌头因此不可能经由协议到达电脑端。
+- `status`：100–599。ACCEPT 里 `max_streams` 1–256、`heartbeat_s` 5–300。
+- 未知帧类型 → `protocol_error`（v1 严格；新增帧类型需升版本）。
+
+### 8.2 流的生命周期
+
+- 只有设备能开流。`stream_id` 从 1 开始，严格递增；agent 收到不大于已见最大值的 REQUEST → `protocol_error`。
+- **请求**：REQUEST 声明 `body_length`（0 … 8 MiB）。`body_length = 0` 表示无请求体，请求方向随即结束；否则其后恰好 `body_length` 字节的 DATA，最后一帧带 END_STREAM，且只有最后一帧带。多了、少了或 END 位置不对 → `protocol_error`。声明长度让 agent 能提前拒绝超限上传，也能以流式方式带 `Content-Length` 转给本机服务。
+- **响应**：RESPONSE（带 END_STREAM 表示无响应体）之后是若干 DATA，最后一帧带 END_STREAM。事件流（`content-type: text/event-stream`）可以长期不结束。
+- 两个方向都结束后流即关闭。
+- **取消**：任一方发 CANCEL(code) 后立刻忘记该流。对端此后到达的该流帧被静默丢弃（DATA 的字节仍计入连接窗口并立即归还）。对从未开过的流发帧 → `protocol_error`。
+- 并发流上限：agent 在 ACCEPT 里宣布 `max_streams`（默认 32）。设备不得超过；超过的 REQUEST 被 agent 回 CANCEL(`refused_stream`)，不会到达应用。
+- `body_length > 8 MiB` 的 REQUEST 被 agent 回 CANCEL(`message_too_large`)。
+- 设备对非事件流的响应体累计超过 32 MiB 时发 CANCEL(`message_too_large`)。
+
+### 8.3 流量控制（背压）
+
+信用制，与 HTTP/2 相同的思路，只对 DATA 的数据字节计数：
+
+- 每个流初始窗口 256 KiB，连接级初始窗口 1 MiB，双向对称，v1 固定不协商。
+- 发送方只能在「流窗口」和「连接窗口」都有余量时发 DATA；超出的数据留在发送方的待发缓冲里。
+- 接收方在应用**消费**数据后（agent：写给本机服务之后；浏览器：页面读走之后）累计归还额度：某流累计消费 ≥ 128 KiB 时发 WINDOW(stream, n)；连接累计消费 ≥ 512 KiB 时发 WINDOW(0, n)。
+- 接收方收到超过窗口的数据 → `flow_control_error`（致命）。窗口累加超过 2^31−1 → `flow_control_error`。
+- 内存上界：每会话入站缓冲 ≤ 1 MiB；出站待发缓冲 ≤ 16 MiB（再多则 `send_data` 报 `BufferFull`），I/O 层应当用 `pending_bytes()` 对数据源做背压（例如本机响应流待发超过 64 KiB 就暂停读取）。
+- 发送调度：每轮每个有数据的流发一块，轮转，避免一个 8 MiB 上传饿死事件流。
+
+### 8.4 心跳与超时
+
+- 一方 20 秒没有发出任何记录时发 PING；对端回 PONG。agent 在 ACCEPT 里宣布心跳间隔。
+- 60 秒没有收到任何记录 → 本端以 `timeout` 关闭。
+- 浏览器的 WebSocket API 不能发 WS 层 ping，所以端到端心跳也承担「保持中继连接活跃」的作用。
+
+### 8.5 承载看板的 HTTP 语义
+
+| 看板用法 | 在协议里 |
+|---|---|
+| `fetch` GET/POST/PUT JSON | REQUEST(+DATA) → RESPONSE + DATA |
+| 图片上传（≤ 8 MiB，`content-type: image/*`） | REQUEST(body_length) + 多个 DATA，受流窗口节流 |
+| `<img src>` 看板图片 | 由浏览器端传输层（M3-4）改为 GET 请求，拿到字节后生成 `blob:` URL |
+| `EventSource('/api/events')` | GET + `accept: text/event-stream`；响应体逐块到达、不缓冲；本机服务 300 秒后结束流，连接器发 END_STREAM，浏览器端重开新流（同一会话内） |
+| `AbortController` | CANCEL(`cancelled`) |
+| 超时 | 由浏览器端决定后发 CANCEL |
+
+## 9. 外层信封与中继职责
+
+### 9.1 总体
+
+中继提供两种 WSS 端点，所有消息都是二进制 WebSocket 帧，每帧一个信封：
+
+```
+u8 env_version (=1) ‖ u8 type ‖ body
+```
+
+- `wss://<relay-host>/v1/agent`：agent link，一台电脑一条。
+- `wss://<relay-host>/v1/client`：client link，浏览器每个连接一条。URL 里**不放** `agent_id`，它在第一条消息里，避免出现在前置代理的访问日志中。
+
+中继只解析信封；`DATA` / `CLIENT_DATA` 的 payload 对它是不透明字节，中继**不得**解析、记录或依据其内容做决定。
+
+### 9.2 信封类型（逐字节）
+
+| type | 名字 | 链路与方向 | body |
+|---|---|---|---|
+| `0x01` | CHALLENGE | agent link，r→a | `nonce(32)` |
+| `0x02` | AGENT_AUTH | a→r | `agent_pub(65) ‖ signature(64)` |
+| `0x03` | AGENT_READY | r→a | `agent_id(32) ‖ u16 max_clients ‖ u16 max_devices ‖ u32 max_envelope ‖ u32 daily_quota_mib` |
+| `0x10` | CONN_OPEN | r→a | `u32 conn_id` |
+| `0x11` | CONN_READY | a→r | `u32 conn_id` |
+| `0x12` | CONN_CLOSE | a→r | `u32 conn_id ‖ u16 code` |
+| `0x13` | CONN_CLOSED | r→a | `u32 conn_id ‖ u16 code` |
+| `0x20` | DATA | agent link，双向 | `u32 conn_id ‖ payload` |
+| `0x30` | PING | 两种链路，双向 | 8 字节 |
+| `0x31` | PONG | 两种链路，双向 | 回送 8 字节 |
+| `0x3F` | ERROR | r→a 或 r→c，随后关闭 | `u16 code` |
+| `0x40` | CLIENT_OPEN | client link，c→r，第一条 | `agent_id(32)` |
+| `0x41` | CLIENT_OPENED | r→c | 空 |
+| `0x42` | CLIENT_DATA | client link，双向 | `payload` |
+
+`AGENT_READY` 里的 0 表示「中继不限制该项」。
+
+### 9.3 agent link
+
+```mermaid
+sequenceDiagram
+    participant A as 电脑(agent)
+    participant R as 中继
+    A->>R: WSS /v1/agent（TLS 校验中继证书）
+    R->>A: CHALLENGE(nonce)
+    A->>R: AGENT_AUTH(agent_pub, Sign(agent_priv, "tatai-relay-v1 relay-auth" ‖ 0x00 ‖ u8 len ‖ relay_host ‖ nonce ‖ agent_id))
+    Note over R: agent_id = H(agent_pub)；验签；无需注册库
+    R->>A: AGENT_READY(agent_id, 限额)
+```
+
+- 签名消息：`RELAY_AUTH_LABEL ‖ 0x00 ‖ u8 len(host) ‖ host ‖ nonce(32) ‖ agent_id(32)`。`host` 是 agent 拨号时使用的中继主机名（小写，可带 `:port`），即 TLS 校验过的那个名字。中继只接受与自己主机名一致的签名（防 T9）。
+- agent 收到的 `AGENT_READY.agent_id` 必须等于自己的 `agent_id`。
+
+### 9.4 中继职责
+
+**对 agent：**
+
+1. 连接建立后立即发 CHALLENGE（每次新随机数）；10 秒内没收到合法 AGENT_AUTH 即关闭（`timeout` / `agent_auth_failed`）。
+2. 验证：`agent_pub` 是合法点、`agent_id = H(agent_pub)`、签名有效。通过后，这条连接就代表该 `agent_id`。
+3. **同一 `agent_id` 重复连接：后连者胜。** 新连接认证通过后，旧连接收到 ERROR(`replaced`) 并关闭，其上所有客户端连接一并关闭（CONN 状态随旧连接消失，设备会重连并重新握手）。理由：网络切换时旧连接往往还没被判定死亡，先连者胜会把合法 agent 锁在外面；攻击者没有私钥无法利用这一点。同一 `agent_id` 每分钟被替换超过 6 次时，中继对新连接回 ERROR(`rate_limited`) 并冷却 60 秒（两台机器误用同一身份时会出现，agent 应提示用户）。
+4. agent 发 CONN_CLOSE 时，中继必须立即关闭对应客户端的 WebSocket（close code = 4000 + code）。这是撤销「立即断开」的执行者；即使中继不执行，agent 也已丢弃会话，后续数据不会被处理。
+
+**对客户端（v1 不对设备做密码学认证）：**
+
+1. 第一条消息必须是 CLIENT_OPEN，5 秒内未收到即关闭。目标 agent 不在线 → ERROR(`agent_offline`)。
+2. 转发前分配 `conn_id`（同一 agent link 内单调递增、不复用），向 agent 发 CONN_OPEN，再回 CLIENT_OPENED。
+3. **未完成握手的连接**：从 CLIENT_OPEN 起 30 秒内没收到 agent 的 CONN_READY 即关闭（`timeout`）。每个 agent 同时处于未就绪状态的连接 ≤ 4；每个来源 IP 同时未就绪 ≤ 8，每分钟新建 ≤ 30。
+4. 每个 agent 的并发客户端连接上限（默认 8，可配置）；超出回 ERROR(`too_many_clients`)。
+5. 消息大小：任一信封 ≤ 16512 字节；client link 上 CLIENT_DATA 的 payload ≤ 16448 字节；超出即关闭（`message_too_large`）。
+6. 速率与流量：见 14、15 节。超限回 ERROR(`rate_limited` / `quota_exceeded`) 并关闭。
+7. 客户端断开时向 agent 发 CONN_CLOSED；agent link 断开时关闭其所有客户端连接（ERROR(`agent_offline`)）。
+8. 空闲：任一链路 90 秒无任何消息即关闭（端到端心跳 20 秒一次，正常不会触发）。
+
+**agent 侧对应的自我保护**：每个阶段（新连接、配对、配对完成、握手）20 秒超时；单条 payload 超过 16448 字节只结束该连接（不拖垮整条 agent link）；未知 `conn_id` 的 DATA 静默丢弃（与自己刚发出的 CONN_CLOSE 赛跑时会出现）。
+
+### 9.5 ALERT
+
+**ALERT**（端到端、明文、不认证）：`version ‖ 0x7F ‖ u16 code`。在会话建立之前由 agent 发出（如 `pairing_invalid`、`unsupported_version`、`handshake_failed`、`timeout`），设备也可以发给 agent 以便电脑端记录原因（例如设备发现转录不一致，可能有中间人）。接收方只把它当作失败提示。会话建立之后一律用加密的 CLOSE。
+
+## 10. 撤销
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant A as 电脑(agent)
+    participant R as 中继
+    participant D as 被撤销的浏览器
+    U->>A: 设置页 → 移除设备
+    A->>A: 删除注册表记录
+    A->>D: RECORD CLOSE(revoked)（每个现存会话）
+    A->>R: CONN_CLOSE(conn_id, revoked)
+    R--xD: 关闭 WebSocket (4034)
+    D->>A: 重连 HELLO … AUTH
+    A->>D: RECORD#0 CLOSE(device_not_recognized)
+    Note over D: 提示「该设备已被电脑移除，请重新扫码配对」
+```
+
+- 撤销 = 从注册表删除记录。之后以该 `device_id` 的握手全部得到经过认证的 `device_not_recognized`。
+- 现有会话：agent 立即发加密 CLOSE(`revoked`)、丢弃会话状态并发 CONN_CLOSE；即使中继不配合，后续记录也不会再被处理。
+- 撤销是否有效完全由 agent 判断，不依赖中继，也不需要通知中继「这台设备被撤销了」（中继本来就不知道设备身份）。
+- 设备侧：收到 `revoked` / `device_not_recognized` 后应当删除本地配对记录（不可导出私钥句柄随之失效）并引导重新扫码。
+
+## 11. 远程主体与本机转发规则
+
+本节只规定规则，转发实现属于 M3-3。规则同样适用于「连接器与本机服务在同一进程、直接调用处理函数」的实现方式。
+
+### 11.1 主体与身份标注
+
+- 每个请求都来自一个已认证会话，因而来自唯一的 `device_id`。连接器**必须**以此为远程主体，不得接受请求内容里任何自称身份的字段。
+- 向本机服务转发 HTTP 时，连接器设置以下请求头（这些头不在协议请求头白名单里，设备无从伪造）：
+  - `X-Tatai-Principal: remote-device`
+  - `X-Tatai-Device-Id: <device_id 的 base64url>`
+  - `X-Tatai-Connector-Token: <连接器内部令牌>`：本机服务启动时生成、存在数据目录里 0600 权限的文件中（与现有 `X-Board-Token` 机制同类，D8）。
+- 本机服务只在令牌常数时间比较通过时承认前两个头；令牌不符或缺失而带了前两个头，一律拒绝（403）。远程主体受「远程上限」约束（产品方案 4.4）。
+- 设备显示名可变，不随请求转发；需要时本机服务按 `device_id` 查注册表。
+- 在 D8 落地之前的过渡期：连接器**不得**发送 `User-Agent`（现有 `from_local_browser()` 靠它判断本机，缺失即视为远程，是安全的方向）；写操作带 `Origin: http://127.0.0.1:<端口>` 以通过现有的来源检查；`Host` 设为本机地址。
+
+### 11.2 转发的请求头与响应头
+
+- 请求：只转发协议白名单里的 `accept`、`content-type`、`last-event-id`，加上 11.1 的头和 `Content-Length`（来自 `body_length`）。
+- 响应：只回传 `content-type`、`content-length`、`cache-control`、`retry-after`。`Set-Cookie`、`Location` 等一律丢弃。
+
+### 11.3 路径与方法白名单
+
+`<uuid>` 指 `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`。路径按原样做完整正则匹配，不做解码与规范化；路径部分（`?` 之前）只允许 `[A-Za-z0-9._~/-]`，出现 `//`、`/./`、`/../`、`%`、`\` 一律拒绝。查询串只允许下表列出的参数，其他路由带查询串即 400。不在表中的一律 403，不转发。
+
+| 方法 | 路径 | 查询参数 | 请求体 | 说明 |
+|---|---|---|---|---|
+| GET | `/api/sessions` | — | — | 会话列表 |
+| GET | `/api/events` | — | — | 事件流，不缓冲，逐块转发 |
+| GET | `/api/models` | — | — | |
+| GET | `/api/projects` | `host=claude\|antigravity` | — | |
+| GET | `/api/folders` | `path=<编码后的绝对路径>` | — | 列出个人目录下的文件夹名，见 11.5 |
+| GET | `/api/usage-limits`、`/api/claude-usage-limits` | — | — | |
+| GET | `/api/antigravity-usage-limits` | `refresh=1` | — | |
+| GET | `/api/antigravity-transport` | — | — | |
+| GET | `/api/antigravity-launch/<uuid>` | — | — | 新建 Antigravity 会话时轮询 |
+| GET | `/api/host-icons/(codex\|claude\|antigravity).png` | — | — | |
+| GET | `/api/sessions/<uuid>/messages` | `since=<非负整数>` | — | |
+| GET | `/api/sessions/<uuid>/images/<n>/<n>` | — | — | `n` 为十进制整数 |
+| GET | `/api/sessions/<uuid>/uploads/[A-Za-z0-9_-]{24}.(jpg\|png\|webp\|gif)` | — | — | |
+| GET | `/api/sessions/<uuid>/followup`、`/questions`、`/confirmation` | — | — | |
+| POST | `/api/threads` | — | JSON ≤ 256 KiB | 新建会话 |
+| POST | `/api/antigravity-transport` | — | JSON ≤ 1 KiB | 全局设置，见 11.5 |
+| POST | `/api/sessions/<uuid>/followup` | — | JSON ≤ 256 KiB | |
+| POST | `/api/sessions/<uuid>/questions` | — | JSON ≤ 32 KiB | |
+| POST | `/api/sessions/<uuid>/approval` | — | JSON ≤ 1 KiB | 本机服务自己限 256 B |
+| POST | `/api/sessions/<uuid>/interrupt`、`/confirmation/resolve`、`/read`、`/archive` | — | JSON ≤ 1 KiB | |
+| POST | `/api/sessions/<uuid>/uploads`、`/api/drafts/<uuid>/uploads` | — | `image/jpeg\|png\|webp\|gif\|heic\|heif` ≤ 8 MiB | |
+| PUT | `/api/sessions/<uuid>/confirmation` | — | JSON ≤ 1 KiB | |
+
+JSON 请求的 `content-type` 必须是 `application/json`（可带参数），图片上传必须是表中的图片类型，否则 415；超限 413（连接器在收到 REQUEST 时即可按 `body_length` 判断，不必收完）。
+
+**明确不转发**：`/`、`/tasks/*`、`/assets/*`（网页外壳由中继域名下发）、`/health`、`/api/hook`、`/internal/*`、`/api/claude-launch/*`、所有 HEAD 请求，以及上表以外的任何方法与路径。
+
+### 11.4 与现有网关和服务端的核对结果
+
+以 `scripts/remote_gateway.py` 为起点，对照 `scripts/server.py` 的 `do_GET` / `do_POST` / `do_PUT` 与 `assets/dashboard.html` 的实际调用：
+
+- **没有遗漏**：看板前端用到的每个接口都在 11.3 表中。
+- **网关过宽之处**（新规则已收紧）：
+  1. 网关放行所有 GET/HEAD（只挡了 `/api/hook`）。其中 `/health` 暴露进程号、运行时路径和各宿主状态；`/api/claude-launch/<uuid>` 返回 Claude 启动终端的屏幕内容，前端并不调用。两者都不应远程可达。`/`、`/tasks/*`、`/assets/vendor/*` 在隧道模式下需要，在中继模式下由中继域名提供，也不再转发。
+  2. 网关的 `TASK_WRITE` 对 POST 和 PUT 一视同仁（例如允许 `PUT …/followup`、`POST …/confirmation`），服务端会 404，但白名单应当精确到方法。
+  3. 网关对所有 JSON 写接口统一 256 KiB；服务端各接口实际上限更小，新规则按接口取值。
+  4. 网关转发任意查询串；新规则只允许列出的参数。
+- 现有逻辑里依赖「本机/远程」区分的地方：`resume_command`（终端恢复命令）、`/api/folders` 与确认设置里的 `local` 字段。它们目前靠 `User-Agent` 判断（`from_local_browser()`），D8 之后应改为按主体判断。
+
+### 11.5 需要产品决定的两项
+
+- `/api/folders`：远程可以浏览个人目录下的文件夹名（只列目录，不读文件），这是「在手机上新建会话并选择文件夹」所必需的，但也扩大了暴露面。建议纳入「远程上限」开关。
+- `POST /api/antigravity-transport`：远程修改全局设置。网关现在允许；保留，但建议同样受远程上限约束。
+
+### 11.6 其他转发规则
+
+- 普通请求：等待本机服务响应头最多 30 秒，超时回 504；响应体按 8.3 节背压读取，不整体缓冲。
+- 事件流：不缓冲、逐块转发；本机流 60 秒无数据视为断开。
+- 远程请求的日志不得记录路径与查询串（沿用网关「不写请求行」的做法），最多记录方法、状态码、字节数和 `device_id`。
+
+## 12. 错误码
+
+一个注册表同时用于 ALERT、CLOSE、CANCEL、PAIR_DONE.status、信封 ERROR / CONN_CLOSE / CONN_CLOSED，WebSocket 关闭码取 `4000 + code`。
+
+| 码 | 名字 | 典型场景 | 谁发 |
+|---|---|---|---|
+| 0 | `ok` | 正常结束、PAIR_DONE 成功 | 任意 |
+| 1 | `shutdown` | 正常关闭 | 任意 |
+| 2 | `rekey` | 记录数或会话时长到上限，请重连 | 任意 |
+| 3 | `replaced` | 同一 agent 的新连接顶替了旧连接 | 中继 |
+| 10 | `protocol_error` | 格式错误、违反状态机 | 任意 |
+| 11 | `unsupported_version` | 无共同版本、降级检查失败、未知信封版本 | 任意 |
+| 12 | `unexpected_message` | 阶段不对的消息 | 任意 |
+| 13 | `message_too_large` | 超出大小上限 | 任意 |
+| 14 | `decrypt_failed` | 记录认证标签不对（被篡改） | 任意 |
+| 15 | `replay_or_reorder` | 记录序号不是期望值 | 任意 |
+| 16 | `handshake_failed` | 握手解密、验签、finished 失败，转录不一致 | 任意 |
+| 17 | `bad_key` | 公钥编码不对或不在曲线上 | 任意 |
+| 18 | `flow_control_error` | 超出窗口、窗口溢出 | 任意 |
+| 19 | `timeout` | 阶段超时、心跳超时 | 任意 |
+| 30 | `pairing_invalid` | 配对记录不存在、过期或已用 | agent |
+| 31 | `pairing_failed` | 配对认证失败 | 任意 |
+| 32 | `device_limit` | 已配对设备数达上限 | agent |
+| 33 | `device_not_recognized` | 未登记或已撤销的设备（经过认证） | agent |
+| 34 | `revoked` | 会话因撤销而关闭 | agent |
+| 40 | `agent_offline` | 目标电脑不在线 | 中继 |
+| 41 | `agent_auth_failed` | 挑战签名无效 | 中继 / agent |
+| 42 | `rate_limited` | 触发限流 | 中继 |
+| 43 | `too_many_clients` | 超出并发客户端上限 | 中继 |
+| 44 | `quota_exceeded` | 超出流量额度 | 中继 |
+| 50 | `cancelled` | 用户取消请求 | 任意（CANCEL） |
+| 51 | `refused_stream` | 超出并发流上限 | agent（CANCEL） |
+| 53 | `internal_error` | 实现内部错误 | 任意 |
+
+前端文案建议：`pairing_invalid` →「二维码已失效，请在电脑上刷新」；`device_not_recognized` / `revoked` →「该设备已被电脑移除，请重新扫码配对」；`agent_offline` →「电脑不在线」；`decrypt_failed` / `replay_or_reorder` / `handshake_failed` →「连接异常，已断开（可能被篡改）」并自动重试。
+
+## 13. 版本协商与防降级
+
+- 两层版本：信封版本 `env_version`（中继解析的那一层，v1 = 1）与端到端协议版本（决定套件和内层格式，v1 = 1）。两者独立演进。
+- 版本列表编码：`u8 n ‖ n 个 u8`，1 ≤ n ≤ 8，取值 1–255，**严格降序**（唯一编码）；否则 `protocol_error`。
+- HELLO / PAIR_HELLO 的首字节固定为 `0x01`（hello 帧格式代号，与所选版本无关），保证任何版本的 agent 都能解析第一条消息。之后的每条消息首字节都是所选版本。
+- agent 选择 `max(设备列表 ∩ agent 列表)`，在回复里同时给出所选版本（首字节）和自己的完整列表；没有交集 → ALERT `unsupported_version`。
+- 设备检查：所选版本在双方列表里，且等于双方列表交集的最大值；否则 `unsupported_version`（防止 agent 端被骗或出错而选低）。
+- 防降级的根据：双方的版本列表、所选版本都在转录里，被 agent 签名、被双方 finished 覆盖。中继删掉设备声明的高版本，agent 会在被修改的转录上签名，设备用原始转录验签必然失败（实测为解密失败，报 `handshake_failed`）。
+- 将来换套件：定义 v2（新的标签前缀 `tatai-relay-v2`、新的算法），双方并行支持一段时间；`agent_id` 与 `device_id` 是套件相关的（由 P-256 公钥派生），换签名算法时需要重新配对或做一次带旧密钥签名的身份迁移，留待 v2 设计。
+
+## 14. 各类上限的取值及理由
+
+| 项目 | 取值 | 理由 |
+|---|---|---|
+| 配对密钥 | 128 位 | 决策 D6；中继离线穷举不可行 |
+| 配对有效期 | 600 秒 | 决策 D6；够用户走完扫码、改名 |
+| 配对失败作废 | 3 次 | 正常用户不会失败；也限制中继或旁观者反复试探 |
+| 每个配对记录并发尝试 | 4 | 允许网络抖动重试，限制资源消耗 |
+| 每阶段超时（agent） | 20 秒 | 一次握手两个往返，国内网络远小于此 |
+| 未就绪连接超时（中继） | 30 秒 | 覆盖配对 + 握手两个阶段 |
+| 显示名 | 1–96 字节 UTF-8 | 32 个汉字；限制注册表与日志中的数据量 |
+| 信封上限 | 16512 字节 | 记录上限 + 64 字节余量 |
+| 端到端消息上限 | 16448 字节 | 记录头 10 + 明文 16384 + 标签 16，加余量 |
+| 记录明文上限 | 16384 字节 | 与 TLS 记录一致；块小利于多路交织，事件流不被大上传拖慢 |
+| 单帧数据 | 16378 字节 | 16384 − 6 字节 DATA 帧头 |
+| 每方向记录数 | 2^24 | 见 7.3，GCM 安全余量 |
+| 会话最长 | 24 小时 | 限制流量密钥在内存中的时间窗；重连代价小 |
+| 心跳 / 空闲超时 | 20 秒 / 60 秒 | 比常见 NAT 与负载均衡的空闲回收（60–120 秒）更短 |
+| 并发流 | 32 | 一个事件流 + 并行的列表、消息、图片请求；浏览器 HTTP/1.1 每主机只有 6 个连接 |
+| 流窗口 / 连接窗口 | 256 KiB / 1 MiB | 国内 4G 往返 50 ms、10 Mbit/s 时带宽时延积约 64 KiB，留足余量；每会话入站内存 ≤ 1 MiB |
+| 出站待发缓冲 | 16 MiB | 容得下一张 8 MiB 图片再加余量；超出即背压 |
+| 请求体 | 8 MiB | 与本机服务图片上限一致（`MAX_IMAGE_BYTES`） |
+| 非事件流响应体 | 32 MiB | 长会话的消息 JSON 可达数 MB；事件流不限总量 |
+| 路径 / 请求头 | 2048 字节；8 个，每个值 512 字节 | 现有接口最长路径约 100 字节；只有 3–4 个白名单头 |
+| 设备数（每台电脑） | 默认 5 | 免费额度，见 15.3 |
+| 并发客户端连接（每台电脑） | 默认 8 | 一台手机常有 1–2 个标签页；见 15.3 |
+
+## 15. 隐私、日志与免费额度
+
+### 15.1 中继允许记录的元数据
+
+**允许**（用于运维、计费、滥用处置）：
+
+- agent link：连接/断开时间、`agent_id`、来源 IP、认证结果、断开原因码、收发字节数与消息数。
+- client link：连接/断开时间、目标 `agent_id`、`conn_id`、来源 IP、是否在时限内就绪、断开原因码、收发字节数与消息数。
+- 限流与额度事件：时间、对象（`agent_id` 或 IP）、触发的规则。
+
+**不允许**：任何 payload 内容或其片段、payload 内的任何字段（包括内层消息类型字节、`pairing_id`、握手公钥）、路径、请求头、User-Agent、Cookie。中继**不得**向客户端设置 Cookie，也不得在网页外壳中加入第三方统计脚本。
+
+### 15.2 保留期
+
+- 连接元数据保留 30 天后删除；聚合后的流量计数（按 agent 按日）保留 13 个月用于额度与计费。
+- **需要合规确认**：《网络安全法》第二十一条要求网络运营者「留存相关的网络日志不少于六个月」。若中继适用该条，连接元数据的保留期须改为 180 天。是否适用、需留存哪些字段，需要专业意见（产品方案第 8 节已列为待咨询事项）。
+- 前置 Web 服务器（nginx 等）的访问日志：client/agent 端点 URL 不含标识，但仍应关闭或只保留状态码与字节数。
+
+### 15.3 免费额度（中继可配置）
+
+| 项目 | 默认值 | 在哪里强制 |
+|---|---|---|
+| 每台电脑的设备数 | 5 | agent（中继在 AGENT_READY 里告知；中继看不到设备身份，无法自己强制。agent 是开源的，这是「君子协定」，见 16.5） |
+| 每台电脑的并发客户端连接 | 8 | 中继 |
+| 每台电脑每日流量 | 1024 MiB（双向合计） | 中继；AGENT_READY 告知 |
+| 每台电脑的持续速率 / 突发 | 2 MiB/s / 8 MiB | 中继（令牌桶） |
+| 每条 client link 的消息速率 | 200 条/秒 | 中继 |
+| 每个 IP 的新建连接 | 30 次/分钟；未就绪并发 8 | 中继 |
+| 每个 IP 的 agent 认证尝试 | 10 次/分钟 | 中继 |
+
+## 16. 已知局限
+
+### 16.1 网页外壳由中继下发（不设防）
+
+浏览器端的加密代码本身由中继域名下发。恶意或被入侵的中继可以下发篡改过的前端，直接读取明文、用不可导出的设备私钥代为签名（不可导出只防止私钥被拷走，不防止当场使用）、或把配对链接里的密钥发走。本协议对此**不设防**。缓解手段：
+
+- 前端代码开源（D6：协议文档与两端客户端实现在本仓库公开）。
+- 可复现构建并公布每个版本的产物哈希；提供一个可选的校验页/书签工具，让懂行的用户比对正在运行的脚本哈希。
+- 支持自建中继：用户可把电脑端指向自己的中继域名，网页也由自己下发。
+- 中继不得在网页外壳中引入任何第三方脚本；严格 CSP（`script-src 'self'`，禁止内联脚本和 `eval`）。
+
+### 16.2 同源隔离
+
+IndexedDB 按源隔离。网页外壳**必须**独占一个源（例如 `app.<产品域名>`），该源下不放官网、文档、营销页或任何用户可控内容。
+
+### 16.3 流量分析
+
+中继能看到消息大小、时间和连接时长，可以推测「正在上传图片」「事件流活跃」等。v1 不填充。
+
+### 16.4 元数据
+
+中继知道某个 IP 在什么时候连接了哪台电脑、连了多久、传了多少字节；知道一台电脑大致有几个并发连接。看不到是哪台设备。
+
+### 16.5 额度依赖 agent 配合
+
+设备数上限由 agent 自己执行，修改过的 agent 可以绕过；中继能强制的只有连接数与流量。
+
+### 16.6 Python 端密钥清零
+
+Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖垃圾回收。电脑端被入侵本就不在保护范围内。
+
+### 16.7 ECDSA 签名可延展
+
+`(r, n−s)` 也是有效签名。本协议中签名都在加密层内或只用于一次性挑战，不依赖签名唯一性。
+
+### 16.8 未认证的 ALERT 与断开
+
+中继可以伪造 ALERT 或直接断开，只能造成不可用（已在信任模型内）。
+
+## 17. 调研结论
+
+> 只引用公开资料；查不到确切依据的标为「未验证」。浏览器结论都没有在真机上测过，须在 M3-4 / M3-5 的真机矩阵里逐项确认。
+
+### 17.1 浏览器存储的持久性
+
+- **iOS / macOS Safari 7 天清理**：自 Safari 13.1 / iOS 13.4（2020 年）起，ITP 在「使用 Safari 的 7 天里用户没有与该站点交互」后删除该站点全部脚本可写存储：IndexedDB、LocalStorage、SessionStorage、Service Worker 注册与缓存、Media keys（WebKit 官方博客「Full Third-Party Cookie Blocking and More」）。计数按「使用 Safari 的天数」而非自然日。
+- **添加到主屏幕的网页应用**：不属于 Safari，有自己的使用天数计数，随实际使用重置；WebKit 表示不预期这类应用的第一方数据被删除（同一来源）。
+- **Safari 17（iOS 17 / macOS Sonoma）**：支持 `navigator.storage.persist()`，「依据是否作为主屏幕网页应用打开等启发式」决定是否授予；处于持久模式的源可能被排除在驱逐之外（WebKit 博客「Updates to Storage Policy」）。**持久模式是否也豁免 ITP 的 7 天清理，未验证。**
+- **WKWebView（应用内置浏览器）**：iOS 14 起所有 WKWebView 应用默认开启 ITP（WebKit 博客「App-Bound Domains」）。**7 天上限是否作用于第三方 App 的 WKWebView，公开资料说法矛盾，未验证。**
+- **锁定模式**：iOS 17 起 Safari 在锁定模式下禁用 IndexedDB（WebKit Bug 266363，仍为开放状态）。锁定模式下无法持久保存设备密钥，每次打开都需重新配对。
+- **CryptoKey 存入 IndexedDB**：规范允许结构化克隆 CryptoKey（不允许 CryptoKeyPair）。WebKit 早期（Safari 9/10）有无法存储的缺陷，后已修复；2026 年的 WebKit Bug 312279 报告 Safari 26.4 上不可导出的 **X25519** 密钥经 IndexedDB 存取后变成 null，AES-GCM 正常，**P-256 未提及，未验证**。另有旧缺陷：记录里含 CryptoKey 时按索引查询异常，实现因此只按主键存取。
+- **应用内置浏览器的隔离（推断，未验证）**：iOS 上每个 App 的 WKWebView 网站数据存放在该 App 自己的沙盒里，飞书、微信、Safari 三者的 IndexedDB 互不相通；Android 上 WebView 数据目录同样按 App 隔离。微信 Android 端使用自研的 XWeb 内核（基于 Chromium），较老的 X5 内核与精简版内置浏览器被一些资料列为可能缺少 `crypto.subtle` 的环境；飞书 Android 端使用的内核未查到资料。
+
+**对产品说明与恢复流程的影响**：
+
+1. 「配对按浏览器计」应准确表述为「按浏览器的存储计」：Safari、飞书内置浏览器、微信内置浏览器、Chrome 各自要扫码一次；隐私/无痕模式关闭即失效。
+2. iOS Safari 超过约一周不打开就可能丢失配对，需要重新扫码。引导用户「添加到主屏幕」，并调用 `navigator.storage.persist()`（实现提供 `requestPersistentStorage()`）。
+3. 恢复流程只有一个：重新扫码配对。电脑端设备列表显示「最后在线时间」，长期不在线的旧记录可一键清理（建议 M3-3 提供；丢失密钥的旧设备记录会留在电脑端，直到被清理）。
+4. 在微信里扫码会用微信内置浏览器完成配对；应提示用户用哪个浏览器扫码，就在哪个浏览器里使用。
+
+### 17.2 WebCrypto 支持基线
+
+依据 MDN browser-compat-data（`api/SubtleCrypto.json`）：
+
+| 能力 | Chrome / Android WebView | Safari / iOS | Firefox |
+|---|---|---|---|
+| `crypto.subtle`（无前缀） | 37 | 11 | 34 |
+| `deriveBits` / `deriveKey` | 41 | 11 | 34 |
+| `sign` / `verify` / `encrypt` / `importKey` / `generateKey` | 37 | 7（前缀）/ 11 | 34 |
+| ECDH、ECDSA（importKey） | 37 | 7 / 11 | 34 |
+| HKDF | 41 | 11 | BCD 记为 119（我们只用 `deriveBits`，Firefox 具体起始版本未核实） |
+| 压缩点导入 | ≤ 80 | 不支持 | 146 |
+| X25519 | 133 | 17 | 130 |
+| 仅限安全上下文 | 60 起 | 15 起 | 75 起 |
+
+结论：
+
+- 本协议用到的全部能力在 Chrome 41+、Safari 11+ 都有；而 X25519 直到 2023–2025 年才进主流浏览器，旧内核的应用内置浏览器普遍没有，选 P-256 是对的（D6）。
+- **非安全上下文不可用**：在 `http://` 页面（包括局域网地址）上 `crypto.subtle` 是 `undefined`，这也是 v1 不做局域网直连的原因之一。中继页面必须是 HTTPS。`http://127.0.0.1` 与 `http://localhost` 属于安全上下文。
+- 实现启动时检查 `crypto.subtle` 与 `getRandomValues`（`cryptoAvailable()`），缺失时给出明确提示（`CryptoUnavailableError`），而不是在中途失败。
+- Node v26 实测：上述算法全部可用，私钥可生成为不可导出、可结构化克隆。
+
+### 17.3 两个密码库的点校验
+
+见 4.2 节：Python 与 Node 实测会拒绝曲线外的点；WebCrypto 规范的 raw 导入分支没有显式要求曲线校验，浏览器未实测，所以 JS 端自行检查曲线方程。
+
+## 18. 未决问题
+
+1. **配对时是否要求电脑端确认。** 目前持有二维码即可配对（10 分钟、单次）。二维码可能被偷拍，扫码 App 也可能把完整 URL（含片段）上传到自家服务器做安全检查（未验证）。可选方案：agent 收到 PAIR_AUTH 后先在电脑上弹出「允许『张三的 iPhone』连接吗？」，用户确认后才发 PAIR_DONE（配对阶段超时需放宽到约 60 秒）。代价是多一步操作。建议默认开启，需要产品决定。
+2. **agent 身份密钥的存放。** 数据目录里 0600 的 PKCS#8 文件（实现已支持导入导出）还是 macOS 钥匙串。钥匙串更好，但会带来授权弹窗和打包签名的问题。留给 M3-3。
+3. **网页外壳的来源与完整性**（16.1）：是否在 v1 就提供哈希校验工具；子资源完整性（SRI）只能防 CDN，防不了中继本身。
+4. **`/api/folders` 与全局设置接口的远程可达性**（11.5）。
+5. **日志保留期的合规要求**（15.2）。
+6. **多标签页**：每个标签页各自握手、各占一个并发连接。是否用 SharedWorker 让同一浏览器共用一条连接（Safari 16+ 才支持 SharedWorker，且应用内置浏览器支持情况不明）。
+7. **是否允许同一设备同时有多个会话**：目前允许（多个标签页）；撤销时全部关闭。
+8. **agent 长期不在线的设备记录是否自动过期**（例如 90 天未连接自动删除），以收敛 iOS 7 天清理产生的孤儿记录。
+9. **事件流在 `rekey` 时的衔接**：设备重连后需要重新拉一次列表（现有前端在 EventSource 重连后已会刷新，M3-4 需确认）。
+10. **将来的套件迁移与 `agent_id` 连续性**（第 13 节末）。
+
+## 19. 实现说明
+
+### 19.1 代码位置
+
+| 内容 | Python（`tatai/remote/`） | JS（`web/src/relay/`） |
+|---|---|---|
+| 常量、错误码 | `constants.py`、`errors.py` | `constants.js`、`errors.js` |
+| 字节工具、base64url、名字规则 | `wire.py` | `bytes.js` |
+| 密码原语（延迟导入 `cryptography`） | `crypto.py`、`keys.py` | `crypto.js`（只用 `globalThis.crypto.subtle`） |
+| 标识、转录、密钥派生、版本 | `schedule.py` | `schedule.js` |
+| 配对 / 握手消息 | `messages.py`、`pairing.py`、`handshake.py` | `messages.js`、`pairing.js`、`handshake.js` |
+| 记录层与多路复用 | `session.py`、`mux.py` | `session.js`、`mux.js` |
+| 外层信封、中继挑战 | `envelope.py` | `envelope.js` |
+| agent 多连接核心（注册表、撤销、事件） | `agent.py` | — |
+| 设备驱动（配对、连接、请求） | — | `client.js` |
+| 密钥存储接口 | — | `keystore.js`（内存实现、IndexedDB 实现） |
+
+两边都实现了配对与握手的双方角色（JS 的 agent 角色只用于测试向量和单元测试）。所有状态机都是「喂入字节、吐出字节与事件」，不碰网络、线程和时钟（时间作为参数传入）。`import tatai.remote` 不需要 `cryptography`；缺失时 `crypto_available()` 为假，需要密码学的调用抛出带中文说明的 `CryptoUnavailable`。
+
+### 19.2 测试向量
+
+- `tests/vectors/relay_v1.json`：由固定的密钥（从固定标签哈希得到的标量）、随机数和输入生成，包含标识、配对链接、配对与握手的每条消息和每个中间值（ECDH 结果、各转录哈希、各阶段密钥、签名、finished）、流量密钥、一段脚本化会话的全部记录（明文与密文）、额外的帧、全部信封类型、中继挑战签名、ALERT。
+- 重新生成：`.venv/bin/python tests/vectors/regenerate_relay_v1.py`；只检查是否最新：加 `--check`。
+- ECDSA 签名在生成时使用 RFC 6979 确定性签名，所以文件可逐字节重新生成；WebCrypto 的签名是随机化的，JS 测试对每个签名先验证「它对我复现出来的消息有效」，再用它继续，这样签名之前的每个字节都得到了验证。
+- 第三方实现可以按同样方式使用这份向量。
+
+### 19.3 测试
+
+- `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路、缺依赖时可导入；并调用 Node 运行下面的 JS 测试。
+- `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量、JS 单元测试，以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对 → 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用。
