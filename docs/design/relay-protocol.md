@@ -1,6 +1,6 @@
 # 塔台中继协议 v1（tatai-relay v1）
 
-> 状态：草案，待审查　｜　任务：M3-1；M3-2b 按中继实现的反馈修订（9.4、12、14、15、16.10、19）　｜　日期：2026-11-22
+> 状态：草案，待审查　｜　任务：M3-1；M3-2b 按中继实现的反馈修订（9.4、12、14、15、16.10、19）；M3-4 补齐 11.3 白名单与全链路联调核验　｜　日期：2026-11-22
 >
 > 本文是规范性文档：字段名、字节布局、标签字符串、上限取值都以本文为准。参考实现：`tatai/remote/`（Python，电脑端）与 `web/src/relay/`（浏览器 ES 模块）。共享测试向量：`tests/vectors/relay_v1.json`，两种实现都逐字节复现。
 >
@@ -747,7 +747,7 @@ sequenceDiagram
 | GET | `/api/antigravity-launch/<uuid>` | — | — | 新建 Antigravity 会话时轮询 |
 | GET | `/api/host-icons/(codex\|claude\|antigravity).png` | — | — | |
 | GET | `/api/permissions` | — | — | 只读权限档位与远程上限 |
-| GET | `/api/approvals` | `session_id=<uuid>`、`state=<状态列表>` | — | 审批票据列表（`state` 为 `pending\|approved\|denied\|expired\|cancelled\|superseded`，可逗号分隔） |
+| GET | `/api/approvals` | `session_id=<uuid>`、`state=<状态列表>` | — | 审批票据列表（`state` 为 `pending\|approved\|denied\|expired\|cancelled\|superseded`，支持 `,` 或 `%2C`/`%2c` 分隔多状态） |
 | GET | `/api/approvals/<ticket_id>` | — | — | 单张审批票据详情 |
 | GET | `/api/remote/pairing/requests` | — | — | 已配对设备查看待确认的新设备配对请求（11.6） |
 | GET | `/api/sessions/<uuid>/messages` | `since=<非负整数>` | — | |
@@ -763,20 +763,21 @@ sequenceDiagram
 | POST | `/api/sessions/<uuid>/followup` | — | JSON ≤ 256 KiB | |
 | POST | `/api/sessions/<uuid>/questions` | — | JSON ≤ 32 KiB | |
 | POST | `/api/sessions/<uuid>/approval` | — | JSON ≤ 1 KiB | 本机服务自己限 256 B |
-| POST | `/api/sessions/<uuid>/interrupt`、`/confirmation/resolve`、`/read`、`/archive` | — | JSON ≤ 1 KiB | |
+| POST | `/api/sessions/<uuid>/interrupt`、`/confirmation/resolve`、`/read`、`/archive`、`/pin` | — | JSON ≤ 1 KiB | 会话停止、需求确认、已读、归档、置顶/取消置顶 |
 | POST | `/api/sessions/<uuid>/uploads`、`/api/drafts/<uuid>/uploads` | — | `image/jpeg\|png\|webp\|gif\|heic\|heif` ≤ 8 MiB | |
+| PUT | `/api/permissions` | — | JSON ≤ 16 KiB | 修改全局权限档位与远程上限；受开关 `remote.allow_global_settings` 约束，**默认不允许**（11.5），本机服务端另有 `allow_remote_settings` 门控且始终禁止远程改写该开关 |
 | PUT | `/api/sessions/<uuid>/confirmation` | — | JSON ≤ 1 KiB | |
 | PUT | `/api/sessions/<uuid>/permission` | — | JSON ≤ 1 KiB | 会话级临时权限档位覆盖 |
 
 JSON 请求的 `content-type` 必须是 `application/json`（可带参数），图片上传必须是表中的图片类型，否则 415；超限 413（连接器在收到 REQUEST 时即可按 `body_length` 判断，不必收完）。
 
-**明确不转发**：`/`、`/tasks/*`、`/assets/*`（网页外壳由中继域名下发）、`/health`、`/api/hook`、`/internal/*`、`/api/claude-launch/*`、除 11.6 配对确认 3 条路由外的全部 `/api/remote/*`（状态/设置/创建二维码/设备管理/身份重置/重连仅允许本机主体）、`PUT /api/permissions`、所有 HEAD 请求，以及上表以外的任何方法与路径。
+**明确不转发**：`/`、`/tasks/*`、`/assets/*`（网页外壳由中继域名下发）、`/health`、`/auth/bootstrap`、`/api/hosts`（暴露本机 CLI/App 安装路径且默认触发子进程探测；远程页改由 `/api/summary`、`/api/sessions` 与 `/api/permissions` 读取只读能力）、`/api/hook`、`/internal/*`、`/api/claude-launch/*`、`/api/feishu/*`（飞书机器人凭据与配置仅本机管理）、除 11.6 配对确认 3 条路由外的全部 `/api/remote/*`（`GET /api/remote/status`、`GET /api/remote/devices`、设置、创建/作废二维码、设备改名/撤销、重置身份、立即重连均仅允许本机主体，远程轻量连接摘要走 `GET /api/summary`）、所有 HEAD 请求，以及上表以外的任何方法与路径。
 
 ### 11.4 与现有网关和服务端的核对结果
 
 以 `scripts/remote_gateway.py` 为起点，对照 `scripts/server.py` 的 `do_GET` / `do_POST` / `do_PUT` 与 `assets/dashboard.html` 的实际调用：
 
-- **没有遗漏**：看板前端用到的每个接口都在 11.3 表中。
+- **没有遗漏**：看板前端用到的每个接口都在 11.3 表中（由 `tests/test_relay_connector.py` 与 `tests/test_remote_e2e.py` 的静态对账测试持续核验）。
 - **网关过宽之处**（新规则已收紧）：
   1. 网关放行所有 GET/HEAD（只挡了 `/api/hook`）。其中 `/health` 暴露进程号、运行时路径和各宿主状态；`/api/claude-launch/<uuid>` 返回 Claude 启动终端的屏幕内容，前端并不调用。两者都不应远程可达。`/`、`/tasks/*`、`/assets/vendor/*` 在隧道模式下需要，在中继模式下由中继域名提供，也不再转发。
   2. 网关的 `TASK_WRITE` 对 POST 和 PUT 一视同仁（例如允许 `PUT …/followup`、`POST …/confirmation`），服务端会 404，但白名单应当精确到方法。
@@ -784,14 +785,14 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
   4. 网关转发任意查询串；新规则只允许列出的参数。
 - 现有逻辑里依赖「本机/远程」区分的地方：`resume_command`（终端恢复命令）、`/api/folders` 与确认设置里的 `local` 字段。它们目前靠 `User-Agent` 判断（`from_local_browser()`），D8 之后应改为按主体判断。
 
-### 11.5 远程能力开关（已决，开关的实现属于后续任务）
+### 11.5 远程能力开关（已决，已由 M3-3 落地）
 
 连接器按两个设置决定是否转发下面这两类请求，开关关闭时直接回 403，不转给本机服务：
 
 | 开关 | 默认 | 管辖的接口 | 理由 |
 |---|---|---|---|
 | `remote.allow_folder_browse` | 开 | `GET /api/folders` | 在手机上新建会话、选择文件夹必需；只列个人目录下的文件夹名，不读文件 |
-| `remote.allow_global_settings` | 关 | `POST /api/antigravity-transport`，以及今后新增的、会修改全局设置的接口 | 远程设备默认只能操作会话，不能改变整台电脑的行为；需要时由主人在本机打开 |
+| `remote.allow_global_settings` | 关 | `POST /api/antigravity-transport`、`PUT /api/permissions`，以及今后新增的、会修改全局设置的接口 | 远程设备默认只能操作会话，不能改变整台电脑的行为；需要时由主人在本机打开 |
 
 今后新增的远程接口，凡是修改全局设置的，都**必须**归入 `remote.allow_global_settings`，不得默认放行。两个开关都只能由本机主体修改，远程设备不能改它们。
 
@@ -1133,6 +1134,7 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 - `tests/test_relay_connector.py`（unittest；缺 `cryptography` 或 `websockets` 时整体跳过）：19.4 的连接器 I/O 层，见 `docs/design/relay-connector.md` 第 8 节。
 - `tests/test_net_relay.mjs`（M3-4a）：浏览器端 I/O 层与传输层经假中继对 Python agent 核心：Response 与 EventSource 的兼容成员、请求头白名单、取消、并发流上限、8 MiB 流式上传与流量控制、事件流的解析与重开、图片、换钥、电脑离线、中继不可达、撤销、`device_not_recognized`、密钥丢失，以及配对的各种结局（拒绝后同一二维码重试、二维码已用、设备数已满、两台设备同扫一码、更换二维码、超时未确认、手机端取消、电脑不在线、中继不可达）。`tests/test_relay_shell.mjs` 测外壳各逻辑层，`tests/test_web_shell.mjs` 测外壳构建与 CSP。
 - `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量（含 PAIR_WAIT 与校验码）、JS 单元测试（含 client link 上回中继的 PING、ERROR(`replaced`)），以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对（两边校验码一致、等待期间发信封层保活、在电脑端确认）→ 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用 → 电脑端拒绝时手机得到经过认证的 `pairing_rejected`。
+- `tests/test_remote_e2e.py` 与 `tests/test_relay_shell_e2e.mjs`（M3-4 全链路端到端联调与白名单静态对账）：启动真实本机 `Board` + `Handler`（开启 `auth.enforce=True`、`ApprovalStore`、`PermissionSettings`、`RelayService` 关闭旧转发头）与严格 CSP 同源静态外壳/WS 网关（常规 `make test` 用内建环回中继，设置 `TATAI_RELAY_REPO` 时额外对接真实 `TataiRelay` 进程），并在 Node 22+ 真实 WebCrypto（不可导出 P-256 密钥）+ 真实 WebSocket + 内存 IndexedDB 中直接执行 `make build-shell` 产出的 `assets/shell-<哈希>.js`，验证严格 CSP/SRI/`SHA256SUMS`、URL 片段抹除、SAS 校验码、前向保密加密与零明文抓包、会话/消息/SSE/图片/上传/追问/置顶/文件预览、远程审批与 `remote_cap`、已配对设备远端确认新配对、T18 防伪造撤销与真实撤销闭环、电脑离线/上线自愈，以及源码↔路由↔白名单↔规范 11.3 的静态对账。
 
 ### 19.4 连接器 I/O 层（M3-3a）
 
