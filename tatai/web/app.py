@@ -24,6 +24,7 @@ def serve():
     with Board((paths.HOST, paths.PORT), Handler) as board:
         write_private_text(paths.DATA_DIR / 'token', board.token)
         write_private_text(paths.DATA_DIR / 'connector-token', board.connector_token)
+        board.start_relay()
         threading.Thread(target=watch_rollouts, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_display_metadata, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_claude_metadata, args=(board,), daemon=True, name='board-claude-metadata').start()
@@ -58,4 +59,7 @@ def serve():
                         output.write(f'{time.time():.0f} card replies: {exc}\n')
                 time.sleep(30)
         threading.Thread(target=listen_card_replies, daemon=True, name='feishu-card-replies').start()
-        board.serve_forever(poll_interval=0.2)
+        try:
+            board.serve_forever(poll_interval=0.2)
+        finally:
+            board.stop_relay()
