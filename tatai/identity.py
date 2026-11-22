@@ -47,6 +47,10 @@ ENV_LOCAL_ORIGIN = 'BOARD_LOCAL_ORIGIN'
 ENV_PUBLIC_ORIGINS = 'BOARD_PUBLIC_ORIGINS'
 ENV_BASE_PATH = 'BOARD_BASE_PATH'
 ENV_TOKEN_HASH_FILE = 'BOARD_TOKEN_HASH_FILE'
+ENV_AUTH_ENFORCE = 'BOARD_AUTH_ENFORCE'
+
+# Local authentication cookie name (D8; renamed together with other identifiers in M4-7).
+COOKIE_SESSION = 'session_board_auth'
 
 # Host plugins and their marketplaces.
 CODEX_PLUGIN = 'session-board'  # project_install.PLUGIN_NAMES

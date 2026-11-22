@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from tatai import paths
 from tatai.core.board import Board
+from tatai.web.auth import Principal, authorize_request, header_values, read_auth_enforce, resolve_principal
 from tatai.web.handlers.antigravity import AntigravityHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
@@ -76,10 +77,71 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.send_bytes(status, json.dumps(value, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
     def valid_host(self):
-        return self.headers.get('Host') in {f'{paths.HOST}:{paths.PORT}', paths.HOST}
+        hosts = header_values(getattr(self, 'headers', None), 'Host')
+        return len(hosts) == 1 and hosts[0] in {f'{paths.HOST}:{paths.PORT}', paths.HOST}
+
+    def _auth_enforce(self):
+        auth = getattr(getattr(self, 'server', None), 'auth', None)
+        return auth.enforce if auth is not None else read_auth_enforce()
+
+    def _resolve_current_principal(self):
+        server = getattr(self, 'server', None)
+        auth = getattr(server, 'auth', None)
+        return resolve_principal(
+            getattr(self, 'headers', None),
+            board_token=getattr(server, 'token', None),
+            connector_token=getattr(server, 'connector_token', None),
+            auth=auth,
+        )
+
+    def current_principal(self):
+        """Return the resolved Principal for the current request (browser, local_tool, remote_device, or legacy)."""
+        cached = getattr(self, '_principal', None)
+        if cached is not None:
+            return cached
+        principal, err = self._resolve_current_principal()
+        if err is not None or principal is None:
+            return Principal(kind='unauthenticated', is_local=False, via='remote', device_id=None, authenticated=False)
+        return principal
+
+    def valid_local_tool(self):
+        """True only for an authenticated local tool (valid X-Board-Token in constant time and no Origin header)."""
+        principal = self.current_principal()
+        return principal.authenticated and principal.kind == 'local_tool'
+
+    def valid_write_origin(self):
+        """Browser CSRF check for write endpoints; authenticated remote_device/local_tool may omit Origin."""
+        expected = f'http://{paths.HOST}:{paths.PORT}'
+        origins = header_values(getattr(self, 'headers', None), 'Origin')
+        principal = self.current_principal()
+        if principal.authenticated and principal.kind in {'remote_device', 'local_tool'}:
+            return not origins or (len(origins) == 1 and origins[0] == expected)
+        return len(origins) == 1 and origins[0] == expected
+
+    def send_auth_error(self, err):
+        if err.html:
+            self.send_bytes(err.status, err.message.encode('utf-8'), 'text/html; charset=utf-8')
+        else:
+            self.send_json(err.status, {'error': err.code, 'message': err.message})
+
+    def _authenticate_request(self, method, path):
+        self._principal = None
+        if not self.valid_host():
+            self.send_error(403)
+            return False
+        principal, err = self._resolve_current_principal()
+        if err is not None:
+            self.send_auth_error(err)
+            return False
+        self._principal = principal
+        denied = authorize_request(method, path, principal, self._auth_enforce())
+        if denied is not None:
+            self.send_auth_error(denied)
+            return False
+        return True
 
     def read_browser_json(self, limit):
-        if self.headers.get('Origin') != f'http://{paths.HOST}:{paths.PORT}':
+        if not self.valid_write_origin():
             raise PermissionError('origin')
         if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
             raise ValueError('content type')
@@ -89,16 +151,14 @@ class BaseHandler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length))
 
     def from_local_browser(self):
-        """True for a browser on this Mac; False for requests relayed by the remote gateway.
+        """True for local principals (local browser cookie or local tool); False for remote devices.
 
-        The gateway (scripts/remote_gateway.py) forwards only Host, Accept, Origin
-        and Content-Type, so a relayed request never carries a User-Agent, while
-        every browser sends one. tests/test_claude_followups.py pins this contract.
+        User-Agent is consulted only in transition mode (auth.enforce=False) for unauthenticated requests.
         """
-        return bool(self.headers.get('User-Agent'))
+        return self.current_principal().is_local
 
     def read_plugin_json(self):
-        if self.headers.get('Origin') is not None or self.headers.get('X-Board-Token') != self.server.token:
+        if not self.valid_local_tool():
             raise PermissionError('local plugin authentication required')
         if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
             raise ValueError('application/json required')
@@ -115,22 +175,19 @@ class Handler(SessionHandlers, FollowupHandlers, CodexHandlers, ClaudeHandlers, 
     server: Board
 
     def do_GET(self):
-        if not self.valid_host():
-            self.send_error(403)
-            return
         path = urlsplit(self.path).path
+        if not self._authenticate_request('GET', path):
+            return
         route(self, GET_ROUTES, path)
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if not self.valid_host():
-            self.send_error(403)
+        if not self._authenticate_request('POST', path):
             return
         route(self, POST_ROUTES, path)
 
     def do_PUT(self):
         path = urlsplit(self.path).path
-        if not self.valid_host():
-            self.send_error(403)
-        else:
-            route(self, PUT_ROUTES, path)
+        if not self._authenticate_request('PUT', path):
+            return
+        route(self, PUT_ROUTES, path)

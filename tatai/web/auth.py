@@ -1,0 +1,631 @@
+"""Local HTTP interface authentication and principal resolution (decisions.md D8, relay-protocol.md 11.1).
+
+Three authenticated principal kinds are supported:
+
+- ``browser``: local browser authenticated via an in-memory HMAC-signed HttpOnly, SameSite=Strict
+  session cookie obtained through a single-use bootstrap link (``/auth/bootstrap``).
+- ``local_tool``: local host hooks, CLI helpers and the menu bar app authenticated via the 0600
+  ``X-Board-Token`` file with no browser ``Origin`` header.
+- ``remote_device``: requests forwarded by ``tatai.remote.forward.LocalForwarder`` carrying
+  ``X-Tatai-Principal: remote-device``, a canonical 32-byte base64url ``X-Tatai-Device-Id``, and
+  ``X-Tatai-Connector-Token`` matching the 0600 ``DATA_DIR/connector-token`` file.
+
+Hard security rules apply regardless of ``auth.enforce``:
+
+- Any request carrying any ``X-Tatai-*`` header MUST pass constant-time ``X-Tatai-Connector-Token``
+  verification, strict ``X-Tatai-Principal`` / ``X-Tatai-Device-Id`` checks, and remote path
+  restrictions, or it is rejected immediately with 403.
+- ``remote_device`` principals are always denied access to ``/internal/*``, ``/api/hook``,
+  ``/auth/*``, ``/health``, ``/api/claude-launch/*`` and non-``/api/`` paths (403).
+"""
+import base64
+from dataclasses import dataclass
+import errno
+import hashlib
+import hmac
+import html
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import threading
+import time
+from typing import Optional
+from urllib.parse import urlsplit
+
+from tatai import identity, paths
+
+HEADER_BOARD_TOKEN = 'X-Board-Token'
+HEADER_CONNECTOR_TOKEN = 'X-Tatai-Connector-Token'
+HEADER_REMOTE_PRINCIPAL = 'X-Tatai-Principal'
+HEADER_REMOTE_DEVICE_ID = 'X-Tatai-Device-Id'
+REMOTE_PRINCIPAL_VALUE = 'remote-device'
+REMOTE_HEADER_PREFIX = 'x-tatai-'
+ALLOWED_REMOTE_HEADERS = frozenset({
+    'x-tatai-principal',
+    'x-tatai-device-id',
+    'x-tatai-connector-token',
+})
+
+CONNECTOR_TOKEN_FILENAME = 'connector-token'
+AUTH_SETTINGS_FILENAME = 'auth-settings.json'
+MIN_CONNECTOR_TOKEN_HEX_CHARS = 64  # 32 bytes hex
+
+DEFAULT_BOOTSTRAP_TTL = 300
+MAX_BOOTSTRAP_TTL = 3600
+MAX_BOOTSTRAP_TICKETS = 64
+
+_HEX_RE = re.compile(r'^[0-9a-fA-F]+$')
+_B64URL_RE = re.compile(r'^[A-Za-z0-9_-]{43}$')
+_COOKIE_NONCE_RE = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
+_COOKIE_MAC_RE = re.compile(r'^[0-9a-f]{64}$')
+_TASK_PAGE_RE = re.compile(r'^/tasks/[0-9a-f-]{36}$')
+
+_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
+_FALSY = frozenset({'0', 'false', 'no', 'off'})
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Immutable authenticated (or transition-mode legacy) caller identity."""
+
+    kind: str
+    is_local: bool
+    via: str
+    device_id: Optional[str] = None
+    authenticated: bool = True
+
+    def to_dict(self):
+        return {
+            'kind': self.kind,
+            'is_local': self.is_local,
+            'via': self.via,
+            'device_id': self.device_id,
+            'authenticated': self.authenticated,
+        }
+
+
+@dataclass(frozen=True)
+class AuthError:
+    """Structured rejection returned by authentication / authorization checks."""
+
+    status: int
+    code: str
+    message: str
+    html: bool = False
+
+
+def write_private_text(path, text):
+    """Atomically write ``text`` to ``path`` with strict 0600 permissions (no symlink following)."""
+    target = Path(path)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = target.with_name(f'.{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+    )
+    fd = os.open(str(temporary), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            fd = -1
+            output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+    os.replace(str(temporary), str(target))
+    return target
+
+
+def _read_private_text_checked(path, limit=4096, mode_mask=0o077):
+    """Read an owner-only regular file without following symlinks.
+
+    Returns ``(text, status)`` where ``status`` is one of:
+    ``'ok'``, ``'missing'``, ``'bad_perms'``, ``'oversized'``, ``'corrupt'``,
+    or raises ``PermissionError`` for symlinks / non-regular files / foreign owners.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return (None, 'missing')
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f'refusing symlinked auth file: {path}') from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError(f'refusing non-regular auth file: {path}')
+        if info.st_uid != os.getuid():
+            raise PermissionError(f'refusing auth file owned by another user: {path}')
+        if info.st_mode & mode_mask:
+            return (None, 'bad_perms')
+        if info.st_size > limit:
+            return (None, 'oversized')
+        chunks = []
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return (b''.join(chunks).decode('utf-8', errors='strict'), 'ok')
+    except UnicodeDecodeError:
+        return (None, 'corrupt')
+    finally:
+        os.close(fd)
+
+
+def valid_connector_token(value):
+    return (
+        isinstance(value, str)
+        and len(value) >= MIN_CONNECTOR_TOKEN_HEX_CHARS
+        and bool(_HEX_RE.fullmatch(value))
+    )
+
+
+def load_or_create_connector_token(data_dir=None):
+    """Load or generate a >= 32-byte hex connector token stored at ``DATA_DIR/connector-token`` (0600)."""
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    token_path = base / CONNECTOR_TOKEN_FILENAME
+    text, status = _read_private_text_checked(token_path, limit=4096)
+    if status == 'ok':
+        candidate = text.strip()
+        if valid_connector_token(candidate):
+            return candidate
+    token = secrets.token_hex(32)
+    write_private_text(token_path, token)
+    return token
+
+
+def auth_settings_path(data_dir=None):
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    return base / AUTH_SETTINGS_FILENAME
+
+
+def _parse_bool_env(raw):
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in _TRUTHY:
+        return True
+    if cleaned in _FALSY:
+        return False
+    return None
+
+
+def read_auth_enforce(data_dir=None):
+    """Return whether ``auth.enforce`` is active.
+
+    Precedence: ``BOARD_AUTH_ENFORCE`` environment variable (when set to a recognized boolean),
+    then ``DATA_DIR/auth-settings.json``, otherwise ``False`` for smooth compatibility with
+    existing tunnel installs and legacy tests.
+    """
+    env_value = _parse_bool_env(os.environ.get(identity.ENV_AUTH_ENFORCE))
+    if env_value is not None:
+        return env_value
+    settings_file = auth_settings_path(data_dir)
+    try:
+        # Non-secret config file: must not be writable by group/others, even if hand-edited.
+        text, status = _read_private_text_checked(settings_file, limit=65536, mode_mask=0o022)
+    except (OSError, PermissionError):
+        return False
+    if status != 'ok' or not text:
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if isinstance(data.get('enforce'), bool):
+        return data['enforce']
+    nested = data.get('auth')
+    if isinstance(nested, dict) and isinstance(nested.get('enforce'), bool):
+        return nested['enforce']
+    return False
+
+
+def set_auth_enforce(enabled, data_dir=None):
+    """Atomically persist ``auth.enforce`` to ``DATA_DIR/auth-settings.json`` (0600)."""
+    if not isinstance(enabled, bool):
+        raise ValueError('auth.enforce must be a boolean')
+    settings_file = auth_settings_path(data_dir)
+    existing = {}
+    try:
+        text, status = _read_private_text_checked(settings_file, limit=65536, mode_mask=0o022)
+        if status == 'ok' and text:
+            loaded = json.loads(text)
+            if isinstance(loaded, dict):
+                existing = loaded
+    except (OSError, PermissionError, ValueError):
+        existing = {}
+    existing['enforce'] = enabled
+    write_private_text(settings_file, json.dumps(existing, ensure_ascii=False, indent=2) + '\n')
+    return enabled
+
+
+def valid_device_id(value):
+    """Validate a canonical 32-byte unpadded base64url device_id (43 ASCII chars)."""
+    if not isinstance(value, str) or not _B64URL_RE.fullmatch(value):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value + '=')
+    except ValueError:
+        return False
+    if len(raw) != 32:
+        return False
+    canonical = base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
+    return canonical == value
+
+
+def validate_next_path(next_path):
+    """Validate that ``next_path`` is a safe same-origin relative path starting with a single ``/``."""
+    if not isinstance(next_path, str) or not next_path or len(next_path) > 2048:
+        raise ValueError('invalid next path')
+    if not next_path.startswith('/') or next_path.startswith('//'):
+        raise ValueError('invalid next path')
+    if '\\' in next_path:
+        raise ValueError('invalid next path')
+    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in next_path):
+        raise ValueError('invalid next path')
+    parts = urlsplit(next_path)
+    if parts.scheme or parts.netloc:
+        raise ValueError('invalid next path')
+    if not parts.path.startswith('/') or parts.path.startswith('//'):
+        raise ValueError('invalid next path')
+    if parts.path == '/auth/bootstrap':
+        raise ValueError('invalid next path')
+    return next_path
+
+
+def remote_path_allowed(path):
+    """Defense-in-depth server-side path policy for authenticated remote devices (11.3)."""
+    if not isinstance(path, str) or not path.startswith('/api/'):
+        return False
+    if path == '/api/hook' or path.startswith('/api/claude-launch/'):
+        return False
+    return True
+
+
+def is_page_path(path):
+    return path == '/' or bool(_TASK_PAGE_RE.fullmatch(path))
+
+
+def header_values(headers, name):
+    """Return all header values matching ``name`` case-insensitively (works for HTTPMessage and dict)."""
+    if headers is None:
+        return []
+    if hasattr(headers, 'get_all'):
+        return [v for v in (headers.get_all(name) or ()) if v is not None]
+    target = name.lower()
+    return [value for key, value in headers.items() if isinstance(key, str) and key.lower() == target and value is not None]
+
+
+_header_values = header_values
+
+
+def _header_names_with_prefix(headers, prefix):
+    if headers is None:
+        return []
+    low = prefix.lower()
+    keys = headers.keys() if hasattr(headers, 'keys') else ()
+    return [k.lower() for k in keys if isinstance(k, str) and k.lower().startswith(low)]
+
+
+def _extract_cookie_values(headers, cookie_name):
+    """Extract all values for ``cookie_name`` without choking on malformed foreign localhost cookies."""
+    found = []
+    for raw_header in _header_values(headers, 'Cookie'):
+        if not isinstance(raw_header, str):
+            continue
+        for chunk in raw_header.split(';'):
+            name, sep, value = chunk.partition('=')
+            if sep and name.strip() == cookie_name:
+                val = value.strip()
+                if val:
+                    found.append(val)
+    return found
+
+
+def _constant_time_equal(provided, expected):
+    if not isinstance(provided, str) or not isinstance(expected, str) or not expected:
+        return False
+    return hmac.compare_digest(provided.encode('utf-8'), expected.encode('utf-8'))
+
+
+class AuthManager:
+    """In-memory session cookie signer and single-use bootstrap ticket manager for one Board instance."""
+
+    def __init__(self, board_token=None, connector_token=None, data_dir=None, enforce=None,
+                 clock=time.monotonic, max_tickets=MAX_BOOTSTRAP_TICKETS):
+        self._board_token = board_token
+        self._connector_token = connector_token
+        self._data_dir = Path(data_dir) if data_dir is not None else None
+        self._enforce_override = bool(enforce) if enforce is not None else None
+        self._clock = clock
+        self._max_tickets = max(1, int(max_tickets))
+        self._session_secret = secrets.token_bytes(32)
+        self._tickets = {}  # sha256(ticket) -> (expires_at, next_path)
+        self._lock = threading.Lock()
+
+    def __repr__(self):
+        return f'AuthManager(enforce={self.enforce!r})'
+
+    @property
+    def enforce(self):
+        if self._enforce_override is not None:
+            return self._enforce_override
+        return read_auth_enforce(self._data_dir)
+
+    @enforce.setter
+    def enforce(self, value):
+        if value is None:
+            self._enforce_override = None
+        elif isinstance(value, bool):
+            self._enforce_override = value
+        else:
+            raise ValueError('enforce must be a boolean or None')
+
+    def _sign_session_nonce(self, nonce):
+        return hmac.new(self._session_secret, nonce.encode('ascii'), hashlib.sha256).hexdigest()
+
+    def issue_session_cookie_value(self):
+        nonce = secrets.token_urlsafe(24)
+        return f'{nonce}.{self._sign_session_nonce(nonce)}'
+
+    def session_cookie_header(self, value=None):
+        token = value if value is not None else self.issue_session_cookie_value()
+        return f'{identity.COOKIE_SESSION}={token}; HttpOnly; SameSite=Strict; Path=/'
+
+    def verify_session_cookie(self, value):
+        if not isinstance(value, str) or '.' not in value:
+            return False
+        nonce, sep, provided_mac = value.partition('.')
+        if not sep or '.' in provided_mac:
+            return False
+        if not _COOKIE_NONCE_RE.fullmatch(nonce) or not _COOKIE_MAC_RE.fullmatch(provided_mac):
+            return False
+        expected_mac = self._sign_session_nonce(nonce)
+        return hmac.compare_digest(provided_mac, expected_mac)
+
+    def _prune_locked(self, now):
+        expired = [digest for digest, (expires_at, _) in self._tickets.items() if expires_at <= now]
+        for digest in expired:
+            del self._tickets[digest]
+
+    def issue_bootstrap_ticket(self, ttl=DEFAULT_BOOTSTRAP_TTL, next_path='/'):
+        """Issue a single-use bootstrap ticket valid for ``ttl`` seconds, bound to a safe ``next_path``."""
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not (0 < ttl <= MAX_BOOTSTRAP_TTL):
+            raise ValueError(f'ttl must be between 0 and {MAX_BOOTSTRAP_TTL} seconds')
+        safe_next = validate_next_path(next_path)
+        ticket = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(ticket.encode('ascii')).digest()
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            while len(self._tickets) >= self._max_tickets:
+                oldest = next(iter(self._tickets))
+                del self._tickets[oldest]
+            self._tickets[digest] = (now + float(ttl), safe_next)
+        return ticket
+
+    def consume_bootstrap_ticket(self, ticket):
+        """Atomically verify and consume a bootstrap ticket, returning its ``next_path`` or ``None``."""
+        if not isinstance(ticket, str) or not ticket or len(ticket) > 256:
+            return None
+        try:
+            raw = ticket.encode('ascii')
+        except UnicodeEncodeError:
+            return None
+        digest = hashlib.sha256(raw).digest()
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._tickets.pop(digest, None)
+        if entry is None:
+            return None
+        expires_at, next_path = entry
+        if expires_at <= now:
+            return None
+        return next_path
+
+    def pending_ticket_count(self):
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            return len(self._tickets)
+
+    def bootstrap_url(self, ticket, host=None, port=None):
+        actual_host = host or paths.HOST
+        actual_port = port if port is not None else paths.PORT
+        return f'http://{actual_host}:{actual_port}/auth/bootstrap?ticket={ticket}'
+
+
+def resolve_principal(headers, board_token=None, connector_token=None, auth=None, enforce=None):
+    """Resolve the request's ``Principal`` from HTTP headers.
+
+    Returns ``(principal, None)`` or ``(None, AuthError)``.
+    Any presence of ``X-Tatai-*`` headers forces strict remote-device authentication and
+    returns a 403 ``AuthError`` on any validation failure, regardless of ``enforce``.
+    """
+    actual_enforce = enforce if enforce is not None else (auth.enforce if auth is not None else read_auth_enforce())
+    expected_board = board_token if board_token is not None else (auth._board_token if auth is not None else None)
+    expected_connector = (
+        connector_token if connector_token is not None else (auth._connector_token if auth is not None else None)
+    )
+
+    # 1. Hard rule: any X-Tatai-* header must strictly authenticate as remote_device or fail with 403.
+    remote_header_names = _header_names_with_prefix(headers, REMOTE_HEADER_PREFIX)
+    if remote_header_names:
+        if any(name not in ALLOWED_REMOTE_HEADERS for name in remote_header_names):
+            return (None, AuthError(403, 'invalid_remote_identity', '远程设备身份头不被允许'))
+        if _header_values(headers, HEADER_BOARD_TOKEN):
+            return (None, AuthError(403, 'invalid_remote_identity', '远程请求不得混用本机令牌'))
+        token_vals = _header_values(headers, HEADER_CONNECTOR_TOKEN)
+        principal_vals = _header_values(headers, HEADER_REMOTE_PRINCIPAL)
+        device_vals = _header_values(headers, HEADER_REMOTE_DEVICE_ID)
+        if len(token_vals) != 1 or len(principal_vals) != 1 or len(device_vals) != 1:
+            return (None, AuthError(403, 'invalid_remote_identity', '远程设备身份头不完整或重复'))
+        if not expected_connector or not _constant_time_equal(token_vals[0], expected_connector):
+            return (None, AuthError(403, 'invalid_remote_identity', '连接器内部令牌校验失败'))
+        if principal_vals[0] != REMOTE_PRINCIPAL_VALUE:
+            return (None, AuthError(403, 'invalid_remote_identity', '远程主体标识无效'))
+        device_id = device_vals[0]
+        if not valid_device_id(device_id):
+            return (None, AuthError(403, 'invalid_remote_identity', '远程设备标识格式无效'))
+        return (
+            Principal(
+                kind='remote_device',
+                is_local=False,
+                via='remote',
+                device_id=device_id,
+                authenticated=True,
+            ),
+            None,
+        )
+
+    # 2. Local tool / hook / menu bar app (X-Board-Token with no browser Origin header).
+    board_token_vals = _header_values(headers, HEADER_BOARD_TOKEN)
+    origin_vals = _header_values(headers, 'Origin')
+    if len(board_token_vals) == 1 and not origin_vals and _constant_time_equal(board_token_vals[0], expected_board):
+        return (
+            Principal(kind='local_tool', is_local=True, via='local', device_id=None, authenticated=True),
+            None,
+        )
+
+    # 3. Local browser authenticated by HttpOnly session cookie.
+    if auth is not None:
+        for cookie_val in _extract_cookie_values(headers, identity.COOKIE_SESSION):
+            if auth.verify_session_cookie(cookie_val):
+                return (
+                    Principal(kind='browser', is_local=True, via='local', device_id=None, authenticated=True),
+                    None,
+                )
+
+    # 4. Unauthenticated request.
+    if actual_enforce:
+        return (
+            Principal(kind='unauthenticated', is_local=False, via='remote', device_id=None, authenticated=False),
+            None,
+        )
+
+    # Transition compatibility mode (auth.enforce=False): preserve legacy User-Agent heuristic ONLY here.
+    ua_vals = _header_values(headers, 'User-Agent')
+    is_local = bool(ua_vals and any(isinstance(v, str) and v for v in ua_vals))
+    return (
+        Principal(
+            kind='legacy',
+            is_local=is_local,
+            via='local' if is_local else 'remote',
+            device_id=None,
+            authenticated=False,
+        ),
+        None,
+    )
+
+
+def authorize_request(method, path, principal, enforce):
+    """Check whether ``principal`` may access ``(method, path)``. Returns ``None`` or ``AuthError``."""
+    # Hard rule: remote_device can never reach internal, hook, auth, health or non-API paths.
+    if principal.kind == 'remote_device':
+        if not remote_path_allowed(path):
+            return AuthError(403, 'forbidden', '远程设备无权访问此接口')
+        return None
+
+    if not enforce:
+        return None
+
+    # Health check stays reachable for local probes (service_control, menu bar app).
+    if path == '/health':
+        return None
+
+    # Bootstrap exchange route handles its own single-use ticket validation.
+    if method == 'GET' and path == '/auth/bootstrap':
+        return None
+
+    # Vendored static JS libraries contain no user data; remote_device was already blocked above.
+    if method == 'GET' and path.startswith('/assets/'):
+        return None
+
+    # Internal routes are strictly local_tool only.
+    if path.startswith('/internal/'):
+        if principal.authenticated and principal.kind == 'local_tool':
+            return None
+        return AuthError(403, 'forbidden', '内部接口仅允许本机受信任工具访问')
+
+    # Legacy hook endpoint is strictly local_tool only.
+    if path == '/api/hook':
+        if principal.authenticated and principal.kind == 'local_tool':
+            return None
+        if not principal.authenticated:
+            return AuthError(401, 'authentication_required', '访问看板接口需要本机鉴权')
+        return AuthError(403, 'forbidden', '钩子接口仅允许本机受信任工具访问')
+
+    # All other /api/* routes require any authenticated principal (browser, local_tool, remote_device).
+    if path.startswith('/api/'):
+        if principal.authenticated:
+            return None
+        return AuthError(
+            401,
+            'authentication_required',
+            '访问看板接口需要鉴权，请从菜单栏点击「打开看板」或通过本机命令行重新打开',
+        )
+
+    # HTML dashboard entry requires an authenticated local browser cookie.
+    if method == 'GET' and is_page_path(path):
+        if principal.authenticated and principal.kind == 'browser':
+            return None
+        return AuthError(401, 'authentication_required', unauthorized_page_html(), html=True)
+
+    return None
+
+
+def _guide_html(title, heading, body_text):
+    safe_title = html.escape(title)
+    safe_heading = html.escape(heading)
+    safe_body = html.escape(body_text)
+    return (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        f'<title>{safe_title}</title>'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;'
+        'background:#f6f7f9;color:#1d2129;margin:0;padding:48px 20px;}'
+        '.card{max-width:460px;margin:0 auto;background:#fff;border:1px solid #e5e6eb;'
+        'border-radius:12px;padding:28px 24px;box-shadow:0 4px 16px rgba(0,0,0,.04);}'
+        'h1{font-size:18px;margin:0 0 12px;}p{font-size:14px;line-height:1.6;color:#4e5969;margin:0 0 12px;}'
+        'code{background:#f2f3f5;padding:2px 6px;border-radius:4px;font-size:13px;}</style></head>'
+        f'<body><div class="card"><h1>{safe_heading}</h1><p>{safe_body}</p>'
+        '<p>本机命令行也可以运行 <code>python3 scripts/open_board_url.py</code> 获取一次性打开链接。</p>'
+        '</div></body></html>'
+    )
+
+
+def unauthorized_page_html():
+    return _guide_html(
+        f'{identity.PRODUCT_NAME} - 需要本机鉴权',
+        '请从菜单栏重新打开看板',
+        '当前看板已开启本机接口鉴权，浏览器需要通过一次性引导链接获取本地会话 Cookie 才能访问。请点击菜单栏中的「打开看板」重新进入。',
+    )
+
+
+def bootstrap_error_html(message):
+    return _guide_html(
+        f'{identity.PRODUCT_NAME} - 引导链接无效',
+        '无法打开看板',
+        message,
+    )

@@ -3,7 +3,6 @@
 scripts/server.py is the thin entry point that captures RUNTIME before importing tatai and calls
 serve()."""
 import json
-import os
 import threading
 import time
 
@@ -16,17 +15,15 @@ from tatai.core.events import watch_board_events
 from tatai.core.watchers import refresh_antigravity_metadata
 from tatai.hosts.claude.metadata import refresh_claude_metadata
 from tatai.hosts.codex.watch import refresh_display_metadata, watch_observed_status, watch_rollouts
+from tatai.web.auth import write_private_text
 from tatai.web.handler import Handler
 
 
 def serve():
     paths.DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
     with Board((paths.HOST, paths.PORT), Handler) as board:
-        token_path = paths.DATA_DIR / 'token'
-        descriptor = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 384)
-        with os.fdopen(descriptor, 'w') as output:
-            output.write(board.token)
-        os.chmod(token_path, 384)
+        write_private_text(paths.DATA_DIR / 'token', board.token)
+        write_private_text(paths.DATA_DIR / 'connector-token', board.connector_token)
         threading.Thread(target=watch_rollouts, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_display_metadata, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_claude_metadata, args=(board,), daemon=True, name='board-claude-metadata').start()

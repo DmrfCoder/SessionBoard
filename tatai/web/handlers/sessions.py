@@ -50,7 +50,7 @@ class SessionHandlers:
             if not known:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
-        if self.headers.get('Origin') != f'http://{paths.HOST}:{paths.PORT}':
+        if not self.valid_write_origin():
             self.send_json(403, {'error': '来源无效'})
             return
         content_type = self.headers.get('Content-Type', '').split(';', 1)[0]

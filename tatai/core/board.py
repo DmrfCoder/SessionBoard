@@ -27,6 +27,7 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.codex.app import cached_codex_suggestions
+from tatai.web.auth import AuthManager, load_or_create_connector_token
 
 
 def observation_boundary(now):
@@ -119,6 +120,8 @@ class Board(ThreadingHTTPServer):
         self.transcript_lock = threading.RLock()
         self.usage_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
+        self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
+        self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
         try:
             markers = json.loads(paths.READ_MARKERS_FILE.read_text(encoding='utf-8'))
             self.read_markers = markers if isinstance(markers, dict) else {}
