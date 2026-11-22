@@ -6,8 +6,8 @@ The relay parses only these messages. Inner payloads are opaque bytes to it.
 import re
 
 from . import crypto
-from .constants import (ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_ENVELOPE_SIZE, MAX_INNER_MESSAGE_SIZE,
-                        NONCE_SIZE, PING_SIZE, PUBLIC_KEY_SIZE, RELAY_AUTH_LABEL, SIGNATURE_SIZE)
+from .constants import (ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_ENVELOPE_SIZE, NONCE_SIZE, PING_SIZE,
+                        PUBLIC_KEY_SIZE, RELAY_AUTH_LABEL, SIGNATURE_SIZE)
 from .errors import RelayProtocolError
 from .schedule import agent_id_for
 from .wire import Reader, u8, u16, u32
@@ -95,11 +95,10 @@ def parse_envelope(data):
     elif type_ in (EnvelopeType.CONN_CLOSE, EnvelopeType.CONN_CLOSED):
         envelope = Envelope(type_, conn_id=reader.u32(), code=reader.u16())
     elif type_ in (EnvelopeType.DATA, EnvelopeType.CLIENT_DATA):
+        # The payload limit (MAX_INNER_MESSAGE_SIZE) is enforced per connection by the endpoints, so one
+        # oversized client message ends that connection rather than the agent's whole relay link.
         conn_id = reader.u32() if type_ == EnvelopeType.DATA else None
-        payload = reader.rest()
-        if len(payload) > MAX_INNER_MESSAGE_SIZE:
-            raise RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'payload too large')
-        return Envelope(type_, conn_id=conn_id, payload=payload)
+        return Envelope(type_, conn_id=conn_id, payload=reader.rest())
     elif type_ in (EnvelopeType.PING, EnvelopeType.PONG):
         envelope = Envelope(type_, payload=reader.take(PING_SIZE))
     elif type_ == EnvelopeType.ERROR:
