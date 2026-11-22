@@ -267,6 +267,53 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertEqual(observed_sessions.metadata(self.board.sessions[self.sid])['desktop_local_id'], 'local_x1')
         self.assertFalse(claude_metadata.apply_claude_metadata(self.board, {NATIVE: {'title': '新'}}))
 
+    def test_native_turn_and_question_answer_clear_settled_followup(self):
+        self.hook('UserPromptSubmit', prompt='第一轮')
+        self.hook('Stop')
+        with self.board.lock:
+            self.board.followups[self.sid] = {
+                'provider': 'claude',
+                'status': 'failed',
+                'stopped': True,
+                'error': '这条追问已在看板上停止，没有执行完',
+                'updated_at': 100.0,
+            }
+        # Starting a new native Claude App turn clears the settled failed followup
+        self.hook('UserPromptSubmit', prompt='第二轮原生提问')
+        self.assertNotIn(self.sid, self.board.followups)
+
+        # Active confirmation_pending followup must NOT be cleared by a native prompt
+        with self.board.lock:
+            self.board.followups[self.sid] = {
+                'provider': 'claude',
+                'status': 'completed',
+                'confirmation_pending': True,
+                'updated_at': 200.0,
+            }
+        self.hook('UserPromptSubmit', prompt='第三轮')
+        self.assertIn(self.sid, self.board.followups)
+
+        # Answering a pending Claude question card clears a settled failed/stopped followup
+        with self.board.lock:
+            self.board.followups[self.sid] = {
+                'provider': 'claude',
+                'status': 'failed',
+                'stopped': True,
+                'error': '这条追问已在看板上停止，没有执行完',
+                'updated_at': 300.0,
+            }
+        ticket = claude_state.claude_waits(self.board).open(
+            self.sid, 'question', 60, {'questions': [{'question': '选哪个？', 'options': [{'label': 'A'}, {'label': 'B'}]}]}
+        )
+        status, body = self.call(
+            'POST',
+            f'/api/sessions/{self.sid}/questions',
+            {'question_id': ticket['id'], 'turn_id': ticket['id'], 'answers': {'q0': 'A'}},
+            origin=f'http://127.0.0.1:{paths.PORT}',
+        )
+        self.assertEqual(status, 200, body)
+        self.assertNotIn(self.sid, self.board.followups)
+
 
 if __name__ == '__main__':
     unittest.main()

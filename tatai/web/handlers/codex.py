@@ -15,7 +15,7 @@ import folder_picker
 
 from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups
-from tatai.core.followup_state import pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import image_prompt
@@ -185,6 +185,7 @@ class CodexHandlers:
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name, prompt_at=now)
+                _clear_settled_followup(self.server, sid)
             elif name == 'PreToolUse' and payload.get('provider') == 'trae' and current:
                 current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
             elif current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
@@ -230,6 +231,7 @@ class CodexHandlers:
                         current = {'session_id': session_id, 'title': title[:120], 'created_at': now}
                         self.server.sessions[session_id] = current
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=now, last_activity_at=now, last_event=event, prompt_at=now)
+                    _clear_settled_followup(self.server, session_id)
                 elif current is not None and (not current.get('turn_id') or not turn_id or current['turn_id'] == turn_id):
                     current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=event)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):

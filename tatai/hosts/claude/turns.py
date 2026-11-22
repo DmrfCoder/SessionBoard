@@ -12,6 +12,7 @@ import followup_outbox
 from tatai import paths
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.transcript_cache import _transcript_lock
+from tatai.hosts.claude.state import claude_stops
 from tatai.hosts.claude.transcript import _read_claude_file_items
 
 
@@ -122,6 +123,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
     )
     now = time.time()
     with board.lock:
+        claude_stops(board).pop(session_id, None)
         cur_task = board.sessions.get(session_id)
         if cur_task:
             cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,

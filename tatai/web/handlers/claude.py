@@ -21,7 +21,7 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session
-from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import image_prompt
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
@@ -62,6 +62,8 @@ class ClaudeHandlers:
         if not waits.resolve(session_id, 'question', ticket['id'], result):
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
+        with self.server.lock:
+            _clear_settled_followup(self.server, session_id)
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Claude 接收'})
 
     def handle_create_claude_session(self, payload):
@@ -502,6 +504,8 @@ class ClaudeHandlers:
                 elif name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
                     if name == 'UserPromptSubmit':
                         current['prompt_at'] = now
+                        if not event['injected_prompt'] and fstate.get('status') not in {'starting', 'running', 'waiting_session'}:
+                            _clear_settled_followup(self.server, sid)
                     if name == 'UserPromptSubmit' and current.get('status') != 'running':
                         current['turn_started_at'] = now
                     current.pop('standby_until', None)

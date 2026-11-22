@@ -19,12 +19,13 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.dispatch import launch_cli_followup_spec
-from tatai.core.followup_state import pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.transcripts import read_transcript
 from tatai.core.uploads import uploaded_image_path
 from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, wake_antigravity_app
-from tatai.hosts.antigravity.state import antigravity_sidecar, get_antigravity_transport_mode
+from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, get_antigravity_transport_mode
+from tatai.hosts.claude.state import claude_stops
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
 
@@ -51,9 +52,14 @@ class FollowupHandlers:
                 return
             if _is_app_bridge(bridge) and bridge.pending_questions():
                 result = bridge.answer_question(payload)
+                with self.server.lock:
+                    _clear_settled_followup(self.server, session_id)
                 self.send_json(200, result)
                 return
             result = self.server.questions.answer(session_id, payload)
+            if result.get('ok'):
+                with self.server.lock:
+                    _clear_settled_followup(self.server, session_id)
             self.send_json(200 if result.get('ok') else 502, result)
         except PermissionError:
             self.send_error(403)
@@ -320,6 +326,9 @@ class FollowupHandlers:
                     }
                     outbox_state = 'queued'
                 else:
+                    antigravity_stops(self.server).pop(session_id, None)
+                    if task.get('last_event') == 'board_stopped':
+                        task.pop('last_event', None)
                     sidecar_job_id = 'sc_' + secrets.token_hex(8)
                     sidecar_native_id = task.get('native_session_id') or session_id
                     self.server.followups[session_id] = {
@@ -373,6 +382,12 @@ class FollowupHandlers:
                     }
                     outbox_state = 'queued'
                 else:
+                    if provider == 'claude':
+                        claude_stops(self.server).pop(session_id, None)
+                    elif provider == 'antigravity':
+                        antigravity_stops(self.server).pop(session_id, None)
+                        if task.get('last_event') == 'board_stopped':
+                            task.pop('last_event', None)
                     self.server.followups[session_id] = {
                         'status': 'starting',
                         'error': None,

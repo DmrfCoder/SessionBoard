@@ -22,7 +22,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai.core.dispatch import dispatch_ready_cli_followups
-from tatai.core.followup_state import pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
@@ -217,9 +217,12 @@ class Board(ThreadingHTTPServer):
                     self.sessions[session_id] = current
                 if when >= current.get('updated_at', 0):
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
+                    _clear_settled_followup(self, session_id)
             elif event == 'user_message' and current is not None:
                 if title and current.get('title') in {'未命名任务', 'Untitled task'}:
                     current['title'] = title
+                if when >= current.get('updated_at', 0):
+                    _clear_settled_followup(self, session_id)
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
                 if (not current.get('turn_id') or current['turn_id'] == turn_id) and when >= current.get('updated_at', 0):
                     current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
