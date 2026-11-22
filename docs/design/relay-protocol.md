@@ -1075,6 +1075,18 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 | agent 多连接核心（注册表、撤销、事件） | `agent.py` | — |
 | 设备驱动（配对、连接、请求） | — | `client.js` |
 | 密钥存储接口 | — | `keystore.js`（内存实现、IndexedDB 实现） |
+| 浏览器端 I/O 层（M3-4a）：WebSocket、重连与状态 | — | `web/src/remote/link.js`、`connection.js` |
+| 浏览器端 I/O 层：看板的传输层（请求、上传、事件流、图片） | — | `web/src/net/relay.js` 及 `response.js`、`events.js`、`sse.js`、`streams.js`、`images.js` |
+| 浏览器端 I/O 层：配对页、说明页、状态条、外壳入口 | — | `web/src/remote/pairing.js`、`pages.js`、`status.js`、`status-bar.js`、`web/src/shell.js` |
+
+**浏览器端 I/O 层**（M3-4a，说明见 `web/README.md` 的「中继传输」与 `docs/design/relay-web-shell.md`）不在 `web/src/relay/` 里：协议核心保持与网络无关，I/O 层负责把它接到浏览器上——
+
+- `link.js` 打开 `wss://<下发外壳的主机>/v1/client`，把每条二进制消息交给 `RelayClient.receive()`，关闭码按 `4000 + code` 换回错误码交给 `linkClosed()`；文本帧按 `protocol_error` 结束。
+- `connection.js` 的 `RelayConnection` 每次连接新建一个 WebSocket 和一个 `RelayClient`，约每秒调用一次 `tick()`；按第 12 节的错误码区分「中继不可达」「电脑不在线」「需要换钥重连」（`rekey`、`replaced` 立即重连）、「连接太多」「额度用完」「可能被篡改」，退避重试；只有**经过认证**的 `revoked` / `device_not_recognized` 才删除本地配对记录并停止（T18：未认证的 ALERT 不改变本地状态）。
+- 传输层在一个会话上同时开的流不超过 ACCEPT 里的 `max_streams`；非事件流的响应体在响应头到达后立即在后台读完并归还额度。
+- 事件流在会话重建后自动在新会话上重开（18.2 第 6 条：看板旧代码在事件流 `error` 之后会自己刷新一次列表，换钥不丢更新）。
+
+`RelayClient.request()` 在 M3-4a 增加了两项（线上字节不变）：`signal`（AbortSignal，响应头之前也能取消，发 CANCEL(`cancelled`)）；`Blob` 请求体按 256 KiB 分片读取，该流待发字节达到 1 MiB 时暂停读取，等对端归还额度（8.3 节「I/O 层应当用 pending_bytes() 对数据源做背压」）。
 
 两边都实现了配对与握手的双方角色（JS 的 agent 角色只用于测试向量和单元测试）。所有状态机都是「喂入字节、吐出字节与事件」，不碰网络、线程和时钟（时间作为参数传入）。`import tatai.remote` 不需要 `cryptography`；缺失时 `crypto_available()` 为假，需要密码学的调用抛出带中文说明的 `CryptoUnavailable`。
 
@@ -1106,4 +1118,5 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 运行方式一律走统一入口：`make test`，或 `make test-py T=tests.test_relay_protocol`、`make test-js T=tests/test_relay_protocol.mjs`。
 
 - `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、配对确认（确认、拒绝、超时、等待期间配对记录过期、并发尝试中确认其一、更换二维码与设备离开、确认时设备数已满、等待期间的异常消息、关闭确认选项、校验码派生、agent link 保活）、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路（含设备主动关闭时不发 CONN_CLOSE、任何阶段都回中继的 PING）、缺依赖时可导入、中继复用的模块闭包；并调用 Node 运行下面的 JS 测试。
+- `tests/test_net_relay.mjs`（M3-4a）：浏览器端 I/O 层与传输层经假中继对 Python agent 核心：Response 与 EventSource 的兼容成员、请求头白名单、取消、并发流上限、8 MiB 流式上传与流量控制、事件流的解析与重开、图片、换钥、电脑离线、中继不可达、撤销、`device_not_recognized`、密钥丢失，以及配对的各种结局（拒绝后同一二维码重试、二维码已用、设备数已满、两台设备同扫一码、更换二维码、超时未确认、手机端取消、电脑不在线、中继不可达）。`tests/test_relay_shell.mjs` 测外壳各逻辑层，`tests/test_web_shell.mjs` 测外壳构建与 CSP。
 - `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量（含 PAIR_WAIT 与校验码）、JS 单元测试（含 client link 上回中继的 PING、ERROR(`replaced`)），以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对（两边校验码一致、等待期间发信封层保活、在电脑端确认）→ 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用 → 电脑端拒绝时手机得到经过认证的 `pairing_rejected`。
