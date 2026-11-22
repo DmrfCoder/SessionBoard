@@ -27,6 +27,7 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.hosts.antigravity import app as antigravity_app
 from tatai.hosts.antigravity import state as antigravity_state
 from tatai.core import prompts
 from tatai import paths
@@ -248,7 +249,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
 
         patches = [
             patch.object(paths, 'DATA_DIR', self.data),
-            patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
+            patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
             patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
@@ -528,7 +529,7 @@ sys.exit(1)
         self.assertEqual(f_wait['outbox'][0]['state'], 'queued')
 
         # Deterministically expire after SIDE_CAR_CLAIM_TIMEOUT
-        expired = server.expire_stale_sidecar_jobs(self.board, now=time.time() + server.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
+        expired = server.expire_stale_sidecar_jobs(self.board, now=time.time() + antigravity_app.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
         self.assertEqual(expired, 1)
         _, f_fail = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(f_fail['followup']['status'], 'failed')

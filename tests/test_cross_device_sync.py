@@ -14,6 +14,7 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.hosts.antigravity import app as antigravity_app
 from tatai.core import events
 from tatai.core import transcripts
 from tatai import paths
@@ -89,7 +90,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
 
         patches = [
             patch.object(paths, 'DATA_DIR', self.data),
-            patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
+            patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
             patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
