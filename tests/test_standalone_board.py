@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai.hosts.codex import watch as codex_watch
 from tatai.core import prompts
 from tatai import paths
 import confirmation_gate as gate
@@ -188,18 +189,18 @@ class WaitingFollowupTest(unittest.TestCase):
         self.state={'status':'waiting_session','not_sent':True,'bridge':self.bridge,
                     'client_request_id':self.bridge.request_id}
         self.board=SimpleNamespace(lock=threading.Lock(),followups={SID:self.state},update_followup=Mock())
-        ready=patch.object(server,'relay_health',return_value={'status':'ready','app_connected':True})
+        ready=patch.object(codex_watch,'relay_health',return_value={'status':'ready','app_connected':True})
         ready.start();self.addCleanup(ready.stop)
 
     def test_busy_original_host_is_not_retried(self):
         from app_native_bridge import NativeBusy
-        with patch.object(server,'native_session_idle',side_effect=NativeBusy('busy')):
+        with patch.object(codex_watch,'native_session_idle',side_effect=NativeBusy('busy')):
             server.retry_waiting_followups(self.board)
         self.bridge.start.assert_not_called()
         self.assertEqual(self.state['status'],'waiting_session')
 
     def test_idle_original_host_reuses_frozen_bridge_and_request_once(self):
-        with patch.object(server,'native_session_idle',return_value=True) as idle:
+        with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
             server.retry_waiting_followups(self.board)
             server.retry_waiting_followups(self.board)
         idle.assert_called_once_with(SID)
@@ -211,13 +212,13 @@ class WaitingFollowupTest(unittest.TestCase):
         for field,value in [('not_sent',False),('client_request_id','other-request')]:
             before=dict(self.state)
             self.state[field]=value
-            with patch.object(server,'native_session_idle',return_value=True) as idle:
+            with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
                 server.retry_waiting_followups(self.board)
             idle.assert_not_called();self.bridge.start.assert_not_called()
             self.state.update(before)
 
     def test_downstream_disconnected_never_queries_or_sends(self):
-        with patch.object(server,'relay_health',return_value={'status':'reconnecting','app_connected':False}),patch.object(server,'native_session_idle') as idle:
+        with patch.object(codex_watch,'relay_health',return_value={'status':'reconnecting','app_connected':False}),patch.object(codex_watch,'native_session_idle') as idle:
             server.retry_waiting_followups(self.board)
         idle.assert_not_called();self.bridge.start.assert_not_called()
 

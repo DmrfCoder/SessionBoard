@@ -15,6 +15,7 @@ import claude_hook_dispatch
 import claude_sessions
 import observed_sessions
 import server
+from tatai.hosts.codex import watch as codex_watch
 from tatai.core import events
 from tatai import paths
 import session_hosts as hosts
@@ -248,7 +249,7 @@ class ClaudeHTTPTests(unittest.TestCase):
     def test_codex_only_maintenance_skips_claude_sessions(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'status': 'running',
                                          'status_pending': True, 'updated_at': 1}
-        with patch.object(server, 'native_session_idle', side_effect=AssertionError('Codex App queried')):
+        with patch.object(codex_watch, 'native_session_idle', side_effect=AssertionError('Codex App queried')):
             server.reconcile_observed_status(self.board)
         self.assertTrue(self.board.sessions[self.sid]['status_pending'])
 
