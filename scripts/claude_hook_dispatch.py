@@ -84,8 +84,3 @@ def normalize(raw):
         'entrypoint': _text(raw.get('entrypoint'), 80),
         'transcript_path': transcript_path(raw, native),
     }
-
-
-def dispatch(raw):
-    """Return (normalized event, Hook output). P1 never alters the host."""
-    return normalize(raw), None
