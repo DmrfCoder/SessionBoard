@@ -18,9 +18,14 @@ public struct ServiceCommand: Equatable, Sendable {
     ]
 
     /// Directories a GUI app's minimal PATH lacks, where the host CLIs
-    /// (`codex`, `claude`, `agy`) usually live. Appended after the inherited PATH.
+    /// (`codex`, `claude`, `agy`, `node`) usually live. Appended after the
+    /// inherited PATH without invoking the user's login shell (design 1.2).
     public static func fallbackPath(home: URL) -> [String] {
-        ["/opt/homebrew/bin", "/usr/local/bin", home.appendingPathComponent(".local/bin").path,
+        ["/opt/homebrew/bin",
+         "/usr/local/bin",
+         home.appendingPathComponent(".local/bin").path,
+         home.appendingPathComponent(".volta/bin").path,
+         home.appendingPathComponent(".cargo/bin").path,
          "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     }
 
@@ -32,7 +37,8 @@ public struct ServiceCommand: Equatable, Sendable {
     public static func make(
         configuration: RuntimeConfiguration,
         inheritedEnvironment: [String: String],
-        home: URL
+        home: URL,
+        allowHookRegistration: Bool = true
     ) -> ServiceCommand {
         let identity = configuration.identity
         var environment = inheritedEnvironment.filter { key, _ in
@@ -47,6 +53,9 @@ public struct ServiceCommand: Equatable, Sendable {
         // A signed bundle is read-only: never write .pyc files next to the sources.
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["PYTHONUNBUFFERED"] = "1"
+        if !allowHookRegistration {
+            environment["TATAI_ALLOW_HOOK_REGISTRATION"] = "0"
+        }
         if environment["LANG"] == nil { environment["LANG"] = "en_US.UTF-8" }
         if environment["HOME"] == nil { environment["HOME"] = home.path }
         var path: [String] = []

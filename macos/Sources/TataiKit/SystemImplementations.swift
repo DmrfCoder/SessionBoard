@@ -109,11 +109,24 @@ public final class URLSessionBoardClient: BoardHTTPClient {
     }
 
     public func get(_ pathAndQuery: String) async throws -> HTTPResponse {
+        try await send(method: "GET", pathAndQuery: pathAndQuery, body: nil)
+    }
+
+    public func post(_ pathAndQuery: String, body: Data?) async throws -> HTTPResponse {
+        try await send(method: "POST", pathAndQuery: pathAndQuery, body: body)
+    }
+
+    private func send(method: String, pathAndQuery: String, body: Data?) async throws -> HTTPResponse {
         guard let url = URL(string: pathAndQuery, relativeTo: base) else {
             throw BoardHTTPError.unreachable("bad path " + pathAndQuery)
         }
         var request = URLRequest(url: url)
+        request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         if let token = try? String(contentsOf: tokenFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
             request.setValue(token, forHTTPHeaderField: "X-Board-Token")

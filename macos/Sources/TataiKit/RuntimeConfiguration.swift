@@ -38,12 +38,46 @@ public struct RuntimeConfiguration: Codable, Equatable, Sendable {
     public var runtimeRoot: URL
     public var dataDirectory: URL
     public var port: Int
+    /// App bundle URL when running in `.bundled` mode (nil in `.development`).
+    public var bundleURL: URL?
+
+    public init(mode: RunMode, identity: AppIdentity, pythonExecutable: URL, runtimeRoot: URL,
+                dataDirectory: URL, port: Int, bundleURL: URL? = nil) {
+        self.mode = mode
+        self.identity = identity
+        self.pythonExecutable = pythonExecutable
+        self.runtimeRoot = runtimeRoot
+        self.dataDirectory = dataDirectory
+        self.port = port
+        self.bundleURL = bundleURL
+    }
 
     public var serverScript: URL { runtimeRoot.appendingPathComponent("scripts/server.py") }
     public var logFile: URL { dataDirectory.appendingPathComponent("server.log") }
     public var instanceLockFile: URL { dataDirectory.appendingPathComponent("menubar.lock") }
     public var tokenFile: URL { dataDirectory.appendingPathComponent("token") }
+    public var serviceOwnerFile: URL { dataDirectory.appendingPathComponent("service-owner.json") }
+    public var interpreterFile: URL { dataDirectory.appendingPathComponent("runtime/interpreter") }
+    public var runtimeLocationFile: URL { dataDirectory.appendingPathComponent("runtime-location.json") }
+    public var bundleResourcesDirectory: URL? {
+        guard mode == .bundled, let bundleURL else { return nil }
+        return bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+    }
     public var boardURL: URL { URL(string: "http://127.0.0.1:\(port)/")! }
+
+    public func withInstalledRuntime(_ installed: InstalledRuntime) -> RuntimeConfiguration {
+        var copy = self
+        copy.pythonExecutable = installed.pythonExecutable
+        copy.runtimeRoot = installed.runtimeRoot
+        return copy
+    }
+
+    public func withRolledBackRuntime(_ rollback: RollbackResult) -> RuntimeConfiguration {
+        var copy = self
+        copy.pythonExecutable = rollback.pythonExecutable
+        copy.runtimeRoot = rollback.runtimeRoot
+        return copy
+    }
 
     /// Command line of the executable, already split from the program name.
     public struct Options: Equatable, Sendable {
@@ -154,16 +188,22 @@ public struct RuntimeConfiguration: Codable, Equatable, Sendable {
                 port: port)
             try configuration.validateDevelopment(home: home)
         } else {
-            // M4-5 installs the payload into an immutable release in the data
-            // directory and points runtimeRoot there (docs/design/macos-app.md 2.2).
-            // The skeleton runs it where the bundle keeps it.
+            // Bundled mode starts from the bundle payload and syncs into
+            // `<dataDirectory>/runtime/` before supervising the service
+            // (docs/design/macos-app.md 2.2). Optional `--data-dir` / `--port`
+            // flags allow isolated bundled-mode verification under $TMPDIR.
             let resources = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+            let data = options.dataDirectory.map { absoluteURL($0, home: home) }
+                ?? identity.productionDataDirectory(home: home)
+            let port = options.port ?? identity.defaultPort
+            guard (1024...65535).contains(port) else { throw ConfigurationError.invalidPort(port) }
             configuration = RuntimeConfiguration(
                 mode: .bundled, identity: identity,
                 pythonExecutable: resources.appendingPathComponent("python/bin/python3"),
                 runtimeRoot: resources.appendingPathComponent("payload", isDirectory: true),
-                dataDirectory: identity.productionDataDirectory(home: home),
-                port: identity.defaultPort)
+                dataDirectory: data,
+                port: port,
+                bundleURL: bundleURL)
         }
         guard fileExists(configuration.serverScript.path) else {
             throw ConfigurationError.missingServerScript(configuration.runtimeRoot.path)

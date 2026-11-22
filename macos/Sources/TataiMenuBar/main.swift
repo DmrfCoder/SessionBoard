@@ -42,7 +42,12 @@ if let path = options.renderIconPath {
 }
 
 let processEnvironment = ProcessInfo.processInfo.environment
-let home = FileManager.default.homeDirectoryForCurrentUser
+let home: URL = {
+    if let raw = processEnvironment["HOME"], raw.hasPrefix("/") {
+        return URL(fileURLWithPath: raw, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+}()
 let configuration: RuntimeConfiguration
 do {
     configuration = try RuntimeConfiguration.resolve(

@@ -60,14 +60,25 @@ final class FakeLauncher: ProcessLauncher {
 final class FakeHTTP: BoardHTTPClient {
     /// Answers by path; nil means connection refused.
     var responder: (String) -> HTTPResponse? = { _ in nil }
+    /// Optional POST responder; falls back to `responder` when nil.
+    var postResponder: ((String, Data?) -> HTTPResponse?)?
     /// Runs while a request is "in flight", before the answer is returned.
     var duringRequest: (() -> Void)?
     var requests: [String] = []
+    var postRequests: [(String, Data?)] = []
 
     func get(_ pathAndQuery: String) async throws -> HTTPResponse {
         requests.append(pathAndQuery)
         duringRequest?()
         guard let response = responder(pathAndQuery) else { throw BoardHTTPError.unreachable("refused") }
+        return response
+    }
+
+    func post(_ pathAndQuery: String, body: Data?) async throws -> HTTPResponse {
+        postRequests.append((pathAndQuery, body))
+        duringRequest?()
+        let response = postResponder?(pathAndQuery, body) ?? responder(pathAndQuery)
+        guard let response else { throw BoardHTTPError.unreachable("refused") }
         return response
     }
 }

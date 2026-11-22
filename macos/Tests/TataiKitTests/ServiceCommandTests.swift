@@ -46,8 +46,31 @@ final class ServiceCommandTests: XCTestCase {
         let path = command.environment["PATH"]!.split(separator: ":").map(String.init)
         XCTAssertEqual(path.first, "/custom/bin")
         XCTAssertEqual(path.count, Set(path).count, "no duplicates")
-        for directory in ["/opt/homebrew/bin", "/usr/local/bin", "/tmp/tatai-tests/home/.local/bin", "/usr/bin", "/bin"] {
+        for directory in [
+            "/opt/homebrew/bin", "/usr/local/bin",
+            "/tmp/tatai-tests/home/.local/bin",
+            "/tmp/tatai-tests/home/.volta/bin",
+            "/tmp/tatai-tests/home/.cargo/bin",
+            "/usr/bin", "/bin",
+        ] {
             XCTAssertTrue(path.contains(directory), directory)
         }
+    }
+
+    func testTranslocatedFlagPropagatesToEnvironmentWhenHookRegistrationDisallowed() {
+        let disallowed = ServiceCommand.make(
+            configuration: Fixtures.configuration(),
+            inheritedEnvironment: [:],
+            home: Fixtures.home,
+            allowHookRegistration: false
+        )
+        XCTAssertEqual(disallowed.environment["TATAI_ALLOW_HOOK_REGISTRATION"], "0")
+        let allowed = ServiceCommand.make(
+            configuration: Fixtures.configuration(),
+            inheritedEnvironment: [:],
+            home: Fixtures.home,
+            allowHookRegistration: true
+        )
+        XCTAssertNil(allowed.environment["TATAI_ALLOW_HOOK_REGISTRATION"])
     }
 }
