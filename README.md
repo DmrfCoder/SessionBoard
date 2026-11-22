@@ -1,54 +1,111 @@
-# SessionBoard
+# 塔台（Tatai）
 
-独立的 Codex / TRAE / Claude / Antigravity 会话看板。代码、运行时、插件、数据和发布均不依赖 LarkAI。
+> **把四家 AI 编程会话，收进一座塔台。**  
+> macOS 菜单栏常驻 · 七端统一观测与控制 · 手机国内直连免代理 · 飞书卡片内审批 · 端到端加密
 
-## 运行与安装
+**塔台（Tatai）** 是一款运行在 macOS（13+）上的多宿主 AI 编程会话控制看板。它把你在电脑上同时开启的 **Codex、Claude、Antigravity 与 TRAE** 会话统一汇总到一个清爽界面里；离开电脑时，你只需在手机浏览器打开链接，不装 App、不挂代理，即可随时查看进度、发追问、批准命令、回答提问，或直接在飞书消息卡片上点一下放行。
 
-- 本地地址：`http://127.0.0.1:50544/`。
-- 数据：`~/.codex/session-board-ui/`，保留图片、未读、确认设置、请求记录、续写映射（`cli_continuations`）、TRAE 历史、Claude 与 Antigravity 集成登记。
-- 自启项：`com.codex.session-board-ui`。
-- 完整安装/升级：`python3 scripts/project_lifecycle.py install`；恢复此前登记的 TRAE、Claude 与 Antigravity 集成。仅更新后台与 Codex 插件可使用 `python3 scripts/project_install.py --apply`。
-  - `--no-codex-plugin`：只装后台服务和运行时，不改 Codex 配置（例如只用 Claude 或 Antigravity 的机器）。之后的 `install` 沿用上次的选择；`--codex-plugin` 可重新加上。
-  - `--claude`：安装时同时启用 Claude 插件。
-  - `--antigravity`：安装时同时启用 Antigravity 插件。
-- Claude 插件单独管理：
-  - 启用 / 升级：`python3 scripts/project_lifecycle.py claude-enable`
-  - 停用：`python3 scripts/project_lifecycle.py claude-disable`（之后的 `install` 不再恢复它）
-  - 状态：`python3 scripts/project_lifecycle.py claude-status`
-- Antigravity 插件单独管理：
-  - 启用 / 升级：`python3 scripts/project_lifecycle.py antigravity-enable`
-  - 停用：`python3 scripts/project_lifecycle.py antigravity-disable`（之后的 `install` 不再恢复它）
-  - 状态：`python3 scripts/project_lifecycle.py antigravity-status`
-- 重启：`python3 scripts/project_lifecycle.py restart`。
-- 卸载：`python3 scripts/project_lifecycle.py uninstall`；保留用户数据，Claude 与 Antigravity 选择也保留，重新 `install` 时恢复。
-- 重新安装沿用原数据，独立回滚使用安装报告中前一不可变运行时。
+---
 
-### 外网访问（每台 Mac 一个地址）
+## 核心特性
 
-- 每台 Mac 通过 SSH 反向隧道把本机看板（50544）转发到 jofun.net 服务器上自己的端口，服务器上的网关按路径区分：原 Mac 为 `/condex/`（隧道端口 50542），Mac mini 为 `/condex-mini/`（隧道端口 50552、网关 50553）。
-- 本机配置都在数据目录：`remote-personal-url`（本机个人链接；存在时安装程序会创建隧道自启项 `com.codex.session-board-tunnel`）、`tunnel-remote-port`（服务器端口，默认 50542）、`tunnel-ed25519`（隧道专用密钥；服务器 `authorized_keys` 中限制为只能监听本机端口、不能登录 shell）。
-- 新增一台 Mac：在服务器上执行 `deploy/add_mac_gateway.sh`（可用 `NAME`、`GW_PORT`、`TUNNEL_PORT` 指定路径和端口），再在该 Mac 写好上述三个文件后执行 `install`。
-- 查看本机个人链接：`cat ~/.codex/session-board-ui/remote-personal-url`。
+1. **全家桶七端统一管理**  
+   同时接入 **Codex（App / 命令行）**、**Claude（桌面 App Code 标签页 / Claude Code 命令行）**、**Antigravity（2.0 桌面端与 IDE / `agy` 命令行）** 与 **TRAE**，按项目自动归类、单会话无缝合并续写记录，且桌面端原会话零阻塞观测。
+2. **控制端国内直连、无需代理**  
+   手机、平板或另一台电脑通过国内托管中继与你的 Mac 通信，4G/5G/公司 Wi-Fi 均可直开，不需要在控制设备上配置代理。  
+   > **边界说明**：本产品解决的是**控制端**免代理访问；运行 AI 工具的**电脑端**仍需满足各厂商原本的登录状态与网络条件。
+3. **飞书卡片内直接审批与通知**  
+   直连你自己的飞书企业自建应用长连接（不需要公网 IP，也不经过中继服务器）。任务完成、需要命令审批、等待业务提问或运行出错时自动推送卡片，在飞书里点一下即可批准/拒绝或选择答案，看板与飞书状态实时双向同步。
+4. **控制端网页免安装**  
+   手机上不需要安装任何原生 App，微信、飞书、Safari、Chrome 扫码配对后即可使用，支持多台 Mac 一键切换。
 
-## 三宿主统一工作流（App 实时观测 + Turbo CLI 主动续写 + 同会话合并）
+---
 
-Codex（ChatGPT）、Claude 与 Antigravity 采用统一的主动执行架构（TRAE 为纯 GUI IDE，保持原对话钩子桥接）：
+## 端到端加密安全架构
 
-- **桌面端零阻塞实时观测**：读取各宿主原生会话记录文件展示对话、工具过程、图片附件与剩余配额；桌面端回合结束立即释放（不挂起 `Stop` 待命窗口，不拦截本机权限弹窗）。
-- **看板追问与新建默认 Turbo 免授权主动执行**：
-  - **Codex (`codex app-server`)**：默认传入 `approvalPolicy: "never"` 与 `sandbox: "danger-full-access"`；优先直连 `thread/resume` 原会话，若桌面端正打开该会话锁写则自动毫秒级回退为 `thread/fork`，无需依赖伴随进程在线。
-  - **Claude (`claude -p`)**：默认传入 `--permission-mode bypassPermissions --output-format stream-json --verbose`；首次追问桌面会话使用 `--resume <app_id> --fork-session --session-id <cli_id>` 无损克隆上下文，后续连续追问直接 `--resume <cli_id>`。
-  - **Antigravity（双通道：`App 原会话直连` 默认 / `Turbo CLI` 可一键切换）**：
-    - **App 原会话直连（默认）**：通过官方插件 Sidecar（`session-board-antigravity/app_bridge`）调用 Antigravity 内置 `agentapi`（`send-message` / `new-conversation`），直接在桌面端原会话中执行追问与新建任务，沿用桌面端账号与订阅额度；首次使用需在 Antigravity 桌面端左侧 Automations 面板启用「SessionBoard App Bridge」。
-    - **Turbo CLI（`agy -p`，设置面板一键切换）**：传入 `--dangerously-skip-permissions --output-format stream-json`；首次追问桌面会话自动从 `transcript_full.jsonl` 提取结构化交接包（`~/.codex/session-board-ui/handoffs/`）启动续写，后续连续追问直接 `--conversation <cli_id>`，并支持按轮选择模型与思考深度。
-- **单一会话合并展示**：续写产生的 `cli_id` 由 `cli_continuations` 绑定到原会话并从左侧列表去重隐藏，前端在同一个会话时间线中无缝拼接桌面轮次与看板 CLI 轮次（带 `CLI` 标记），右上角支持一键复制终端续接命令（`codex resume` / `claude --resume` / `agy --conversation`）。
-- **双向无缝上下文回传**：当回到电脑在原桌面 App 输入下一句话时，官方钩子（Antigravity `PreInvocation` `injectSteps`、Claude `UserPromptSubmit` `additionalContext`、Codex `UserPromptSubmit` `additionalContext`）自动把看板期间 CLI 完成的操作与结论摘要一次性注入原会话；若回电脑聊了几轮后再次回到看板追问，也会自动同步桌面端新增轮次。
-- **结构化业务提问卡、模型切换与秒级停止**：仅当模型主动调用 `ask_question` / `AskUserQuestion` / `request_user_input` 询问业务决策时才在看板弹出点选卡片；三大宿主的追问均支持按需切换下一轮模型与思考深度；看板发起的运行轮次点「停止」直接终止对应后台 CLI 子进程，秒级停下（若桌面端原会话正在运行时发追问，则自动在本轮 `Stop` 结束瞬间接力执行）。
+控制端远程访问采用 **零内容信任中继** 架构（完整规范见 [docs/design/relay-protocol.md](docs/design/relay-protocol.md)）：
 
-## 边界
+```text
++-------------------------------+         TLS + E2EE 密文帧         +---------------------------+
+|         你的 Mac（塔台）        | <==============================> |     手机 / 平板浏览器       |
+|  - 本机服务仅监听 127.0.0.1      |   ECDH P-256 + ECDSA P-256      |  - WebCrypto 不可导出私钥  |
+|  - 长期密钥 0600 存本机目录      |   HKDF-SHA256 + AES-256-GCM     |  - 密钥存 IndexedDB       |
+|  - 本地接口二次白名单 + 远程上限  |               ||                |  - 可复现外壳 + SRI 校验   |
++-------------------------------+               ||                +---------------------------+
+                                                vv
+                                 +------------------------------+
+                                 |        国内托管 / 自建中继      |
+                                 |  仅见 agent_id、连接与密文字节  |
+                                 |  看不到会话标题、提示词与路径    |
+                                 +------------------------------+
+```
 
-仅展示会话、消息、图片、用量，并管理通用会话新建与续写。它不读取问题档案或工作流数据库，不拥有章节、评审、业务产物或发布器。
+- **配对密钥不进服务器**：二维码里的 128 位一次性配对密钥位于 URL `#` 片段（浏览器永不发给服务器），扫码打开后立即抹除，仅用于认证首次公钥交换。
+- **电脑端 6 位校验码确认**：首次配对时，手机与电脑同时展示相同的 6 位数字校验码，需你在电脑上（或已配对设备上）核对一致后点击确认，防止二维码外泄被抢先配对。
+- **已知局限与缓解**：由于控制端网页由中继域名下发，「中继看不到内容」依赖于下发的前端外壳代码未被篡改。为此我们开源本机端与外壳源码、提供逐字节可复现构建与 `SHA256SUMS` / SRI 哈希核验，并完整支持**自建中继**（详见 [docs/guide/remote-relay.md](docs/guide/remote-relay.md)）。
 
-“先确认需求”仅约束本看板发起的网页请求（首轮以只读模式复述方案，确认后再以 Turbo 模式执行），不接管原会话中的其他业务工作流。
+---
 
-迁移工具 `scripts/migrate_data.py` 只复制看板所属数据及 TRAE 观测历史；不复制业务请求队列、档案/工作流数据库、原服务 token 或原会话投递回执。
+## 5 分钟快速上手
+
+1. **下载并安装**  
+   下载 macOS 通用安装包（支持 Apple Silicon 与 Intel，macOS 13+），双击 `.dmg` 将 **塔台** 拖入「应用程序」文件夹（请勿直接在「下载」文件夹里打开，详见 [安装指南](docs/guide/install.md)）。
+2. **首次引导接入宿主**  
+   打开塔台后，菜单栏图标自动拉起本机服务并打开引导页：自动探测已安装的 Codex / Claude / Antigravity / TRAE，按需勾选接入对应插件与钩子（每项均可随时单独撤销）。
+3. **按端选择权限档位**  
+   为每个端独立选择 **每次询问**、**自动放行编辑** 或 **完全免授权（Turbo）**（默认绝不替你开启免授权），并可设置手机远程操作时的最高权限上限。
+4. **手机扫码配对（可选）**  
+   在设置页开启远程访问 → 用手机扫码 → 核对电脑与手机两端一致的 6 位校验码并点确认，即可脱离局域网随时操控。
+5. **绑定飞书通知（可选）**  
+   按 [飞书接入指南](docs/guide/feishu.md) 填写自建应用 App ID / App Secret 并开启长连接回调，即可在飞书里接收提醒与一键审批。
+
+> 开发者若需从源码运行测试或本地开发菜单栏应用，可使用 `make test`、`make build-check`、`make macos-test` 与 `macos/scripts/run-dev.sh`（历史脚本安装笔记已归档至 [docs/legacy-readme.md](docs/legacy-readme.md)）。
+
+---
+
+## 七端支持能力总表
+
+| 宿主端 | 实时观测 | 看板追问 | 看板新建 | 停止回合 | 模型 / 深度切换 | 结构化提问卡 | 权限档位与审批卡 |
+|---|---|---|---|---|---|---|---|
+| **Codex App** | 支持 | 原地续写，锁写时自动分叉合并 | 支持 | 支持 | 支持 | 支持（含原生回合） | `每次询问` / `自动放行编辑` / `Turbo` |
+| **Codex 命令行** | 支持 | App Server 续写 | 支持 | 看板回合支持 | 支持 | 看板回合支持 | `每次询问` / `自动放行编辑` / `Turbo` |
+| **Claude App**（Code 标签页） | 支持 | `claude -p` 分叉续写并合并，回 App 自动回传摘要 | —（新建归 CLI 端） | 支持 | 支持 | 看板回合支持 | `每次询问` / `自动放行编辑` / `Turbo` |
+| **Claude Code 命令行** | 支持 | 原地 / 分叉续写 | 支持（需显式信任文件夹） | 支持 | 支持 | 看板回合支持 | `每次询问` / `自动放行编辑` / `Turbo` |
+| **Antigravity App**（2.0 / IDE） | 支持 | 默认 App 原会话直连，可一键切换 CLI 通道 | 支持 | 支持 | CLI 通道支持 | CLI 通道支持 | `沿用宿主设置`（v1.0 只读） |
+| **Antigravity 命令行（`agy`）** | 支持 | `agy acp` / CLI 原地续写 | 支持 | 支持 | 支持 | 支持 | `每次询问` / `自动放行编辑` / `Turbo` |
+| **TRAE** | 支持（钩子 + 原生桥接） | 原对话领取执行 | — | 在原对话操作 | 沿用原对话 | — | `沿用宿主设置`（v1.0 只读） |
+
+各端详细原理与注意事项见 [docs/guide/hosts.md](docs/guide/hosts.md)。
+
+---
+
+## 文档导航
+
+### 用户指南（`docs/guide/`）
+
+- [安装、迁移与卸载](docs/guide/install.md)：macOS 安装步骤、开机自启、旧版脚本迁移与干净卸载
+- [七端宿主接入说明](docs/guide/hosts.md)：Codex / Claude / Antigravity / TRAE 各端接入细节与能力边界
+- [权限档位与远程上限](docs/guide/permissions.md)：三档权限模式、单会话覆盖与 `remote_cap` 防护
+- [远程中继、扫码配对与自建部署](docs/guide/remote-relay.md)：端到端加密说明、内置浏览器注意点、外壳哈希核验及完整 nginx / CSP 自建中继部署指南
+- [飞书通知与卡片审批](docs/guide/feishu.md)：企业自建应用 9 步配置清单、长连接回调与群聊操作白名单
+- [故障排查与健康诊断](docs/guide/troubleshooting.md)：健康面板、版本未验证提示、常见错误码与脱敏排查
+
+### 官网单页与技术设计文档
+
+- 产品官网单页源码：[site/index.html](site/index.html)（零海外外链，纯本地离线可开）
+- 历史脚本安装与开发笔记归档：[docs/legacy-readme.md](docs/legacy-readme.md)
+- 完整架构与发布设计文档：
+  - [对外发布产品方案](docs/product-release-plan.md)
+  - [macOS 菜单栏应用设计](docs/design/macos-app.md)
+  - [中继协议规范 v1](docs/design/relay-protocol.md) 与 [中继网页外壳](docs/design/relay-web-shell.md)
+  - [本机接口鉴权（D8）](docs/design/local-auth.md) 与 [权限档位与审批](docs/design/permission-tiers.md)
+  - [飞书直连通道设计](docs/design/feishu-channel.md)
+  - [签名公证与 Sparkle 自动更新](docs/design/release-packaging.md)
+  - [改名切换与数据目录迁移](docs/design/rename-migration.md)
+
+---
+
+## 开源协议
+
+- 本仓库（塔台 macOS 客户端、本机后台服务、宿主适配器、中继客户端连接器、控制端网页外壳及完整中继协议规范）采用 **[Apache License 2.0](LICENSE)** 开源。
+- 官方托管中继服务端位于独立私有仓库维护，但中继通信协议与网页外壳构建完全公开，你可随时依照 [自建中继部署指南](docs/guide/remote-relay.md) 独立部署专属中继服务。
