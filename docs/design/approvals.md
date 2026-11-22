@@ -7,7 +7,7 @@
 > 测试：`tests/test_approvals.py`、`tests/test_antigravity_acp.py`、`tests/test_permission_tiers.py`
 
 > [!NOTE]
-> M2-2 已完成第 11 节清单的全部后端接入（七端权限存储与 HTTP 接口、`Board` 挂载与票据 HTTP 接口、Claude `claude_stdio`、Codex `codex_app_server`、Antigravity `agy_acp`），接口契约与接入细节见 [`docs/design/permission-tiers.md`](permission-tiers.md)。
+> M2-2 已完成第 11 节清单的全部后端接入（七端权限存储与 HTTP 接口、`Board` 挂载与票据 HTTP 接口、Claude `claude_stdio`、Codex `codex_app_server`、Antigravity `agy_acp`），接口契约与接入细节见 [`docs/design/permission-tiers.md`](permission-tiers.md)。M2-3 已完成看板审批卡前端与输入区权限档位组件（`web/src/approvals/`，同时接入本机 `bridge.js` 与中继外壳 `shell.js`），测试见 `tests/test_approval_cards_ui.cjs`。
 
 本任务（M2-3a）交付了两块独立部件（票据核心与 ACP 运行器）；第 11 节记录给接入任务的原始清单。
 
@@ -351,3 +351,14 @@ build_acp_command(tier, agy_bin=None)   # [agy, 'acp'] (+ '--dangerously-skip-pe
 | 停止：干净取消，宿主撤销挂起请求，票据标为 `superseded` | `supersede`、`close_turn`；ACP `interrupt` / `_cancel_turn` / `_on_tool` | `test_withdrawal_cancellation_and_turn_close_do_not_answer_the_host`、`test_interrupt_sends_session_cancel_and_supersedes_open_tickets`、`test_host_withdrawal_supersedes_the_ticket` |
 | 远程上限：记录 `decided_by.via`，上限低于档位时远程只能拒绝 | `policy.allowed_decisions`、`make_store_policy`、`store._allowed`、`options_for` | `RemoteCapTests` |
 | 看板插件钩子不对看板回合给出权限决定 | 不在本任务范围（插件代码未改）；ACP 回合的钩子行为与 M0-3 相同 | 接入任务负责 |
+
+## 13. 看板审批卡前端实现（M2-3）
+
+- **模块边界**：新增 ES 模块 `web/src/approvals/{constants,api,cards,permissions-ui,index}.js` 与样式 `web/src/styles/approvals.css`，同时在 `web/src/bridge.js` 和 `web/src/shell.js` 挂载至 `Tatai.approvals`，所有中文文案收入 `web/src/i18n/zh-CN.js`（`approvals.*` / `permissions.*` / `status.pendingApprovalsBadge`）。
+- **严格 CSP 与纯文本安全**：全部审批卡与权限选择器均通过 `createElement` + `textContent` + CSS 类名构建，不使用 `innerHTML`、内联 `style` 属性或内联事件属性；所有后端请求统一经 `Tatai.net.request` 发送（本机直连与中继加密外壳一致）。
+- **拉取与实时同步**：打开会话、`refreshOnce()` 检测到 `pending_approvals > 0` / `needs_approval` 变化 / SSE 推送运行中更新 / 会话刚结束时拉取 `GET /api/approvals?session_id=<sid>`；对列表项缺少内存 `detail` 的 `pending` 票据按需拉取 `GET /api/approvals/<id>` 并缓存。左侧会话行在 `pending_approvals > 0` 时展示独立「待审批（N）」徽章，与「待回答」问题卡区分。
+- **卡片交互与状态收敛**：
+  - 严格按后端返回的 `ticket.actions` 渲染按钮；`deny_with_message` 展开说明输入框并校验非空；`pending` 票据仅剩拒绝类按钮时显示远程上限提示。
+  - 按 `expires_at` 每秒原地刷新倒计时（不重建 DOM、不打断输入），归零时自动刷新票据状态。
+  - `POST /api/approvals/<id>/decide` 防重入锁定按钮；处理 `200`（含 `delivered === false` 未送达警告）、`409`（自动拉取最新票据并展开展示终态与 `decided_by.via`：本机 / 远程设备 / 飞书 / 系统超时）、`403`、`400`。
+  - 已决/已过期/已取代票据折叠为紧凑已处理条（可展开回看）；看板重启作废的 `cancelled` 票据保持展开并醒目提示「看板重启导致该次待决审批已作废，请重新发送追问发起」。

@@ -178,3 +178,15 @@
   - 当恢复旧会话失败并回退新建 ACP 会话时，`on_session_id` 检测 `runner.resume_failed` 并调用 `cli_continuations.bind_child` 将新会话 ID 绑定为根会话子续写，确保左侧会话列表绝不分裂；
   - `AcpTurnRunner` 支持 `read_only=True`（需求确认复述轮次）：强制以 `ask` / `default` 模式运行（绝不带 `--dangerously-skip-permissions`）并在 `_on_permission` 直接拒绝工具调用，不开审批票据；
   - 仅当存量单元测试显式对 `cli_turn_runner.CliTurnRunner` 或 `cli_turn_runner.build_antigravity_command` 打补丁时回落到旧 `CliTurnRunner` 路径，保持存量测试 100% 兼容。
+
+## 4. 输入区权限档位组件与按会话覆盖（M2-3）
+
+- **核心模块**：`web/src/approvals/permissions-ui.js`、`web/src/approvals/index.js`、`web/src/styles/approvals.css`、`web/src/legacy/approvals-bindings.js`；测试见 `tests/test_approval_cards_ui.cjs`。
+- **常驻档位胶囊**：位于输入区工具栏（模型/思考深度选择器旁），依据会话的 `permission_tier` 与 `permission_override` 显示：
+  - `ask`（「每次询问」）、`auto_edit`（「自动放行编辑」）、`turbo`（「完全免授权 (Turbo)」，采用醒目琥珀/橙红警示色 `.tier-turbo`）；已临时覆盖时附加「本会话」徽标。
+  - `host`（「沿用宿主设置」，用于 `antigravity_app` 与 `trae`）：只读胶囊，不展示切换下拉，附悬浮与点击可展开的只读说明「该端由桌面应用或 IDE 自身控制权限」。
+- **按会话覆盖与 Turbo 风险确认**：
+  - 点击可控端胶囊弹出轻量单选面板，支持切换 `ask` / `auto_edit` / `turbo`，已覆盖时提供「恢复默认端配置」（`PUT /api/sessions/<uuid>/permission` 传 `{"tier": null}`）。
+  - 本浏览器首次主动从非 `turbo` 切至 `turbo` 时，在面板内给出风险确认（「模型将直接执行命令与修改文件而不再询问确认」），用户点击确认后才发送请求并将确认状态记入 `localStorage`（不可用时退回内存）。
+  - 当接口返回 `403`（`error: "remote_cap_exceeded"`）时，在面板内展示友好中文提示，引导在电脑端操作或调整远程上限。
+- **新建会话草稿态**：启动时及进入草稿态时经 `Tatai.net` 读取 `GET /api/permissions`，按当前所选宿主/通道映射目标端（`codex_cli` / `claude_cli` / `antigravity_app` / `antigravity_cli`），在胶囊与草稿说明区展示对应端的默认权限档位说明。
