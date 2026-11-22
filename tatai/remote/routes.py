@@ -45,19 +45,31 @@ MIB = 1024 * KIB
 
 
 def _absolute_path(value):
-    """``path=<encoded absolute path>``: percent-encoded, decoding to an absolute path without NUL."""
+    """``path=<encoded absolute path>``: percent-encoded, decoding to an absolute path without NUL or CR/LF."""
     if not re.fullmatch("[A-Za-z0-9._~!*'()%/+-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
         return False
     decoded = unquote(value, errors='strict')
-    return decoded.startswith('/') and '\x00' not in decoded and len(decoded) <= 4096
+    return (
+        decoded.startswith('/')
+        and '\x00' not in decoded
+        and '\r' not in decoded
+        and '\n' not in decoded
+        and len(decoded) <= 4096
+    )
 
 
 def _file_ref(value):
-    """``path=<encoded file ref>``: percent-encoded file path or file:// URI without NUL bytes."""
+    """``path=<encoded file ref>``: percent-encoded file path or file:// URI without NUL or CR/LF."""
     if not re.fullmatch("[A-Za-z0-9._~!*'()%/+:@,-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
         return False
     decoded = unquote(value, errors='strict')
-    return bool(decoded.strip()) and '\x00' not in decoded and len(decoded) <= 4096
+    return (
+        bool(decoded.strip())
+        and '\x00' not in decoded
+        and '\r' not in decoded
+        and '\n' not in decoded
+        and len(decoded) <= 4096
+    )
 
 
 class Param:
@@ -194,6 +206,29 @@ def _query_ok(route, query):
     return True
 
 
+_HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+
+def _parse_headers(headers):
+    """Validate request headers: no duplicates, no CR/LF/NUL/non-printable ASCII (defense in depth)."""
+    parsed = {}
+    for pair in (headers or ()):
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            return None
+        name, value = pair
+        if not isinstance(name, str) or not isinstance(value, str):
+            return None
+        if not _HEADER_NAME.fullmatch(name) or len(name) > 64 or len(value) > 512:
+            return None
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
+            return None
+        key = name.lower()
+        if key in parsed:
+            return None
+        parsed[key] = value
+    return parsed
+
+
 def media_type(value):
     return (value or '').split(';', 1)[0].strip().lower()
 
@@ -216,11 +251,14 @@ def check_request(method, target, headers, body_length, capabilities, routes=ROU
             return _deny(403, 'capability', route)
     if not _query_ok(route, query):
         return _deny(400, 'query', route)
+    parsed_headers = _parse_headers(headers)
+    if parsed_headers is None:
+        return _deny(400, 'headers', route)
     if route.body is NO_BODY:
         if body_length:
             return _deny(400, 'body', route)
         return Decision(True, 0, 'ok', route)
-    content_type = media_type(dict(headers).get('content-type'))
+    content_type = media_type(parsed_headers.get('content-type'))
     if route.body == JSON and content_type != 'application/json':
         return _deny(415, 'content_type', route)
     if route.body == IMAGE and content_type not in IMAGE_TYPES:

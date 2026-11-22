@@ -8,6 +8,7 @@ credentials, keys, and board secrets.
 import os
 from pathlib import Path
 import re
+import stat
 from urllib.parse import quote, unquote
 
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.IGNORECASE)
@@ -26,7 +27,23 @@ SENSITIVE_DIR_PARTS = frozenset({
 })
 SENSITIVE_DIR_PARTS_LOWER = frozenset({'.ssh', '.gnupg', '.aws', '.kube'})
 SENSITIVE_KEY_NAMES = frozenset({'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa'})
-SENSITIVE_KEY_EXTS = frozenset({'.pem', '.key', '.p12', '.pfx', '.mobileprovision'})
+SENSITIVE_KEY_PREFIXES = ('id_rsa.', 'id_ed25519.', 'id_ecdsa.', 'id_dsa.')
+SENSITIVE_CREDENTIAL_NAMES = frozenset({'.netrc', '.npmrc', '.pypirc', '.git-credentials'})
+SENSITIVE_KEY_EXTS = frozenset({'.pem', '.key', '.p12', '.pfx', '.p8', '.jks', '.keystore', '.mobileprovision'})
+BOARD_SECRET_FILES = frozenset({
+    'token',
+    'connector-token',
+    'feishu-settings.json',
+    'feishu-secret.json',
+    'remote-settings.json',
+    'auth-settings.json',
+    'permissions.json',
+    'approvals.json',
+    'pinned-sessions.json',
+    'confirmation-settings.json',
+    'confirmation-pending.json',
+})
+BOARD_DB_EXTS = ('.sqlite3', '.sqlite3-wal', '.sqlite3-shm', '.db', '.db-wal', '.db-shm')
 
 MARKDOWN_EXTS = frozenset({'.md', '.markdown', '.mdx'})
 IMAGE_MIME = {
@@ -191,6 +208,9 @@ def _board_data_dirs(*, data_dir=None, home=None):
     default_dir = home_path / parent / name
     if default_dir not in board_dirs:
         board_dirs.append(default_dir)
+    app_support_dir = home_path / 'Library' / 'Application Support' / 'Tatai'
+    if app_support_dir not in board_dirs:
+        board_dirs.append(app_support_dir)
     return board_dirs
 
 
@@ -205,18 +225,26 @@ def _is_hard_denied(resolved, *, data_dir=None, home=None):
 
     name = resolved.name
     lower = name.lower()
-    if lower.startswith('.env') or lower.startswith('.local-credentials') or lower == '.netrc':
+    if lower.startswith('.env') or lower.startswith('.local-credentials') or lower in SENSITIVE_CREDENTIAL_NAMES:
         return True
-    if lower in SENSITIVE_KEY_NAMES or lower.startswith('id_rsa.') or lower.startswith('id_ed25519.'):
+    if lower in SENSITIVE_KEY_NAMES or any(lower.startswith(prefix) for prefix in SENSITIVE_KEY_PREFIXES):
         return True
     if resolved.suffix.lower() in SENSITIVE_KEY_EXTS:
         return True
 
     for bdir in _board_data_dirs(data_dir=data_dir, home=home):
         rbdir = _resolve_safe(bdir)
-        if resolved == rbdir / 'token':
+        if not _is_relative_to(resolved, rbdir):
+            continue
+        if _is_relative_to(resolved, rbdir / 'uploads') or _is_relative_to(resolved, rbdir / 'chat'):
+            continue
+        if resolved == rbdir / 'relay' or _is_relative_to(resolved, rbdir / 'relay'):
             return True
-        if resolved.parent == rbdir and lower.startswith('tunnel-ed25519'):
+        if resolved.parent == rbdir and (
+            lower in BOARD_SECRET_FILES
+            or lower.startswith('tunnel-ed25519')
+            or lower.endswith(BOARD_DB_EXTS)
+        ):
             return True
     return False
 
@@ -260,12 +288,12 @@ def session_roots(task, *, child_native_ids=(), gemini_home=None, uploads_dir=No
 
     upload_dirs = []
     if uploads_dir is not None and isinstance(task, dict):
-        ubase = Path(uploads_dir)
+        ubase = _resolve_safe(uploads_dir)
         for key in ('session_id', 'launch_id'):
             val = task.get(key)
-            if isinstance(val, str) and val:
+            if isinstance(val, str) and UUID_RE.fullmatch(val):
                 cand = _resolve_safe(ubase / val)
-                if cand.is_dir() and cand not in upload_dirs:
+                if _is_relative_to(cand, ubase) and cand.is_dir() and cand not in upload_dirs:
                     upload_dirs.append(cand)
 
     allowed = []
@@ -382,7 +410,10 @@ def resolve_preview_path(
         if not is_allowed_preview_path(resolved, allowed_roots, safe_prefixes=prefixes, data_dir=data_dir, home=home):
             raise PermissionError('不允许预览此路径')
         if not resolved.exists() and '%' in clean_ref:
-            alt = _resolve_safe(unquote(clean_ref))
+            unquoted_abs = unquote(clean_ref)
+            if '\x00' in unquoted_abs:
+                raise ValueError('无效的文件路径')
+            alt = _resolve_safe(unquoted_abs)
             if not is_allowed_preview_path(alt, allowed_roots, safe_prefixes=prefixes, data_dir=data_dir, home=home):
                 raise PermissionError('不允许预览此路径')
             if alt.exists():
@@ -398,13 +429,15 @@ def resolve_preview_path(
             search_roots.append(item)
 
     if not search_roots:
-        # Even without search roots, check if clean_ref itself is obviously a sensitive path/traversal
-        probe = _resolve_safe(clean_ref)
-        if _is_hard_denied(probe, data_dir=data_dir, home=home) or '..' in Path(clean_ref).parts:
-            raise PermissionError('不允许预览此路径')
+        # Even without search roots, check if clean_ref (or unquoted form) is obviously a sensitive path/traversal
+        for variant in (clean_ref, unquote(clean_ref) if '%' in clean_ref else clean_ref):
+            if '\x00' in variant or os.path.isabs(variant):
+                raise PermissionError('不允许预览此路径')
+            probe = _resolve_safe(variant)
+            if _is_hard_denied(probe, data_dir=data_dir, home=home) or '..' in Path(variant.replace('\\', '/')).parts:
+                raise PermissionError('不允许预览此路径')
         raise FileNotFoundError('当前会话没有可解析的工作目录')
 
-    has_parent_traversal = '..' in Path(clean_ref).parts
     denied = False
 
     rel_variants = [clean_ref]
@@ -414,12 +447,16 @@ def resolve_preview_path(
             rel_variants.append(unquoted_rel)
 
     for rel in rel_variants:
+        if '\x00' in rel or os.path.isabs(rel) or rel.startswith('\\'):
+            denied = True
+            continue
+        rel_has_parent = '..' in Path(rel.replace('\\', '/')).parts
         for root in search_roots:
             cand = _resolve_safe(root / rel)
             if _is_hard_denied(cand, data_dir=data_dir, home=home):
                 denied = True
                 continue
-            if has_parent_traversal:
+            if rel_has_parent:
                 # Relative `..` may stay inside the root, inside session-owned allowed_roots,
                 # or within the same safe prefix that `base_dir` came from.
                 same_base_prefix = (
@@ -468,6 +505,37 @@ def _raw_url(session_id, path_obj, *, download=False):
     return url + '&download=1' if download else url
 
 
+def _read_regular_bounded(resolved, max_bytes):
+    """Open `resolved` non-blockingly, verify it is a regular file, and read up to `max_bytes + 1` bytes.
+
+    Prevents blocking DoS on FIFOs / device nodes and TOCTOU size bypasses.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(str(resolved), flags)
+    except (FileNotFoundError, IsADirectoryError):
+        raise
+    except OSError as exc:
+        raise PermissionError('仅支持预览常规文件') from exc
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError('不能直接读取目录原始字节')
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError('仅支持预览常规文件')
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            piece = os.read(fd, min(65536, remaining))
+            if not piece:
+                break
+            chunks.append(piece)
+            remaining -= len(piece)
+        return st, b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
 def build_preview_payload(
     resolved_path,
     session_id,
@@ -483,7 +551,8 @@ def build_preview_payload(
     resolved = _resolve_safe(resolved_path)
     prefixes = safe_user_prefixes(home=home) if safe_prefixes is None else [_resolve_safe(p) for p in safe_prefixes]
 
-    if resolved.is_dir():
+    st = resolved.stat()
+    if stat.S_ISDIR(st.st_mode):
         raw_entries = []
         try:
             with os.scandir(resolved) as it:
@@ -500,9 +569,11 @@ def build_preview_payload(
                     ):
                         continue
                     try:
-                        st = entry_resolved.stat()
-                        is_dir = entry_resolved.is_dir()
+                        entry_st = entry_resolved.stat()
                     except OSError:
+                        continue
+                    is_dir = stat.S_ISDIR(entry_st.st_mode)
+                    if not is_dir and not stat.S_ISREG(entry_st.st_mode):
                         continue
                     ext = entry_resolved.suffix.lower()
                     is_image = (not is_dir) and (ext in IMAGE_EXTS)
@@ -510,8 +581,8 @@ def build_preview_payload(
                         'name': entry.name,
                         'path': str(entry_resolved),
                         'is_dir': is_dir,
-                        'size': 0 if is_dir else st.st_size,
-                        'mtime': st.st_mtime,
+                        'size': 0 if is_dir else entry_st.st_size,
+                        'mtime': entry_st.st_mtime,
                         'is_image': is_image,
                         'raw_url': _raw_url(session_id, entry_resolved) if is_image else None,
                     })
@@ -529,15 +600,17 @@ def build_preview_payload(
             'truncated': total > MAX_DIR_ENTRIES,
         }
 
-    st = resolved.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError('仅支持预览常规文件')
+
     size = st.st_size
     ext = resolved.suffix.lower()
     raw_url = _raw_url(session_id, resolved)
     download_url = _raw_url(session_id, resolved, download=True)
 
     if ext in MARKDOWN_EXTS:
-        with resolved.open('rb') as handle:
-            chunk = handle.read(MAX_MARKDOWN_BYTES + 1)
+        st, chunk = _read_regular_bounded(resolved, MAX_MARKDOWN_BYTES)
+        size = st.st_size
         truncated = len(chunk) > MAX_MARKDOWN_BYTES
         text = chunk[:MAX_MARKDOWN_BYTES].decode('utf-8', errors='replace')
         payload = {
@@ -579,8 +652,8 @@ def build_preview_payload(
 
     # Text/code detection: known text extension/name OR no NUL byte in first 8 KB
     is_known_text = ext in LANGUAGE_BY_EXT or resolved.name in TEXT_NAMES
-    with resolved.open('rb') as handle:
-        chunk = handle.read(MAX_TEXT_BYTES + 1)
+    st, chunk = _read_regular_bounded(resolved, MAX_TEXT_BYTES)
+    size = st.st_size
     head = chunk[:8192]
     has_nul = b'\x00' in head
     if not has_nul and (is_known_text or (ext not in IMAGE_EXTS and ext not in PDF_EXTS)):
@@ -622,15 +695,19 @@ def read_raw_file(resolved_path, *, download=False):
     """Read raw bytes and safe response headers for `GET /api/sessions/<sid>/file-raw`.
 
     Returns `(data_bytes, content_type, extra_headers)`.
-    Raises `IsADirectoryError` (400) or `OverflowError` (413).
+    Raises `IsADirectoryError` (400), `PermissionError` (403), or `OverflowError` (413).
     """
     resolved = _resolve_safe(resolved_path)
-    if resolved.is_dir():
+    st = resolved.stat()
+    if stat.S_ISDIR(st.st_mode):
         raise IsADirectoryError('不能直接读取目录原始字节')
-    size = resolved.stat().st_size
-    if size > MAX_RAW_BYTES:
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError('仅支持预览常规文件')
+    if st.st_size > MAX_RAW_BYTES:
         raise OverflowError('文件过大，超过 25 MB 预览限制')
-    data = resolved.read_bytes()
+    _, data = _read_regular_bounded(resolved, MAX_RAW_BYTES)
+    if len(data) > MAX_RAW_BYTES:
+        raise OverflowError('文件过大，超过 25 MB 预览限制')
     ext = resolved.suffix.lower()
     extra_headers = {}
 
@@ -639,6 +716,8 @@ def read_raw_file(resolved_path, *, download=False):
         extra_headers['Content-Disposition'] = _attachment_header(resolved.name)
         if ext == '.svg':
             extra_headers['Content-Security-Policy'] = SVG_CSP
+        elif ext not in IMAGE_MIME and ext not in PDF_EXTS:
+            extra_headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
         return data, content_type, extra_headers
 
     if ext in IMAGE_MIME:
