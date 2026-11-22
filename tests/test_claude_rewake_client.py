@@ -31,6 +31,14 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.data = Path(temporary.name)
         (self.data / 'token').write_text('board-token')
+        # The hook reads host variables (an SDK entrypoint, a board CLI runner); a
+        # test run inside such a host must not inherit them. Tests set their own.
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ('CLAUDE_CODE_ENTRYPOINT', 'SESSION_BOARD_CLI_RUNNER', 'SESSION_BOARD_ROOT_SESSION',
+                     'BOARD_DATA_DIR', 'BOARD_PORT'):
+            os.environ.pop(name, None)
 
     def run_hook(self, response=None, *, event='Stop', rewake=True, extra=None, parent=None, post=None):
         payload = {'hook_event_name': event, 'session_id': '12345678-0000-4000-8000-000000000001'}

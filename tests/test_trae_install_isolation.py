@@ -15,6 +15,7 @@ import trae_integration as integration
 import trae_native_install as native
 import project_lifecycle as lifecycle
 import service_control as control
+import tunnel_control
 
 
 class TraeInstallationIsolationTest(unittest.TestCase):
@@ -79,9 +80,8 @@ class TraeInstallationIsolationTest(unittest.TestCase):
             stack.enter_context(patch.object(control,'_assert_idle'))
             stack.enter_context(patch.object(control,'_plist_path',return_value=Path(temp)/'absent.plist'))
             stack.enter_context(patch.object(control,'_listener_pids',return_value=[]))
-            if ROOT.name=='SessionBoard':
-                import tunnel_control
-                stack.enter_context(patch.object(tunnel_control,'uninstall',return_value=False))
+            # The real tunnel uninstall would read ~/Library/LaunchAgents and call launchctl.
+            stack.enter_context(patch.object(tunnel_control,'uninstall',return_value=False))
             idle=stack.enter_context(patch.object(integration,'ensure_idle'))
             shutdown=stack.enter_context(patch.object(integration,'shutdown'))
             remove=stack.enter_context(patch.object(integration,'uninstall'))

@@ -55,17 +55,6 @@ class AntigravitySidecarPackagingTests(unittest.TestCase):
         self.assertTrue(os.access(BRIDGE_CLIENT, os.X_OK))
         self.assertTrue(agy_int._is_our_installed_dir(PLUGIN_SOURCE))
 
-        # Official `agy plugin validate` passes when agy CLI is present on this host
-        if shutil.which('agy'):
-            res = subprocess.run(
-                ['agy', 'plugin', 'validate', str(PLUGIN_SOURCE), '--json'],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            parsed = json.loads(res.stdout)
-            self.assertEqual(parsed['components']['sidecars'], 1)
-            self.assertEqual(parsed['findings'], [])
-
         # Legacy 1.0.0 installed dir (hooks only, no sidecars/) must still pass ownership for smooth upgrade
         legacy = self.root / 'legacy-1.0.0'
         shutil.copytree(PLUGIN_SOURCE, legacy)
@@ -94,6 +83,19 @@ class AntigravitySidecarPackagingTests(unittest.TestCase):
         self.assertFalse(agy_int._is_our_installed_dir(tampered))
         with self.assertRaises(agy_int.AntigravityIntegrationError):
             agy_int.package(tampered)
+
+    @unittest.skipUnless(os.environ.get('TATAI_REAL_HOST_TESTS') == '1' and shutil.which('agy'),
+                         'runs the real agy CLI: opt in with TATAI_REAL_HOST_TESTS=1 outside `make test`')
+    def test_official_agy_cli_validates_the_packaged_plugin(self):
+        # A real-host contract check (decisions D10): never part of the isolated suite.
+        res = subprocess.run(
+            ['agy', 'plugin', 'validate', str(PLUGIN_SOURCE), '--json'],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        parsed = json.loads(res.stdout)
+        self.assertEqual(parsed['components']['sidecars'], 1)
+        self.assertEqual(parsed['findings'], [])
 
     def test_bridge_client_hot_reloads_on_release_switch_and_exits_cleanly_on_sigterm(self):
         data = self.root / 'data'

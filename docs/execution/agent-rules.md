@@ -23,22 +23,29 @@
 
 ## 3. 环境变量与测试
 
-你继承了生产看板注入的环境变量，它们会让测试结果失真，还会让你启动的进程连到生产看板。**跑测试、起开发实例、调用任何宿主 CLI 之前都必须清掉**：
+你继承了生产看板注入的环境变量，它们会让测试结果失真，还会让你启动的进程连到生产看板。**起开发实例、调用任何宿主 CLI 之前都必须清掉**：
 
 ```sh
 CLEAN="env -u SESSION_BOARD_CLI_RUNNER -u SESSION_BOARD_ROOT_SESSION -u BOARD_DATA_DIR -u BOARD_PORT -u PLUGIN_DATA -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_EFFORT"
 ```
 
-全量测试（M0-1 合并后改用 `make test`）：
+跑测试一律用仓库根的 `make`，不需要再手动套 `$CLEAN`：
 
 ```sh
-$CLEAN python3 -m unittest discover -s tests -p "test_*.py"
-for f in tests/*.cjs; do node "$f" >/dev/null 2>&1 || echo "FAIL $f"; done
+make test                              # Python 全量 + 前端全量
+make test-py                           # 只跑 Python
+make test-py T=tests.test_xxx          # 只跑一部分：模块、模块.类、模块.类.方法，可写多个（加引号）
+make test-js                           # 只跑前端（tests/*.cjs 与 tests/*.mjs）
+make test-js T=tests/test_xxx.cjs
 ```
 
-- 基线：405 个 Python 测试、14 个前端测试脚本。
-- M0-1 合并前的已知问题：在目录名不是 `SessionBoard` 的检出里，有 2 个测试会失败（`test_trae_install_isolation` 的 `test_service_only_uninstall_never_removes_trae_hooks_or_extension`、`test_relay_lifecycle` 的 `test_stable_launcher_honors_own_marker_without_a_runtime_locator`）。它们由 M0-1 负责修，其他任务不要动。
-- 交付门槛：除上面明确列出的已知问题外，全量测试通过。不允许用删除、跳过或放宽断言的方式让测试通过。新增的行为必须有测试。
+- 统一入口（`tests/harness/isolate.py`）会：把 `HOME` 指到一次性临时目录；按白名单重建环境变量（上面那些继承变量一律不会进入测试）；在 `PATH` 最前面放 `launchctl`、`claude`、`codex`、`agy`、`open`、`osascript`、`ssh` 等危险命令的拦截桩；并在每个 Python 进程里加载守卫，拦截按绝对路径调用真实命令、读写真实 HOME（本检出与临时目录除外）、连接固定端口（50542–50544）或外网、给不是本次测试启动的进程发信号。
+- 任何被拦下的调用都会记进守卫日志；日志不为空时整次运行判为失败，并打印出是哪个测试、哪一行。看到这种失败，修测试（临时目录、mock），不要绕开守卫。
+- **不要**直接用 `python3 -m unittest` 跑测试：产品模块在导入时就按 `HOME` / `BOARD_DATA_DIR` 算数据路径，绕开统一入口会读到生产看板的数据和宿主配置。
+- 有 `requirements-dev.txt` 时先 `make venv`；`.venv` 存在时测试自动用它的解释器。
+- 调用真实宿主 CLI 的契约用例默认跳过，只有在第 4 节的真机实验条件下、在统一入口之外显式设置 `TATAI_REAL_HOST_TESTS=1` 才会运行。
+- 基线：417 个 Python 测试（其中 1 个是上面那种默认跳过的真机契约用例）、14 个前端测试脚本。
+- 交付门槛：`make test` 全部通过且守卫日志为空。不允许用删除、跳过或放宽断言的方式让测试通过。新增的行为必须有测试。
 - 需要起后端开发实例时，必须显式指定临时数据目录和空闲端口：`$CLEAN BOARD_DATA_DIR=$(mktemp -d) BOARD_PORT=<空闲端口> python3 scripts/server.py`，用完关掉。
 
 ## 4. 真机实验（调用真实的 claude / codex / agy）
