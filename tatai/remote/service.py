@@ -140,6 +140,7 @@ class RelayService:
         self._forwarder = None
         self._endpoint = None
         self._sessions = {}                   # conn_id -> device_id (connector thread)
+        self._pending_pairings = 0
         self._offer = None
         self._capabilities = {routes.FOLDER_BROWSE: bool(config.allow_folder_browse),
                               routes.GLOBAL_SETTINGS: bool(config.allow_global_settings)}
@@ -218,6 +219,7 @@ class RelayService:
             if self._registry is not None:
                 self._registry.flush()
             self._sessions = {}
+            self._pending_pairings = 0
             self.status_object.update(state='stopped' if self.config.enabled else 'disabled')
             LOG.info('relay connector stopped')
 
@@ -227,6 +229,7 @@ class RelayService:
         if self._connector is not None:
             self._connector.cancel_pairing()
         self._offer = None
+        self._pending_pairings = 0
 
     @property
     def running(self):
@@ -255,8 +258,9 @@ class RelayService:
             LOG.exception('relay listener failed')
 
     def _on_events(self, events):
-        from .agent import (ConnectionEnded, PairingCompleted, PairingConfirmationEnded, PairingConfirmationRequested,
-                            RemoteRequest, RemoteRequestData, RemoteStreamCancelled, SessionOpened)
+        from .agent import (ConnectionEnded, LinkFailed, PairingCompleted, PairingConfirmationEnded,
+                            PairingConfirmationRequested, RelayReady, RemoteRequest, RemoteRequestData,
+                            RemoteStreamCancelled, SessionOpened)
         forwarder = self._forwarder
         for event in events:
             if isinstance(event, RemoteRequest):
@@ -265,6 +269,10 @@ class RelayService:
                 forwarder.on_data(event)
             elif isinstance(event, RemoteStreamCancelled):
                 forwarder.on_cancel(event.conn_id, event.stream_id)
+            elif isinstance(event, RelayReady):
+                self._notify('relay_online', {})
+            elif isinstance(event, LinkFailed):
+                self._notify('relay_offline', {'code': ERROR_NAMES.get(event.code, event.code)})
             elif isinstance(event, SessionOpened):
                 self._sessions[event.conn_id] = event.device_id
                 self._registry.touch(event.device_id)
@@ -278,12 +286,15 @@ class RelayService:
                     self._notify('device_offline', {'device_id': b64url_encode(device_id),
                                                     'code': ERROR_NAMES.get(event.code, event.code)})
             elif isinstance(event, PairingConfirmationRequested):
+                self._pending_pairings = len(self._connector.pending_pairings()) if self._connector is not None else 0
                 LOG.info('pairing confirmation requested')
                 self._notify('pairing_requested', self._attempt_view(event))
             elif isinstance(event, PairingConfirmationEnded):
+                self._pending_pairings = len(self._connector.pending_pairings()) if self._connector is not None else 0
                 self._notify('pairing_ended', {'attempt_id': event.attempt_id,
                                                'code': ERROR_NAMES.get(event.code, event.code)})
             elif isinstance(event, PairingCompleted):
+                self._pending_pairings = len(self._connector.pending_pairings()) if self._connector is not None else 0
                 LOG.info('device paired')
                 self._offer = None
                 self._notify('device_paired', {'device_id': b64url_encode(event.device.device_id),
@@ -311,6 +322,7 @@ class RelayService:
         registry = self._registry
         snap['devices'] = registry.count() if registry is not None else 0
         snap['sessions'] = len(self._sessions)
+        snap['pending_pairings'] = self._pending_pairings
         snap['registry_error'] = registry.last_error if registry is not None else None
         snap['capabilities'] = dict(self._capabilities)
         return snap
@@ -411,6 +423,7 @@ class RelayService:
             self._forwarder.abort_all()
             self._connector.cancel_pairing()
             self._offer = None
+            self._pending_pairings = 0
             identity = self._identity_store.reset()
             old = self._connector
             self._registry.clear()

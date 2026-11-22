@@ -27,6 +27,15 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.codex.app import cached_codex_suggestions
+from tatai.remote import routes as remote_routes
+from tatai.remote.settings import (
+    RESTART_KEYS as REMOTE_RESTART_KEYS,
+    default_remote_settings,
+    load_remote_settings,
+    save_remote_settings,
+    validate_remote_settings,
+)
+from tatai.remote.storage import StorageError as RemoteStorageError
 from tatai.web.auth import AuthManager, load_or_create_connector_token
 
 
@@ -122,6 +131,11 @@ class Board(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(32)
         self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
         self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
+        self._relay_lock = threading.RLock()
+        self._relay_service = None
+        self._relay_settings = None
+        self._relay_settings_error = None
+        self._relay_runtime_options = {}
         try:
             markers = json.loads(paths.READ_MARKERS_FILE.read_text(encoding='utf-8'))
             self.read_markers = markers if isinstance(markers, dict) else {}
@@ -358,6 +372,284 @@ class Board(ThreadingHTTPServer):
             self.usage_limits = {'windows': windows, 'updatedAt': time.time()}
             self.usage_updated_at = time.time()
             return self.usage_limits.copy()
+
+    # ----- remote relay connector lifecycle -----------------------------------------------------------------
+
+    def bump_event_seq(self):
+        """Advance event_seq and wake all /api/events SSE streams."""
+        with self.events:
+            self.event_seq += 1
+            self.events.notify_all()
+
+    def _on_relay_event(self, kind, data):
+        """Connector-thread callback: non-blocking notification to wake SSE clients."""
+        self.bump_event_seq()
+
+    def set_relay_runtime_options(self, **options):
+        """Configure non-persisted runtime overrides (used by tests for loopback/CA/fast backoff)."""
+        allowed = {'allow_insecure_loopback', 'ssl_context', 'reconnect', 'forward_timeouts',
+                   'last_seen_interval', 'use_system_proxy'}
+        unknown = set(options) - allowed
+        if unknown:
+            raise ValueError('unknown relay runtime options: %s' % ', '.join(sorted(unknown)))
+        with self._relay_lock:
+            self._relay_runtime_options.update(options)
+
+    def _allow_insecure_loopback(self):
+        return bool(self._relay_runtime_options.get('allow_insecure_loopback', False))
+
+    def relay_settings(self):
+        """Read and validate current persisted remote settings (without mutating disk)."""
+        return load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=self._allow_insecure_loopback())
+
+    def relay_service(self):
+        with self._relay_lock:
+            return self._relay_service
+
+    def _build_relay_service(self, settings):
+        from tatai.remote.service import RelayConfig, RelayService
+        addr = getattr(self, 'server_address', None)
+        local_host = addr[0] if isinstance(addr, tuple) and addr and addr[0] else paths.HOST
+        opts = dict(self._relay_runtime_options)
+        config = RelayConfig(
+            data_dir=paths.DATA_DIR,
+            enabled=bool(settings['enabled']),
+            relay_url=settings['relay_url'],
+            local_host=local_host,
+            local_port=self.server_port,
+            connector_token=self.connector_token,
+            allow_folder_browse=bool(settings['allow_folder_browse']),
+            allow_global_settings=bool(settings['allow_global_settings']),
+            confirmation_timeout=int(settings['confirmation_timeout']),
+            agent_name=settings['agent_name'],
+            legacy_forwarding_headers=False,
+            allow_insecure_loopback=bool(opts.get('allow_insecure_loopback', False)),
+            use_system_proxy=bool(opts.get('use_system_proxy', False)),
+            forward_timeouts=opts.get('forward_timeouts'),
+            reconnect=opts.get('reconnect'),
+            ssl_context=opts.get('ssl_context'),
+            last_seen_interval=opts.get('last_seen_interval', 300.0),
+        )
+        return RelayService(config, listener=self._on_relay_event)
+
+    def configure_relay(self, settings=None, *, persist=False, **runtime_options):
+        """Apply new remote settings; hot-update capabilities when only switches changed, otherwise restart."""
+        if runtime_options:
+            self.set_relay_runtime_options(**runtime_options)
+        with self._relay_lock:
+            allow_insecure = self._allow_insecure_loopback()
+            old_settings = dict(self._relay_settings) if self._relay_settings is not None else None
+            if old_settings is None:
+                try:
+                    old_settings = load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=allow_insecure)
+                except (RemoteStorageError, ValueError):
+                    old_settings = default_remote_settings()
+            if settings is None:
+                new_settings = load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=allow_insecure)
+            else:
+                new_settings = validate_remote_settings(
+                    settings,
+                    allow_insecure_loopback=allow_insecure,
+                    base=old_settings,
+                )
+                if persist:
+                    new_settings = save_remote_settings(
+                        new_settings,
+                        paths.DATA_DIR,
+                        allow_insecure_loopback=allow_insecure,
+                    )
+            self._relay_settings_error = None
+            service = self._relay_service
+            restart_unchanged = all(new_settings[k] == old_settings.get(k) for k in REMOTE_RESTART_KEYS)
+            if service is not None and service.running and restart_unchanged and not runtime_options:
+                service.set_capabilities(
+                    allow_folder_browse=new_settings['allow_folder_browse'],
+                    allow_global_settings=new_settings['allow_global_settings'],
+                )
+                self._relay_settings = dict(new_settings)
+                self.bump_event_seq()
+                return True
+            if service is not None:
+                service.stop()
+                self._relay_service = None
+            self._relay_settings = dict(new_settings)
+            new_service = self._build_relay_service(new_settings)
+            self._relay_service = new_service
+            started = new_service.start()
+            self.bump_event_seq()
+            return started
+
+    def start_relay(self):
+        """Start the relay connector according to remote-settings.json (non-blocking; no network when disabled)."""
+        with self._relay_lock:
+            allow_insecure = self._allow_insecure_loopback()
+            try:
+                settings = load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=allow_insecure)
+            except RemoteStorageError as exc:
+                if self._relay_service is not None:
+                    self._relay_service.stop()
+                    self._relay_service = None
+                self._relay_settings = None
+                self._relay_settings_error = ('storage', str(exc), time.time())
+                return False
+            except ValueError as exc:
+                if self._relay_service is not None:
+                    self._relay_service.stop()
+                    self._relay_service = None
+                self._relay_settings = None
+                self._relay_settings_error = ('config', str(exc), time.time())
+                return False
+            self._relay_settings_error = None
+            if self._relay_service is not None and self._relay_service.running:
+                return True
+            if self._relay_service is not None:
+                self._relay_service.stop()
+                self._relay_service = None
+            self._relay_settings = dict(settings)
+            service = self._build_relay_service(settings)
+            self._relay_service = service
+            return service.start()
+
+    def stop_relay(self):
+        """Stop the relay connector cleanly and flush persisted device last_seen timestamps."""
+        with self._relay_lock:
+            service = self._relay_service
+            if service is not None:
+                service.stop()
+
+    def remote_status(self):
+        """Detailed remote-access status snapshot for GET /api/remote/status."""
+        from tatai.remote.backend import available as crypto_available
+        from tatai.remote.device_store import DEVICES_FILE, PersistentDeviceRegistry
+        from tatai.remote.errors import CryptoUnavailable
+        from tatai.remote.link import WEBSOCKETS_MISSING, websockets_available
+        from tatai.remote.storage import relay_directory
+
+        has_crypto = crypto_available()
+        has_ws = websockets_available()
+        with self._relay_lock:
+            service = self._relay_service
+            settings = dict(self._relay_settings) if self._relay_settings is not None else None
+            settings_error = self._relay_settings_error
+            allow_insecure = self._allow_insecure_loopback()
+
+        if settings is None and settings_error is None:
+            try:
+                settings = load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=allow_insecure)
+            except RemoteStorageError as exc:
+                settings_error = ('storage', str(exc), time.time())
+            except ValueError as exc:
+                settings_error = ('config', str(exc), time.time())
+        if settings is None:
+            settings = default_remote_settings()
+
+        if service is not None:
+            snap = service.status()
+        else:
+            snap = {
+                'state': 'disabled',
+                'reason': None,
+                'message': None,
+                'since': self.booted_at,
+                'retry_at': None,
+                'online_since': None,
+                'last_error': None,
+                'relay_limits': None,
+                'connects': 0,
+                'failures': 0,
+                'quota_exceeded_at': None,
+                'enabled': bool(settings['enabled']),
+                'relay_url': None,
+                'agent_id': None,
+                'devices': 0,
+                'sessions': 0,
+                'pending_pairings': 0,
+                'registry_error': None,
+                'capabilities': {
+                    remote_routes.FOLDER_BROWSE: bool(settings['allow_folder_browse']),
+                    remote_routes.GLOBAL_SETTINGS: bool(settings['allow_global_settings']),
+                },
+            }
+
+        if settings_error is not None:
+            err_reason, err_msg, err_at = settings_error
+            snap['state'] = 'error'
+            snap['reason'] = err_reason
+            snap['message'] = err_msg
+            snap['last_error'] = {'reason': err_reason, 'message': err_msg, 'at': err_at}
+        elif not has_crypto or not has_ws:
+            if snap.get('state') in ('disabled', 'stopped', 'unavailable'):
+                snap['state'] = 'unavailable'
+                snap['reason'] = 'dependency'
+                snap['message'] = str(CryptoUnavailable()) if not has_crypto else WEBSOCKETS_MISSING
+
+        if service is None or service._registry is None:
+            devices_path = os.path.join(relay_directory(paths.DATA_DIR), DEVICES_FILE)
+            if os.path.lexists(devices_path):
+                try:
+                    snap['devices'] = PersistentDeviceRegistry(paths.DATA_DIR).load().count()
+                except RemoteStorageError as exc:
+                    snap['registry_error'] = str(exc)
+
+        agent_url = snap.get('relay_url')
+        snap['enabled'] = bool(settings['enabled'])
+        snap['relay_url'] = settings['relay_url']
+        snap['agent_url'] = agent_url
+        snap['crypto_available'] = has_crypto
+        snap['websockets_available'] = has_ws
+        snap.setdefault('retry_in', None)
+        snap.setdefault('pending_pairings', 0)
+        snap['capabilities'] = {
+            remote_routes.FOLDER_BROWSE: bool(settings['allow_folder_browse']),
+            remote_routes.GLOBAL_SETTINGS: bool(settings['allow_global_settings']),
+        }
+        return snap
+
+    def remote_summary(self):
+        """Lightweight in-memory remote status summary for GET /api/summary (no I/O, no lazy dep import)."""
+        with self._relay_lock:
+            service = self._relay_service
+            settings_error = self._relay_settings_error
+        if settings_error is not None:
+            err_reason, err_msg, _ = settings_error
+            return {
+                'enabled': False,
+                'state': 'error',
+                'reason': err_reason,
+                'message': err_msg,
+                'devices': 0,
+                'sessions': 0,
+                'pending_pairings': 0,
+                'online_since': None,
+            }
+        if service is None:
+            return {
+                'enabled': False,
+                'state': 'disabled',
+                'reason': None,
+                'message': None,
+                'devices': 0,
+                'sessions': 0,
+                'pending_pairings': 0,
+                'online_since': None,
+            }
+        snap = service.status()
+        return {
+            'enabled': bool(snap.get('enabled')),
+            'state': snap.get('state', 'disabled'),
+            'reason': snap.get('reason'),
+            'message': snap.get('message'),
+            'devices': int(snap.get('devices', 0)),
+            'sessions': int(snap.get('sessions', 0)),
+            'pending_pairings': int(snap.get('pending_pairings', 0)),
+            'online_since': snap.get('online_since'),
+        }
+
+    def server_close(self):
+        try:
+            self.stop_relay()
+        finally:
+            super().server_close()
 
 
 def board_archived(task, archived_at):

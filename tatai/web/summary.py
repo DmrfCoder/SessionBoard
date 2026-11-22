@@ -239,6 +239,17 @@ def build_summary(board):
     agy_mode = get_antigravity_transport_mode()
     agy_plugin_enabled = _antigravity_plugin_enabled()
     agy_sidecar_connected = bool(sidecar.is_connected()) if sidecar is not None else False
+    remote_fn = getattr(board, 'remote_summary', None)
+    remote_info = remote_fn() if callable(remote_fn) else {
+        'enabled': False,
+        'state': 'disabled',
+        'reason': None,
+        'message': None,
+        'devices': 0,
+        'sessions': 0,
+        'pending_pairings': 0,
+        'online_since': None,
+    }
 
     return {
         'running_count': running_count,
@@ -271,6 +282,7 @@ def build_summary(board):
                 'running': host_running['trae'],
             },
         },
+        'remote': remote_info,
         'booted_at': booted_at,
         'event_seq': event_seq,
     }
