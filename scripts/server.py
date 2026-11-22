@@ -17,7 +17,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(1, str(Path(__file__).resolve().parents[1]))  # tatai/ sits beside scripts/ in a checkout and in a release
 import shlex
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server
-from app_native_bridge import AppNativeBridge, NativeUnavailable, native_session_idle, relay_health
+from app_native_bridge import relay_health
 from app_questions import QuestionService, QuestionError
 from app_controls import interrupt_app_turn, StaleTurnError
 from confirmation_gate import read_enabled, set_enabled, begin_board_request, make_confirmation_prompt, finish_board_restatement, approve_board_request, cancel_board_request, finish_board_execution, pending_board_request, bind_board_turn, should_block_tool
@@ -43,26 +43,22 @@ from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, UPLOADED_IMAGE_PATH_RE, adopt_draft_images, antigravity_can_read_upload, claude_can_read_upload, draft_images, prune_drafts, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.core.transcript_cache import _transcript_lock
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.events import content_stamp, watch_board_events
 from tatai.core.outbox import _synthetic_followup_id, build_session_outbox
-from tatai.core.followup_state import _is_cli_runner, _set_followup_state, pending_cli_followups
+from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.app import _bind_antigravity_app_launch, dispatch_antigravity_sidecar_followup, expire_stale_sidecar_jobs, wake_antigravity_app
 from tatai.hosts.antigravity.turns import launch_antigravity_followup
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup, set_antigravity_transport_mode
-from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
 from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, claude_stop_output, claude_unanswered_output, mark_claude_stopped
-from tatai.hosts.claude.metadata import apply_claude_metadata, refresh_claude_metadata
+from tatai.hosts.claude.metadata import refresh_claude_metadata
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.claude.turns import launch_claude_followup
-from tatai.hosts.claude.transcript import _read_claude_file_items
-from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, app_unread_ids, cached_codex_suggestions, codex_project_roots, codex_task, relay_connected
+from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, cached_codex_suggestions, codex_project_roots, codex_task, relay_connected
 from tatai.hosts.codex.turns import launch_codex_followup
-from tatai.hosts.codex.watch import reconcile_observed_status, refresh_display_metadata, retry_waiting_followups, watch_observed_status, watch_rollouts
-from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items, is_subagent_meta, rollout_time, rollout_title
+from tatai.hosts.codex.watch import refresh_display_metadata, retry_waiting_followups, watch_observed_status, watch_rollouts
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')

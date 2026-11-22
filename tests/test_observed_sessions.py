@@ -73,10 +73,10 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertEqual(board.sessions[SID]['status'],'running')
         self.assertTrue(board.sessions[SID]['status_pending'])
         for failure in [NativeUnavailable('offline'),NativeBusy('busy')]:
-            with patch.object(codex_watch,'native_session_idle',side_effect=failure):server.reconcile_observed_status(board)
+            with patch.object(codex_watch,'native_session_idle',side_effect=failure):codex_watch.reconcile_observed_status(board)
             self.assertEqual(board.sessions[SID]['status'],'running')
         with patch.object(codex_watch,'native_session_idle',return_value=True) as check:
-            server.reconcile_observed_status(board)
+            codex_watch.reconcile_observed_status(board)
         check.assert_called_once_with(SID)
         self.assertEqual(board.sessions[SID]['status'],'completed')
         self.assertFalse(board.sessions[SID]['status_pending'])
@@ -88,7 +88,7 @@ class ObservedSessionsTest(unittest.TestCase):
         def host_read(_sid):
             board.record_rollout_event(SID,'task_started',20,'new-turn')
             return True
-        with patch.object(codex_watch,'native_session_idle',side_effect=host_read):server.reconcile_observed_status(board)
+        with patch.object(codex_watch,'native_session_idle',side_effect=host_read):codex_watch.reconcile_observed_status(board)
         self.assertEqual(board.sessions[SID]['status'],'running')
         self.assertEqual(board.sessions[SID]['turn_id'],'new-turn')
         self.assertFalse(board.sessions[SID]['status_pending'])

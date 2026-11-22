@@ -182,7 +182,7 @@ class StandaloneBoardTest(unittest.TestCase):
 
 class WaitingFollowupTest(unittest.TestCase):
     def setUp(self):
-        class WaitingBridge(server.AppNativeBridge):
+        class WaitingBridge(codex_watch.AppNativeBridge):
             def __init__(self):
                 self.request_id='queued-board-request'
                 self.start=Mock()
