@@ -412,4 +412,43 @@ macos/.build/app/SessionBoard.app/Contents/
 
 实测中发现并修复了一个问题：最初用 `.terminateLater` 等待服务停止，AppKit 在那种状态下跑的是模态运行循环，驱动停止的主线程任务没有被执行，应用卡住不退出。改为先取消这次退出、在正常运行循环里停服务、再发起退出；子进程退出也改由终止回调记录，不再依赖运行循环更新 `Process.isRunning`。
 
-没有实测的：打包模式运行（没有内置运行时）、登录项注册、菜单项的实际点击（会打开浏览器或改变系统状态）、Intel 机器上运行、受保护文件夹的授权弹窗。
+## 附录 C　M4-5 与 M4-5c 实施、实测与迁移演练记录
+
+> 任务 M4-5（含 M4-5c 迁移演练）　｜　日期 2026-11-22　｜　基线 `tatai-v1` @ `33f83a5`
+
+### C.1 已落地的架构裁决与新增模块
+
+- **CLI `PATH` 策略（1.2）**：不执行用户登录 shell；由宿主适配层（M1-4）做绝对路径探测，同时 `ServiceCommand.fallbackPath` 补充常见非登录路径前缀（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.volta/bin`、`~/.cargo/bin`）。
+- **退出与暂停前的活动拦截（1.3 & 1.5）**：保持「退出应用即优雅停止后台服务」；退出/暂停前查询 `GET /internal/service/activity`，在活跃回合数或待发追问数不为零时经 `ActivityConfirmationPolicy`（界面模式下为 `NSAlert`，`--headless`/测试模式下可注入）弹窗确认「有 N 个回合正在执行，现在退出/暂停会中断它们」，默认按钮「等待结束」，次按钮「仍然退出 / 仍然暂停」。
+- **轻量状态与免密打开看板（5.3）**：状态轮询已从 `GET /api/sessions` 切换为轻量接口 `GET /api/summary`（解析 `running_count`、`needs_action_count`、`unread_count`、`hosts`、`remote`）；菜单栏「打开看板」「设置…」以及二次启动激活均优先请求 `POST /internal/auth/bootstrap-ticket`（带 `X-Board-Token`）获取一次性回环引导 URL，失败时平滑降级为 `http://127.0.0.1:<port>/`。
+- **包内装配与不可变运行时（`tatai/install/`、`requirements-app.txt`、`macos/scripts/`）**：
+  - `tatai/install/app_installer.py` 与 `tatai/install/cli.py`：打包期生成 `Contents/Resources/payload/manifest.json`、`Contents/Resources/plugins/plugins-manifest.json` 及 `Contents/Resources/python/runtime-manifest.json`（校验相对内部软链与纯 Python Mach-O 架构解析）；运行期幂等同步到 `<DATA_DIR>/runtime/{releases,python}/`，原子写入 schema-2 `runtime-location.json`（含 `schema: 2`、`schema_version: 2`、`python_hash`、`installed_by`）、`runtime/interpreter`（0600）与 `service-owner.json`，保留「当前版 + 上一版」并清理更旧目录，升级后启动失败时经 `rollback_app_runtime` 原子回退并在菜单栏展示「更新后的服务未能启动，已回到上一版本」。
+  - `requirements-app.txt` 与 `macos/scripts/fetch-python-runtime.sh`：锁定 `cryptography==50.0.2` 与 `websockets==15.0.1`，供联网打包机拉取 `python-build-standalone` CPython 3.12 双架构、`lipo` 合并并裁剪冗余标准库（`test`/`idlelib`/`tkinter`/`ensurepip`/`pydoc_data` 等）及装入 wheel。
+  - `macos/scripts/build-app.sh`：离线友好，始终装配真实 `Resources/payload/`（189 个文件 + `manifest.json`）与 `Resources/plugins/`（3 个宿主插件）；传入 `TATAI_BUNDLED_PYTHON_SRC` 时打包完整内置运行时并 `compileall` 预编译 `.pyc`；传入 `--use-local-python-shim` 时构造可重定位本地解释器桩用于离线 CI 与打包模式实测。
+- **位置检查与暂停持久化（`TataiKit`）**：新增 `AppLocation.assess`（开发模式豁免；检测 `/AppTranslocation/` 时置 `allowsHookRegistration = false`、传入 `TATAI_ALLOW_HOOK_REGISTRATION=0` 并展示迁移提示；不在 `/Applications` 时展示建议提示）与 `FileServiceOwnerStore`（原子 `0600` 持久化 `service-owner.json` 的 `paused` 状态，应用重启后保持暂停）。
+
+### C.2 隔离环境实测结果（全部在 `$TMPDIR`，零生产触碰）
+
+| 验证项 | 方法 | 结果 |
+|---|---|---|
+| 离线构建默认 `.app` | `make macos-build` | 通过；产出 `SessionBoard.app`，含真实 `payload/manifest.json`（189 文件）、3 个插件与 `python/README.txt` |
+| 打包模式实测（`--use-local-python-shim`） | 隔离 `HOME` + `$TMPDIR/bundled-data` + 临时空闲端口 + `--headless --exit-after 4` | 通过；自动同步包内运行时到 `<dataDir>/runtime/{releases,python}`、写 schema-2 `runtime-location.json`/`interpreter`/`service-owner.json`，启动子进程并在 1 秒内健康进入「运行中」，4 秒后优雅退出且端口完全释放、零残留进程 |
+| 开发模式实测 | `macos/scripts/run-dev.sh --headless --exit-after 4`（隔离临时目录与端口） | 通过；从工作树启动、`/api/summary` 状态就绪、4 秒后优雅退出且端口释放 |
+| Python 安装与回滚单测 | `tests/test_app_installer.py`（8 个用例） | 全部通过，`Guard log: empty`（覆盖首次安装、幂等跳过保 `paused`、v1→v2→v3 清理、损坏升级回滚、`.pyc` 预编译、逃逸软链与清单篡改拦截、CLI 子进程往返） |
+| **M4-5c 迁移与回滚全流程演练** | `tests/test_app_migration_rehearsal.py`（2 个全流程用例） | 全部通过，`Guard log: empty`（见下） |
+| Swift `TataiKit` 单元测试 | `make macos-test`（77 个用例） | 全部通过（含 `/api/summary`、`/internal/service/activity` 拦截策略、`POST /internal/auth/bootstrap-ticket`、`service-owner.json` 暂停持久化、`AppLocation` 判定、升级失败自动回滚状态机、真实 Swift→Python `SubprocessBundleRuntimeInstaller` 往返） |
+
+### C.3 M4-5c 迁移演练记录（临时 HOME）
+
+在 `$TMPDIR` 下搭建与生产一致的旧版脚本安装基线：schema-1 `runtime-location.json`、`com.codex.session-board-ui.plist`（0600）、个人隧道 `com.codex.session-board-tunnel.plist`（0600）、SQLite 会话表与旧版 JSON（`read-markers.json`、`archived-sessions.json`）、旧版 `python3 -B` 形态的 TRAE 钩子配置，以及模拟的残留 `service-disabled.json`：
+
+1. **前置拦截演练**：存在 `native-receipts` 发送中记录、`activity_checker` 返回 `idle=false`、或传入非看板归属的隧道 plist 时，`migrate_legacy_to_app` 均在零文件修改、零 `launchctl` 调用前拒绝执行。
+2. **正式迁移演练（`migrate_legacy_to_app`）**：生成 `<DATA_DIR>/install-reports/<ts>-app-migration/` 并完整备份 `LaunchAgent-before.plist`、`runtime-location-before.json`、`service-disabled-before.json` 及只读副本 `tunnel-before.plist`；经注入的 `launchctl` 执行 `print` + `bootout` 并移除看板 plist；个人隧道 plist 逐字节完好；写入 schema-2 `runtime-location.json`、`runtime/interpreter` 与 `service-owner.json`（保留旧 release 目录供无源码回滚）；TRAE 钩子升级为 `/bin/sh .../trae/run-python.sh -B ...`；清理 `service-disabled.json`。
+3. **迁移后真实服务验收**：使用迁移后的 `runtime/interpreter` 启动 `<DATA_DIR>/runtime/releases/<hash>/scripts/server.py`（临时空闲端口），实测 `GET /health?scope=runtime`（`service`、`root`、`data_dir`、`pid` 全匹配）、`GET /api/summary`（HTTP 200）、`GET /internal/service/activity`（带令牌 HTTP 200，`idle=true`）与 `POST /internal/auth/bootstrap-ticket`（返回一次性回环引导 URL）全部通过，随后干净停止进程。
+4. **逆序全量回滚演练（`rollback_app_to_legacy`）**：停止应用服务 → 恢复旧 TRAE 钩子与宿主回调 → 删除 `service-owner.json` 与 `runtime/interpreter` → 逐字节恢复 schema-1 `runtime-location.json` 与 `LaunchAgent-before.plist`（0600）并调用注入的 `launchctl bootstrap` → 验证个人隧道 plist 与所有 SQLite/会话数据 100% 保留。
+
+### C.4 尚未验证项（留待联网构建机 / M5-1 / M4-7）
+
+- 联网运行 `macos/scripts/fetch-python-runtime.sh` 拉取 `python-build-standalone` 双架构包并用 `lipo` 合成通用二进制后的精确体积（`--print-plan` 与语法校验已在离线环境通过）。
+- Apple Developer ID 逐文件签名、hardened runtime 授权、`notarytool` 公证及复制出 `.app` 后的 Gatekeeper 校验（M5-1）。
+- 真机 GUI 下点击菜单项触发 `NSAlert`、`SMAppService` 登录项注册、Intel Mac 运行及受保护目录 TCC 弹窗。
