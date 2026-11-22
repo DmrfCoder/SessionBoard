@@ -5,12 +5,17 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.web import handler as web_handler
+from tatai.web import routes as web_routes
+import session_hosts
+from tatai.core import board as core_board
 from tatai.hosts.codex import watch as codex_watch
 from tatai import paths
 import observed_sessions as observations
@@ -38,17 +43,17 @@ class ObservedSessionsTest(unittest.TestCase):
                            ('READ_MARKERS_FILE',self.data/'read.json'),('FOLLOWUP_REQUESTS_FILE',self.data/'requests.json'),
                            ('GLOBAL_STATE',self.data/'app-state.json'),('SESSIONS_DIR',self.data/'rollouts')]:
             q=patch.object(paths,name,value);q.start();self.addCleanup(q.stop)
-        for q in [patch.object(server,'observation_boundary',return_value=1),
-                  patch.object(server.session_hosts,'observed_sessions',return_value=[])]:
+        for q in [patch.object(core_board,'observation_boundary',return_value=1),
+                  patch.object(session_hosts,'observed_sessions',return_value=[])]:
             q.start();self.addCleanup(q.stop)
 
     def board(self):
-        board=server.Board(('127.0.0.1',0),server.Handler);self.boards.append(board)
+        board=core_board.Board(('127.0.0.1',0),web_handler.Handler);self.boards.append(board)
         return board
 
     def test_hook_only_observation_survives_restart_and_remains_visible_without_rollout(self):
         first=self.board()
-        handler=server.Handler.__new__(server.Handler);handler.server=first
+        handler=web_handler.Handler.__new__(web_handler.Handler);handler.server=first
         handler.record_plugin_activity({'hook_event_name':'UserPromptSubmit','session_id':SID,
             'turn_id':'original-turn','prompt':'Observed conversation','cwd':'/own/project'})
         self.assertTrue(self.path.is_file())
@@ -61,7 +66,7 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertEqual(second.followups,{})
         handler.server=second;handler.path='/api/sessions';handler.headers={'Host':paths.HOST}
         handler.send_json=Mock()
-        with patch.object(server,'relay_connected',return_value=False),patch.object(server.session_hosts,'status',return_value={}):
+        with patch.object(web_routes,'relay_connected',return_value=False),patch.object(session_hosts,'status',return_value={}):
             handler.do_GET()
         self.assertEqual([row['session_id'] for row in handler.send_json.call_args.args[1]['sessions']],[SID])
 
@@ -106,8 +111,8 @@ class ObservedSessionsTest(unittest.TestCase):
 
     def test_metadata_refresh_does_not_prune_persisted_hook_only_sessions(self):
         observations.upsert(self.path,[item()]);board=self.board()
-        with patch.object(codex_watch,'query_app_server',return_value=[{}]),patch.object(server.time,'sleep',side_effect=StopIteration):
-            with self.assertRaises(StopIteration):server.refresh_display_metadata(board)
+        with patch.object(codex_watch,'query_app_server',return_value=[{}]),patch.object(time,'sleep',side_effect=StopIteration):
+            with self.assertRaises(StopIteration):codex_watch.refresh_display_metadata(board)
         self.assertIn(SID,board.sessions)
         self.assertIn(SID,observations.read(self.path))
 
@@ -125,7 +130,7 @@ class ObservedSessionsTest(unittest.TestCase):
 
     def test_suggestion_hook_does_not_create_a_task(self):
         board=self.board()
-        handler=server.Handler.__new__(server.Handler);handler.server=board
+        handler=web_handler.Handler.__new__(web_handler.Handler);handler.server=board
         event={'hook_event_name':'UserPromptSubmit','turn_id':'original-turn','cwd':'/own/project'}
         handler.record_plugin_activity(dict(event,session_id=SID,prompt=SUGGESTION+'\n\nSuggest the next message.'))
         handler.record_plugin_activity(dict(event,session_id=OTHER,prompt='Explain this message:\n'+SUGGESTION))
@@ -139,6 +144,29 @@ class ObservedSessionsTest(unittest.TestCase):
         observations.upsert(self.path,[item()])
         board.save_observed_sessions()
         self.assertEqual(set(observations.read(self.path)),{SID,OTHER})
+
+    def test_metadata_and_read_strip_synthetic_model_placeholders(self):
+        for bad in ('<synthetic>', '<unknown>', 'synthetic', 'null', '   '):
+            row = dict(item(SID), provider='claude', model=bad, effort='max')
+            cleaned = observations.metadata(row)
+            self.assertNotIn('model', cleaned, bad)
+            self.assertEqual(cleaned['effort'], 'max')
+
+        valid = observations.metadata(dict(item(SID), provider='claude', model='claude-fable-5-2'))
+        self.assertEqual(valid['model'], 'claude-fable-5-2')
+
+        poisoned = {
+            'version': 1,
+            'sessions': {
+                SID: dict(item(SID), provider='claude', model='<synthetic>', effort='max'),
+                OTHER: dict(item(OTHER), provider='claude', model='claude-opus-5-5', effort='high'),
+            },
+        }
+        self.path.write_text(json.dumps(poisoned), encoding='utf-8')
+        loaded = observations.read(self.path, restoring=True)
+        self.assertNotIn('model', loaded[SID])
+        self.assertEqual(loaded[SID]['effort'], 'max')
+        self.assertEqual(loaded[OTHER]['model'], 'claude-opus-5-5')
 
 
 class ImportObservedSessionsTest(unittest.TestCase):

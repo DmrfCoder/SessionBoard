@@ -1,0 +1,807 @@
+"""HTTP handlers for board follow-ups across hosts: send, queue, cancel, interrupt, questions,
+approvals and the confirmation gate."""
+import json
+from pathlib import Path
+import re
+import secrets
+import time
+import uuid
+
+import antigravity_followups as antigravity_queue
+from app_controls import StaleTurnError, interrupt_app_turn
+from app_questions import QuestionError
+from app_server_bridge import BridgeError
+import claude_followups as claude_queue
+import cli_turn_runner
+from confirmation_gate import approve_board_request, begin_board_request, cancel_board_request, make_confirmation_prompt, pending_board_request, read_enabled, set_enabled
+import followup_outbox
+import session_hosts
+
+from tatai import paths
+from tatai.core.dispatch import launch_cli_followup_spec
+from tatai.core.followup_state import pending_cli_followups
+from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
+from tatai.core.transcripts import read_transcript
+from tatai.core.uploads import uploaded_image_path
+from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, wake_antigravity_app
+from tatai.hosts.antigravity.state import antigravity_sidecar, get_antigravity_transport_mode
+from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
+
+
+class FollowupHandlers:
+    """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
+
+    def handle_question_answer(self, session_id):
+        provider = session_hosts.owner(session_id)['provider']
+        if provider == 'claude':
+            self.handle_claude_answer(session_id)
+            return
+        if provider == 'antigravity':
+            self.handle_antigravity_answer(session_id)
+            return
+        try:
+            payload = self.read_browser_json(32768)
+            with self.server.lock:
+                known = session_id in self.server.sessions
+                state = self.server.followups.get(session_id) if known else None
+                bridge = state.get('bridge') if state else None
+            if not known:
+                self.send_json(404, {'error': 'task not observed'})
+                return
+            if _is_app_bridge(bridge) and bridge.pending_questions():
+                result = bridge.answer_question(payload)
+                self.send_json(200, result)
+                return
+            result = self.server.questions.answer(session_id, payload)
+            self.send_json(200 if result.get('ok') else 502, result)
+        except PermissionError:
+            self.send_error(403)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:400]})
+        except (QuestionError, BridgeError, OSError) as exc:
+            self.send_json(409, {'error': str(exc)[:400]})
+
+    def handle_interrupt(self, session_id):
+        provider = session_hosts.owner(session_id)['provider']
+        if provider == 'claude':
+            self.handle_claude_stop(session_id)
+            return
+        if provider == 'antigravity':
+            self.handle_antigravity_stop(session_id)
+            return
+        if provider == 'trae':
+            self.send_json(409, {'error': '请在 TRAE 原对话中终止当前任务'})
+            return
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效请求'})
+            return
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            turn_id = task.get('turn_id') if task else None
+            status = task.get('status') if task else None
+            followup = self.server.followups.get(session_id)
+            bridge = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
+            stop_req_id = followup.get('client_request_id') if followup else None
+        if not task:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        expected = payload.get('turn_id')
+        if _is_app_bridge(bridge):
+            if isinstance(expected, str) and expected and turn_id and expected not in {turn_id, bridge.active_turn_id}:
+                self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
+                return
+            if bridge.interrupt():
+                if stop_req_id:
+                    followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
+                self.send_json(202, {'ok': True, 'status': 'interrupting', 'notice': '正在停止当前 CLI 任务…'})
+                return
+        if not isinstance(expected, str) or not expected:
+            self.send_json(409, {'error': '页面缺少运行轮次，请刷新看板后重试'})
+            return
+        if expected != turn_id:
+            self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
+            return
+        if status != 'running' or not turn_id:
+            self.send_json(409, {'error': '当前没有可中断的运行回合'})
+            return
+        try:
+            result = interrupt_app_turn(session_id, expected)
+            self.send_json(200, result)
+        except StaleTurnError as exc:
+            self.send_json(409, {'error': str(exc)})
+        except (QuestionError, OSError, ValueError, KeyError) as exc:
+            self.send_json(503, {'error': str(exc)[:400]})
+
+    def handle_confirmation_setting(self, session_id):
+        provider = session_hosts.owner(session_id)['provider']
+        if provider == 'claude':
+            self.handle_claude_settings(session_id)
+            return
+        if provider == 'antigravity':
+            self.handle_antigravity_settings(session_id)
+            return
+        try:
+            payload = self.read_browser_json(1024)
+            enabled = payload.get('enabled')
+            if not isinstance(enabled, bool):
+                raise ValueError('enabled')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': 'enabled 必须为布尔值'})
+            return
+        with self.server.lock:
+            known = session_id in self.server.sessions
+        if not known:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        set_enabled(session_id, enabled)
+        if not enabled:
+            with self.server.lock:
+                state = self.server.followups.get(session_id)
+                if state:
+                    state['confirmation_pending'] = False
+        self.send_json(200, {'enabled': enabled})
+
+    def _cancel_queued_cli_followup(self, session_id, provider):
+        with self.server.lock:
+            spec = pending_cli_followups(self.server).pop(session_id, None)
+            canceled_id = spec['request_id'] if spec else None
+            if canceled_id is None and provider == 'antigravity':
+                state = self.server.followups.get(session_id)
+                if (state and state.get('transport') == 'app_sidecar'
+                        and state.get('status') in {'waiting_relay', 'starting'}
+                        and antigravity_sidecar(self.server).cancel_unclaimed(state.get('sidecar_job_id'))):
+                    canceled_id = state.get('client_request_id')
+            if canceled_id is None and provider == 'claude':
+                legacy = claude_queue.cancel(session_id)
+                canceled_id = legacy['request_id'] if legacy else None
+            elif canceled_id is None and provider == 'antigravity':
+                legacy = antigravity_queue.cancel(session_id)
+                canceled_id = legacy['request_id'] if legacy else None
+            if canceled_id is None:
+                self.send_json(409, {'error': '没有可取消的排队追问（正在执行的追问请直接点击停止）'})
+                return
+            if (pending_board_request(session_id) or {}).get('phase') == 'restating':
+                cancel_board_request(session_id)
+            state = self.server.followups.get(session_id)
+            if state and state.get('client_request_id') == canceled_id:
+                state.update(status='canceled', notice='已取消排队的追问', updated_at=time.time())
+        followup_outbox.sync_from_followup(session_id, canceled_id, status='canceled')
+        self.send_json(200, {'ok': True, 'canceled': canceled_id})
+
+    def _handle_cli_host_followup(self, session_id, provider):
+        image_tool = 'Read' if provider == 'claude' else 'read_file'
+        host_label = 'Claude' if provider == 'claude' else 'Antigravity'
+        use_app_sidecar = (provider == 'antigravity' and get_antigravity_transport_mode() == 'app')
+        try:
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效请求'})
+            return
+        with self.server.lock:
+            known = session_id in self.server.sessions
+        if not known:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        if payload.get('cancel') is True:
+            self._cancel_queued_cli_followup(session_id, provider)
+            return
+        if 'dismiss' in payload or 'dismiss_request_id' in payload:
+            dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
+            self._handle_dismiss_outbox(session_id, dismiss_id)
+            return
+        try:
+            prompt = payload.get('prompt')
+            image_ids = payload.get('image_ids', [])
+            if not isinstance(image_ids, list) or len(image_ids) > 4 or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
+                raise ValueError('image_ids')
+            image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
+            if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > MAX_PROMPT_CHARS:
+                raise ValueError('prompt')
+            prompt = prompt.strip()
+            quote = payload.get('quote')
+            question = with_reply_language(quoted_followup(image_prompt(prompt, image_paths, tool=image_tool), quote))
+            if len(question) > MAX_QUESTION_CHARS:
+                raise ValueError('quote')
+            request_id = payload.get('client_request_id') or str(uuid.uuid4())
+            if not isinstance(request_id, str) or not re.fullmatch('[A-Za-z0-9_-]{8,100}', request_id):
+                raise ValueError('client_request_id')
+            retry_of = payload.get('retry_of') or None
+            if retry_of is not None and (not isinstance(retry_of, str) or not re.fullmatch('[A-Za-z0-9_.:-]{1,120}', retry_of)):
+                raise ValueError('retry_of')
+            if use_app_sidecar:
+                model = None
+                effort = None
+            else:
+                model = payload.get('model') or None
+                effort = payload.get('effort') or None
+        except (ValueError, TypeError, AttributeError):
+            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
+            return
+        if not use_app_sidecar:
+            try:
+                cli_turn_runner.validate_model_effort(provider, model, effort)
+            except ValueError:
+                self.send_json(400, {'error': '不支持的模型或思考深度'})
+                return
+        messages = None
+        if quote is not None:
+            messages = read_transcript(self.server, session_id)['messages']
+            if not any((message.get('role') == quote['role'] and message.get('text') == quote['text'] for message in messages)):
+                self.send_json(400, {'error': '引用消息已变化，请重新选择'})
+                return
+        with self.server.lock:
+            if f'{session_id}:{request_id}' in self.server.followup_requests:
+                state = self.server.followups.get(session_id)
+                public = {k: v for (k, v) in state.items() if k not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
+                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public})
+                return
+        if messages is None:
+            messages = read_transcript(self.server, session_id)['messages']
+        baseline_count = len(messages)
+        baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
+        launch_now = False
+        sidecar = antigravity_sidecar(self.server) if use_app_sidecar else None
+        sidecar_connected = sidecar.is_connected() if sidecar is not None else False
+        sidecar_job_id = None
+        sidecar_native_id = None
+        sidecar_envelope = None
+        with self.server.lock:
+            if f'{session_id}:{request_id}' in self.server.followup_requests:
+                state = self.server.followups.get(session_id)
+                public = {k: v for (k, v) in state.items() if k not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
+                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public})
+                return
+            task = self.server.sessions.get(session_id)
+            if not task:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            previous = self.server.followups.get(session_id)
+            if previous and (previous.get('status') in {'waiting_session', 'waiting_relay', 'running', 'starting'} or previous.get('confirmation_pending')):
+                self.send_json(409, {'error': '已有一条追问在排队、执行或等待确认'})
+                return
+            stage = None
+            request_prompt = question
+            if read_enabled(session_id):
+                if pending_board_request(session_id):
+                    self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                    return
+                request_prompt, stage = make_confirmation_prompt(question), 'restating'
+                begin_board_request(session_id, question)
+            now = time.time()
+            saved_image_paths = [str(p) for p in image_paths]
+            if use_app_sidecar:
+                sidecar_envelope = antigravity_queue.delivery_text(request_prompt, request_id)
+                spec = {
+                    'provider': 'antigravity',
+                    'transport': 'app_sidecar',
+                    'request_id': request_id,
+                    'prompt': sidecar_envelope,
+                    'raw_prompt': request_prompt,
+                    'clean_prompt': prompt,
+                    'model': None,
+                    'effort': None,
+                    'stage': stage,
+                    'image_paths': image_paths,
+                }
+                if task.get('status') == 'running':
+                    pending_cli_followups(self.server)[session_id] = spec
+                    self.server.followups[session_id] = {
+                        'status': 'waiting_session',
+                        'notice': '已排队：Antigravity 当前这一轮结束时自动在桌面端原会话继续。',
+                        'error': None,
+                        'approval': None,
+                        'updated_at': now,
+                        'submitted_at': now,
+                        'client_request_id': request_id,
+                        'confirmation_stage': stage,
+                        'confirmation_pending': False,
+                        'original_prompt': prompt,
+                        'model': None,
+                        'effort': None,
+                        'image_paths': saved_image_paths,
+                        'provider': 'antigravity',
+                        'transport': 'app_sidecar',
+                    }
+                    outbox_state = 'queued'
+                else:
+                    sidecar_job_id = 'sc_' + secrets.token_hex(8)
+                    sidecar_native_id = task.get('native_session_id') or session_id
+                    self.server.followups[session_id] = {
+                        'status': 'starting' if sidecar_connected else 'waiting_relay',
+                        'notice': None if sidecar_connected else '正在连接 Antigravity 桌面端桥接…',
+                        'error': None,
+                        'approval': None,
+                        'updated_at': now,
+                        'submitted_at': now,
+                        'client_request_id': request_id,
+                        'confirmation_stage': stage,
+                        'confirmation_pending': False,
+                        'original_prompt': prompt,
+                        'model': None,
+                        'effort': None,
+                        'image_paths': saved_image_paths,
+                        'provider': 'antigravity',
+                        'transport': 'app_sidecar',
+                        'sidecar_job_id': sidecar_job_id,
+                    }
+                    launch_now = True
+                    outbox_state = 'delivered' if sidecar_connected else 'queued'
+            else:
+                spec = {
+                    'provider': provider,
+                    'request_id': request_id,
+                    'prompt': request_prompt,
+                    'clean_prompt': prompt,
+                    'model': model,
+                    'effort': effort,
+                    'stage': stage,
+                    'image_paths': image_paths,
+                }
+                if task.get('status') == 'running':
+                    pending_cli_followups(self.server)[session_id] = spec
+                    self.server.followups[session_id] = {
+                        'status': 'waiting_session',
+                        'notice': f'已排队：{host_label} 当前这一轮结束时立即通过 CLI 自动接力执行。',
+                        'error': None,
+                        'approval': None,
+                        'updated_at': now,
+                        'submitted_at': now,
+                        'client_request_id': request_id,
+                        'confirmation_stage': stage,
+                        'confirmation_pending': False,
+                        'original_prompt': prompt,
+                        'model': model,
+                        'effort': effort,
+                        'image_paths': saved_image_paths,
+                        'provider': provider,
+                    }
+                    outbox_state = 'queued'
+                else:
+                    self.server.followups[session_id] = {
+                        'status': 'starting',
+                        'error': None,
+                        'approval': None,
+                        'updated_at': now,
+                        'submitted_at': now,
+                        'client_request_id': request_id,
+                        'confirmation_stage': stage,
+                        'confirmation_pending': False,
+                        'original_prompt': prompt,
+                        'model': model,
+                        'effort': effort,
+                        'image_paths': saved_image_paths,
+                        'provider': provider,
+                    }
+                    launch_now = True
+                    outbox_state = 'delivered'
+            self.server.record_followup_request(session_id, request_id)
+            followup_outbox.upsert(
+                request_id,
+                session_id,
+                provider,
+                prompt,
+                image_ids=image_ids,
+                quote=quote,
+                model=model,
+                effort=effort,
+                state=outbox_state,
+                baseline_count=baseline_count,
+                baseline_matches=baseline_matches,
+                retry_of=retry_of,
+                now=now,
+            )
+        if launch_now:
+            if use_app_sidecar:
+                sidecar.enqueue(
+                    'send_message',
+                    job_id=sidecar_job_id,
+                    session_id=session_id,
+                    native_session_id=sidecar_native_id,
+                    prompt=sidecar_envelope,
+                    request_id=request_id,
+                    now=now,
+                )
+                if not sidecar_connected:
+                    wake_antigravity_app()
+            else:
+                try:
+                    launch_cli_followup_spec(self.server, session_id, spec)
+                except Exception as exc:
+                    if stage == 'restating':
+                        cancel_board_request(session_id)
+                    self.server.update_followup(session_id, status='failed', error=str(exc)[:300])
+                    self.send_json(503, {'error': f'启动 {host_label} CLI 失败：{str(exc)[:300]}'})
+                    return
+        self.send_json(202, {'ok': True, 'client_request_id': request_id, 'queued': not launch_now})
+
+    def handle_followup(self, session_id):
+        provider = session_hosts.owner(session_id)['provider']
+        if provider == 'claude':
+            self.handle_claude_followup(session_id)
+            return
+        if provider == 'antigravity':
+            self.handle_antigravity_followup(session_id)
+            return
+        try:
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
+            return
+        if payload.get('cancel') is True and provider == 'codex':
+            with self.server.lock:
+                known = session_id in self.server.sessions
+            if not known:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            self._cancel_queued_cli_followup(session_id, 'codex')
+            return
+        if 'dismiss' in payload or 'dismiss_request_id' in payload:
+            dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
+            self._handle_dismiss_outbox(session_id, dismiss_id)
+            return
+        try:
+            prompt = payload.get('prompt')
+            image_ids = payload.get('image_ids', [])
+            if not isinstance(image_ids, list) or len(image_ids) > 4 or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
+                raise ValueError('image_ids')
+            image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
+            if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > MAX_PROMPT_CHARS:
+                raise ValueError('prompt')
+            prompt = prompt.strip()
+            quote = payload.get('quote')
+            request_question = with_reply_language(quoted_followup(image_prompt(prompt, image_paths), quote))
+            if len(request_question) > MAX_QUESTION_CHARS:
+                raise ValueError('quote')
+            request_id = payload.get('client_request_id') or str(uuid.uuid4())
+            if not isinstance(request_id, str) or not re.fullmatch('[A-Za-z0-9_-]{8,100}', request_id):
+                raise ValueError('client_request_id')
+            retry_of = payload.get('retry_of') or None
+            if retry_of is not None and (not isinstance(retry_of, str) or not re.fullmatch('[A-Za-z0-9_.:-]{1,120}', retry_of)):
+                raise ValueError('retry_of')
+            model = payload.get('model') or None
+            effort = payload.get('effort') or None
+            if model is not None and (not isinstance(model, str)):
+                raise ValueError('model')
+            if effort is not None and (not isinstance(effort, str)):
+                raise ValueError('effort')
+        except (ValueError, TypeError, AttributeError):
+            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
+            return
+        messages = None
+        if quote is not None:
+            messages = read_transcript(self.server, session_id)['messages']
+            if not any((message.get('role') == quote['role'] and message.get('text') == quote['text'] for message in messages)):
+                self.send_json(400, {'error': '引用消息已变化，请重新选择'})
+                return
+        with self.server.lock:
+            if f'{session_id}:{request_id}' in self.server.followup_requests:
+                state = self.server.followups.get(session_id)
+                public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
+                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'delivery_uncertain': public is None})
+                return
+        host = session_hosts.owner(session_id)
+        if host['provider'] == 'trae' and (model or effort):
+            self.send_json(400, {'error': '请在 TRAE 中选择模型和思考深度；看板沿用原对话设置'})
+            return
+        if model or effort:
+            try:
+                catalog = {item['id']: item for item in self.server.available_models()}
+            except Exception as exc:
+                self.send_json(503, {'error': f'暂时无法读取可用模型：{exc}'})
+                return
+            with self.server.lock:
+                current_model = (self.server.sessions.get(session_id) or {}).get('model')
+            chosen_model = model or current_model
+            selected = catalog.get(chosen_model)
+            if not selected:
+                self.send_json(400, {'error': '所选模型当前不可用'})
+                return
+            if model and (not effort):
+                effort = selected.get('default_effort')
+            if effort and effort not in selected['efforts']:
+                self.send_json(400, {'error': '该模型不支持所选思考深度'})
+                return
+        if messages is None:
+            messages = read_transcript(self.server, session_id)['messages']
+        baseline_count = len(messages)
+        baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
+        if host['provider'] == 'trae':
+            with self.server.lock:
+                task = self.server.sessions.get(session_id)
+                previous = self.server.followups.get(session_id)
+                if not task:
+                    (status, message) = (404, '任务未被看板收录')
+                elif task.get('status') != 'completed' or (previous and previous['status'] in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}):
+                    (status, message) = (409, '请等待当前任务完成后再追问')
+                else:
+                    (status, message) = (202, None)
+            if status != 202:
+                self.send_json(status, {'error': message})
+                return
+            if read_enabled(session_id):
+                if pending_board_request(session_id):
+                    self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                    return
+                request_prompt = make_confirmation_prompt(request_question)
+                confirmation_stage = 'restating'
+            else:
+                request_prompt = request_question
+                confirmation_stage = None
+            with self.server.lock:
+                task = self.server.sessions.get(session_id)
+                previous = self.server.followups.get(session_id)
+                if not task or task.get('status') != 'completed' or (previous and previous['status'] in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}):
+                    self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
+                    return
+                if confirmation_stage == 'restating':
+                    begin_board_request(session_id, request_question)
+                from trae_native_bridge import TraeNativeBridge
+                now = time.time()
+                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
+                self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'bridge': bridge}
+                self.server.record_followup_request(session_id, request_id)
+                followup_outbox.upsert(
+                    request_id,
+                    session_id,
+                    'trae',
+                    prompt,
+                    image_ids=image_ids,
+                    quote=quote,
+                    model=model,
+                    effort=effort,
+                    state='delivered',
+                    baseline_count=baseline_count,
+                    baseline_matches=baseline_matches,
+                    retry_of=retry_of,
+                    now=now,
+                )
+            bridge.start()
+            self.send_json(202, {'ok': True, 'client_request_id': request_id})
+            return
+
+        launch_now = False
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            if not task:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            previous = self.server.followups.get(session_id)
+            if previous and (previous.get('status') in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'} or previous.get('confirmation_pending')):
+                self.send_json(409, {'error': '已有一条追问在排队、执行或等待确认'})
+                return
+            if read_enabled(session_id):
+                if pending_board_request(session_id):
+                    self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                    return
+                request_prompt = make_confirmation_prompt(request_question)
+                confirmation_stage = 'restating'
+                begin_board_request(session_id, request_question)
+            else:
+                request_prompt = request_question
+                confirmation_stage = None
+            spec = {
+                'provider': 'codex',
+                'request_id': request_id,
+                'prompt': request_prompt,
+                'clean_prompt': prompt,
+                'model': model,
+                'effort': effort,
+                'stage': confirmation_stage,
+                'image_paths': image_paths,
+            }
+            now = time.time()
+            saved_image_paths = [str(p) for p in image_paths]
+            if task.get('status') == 'running':
+                pending_cli_followups(self.server)[session_id] = spec
+                self.server.followups[session_id] = {
+                    'provider': 'codex',
+                    'status': 'waiting_session',
+                    'notice': '已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。',
+                    'error': None,
+                    'approval': None,
+                    'updated_at': now,
+                    'submitted_at': now,
+                    'client_request_id': request_id,
+                    'confirmation_stage': confirmation_stage,
+                    'confirmation_pending': False,
+                    'original_prompt': prompt,
+                    'model': model,
+                    'effort': effort,
+                    'image_paths': saved_image_paths,
+                }
+            else:
+                self.server.followups[session_id] = {
+                    'provider': 'codex',
+                    'status': 'starting',
+                    'error': None,
+                    'approval': None,
+                    'updated_at': now,
+                    'submitted_at': now,
+                    'client_request_id': request_id,
+                    'confirmation_stage': confirmation_stage,
+                    'confirmation_pending': False,
+                    'original_prompt': prompt,
+                    'model': model,
+                    'effort': effort,
+                    'image_paths': saved_image_paths,
+                }
+                launch_now = True
+            self.server.record_followup_request(session_id, request_id)
+            followup_outbox.upsert(
+                request_id,
+                session_id,
+                'codex',
+                prompt,
+                image_ids=image_ids,
+                quote=quote,
+                model=model,
+                effort=effort,
+                state='delivered' if launch_now else 'queued',
+                baseline_count=baseline_count,
+                baseline_matches=baseline_matches,
+                retry_of=retry_of,
+                now=now,
+            )
+        if launch_now:
+            try:
+                launch_cli_followup_spec(self.server, session_id, spec)
+            except Exception as exc:
+                if confirmation_stage == 'restating':
+                    cancel_board_request(session_id)
+                self.server.update_followup(session_id, status='failed', error=str(exc)[:300])
+                self.send_json(503, {'error': f'启动 Codex 追问失败：{str(exc)[:300]}'})
+                return
+        self.send_json(202, {'ok': True, 'client_request_id': request_id, 'queued': not launch_now})
+
+    def handle_confirmation_resolve(self, session_id):
+        try:
+            payload = self.read_browser_json(1024)
+            decision = payload.get('decision')
+            if decision not in {'confirm', 'cancel'}:
+                raise ValueError('decision')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效的确认操作'})
+            return
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            state = self.server.followups.get(session_id)
+            ready = bool(task and task.get('status') == 'completed' and state and (state.get('status') == 'completed') and state.get('confirmation_pending'))
+        if not ready:
+            self.send_json(409, {'error': '当前没有等待确认的需求'})
+            return
+        if decision == 'cancel':
+            cancel_board_request(session_id)
+            canceled_req_id = None
+            with self.server.lock:
+                state = self.server.followups.get(session_id)
+                if state:
+                    state['confirmation_pending'] = False
+                    state['status'] = 'canceled'
+                    canceled_req_id = state.get('client_request_id')
+            if canceled_req_id:
+                followup_outbox.sync_from_followup(session_id, canceled_req_id, status='canceled')
+            self.send_json(200, {'ok': True, 'decision': 'cancel'})
+            return
+        original = approve_board_request(session_id)
+        if not original:
+            self.send_json(409, {'error': '需求确认状态已变化'})
+            return
+        request_prompt = original
+        execution_request_id = "confirm_" + uuid.uuid4().hex
+        owner_provider = session_hosts.owner(session_id)['provider']
+        if owner_provider == 'trae':
+            with self.server.lock:
+                task = self.server.sessions.get(session_id)
+                state = self.server.followups.get(session_id)
+                if not task or task.get('status') != 'completed' or (not state) or (not state.get('confirmation_pending')):
+                    cancel_board_request(session_id)
+                    self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
+                    return
+                from trae_native_bridge import TraeNativeBridge
+                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', request_id=execution_request_id)
+                state.update(client_request_id=execution_request_id, not_sent=False, status='starting', error=None, approval=None, confirmation_pending=False, confirmation_stage='executing', bridge=bridge, submitted_at=time.time(), updated_at=time.time())
+                self.server.record_followup_request(session_id, execution_request_id)
+            bridge.start()
+            self.send_json(202, {'ok': True, 'decision': 'confirm'})
+            return
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            state = self.server.followups.get(session_id)
+            if not task or task.get('status') != 'completed' or (not state) or (not state.get('confirmation_pending')):
+                cancel_board_request(session_id)
+                self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
+                return
+            saved_model = state.get('model')
+            saved_effort = state.get('effort')
+            saved_transport = state.get('transport')
+            saved_images = [Path(p) for p in (state.get('image_paths') or []) if isinstance(p, str)]
+            state.update(client_request_id=execution_request_id, not_sent=False, status='starting', error=None, approval=None, confirmation_pending=False, confirmation_stage='executing', submitted_at=time.time(), updated_at=time.time())
+            self.server.record_followup_request(session_id, execution_request_id)
+        try:
+            if owner_provider == 'antigravity' and (saved_transport == 'app_sidecar' or get_antigravity_transport_mode() == 'app'):
+                envelope = antigravity_queue.delivery_text(request_prompt, execution_request_id)
+                dispatch_antigravity_sidecar_followup(self.server, session_id, {
+                    'provider': 'antigravity',
+                    'transport': 'app_sidecar',
+                    'request_id': execution_request_id,
+                    'prompt': envelope,
+                    'raw_prompt': request_prompt,
+                    'clean_prompt': editable_prompt(request_prompt),
+                    'model': None,
+                    'effort': None,
+                    'stage': 'executing',
+                    'image_paths': saved_images,
+                })
+            else:
+                launch_cli_followup_spec(self.server, session_id, {
+                    'provider': owner_provider,
+                    'request_id': execution_request_id,
+                    'prompt': request_prompt,
+                    'clean_prompt': editable_prompt(request_prompt),
+                    'model': saved_model,
+                    'effort': saved_effort,
+                    'stage': 'executing',
+                    'image_paths': saved_images,
+                })
+        except Exception as exc:
+            cancel_board_request(session_id)
+            self.server.update_followup(session_id, status='failed', error=str(exc)[:300])
+            self.send_json(503, {'error': f'启动执行轮次失败：{str(exc)[:300]}'})
+            return
+        self.send_json(202, {'ok': True, 'decision': 'confirm'})
+
+    def handle_approval(self, session_id):
+        provider = session_hosts.owner(session_id)['provider']
+        if provider == 'claude':
+            self.handle_claude_approval(session_id)
+            return
+        if provider == 'antigravity':
+            self.handle_antigravity_approval(session_id)
+            return
+        try:
+            payload = self.read_browser_json(256)
+            decision = payload.get('decision')
+            if decision not in {'accept', 'decline'}:
+                raise ValueError('decision')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效的操作'})
+            return
+        with self.server.lock:
+            state = self.server.followups.get(session_id)
+            bridge = state.get('bridge') if state and state.get('status') == 'needs_approval' else None
+        if not bridge:
+            self.send_json(409, {'error': '当前没有待处理的批准请求'})
+            return
+        try:
+            bridge.approval_reply.put_nowait(decision)
+        except Exception:
+            self.send_json(409, {'error': '批准请求已处理'})
+            return
+        self.send_json(200, {'ok': True})

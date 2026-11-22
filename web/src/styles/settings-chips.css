@@ -29,6 +29,9 @@
 .transport-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;flex:1;min-width:0}
 .transport-current{font-size:12px;font-weight:600;color:#2c4257}
 .transport-switch{padding:4px 10px;font-size:12px}
+@media(max-width:760px){
+  .question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}
+}
 @media(max-width:720px){
   .setting-hint{margin-left:0}
   .setting-row{flex-direction:column;align-items:flex-start;gap:6px}

@@ -10,6 +10,14 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.web import handler as web_handler
+from tatai.web import routes as web_routes
+from tatai.web.handlers import antigravity as antigravity_handlers
+from tatai.web.handlers import claude as claude_handlers
+from tatai.web.handlers import codex as codex_handlers
+from tatai.web.handlers import followups as followup_handlers
+import session_hosts
+from tatai.core import board as core_board
 from tatai.hosts.codex import turns as codex_turns
 from tatai import paths
 
@@ -26,17 +34,20 @@ class BoardHTTPTest(unittest.TestCase):
             'UPLOADS_DIR':self.folder/'uploads'}
         for name,value in values.items():
             item=patch.object(paths,name,value);item.start();self.addCleanup(item.stop)
-        for item in [patch.object(server.session_hosts,'DATA_DIR',self.folder),
-                     patch.object(server.session_hosts,'DB',self.folder/'hosts.sqlite3'),
-                     patch.object(server.session_hosts,'observed_sessions',return_value=[]),
-                     patch.object(server.session_hosts,'owner',return_value={'provider':'codex'}),
-                     patch.object(server.session_hosts,'status',return_value={}),
-                     patch.object(server,'observation_boundary',return_value=1),
-                     patch.object(server,'relay_health',return_value={'connected':False}),
-                     patch.object(server,'relay_connected',return_value=False),
-                     patch.object(server,'read_enabled',return_value=False)]:
+        for item in [patch.object(session_hosts,'DATA_DIR',self.folder),
+                     patch.object(session_hosts,'DB',self.folder/'hosts.sqlite3'),
+                     patch.object(session_hosts,'observed_sessions',return_value=[]),
+                     patch.object(session_hosts,'owner',return_value={'provider':'codex'}),
+                     patch.object(session_hosts,'status',return_value={}),
+                     patch.object(core_board,'observation_boundary',return_value=1),
+                     patch.object(web_routes,'relay_health',return_value={'connected':False}),
+                     patch.object(web_routes,'relay_connected',return_value=False),
+                     patch.object(web_routes,'read_enabled',return_value=False),
+                     patch.object(followup_handlers,'read_enabled',return_value=False),
+                     patch.object(claude_handlers,'read_enabled',return_value=False),
+                     patch.object(antigravity_handlers,'read_enabled',return_value=False)]:
             item.start();self.addCleanup(item.stop)
-        self.board=server.Board(('127.0.0.1',0),server.Handler)
+        self.board=core_board.Board(('127.0.0.1',0),web_handler.Handler)
         self.port=self.board.server_address[1]
         item=patch.object(paths,'PORT',self.port);item.start();self.addCleanup(item.stop)
         self.board.sessions[SID]={'session_id':SID,'title':'测试会话','status':'completed','updated_at':1,
@@ -71,7 +82,7 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertEqual(self.call(path,'POST',{})[0],404,path)
 
     def test_runtime_health_does_not_probe_external_host_connections(self):
-        with patch.object(server,'relay_health',return_value={}) as relay, patch.object(server.session_hosts,'status',return_value={}) as hosts:
+        with patch.object(web_routes,'relay_health',return_value={}) as relay, patch.object(session_hosts,'status',return_value={}) as hosts:
             status,body=self.call('/health?scope=runtime')
             self.assertEqual(status,200)
             value=json.loads(body)
@@ -94,7 +105,7 @@ class BoardHTTPTest(unittest.TestCase):
         self.assertEqual(self.call(f'/api/sessions/{SID}/read','POST',{})[0],200)
         self.assertIn(SID,json.loads((self.folder/'read-markers.json').read_text()))
         result={'project':{'name':'项目','roots':[{'path':str(self.folder)}]}}
-        with patch.object(server,'query_app_server',side_effect=[[result]]),patch.object(server,'AppServerBridge') as bridge:
+        with patch.object(codex_handlers,'query_app_server',side_effect=[[result]]),patch.object(codex_handlers,'AppServerBridge') as bridge:
             bridge.return_value.start_error=None;bridge.return_value.task_id='01a13323-1f19-7ec2-af68-1fe2ce0cd6af'
             status,body=self.call('/api/threads','POST',{'projectId':SID,'prompt':'新任务'})
             self.assertEqual(status,201);bridge.return_value.start.assert_called_once()

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import test_claude_followups
 import server
+import cli_turn_runner
 
 
 class ClaudeDesktopLifecycleTests(test_claude_followups.ClaudeFollowupTests):
@@ -84,8 +85,8 @@ class ClaudeDesktopLifecycleTests(test_claude_followups.ClaudeFollowupTests):
                 self._on_change(self.root_session_id, status='completed', turn_id=self.turn_id)
 
         # Round 1: Board follow-up forks child 1
-        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', InstantRunner):
+        with patch.object(cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', InstantRunner):
             self.assertEqual(self.followup(prompt='CLI 第一追问', request_id='req-pp-001')[0], 202)
 
         # Round 2: User returns to Claude App -> gets additionalContext -> App transcript grows
@@ -97,8 +98,8 @@ class ClaudeDesktopLifecycleTests(test_claude_followups.ClaudeFollowupTests):
         self.hook('Stop', prompt_id='p2', transcript_path=str(app_path))
 
         # Round 3: User follows up on board again -> automatically forks a fresh child 2 from latest App transcript!
-        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', InstantRunner):
+        with patch.object(cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', InstantRunner):
             self.assertEqual(self.followup(prompt='CLI 第二追问', request_id='req-pp-002')[0], 202)
 
         self.assertEqual(len(fork_ids), 2)

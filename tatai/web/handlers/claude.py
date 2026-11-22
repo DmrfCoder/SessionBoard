@@ -1,0 +1,544 @@
+"""HTTP handlers for Claude: new sessions, answers, stop, settings, approvals, follow-ups and the
+Claude plugin's hooks and waits."""
+import json
+from pathlib import Path
+import subprocess
+import threading
+import time
+import uuid
+
+import claude_followups as claude_queue
+import claude_launch
+import claude_sessions
+import claude_statusline
+import cli_continuations
+import cli_turn_runner
+from confirmation_gate import pending_board_request, read_enabled, set_enabled
+import folder_picker
+import followup_outbox
+import observed_sessions
+import session_hosts
+
+from tatai import paths
+from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session
+from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
+from tatai.core.observed import persist_observed
+from tatai.core.prompts import image_prompt
+from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
+from tatai.core.workspace import chat_folder
+from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
+from tatai.hosts.claude.state import claude_prefs, claude_stops, claude_waits
+import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.limits import MAX_PROMPT_CHARS
+
+
+class ClaudeHandlers:
+    """Claude: new sessions, answers, stop and settings, approvals and follow-ups, and the hooks of the Claude plugin."""
+
+    def handle_claude_answer(self, session_id):
+        try:
+            payload = self.read_browser_json(32768)
+            answers = payload.get('answers')
+            if (not isinstance(answers, dict) or not answers
+                    or any(not isinstance(v, str) or not v.strip() or len(v) > 4000 for v in answers.values())):
+                raise ValueError('answers')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '答案格式不正确'})
+            return
+        waits = claude_waits(self.server)
+        ticket = next((t for t in waits.pending(session_id, 'question') if t['id'] == payload.get('question_id')), None)
+        if ticket is None or payload.get('turn_id', ticket['id']) != ticket['id']:
+            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Claude App 处理），请刷新看板'})
+            return
+        group = claude_queue.question_group(ticket)
+        if set(answers) != {q['id'] for q in group['questions']}:
+            self.send_json(400, {'error': '请回答本组所有问题'})
+            return
+        originals = ticket['detail']['questions']
+        result = {originals[int(qid[1:])]['question']: answers[qid].strip() for qid in answers}
+        if not waits.resolve(session_id, 'question', ticket['id'], result):
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+            return
+        self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Claude 接收'})
+
+    def handle_create_claude_session(self, payload):
+        """Start a brand-new Claude session directly via non-interactive `claude -p` in Turbo mode."""
+        prompt = payload.get('prompt')
+        try:
+            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+        except ValueError:
+            self.send_json(400, {'error': '图片已失效，请重新添加后再发送'})
+            return
+        if not isinstance(prompt, str) or (not prompt.strip() and not images) or len(prompt) > MAX_PROMPT_CHARS:
+            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
+            return
+        prompt = prompt.strip()
+        model, effort = payload.get('model') or None, payload.get('effort') or None
+        try:
+            cli_turn_runner.validate_model_effort('claude', model, effort)
+        except ValueError:
+            self.send_json(400, {'error': '不支持的模型或思考深度'})
+            return
+        trust_now = False
+        if payload.get('chat') is True:
+            root = chat_folder()
+            trust_now = not claude_launch.is_trusted(root)
+        elif payload.get('folderPath') is not None:
+            folder, new_name = payload.get('folderPath'), payload.get('newFolder')
+            if folder_picker.inside_home(folder) is None:
+                self.send_json(400, {'error': '请选择个人目录下的文件夹'})
+                return
+            if new_name or not claude_launch.is_trusted(folder):
+                if payload.get('trustFolder') is not True:
+                    self.send_json(400, {'error': '这个文件夹 Claude 还没有信任过，请先勾选"我信任这个文件夹"'})
+                    return
+                trust_now = True
+            try:
+                root = folder_picker.target_folder(folder, new_name)
+            except (ValueError, OSError) as exc:
+                self.send_json(400, {'error': str(exc)[:200]})
+                return
+        else:
+            root = payload.get('projectId')
+            trusted = {item['rootPath'] for item in claude_launch.trusted_projects()}
+            if not isinstance(root, str) or root not in trusted:
+                self.send_json(400, {'error': '请选择 Claude 已信任的项目'})
+                return
+        native = str(uuid.uuid4())
+        session_id = session_hosts.register('claude', native, root)
+        title = (prompt or '查看图片').splitlines()[0][:120]
+        try:
+            if trust_now:
+                claude_launch.ensure_trusted_folder(root)
+            paths = adopt_draft_images(images, session_id)
+            full_prompt = image_prompt(prompt, paths, tool='Read')
+            cmd = cli_turn_runner.build_claude_command(
+                root,
+                full_prompt,
+                mode='new',
+                target_native_id=native,
+                title=title[:80],
+                model=model,
+                effort=effort,
+                readable=paths,
+                upload_dirs=[tatai.paths.UPLOADS_DIR / session_id],
+                usage_path=tatai.paths.CLAUDE_USAGE_PATH,
+            )
+            now = time.time()
+            turn_id = f'claude-new-{native[:8]}'
+            runner = cli_turn_runner.CliTurnRunner(
+                'claude',
+                root_session_id=session_id,
+                cwd=root,
+                command=cmd,
+                env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
+                target_native_id=native,
+                clean_prompt=prompt,
+                turn_id=turn_id,
+                data_dir=tatai.paths.DATA_DIR,
+                on_change=self.server.update_followup,
+            )
+            with self.server.lock:
+                self.server.sessions[session_id] = {
+                    'session_id': session_id,
+                    'provider': 'claude',
+                    'native_session_id': native,
+                    'title': title,
+                    'cwd': root,
+                    'project_name': Path(root).name if root else '本地任务',
+                    'created_at': now,
+                    'updated_at': now,
+                    'last_activity_at': now,
+                    'prompt_at': now,
+                    'turn_started_at': now,
+                    'turn_id': turn_id,
+                    'status': 'running',
+                    'status_pending': False,
+                    'created_by_board': True,
+                    'observed_by_board': True,
+                    **({'model': model} if model else {}),
+                    **({'effort': effort} if effort else {}),
+                }
+                self.server.followups[session_id] = {
+                    'provider': 'claude',
+                    'status': 'running',
+                    'error': None,
+                    'approval': None,
+                    'updated_at': now,
+                    'submitted_at': now,
+                    'original_prompt': prompt,
+                    'bridge': runner,
+                }
+                persist_observed(self.server)
+            runner.start()
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            self.send_json(503, {'error': str(exc)[:300] or '启动 Claude 会话失败'})
+            return
+        self.send_json(201, {'threadId': session_id, 'hostId': 'claude', 'pending': False, 'launchId': native})
+
+    def handle_claude_stop(self, session_id):
+        """Stop an active board CLI runner immediately, or signal a native Desktop App turn via hook."""
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效请求'})
+            return
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            if not task:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            expected = payload.get('turn_id')
+            if isinstance(expected, str) and expected and task.get('turn_id') and expected != task['turn_id']:
+                self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
+                return
+            followup = self.server.followups.get(session_id)
+            runner = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
+            stop_req_id = followup.get('client_request_id') if followup else None
+            if _is_cli_runner(runner):
+                claude_waits(self.server).drop_session(session_id, {'question'})
+                runner.interrupt()
+                if stop_req_id:
+                    followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
+                self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已立即终止当前 Claude CLI 任务。'})
+                return
+            if task.get('status') != 'running':
+                self.send_json(409, {'error': '当前没有正在执行的任务'})
+                return
+            claude_stops(self.server)[session_id] = time.time()
+        self.send_json(202, {'ok': True, 'status': 'stopping',
+                             'notice': '已请求停止：Claude 桌面会话做完当前这一步就会停下。'})
+
+    def handle_claude_settings(self, session_id):
+        """Confirmation plus Claude standby/away options; remote allow is local-only."""
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError('payload')
+            if 'enabled' in payload and not isinstance(payload['enabled'], bool):
+                raise ValueError('enabled 必须为布尔值')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        with self.server.lock:
+            known = session_id in self.server.sessions
+        if not known:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        try:
+            prefs = claude_prefs(self.server).update(session_id, {k: payload[k] for k in ('standby_minutes', 'away', 'remote_allow') if k in payload})
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)})
+            return
+        if 'enabled' in payload:
+            set_enabled(session_id, payload['enabled'])
+            if not payload['enabled']:
+                with self.server.lock:
+                    state = self.server.followups.get(session_id)
+                    if state:
+                        state['confirmation_pending'] = False
+        if not prefs['standby_minutes']:
+            claude_waits(self.server).drop_session(session_id, {'standby'})
+        if not prefs['away']:
+            claude_waits(self.server).drop_session(session_id, {'permission', 'question'})
+        self.send_json(200, {'enabled': read_enabled(session_id), **prefs, 'claude': True, 'local': self.from_local_browser()})
+
+    def claude_public_followup(self, session_id, public):
+        """Overlay live queue notices on the Claude follow-up state."""
+        if public and public.get('status') == 'waiting_session':
+            public = dict(public)
+            public['notice'] = public.get('notice') or '已排队：Claude 当前这一轮结束时立即通过 CLI 自动接力执行。'
+        return public
+
+    def handle_claude_followup(self, session_id):
+        self._handle_cli_host_followup(session_id, 'claude')
+
+    def handle_claude_approval(self, session_id):
+        try:
+            payload = self.read_browser_json(256)
+            decision = payload.get('decision')
+            if decision not in {'accept', 'decline'}:
+                raise ValueError('decision')
+            wanted = payload.get('ticket')
+            if wanted is not None and not isinstance(wanted, str):
+                raise ValueError('ticket')
+        except PermissionError:
+            self.send_json(403, {'error': '请求来源不是看板页面，请重新打开看板后再试'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效的操作'})
+            return
+        via = 'local' if self.from_local_browser() else 'remote'
+
+        def audit(result, tool=None):
+            with (paths.DATA_DIR / 'claude-remote-decisions.log').open('a', encoding='utf-8') as out:
+                out.write(json.dumps({'at': time.time(), 'session_id': session_id, 'decision': decision,
+                                      'tool': tool, 'via': via, 'result': result}, ensure_ascii=False) + '\n')
+
+        waits = claude_waits(self.server)
+        pending = waits.pending(session_id, 'permission')
+        # The card the person clicked names its ticket; prefer it, so a click never lands on a newer request.
+        ticket = next((t for t in pending if t['id'] == wanted), None) or (pending[0] if pending else None)
+        if not ticket:
+            audit('no_pending')
+            self.send_json(409, {'error': '当前没有待处理的批准请求（可能已回到 Claude App 处理）'})
+            return
+        tool = ticket['detail'].get('tool_name')
+        if decision == 'accept' and via == 'remote' and not claude_prefs(self.server).get(session_id)['remote_allow']:
+            audit('remote_locked', tool)
+            self.send_json(403, {'error': '远程放行未开启：只能拒绝。如需远程放行，请先为该会话开启"允许远程放行"'})
+            return
+        if not waits.resolve(session_id, 'permission', ticket['id'], 'allow' if decision == 'accept' else 'deny'):
+            audit('gone', tool)
+            self.send_json(409, {'error': '批准请求已处理或已过期'})
+            return
+        audit('ok', tool)
+        self.send_json(200, {'ok': True})
+
+    def handle_claude_hook(self):
+        try:
+            import claude_hook_dispatch
+            event = claude_hook_dispatch.normalize(self.read_plugin_json())
+            if event.get('subagent'):
+                root_sid, is_child = event['session_id'], False
+            else:
+                root_sid, is_child = resolve_board_session(
+                    self.server,
+                    'claude',
+                    event['session_id'],
+                    event.get('native_session_id'),
+                    event.get('root_session_id'),
+                    event.get('cwd'),
+                )
+            event['root_board_sid'] = root_sid
+            event['is_child_continuation'] = is_child
+            with self.server.lock:
+                (output, wait, continuing, standby_until) = self.claude_decide(event)
+                self.record_claude_activity(event, continuing=continuing, standby_until=standby_until)
+                if event.get('board_stopped'):
+                    mark_claude_stopped(self.server.sessions.get(root_sid))
+                dispatch_pending = (
+                    not is_child
+                    and not event.get('cli_runner')
+                    and event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'}
+                    and root_sid in pending_cli_followups(self.server)
+                )
+            if dispatch_pending:
+                threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+            if (not event.get('subagent') and not is_child and not event.get('cli_runner')
+                    and event['hook_event_name'] == 'Stop'):
+                try:
+                    claude_statusline.trigger_background_sample(paths.DATA_DIR, min_age=30)
+                except Exception:
+                    pass
+            self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
+        except PermissionError:
+            self.send_error(403)
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:500]})
+        except Exception as exc:
+            self.send_json(503, {'error': str(exc)[:500]})
+
+    def claude_decide(self, event):
+        """Hook decision for Claude Desktop App observation, CLI delta injection, and CLI question cards."""
+        name, sid = event['hook_event_name'], event['session_id']
+        root_sid = event.get('root_board_sid') or sid
+        is_child = bool(event.get('is_child_continuation'))
+        cli_runner = bool(event.get('cli_runner')) or is_child
+        none = (None, None, False, None)
+        if event['subagent'] or root_sid in self.server.excluded_sessions:
+            return none
+        waits = claude_waits(self.server)
+        stops = claude_stops(self.server)
+        if not cli_runner and name in {'PreToolUse', 'PostToolUse'} and stops.pop(root_sid, None) is not None:
+            waits.drop_session(root_sid, {'permission', 'question'})
+            event['board_stopped'] = True
+            return (claude_stop_output(name), None, False, None)
+        if not cli_runner and name in {'UserPromptSubmit', 'Stop', 'StopFailure', 'SessionEnd'}:
+            stops.pop(root_sid, None)
+        if name == 'UserPromptSubmit':
+            waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
+            if not cli_runner and not event['injected_prompt']:
+                delta = cli_continuations.consume_unsynced_for_app(root_sid)
+                if delta:
+                    return (
+                        {
+                            'hookSpecificOutput': {
+                                'hookEventName': 'UserPromptSubmit',
+                                'additionalContext': delta['system_message'],
+                            }
+                        },
+                        None,
+                        False,
+                        None,
+                    )
+            return none
+        if name in {'SessionStart', 'Stop', 'StopFailure', 'SessionEnd'}:
+            waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
+            return none
+        if name == 'PreToolUse':
+            fstate = self.server.followups.get(root_sid) or {}
+            if cli_runner and fstate.get('confirmation_stage') == 'restating' and (pending_board_request(root_sid) or {}).get('phase') == 'restating':
+                return (claude_queue.deny_tool_output('这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'), None, False, None)
+            if (event.get('tool_name') == 'Read' and root_sid in self.server.sessions
+                    and root_sid not in self.server.excluded_sessions and claude_can_read_upload(root_sid, event.get('tool_input'))):
+                return ({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}},
+                        None, False, None)
+            if cli_runner and event.get('tool_name') == 'AskUserQuestion' and isinstance(event.get('tool_input'), dict):
+                questions = event['tool_input'].get('questions')
+                if isinstance(questions, list) and questions:
+                    ticket = waits.open(root_sid, 'question', claude_queue.HEADLESS_DECISION_TIMEOUT,
+                                        {'questions': questions, 'tool_input': event['tool_input']})
+                    return (None, {'ticket': ticket['id'], 'kind': 'question'}, False, None)
+            return none
+        return none
+
+    def handle_claude_wait(self):
+        """A Claude Hook process polls its question ticket while holding the CLI turn."""
+        try:
+            payload = self.read_plugin_json()
+            ticket_id = payload.get('ticket')
+            if not isinstance(ticket_id, str):
+                raise ValueError('ticket')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        with self.server.lock:
+            waits = claude_waits(self.server)
+            ticket = waits.poll(ticket_id)
+            if ticket is None:
+                if payload.get('replay') is True and waits.renewable(ticket_id):
+                    self.send_json(200, {'done': True, 'output': None, 'lost': True})
+                else:
+                    self.send_json(200, {'done': True, 'output': None})
+                return
+            sid, kind, now = ticket['session_id'], ticket['kind'], time.time()
+            task = self.server.sessions.get(sid)
+            output, done = None, False
+            if sid in self.server.excluded_sessions or (now > ticket['deadline'] and ticket['result'] is None):
+                done = True
+                if kind in {'permission', 'question'} and sid not in self.server.excluded_sessions:
+                    output = claude_unanswered_output(kind)
+            elif kind in {'permission', 'question'} and claude_stops(self.server).pop(sid, None) is not None:
+                output, done = claude_stop_output('PermissionRequest' if kind == 'permission' else 'PreToolUse'), True
+                mark_claude_stopped(task, now)
+            elif ticket['result'] is not None:
+                result = ticket['result']
+                output = (claude_queue.permission_output(result) if kind == 'permission'
+                          else claude_queue.answer_output(ticket['detail'].get('tool_input'), result))
+                done = True
+            if done:
+                waits.close(ticket_id)
+                if task and kind in {'permission', 'question'}:
+                    task['needs_input'] = False
+        self.send_json(200, {'done': done, 'output': output})
+
+    def record_claude_activity(self, event, continuing=False, standby_until=None):
+        """Drive Claude session observation from official Hook events while keeping child CLI runs merged."""
+        name, sid = event['hook_event_name'], event['session_id']
+        root_sid = event.get('root_board_sid') or sid
+        is_child = bool(event.get('is_child_continuation'))
+        cli_runner = bool(event.get('cli_runner')) or is_child
+        if event['subagent']:
+            return
+        now = time.time()
+        changed = False
+        stats_path = None
+        with self.server.lock:
+            if root_sid in self.server.excluded_sessions or sid in self.server.excluded_sessions:
+                return
+            if event.get('transcript_path'):
+                transcripts = getattr(self.server, 'claude_transcripts', None)
+                if transcripts is None:
+                    transcripts = self.server.claude_transcripts = {}
+                transcripts[sid] = event['transcript_path']
+            if is_child:
+                self.server.sessions.pop(sid, None)
+                root_task = self.server.sessions.get(root_sid)
+                if root_task is not None:
+                    root_task['last_activity_at'] = now
+                    root_task['updated_at'] = now
+                    if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
+                        root_task['needs_input'] = True
+                    changed = True
+            else:
+                current = self.server.sessions.get(sid)
+                fstate = self.server.followups.get(sid) or {}
+                active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
+                person_prompt = name == 'UserPromptSubmit' and not event['injected_prompt']
+                if current is None:
+                    if not person_prompt:
+                        return
+                    prompt = (event.get('prompt') or '').strip()
+                    current = {'session_id': sid, 'created_at': now,
+                               'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
+                    self.server.sessions[sid] = current
+                cwd = event.get('cwd') or current.get('cwd')
+                current.update(provider='claude', native_session_id=event['native_session_id'], observed_by_board=True)
+                if cwd:
+                    current.update(cwd=cwd, project_name=Path(cwd).name)
+                if event.get('session_title'):
+                    current['title'] = event['session_title']
+                if active_cli:
+                    current['last_activity_at'] = now
+                    current['updated_at'] = now
+                    if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
+                        current['needs_input'] = True
+                    changed = True
+                elif name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
+                    if name == 'UserPromptSubmit':
+                        current['prompt_at'] = now
+                    if name == 'UserPromptSubmit' and current.get('status') != 'running':
+                        current['turn_started_at'] = now
+                    current.pop('standby_until', None)
+                    current.update(status='running', status_pending=False, needs_input=name == 'PermissionRequest',
+                                   updated_at=now, last_activity_at=now, last_event=name, app_unread=False)
+                    if event.get('prompt_id'):
+                        current['turn_id'] = event['prompt_id']
+                    changed = True
+                elif name == 'Notification' and event.get('notification_type') == 'permission_prompt':
+                    current.update(needs_input=True, last_activity_at=now, last_event=name)
+                    changed = True
+                elif name in {'Stop', 'StopFailure', 'SessionEnd'} and (name != 'SessionEnd' or current.get('status') == 'running'):
+                    started = current.pop('turn_started_at', None)
+                    turn_end = name in {'Stop', 'StopFailure'}
+                    current.pop('standby_until', None)
+                    current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
+                                   last_activity_at=now, last_event=name, app_unread=turn_end)
+                    if event.get('prompt_id') and name == 'Stop':
+                        current['turn_id'] = event['prompt_id']
+                    if name == 'StopFailure':
+                        current['last_error'] = event['error']
+                    elif turn_end:
+                        current.pop('last_error', None)
+                    if isinstance(started, (int, float)) and turn_end:
+                        current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                    stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
+                    changed = True
+        if stats_path:
+            stats = dict(claude_sessions.turn_stats(stats_path))
+            if 'model' in stats:
+                cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
+                if cleaned_stat_model:
+                    stats['model'] = cleaned_stat_model
+            if stats:
+                with self.server.lock:
+                    current = self.server.sessions.get(sid)
+                    if current is not None:
+                        current.update(stats)
+        if changed:
+            persist_observed(self.server)

@@ -14,6 +14,7 @@ import threading
 
 import cli_continuations
 from claude_followups import BOARD_QUESTION_GUIDANCE
+from observed_sessions import clean_model_name
 
 PROJECTS_DIR = Path.home() / '.claude' / 'projects'
 DESKTOP_SESSIONS_DIR = Path.home() / 'Library' / 'Application Support' / 'Claude' / 'claude-code-sessions'
@@ -419,8 +420,9 @@ def turn_stats(path):
         if record.get('type') != 'assistant' or record.get('isSidechain'):
             continue
         message = record.get('message') or {}
-        if isinstance(message.get('model'), str):
-            model = message['model']
+        cleaned_model = clean_model_name(message.get('model'))
+        if cleaned_model:
+            model = cleaned_model
         if record.get('effort') in EFFORTS:
             effort = record['effort']  # the level the CLI/App actually used for this request
         usage = message.get('usage')

@@ -6,6 +6,9 @@ from unittest.mock import patch
 import test_claude_followups
 import claude_launch
 import server
+from tatai.web.handlers import codex as codex_handlers
+from tatai.hosts.codex import projects as codex_projects
+import cli_turn_runner
 from tatai.core import workspace
 import session_hosts as hosts
 
@@ -15,8 +18,8 @@ class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
         return claude_launch.real_path(str(self.root / workspace.CHAT_NAME))
 
     def test_claude_chat_uses_the_board_folder_and_ensures_trust(self):
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '你好']) as build_cmd, \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner, \
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '你好']) as build_cmd, \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner, \
                 patch.object(claude_launch, 'is_trusted', return_value=False), \
                 patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'chat': True, 'prompt': '你好'},
@@ -28,8 +31,8 @@ class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
         runner.return_value.start.assert_called_once()
 
     def test_claude_chat_in_an_already_trusted_folder_needs_no_trust_write(self):
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '你好']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner, \
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '你好']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner, \
                 patch.object(claude_launch, 'is_trusted', return_value=True), \
                 patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
             self.assertEqual(self.call('POST', '/api/threads', {'host': 'claude', 'chat': True, 'prompt': '你好'})[0], 201)
@@ -51,7 +54,8 @@ class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
             return [{'project': {'id': project, 'name': workspace.CHAT_NAME, 'roots': [{'path': self.chat_root()}]}}]
 
         self.board.save_created_threads = lambda: None
-        with patch.object(server, 'query_app_server', side_effect=fake), patch.object(server, 'AppServerBridge') as bridge:
+        with patch.object(codex_projects, 'query_app_server', side_effect=fake), patch.object(codex_handlers, 'query_app_server', side_effect=fake), \
+                patch.object(codex_handlers, 'AppServerBridge') as bridge:
             bridge.return_value.start_error, bridge.return_value.task_id = None, thread
             status, value = self.call('POST', '/api/threads', {'chat': True, 'prompt': '你好'})
         self.assertEqual((status, value['threadId']), (201, thread))

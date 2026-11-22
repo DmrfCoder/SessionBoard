@@ -12,6 +12,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
+from tatai.web.handlers import followups as followup_handlers
+import session_hosts
 from tatai.hosts.codex import turns as codex_turns
 from tatai.hosts.codex import watch as codex_watch
 from tatai.core import prompts
@@ -34,16 +38,16 @@ class StandaloneBoardTest(unittest.TestCase):
             patch.object(gate, 'SETTINGS_FILE', self.data/'settings.json'),
             patch.object(gate, 'PENDING_FILE', self.data/'pending.json'),
             patch.object(gate, 'LOCK_FILE', self.data/'confirmation.lock'),
-            patch.object(server.session_hosts, 'DATA_DIR', self.data),
-            patch.object(server.session_hosts, 'DB', self.data/'hosts.sqlite3'),
-            patch.object(server.session_hosts, 'owner', return_value={'provider': 'codex'}),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data/'hosts.sqlite3'),
+            patch.object(session_hosts, 'owner', return_value={'provider': 'codex'}),
             patch.object(paths, 'DATA_DIR', self.data)]
         for item in self.patches:
             item.start()
             self.addCleanup(item.stop)
 
     def handler(self, payload=None):
-        handler = server.Handler.__new__(server.Handler)
+        handler = web_handler.Handler.__new__(web_handler.Handler)
         handler.read_browser_json = Mock(return_value=payload or {'prompt': QUESTION, 'client_request_id': 'board-test-request'})
         handler.send_json, handler.send_error = Mock(), Mock()
         handler.headers = {'Host': f'{paths.HOST}:{paths.PORT}'}
@@ -79,7 +83,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler = self.handler()
         with patch.object(codex_turns, 'AppServerBridge') as bridge:
             handler.handle_followup(SID)
-        self.assertEqual(bridge.call_args.args[1], server.with_reply_language(QUESTION))
+        self.assertEqual(bridge.call_args.args[1], prompts.with_reply_language(QUESTION))
         bridge.return_value.start.assert_called_once()
         self.assertEqual(handler.send_json.call_args.args[0], 202)
         self.assertNotIn('topic_turn_id', handler.server.followups[SID])
@@ -87,7 +91,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_explicit_quote_is_validated_and_delivered_as_reference(self):
         quote = {'role':'assistant','text':'此前的结论','timestamp':None,'phase':'final_answer'}
         handler = self.handler({'prompt':QUESTION,'quote':quote,'client_request_id':'quoted-request'})
-        with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(codex_turns,'AppServerBridge') as bridge:
+        with patch.object(followup_handlers,'read_transcript',return_value={'messages':[quote]}), patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         sent = bridge.call_args.args[1]
         self.assertEqual(prompts.presented_prompt(sent)[:2], (QUESTION,quote))
@@ -98,24 +102,24 @@ class StandaloneBoardTest(unittest.TestCase):
         handler = self.handler()
         with patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
-        self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(server.with_reply_language(QUESTION)))
+        self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(prompts.with_reply_language(QUESTION)))
         self.assertTrue(bridge.call_args.kwargs['read_only'])
         state = handler.server.followups[SID]
         handler.server.sessions[SID]['status'] = 'running'
-        server.Board.update_followup(handler.server,SID,status='running',turn_id='board-preview')
+        core_board.Board.update_followup(handler.server,SID,status='running',turn_id='board-preview')
         self.assertTrue(gate.should_block_tool(SID,'board-preview'))
         self.assertFalse(gate.should_block_tool(SID,'workflow-original-turn'))
         self.assertFalse(gate.should_block_tool(SID))
-        server.Board.update_followup(handler.server,SID,status='completed')
+        core_board.Board.update_followup(handler.server,SID,status='completed')
         self.assertTrue(state['confirmation_pending'])
         self.assertFalse(gate.should_block_tool(SID,'board-preview'))
         handler.read_browser_json.return_value = {'decision':'confirm'}
         with patch.object(codex_turns,'AppServerBridge') as confirmed:
             handler.handle_confirmation_resolve(SID)
-        self.assertEqual(confirmed.call_args.args[1],server.with_reply_language(QUESTION))
+        self.assertEqual(confirmed.call_args.args[1],prompts.with_reply_language(QUESTION))
         self.assertFalse(confirmed.call_args.kwargs['read_only'])
         self.assertFalse(state['confirmation_pending'])
-        server.Board.update_followup(handler.server,SID,status='completed')
+        core_board.Board.update_followup(handler.server,SID,status='completed')
         self.assertIsNone(gate.pending_board_request(SID))
         gate.begin_board_request(SID,QUESTION);gate.finish_board_restatement(SID)
         state.update(status='completed',confirmation_pending=True)
@@ -124,12 +128,12 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertIsNone(gate.pending_board_request(SID))
 
     def test_reply_language_note_is_sent_but_never_shown(self):
-        sent = server.with_reply_language(QUESTION)
+        sent = prompts.with_reply_language(QUESTION)
         self.assertTrue(sent.endswith('</board-reply-language>'))
         self.assertEqual(prompts.presented_prompt(sent)[:3], (QUESTION, None, None))
         self.assertEqual(prompts.presented_prompt(gate.make_confirmation_prompt(sent))[:3], (QUESTION, None, 'preview'))
-        self.assertEqual(server.editable_prompt(sent), QUESTION)
-        self.assertIsNone(server.editable_prompt(None))
+        self.assertEqual(prompts.editable_prompt(sent), QUESTION)
+        self.assertIsNone(prompts.editable_prompt(None))
 
     def test_ordinary_original_prompts_are_not_captured_by_board_settings(self):
         gate.set_enabled(SID,True)
@@ -153,7 +157,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler.record_plugin_activity.assert_not_called()
         self.assertEqual(handler.server.sessions[SID]['status'],'running')
         handler.server.excluded_sessions=set()
-        server.Board.record_rollout_event(handler.server,SID,'task_complete',2,'actual-turn')
+        core_board.Board.record_rollout_event(handler.server,SID,'task_complete',2,'actual-turn')
         self.assertEqual(handler.server.sessions[SID]['status'],'completed')
 
     def test_completed_confirmation_is_restored_after_server_restart(self):
@@ -174,7 +178,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_photo_prompt_restores_original_message_and_only_indexed_attachments(self):
         with patch.object(paths,'UPLOADS_DIR',self.data/'uploads'):
             path=paths.UPLOADS_DIR/SID/'abcdefghijklmnopqrstuvwx.png';path.parent.mkdir(parents=True);path.write_bytes(b'png')
-            sent=server.image_prompt(QUESTION,[path])
+            sent=prompts.image_prompt(QUESTION,[path])
             text, quote, stage, images=prompts.presented_prompt(sent)
             self.assertEqual(text,QUESTION);self.assertIsNone(quote)
             self.assertEqual(images,[{'url':f'/api/sessions/{SID}/uploads/abcdefghijklmnopqrstuvwx.png','alt':'图片 1'}])
@@ -196,14 +200,14 @@ class WaitingFollowupTest(unittest.TestCase):
     def test_busy_original_host_is_not_retried(self):
         from app_native_bridge import NativeBusy
         with patch.object(codex_watch,'native_session_idle',side_effect=NativeBusy('busy')):
-            server.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
         self.bridge.start.assert_not_called()
         self.assertEqual(self.state['status'],'waiting_session')
 
     def test_idle_original_host_reuses_frozen_bridge_and_request_once(self):
         with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
-            server.retry_waiting_followups(self.board)
-            server.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
         idle.assert_called_once_with(SID)
         self.bridge.start.assert_called_once()
         self.assertEqual(self.state['client_request_id'],'queued-board-request')
@@ -214,13 +218,13 @@ class WaitingFollowupTest(unittest.TestCase):
             before=dict(self.state)
             self.state[field]=value
             with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
-                server.retry_waiting_followups(self.board)
+                codex_watch.retry_waiting_followups(self.board)
             idle.assert_not_called();self.bridge.start.assert_not_called()
             self.state.update(before)
 
     def test_downstream_disconnected_never_queries_or_sends(self):
         with patch.object(codex_watch,'relay_health',return_value={'status':'reconnecting','app_connected':False}),patch.object(codex_watch,'native_session_idle') as idle:
-            server.retry_waiting_followups(self.board)
+            codex_watch.retry_waiting_followups(self.board)
         idle.assert_not_called();self.bridge.start.assert_not_called()
 
 

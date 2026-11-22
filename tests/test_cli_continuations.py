@@ -11,6 +11,7 @@ import board_hook_dispatch
 import cli_continuations as cont
 import confirmation_gate
 import session_hosts
+from tatai.web.handlers import followups as followup_handlers
 
 
 class CliContinuationsTests(unittest.TestCase):
@@ -160,8 +161,10 @@ class CliContinuationsTests(unittest.TestCase):
         import json
         import server
         from tatai import paths
+        from tatai.core import board as core_board
         from tatai.core import transcript_cache
         from tatai.hosts.codex import watch as codex_watch
+        from tatai.web import handler as web_handler
         import threading
         import time
         from unittest.mock import patch
@@ -188,7 +191,7 @@ class CliContinuationsTests(unittest.TestCase):
                 patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
                 patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
                 patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'):
-            board = server.Board(('127.0.0.1', 0), server.Handler)
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
             self.addCleanup(board.server_close)
             self.assertIs(type(board.transcript_lock), type(threading.RLock()))
 
@@ -208,17 +211,17 @@ class CliContinuationsTests(unittest.TestCase):
                 pass
 
             with patch.object(codex_watch, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
-                    patch.object(server.time, 'sleep', side_effect=StopLoop):
+                    patch.object(time, 'sleep', side_effect=StopLoop):
                 with self.assertRaises(StopLoop):
-                    server.refresh_display_metadata(board)
+                    codex_watch.refresh_display_metadata(board)
             self.assertTrue(board.sessions[codex_sid]['app_unread'])
 
             # Once marked read past last_activity_at, refresh_display_metadata clears app_unread
             board.read_markers[codex_sid] = 250.0
             with patch.object(codex_watch, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
-                    patch.object(server.time, 'sleep', side_effect=StopLoop):
+                    patch.object(time, 'sleep', side_effect=StopLoop):
                 with self.assertRaises(StopLoop):
-                    server.refresh_display_metadata(board)
+                    codex_watch.refresh_display_metadata(board)
             self.assertFalse(board.sessions[codex_sid]['app_unread'])
 
             # Verify handle_confirmation_resolve forwards saved image_paths to launch_cli_followup_spec
@@ -236,9 +239,9 @@ class CliContinuationsTests(unittest.TestCase):
                 'observed_by_board': True,
             }
             confirmation_gate.set_enabled(claude_sid, True)
-            server.begin_board_request(claude_sid, '结合截图修改按钮')
-            server.bind_board_turn(claude_sid, 'turn-restate-1')
-            server.finish_board_restatement(claude_sid)
+            confirmation_gate.begin_board_request(claude_sid, '结合截图修改按钮')
+            confirmation_gate.bind_board_turn(claude_sid, 'turn-restate-1')
+            confirmation_gate.finish_board_restatement(claude_sid)
             board.followups[claude_sid] = {
                 'provider': 'claude',
                 'status': 'completed',
@@ -250,12 +253,12 @@ class CliContinuationsTests(unittest.TestCase):
                 'image_paths': [str(img_path)],
             }
             captured_specs = []
-            handler = server.Handler.__new__(server.Handler)
+            handler = web_handler.Handler.__new__(web_handler.Handler)
             handler.server = board
             handler.read_browser_json = lambda _limit: {'decision': 'confirm'}
             responses = []
             handler.send_json = lambda code, body: responses.append((code, body))
-            with patch.object(server, 'launch_cli_followup_spec', side_effect=lambda _b, _s, spec: captured_specs.append(spec)):
+            with patch.object(followup_handlers, 'launch_cli_followup_spec', side_effect=lambda _b, _s, spec: captured_specs.append(spec)):
                 handler.handle_confirmation_resolve(claude_sid)
             self.assertEqual(responses[-1][0], 202)
             self.assertEqual(len(captured_specs), 1)

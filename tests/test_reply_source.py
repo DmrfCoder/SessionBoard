@@ -14,6 +14,8 @@ import antigravity_sessions
 import claude_sessions
 import cli_continuations
 import server
+import claude_statusline
+from tatai.core import transcripts as core_transcripts
 from tatai.core import prompts
 from tatai import paths
 import session_hosts
@@ -43,7 +45,7 @@ class ReplySourceTests(unittest.TestCase):
             (paths, 'DATA_DIR', self.data),
             (paths, 'SESSIONS_DIR', self.codex_sessions),
             (paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
-            (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False),
+            (claude_statusline, 'trigger_background_sample', lambda *a, **k: False),
             (claude_sessions, 'PROJECTS_DIR', self.claude_projects),
             (antigravity_sessions, 'GEMINI_HOME', self.gemini),
         ]:
@@ -103,7 +105,7 @@ class ReplySourceTests(unittest.TestCase):
         }
         board.antigravity_transcripts[app_sid] = str(app_path)
 
-        data = server.read_transcript(board, app_sid)
+        data = core_transcripts.read_transcript(board, app_sid)
         msgs = data['messages']
         self.assertEqual(
             [(m['role'], m['phase'], m.get('reply_source'), m['text']) for m in msgs],
@@ -132,7 +134,7 @@ class ReplySourceTests(unittest.TestCase):
         board.sessions[ide_sid] = {
             'session_id': ide_sid, 'provider': 'antigravity', 'native_session_id': ide_native, 'status': 'completed',
         }
-        ide_msgs = server.read_transcript(board, ide_sid)['messages']
+        ide_msgs = core_transcripts.read_transcript(board, ide_sid)['messages']
         self.assertEqual(ide_msgs[1]['reply_source'], 'app')
 
         # 3. Direct antigravity-cli directory (even without created_by_board or via_cli) -> 'cli'
@@ -148,7 +150,7 @@ class ReplySourceTests(unittest.TestCase):
         board.sessions[cli_sid] = {
             'session_id': cli_sid, 'provider': 'antigravity', 'native_session_id': cli_native, 'status': 'completed',
         }
-        cli_msgs = server.read_transcript(board, cli_sid)['messages']
+        cli_msgs = core_transcripts.read_transcript(board, cli_sid)['messages']
         self.assertEqual(cli_msgs[1]['reply_source'], 'cli')
         self.assertFalse(cli_msgs[1]['via_cli'])
 
@@ -164,9 +166,9 @@ class ReplySourceTests(unittest.TestCase):
         }
         fake_items = [{'role': 'assistant', 'text': 'Fallback reply', 'timestamp': '2026-11-20T10:10:00Z', 'images': []}]
         with patch.object(cli_continuations, 'splice_segments', return_value=fake_items):
-            self.assertEqual(server.read_transcript(board, none_sid)['messages'][0]['reply_source'], 'cli')
+            self.assertEqual(core_transcripts.read_transcript(board, none_sid)['messages'][0]['reply_source'], 'cli')
             board.sessions[none_sid]['created_by_board'] = False
-            self.assertEqual(server.read_transcript(board, none_sid)['messages'][0]['reply_source'], 'app')
+            self.assertEqual(core_transcripts.read_transcript(board, none_sid)['messages'][0]['reply_source'], 'app')
 
     def test_claude_entrypoints_incremental_tailing_fork_and_fallbacks(self):
         board = self.make_board()
@@ -185,7 +187,7 @@ class ReplySourceTests(unittest.TestCase):
             'session_id': root_sid, 'provider': 'claude', 'native_session_id': root_native, 'status': 'running',
         }
         # First incremental read parses user line and caches last_entrypoint='claude-desktop'
-        first = server.read_transcript(board, root_sid)['messages']
+        first = core_transcripts.read_transcript(board, root_sid)['messages']
         self.assertEqual(len(first), 1)
         self.assertNotIn('reply_source', first[0])
 
@@ -197,7 +199,7 @@ class ReplySourceTests(unittest.TestCase):
              'message': {'role': 'assistant', 'id': 'm2', 'content': [{'type': 'text', 'text': 'App 最终回复'}]}},
         ], append=True)
         board.sessions[root_sid]['status'] = 'completed'
-        second = server.read_transcript(board, root_sid)['messages']
+        second = core_transcripts.read_transcript(board, root_sid)['messages']
         self.assertEqual(
             [(m['role'], m['phase'], m.get('reply_source')) for m in second],
             [('user', None, None), ('assistant', 'commentary', 'app'), ('assistant', 'final_answer', 'app')],
@@ -208,12 +210,12 @@ class ReplySourceTests(unittest.TestCase):
             {'type': 'user', 'entrypoint': 'cli',
              'timestamp': '2026-11-20T10:02:00Z', 'message': {'role': 'user', 'content': '终端继续问'}},
         ], append=True)
-        server.read_transcript(board, root_sid)
+        core_transcripts.read_transcript(board, root_sid)
         write_jsonl(root_path, [
             {'type': 'assistant', 'timestamp': '2026-11-20T10:02:04Z',
              'message': {'role': 'assistant', 'id': 'm3', 'content': [{'type': 'text', 'text': '终端 CLI 回复'}]}},
         ], append=True)
-        third = server.read_transcript(board, root_sid)['messages']
+        third = core_transcripts.read_transcript(board, root_sid)['messages']
         self.assertEqual(third[-1]['reply_source'], 'cli')
         self.assertEqual(third[2]['reply_source'], 'app')
 
@@ -233,7 +235,7 @@ class ReplySourceTests(unittest.TestCase):
         cli_continuations.bind_child(
             root_sid, 'claude', fork_native, fork_msg_count=3, app_anchor_count=3, mode='fork', cwd='/work/demo'
         )
-        fourth = server.read_transcript(board, root_sid)['messages']
+        fourth = core_transcripts.read_transcript(board, root_sid)['messages']
         self.assertEqual(
             [(m['role'], m['text'], m.get('reply_source')) for m in fourth],
             [
@@ -260,9 +262,9 @@ class ReplySourceTests(unittest.TestCase):
             'session_id': no_ep_sid, 'provider': 'claude', 'native_session_id': no_ep_native,
             'status': 'completed', 'created_by_board': True,
         }
-        self.assertEqual(server.read_transcript(board, no_ep_sid)['messages'][1]['reply_source'], 'cli')
+        self.assertEqual(core_transcripts.read_transcript(board, no_ep_sid)['messages'][1]['reply_source'], 'cli')
         board.sessions[no_ep_sid]['desktop_local_id'] = 'local_abc-1'
-        self.assertEqual(server.read_transcript(board, no_ep_sid)['messages'][1]['reply_source'], 'app')
+        self.assertEqual(core_transcripts.read_transcript(board, no_ep_sid)['messages'][1]['reply_source'], 'app')
 
         # Sixth: Standalone wrap_up box preserves reply_source
         box_native = '88888888-8888-4888-8888-888888888888'
@@ -280,7 +282,7 @@ class ReplySourceTests(unittest.TestCase):
         board.sessions[box_sid] = {
             'session_id': box_sid, 'provider': 'claude', 'native_session_id': box_native, 'status': 'completed',
         }
-        box_msgs = server.read_transcript(board, box_sid)['messages']
+        box_msgs = core_transcripts.read_transcript(board, box_sid)['messages']
         self.assertEqual(box_msgs[-1]['reply_source'], 'app')
         self.assertTrue(box_msgs[-1]['next_step']['active'])
 
@@ -321,7 +323,7 @@ class ReplySourceTests(unittest.TestCase):
         board.sessions[app_sid] = {'session_id': app_sid, 'provider': 'codex', 'status': 'running'}
         board.rollout_paths[app_sid] = app_path
         # Incremental read 1: stops right after CLI user prompt
-        chunk1 = server.read_transcript(board, app_sid)['messages']
+        chunk1 = core_transcripts.read_transcript(board, app_sid)['messages']
         self.assertEqual(
             [(m['role'], m['phase'], m.get('reply_source')) for m in chunk1],
             [('user', None, None), ('assistant', 'commentary', 'app'), ('assistant', 'final_answer', 'app'), ('user', None, None)],
@@ -389,7 +391,7 @@ class ReplySourceTests(unittest.TestCase):
         board.rollout_paths[fork_sid] = fork_path
         cli_continuations.bind_child(app_sid, 'codex', fork_sid, fork_msg_count=0, app_anchor_count=16, mode='fork')
 
-        full = server.read_transcript(board, app_sid)['messages']
+        full = core_transcripts.read_transcript(board, app_sid)['messages']
         self.assertEqual(
             [(m['role'], m['text'], m.get('reply_source')) for m in full],
             [
@@ -428,7 +430,7 @@ class ReplySourceTests(unittest.TestCase):
         ])
         board.sessions[cli_sid] = {'session_id': cli_sid, 'provider': 'codex', 'status': 'completed'}
         board.rollout_paths[cli_sid] = cli_path
-        cli_msgs = server.read_transcript(board, cli_sid)['messages']
+        cli_msgs = core_transcripts.read_transcript(board, cli_sid)['messages']
         self.assertEqual(cli_msgs[1]['reply_source'], 'cli')
 
         # 2b. Codex app-server created session (originator='codex-session-board' even when source='vscode') -> 'cli'
@@ -445,7 +447,7 @@ class ReplySourceTests(unittest.TestCase):
         ])
         board.sessions[app_server_sid] = {'session_id': app_server_sid, 'provider': 'codex', 'status': 'completed'}
         board.rollout_paths[app_server_sid] = app_server_path
-        self.assertEqual(server.read_transcript(board, app_server_sid)['messages'][1]['reply_source'], 'cli')
+        self.assertEqual(core_transcripts.read_transcript(board, app_server_sid)['messages'][1]['reply_source'], 'cli')
 
         # 2c. Missing originator falls back to source='vscode' -> 'app'
         vscode_only_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6a6'
@@ -461,7 +463,7 @@ class ReplySourceTests(unittest.TestCase):
         ])
         board.sessions[vscode_only_sid] = {'session_id': vscode_only_sid, 'provider': 'codex', 'status': 'completed'}
         board.rollout_paths[vscode_only_sid] = vscode_only_path
-        self.assertEqual(server.read_transcript(board, vscode_only_sid)['messages'][1]['reply_source'], 'app')
+        self.assertEqual(core_transcripts.read_transcript(board, vscode_only_sid)['messages'][1]['reply_source'], 'app')
 
         # 3. Board-created Codex session without session_meta -> fallback to 'cli'
         board_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6a4'
@@ -477,7 +479,7 @@ class ReplySourceTests(unittest.TestCase):
             'session_id': board_sid, 'provider': 'codex', 'status': 'completed', 'created_by_board': True,
         }
         board.rollout_paths[board_sid] = board_path
-        self.assertEqual(server.read_transcript(board, board_sid)['messages'][1]['reply_source'], 'cli')
+        self.assertEqual(core_transcripts.read_transcript(board, board_sid)['messages'][1]['reply_source'], 'cli')
 
     def test_trae_assistant_messages_report_app_reply_source(self):
         native_id = '0123456789abcdef01234567'

@@ -110,6 +110,36 @@ class GuardedChildTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout.split()), (0, ['None', "['existing.txt']"]), result.stderr)
         self.assertEqual(self.log.read_text(), '')
 
+    def test_an_exiting_child_of_this_run_can_still_be_killed(self):
+        # The child's echoed input is never read from the pty, so after SIGTERM it lingers in the
+        # exit state draining the tty; there macOS no longer reports its parent pid. The follow-up
+        # SIGKILL (what subprocess users send after a timed-out terminate) targets our own child.
+        code = (
+            'import json, os, pty, signal, subprocess, sys, time\n'
+            'from sitecustomize import GuardBlocked\n'
+            'master, slave = pty.openpty()\n'
+            'child = subprocess.Popen([sys.executable, "-c", "import sys, time\\nsys.stdin.readline()\\ntime.sleep(30)"],\n'
+            '                         stdin=slave, stdout=slave, stderr=slave, close_fds=True)\n'
+            'os.close(slave)\n'
+            'os.write(master, b"go\\r")\n'
+            'time.sleep(0.3)\n'
+            'child.terminate()\n'
+            'time.sleep(0.05)\n'
+            'try:\n'
+            '    child.kill()\n'
+            '    outcome = "allowed"\n'
+            'except GuardBlocked:\n'
+            '    outcome = "blocked"\n'
+            'child.wait()\n'
+            'os.close(master)\n'
+            'print(json.dumps(outcome))\n'
+        )
+        result = subprocess.run([sys.executable, '-c', code], env=self.child_env(), capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1]), 'allowed')
+        self.assertEqual(self.log.read_text(), '')
+
 
 class GuardDecisionTest(unittest.TestCase):
     def test_fixed_board_ports_and_external_hosts_are_refused(self):
@@ -146,6 +176,40 @@ class GuardDecisionTest(unittest.TestCase):
             finally:
                 child.kill()
                 child.wait()
+
+    def test_a_child_without_readable_parent_counts_only_if_this_process_started_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checker = guard.Guard(str(Path(temp) / 'log'), [temp], [], [], root_pid=os.getpid())
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
+            try:
+                # Exiting on macOS: still there (not reaped), but its parent pid can no longer be read.
+                with patch.object(guard, 'process_info', return_value=None):
+                    self.assertFalse(checker.descends(child.pid))
+                    self.assertIn('foreign process %d' % child.pid, checker.foreign_signal(child.pid, signal.SIGKILL))
+                    checker.note_spawn(child.pid)
+                    self.assertTrue(checker.descends(child.pid))
+                    self.assertIsNone(checker.foreign_signal(child.pid, signal.SIGKILL))
+                # A recorded pid that now belongs to a foreign process is judged by its real parent.
+                with patch.object(guard, 'process_info', return_value=(1, 1)):
+                    self.assertFalse(checker.descends(child.pid))
+            finally:
+                child.kill()
+                child.wait()
+
+    def test_installed_guard_records_the_children_it_starts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checker = guard.Guard(str(Path(temp) / 'log'), [temp], [], [], root_pid=os.getpid())
+            originals = (subprocess.Popen._execute_child, os.fork, os.forkpty, os.posix_spawn, os.posix_spawnp)
+            try:
+                checker.track_spawns()
+                child = subprocess.Popen([sys.executable, '-c', 'pass'])
+                child.wait()
+                spawned = os.posix_spawn(sys.executable, [sys.executable, '-c', 'pass'], dict(os.environ))
+                os.waitpid(spawned, 0)
+            finally:
+                (subprocess.Popen._execute_child, os.fork, os.forkpty,
+                 os.posix_spawn, os.posix_spawnp) = originals
+            self.assertEqual(checker.spawned, {child.pid, spawned})
 
     def test_paths_under_the_real_home_are_refused_except_allowed_roots(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -1,4 +1,5 @@
 """tools/verify_move.py: the move checker must catch every change that is not a pure move."""
+import ast
 import contextlib
 import io
 import json
@@ -419,6 +420,98 @@ class FragmentTest(unittest.TestCase):
         revision = vm.Revision('old', {'scripts/server.py': self.OLD})
         self.assertEqual(vm.fragment_params(revision, 'server:launch', "provider == 'codex'"),
                          ['board', 'session_id', 'started'])
+
+
+class TailChainFragmentTest(unittest.TestCase):
+    """Branches of an if/elif chain that ends the function may fall off the end: that is a bare return."""
+    OLD = src('''
+        def do_get(handler, path):
+            if not handler.ok():
+                handler.fail(403)
+                return
+            if path == '/a':
+                handler.send('a')
+            elif path == '/b':
+                if handler.busy():
+                    handler.fail(503)
+                    return
+                handler.send('b')
+            else:
+                handler.fail(404)
+        ''')
+    NEW = src('''
+        from routes import route
+
+
+        def do_get(handler, path):
+            if not handler.ok():
+                handler.fail(403)
+                return
+            route(handler, path)
+        ''')
+    ROUTES = src('''
+        def get_a(handler, path):
+            handler.send('a')
+
+
+        def get_b(handler, path):
+            if handler.busy():
+                handler.fail(503)
+                return
+            handler.send('b')
+
+
+        def route(handler, path):
+            for test, target in ((lambda p: p == '/a', get_a), (lambda p: p == '/b', get_b)):
+                if test(path):
+                    target(handler, path)
+                    return
+            handler.fail(404)
+        ''')
+    MAP = {'fragments': [{'old': 'server:do_get', 'test': "path == '/a'", 'new': 'routes:get_a'},
+                         {'old': 'server:do_get', 'test': "path == '/b'", 'new': 'routes:get_b'}],
+           'explained': [{'def': 'server:do_get', 'reason': 'the chain became a route table'}]}
+
+    def report(self, old=None, routes=None):
+        return analyse({'scripts/server.py': old or self.OLD},
+                       {'scripts/server.py': self.NEW, 'scripts/routes.py': routes or self.ROUTES}, self.MAP)
+
+    def test_branches_that_fall_off_the_end_of_the_function_are_extracted_cleanly(self):
+        report = self.report()
+        for test in ("path == '/a'", "path == '/b'"):
+            entry = item(report, f'server:do_get [if {test}]')
+            self.assertEqual((entry['status'], entry['problems']), ('identical', []), test)
+        self.assertEqual(report['issues'], [])
+
+    def test_code_after_the_chain_makes_falling_through_unsafe(self):
+        old = self.OLD + '    handler.log(path)\n'
+        entry = item(self.report(old=old), "server:do_get [if path == '/a']")
+        self.assertEqual(entry['status'], 'other')
+        self.assertTrue(any('不以 return/raise 结束' in p for p in entry['problems']), entry['problems'])
+
+    def test_a_chain_followed_by_a_return_still_needs_the_branch_to_end(self):
+        old = self.OLD + '    return\n'
+        entry = item(self.report(old=old), "server:do_get [if path == '/a']")
+        self.assertEqual(entry['status'], 'other')
+
+    def test_a_valued_return_inside_a_falling_branch_needs_a_person(self):
+        old = self.OLD.replace("            handler.fail(503)\n            return\n",
+                               "            handler.fail(503)\n            return 'busy'\n")
+        routes = self.ROUTES.replace("        handler.fail(503)\n        return\n",
+                                     "        handler.fail(503)\n        return 'busy'\n")
+        entry = item(self.report(old=old, routes=routes), "server:do_get [if path == '/b']")
+        self.assertEqual(entry['status'], 'other')
+        self.assertTrue(any('带值的 return' in p for p in entry['problems']), entry['problems'])
+
+    def test_returns_of_nested_functions_do_not_count(self):
+        old = self.OLD.replace("        handler.send('a')\n",
+                               "        handler.send('a', key=lambda item: item)\n")
+        routes = self.ROUTES.replace("    handler.send('a')\n", "    handler.send('a', key=lambda item: item)\n")
+        entry = item(self.report(old=old, routes=routes), "server:do_get [if path == '/a']")
+        self.assertEqual((entry['status'], entry['problems']), ('identical', []))
+        outer = ast.parse('def g():\n    def f():\n        return 1\n    return\n').body[0]
+        nested = vm._own_returns(outer.body)
+        self.assertEqual([r.value for r in nested], [None])
 
 
 class CommandLineTest(unittest.TestCase):

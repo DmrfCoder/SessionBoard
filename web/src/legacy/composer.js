@@ -1,6 +1,7 @@
 // Composer per host: execution state text, Claude and Antigravity controls, stop and cancel.
 
 function antigravityModelName(id){
+  id=realModelId(id);
   if(!id)return '';
   const tiers={low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大'},m=/^gemini-(\d+(?:\.\d+)?)(?:-([a-z0-9-]+))?$/i.exec(id);
   if(!m)return id==='auto'?'Auto':id==='pro'?'Gemini Pro':id==='flash'?'Gemini Flash':id;

@@ -4,8 +4,10 @@ import claude_followups as claude_queue
 import claude_sessions
 import cli_continuations
 from confirmation_gate import pending_board_request
+import observed_sessions
 
 from tatai import paths
+from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
 
 
@@ -67,8 +69,8 @@ def claude_status(board):
 
 
 def backfill_claude_effort(board, limit=4):
-    """Claude sessions observed before effort was recorded learn the level they actually ran at
-    from their transcript, a few per request, once each, so the picker can show 中/高 instead of "默认"."""
+    """Claude sessions missing a valid model or effort learn them from their transcript,
+    a few per request, once each, so the picker can show real values instead of "默认" or synthetic."""
     probed = getattr(board, 'effort_probed', None)
     if probed is None:
         probed = board.effort_probed = set()
@@ -77,15 +79,39 @@ def backfill_claude_effort(board, limit=4):
         todo = [
             (sid, task.get('native_session_id'))
             for sid, task in board.sessions.items()
-            if task.get('provider') == 'claude' and not task.get('effort') and sid not in probed
+            if task.get('provider') == 'claude'
+            and (not observed_sessions.clean_model_name(task.get('model')) or not task.get('effort'))
+            and sid not in probed
         ][:limit]
-    for sid, native in todo:
+    changed = False
+    for sid, orig_native in todo:
         probed.add(sid)
-        native = cli_continuations.active_native_id(sid, native)
-        path = claude_sessions.find_transcript(native, hints.get(sid)) if native else None
-        effort = claude_sessions.turn_stats(path).get('effort') if path else None
-        if effort:
-            with board.lock:
-                task = board.sessions.get(sid)
-                if task is not None and not task.get('effort'):
-                    task['effort'] = effort
+        active_native = cli_continuations.active_native_id(sid, orig_native)
+        path = claude_sessions.find_transcript(active_native, hints.get(sid)) if active_native else None
+        stats = claude_sessions.turn_stats(path) if path else {}
+        found_model = observed_sessions.clean_model_name(stats.get('model'))
+        found_effort = stats.get('effort')
+        if (not found_model or not found_effort) and orig_native and active_native != orig_native:
+            root_path = claude_sessions.find_transcript(orig_native, hints.get(sid))
+            root_stats = claude_sessions.turn_stats(root_path) if root_path else {}
+            if not found_model:
+                found_model = observed_sessions.clean_model_name(root_stats.get('model'))
+            if not found_effort:
+                found_effort = root_stats.get('effort')
+        with board.lock:
+            task = board.sessions.get(sid)
+            if task is None:
+                continue
+            if not observed_sessions.clean_model_name(task.get('model')):
+                if found_model:
+                    if task.get('model') != found_model:
+                        task['model'] = found_model
+                        changed = True
+                elif 'model' in task:
+                    task.pop('model', None)
+                    changed = True
+            if found_effort and not task.get('effort'):
+                task['effort'] = found_effort
+                changed = True
+    if changed:
+        persist_observed(board)

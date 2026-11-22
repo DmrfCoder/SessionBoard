@@ -22,6 +22,11 @@ import claude_sessions
 import cli_continuations
 import confirmation_gate
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
+import claude_statusline
+import cli_turn_runner
+from tatai.hosts.claude import state as claude_state
 from tatai import paths
 import session_hosts as hosts
 
@@ -41,7 +46,7 @@ class ClaudeFollowupTests(unittest.TestCase):
                 (claude_hook_dispatch, 'PROJECTS_DIR', projects), (claude_sessions, 'PROJECTS_DIR', projects),
                 (paths, 'DATA_DIR', self.root), (paths, 'FOLLOWUP_REQUESTS_FILE', self.root / 'followup-requests.json'),
                 (paths, 'CLAUDE_USAGE_PATH', self.root / 'claude-plan-usage.json'),
-                (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False),
+                (claude_statusline, 'trigger_background_sample', lambda *a, **k: False),
                 (confirmation_gate, 'DATA_DIR', self.root),
                 (confirmation_gate, 'SETTINGS_FILE', self.root / 'confirmation-settings.json'),
                 (confirmation_gate, 'PENDING_FILE', self.root / 'confirmation-pending.json'),
@@ -49,14 +54,14 @@ class ClaudeFollowupTests(unittest.TestCase):
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
-        board = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        board = ThreadingHTTPServer(('127.0.0.1', 0), web_handler.Handler)
         board.token = 'test-token'
         board.lock = threading.RLock()
         board.transcript_lock = threading.RLock()
         board.sessions, board.excluded_sessions, board.transcripts = {}, set(), {}
         board.claude_transcripts, board.followups, board.rollout_paths, board.followup_requests = {}, {}, {}, {}
-        board.update_followup = types.MethodType(server.Board.update_followup, board)
-        board.record_followup_request = types.MethodType(server.Board.record_followup_request, board)
+        board.update_followup = types.MethodType(core_board.Board.update_followup, board)
+        board.record_followup_request = types.MethodType(core_board.Board.record_followup_request, board)
         self.board = board
         self.thread = threading.Thread(target=board.serve_forever, daemon=True)
         self.thread.start()
@@ -152,7 +157,7 @@ class ClaudeFollowupTests(unittest.TestCase):
         self.assertEqual((task['status'], task['last_event']), ('completed', 'board_stopped'))
 
         # Active CLI runner is interrupted immediately via process-group signal
-        fake_runner = server.cli_turn_runner.CliTurnRunner.__new__(server.cli_turn_runner.CliTurnRunner)
+        fake_runner = cli_turn_runner.CliTurnRunner.__new__(cli_turn_runner.CliTurnRunner)
         fake_runner.interrupt = Mock(return_value=True)
         self.board.followups[self.sid] = {'provider': 'claude', 'status': 'running', 'bridge': fake_runner}
         status2, _ = self.stop(turn_id='')
@@ -201,8 +206,8 @@ class ClaudeFollowupTests(unittest.TestCase):
                 self._on_complete(self)
                 self._on_change(self.root_session_id, status='completed', turn_id=self.turn_id)
 
-        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', FakeRunner):
+        with patch.object(cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeRunner):
             status, res = self.followup(prompt='加上单元测试', model='opus', effort='xhigh')
         self.assertEqual((status, res['queued']), (202, False))
         self.assertEqual(captured['mode'], 'fork')
@@ -238,8 +243,8 @@ class ClaudeFollowupTests(unittest.TestCase):
 
         # Queue another follow-up and verify Stop auto-launches CliTurnRunner
         started = threading.Event()
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner_cls:
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner_cls:
             runner_cls.return_value.start.side_effect = started.set
             self.followup(request_id='req-00000009')
             self.hook('Stop', prompt_id='p1')
@@ -291,7 +296,7 @@ class ClaudeFollowupTests(unittest.TestCase):
         self.start_session()
         wait = self.hook('PreToolUse', cliRunner=True, tool_name='AskUserQuestion',
                          tool_input={'questions': [{'question': '要上传吗？', 'options': [{'label': '确认'}]}]})['wait']
-        waits = server.claude_waits(self.board)
+        waits = claude_state.claude_waits(self.board)
         waits.tickets[wait['ticket']]['deadline'] = time.time() - 1
         value = self.poll(wait['ticket'])
         self.assertTrue(value['done'])
@@ -316,8 +321,8 @@ class ClaudeFollowupTests(unittest.TestCase):
             read_only_flags.append(kw.get('read_only'))
             return ['/bin/claude', '-p', '--', prompt]
 
-        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner'):
+        with patch.object(cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
+                patch.object(cli_turn_runner, 'CliTurnRunner'):
             self.followup(prompt='重构登录模块')
             self.assertIn('请先理解并复述', prompts[-1])
             self.assertTrue(read_only_flags[-1])

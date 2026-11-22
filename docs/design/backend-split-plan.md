@@ -237,17 +237,17 @@ scripts/         只留薄入口：server.py、各钩子入口、状态栏脚本
 
 怎么核对：映射文件的 `fragments` 记了这三个分支，`verify_move.py` 把旧分支体（套用映射后）与新函数体逐节点比较，三个都是"相同"，并检查新函数里每个自由名字的指向；薄壳本身是"原地修改"，由 `explained` 条目说明。薄壳的形状（每个分支只有一条 `return`、关键字参数与 `--fragment-params` 完全一致、调用的函数正是 `fragments` 记的目标、宿主函数的参数表没有默认值）另用一段一次性脚本核对过，结果写在 M1-2 的交付报告里；以后同类拆分可以把这项检查并进核对工具。
 
-### 4.3 第 3 步：HTTP 层与薄入口
+### 4.3 第 3 步：HTTP 层与薄入口（M1-3，已完成）
 
-目标：`Handler` 拆成路由表加按域的处理模块，`server.py` 只剩入口。建议按下面的顺序、每项一个提交：
+目标：`Handler` 拆成路由表加按域的处理模块，`server.py` 只剩入口。迁移前先在 `64ebfa0` 将主目录 `tatai-baseline-2..tatai-baseline-3` 的改动（占位模型名清理与移动端缩放修复）移植进当前结构，并在 `abbdaa5` 修复测试守卫对正在退出的自有子进程的误判；第 3 步搬迁核对从 `64ebfa0` 算起。`server.py` 行数从 `tatai-v1` 的 3738 行、移植后的 3759 行降至 20 行。
 
-| 子步 | 内容 | 风险点 | 核对 |
-|---|---|---|---|
-| 3a | core 的看板本体与分发：`Board`、`observation_boundary`、`board_archived` → `tatai/core/board.py`；`launch_cli_followup_spec`、`sticky_model_effort`、`dispatch_ready_cli_followups`、`watch_waiting_followups`、`resolve_board_session`、`terminal_resume_command`、`mark_awaiting_confirmation` → `tatai/core/dispatch.py`；`sync_antigravity_sessions`、`refresh_antigravity_metadata` → `tatai/core/watchers.py`。 | 测试大量使用 `server.Board`、`server.Board.update_followup`、`server.sticky_model_effort`，并对 `server.launch_cli_followup_spec` 打补丁（调用方 `dispatch_ready_cli_followups` 搬走后补丁必须跟过去，否则替身不生效而去启动真实 CLI——守卫会拦下并报出来）。`observation_boundary` 的字面量规则已在映射文件里。 | 纯搬迁，AST 相同。 |
-| 3b | 静态资源与常量：`PAGE`、`VENDOR_SCRIPTS` → `tatai/web/static.py`；路径正则 → `tatai/web/routes.py`；长度上限 → `tatai/web/limits.py`；`EVENT_PING`、`EVENT_STREAM_SECONDS` 随 3c 的基础类。 | `PAGE` 在导入时读文件；测试读 `server.PAGE`、`server.MAX_PROMPT_CHARS`。 | 纯搬迁。 |
-| 3c | `Handler` 的基础方法 → `tatai/web/handler.py` 的基础类；按 2.3 把处理方法搬进 `tatai/web/handlers/*.py` 的混入类（`codex_project_for` → `tatai/hosts/codex/projects.py`、`_is_app_bridge` → `tatai/hosts/codex/turns.py`、`SIDECAR_NEW_TIMEOUT` 同时迁）；`Handler` 定义为这些类的组合，放在 `tatai/web/handler.py`，`server.py` 导入它。 | `Handler` 的方法里没有 `super()`（只有 `Board.__init__` 用零参数 `super()`，3a 整类迁移不受影响）；类注解 `server: Board`；测试用 `server.Handler.__new__(server.Handler)` 构造处理对象；MRO 里方法同名覆盖（目前没有同名方法，迁移后要用脚本确认组合类的方法集合与原类相同）。`AppServerBridge`、`query_app_server` 的补丁耦合见 3.3：`tests/test_chat_tasks.py` 要在 `tatai.hosts.codex.projects` 和 Codex 处理模块上打同一个替身。 | 方法按名字跟踪，AST 相同；另写一次性脚本比较新旧 `Handler` 的方法名集合。 |
-| 3d | 路由表：`do_GET`、`do_POST`、`do_PUT` 的 `if path == ...` / `elif` 链改成 `tatai/web/routes.py` 里的表（精确路径 → 方法，正则 → 方法），三个 `do_*` 变成查表加调用。 | 这是代码改动，不是搬迁：`do_GET` 约 290 行，大部分分支不以 `return` 结束（落到方法末尾），核对工具的 `fragments` 会提示"分支不以 return/raise 结束"。分支的先后顺序决定匹配优先级（例如精确路径先于正则）。`do_GET`、`do_POST` 开头的 Host 校验（`valid_host`）和各分支前的公共处理必须留在查表之前。 | 先给核对工具加一项小改动并配测试：if/elif 链是函数最后一条语句时，分支落到末尾等同于 `return`。然后把每个分支体抽成路由函数，用 `fragments` 逐个核对；路由表本身用脚本核对：按旧链的顺序列出（方法、路径或正则、目标），与新表逐项相同。 |
-| 3e | 薄入口：`main` 的函数体迁到 `tatai/web/app.py:serve()`；`server.py` 只剩引导、`RUNTIME`、导入、`main` 和 `if __name__ == '__main__'`。 | launchd 与 `service_control` 按 `scripts/server.py` 启动，路径不变；`RUNTIME` 必须在导入 `tatai` 之前由 `service_runtime.capture_runtime` 计算（它记录的是进程加载的代码快照）。 | 搬迁核对；起开发实例看 `/`、`/api/sessions`、`/health`、`/api/events`。 |
+| 子步 | 内容 | 风险点 | 核对 | 提交 |
+|---|---|---|---|---|
+| 3a | core 的看板本体与分发：`Board`、`observation_boundary`、`board_archived` → `tatai/core/board.py`；`launch_cli_followup_spec`、`sticky_model_effort`、`dispatch_ready_cli_followups`、`watch_waiting_followups`、`resolve_board_session`、`terminal_resume_command`、`mark_awaiting_confirmation` → `tatai/core/dispatch.py`；`sync_antigravity_sessions`、`refresh_antigravity_metadata` → `tatai/core/watchers.py`。 | 测试大量使用 `server.Board`、`server.Board.update_followup`、`server.sticky_model_effort`，并对 `server.launch_cli_followup_spec` 打补丁（调用方 `dispatch_ready_cli_followups` 搬走后补丁必须跟过去，否则替身不生效而去启动真实 CLI——守卫会拦下并报出来）。`observation_boundary` 的字面量规则已在映射文件里。 | 纯搬迁，22 个定义 AST 相同。 | `e5c91f1` |
+| 3b | 静态资源与常量：`PAGE`、`VENDOR_SCRIPTS` → `tatai/web/static.py`；路径正则 → `tatai/web/routes.py`；长度上限 → `tatai/web/limits.py`；`EVENT_PING`、`EVENT_STREAM_SECONDS` 随 3c 的基础类。 | `PAGE` 在导入时读文件；测试读 `server.PAGE`、`server.MAX_PROMPT_CHARS`。 | 纯搬迁，19 个常量 AST 相同。 | `ccb651b` |
+| 3c | `Handler` 的基础方法 → `tatai/web/handler.py` 的基础类；按 2.3 把处理方法搬进 `tatai/web/handlers/*.py` 的混入类（`codex_project_for` → `tatai/hosts/codex/projects.py`、`SIDECAR_NEW_TIMEOUT` 随 Antigravity 混入类迁走；`_is_app_bridge` 实际落点为 `tatai/web/handlers/codex.py` 而非 `tatai/hosts/codex/turns.py`，避免把新建路径的 `AppServerBridge` 与追问路径的 Mock 替身混淆）；`Handler` 定义为这些类的组合，放在 `tatai/web/handler.py`。 | `Handler` 的方法里没有 `super()`（只有 `Board.__init__` 用零参数 `super()`，3a 整类迁移不受影响）；类注解 `server: Board`；测试用 `Handler.__new__(Handler)` 构造处理对象；MRO 里无同名覆盖。`AppServerBridge`、`query_app_server` 的补丁耦合见 3.3：`tests/test_chat_tasks.py` 在 `tatai.hosts.codex.projects` 和 `tatai.web.handlers.codex` 上打同一个替身。 | 60 个定义搬迁，58 个 AST 相同，`Handler` 类壳与 `do_GET`（`RUNTIME` 占位）在映射文件说明；一次性脚本确认 MRO 精确解析原 54 个方法名且无覆盖。 | `9a55390` |
+| 3d | 路由表：`do_GET`、`do_POST`、`do_PUT` 的 `if path == ...` / `elif` 链改成 `tatai/web/routes.py` 里的表（`GET_ROUTES`、`POST_ROUTES`、`PUT_ROUTES`）加 42 个路由函数与 `route()`，三个 `do_*` 变成校验 Host 后查表调用；`RUNTIME` 占位随 `/health` 路由迁入 `tatai/web/routes.py`。 | 这是代码改动，不是搬迁：`do_GET` 约 290 行，大部分分支不以 `return` 结束（落到方法末尾）；分支先后顺序决定匹配优先级；Host 校验（`valid_host`）与前置公共处理必须留在查表之前。 | 先在 `c1b5612` 给 `verify_move.py` 增加"函数末尾 if/elif 链且无带值 return 时分支落尾等价于裸 return"规则并配单测；再在 `2c19e6c` 逐分支抽成路由函数，42 个分支 `fragments` 全部 AST 相同，另用脚本逐条核对路由表与旧分支链一致。 | `c1b5612`、`2c19e6c` |
+| 3e | 薄入口：`main` 的函数体原样迁到 `tatai/web/app.py:serve()`；`server.py` 只剩 `sys.path` 引导、`RUNTIME` 计算与注入、`main`（调用 `serve()`）和 `if __name__ == '__main__'`，清理掉全部不再使用的导入（含附录 A 记录的 `should_block_tool`），测试改为直接引用定义模块。 | launchd 与 `service_control` 按 `scripts/server.py` 启动，路径不变；`RUNTIME` 必须在导入 `tatai` 之前由 `service_runtime.capture_runtime` 计算（记录进程加载的代码快照）。 | `verify_move` 核对无未解释问题；一次性脚本验证 `tatai.web.app:serve` 函数体与原 `server:main` AST 相同且自由名解析零问题；开发实例 `/health`、`/`、`/api/sessions` 实测 200。 | `70a661a` |
 
 每个子步的验收：`make test` 全绿且守卫日志为空；`python3 tools/verify_move.py --map docs/design/backend-split-map.json <子步前> <子步后>` 无未解释问题；`git diff <子步前> <子步后> -- tests` 只有导入和补丁目标的变化；按 agent-rules 第 3 节起开发实例，`GET /`、`GET /api/sessions` 正常。全部做完后从第 3 步开始前的提交到最后一个提交再跑一次核对。
 
@@ -321,9 +321,10 @@ python3 tools/verify_move.py --fragment-params <修订> server:launch_cli_follow
 | `scripts/antigravity_launch.py` 的 `launch` | 新建会话已改走 Sidecar 或 `agy -p`。 | G14。 |
 | `scripts/app_native_bridge.py` 的 `AppNativeBridge` 投递 | 没有任何代码再构造 `AppNativeBridge`，所以 `tatai.hosts.codex.watch.retry_waiting_followups`（只处理 `AppNativeBridge` 状态）实际上不会做任何事；同一模块的 `relay_health`、`native_session_idle` 仍在用。 | G14；`grep "AppNativeBridge("`。 |
 | `hooks/hooks.json` | 仓库根的遗留钩子配置，安装器不打包。 | G14。 |
-| `scripts/server.py` 导入的 `should_block_tool` | 拆分之前就已不用。 | 拆分时的未用导入检查。 |
+| `scripts/server.py` 导入的 `should_block_tool` | 拆分之前就已不用（已在第 3 步 `3e` / `70a661a` 随薄入口清理）。 | 拆分时的未用导入检查。 |
+| `tatai/web/routes.py` 的 `RUNTIME = None` 占位 | 由入口 `scripts/server.py` 在导入时写入；若未来新增不经 `scripts/server.py` 直接调用 `tatai.web.app.serve()` 的入口，需显式传入或初始化 `RUNTIME`，否则 `/health` 读取 `RUNTIME['pid']` 会失败。 | 第 3 步 `3c`–`3e` 拆分时的观察。 |
 
-另外两处不是死代码但值得以后顺手处理：`scripts/antigravity_statusline.py` 的 `probe_Snapshot` 函数名大小写不合惯例（服务端按这个名字调用）；`tatai.hosts.antigravity.app` 里 `SIDE_CAR_CLAIM_TIMEOUT` 与 `server.py` 的 `SIDECAR_NEW_TIMEOUT` 拼写不一致。
+另外三处不是死代码但值得以后顺手处理：`scripts/antigravity_statusline.py` 的 `probe_Snapshot` 函数名大小写不合惯例（服务端按这个名字调用）；`tatai.hosts.antigravity.app` 里 `SIDE_CAR_CLAIM_TIMEOUT` 与 `tatai.web.handlers.antigravity` 的 `SIDECAR_NEW_TIMEOUT` 拼写不一致；`tatai.web.handlers.codex._is_app_bridge` 因与新建路径 `AppServerBridge` 测试补丁耦合暂留在 `tatai/web/handlers/codex.py`（未迁到 `tatai/hosts/codex/turns.py`），待 M1-4 宿主适配接口统一收口。
 
 ## 附录 B　仍然写死产品标识的模块
 

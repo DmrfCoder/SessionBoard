@@ -20,6 +20,7 @@ import claude_launch
 import claude_sessions
 import claude_statusline
 import server
+from tatai.web import handler as web_handler
 from tatai import paths
 import session_hosts as hosts
 
@@ -400,7 +401,7 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-        board = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        board = ThreadingHTTPServer(('127.0.0.1', 0), web_handler.Handler)
         board.token = 'tok'
         board.lock = threading.RLock()
         board.transcript_lock = threading.Lock()
@@ -417,7 +418,7 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
 
         # Case 1: Desktop App only sample (fresh timestamp, but NO resetsAt) -> triggers background sample!
         app_usage.write_text(json.dumps({'samples': [{'t': int(time.time() * 1000), 'u': {'fh': 0, 'sd': 64}}]}))
-        with patch.object(server.claude_statusline, 'trigger_background_sample', return_value=True) as bg:
+        with patch.object(claude_statusline, 'trigger_background_sample', return_value=True) as bg:
             code, body = get_json('/api/claude-usage-limits')
         self.assertEqual(code, 200)
         self.assertTrue(body.get('sampling'))
@@ -433,7 +434,7 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
             extra_models=[{'model': 'Fable', 'remainingPercent': 9}],
             now=time.time(),
         )
-        with patch.object(server.claude_statusline, 'trigger_background_sample', return_value=True) as bg:
+        with patch.object(claude_statusline, 'trigger_background_sample', return_value=True) as bg:
             code, body = get_json('/api/claude-usage-limits')
         self.assertEqual(code, 200)
         self.assertFalse(body.get('sampling'))
@@ -446,7 +447,7 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
             'sampledAt': time.time(),
             'extraModels': [{'model': 'Fable', 'remainingPercent': 9}],
         }
-        with patch.object(server.claude_statusline, 'sample_now', return_value=refreshed_snap) as sample_mock:
+        with patch.object(claude_statusline, 'sample_now', return_value=refreshed_snap) as sample_mock:
             code, body = get_json('/api/claude-usage-limits?refresh=1')
         self.assertEqual(code, 200)
         self.assertEqual(body['windows'][0]['remainingPercent'], 12)
@@ -464,11 +465,11 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
             with request.urlopen(req, timeout=3) as resp:
                 return resp.status
 
-        with patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False) as bg:
+        with patch.object(claude_statusline, 'trigger_background_sample', return_value=False) as bg:
             self.assertEqual(post_hook({'hook_event_name': 'Stop', 'session_id': native, 'cwd': str(self.root)}), 200)
             bg.assert_called_once_with(self.data, min_age=30)
 
-        with patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False) as bg:
+        with patch.object(claude_statusline, 'trigger_background_sample', return_value=False) as bg:
             self.assertEqual(
                 post_hook({'hook_event_name': 'Stop', 'session_id': native, 'cwd': str(self.root), 'cliRunner': True}),
                 200,

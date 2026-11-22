@@ -16,6 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
 from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, clean_user_input
+from observed_sessions import clean_model_name
 
 GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'

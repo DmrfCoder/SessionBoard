@@ -27,6 +27,14 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
+from tatai.web.handlers import antigravity as antigravity_handlers
+import claude_statusline
+import antigravity_statusline
+import folder_picker
+from tatai.core import uploads
+from tatai.core import watchers as core_watchers
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai.hosts.antigravity import state as antigravity_state
 from tatai.core import prompts
@@ -252,8 +260,8 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
             patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
-            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
-            patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(claude_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(antigravity_statusline, 'trigger_background_sample', return_value=False),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
             patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
@@ -267,7 +275,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
             patch.object(agy_sessions, 'GEMINI_HOME', self.gemini),
-            patch.object(server.folder_picker, 'HOME', self.root),
+            patch.object(folder_picker, 'HOME', self.root),
         ]
         for p in patches:
             p.start()
@@ -276,7 +284,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
             agy_sessions._paths.clear()
         self.addCleanup(lambda: agy_sessions._paths.clear())
 
-        self.board = server.Board(('127.0.0.1', 0), server.Handler)
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
         (self.data / 'token').write_text(self.board.token, encoding='utf-8')
@@ -391,7 +399,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         self.assertEqual(sw['mode'], 'cli')
         self.assertEqual(sw['antigravity']['transport'], 'cli+hooks')
         self.assertGreater(self.board.event_seq, seq_before)
-        self.assertEqual(server.get_antigravity_transport_mode(self.data), 'cli')
+        self.assertEqual(antigravity_state.get_antigravity_transport_mode(self.data), 'cli')
 
         st2, sw2 = self.browser('POST', '/api/antigravity-transport', {'mode': 'app'})
         self.assertEqual(st2, 200)
@@ -468,9 +476,9 @@ sys.exit(1)
         try:
             # Wait for Sidecar connection to appear in status
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+            while time.monotonic() < deadline and not antigravity_state.antigravity_sidecar(self.board).is_connected():
                 time.sleep(0.02)
-            self.assertTrue(server.antigravity_sidecar(self.board).is_connected())
+            self.assertTrue(antigravity_state.antigravity_sidecar(self.board).is_connected())
 
             # Create new session via POST /api/threads in app mode -> binds UUID from stdout
             st, created = self.browser('POST', '/api/threads', {
@@ -529,7 +537,7 @@ sys.exit(1)
         self.assertEqual(f_wait['outbox'][0]['state'], 'queued')
 
         # Deterministically expire after SIDE_CAR_CLAIM_TIMEOUT
-        expired = server.expire_stale_sidecar_jobs(self.board, now=time.time() + antigravity_app.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
+        expired = antigravity_app.expire_stale_sidecar_jobs(self.board, now=time.time() + antigravity_app.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
         self.assertEqual(expired, 1)
         _, f_fail = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(f_fail['followup']['status'], 'failed')
@@ -548,7 +556,7 @@ sys.exit(1)
         t_poll = threading.Thread(target=poll_once, daemon=True)
         t_poll.start()
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+        while time.monotonic() < deadline and not antigravity_state.antigravity_sidecar(self.board).is_connected():
             time.sleep(0.02)
 
         st_r, res_r = self.browser('POST', f'/api/sessions/{sid}/followup', {
@@ -753,7 +761,7 @@ sys.exit(1)
         t_new = threading.Thread(target=sidecar_new_without_uuid, daemon=True)
         t_new.start()
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+        while time.monotonic() < deadline and not antigravity_state.antigravity_sidecar(self.board).is_connected():
             time.sleep(0.02)
 
         st_new, created = self.browser('POST', '/api/threads', {
@@ -779,7 +787,7 @@ sys.exit(1)
         self.assertEqual(auto_read['output'], {'decision': 'auto_approve'})
 
     def test_new_session_returns_503_when_sidecar_unconnected(self):
-        with patch.object(server, 'SIDECAR_NEW_TIMEOUT', 0.15):
+        with patch.object(antigravity_handlers, 'SIDECAR_NEW_TIMEOUT', 0.15):
             st, err = self.browser('POST', '/api/threads', {
                 'host': 'antigravity', 'chat': True, 'prompt': '桥接未连接时新建',
             })
@@ -843,7 +851,7 @@ sys.exit(1)
         ))
         con.commit()
         con.close()
-        server.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
+        core_watchers.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
         self.assertEqual(self.board.sessions[sid]['status'], 'completed')
         _, f_sync = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(f_sync['followup']['status'], 'completed')
@@ -859,7 +867,7 @@ sys.exit(1)
         up_st, up = self.browser('POST', f'/api/drafts/{draft_id}/uploads', PNG_BYTES, content_type='image/png')
         self.assertEqual(up_st, 201)
         launch_id = '77777777-6666-4555-8444-333333333333'
-        server.adopt_draft_images(server.draft_images(draft_id, [up['image_id']]), launch_id)
+        uploads.adopt_draft_images(uploads.draft_images(draft_id, [up['image_id']]), launch_id)
 
         native1 = self.native
         native2 = 'b2b2b2b2-c3c3-4d4d-8e8e-f5f5f5f5f5f5'
@@ -886,7 +894,7 @@ sys.exit(1)
         # Simulate board restart: antigravity_launches empty, only session['launch_id'] persisted
         with self.board.lock:
             self.board.sessions[sid1]['launch_id'] = launch_id
-            server.antigravity_launches(self.board).clear()
+            antigravity_state.antigravity_launches(self.board).clear()
         img_st, img_body = self.browser('GET', f'/api/sessions/{launch_id}/uploads/{up["image_id"]}')
         self.assertEqual(img_st, 200)
         self.assertEqual(img_body, PNG_BYTES)
@@ -928,7 +936,7 @@ sys.exit(1)
         worker_thread.start()
         try:
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+            while time.monotonic() < deadline and not antigravity_state.antigravity_sidecar(self.board).is_connected():
                 time.sleep(0.02)
 
             # Send follow-up to sid1 -> blocks inside fake_run(native1)
@@ -939,7 +947,7 @@ sys.exit(1)
             self.assertTrue(job1_started.wait(timeout=3.0))
 
             # While sid1 is blocked, sidecar remains connected AND handles sid2 immediately!
-            self.assertTrue(server.antigravity_sidecar(self.board).is_connected())
+            self.assertTrue(antigravity_state.antigravity_sidecar(self.board).is_connected())
             st2, _ = self.browser('POST', f'/api/sessions/{sid2}/followup', {
                 'prompt': '并发第二条任务', 'client_request_id': 'req_concurrent_2',
             })

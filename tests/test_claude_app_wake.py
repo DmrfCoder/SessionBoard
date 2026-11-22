@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import claude_app_wake as wake
 import claude_followups as cf
 import server
+from tatai.hosts.claude import state as claude_state
 from tatai.hosts.claude import legacy as claude_legacy
 from tatai import paths
 import session_hosts as hosts
@@ -97,7 +98,7 @@ class BoardWakeTests(unittest.TestCase):
 
     def test_live_receiver_means_no_wake(self):
         cf.enqueue(self.sid, 'req_wake_0002', 'hi')
-        server.claude_waits(self.board).open(self.sid, 'rewake', 60)
+        claude_state.claude_waits(self.board).open(self.sid, 'rewake', 60)
         created = cf.open_request(self.sid)['created_at']
         self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=created + 10, opener=self.opener), [])
         self.assertEqual(self.opened, [])

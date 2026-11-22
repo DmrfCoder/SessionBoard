@@ -637,26 +637,62 @@ def compare(ctx, old_def, new_def):
     return result
 
 
-def _find_branch(body, test):
+def _find_branch(body, test, with_chain=False):
+    """The `if`/`elif` node whose condition is `test`, searched along each top-level if/elif chain.
+
+    With `with_chain`, returns (branch, the top-level statement the chain starts at)."""
     for stmt in body:
         node = stmt
         while isinstance(node, ast.If):
             if ast.unparse(node.test) == test:
-                return node
+                return (node, stmt) if with_chain else node
             node = node.orelse[0] if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If) else None
-    return None
+    return (None, None) if with_chain else None
 
 
-def _fragment(definition, test):
-    branch = _find_branch(definition.node.body, test)
-    if branch is None:
+def _fragment(definition, test, with_chain=False):
+    found = _find_branch(definition.node.body, test, with_chain)
+    if (found[0] if with_chain else found) is None:
         raise LookupError(f'{definition.key} 里没有条件为 {test!r} 的分支')
-    return branch
+    return found
+
+
+def _own_returns(statements):
+    """Return statements of `statements` themselves, not of functions, lambdas or classes inside them."""
+    found, pending = [], list(statements)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Return):
+            found.append(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def branch_end_problem(definition, branch, chain):
+    """Why code after the branch could behave differently once the branch body is a function of its own.
+
+    A branch that ends with return/raise never runs anything after it. A branch of an if/elif chain that
+    is the enclosing function's last statement falls off the end of the function, which is a bare
+    `return`; that is equivalent as long as every return inside the branch is bare too, so the old
+    function returned None on every path through the branch and a caller may discard the extracted
+    function's result. Anything else needs a person to check."""
+    body = branch.body
+    if body and isinstance(body[-1], (ast.Return, ast.Raise)):
+        return None
+    if chain is definition.node.body[-1]:
+        valued = [node for node in _own_returns(body) if node.value is not None]
+        if not valued:
+            return None
+        return ('分支所在的 if/elif 链是函数的最后一条语句，但分支里有带值的 return '
+                f'（第 {valued[0].lineno} 行）：落到函数末尾返回 None，抽出后需要人工确认返回值')
+    return '分支不以 return/raise 结束：抽出后分支之后的代码看到的局部变量会不同，需要人工确认'
 
 
 def compare_fragment(ctx, old_def, test, new_def):
     """An `if <test>:` branch of an old function moved verbatim into the body of a new function."""
-    branch = _fragment(old_def, test)
+    branch, chain = _fragment(old_def, test, with_chain=True)
     old_body = branch.body
     new_body = new_def.node.body
     if (new_body and isinstance(new_body[0], ast.Expr) and isinstance(new_body[0].value, ast.Constant)
@@ -670,8 +706,9 @@ def compare_fragment(ctx, old_def, test, new_def):
     problems = check_names(ctx, old_def.module, new_def.module, old_body, mapped, new_def.node,
                            rewriter.introduced, old_locals)
     ctx.rule_uses.update(rewriter.applied)
-    if not (old_body and isinstance(old_body[-1], (ast.Return, ast.Raise))):
-        problems.append('分支不以 return/raise 结束：抽出后分支之后的代码看到的局部变量会不同，需要人工确认')
+    end_problem = branch_end_problem(old_def, branch, chain)
+    if end_problem:
+        problems.append(end_problem)
     result = {'old': f'{old_def.key} [if {test}]', 'new': new_def.key, 'kind': 'fragment',
               'applied': dict(rewriter.applied), 'problems': problems, 'diff': [], 'comments': None}
     result['status'] = ('renamed' if rewriter.applied else 'identical') if equal and not problems else 'other'

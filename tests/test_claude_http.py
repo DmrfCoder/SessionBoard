@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib import error, request
@@ -15,6 +16,10 @@ import claude_hook_dispatch
 import claude_sessions
 import observed_sessions
 import server
+from tatai.web import handler as web_handler
+import claude_statusline
+from tatai.core import events as core_events
+from tatai.hosts.claude import state as claude_state
 from tatai.hosts.claude import metadata as claude_metadata
 from tatai.hosts.codex import watch as codex_watch
 from tatai.core import events
@@ -38,12 +43,12 @@ class ClaudeHTTPTests(unittest.TestCase):
                                     (claude_sessions, 'PROJECTS_DIR', self.projects),
                                     (paths, 'DATA_DIR', self.root),
                                     (paths, 'CLAUDE_USAGE_PATH', self.root / 'claude-plan-usage.json'),
-                                    (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False)]:
+                                    (claude_statusline, 'trigger_background_sample', lambda *a, **k: False)]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
         claude_sessions._paths.clear()
-        board = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        board = ThreadingHTTPServer(('127.0.0.1', 0), web_handler.Handler)
         board.token = 'test-token'
         board.lock = threading.RLock()
         board.transcript_lock = threading.Lock()
@@ -142,14 +147,14 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertNotIn('turn_started_at', saved)
 
     def test_list_order_time_is_when_the_message_was_sent(self):
-        with patch.object(server.time, 'time', return_value=1000.0):
+        with patch.object(time, 'time', return_value=1000.0):
             self.hook('UserPromptSubmit', prompt='做事')
-        with patch.object(server.time, 'time', return_value=1300.0):
+        with patch.object(time, 'time', return_value=1300.0):
             self.hook('PostToolUse', tool_name='Bash')
         task = self.board.sessions[self.sid]
         self.assertEqual((task['prompt_at'], task['last_activity_at']), (1000.0, 1300.0),
                          'work during the turn moves activity, not the time the message was sent')
-        with patch.object(server.time, 'time', return_value=2000.0):
+        with patch.object(time, 'time', return_value=2000.0):
             self.hook('UserPromptSubmit', prompt='再做一件事')
         self.assertEqual(self.board.sessions[self.sid]['prompt_at'], 2000.0)
 
@@ -202,7 +207,7 @@ class ClaudeHTTPTests(unittest.TestCase):
     def test_content_stamp_tells_a_browser_its_copy_is_behind(self):
         self.write({'type': 'user', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': '做事'}})
         self.hook('UserPromptSubmit', prompt='做事')
-        stamp = lambda: server.content_stamp(self.board, self.board.sessions[self.sid])
+        stamp = lambda: core_events.content_stamp(self.board, self.board.sessions[self.sid])
         first = stamp()
         self.assertEqual(self.call('GET', f'/api/sessions/{self.sid}/messages')[1]['stamp'], first)
         self.write({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '好了'}]}})
@@ -214,18 +219,18 @@ class ClaudeHTTPTests(unittest.TestCase):
 
     def test_change_stream_wakes_browsers_on_any_board_change(self):
         self.board.events, self.board.event_seq, self.board.booted_at = threading.Condition(), 0, 1.0
-        server.watch_board_events(self.board, interval=0, rounds=1)
+        core_events.watch_board_events(self.board, interval=0, rounds=1)
         self.assertEqual(self.board.event_seq, 1)
-        server.watch_board_events(self.board, interval=0, rounds=1)
+        core_events.watch_board_events(self.board, interval=0, rounds=1)
         self.assertEqual(self.board.event_seq, 2, 'a fresh watcher always announces once')
         before = events.board_signature(self.board)
         self.hook('UserPromptSubmit', prompt='做事')
         self.assertNotEqual(events.board_signature(self.board), before)
         before = events.board_signature(self.board)
-        server.claude_waits(self.board).open(self.sid, 'permission', 60, {'text': 'x'})
+        claude_state.claude_waits(self.board).open(self.sid, 'permission', 60, {'text': 'x'})
         self.assertNotEqual(events.board_signature(self.board), before, 'a new approval wakes the board at once')
 
-        with patch.object(server, 'EVENT_STREAM_SECONDS', 1.0), patch.object(server, 'EVENT_PING', 0.3):
+        with patch.object(web_handler, 'EVENT_STREAM_SECONDS', 1.0), patch.object(web_handler, 'EVENT_PING', 0.3):
             def bump():
                 with self.board.events:
                     self.board.event_seq += 1
@@ -245,7 +250,7 @@ class ClaudeHTTPTests(unittest.TestCase):
         status, value = self.call('POST', f'/api/sessions/{self.sid}/interrupt', {'turn_id': 'p'},
                                   origin=f'http://127.0.0.1:{paths.PORT}')
         self.assertEqual((status, value['status']), (202, 'stopping'))
-        self.assertIn(self.sid, server.claude_stops(self.board))
+        self.assertIn(self.sid, claude_state.claude_stops(self.board))
 
     def test_codex_only_maintenance_skips_claude_sessions(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'status': 'running',

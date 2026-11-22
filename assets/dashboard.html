@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
   <title>AI SessionBoard</title>
   <link rel="icon" type="image/png" href="api/host-icons/claude.png">
   <style>
 /* Page frame. */
-:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#202a35;background:#eef1f5}
+:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#202a35;background:#eef1f5;touch-action:manipulation}
 *{box-sizing:border-box}
 body{margin:0}
 [hidden]{display:none!important}
@@ -529,6 +529,9 @@ p{margin:0}
 .transport-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;flex:1;min-width:0}
 .transport-current{font-size:12px;font-weight:600;color:#2c4257}
 .transport-switch{padding:4px 10px;font-size:12px}
+@media(max-width:760px){
+  .question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}
+}
 @media(max-width:720px){
   .setting-hint{margin-left:0}
   .setting-row{flex-direction:column;align-items:flex-start;gap:6px}
@@ -1136,39 +1139,49 @@ async function switchAntigravityTransport(targetMode){
   }
 }
 
+function realModelId(id){
+  if(typeof id!=='string')return '';
+  const s=id.trim();
+  return !s||/[<>]/.test(s)||/^(synthetic|unknown|none|null|undefined|n\/a)$/i.test(s)?'':s
+}
+
 function claudeModelName(id){
-  const m=/^claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(id||'');
-  return m?m[1][0].toUpperCase()+m[1].slice(1)+' '+m[2]+(m[3]&&m[3].length<3?'.'+m[3]:''):(id||'')
+  id=realModelId(id);
+  if(!id)return '';
+  const known=CLAUDE_MODELS.slice(1).find(x=>x[0]===id.toLowerCase());
+  if(known)return known[1];
+  const m=/^claude-([a-z]+)-(\d+)(?:-(\d+))?/i.exec(id);
+  return m?m[1][0].toUpperCase()+m[1].slice(1).toLowerCase()+' '+m[2]+(m[3]&&m[3].length<3?'.'+m[3]:''):id
 }
 
 function renderSettings(task){
-  const provider=task?.provider||'codex';
+  const provider=task?.provider||'codex',taskModel=realModelId(task?.model);
   if(provider==='claude'||provider==='antigravity'){
     const agy=provider==='antigravity',agyApp=agy&&!antigravityUsesCli(),models=agy?AGY_MODELS:CLAUDE_MODELS,efforts=agy?AGY_EFFORTS:CLAUDE_EFFORTS;
-    const curModelText=agy?(antigravityModelName(task?.model)||'默认模型'):(claudeModelName(task?.model)||'默认模型');
+    const curModelText=agy?(antigravityModelName(taskModel)||'默认模型'):(claudeModelName(taskModel)||'默认模型');
     const curEffortText=(efforts.slice(1).find(x=>x[0]===task?.effort)?.[1])||task?.effort||'自动';
     const selModelText=chosenModel?((models.find(x=>x[0]===chosenModel)?.[1])||chosenModel):curModelText;
     const selEffortText=chosenEffort?((efforts.find(x=>x[0]===chosenEffort)?.[1])||chosenEffort):curEffortText;
     $('settings-summary').textContent=agyApp?(curModelText&&curModelText!=='默认模型'?curModelText+' · App 直连':'App 原会话直连'):(selModelText+' · '+selEffortText);
-    const signature=[selected,provider,agyApp?'app':'cli',task?.model,task?.effort,chosenModel,chosenEffort].join('/');
+    const signature=[selected,provider,agyApp?'app':'cli',taskModel,task?.effort,chosenModel,chosenEffort].join('/');
     if(signature===settingsSignature)return;
     settingsSignature=signature;
     const model=$('model-select'),effort=$('effort-select');
-    model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+curModelText:''),''),...models.slice(1).map(([v,t])=>new Option(t,v)));
+    model.replaceChildren(new Option('沿用当前'+(taskModel?' · '+curModelText:''),''),...models.slice(1).map(([v,t])=>new Option(t,v)));
     model.value=chosenModel;
     effort.replaceChildren(new Option('沿用当前 · '+curEffortText,''),...efforts.slice(1).map(([v,t])=>new Option(t,v)));
     effort.value=chosenEffort;
     return;
   }
-  const modelName=chosenModel||task?.model||'任务模型',effortName=chosenEffort||task?.effort||'自动';
+  const modelName=chosenModel||taskModel||'任务模型',effortName=chosenEffort||task?.effort||'自动';
   $('settings-summary').textContent=modelName+' · '+effortName;
-  const signature=[selected,provider,task?.model,task?.effort,chosenModel,chosenEffort,modelCatalog.map(x=>x.id+':'+x.efforts.join(',')).join('|')].join('/');
+  const signature=[selected,provider,taskModel,task?.effort,chosenModel,chosenEffort,modelCatalog.map(x=>x.id+':'+x.efforts.join(',')).join('|')].join('/');
   if(signature===settingsSignature)return;
   settingsSignature=signature;
   const model=$('model-select'),effort=$('effort-select');
-  model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+task.model:''), ''),...modelCatalog.map(x=>new Option(x.name,x.id)));
+  model.replaceChildren(new Option('沿用当前'+(taskModel?' · '+taskModel:''), ''),...modelCatalog.map(x=>new Option(x.name,x.id)));
   model.value=chosenModel;
-  const selectedModel=modelCatalog.find(x=>x.id===(chosenModel||task?.model));
+  const selectedModel=modelCatalog.find(x=>x.id===(chosenModel||taskModel));
   const currentLabel=chosenModel?'模型默认 · '+(selectedModel?.default_effort||'自动'):'沿用当前'+(task?.effort?' · '+task.effort:'');
   effort.replaceChildren(new Option(currentLabel,''),...(selectedModel?.efforts||[]).map(x=>new Option(x,x)));
   effort.value=chosenEffort;
@@ -1761,6 +1774,7 @@ function showTask(){
 // Composer per host: execution state text, Claude and Antigravity controls, stop and cancel.
 
 function antigravityModelName(id){
+  id=realModelId(id);
   if(!id)return '';
   const tiers={low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大'},m=/^gemini-(\d+(?:\.\d+)?)(?:-([a-z0-9-]+))?$/i.exec(id);
   if(!m)return id==='auto'?'Auto':id==='pro'?'Gemini Pro':id==='flash'?'Gemini Flash':id;
@@ -3060,10 +3074,13 @@ function updateViewportPixels(root,name,value){
 
 function syncMobileViewport(){
   const root=document.documentElement,shell=$('shell'),viewport=window.visualViewport;
-  if(!matchMedia('(max-width:760px)').matches){
-    root.style.removeProperty('--board-viewport-height');
-    root.style.removeProperty('--board-viewport-top');
+  const clearOverride=()=>{
+    if(root.style.getPropertyValue('--board-viewport-height'))root.style.removeProperty('--board-viewport-height');
+    if(root.style.getPropertyValue('--board-viewport-top'))root.style.removeProperty('--board-viewport-top');
     shell.classList.remove('keyboard-open');
+  };
+  if(!matchMedia('(max-width:760px)').matches){
+    clearOverride();
     mobileBaselineHeight=0;
     resizePrompt();
     return
@@ -3073,17 +3090,20 @@ function syncMobileViewport(){
   if(!focused)mobileBaselineHeight=layoutHeight;
   else mobileBaselineHeight=Math.max(mobileBaselineHeight,layoutHeight);
   const geometry=mobileViewportGeometry(viewHeight,layoutHeight,mobileBaselineHeight,focused,viewport?.scale||1,viewport?.offsetTop||0);
-  if(!geometry)return;
+  if(!geometry){
+    clearOverride();
+    resizePrompt();
+    return
+  }
   // Let the fixed CSS container follow host bounds while reading. Only the
   // on-screen keyboard requires a visual-viewport override in WKWebView.
   if(geometry.keyboard){
     updateViewportPixels(root,'--board-viewport-height',geometry.height);
     updateViewportPixels(root,'--board-viewport-top',geometry.top);
+    shell.classList.toggle('keyboard-open',true);
   }else{
-    root.style.removeProperty('--board-viewport-height');
-    root.style.removeProperty('--board-viewport-top');
+    clearOverride();
   }
-  shell.classList.toggle('keyboard-open',geometry.keyboard);
   resizePrompt();
 }
 

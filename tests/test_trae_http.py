@@ -12,6 +12,7 @@ from urllib import error,request
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.web import handler as web_handler
 import session_hosts as hosts
 import trae_hook_dispatch
 
@@ -22,7 +23,7 @@ class TraeHTTPTests(unittest.TestCase):
         directory=Path(temporary.name)
         for name,value in [('DATA_DIR',directory),('DB',directory/'session-hosts.sqlite3')]:
             p=patch.object(hosts,name,value);p.start();self.addCleanup(p.stop)
-        self.board=ThreadingHTTPServer(('127.0.0.1',0),server.Handler)
+        self.board=ThreadingHTTPServer(('127.0.0.1',0),web_handler.Handler)
         self.board.token='test-token';self.board.lock=threading.RLock()
         self.board.sessions={};self.board.excluded_sessions=set()
         self.thread=threading.Thread(target=self.board.serve_forever,daemon=True);self.thread.start()

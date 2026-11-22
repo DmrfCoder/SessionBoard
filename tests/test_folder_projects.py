@@ -10,6 +10,8 @@ import test_claude_followups
 import claude_launch
 import folder_picker
 import server
+from tatai.hosts.codex import projects as codex_projects
+import cli_turn_runner
 
 
 class Result:
@@ -94,8 +96,8 @@ class FolderHttpTests(test_claude_followups.ClaudeFollowupTests):
 
     def test_claude_in_an_untrusted_folder_needs_explicit_trust(self):
         folder = str(self.home / 'work')
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']) as build_cmd, \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner, \
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']) as build_cmd, \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner, \
                 patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
             self.assertEqual(self.create(host='claude', folderPath=folder)[0], 400)
             build_cmd.assert_not_called()
@@ -111,8 +113,8 @@ class FolderHttpTests(test_claude_followups.ClaudeFollowupTests):
     def test_claude_in_an_already_trusted_folder_works_remotely_without_answering(self):
         folder = str(self.home / 'work')
         self.trusted.add(folder)
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner, \
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner, \
                 patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
             self.assertEqual(self.create(local=False, host='claude', folderPath=folder)[0], 201)
         ensure_trust.assert_not_called()
@@ -134,12 +136,12 @@ class FolderHttpTests(test_claude_followups.ClaudeFollowupTests):
                 return [{'project': {'id': 'p-new'}}]
             raise AssertionError(method)
 
-        with patch.object(server, 'query_app_server', side_effect=fake):
-            self.assertEqual(server.codex_project_for(folder), 'p-new')
+        with patch.object(codex_projects, 'query_app_server', side_effect=fake):
+            self.assertEqual(codex_projects.codex_project_for(folder), 'p-new')
         self.assertEqual(calls, ['project/list', 'project/create'])
-        with patch.object(server, 'query_app_server',
+        with patch.object(codex_projects, 'query_app_server',
                           return_value=[{'data': [{'id': 'p-same', 'roots': [{'path': folder}]}]}]):
-            self.assertEqual(server.codex_project_for(folder), 'p-same')
+            self.assertEqual(codex_projects.codex_project_for(folder), 'p-same')
 
 
 def load_tests(loader, tests, pattern):

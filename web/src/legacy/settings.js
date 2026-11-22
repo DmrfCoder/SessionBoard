@@ -70,39 +70,49 @@ async function switchAntigravityTransport(targetMode){
   }
 }
 
+function realModelId(id){
+  if(typeof id!=='string')return '';
+  const s=id.trim();
+  return !s||/[<>]/.test(s)||/^(synthetic|unknown|none|null|undefined|n\/a)$/i.test(s)?'':s
+}
+
 function claudeModelName(id){
-  const m=/^claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(id||'');
-  return m?m[1][0].toUpperCase()+m[1].slice(1)+' '+m[2]+(m[3]&&m[3].length<3?'.'+m[3]:''):(id||'')
+  id=realModelId(id);
+  if(!id)return '';
+  const known=CLAUDE_MODELS.slice(1).find(x=>x[0]===id.toLowerCase());
+  if(known)return known[1];
+  const m=/^claude-([a-z]+)-(\d+)(?:-(\d+))?/i.exec(id);
+  return m?m[1][0].toUpperCase()+m[1].slice(1).toLowerCase()+' '+m[2]+(m[3]&&m[3].length<3?'.'+m[3]:''):id
 }
 
 function renderSettings(task){
-  const provider=task?.provider||'codex';
+  const provider=task?.provider||'codex',taskModel=realModelId(task?.model);
   if(provider==='claude'||provider==='antigravity'){
     const agy=provider==='antigravity',agyApp=agy&&!antigravityUsesCli(),models=agy?AGY_MODELS:CLAUDE_MODELS,efforts=agy?AGY_EFFORTS:CLAUDE_EFFORTS;
-    const curModelText=agy?(antigravityModelName(task?.model)||'默认模型'):(claudeModelName(task?.model)||'默认模型');
+    const curModelText=agy?(antigravityModelName(taskModel)||'默认模型'):(claudeModelName(taskModel)||'默认模型');
     const curEffortText=(efforts.slice(1).find(x=>x[0]===task?.effort)?.[1])||task?.effort||'自动';
     const selModelText=chosenModel?((models.find(x=>x[0]===chosenModel)?.[1])||chosenModel):curModelText;
     const selEffortText=chosenEffort?((efforts.find(x=>x[0]===chosenEffort)?.[1])||chosenEffort):curEffortText;
     $('settings-summary').textContent=agyApp?(curModelText&&curModelText!=='默认模型'?curModelText+' · App 直连':'App 原会话直连'):(selModelText+' · '+selEffortText);
-    const signature=[selected,provider,agyApp?'app':'cli',task?.model,task?.effort,chosenModel,chosenEffort].join('/');
+    const signature=[selected,provider,agyApp?'app':'cli',taskModel,task?.effort,chosenModel,chosenEffort].join('/');
     if(signature===settingsSignature)return;
     settingsSignature=signature;
     const model=$('model-select'),effort=$('effort-select');
-    model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+curModelText:''),''),...models.slice(1).map(([v,t])=>new Option(t,v)));
+    model.replaceChildren(new Option('沿用当前'+(taskModel?' · '+curModelText:''),''),...models.slice(1).map(([v,t])=>new Option(t,v)));
     model.value=chosenModel;
     effort.replaceChildren(new Option('沿用当前 · '+curEffortText,''),...efforts.slice(1).map(([v,t])=>new Option(t,v)));
     effort.value=chosenEffort;
     return;
   }
-  const modelName=chosenModel||task?.model||'任务模型',effortName=chosenEffort||task?.effort||'自动';
+  const modelName=chosenModel||taskModel||'任务模型',effortName=chosenEffort||task?.effort||'自动';
   $('settings-summary').textContent=modelName+' · '+effortName;
-  const signature=[selected,provider,task?.model,task?.effort,chosenModel,chosenEffort,modelCatalog.map(x=>x.id+':'+x.efforts.join(',')).join('|')].join('/');
+  const signature=[selected,provider,taskModel,task?.effort,chosenModel,chosenEffort,modelCatalog.map(x=>x.id+':'+x.efforts.join(',')).join('|')].join('/');
   if(signature===settingsSignature)return;
   settingsSignature=signature;
   const model=$('model-select'),effort=$('effort-select');
-  model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+task.model:''), ''),...modelCatalog.map(x=>new Option(x.name,x.id)));
+  model.replaceChildren(new Option('沿用当前'+(taskModel?' · '+taskModel:''), ''),...modelCatalog.map(x=>new Option(x.name,x.id)));
   model.value=chosenModel;
-  const selectedModel=modelCatalog.find(x=>x.id===(chosenModel||task?.model));
+  const selectedModel=modelCatalog.find(x=>x.id===(chosenModel||taskModel));
   const currentLabel=chosenModel?'模型默认 · '+(selectedModel?.default_effort||'自动'):'沿用当前'+(task?.effort?' · '+task.effort:'');
   effort.replaceChildren(new Option(currentLabel,''),...(selectedModel?.efforts||[]).map(x=>new Option(x,x)));
   effort.value=chosenEffort;

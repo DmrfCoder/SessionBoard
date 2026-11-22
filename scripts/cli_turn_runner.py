@@ -20,6 +20,7 @@ import antigravity_launch
 import antigravity_statusline
 import claude_launch
 import claude_statusline
+from observed_sessions import clean_model_name
 
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.IGNORECASE)
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
@@ -214,17 +215,14 @@ def _extract_session_uuid(record):
 
 def _extract_text_and_model(record):
     text = None
-    model = None
-    if isinstance(record.get('model'), str) and record['model'].strip():
-        model = record['model'].strip()
-    elif isinstance(record.get('modelName'), str) and record['modelName'].strip():
-        model = record['modelName'].strip()
+    model = clean_model_name(record.get('model')) or clean_model_name(record.get('modelName'))
 
     kind = record.get('type')
     if kind == 'assistant' and isinstance(record.get('message'), dict):
         msg = record['message']
-        if isinstance(msg.get('model'), str) and msg['model'].strip():
-            model = msg['model'].strip()
+        msg_model = clean_model_name(msg.get('model'))
+        if msg_model:
+            model = msg_model
         parts = msg.get('content')
         if isinstance(parts, list):
             chunks = [p.get('text', '').strip() for p in parts

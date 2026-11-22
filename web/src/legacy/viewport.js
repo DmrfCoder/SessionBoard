@@ -17,10 +17,13 @@ function updateViewportPixels(root,name,value){
 
 function syncMobileViewport(){
   const root=document.documentElement,shell=$('shell'),viewport=window.visualViewport;
-  if(!matchMedia('(max-width:760px)').matches){
-    root.style.removeProperty('--board-viewport-height');
-    root.style.removeProperty('--board-viewport-top');
+  const clearOverride=()=>{
+    if(root.style.getPropertyValue('--board-viewport-height'))root.style.removeProperty('--board-viewport-height');
+    if(root.style.getPropertyValue('--board-viewport-top'))root.style.removeProperty('--board-viewport-top');
     shell.classList.remove('keyboard-open');
+  };
+  if(!matchMedia('(max-width:760px)').matches){
+    clearOverride();
     mobileBaselineHeight=0;
     resizePrompt();
     return
@@ -30,17 +33,20 @@ function syncMobileViewport(){
   if(!focused)mobileBaselineHeight=layoutHeight;
   else mobileBaselineHeight=Math.max(mobileBaselineHeight,layoutHeight);
   const geometry=mobileViewportGeometry(viewHeight,layoutHeight,mobileBaselineHeight,focused,viewport?.scale||1,viewport?.offsetTop||0);
-  if(!geometry)return;
+  if(!geometry){
+    clearOverride();
+    resizePrompt();
+    return
+  }
   // Let the fixed CSS container follow host bounds while reading. Only the
   // on-screen keyboard requires a visual-viewport override in WKWebView.
   if(geometry.keyboard){
     updateViewportPixels(root,'--board-viewport-height',geometry.height);
     updateViewportPixels(root,'--board-viewport-top',geometry.top);
+    shell.classList.toggle('keyboard-open',true);
   }else{
-    root.style.removeProperty('--board-viewport-height');
-    root.style.removeProperty('--board-viewport-top');
+    clearOverride();
   }
-  shell.classList.toggle('keyboard-open',geometry.keyboard);
   resizePrompt();
 }
 

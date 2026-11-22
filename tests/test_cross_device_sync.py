@@ -14,6 +14,16 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.core import board as core_board
+from tatai.web import handler as web_handler
+import claude_statusline
+import antigravity_statusline
+import antigravity_sessions
+import claude_sessions
+from tatai.hosts.antigravity import state as antigravity_state
+from tatai.core import events as core_events
+import cli_turn_runner
+from tatai.core import transcripts as core_transcripts
 from tatai.hosts.codex import turns as codex_turns
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai.core import events
@@ -33,7 +43,7 @@ class _BoardHarness:
 
     def __init__(self, data_dir):
         self.data_dir = data_dir
-        self.board = server.Board(('127.0.0.1', 0), server.Handler)
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
         self.port_patch = patch.object(paths, 'PORT', self.port)
@@ -94,8 +104,8 @@ class CrossDeviceSyncTests(unittest.TestCase):
             patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
-            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
-            patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(claude_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(antigravity_statusline, 'trigger_background_sample', return_value=False),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
             patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
@@ -109,8 +119,8 @@ class CrossDeviceSyncTests(unittest.TestCase):
             patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
-            patch.object(server.antigravity_sessions, 'GEMINI_HOME', self.gemini_home),
-            patch.object(server.claude_sessions, 'PROJECTS_DIR', self.claude_projects),
+            patch.object(antigravity_sessions, 'GEMINI_HOME', self.gemini_home),
+            patch.object(claude_sessions, 'PROJECTS_DIR', self.claude_projects),
         ]
         for p in patches:
             p.start()
@@ -172,7 +182,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertFalse(session_hosts.DB.exists(), 'read-only outbox calls must never create DB')
 
     def test_mobile_failed_followup_syncs_to_desktop_and_retry_replaces_and_auto_lands(self):
-        server.set_antigravity_transport_mode('cli', self.data)
+        antigravity_state.set_antigravity_transport_mode('cli', self.data)
         sid, native_id, _ = self._seed_agy_session()
         prompt_text = '但是现在的推广没有突出视频转菜谱的功能，会不会无法突出 APP 的所有特色功能'
         quote = {'role': 'assistant', 'text': '推广方案初稿如下'}
@@ -184,7 +194,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(up_status, 201, up_body)
         image_id = up_body['image_id']
 
-        stamp_before = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
+        stamp_before = core_events.content_stamp(self.harness.board, self.harness.board.sessions[sid])
         sig_before = events.board_signature(self.harness.board)
 
         # 2. Mobile sends follow-up; agy CLI fails immediately with Eligibility check failed
@@ -205,8 +215,8 @@ class CrossDeviceSyncTests(unittest.TestCase):
                 self.stop_requested.set()
                 return True
 
-        with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['agy', '-p', 'x']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', FakeCliRunner):
+        with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['agy', '-p', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeCliRunner):
             st, res = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': prompt_text,
                 'image_ids': [image_id],
@@ -216,14 +226,14 @@ class CrossDeviceSyncTests(unittest.TestCase):
                 'client_request_id': 'req-mobile-fail-001',
             })
         self.assertEqual(st, 202, res)
-        stamp_delivered = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
+        stamp_delivered = core_events.content_stamp(self.harness.board, self.harness.board.sessions[sid])
         sig_delivered = events.board_signature(self.harness.board)
         self.assertNotEqual(stamp_delivered, stamp_before)
         self.assertNotEqual(sig_delivered, sig_before)
 
         # Simulate agy CLI failing immediately before writing USER_INPUT to transcript
         self.harness.board.update_followup(sid, status='failed', error='Eligibility check failed')
-        stamp_failed = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
+        stamp_failed = core_events.content_stamp(self.harness.board, self.harness.board.sessions[sid])
         sig_failed = events.board_signature(self.harness.board)
         self.assertNotEqual(stamp_failed, stamp_delivered)
         self.assertNotEqual(sig_failed, sig_delivered)
@@ -254,8 +264,8 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(desk_still['outbox'][0]['state'], 'failed')
 
         # 4. Desktop clicks Retry -> posts with retry_of='req-mobile-fail-001', reusing image_ids & quote
-        with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['agy', '-p', 'x']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', FakeCliRunner):
+        with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['agy', '-p', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeCliRunner):
             st, retry_res = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': prompt_text,
                 'image_ids': [image_id],
@@ -358,8 +368,8 @@ class CrossDeviceSyncTests(unittest.TestCase):
                 self.stop_requested.set()
                 return True
 
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['claude', '-p', 'x']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', StoppableRunner):
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['claude', '-p', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', StoppableRunner):
             st, res = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': '跑一轮长任务',
                 'client_request_id': 'req-claude-stop-2',
@@ -389,8 +399,8 @@ class CrossDeviceSyncTests(unittest.TestCase):
         # 5. Send a failed follow-up, then RESTART Board completely -> persists from SQLite!
         with self.harness.board.lock:
             self.harness.board.sessions[sid]['status'] = 'completed'
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['claude', '-p', 'x']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', StoppableRunner):
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['claude', '-p', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', StoppableRunner):
             st, _ = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': '重启后也要保留的失败追问',
                 'client_request_id': 'req-persist-fail-3',
@@ -559,7 +569,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
             {'role': 'user', 'text': '第四步'},
             {'role': 'assistant', 'reply_source': 'cli', 'phase': 'final_answer', 'text': '完成第四步'},
         ]
-        normal_slice = server.transcript_since({'messages': appended, 'revision': 8}, '6')
+        normal_slice = core_transcripts.transcript_since({'messages': appended, 'revision': 8}, '6')
         self.assertEqual(normal_slice['start'], 4)
         self.assertEqual(normal_slice['prefix_sig'], transcripts.transcript_prefix_sig(cached_messages[:4]))
 
@@ -568,7 +578,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
             {'role': 'user', 'text': 'CLI 续写', 'via_cli': True},
             {'role': 'assistant', 'reply_source': 'cli', 'phase': 'final_answer', 'text': 'CLI 回复', 'via_cli': True},
         ] + cached_messages[2:]
-        spliced_slice = server.transcript_since({'messages': spliced, 'revision': 8}, '6')
+        spliced_slice = core_transcripts.transcript_since({'messages': spliced, 'revision': 8}, '6')
         self.assertEqual(spliced_slice['start'], 4)
         self.assertNotEqual(
             spliced_slice['prefix_sig'],
@@ -577,7 +587,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         )
 
         # Full response (no `since` or `since > len`) must omit `start` and `prefix_sig`
-        full = server.transcript_since({'messages': spliced, 'revision': 8}, '')
+        full = core_transcripts.transcript_since({'messages': spliced, 'revision': 8}, '')
         self.assertNotIn('start', full)
         self.assertNotIn('prefix_sig', full)
 
