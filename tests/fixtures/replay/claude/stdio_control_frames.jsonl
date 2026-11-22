@@ -1,0 +1,6 @@
+{"type":"system","subtype":"init","session_id":"22222222-2222-4222-8222-222222222204","model":"claude-sonnet-4-6"}
+{"type":"control_request","request_id":"req-perm-bash-1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_ctrl_1","input":{"command":"git status -sb","description":"Check git status"},"decision_reason":"Command execution requires user approval","decision_reason_type":"permission","permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"git status:*"}]}]}}
+{"type":"control_request","request_id":"req-perm-edit-2","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"toolu_ctrl_2","input":{"file_path":"/workspace/demo-repo/src/app.py","old_string":"old","new_string":"new"},"decision_reason":"File edit approval"}}
+{"type":"control_cancel_request","request_id":"req-perm-edit-2"}
+{"type":"assistant","message":{"id":"msg_ctrl_1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"已完成控制帧回放与状态检查。"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"已完成控制帧回放与状态检查。","session_id":"22222222-2222-4222-8222-222222222204"}
