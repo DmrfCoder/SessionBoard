@@ -30,6 +30,7 @@ import observed_sessions
 import claude_launch
 import folder_picker
 import claude_sessions
+import claude_statusline
 import claude_followups as claude_queue
 import antigravity_launch
 import antigravity_sessions
@@ -1801,8 +1802,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_bytes(200, icon, 'image/png', cache='private, max-age=86400')
         elif path == '/api/claude-usage-limits':
-            usage = claude_sessions.latest_plan_usage(paths.CLAUDE_USAGE_PATH)
-            self.send_json(200, usage or {'windows': [], 'sampledAt': None})
+            force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+            if force:
+                snapshot = claude_statusline.sample_now(paths.DATA_DIR, force=True)
+            else:
+                snapshot = claude_statusline.probe_snapshot(paths.CLAUDE_USAGE_PATH)
+                sampled_at = snapshot.get('sampledAt')
+                windows = snapshot.get('windows') or []
+                has_resets = any(isinstance(w, dict) and isinstance(w.get('resetsAt'), (int, float)) for w in windows)
+                if (not windows or not isinstance(sampled_at, (int, float))
+                        or time.time() - sampled_at > claude_statusline.AUTO_PROBE_INTERVAL
+                        or not has_resets):
+                    if claude_statusline.trigger_background_sample(paths.DATA_DIR):
+                        snapshot = dict(snapshot, sampling=True)
+            self.send_json(200, snapshot)
         elif path == '/api/antigravity-transport':
             self.send_json(200, {'mode': get_antigravity_transport_mode(),
                                  'antigravity': antigravity_status(self.server)})
@@ -3863,6 +3876,12 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+            if (not event.get('subagent') and not is_child and not event.get('cli_runner')
+                    and event['hook_event_name'] == 'Stop'):
+                try:
+                    claude_statusline.trigger_background_sample(paths.DATA_DIR, min_age=30)
+                except Exception:
+                    pass
             self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
         except PermissionError:
             self.send_error(403)

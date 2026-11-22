@@ -142,6 +142,39 @@ class CliTurnRunnerTests(unittest.TestCase):
         self.assertEqual(final_state['status'], 'failed')
         self.assertTrue(final_state.get('stopped'))
 
+    def test_claude_cli_runner_records_rate_limits_and_triggers_post_turn_sample(self):
+        fake_claude = self.root / 'fake_claude_rl.py'
+        fake_claude.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json\n'
+            'print(json.dumps({"type": "system", "session_id": "cccc1111-2222-4333-8444-555555555555"}), flush=True)\n'
+            'print(json.dumps({"type": "result", "result": "ok", "rate_limits": '
+            '{"five_hour": {"used_percentage": 40, "resets_at": 1795400000}, '
+            '"seven_day": {"used_percentage": 20, "resets_at": 1795500000}}}), flush=True)\n',
+            encoding='utf-8',
+        )
+        fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+        done = threading.Event()
+        with patch.object(runner_mod.claude_statusline, 'trigger_background_sample', return_value=False) as bg:
+            r = runner_mod.CliTurnRunner(
+                'claude',
+                root_session_id='root-sid-claude',
+                cwd=str(self.root),
+                command=[sys.executable, str(fake_claude)],
+                env=dict(os.environ),
+                turn_id='turn-claude-rl',
+                data_dir=self.root,
+                on_change=lambda _sid, **vals: done.set() if vals.get('status') in {'completed', 'failed'} else None,
+            )
+            r.start()
+            self.assertTrue(done.wait(timeout=5.0))
+            bg.assert_called_once_with(self.root, min_age=15)
+
+        saved = json.loads((self.root / 'claude-plan-usage.json').read_text(encoding='utf-8'))
+        self.assertEqual([w['remainingPercent'] for w in saved['windows']], [60, 80])
+        self.assertEqual(saved['windows'][0]['resetsAt'], 1795400000)
+
 
 class AppServerBridgeTurboTests(unittest.TestCase):
     def setUp(self):

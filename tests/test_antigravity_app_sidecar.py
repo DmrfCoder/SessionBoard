@@ -251,6 +251,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
             patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
             patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),

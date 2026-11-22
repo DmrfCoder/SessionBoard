@@ -40,6 +40,8 @@ class ClaudeFollowupTests(unittest.TestCase):
                 (hosts, 'DATA_DIR', self.root), (hosts, 'DB', self.root / 'hosts.sqlite3'),
                 (claude_hook_dispatch, 'PROJECTS_DIR', projects), (claude_sessions, 'PROJECTS_DIR', projects),
                 (paths, 'DATA_DIR', self.root), (paths, 'FOLLOWUP_REQUESTS_FILE', self.root / 'followup-requests.json'),
+                (paths, 'CLAUDE_USAGE_PATH', self.root / 'claude-plan-usage.json'),
+                (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False),
                 (confirmation_gate, 'DATA_DIR', self.root),
                 (confirmation_gate, 'SETTINGS_FILE', self.root / 'confirmation-settings.json'),
                 (confirmation_gate, 'PENDING_FILE', self.root / 'confirmation-pending.json'),

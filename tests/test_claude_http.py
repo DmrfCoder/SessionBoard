@@ -34,7 +34,9 @@ class ClaudeHTTPTests(unittest.TestCase):
         for target, name, value in [(hosts, 'DATA_DIR', self.root), (hosts, 'DB', self.root / 'hosts.sqlite3'),
                                     (claude_hook_dispatch, 'PROJECTS_DIR', self.projects),
                                     (claude_sessions, 'PROJECTS_DIR', self.projects),
-                                    (paths, 'DATA_DIR', self.root)]:
+                                    (paths, 'DATA_DIR', self.root),
+                                    (paths, 'CLAUDE_USAGE_PATH', self.root / 'claude-plan-usage.json'),
+                                    (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False)]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
