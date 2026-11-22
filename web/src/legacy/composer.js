@@ -9,32 +9,38 @@ function antigravityModelName(id){
   return 'Gemini '+m[1]+(fam?' '+fam:'')+(tier?' · '+tier:'')
 }
 
+function isStaleFollowup(task,f){
+  return !!(f&&['failed','canceled','completed'].includes(f.status)&&!f.confirmation_pending&&Number.isFinite(f.updated_at)&&Math.max(Number(task?.prompt_at||0),task?.status==='completed'?Number(task?.last_activity_at||0)-2:0)>f.updated_at+2)
+}
+
 function antigravityStateText(task){
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length)return 'Antigravity 正在等待回答，请在问题框中选择或填写。';
   if(task?.desktop_awaiting_question&&task?.status==='running')return 'Antigravity 正在桌面端等待你回答提问。';
   const appMode=!antigravityUsesCli();
-  if(followup?.status==='waiting_session')return followup.notice||(appMode?'已排队：Antigravity 当前这一轮结束时自动在原会话继续。':'已排队：Antigravity 当前这一轮结束时立即通过 CLI 自动接力执行。');
-  if(followup?.status==='waiting_relay')return followup.notice||'正在连接 Antigravity 桌面端桥接…';
-  if(['starting','running'].includes(followup?.status))return appMode?'追问正在 Antigravity 桌面端原会话执行…':'追问正在通过本机 agy CLI 执行，回复会自动显示在上方。';
-  if(followup?.status==='failed')return '上次追问：'+(followup.error||'失败');
-  if(followup?.status==='canceled')return '已取消排队的追问。';
+  if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||(appMode?'已排队：Antigravity 当前这一轮结束时自动在原会话继续。':'已排队：Antigravity 当前这一轮结束时立即通过 CLI 自动接力执行。');
+  if(activeFollowup?.status==='waiting_relay')return activeFollowup.notice||'正在连接 Antigravity 桌面端桥接…';
+  if(['starting','running'].includes(activeFollowup?.status))return appMode?'追问正在 Antigravity 桌面端原会话执行…':'追问正在通过本机 agy CLI 执行，回复会自动显示在上方。';
+  if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
+  if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
   if(task?.status==='running')return appMode?'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时自动在原会话继续。':'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
-  if(followup?.notice)return followup.notice;
+  if(activeFollowup?.notice)return activeFollowup.notice;
   if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「SessionBoard App Bridge」。';
   return '';
 }
 
 function claudeStateText(task){
   if(task?.provider==='antigravity')return antigravityStateText(task);
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length)return 'Claude 正在等待回答，请在问题框中选择或填写。';
   if(task?.needs_approval)return 'Claude 正在等待你在桌面 App 中审批。';
   if(task?.needs_input&&task?.status==='running')return 'Claude 正在等待你在桌面 App 中处理。';
-  if(followup?.status==='waiting_session')return followup.notice||'已排队：Claude 当前这一轮结束时立即通过 CLI 自动接力执行。';
-  if(['starting','running'].includes(followup?.status))return '追问正在通过本机 Claude CLI 执行，回复会自动显示在上方。';
-  if(followup?.status==='failed')return '上次追问：'+(followup.error||'失败');
-  if(followup?.status==='canceled')return '已取消排队的追问。';
+  if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||'已排队：Claude 当前这一轮结束时立即通过 CLI 自动接力执行。';
+  if(['starting','running'].includes(activeFollowup?.status))return '追问正在通过本机 Claude CLI 执行，回复会自动显示在上方。';
+  if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
+  if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
   if(task?.status==='running')return 'Claude 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
-  return followup?.notice||'';
+  return activeFollowup?.notice||'';
 }
 
 function renderClaudeComposer(task,action){
@@ -97,6 +103,8 @@ function renderComposer(task){
   $('photo-picker').disabled=!task;
   const action=$('send');
   const state=$('followup-state');
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
+  const isFollowupError=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
   if(task?.status==='completed'&&!running&&interruptNotice.startsWith('已请求停止'))interruptNotice='';
   const stopNotice=interruptNotice;
   $('confirmation-review').hidden=!followup?.confirmation_pending;
@@ -127,9 +135,10 @@ function renderComposer(task){
     $('settings-toggle').disabled=false;
     $('relay-state').textContent='TRAE：通过原对话 Hook 接入';
     $('relay-state').className='relay-state connected';
-    state.className='followup-state'+(followup?.status==='failed'?' error':'');
+    state.className='followup-state';
+    state.classList.toggle('error',isFollowupError);
     if(running)state.textContent='请在 TRAE 原对话中继续、批准操作或终止任务。';
-    else if(followup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 对话继续后领取。';
+    else if(activeFollowup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 对话继续后领取。';
     else state.textContent='沿用 TRAE 原对话的模型和思考深度；新请求在该对话继续时领取。';
   }else if(claude||agy){
     const hostLabel=agy?'Antigravity':'Claude';
@@ -155,9 +164,9 @@ function renderComposer(task){
       $('relay-state').title='看板追问直接通过本机 CLI（Turbo 免审批模式）执行并合并到当前会话；回到桌面端继续提问时自动同步进展';
       $('relay-state').className='relay-state connected';
     }
-    state.className='followup-state'+(followup?.status==='failed'?' error':'');
+    state.className='followup-state';
+    state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
     const hostStop=task?.stop_requested?('已请求停止：'+hostLabel+' 桌面会话做完当前这一步就会停下。'):stopNotice&&(task?.status==='running'||stopNotice.startsWith('停止失败'))?stopNotice:'';
-    if(stopNotice.startsWith('停止失败'))state.className+=' error';
     state.textContent=hostStop||(agy?antigravityStateText(task):claudeStateText(task));
     renderClaudeComposer(task,action);
   }else{
@@ -170,9 +179,10 @@ function renderComposer(task){
     $('relay-state').textContent='Codex · Turbo CLI 就绪';
     $('relay-state').title='看板追问直接通过本机 Codex App Server（Turbo 免审批模式）执行；若桌面端正占用会话则自动无感分叉并合并展示';
     $('relay-state').className='relay-state connected';
-    state.className='followup-state'+(followup?.status==='failed'||stopNotice.startsWith('停止失败')?' error':'');
+    state.className='followup-state';
+    state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
     state.textContent=stopNotice||(
-      waiting?(followup.notice||followup.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):followup?.status==='failed'?('上次追问失败：'+(followup.error||'未知错误')):['starting','running'].includes(followup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':followup?.notice||'');
+      waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
     renderClaudeComposer(task,action);
   }
   $('question-title').textContent=providerName(task?.provider)+' 正在等待你的回答';

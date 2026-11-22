@@ -13,6 +13,6 @@
 .host-filter:hover{background:#edf4fa}
 .host-filter[aria-pressed="true"]{border-color:#184a75;background:#184a75;color:#fff}
 .host-filter .host-icon{width:12px;height:12px}
-.markdown a.file-ref,.process-content a.file-ref,.markdown a.conv-ref,.process-content a.conv-ref{display:inline-flex;align-items:center;gap:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;background:#eef4fa;border:1px solid #d4e2ef;color:#184a75;padding:0 5px;border-radius:4px;cursor:pointer;text-decoration:none;vertical-align:baseline}
-.markdown a.file-ref:hover,.process-content a.file-ref:hover,.markdown a.conv-ref:hover,.process-content a.conv-ref:hover{background:#dfeaf6;border-color:#adc8e2}
+.markdown a.file-ref,.process-content a.file-ref,.markdown a.conv-ref,.process-content a.conv-ref,.markdown code.file-code-ref,.process-content code.file-code-ref{display:inline-flex;align-items:center;gap:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;background:#eef4fa;border:1px solid #d4e2ef;color:#184a75;padding:0 5px;border-radius:4px;cursor:pointer;text-decoration:none;vertical-align:baseline}
+.markdown a.file-ref:hover,.process-content a.file-ref:hover,.markdown a.conv-ref:hover,.process-content a.conv-ref:hover,.markdown code.file-code-ref:hover,.process-content code.file-code-ref:hover{background:#dfeaf6;border-color:#adc8e2}
 .markdown a.file-ref[data-copied="1"]:after,.process-content a.file-ref[data-copied="1"]:after,.markdown a.conv-ref[data-copied="1"]:after,.process-content a.conv-ref[data-copied="1"]:after{content:" · 已复制";font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:.92em;color:#27835d;font-weight:700}
