@@ -1,6 +1,6 @@
 # 塔台中继协议 v1（tatai-relay v1）
 
-> 状态：草案，待审查　｜　任务：M3-1　｜　日期：2026-11-21
+> 状态：草案，待审查　｜　任务：M3-1；M3-2b 按中继实现的反馈修订（9.4、12、14、15、16.10、19）　｜　日期：2026-11-22
 >
 > 本文是规范性文档：字段名、字节布局、标签字符串、上限取值都以本文为准。参考实现：`tatai/remote/`（Python，电脑端）与 `web/src/relay/`（浏览器 ES 模块）。共享测试向量：`tests/vectors/relay_v1.json`，两种实现都逐字节复现。
 >
@@ -560,7 +560,7 @@ agent（收到 HELLO）：解析 → 选版本（`unsupported_version`）→ `ag
 
 - 一方 20 秒没有发出任何记录时发 PING；对端回 PONG。agent 在 ACCEPT 里宣布心跳间隔。
 - 60 秒没有收到任何记录 → 本端以 `timeout` 关闭。
-- 浏览器的 WebSocket API 不能发 WS 层 ping，所以端到端心跳也承担「保持中继连接活跃」的作用。
+- 浏览器的 WebSocket API 不能发 WS 层 ping，所以端到端心跳也承担「保持中继连接活跃」的作用。此外中继在链路安静 30 秒时会发信封层 PING，设备直接回信封层 PONG；这一层与端到端心跳互不影响，也不计入 60 秒的端到端空闲判断（9.4）。
 
 ### 8.5 承载看板的 HTTP 语义
 
@@ -609,6 +609,8 @@ u8 env_version (=1) ‖ u8 type ‖ body
 
 `AGENT_READY` 里的 0 表示「中继不限制该项」。
 
+CONN_CLOSE 与 CONN_CLOSED 不成对：agent 发 CONN_CLOSE 后中继不回 CONN_CLOSED；CONN_CLOSED 只表示「客户端一侧结束了，或中继关闭了它」（9.4）。ERROR 与关闭码里的 `code` 都取自第 12 节的注册表。
+
 ### 9.3 agent link
 
 ```mermaid
@@ -627,35 +629,56 @@ sequenceDiagram
 
 ### 9.4 中继职责
 
+本节的「关闭」都指：中继先发 ERROR(code)（另有说明的除外），再以 WebSocket 关闭码 `4000 + code` 关闭（第 12 节）。超限分两类，处理方式不同：
+
+- **连接数类与额度类**（每 IP 新建连接、每 IP 未就绪、每 agent 未就绪、每 agent 并发客户端、每 IP 的 agent 认证尝试、顶替频率与冷却、每日流量）：回错误码并关闭（或拒绝）对应的连接。
+- **速率类**（每个 agent 的带宽、每条 client link 的消息速率）：**背压**，中继暂停读取超限的链路，不关闭连接、不丢消息（「对客户端」第 6 条）。
+
 **对 agent：**
 
-1. 连接建立后立即发 CHALLENGE（每次新随机数）；10 秒内没收到合法 AGENT_AUTH 即关闭（`timeout` / `agent_auth_failed`）。
-2. 验证：`agent_pub` 是合法点、`agent_id = H(agent_pub)`、签名有效。通过后，这条连接就代表该 `agent_id`。
-3. **同一 `agent_id` 重复连接：后连者胜。** 新连接认证通过后，旧连接收到 ERROR(`replaced`) 并关闭，其上所有客户端连接一并关闭（CONN 状态随旧连接消失，设备会重连并重新握手）。理由：网络切换时旧连接往往还没被判定死亡，先连者胜会把合法 agent 锁在外面；攻击者没有私钥无法利用这一点。同一 `agent_id` 每分钟被替换超过 6 次时，中继对新连接回 ERROR(`rate_limited`) 并冷却 60 秒（两台机器误用同一身份时会出现，agent 应提示用户）。
-4. agent 发 CONN_CLOSE 时，中继必须立即关闭对应客户端的 WebSocket（close code = 4000 + code）。这是撤销「立即断开」的执行者；即使中继不执行，agent 也已丢弃会话，后续数据不会被处理。
+1. 连接建立后立即发 CHALLENGE（每次新随机数）；10 秒内没收到 AGENT_AUTH 即关闭（`timeout`）。同一来源 IP 每分钟最多 10 次 agent 连接（认证尝试），超出的连接在发 CHALLENGE 之前就被拒绝（`rate_limited`）。
+2. 验证：`agent_pub` 是合法点、`agent_id = H(agent_pub)`、签名有效；通过后这条连接就代表该 `agent_id`，中继回 AGENT_READY。错误码：
+   - 第一条消息不是 AGENT_AUTH → `unexpected_message`；
+   - AGENT_AUTH 长度不对（例如带了 33 字节的压缩点，信封总长不等于 2 + 65 + 64）属于信封解析失败 → `protocol_error`；
+   - 能解析，但公钥不是合法的未压缩点、签名无效、或签名绑定的不是本中继的主机名 → `agent_auth_failed`。
+3. **同一 `agent_id` 重复连接：后连者胜。** 新连接认证通过后，旧连接收到 ERROR(`replaced`) 并关闭；旧连接上的每个客户端连接也收到 ERROR(`replaced`) 并关闭（不是 `agent_offline`：电脑此刻在线，设备应立即重连，见第 12 节的文案）。这些客户端连接随旧链路一起消失，中继不在新链路上为它们补发 CONN_CLOSED；新链路上的 `conn_id` 重新从 1 开始编号（`conn_id` 只在一条 agent link 内唯一，3.2）。理由：网络切换时旧连接往往还没被判定死亡，先连者胜会把合法 agent 锁在外面；攻击者没有私钥无法利用这一点。
+   - **顶替频率与冷却**：同一 `agent_id` 在任意 60 秒内已被顶替 6 次后，下一次新连接得到 ERROR(`rate_limited`)，并且该 `agent_id` 进入 60 秒冷却。冷却期内该 `agent_id` 的**新连接**一律回 `rate_limited`，**当前在线的连接保留不动**（它仍然可用）。两台机器误用同一身份时会出现这种情况，agent 应提示用户。
+4. **CONN_CLOSE**（agent 结束一个客户端连接，例如撤销）：中继先把此前已从 agent 收到、尚未投递给该客户端的 DATA 按原顺序发完，再以 `4000 + code` 关闭该客户端的 WebSocket。这一步不发 ERROR 信封（关闭原因在关闭码里），**中继不回 CONN_CLOSED**（agent 发出 CONN_CLOSE 时已经忘记了这个连接）。之后到达的同一 `conn_id` 的 DATA 丢弃；未知 `conn_id` 的 CONN_CLOSE 忽略。冲刷有时间上限（实现可配置，例如 2 秒），客户端一直不读就直接关闭。理由：撤销时 agent 在 CONN_CLOSE 之前发出的加密 CLOSE(`revoked`) 记录必须能送达，设备才能得到经过认证的撤销原因（第 10 节）。即使中继不执行关闭，agent 也已丢弃会话，后续数据不会被处理。
+5. **CONN_READY 幂等**：同一连接的重复 CONN_READY 与未知 `conn_id` 的 CONN_READY 都静默忽略。
+6. agent 发来的单条 DATA payload 超过 16448 字节：只关闭对应的客户端连接（`message_too_large`），并向 agent 发 CONN_CLOSED(`message_too_large`)，不关闭 agent link。未知或已关闭 `conn_id` 的 DATA 静默丢弃（与客户端断开赛跑时会出现；agent 也无法借此寻址别的 agent 的客户端）。
 
 **对客户端（v1 不对设备做密码学认证）：**
 
-1. 第一条消息必须是 CLIENT_OPEN，5 秒内未收到即关闭。目标 agent 不在线 → ERROR(`agent_offline`)。
-2. 转发前分配 `conn_id`（同一 agent link 内单调递增、不复用），向 agent 发 CONN_OPEN，再回 CLIENT_OPENED。
-3. **未完成握手的连接**：从 CLIENT_OPEN 起 30 秒内没收到 agent 的 CONN_READY 即关闭（`timeout`）。每个 agent 同时处于未就绪状态的连接 ≤ 4；每个来源 IP 同时未就绪 ≤ 8，每分钟新建 ≤ 30。CONN_READY 的含义是「对端已通过 agent 的认证」，agent 在两种情况下发送：会话握手成功；或配对的 PAIR_AUTH 验证通过、进入等待确认（5.8）。每条连接 agent 只发一次；中继应当按幂等处理重复的 CONN_READY。就绪之后中继只按第 8 条的空闲规则管理这条连接，所以等待用户确认（最长 3600 秒，默认 120 秒）不会被 30 秒的未就绪超时切断。
-4. 每个 agent 的并发客户端连接上限（默认 8，可配置）；超出回 ERROR(`too_many_clients`)。
-5. 消息大小：任一信封 ≤ 16512 字节；client link 上 CLIENT_DATA 的 payload ≤ 16448 字节；超出即关闭（`message_too_large`）。
-6. 速率与流量：见 14、15 节。超限回 ERROR(`rate_limited` / `quota_exceeded`) 并关闭。
-7. 客户端断开时向 agent 发 CONN_CLOSED；agent link 断开时关闭其所有客户端连接（ERROR(`agent_offline`)）。
-8. 空闲：中继从某一端 90 秒没有收到任何消息，即关闭那条链路。中继收到信封层 PING 必须回 PONG（两种链路都是）。
+1. 第一条消息必须是 CLIENT_OPEN，5 秒内未收到即关闭（`timeout`）；第一条是别的信封 → `unexpected_message`。目标 agent 不在线 → ERROR(`agent_offline`)。同一来源 IP 每分钟最多新建 30 条 client link，超出的在连接建立时即被拒绝（`rate_limited`）。「每 IP 新建连接」只对 client link 计数；agent link 只受「对 agent」第 1 条的认证尝试次数约束。
+2. 转发前分配 `conn_id`（同一 agent link 内单调递增、不复用；编号用尽时回 `too_many_clients`），先向 agent 发 CONN_OPEN，再回 CLIENT_OPENED。
+3. **未完成握手的连接**：从 CLIENT_OPEN 起 30 秒内没收到 agent 的 CONN_READY 即关闭（客户端收到 ERROR(`timeout`)，agent 收到 CONN_CLOSED(`timeout`)）。同时处于未就绪状态的连接：每个 agent ≤ 4，超出回 `too_many_clients`；每个来源 IP ≤ 8，超出回 `rate_limited`。CONN_READY 的含义是「对端已通过 agent 的认证」，agent 在两种情况下发送：会话握手成功；或配对的 PAIR_AUTH 验证通过、进入等待确认（5.8）。每条连接 agent 只发一次，但中继必须按幂等处理（「对 agent」第 5 条）。就绪之后中继**不对「多久之内必须有数据」做任何假设**，只按第 9 条的空闲规则管理这条连接：配对等待确认默认 120 秒、最长 3600 秒，期间这条连接上可能只有设备的信封层 PING 与中继回的 PONG，它不会被 30 秒的未就绪超时切断。
+4. 每个 agent 的并发客户端连接上限（默认 8，可配置；未就绪的也算在内）；超出回 ERROR(`too_many_clients`)。
+5. 消息大小：任一信封 ≤ 16512 字节；client link 上 CLIENT_DATA 的 payload ≤ 16448 字节；超出即关闭（`message_too_large`），并向 agent 发 CONN_CLOSED。
+6. **速率（背压，不关闭）**：每个 agent 的带宽（两个方向合计的令牌桶）与每条 client link 的消息速率（令牌桶）超限时，中继在处理完当前消息后**暂停读取发来这条消息的链路**，直到令牌桶重新允许，靠 TCP 背压让发送方慢下来；不回错误、不关闭连接，也不丢弃或重排消息。理由：一次 8 MiB 图片上传是数百条记录（每条明文最多 16 KiB），快速网络上一秒内就会超过 200 条，按「超限即关闭」会打断正常上传；端到端流控（8.3）本来就让发送方等对方归还额度，暂停读取与它效果一致。中继对每条链路的发送队列设上限：发往客户端的队列溢出说明对方不读数据，中继以 `flow_control_error` 关闭该客户端（并向 agent 发 CONN_CLOSED），不影响同一 agent 的其他连接；发往 agent 的队列偏高时，中继可以暂停读取该 agent 的所有客户端，回落后继续，超过硬上限（agent 长期不读）时以 `flow_control_error` 关闭 agent link。
+7. **每日额度**（口径见 15.3）：转发某条消息会超出该 agent 当天的额度时，这条消息不转发；该 agent 的所有客户端连接收到 ERROR(`quota_exceeded`) 并关闭，agent 对每一条收到 CONN_CLOSED(`quota_exceeded`)；当天之后的 CLIENT_OPEN 一律回 ERROR(`quota_exceeded`)。**agent link 保持连接**，不因额度断开，避免它反复重连。
+8. 客户端断开时向 agent 发 CONN_CLOSED，码取自客户端的关闭码：1000 → `ok`，4000–4999 → 减去 4000，其他（含异常断开）→ `shutdown`。agent link 断开时关闭其所有客户端连接（ERROR(`agent_offline`)；被顶替时为 `replaced`，中继停机时为 `shutdown`）。
+9. **空闲**：中继对每条链路分别计时，从某一端（agent 或设备）90 秒没有收到任何消息（含 PING、PONG），即以 `timeout` 关闭那一端的链路；关闭的是 client link 时向 agent 发 CONN_CLOSED(`timeout`)，关闭的是 agent link 时其客户端收到 `agent_offline`。
+10. **PING / PONG**：中继在两种链路上收到信封层 PING 都必须回 PONG（payload 原样）；agent 与设备收到中继发来的信封层 PING 也必须回 PONG。信封层 PING / PONG 不转发给另一侧。唯一的例外是每条链路的第一条消息：它必须是 AGENT_AUTH / CLIENT_OPEN（「对 agent」第 2 条、本节第 1 条），所以端点在认证或打开之前不发 PING（核心实现在 AGENT_READY 之前、CLIENT_OPEN 之前都不会发）。
+
+**所有链路的其他规则：**
+
+- 畸形信封（解析失败）：回解析给出的错误码（`protocol_error`、`unsupported_version` 或 `message_too_large`）并关闭；文本帧 → `protocol_error`；能解析但在这条链路或这个阶段不该出现的信封 → `unexpected_message`。
+- 中继停机：向所有链路发 ERROR(`shutdown`) 后关闭。
 
 **保活（谁发、多久一次）：**
 
-| 链路与阶段 | 由谁保活 | 方式与间隔 | 与 90 秒空闲超时的关系 |
+| 链路与阶段 | 由谁发 PING | 何时发 | 谁回 PONG |
 |---|---|---|---|
-| client link，会话建立后 | 双方 | 端到端 PING/PONG 记录（8.4），任一方 20 秒没发出记录就发 | 设备每 ≤ 20 秒有消息到中继 |
-| client link，会话建立前（配对、**等待确认**、握手） | 设备 | 信封层 PING，20 秒没发过任何消息就发一次；中继回 PONG | 同上；等待确认期间 agent 不需要在这条连接上发任何东西 |
-| agent link | agent | 信封层 PING，30 秒没发过任何消息就发一次；中继回 PONG | agent 每 ≤ 30 秒有消息到中继；中继也可以主动 PING，agent 回 PONG |
+| client link，会话建立后 | 设备与 agent（端到端记录，8.4） | 任一方 20 秒没发出记录 | 对端（加密的 PONG 记录） |
+| client link，会话建立前（配对、**等待确认**、配对完成到握手之间、握手） | 设备（信封层） | 设备 20 秒没发过任何消息 | 中继 |
+| agent link（认证完成后） | agent（信封层） | agent 30 秒没发过任何消息 | 中继 |
+| 两种链路的任何阶段（agent link 认证后、client link 回过 CLIENT_OPENED 后） | 中继（信封层） | 中继在这条链路上 30 秒没收到任何消息；之后每 30 秒至多一次 | agent 或设备 |
 
-所有间隔都远小于 90 秒，留出两次丢失的余量。等待确认期间设备断网，中继在 90 秒内判定空闲并发 CONN_CLOSED，agent 撤下确认请求。
+- 端点自己的保活保证每 ≤ 20 秒（client link）或 ≤ 30 秒（agent link）就有一条消息到达中继，远小于 90 秒，留出两次丢失的余量。等待确认期间 agent 不需要在这条 client link 上发任何东西。
+- 中继的主动 PING 是兜底：没有客户端的 agent link 上没有端到端心跳；后台标签页的计时器可能被浏览器节流到很久才触发一次，而收到消息时回 PONG 不依赖计时器。所以只要对端还活着，中继在安静 30 秒时发出的 PING 换回的 PONG 就会让链路在 90 秒内有消息。
+- 等待确认期间设备断网，中继在 90 秒内判定空闲并发 CONN_CLOSED，agent 撤下确认请求。
 
-**agent 侧对应的自我保护**：除「等待确认」外的每个阶段（新连接、配对、配对完成、握手）20 秒超时；等待确认按 5.8 节的确认时限；单条 payload 超过 16448 字节只结束该连接（不拖垮整条 agent link）；未知 `conn_id` 的 DATA 静默丢弃（与自己刚发出的 CONN_CLOSE 赛跑时会出现）。
+**agent 侧对应的自我保护**：除「等待确认」外的每个阶段（新连接、配对、配对完成、握手）20 秒超时；等待确认按 5.8 节的确认时限；单条 payload 超过 16448 字节只结束该连接（不拖垮整条 agent link）；未知 `conn_id` 的 DATA 与 CONN_CLOSED 静默丢弃（与自己刚发出的 CONN_CLOSE 赛跑时会出现）。会话中设备发来加密 CLOSE 时，agent 丢弃会话但**不发** CONN_CLOSE（设备随即关闭自己的链路，中继随后发来的 CONN_CLOSED 因 `conn_id` 已未知而被忽略）；其他由 agent 结束的连接都发 CONN_CLOSE。
 
 ### 9.5 ALERT
 
@@ -673,14 +696,15 @@ sequenceDiagram
     A->>A: 删除注册表记录
     A->>D: RECORD CLOSE(revoked)（每个现存会话）
     A->>R: CONN_CLOSE(conn_id, revoked)
-    R--xD: 关闭 WebSocket (4034)
+    R->>D: 先投递此前已收到的 DATA（含 CLOSE(revoked) 记录）
+    R--xD: 关闭 WebSocket (4034)，不回 CONN_CLOSED
     D->>A: 重连 HELLO … AUTH
     A->>D: RECORD#0 CLOSE(device_not_recognized)
     Note over D: 提示「该设备已被电脑移除，请重新扫码配对」
 ```
 
 - 撤销 = 从注册表删除记录。之后以该 `device_id` 的握手全部得到经过认证的 `device_not_recognized`。
-- 现有会话：agent 立即发加密 CLOSE(`revoked`)、丢弃会话状态并发 CONN_CLOSE；即使中继不配合，后续记录也不会再被处理。
+- 现有会话：agent 立即发加密 CLOSE(`revoked`)、丢弃会话状态并发 CONN_CLOSE；中继按 9.4「对 agent」第 4 条先把这条 CLOSE 记录投递给设备再关闭连接，设备因此得到经过认证的撤销原因。即使中继不配合，后续记录也不会再被处理。
 - 撤销是否有效完全由 agent 判断，不依赖中继，也不需要通知中继「这台设备被撤销了」（中继本来就不知道设备身份）。
 - 设备侧：收到 `revoked` / `device_not_recognized` 后应当删除本地配对记录（不可导出私钥句柄随之失效）并引导重新扫码。
 
@@ -778,13 +802,15 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 
 一个注册表同时用于 ALERT、CLOSE、CANCEL、PAIR_DONE.status、信封 ERROR / CONN_CLOSE / CONN_CLOSED，WebSocket 关闭码取 `4000 + code`。
 
+- **取值范围**：WebSocket 的私有关闭码止于 4999，所以注册表里的码**不得**超过 999。字段本身是 u16，对端可能发来更大的值（例如 agent 的 CONN_CLOSE 里）：需要把这样的码变成关闭码时，一律映射为 `protocol_error`（关闭码 4010）。
+
 | 码 | 名字 | 典型场景 | 谁发 |
 |---|---|---|---|
 | 0 | `ok` | 正常结束、PAIR_DONE 成功 | 任意 |
 | 1 | `shutdown` | 正常关闭 | 任意 |
 | 2 | `rekey` | 记录数或会话时长到上限，请重连 | 任意 |
-| 3 | `replaced` | 同一 agent 的新连接顶替了旧连接 | 中继 |
-| 10 | `protocol_error` | 格式错误、违反状态机 | 任意 |
+| 3 | `replaced` | 同一 agent 的新连接顶替了旧连接；旧 agent link 与其上的每个客户端连接都收到它 | 中继 |
+| 10 | `protocol_error` | 格式错误、违反状态机（含长度不对的 AGENT_AUTH、文本帧）；超出 0–999 的码换算关闭码时也用它 | 任意 |
 | 11 | `unsupported_version` | 无共同版本、降级检查失败、未知信封版本 | 任意 |
 | 12 | `unexpected_message` | 阶段不对的消息 | 任意 |
 | 13 | `message_too_large` | 超出大小上限 | 任意 |
@@ -804,14 +830,14 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 | 37 | `pairing_superseded` | 同一二维码上的另一个请求已被确认（PAIR_DONE；未认证的尝试为 ALERT） | agent |
 | 40 | `agent_offline` | 目标电脑不在线 | 中继 |
 | 41 | `agent_auth_failed` | 挑战签名无效 | 中继 / agent |
-| 42 | `rate_limited` | 触发限流 | 中继 |
-| 43 | `too_many_clients` | 超出并发客户端上限 | 中继 |
-| 44 | `quota_exceeded` | 超出流量额度 | 中继 |
+| 42 | `rate_limited` | 连接数类限流：每 IP 新建 client link、每 IP 未就绪连接、每 IP 的 agent 认证尝试、同一 `agent_id` 的顶替频率与冷却（速率类超限是背压，不回错误码，9.4） | 中继 |
+| 43 | `too_many_clients` | 每个 agent 的并发客户端上限、每个 agent 的未就绪连接上限、`conn_id` 用尽 | 中继 |
+| 44 | `quota_exceeded` | 当天流量额度用尽（关闭该 agent 的客户端并拒绝新的；agent link 保留） | 中继 |
 | 50 | `cancelled` | 用户取消请求 | 任意（CANCEL） |
 | 51 | `refused_stream` | 超出并发流上限 | agent（CANCEL） |
 | 53 | `internal_error` | 实现内部错误 | 任意 |
 
-前端文案建议：`pairing_invalid` →「二维码已失效，请在电脑上刷新」；`pairing_rejected` →「电脑端拒绝了这次配对」；`pairing_unconfirmed` →「未在电脑上确认，请重新扫码」；`pairing_superseded` →「这个二维码已被另一台设备使用，请在电脑上刷新」；`device_not_recognized` / `revoked` →「该设备已被电脑移除，请重新扫码配对」；`agent_offline` →「电脑不在线」；`decrypt_failed` / `replay_or_reorder` / `handshake_failed` →「连接异常，已断开（可能被篡改）」并自动重试。
+前端文案建议：`pairing_invalid` →「二维码已失效，请在电脑上刷新」；`pairing_rejected` →「电脑端拒绝了这次配对」；`pairing_unconfirmed` →「未在电脑上确认，请重新扫码」；`pairing_superseded` →「这个二维码已被另一台设备使用，请在电脑上刷新」；`device_not_recognized` / `revoked` →「该设备已被电脑移除，请重新扫码配对」；`agent_offline` →「电脑不在线」；`replaced` → 不提示，立即重连（电脑刚换了一条连接，此刻在线）；`quota_exceeded` →「今日中继流量额度已用完」；`rate_limited` / `too_many_clients` →「连接太多，请稍后再试」；`decrypt_failed` / `replay_or_reorder` / `handshake_failed` →「连接异常，已断开（可能被篡改）」并自动重试。
 
 ## 13. 版本协商与防降级
 
@@ -836,6 +862,9 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 | 每阶段超时（agent） | 20 秒（等待确认除外） | 一次握手两个往返，国内网络远小于此 |
 | 未就绪连接超时（中继） | 30 秒 | 覆盖从打开连接到 PAIR_AUTH 验证通过（或握手完成）；页面应在用户点「配对」后才打开连接 |
 | 信封层保活 | 设备 20 秒（会话前），agent 30 秒 | 远小于中继 90 秒空闲超时（9.4） |
+| 中继主动 PING | 链路安静 30 秒，之后每 30 秒至多一次 | 兜底没有端到端心跳的 agent link 和计时器被节流的后台页面（9.4） |
+| 中继空闲超时 | 90 秒（从某一端最后一条消息算起） | 端点保活 20 / 30 秒、中继 PING 30 秒，丢失两次仍不会误判 |
+| 配对等待确认期间的 client link | 可能只有信封层 PING/PONG，默认 120 秒、最长 3600 秒 | 中继只按空闲超时管理就绪连接（9.4） |
 | 显示名 | 1–96 字节 UTF-8 | 32 个汉字；限制注册表与日志中的数据量 |
 | 信封上限 | 16512 字节 | 记录上限 + 64 字节余量 |
 | 端到端消息上限 | 16448 字节 | 记录头 10 + 明文 16384 + 标签 16，加余量 |
@@ -852,6 +881,7 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 | 路径 / 请求头 | 2048 字节；8 个，每个值 512 字节 | 现有接口最长路径约 100 字节；只有 3–4 个白名单头 |
 | 设备数（每台电脑） | 默认 5 | 免费额度，见 15.3 |
 | 并发客户端连接（每台电脑） | 默认 8 | 一台手机常有 1–2 个标签页；见 15.3 |
+| 带宽 / 消息速率超限 | 背压（暂停读取），不关闭 | 8 MiB 上传是数百条记录，按「超限即关闭」会打断正常使用（9.4） |
 
 ## 15. 隐私、日志与免费额度
 
@@ -859,9 +889,17 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 
 **允许**（用于运维、计费、滥用处置）：
 
-- agent link：连接/断开时间、`agent_id`、来源 IP、认证结果、断开原因码、收发字节数与消息数。
-- client link：连接/断开时间、目标 `agent_id`、`conn_id`、来源 IP、是否在时限内就绪、断开原因码、收发字节数与消息数。
-- 限流与额度事件：时间、对象（`agent_id` 或 IP）、触发的规则。
+- agent link：连接/断开时间、`agent_id` 的日志标签（见下）、来源 IP、认证结果、断开原因码、收发字节数与消息数。
+- client link：连接/断开时间、目标 `agent_id` 的日志标签、`conn_id`、来源 IP、是否在时限内就绪、断开原因码、收发字节数与消息数。
+- 限流与额度事件：时间、对象（`agent_id` 的日志标签或 IP）、触发的规则。
+
+**`agent_id` 只以截断的哈希标签进入日志**，完整的 `agent_id`（任何编码）不得写入日志。标签算法：
+
+```
+log_tag = hex( SHA-256( "tatai-relay log tag" ‖ 0x00 ‖ agent_id ) ) 的前 12 个字符   // 48 位，小写十六进制
+```
+
+`agent_id` 是 32 字节原始值（不是 base64url 文本）；标签串 `tatai-relay log tag` 只用于日志，与第 4.3 节的协议标签不冲突。48 位足以在日志里跟踪同一台电脑，又不能反推出 `agent_id`。运维需要找某台电脑的日志时，用它的 `agent_id` 现算标签（中继提供计算命令）。
 
 **不允许**：任何 payload 内容或其片段、payload 内的任何字段（包括内层消息类型字节、`pairing_id`、握手公钥）、路径、请求头、User-Agent、Cookie。中继**不得**向客户端设置 Cookie，也不得在网页外壳中加入第三方统计脚本。
 
@@ -876,12 +914,22 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 | 项目 | 默认值 | 在哪里强制 |
 |---|---|---|
 | 每台电脑的设备数 | 5 | agent（中继在 AGENT_READY 里告知；中继看不到设备身份，无法自己强制。agent 是开源的，这是「君子协定」，见 16.5） |
-| 每台电脑的并发客户端连接 | 8 | 中继 |
-| 每台电脑每日流量 | 1024 MiB（双向合计） | 中继；AGENT_READY 告知 |
-| 每台电脑的持续速率 / 突发 | 2 MiB/s / 8 MiB | 中继（令牌桶） |
-| 每条 client link 的消息速率 | 200 条/秒 | 中继 |
-| 每个 IP 的新建连接 | 30 次/分钟；未就绪并发 8 | 中继 |
-| 每个 IP 的 agent 认证尝试 | 10 次/分钟 | 中继 |
+| 每台电脑的并发客户端连接 | 8 | 中继；超出回 `too_many_clients` |
+| 每台电脑每日流量 | 1024 MiB（双向合计） | 中继；AGENT_READY 告知；用尽时见 9.4「对客户端」第 7 条 |
+| 每台电脑的持续速率 / 突发 | 2 MiB/s / 8 MiB（双向合计） | 中继（令牌桶）；超限背压，不关闭 |
+| 每条 client link 的消息速率 | 200 条/秒（突发 200） | 中继（令牌桶）；超限背压，不关闭 |
+| 每个 IP 的新建 client link | 30 次/分钟；未就绪并发 8 | 中继；只对 client link 计；超出回 `rate_limited` |
+| 每个 IP 的 agent 认证尝试 | 10 次/分钟 | 中继；超出回 `rate_limited` |
+
+**每日流量的口径**：
+
+- 只计中继**转发**的 payload 字节，即 DATA / CLIENT_DATA 信封里 payload 的长度；不计信封头、PING / PONG、控制信封，也不计 TLS 与 WebSocket 开销。
+- 每条转发只计一次（从客户端收、发给 agent 的那一条不会在两端各计一次），两个方向合计。
+- 按 `agent_id` 记账，agent 重连、被顶替都不清零。
+- 「一天」按 UTC+8 切分（北京时间 0 点重置），偏移可配置。
+- 用尽后的行为见 9.4「对客户端」第 7 条：关闭该 agent 的客户端、拒绝新的，agent link 保留。
+
+**按 IP 的默认值要在部署时复核**：国内移动网络普遍使用运营商级 NAT，大量用户共用少数出口地址，「每 IP 新建 30 次/分钟、未就绪 8、agent 认证 10 次/分钟」在这种环境下可能偏紧。v1 不改默认值，但它们是部署时必须复核的配置项：上线前按真实流量评估是否调高；同时确认前置代理正确传递了来源地址，否则所有用户都会被算成代理自己的地址。
 
 ## 16. 已知局限
 
@@ -892,7 +940,7 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 - 前端代码开源（D6：协议文档与两端客户端实现在本仓库公开）。
 - 可复现构建并公布每个版本的产物哈希；提供一个可选的校验页/书签工具，让懂行的用户比对正在运行的脚本哈希。
 - 支持自建中继：用户可把电脑端指向自己的中继域名，网页也由自己下发。
-- 中继不得在网页外壳中引入任何第三方脚本；严格 CSP（`script-src 'self'`，禁止内联脚本和 `eval`）。
+- 中继不得在网页外壳中引入任何第三方脚本；严格 CSP（不允许 `'unsafe-inline'` 与 `'unsafe-eval'`），外壳的构建方式须与之配合，见 16.10。
 
 ### 16.2 同源隔离
 
@@ -925,6 +973,19 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 ### 16.9 配对确认依赖用户比对
 
 确认步骤的保护力取决于用户是否真的比对了校验码。界面应当：把校验码放大显示在确认按钮旁；同时有多个请求时逐个列出并要求选择其一；不提供「全部允许」；不在通知（如飞书卡片）里提供不看校验码就能点的「允许」按钮。用户不比对就确认，T10 的风险会回到「拿到二维码的人可能被放行」。设备显示名由设备自报，不能作为判断依据。
+
+### 16.10 网页外壳的构建与 CSP（要求已定，实现属于 M3-4 / M3-5）
+
+**现状**：本机看板页面 `assets/dashboard.html` 是单个自包含文件，脚本与样式全部内联。这对本机 `127.0.0.1` 上的看板没有问题，但与 16.1、16.2 要求的严格 CSP 不兼容：`script-src 'self'` 会拦下所有内联脚本，而放开 `'unsafe-inline'` 又会让任何注入的脚本照样执行（T15）。
+
+**要求**：由中继域名下发的网页外壳**必须**满足以下两种做法之一，并且两种做法都不得使用 `'unsafe-inline'`、`'unsafe-eval'`：
+
+1. **脚本外置**：把脚本（以及样式）构建成与页面同源的独立文件，CSP 用 `script-src 'self'`、`style-src 'self'`；页面里不留内联脚本、内联事件处理属性（`onclick=` 等）和 `javascript:` 链接。
+2. **基于哈希的 CSP**：保留内联，但 CSP 逐一列出每段内联脚本（与样式）的 `'sha256-…'` 哈希；哈希由构建过程生成，与公布的产物哈希一同发布（16.1 的可复现构建）。内联事件处理属性同样不允许（它们需要 `'unsafe-hashes'`，本规范不采用）。
+
+两种做法共同的要求：`default-src 'none'` 起步按需放开；`connect-src` 只到本源（`'self'` 与本源的 `wss://` 端点）；`frame-ancestors 'none'`；`object-src 'none'`、`base-uri 'none'`；不加载任何第三方源。静态外壳没有逐次生成 nonce 的服务端，所以不采用基于 nonce 的 CSP。
+
+具体选哪种、构建产物如何拆分、CSP 头由谁下发（中继前置的 Web 服务器），留给后续任务 M3-4 / M3-5 决定；本节只规定要求。本机看板继续使用单文件产物，不受本节约束。
 
 ## 17. 调研结论
 
@@ -981,6 +1042,7 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 - **agent 身份密钥的存放**：v1 存在数据目录里权限 0600 的 PKCS#8 文件中（实现已支持导入导出）；钥匙串留到以后（D6）。
 - **`/api/folders` 与全局设置接口的远程可达性**：由 `remote.allow_folder_browse`（默认开）与 `remote.allow_global_settings`（默认关）两个开关决定（11.5，D6）。
 - **网页外壳**：如实保留 16.1 的已知局限；外壳独占一个源（16.2）；哈希公布放到发布阶段。
+- **中继实现反馈（M3-2b）**：速率类超限改为背压；中继主动 PING；CONN_CLOSE 先投递后关闭、不回 CONN_CLOSED；`replaced` / 未就绪超限 / 畸形 AGENT_AUTH 的错误码；关闭码范围；额度口径；日志标签；按 IP 默认值待部署复核；外壳与 CSP 的要求（9.4、12、14、15、16.10）。
 
 ### 18.2 仍未决
 
@@ -991,6 +1053,8 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 5. **agent 长期不在线的设备记录是否自动过期**（例如 90 天未连接自动删除），以收敛 iOS 7 天清理产生的孤儿记录。
 6. **事件流在 `rekey` 时的衔接**：设备重连后需要重新拉一次列表（现有前端在 EventSource 重连后已会刷新，M3-4 需确认）。
 7. **将来的套件迁移与 `agent_id` 连续性**（第 13 节末）。
+8. **网页外壳的具体构建方式与 CSP 下发**（16.10）：脚本外置还是基于哈希，属于 M3-4 / M3-5。
+9. **按 IP 的默认限额是否需要为运营商级 NAT 调高**（15.3）：部署前按真实流量复核。
 
 ## 19. 实现说明
 
@@ -1000,8 +1064,11 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 |---|---|---|
 | 常量、错误码 | `constants.py`、`errors.py` | `constants.js`、`errors.js` |
 | 字节工具、base64url、名字规则 | `wire.py` | `bytes.js` |
-| 密码原语（延迟导入 `cryptography`） | `crypto.py`、`keys.py` | `crypto.js`（只用 `globalThis.crypto.subtle`） |
-| 标识、转录、密钥派生、版本 | `schedule.py` | `schedule.js` |
+| 延迟导入 `cryptography` | `backend.py` | — |
+| 公钥解析与 ECDSA 验签 | `sig.py`（`crypto.py` 重新导出） | `crypto.js` |
+| 密码原语 | `crypto.py`、`keys.py` | `crypto.js`（只用 `globalThis.crypto.subtle`） |
+| `agent_id` / `device_id` 派生 | `ids.py`（`schedule.py` 重新导出） | `schedule.js` |
+| 转录、密钥派生、版本 | `schedule.py` | `schedule.js` |
 | 配对 / 握手消息 | `messages.py`、`pairing.py`、`handshake.py` | `messages.js`、`pairing.js`、`handshake.js` |
 | 记录层与多路复用 | `session.py`、`mux.py` | `session.js`、`mux.js` |
 | 外层信封、中继挑战 | `envelope.py` | `envelope.js` |
@@ -1010,6 +1077,8 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 | 密钥存储接口 | — | `keystore.js`（内存实现、IndexedDB 实现） |
 
 两边都实现了配对与握手的双方角色（JS 的 agent 角色只用于测试向量和单元测试）。所有状态机都是「喂入字节、吐出字节与事件」，不碰网络、线程和时钟（时间作为参数传入）。`import tatai.remote` 不需要 `cryptography`；缺失时 `crypto_available()` 为假，需要密码学的调用抛出带中文说明的 `CryptoUnavailable`。
+
+**中继复用的子集**：中继服务端（独立的私有仓库）以逐字节的供应商副本复用 `envelope.py` 及其相对导入闭包，即 `__init__.py`、`backend.py`、`constants.py`、`errors.py`、`ids.py`、`sig.py`、`wire.py` 与 `envelope.py` 本身。这几个模块**不得**导入 `crypto.py`、`schedule.py` 或其他更大的模块，`__init__.py` 也不得在导入时加载 `crypto.py`，以免副本随之变大；`tests/test_relay_protocol.py` 检查这个闭包。`crypto.py` 重新导出 `available`、`require`、`P256_ORDER`、`parse_public_key`、`ecdsa_verify`，`schedule.py` 重新导出 `agent_id_for`、`device_id_for`，现有调用方不受影响。
 
 **应用层如何接入配对确认（5.8）：**
 
@@ -1036,5 +1105,5 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 
 运行方式一律走统一入口：`make test`，或 `make test-py T=tests.test_relay_protocol`、`make test-js T=tests/test_relay_protocol.mjs`。
 
-- `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、配对确认（确认、拒绝、超时、等待期间配对记录过期、并发尝试中确认其一、更换二维码与设备离开、确认时设备数已满、等待期间的异常消息、关闭确认选项、校验码派生、agent link 保活）、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路、缺依赖时可导入；并调用 Node 运行下面的 JS 测试。
-- `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量（含 PAIR_WAIT 与校验码）、JS 单元测试，以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对（两边校验码一致、等待期间发信封层保活、在电脑端确认）→ 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用 → 电脑端拒绝时手机得到经过认证的 `pairing_rejected`。
+- `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、配对确认（确认、拒绝、超时、等待期间配对记录过期、并发尝试中确认其一、更换二维码与设备离开、确认时设备数已满、等待期间的异常消息、关闭确认选项、校验码派生、agent link 保活）、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路（含设备主动关闭时不发 CONN_CLOSE、任何阶段都回中继的 PING）、缺依赖时可导入、中继复用的模块闭包；并调用 Node 运行下面的 JS 测试。
+- `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量（含 PAIR_WAIT 与校验码）、JS 单元测试（含 client link 上回中继的 PING、ERROR(`replaced`)），以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对（两边校验码一致、等待期间发信封层保活、在电脑端确认）→ 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用 → 电脑端拒绝时手机得到经过认证的 `pairing_rejected`。

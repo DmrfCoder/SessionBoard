@@ -460,7 +460,9 @@ class AgentConnector:
             elif isinstance(event, StreamCancelled):
                 self._events.append(RemoteStreamCancelled(conn.id, event.stream_id, event.code))
             elif isinstance(event, SessionClosed):
-                self._end(conn, event.code, by_peer=False)
+                # by_peer: the device sent an encrypted CLOSE and closes its own link, after which the relay
+                # reports CONN_CLOSED (ignored for a forgotten conn_id); no CONN_CLOSE is needed from us.
+                self._end(conn, event.code, by_peer=event.by_peer)
 
     # ----- pairing and devices --------------------------------------------------------------------------------
 
