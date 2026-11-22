@@ -1,9 +1,9 @@
 // A sent message's placeholder disappears once the board shows it, even if the list shrank meanwhile.
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const a=html.indexOf('  function landedCount('),b=html.indexOf('\n',a);
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const {legacy,page}=require('./harness/frontend.cjs');
+const html=page(),code=legacy('outbox.js'),a=code.indexOf('function landedCount(');
 assert.ok(a>=0,'landedCount exists');
-const scope={serverMessages:[]};vm.createContext(scope);vm.runInContext(html.slice(a,b),scope);
+const scope={serverMessages:[]};vm.createContext(scope);vm.runInContext(code,scope);
 const user=text=>({role:'user',text}),reply={role:'assistant',text:'好'};
 // At send time: 3 items, the last a next-step box that will merge into the final answer.
 scope.serverMessages=[user('之前的问题'),reply,{role:'assistant',text:''}];

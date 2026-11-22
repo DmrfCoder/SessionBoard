@@ -1,6 +1,7 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const code=html.slice(html.indexOf('  function createConversationScroller('),html.indexOf('  const conversationScroller='));
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const {legacy,page}=require('./harness/frontend.cjs');
+const html=page();
+const code=legacy('conversation-scroll.js');
 function fixture(){
   const frames=new Map();let seq=0,resize;
   const env={requestAnimationFrame:fn=>{frames.set(++seq,fn);return seq},cancelAnimationFrame:id=>frames.delete(id),

@@ -1,6 +1,6 @@
-const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const resize=html.slice(html.indexOf("  let promptMeasureSignature="),html.indexOf('  // Keyboard geometry'));
+const vm=require('node:vm'),assert=require('node:assert/strict');
+const {legacy}=require('./harness/frontend.cjs');
+const resize=legacy('prompt-size.js');
 let heightWrites=0;
 const input={value:'',clientWidth:350,scrollTop:0,scrollHeight:72,clientHeight:72,style:{}};
 Object.defineProperty(input.style,'height',{set:value=>heightWrites++});
@@ -12,7 +12,7 @@ assert.equal(heightWrites,2,'viewport scrolling without a change must not shrink
 input.value='new input';env.resizePrompt();assert.equal(heightWrites,4);
 input.clientWidth=290;env.resizePrompt();assert.equal(heightWrites,6);
 css.maxHeight='180';env.resizePrompt();assert.equal(heightWrites,8,'keyboard size changes must still remeasure');
-const pixels=html.slice(html.indexOf('  function updateViewportPixels('),html.indexOf('  function syncMobileViewport('));
+const pixels=legacy('viewport.js');
 vm.runInContext(pixels,env);
 let pixelWrites=0,value='';const root={style:{getPropertyValue:()=>value,setProperty:(key,v)=>{pixelWrites++;value=v}}};
 env.updateViewportPixels(root,'height',600);
@@ -35,7 +35,7 @@ console.log('Mobile viewport feedback-loop checks passed');
     $:()=>({classList:{toggle:()=>{},remove:()=>{}}}),
     matchMedia:()=>({matches:true}),resizePrompt:()=>{}};
   vm.createContext(scope);
-  vm.runInContext(html.slice(html.indexOf('  function mobileViewportGeometry('),html.indexOf('  function schedulePromptResize(')),scope);
+  vm.runInContext(legacy('viewport-state.js','viewport.js'),scope);
   for(let i=0;i<100;i++){viewport.height=i%2?700:650;viewport.offsetTop=i%2?40:0;scope.syncMobileViewport()}
   assert.equal(writes,0,'reading mode must leave viewport sizing to CSS even for large host changes');
   focused=true;viewport.height=380;scope.syncMobileViewport();

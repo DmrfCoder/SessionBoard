@@ -1,24 +1,11 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {legacy, page} = require('./harness/frontend.cjs');
 
-const html = fs.readFileSync(process.env.DASHBOARD_HTML || 'assets/dashboard.html', 'utf8');
-function section(start, end) {
-  const a = html.indexOf(start), b = html.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `Missing slice: ${start} -> ${end}`);
-  return html.slice(a, b);
-}
+const html = page();
 
-const code = [
-  section('  async function fetchBoardJson(', '  const $=id=>'),
-  section('  const CLAUDE_MODELS=', '  $(\'model-select\').addEventListener('),
-  section('  function providerName(', '  // Running:'),
-  section('  function claudeSettings(', '  function applyCachedConversation('),
-  section('  async function readJson(', '  function newDraftId('),
-  section('  let approvalAttempt=null;', '  async function decide('),
-  section('  function renderDraft(', '  async function draftTarget('),
-].join('\n');
+const code = legacy('api.js', 'settings.js', 'hosts.js', 'composer.js', 'approval.js', 'draft-composer.js');
 
 function node(tag) {
   return {

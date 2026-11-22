@@ -1,28 +1,11 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {legacy} = require('./harness/frontend.cjs');
 
-const html = fs.readFileSync(process.env.DASHBOARD_HTML || 'assets/dashboard.html', 'utf8');
-
-function section(start, end) {
-  const a = html.indexOf(start);
-  const b = html.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `Missing slice: ${start} -> ${end}`);
-  return html.slice(a, b);
-}
-
-const navSlices = [
-  section('  const boardPath=', '  const originalFetch='),
-  section('  function pathSelection(', '  function empty('),
-  section('  function closeSettings(', '  document.addEventListener(\'keydown\''),
-  section('  // Running:', '  function showTask('),
-  section('  function select(', '  function setQuote('),
-  section('  function copyButton(', '  // How many server messages'),
-  section('  function optimisticItems(', '  function renderConversation('),
-  section('  async function readJson(', '  function openNewTask('),
-  section('  function openLightbox(', '  $(\'approve\').addEventListener('),
-].join('\n');
+const navSlices = legacy('board-path.js', 'api.js', 'task-row.js', 'task-list.js', 'task-list-bindings.js', 'messages.js',
+  'markdown.js', 'outbox.js', 'draft.js', 'draft-composer.js', 'overlays.js', 'overlay-bindings.js', 'navigation.js',
+  'new-task-modal-bindings.js');
 
 const TASK_A = '11111111-1111-4111-8111-111111111111';
 const TASK_B = '22222222-2222-4222-8222-222222222222';
@@ -478,7 +461,7 @@ function createHarness({
 
   vm.createContext(scope);
   vm.runInContext(navSlices, scope);
-  // Wire the #mobile-back, popstate, and initial boot exactly as dashboard.html line 984 does.
+  // Wire the #mobile-back, popstate, and initial boot exactly as web/src/legacy/boot.js does.
   vm.runInContext(`
     $('mobile-back').addEventListener('click', navigateBackToList);
     addEventListener('popstate', handlePopState);

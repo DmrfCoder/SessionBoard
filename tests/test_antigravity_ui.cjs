@@ -1,26 +1,11 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {legacy, page} = require('./harness/frontend.cjs');
 
-const html = fs.readFileSync(process.env.DASHBOARD_HTML || 'assets/dashboard.html', 'utf8');
-function section(start, end) {
-  const a = html.indexOf(start), b = html.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `Missing slice: ${start} -> ${end}`);
-  return html.slice(a, b);
-}
+const html = page();
 
-const code = [
-  section('  async function fetchBoardJson(', '  const $=id=>'),
-  section('  const CLAUDE_MODELS=', '  $(\'model-select\').addEventListener('),
-  section('  function providerName(', '  // Running:'),
-  section('  function claudeSettings(', '  function applyCachedConversation('),
-  section('  function optimisticItems(', '  function renderConversation('),
-  section('  async function refreshFollowup(', '  function refresh(){'),
-  section('  async function sendFollowup(', '  function newRequestId('),
-  section('  async function readJson(', '  function newDraftId('),
-  section('  let approvalAttempt=null;', '  async function decide('),
-].join('\n');
+const code = legacy('api.js', 'settings.js', 'hosts.js', 'composer.js', 'outbox.js', 'followups.js', 'approval.js');
 
 function node(tag) {
   return {
@@ -133,11 +118,7 @@ test('Antigravity model formatting, CLI badge rendering, file URI helper, and mu
     assistantLabel: (label) => { label.textContent = '最终回复'; },
     renderMarkdown: (el, src) => { el.textContent = src; },
   });
-  vm.runInContext([
-    section('  // Running:', '  const listModeKey='),
-    section('  function formatFileUri(', '  function renderMarkdown('),
-    section('  function copyButton(', '  // How many server messages'),
-  ].join('\n'), f.scope);
+  vm.runInContext(legacy('task-row.js', 'messages.js'), f.scope);
   assert.equal(f.scope.taskStatusLabel({status: 'completed', standby_until: Date.now() / 1000 + 300}), '已完成');
   assert.equal(f.scope.taskStatusLabel({status: 'running', awaiting: 'question'}), '待回答');
   assert.equal(f.scope.formatFileUri('file:///Users/demo/proj/server.py#L12-L34'), '/Users/demo/proj/server.py:12-34');
@@ -174,7 +155,7 @@ test('Antigravity model formatting, CLI badge rendering, file URI helper, and mu
     },
   };
   vm.createContext(qScope);
-  vm.runInContext(section('  function renderQuestions(', '  async function refreshQuestions('), qScope);
+  vm.runInContext(legacy('questions.js'), qScope);
   qScope.renderQuestions();
   const field = forms.children[0].children[0];
   const cb1 = field.children[1].children[0], cb2 = field.children[2].children[0], custom = field.children[3];
@@ -255,10 +236,7 @@ test('New task modal and header card include Antigravity host icon and remaining
     fetch: async () => ({ok: true, text: async () => JSON.stringify(reply)}),
   };
   vm.createContext(qScope);
-  vm.runInContext([
-    section('  function quotaWindowName(', '  async function loadModels('),
-    section('  async function readJson(', '  function newDraftId('),
-  ].join('\n'), qScope);
+  vm.runInContext(legacy('usage.js', 'api.js'), qScope);
   await qScope.loadAntigravityUsage();
   assert.match(container.children[0].textContent, /终端运行 agy 登录后显示/);
   assert.equal(container.children[1].textContent, '点此同步');

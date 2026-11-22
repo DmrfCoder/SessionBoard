@@ -1,9 +1,9 @@
 // A plain-text refusal (gateway 403, dropped tunnel 502) reads as a Chinese reason, not Safari's JSON parse error.
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const a=html.indexOf('  async function readJson('),b=html.indexOf('\n',html.indexOf('  function responseProblem('));
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const {legacy,page}=require('./harness/frontend.cjs');
+const html=page(),code=legacy('api.js'),a=code.indexOf('async function readJson('),b=code.indexOf('function responseProblem(');
 assert.ok(a>=0&&b>a,'helpers exist');
-const scope={JSON};vm.createContext(scope);vm.runInContext(html.slice(a,b),scope);
+const scope={JSON};vm.createContext(scope);vm.runInContext(code,scope);
 const reply=(status,text)=>({status,ok:status>=200&&status<300,text:async()=>text});
 (async()=>{
   assert.deepEqual(await scope.readJson(reply(200,'{"ok":true}')),{ok:true});

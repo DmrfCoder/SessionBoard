@@ -1,14 +1,9 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {legacy, page} = require('./harness/frontend.cjs');
 
-const html = fs.readFileSync(process.env.DASHBOARD_HTML || 'assets/dashboard.html', 'utf8');
-function section(start, end) {
-  const a = html.indexOf(start), b = html.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `Missing slice: ${start} -> ${end}`);
-  return html.slice(a, b);
-}
+const html = page();
 
 function makeElement(tag) {
   const el = {
@@ -97,11 +92,7 @@ function createScope(provider = 'claude') {
     setTimeout, clearTimeout,
   };
   vm.createContext(scope);
-  vm.runInContext([
-    section('  function copyButton(', '  // How many server messages'),
-    section('  function optimisticItems(', '  function updateClaudeDelivery('),
-    section('  function optimisticNode(', '  async function markRead('),
-  ].join('\n'), scope);
+  vm.runInContext(legacy('messages.js', 'outbox.js', 'conversation.js'), scope);
   return scope;
 }
 

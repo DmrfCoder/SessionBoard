@@ -1,8 +1,7 @@
 // Keeping the open conversation and its questions in step with the board.
 
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
-function refreshMessages(){
-  if(messagesBusy){messagesAgain=true;return messagesBusy}
+function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
   messagesBusy=(async()=>{
     try{
       do{messagesAgain=false;await loadMessages()}while(messagesAgain&&selected)
@@ -20,8 +19,7 @@ async function loadMessages(){
   messagesAbort=controller;
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(have?'?since='+have:''),{signal:controller.signal});
-    if(selected!==id||generation!==selectionGeneration)return;
-    const merged=mergeMessages(serverMessages,data);
+    if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}

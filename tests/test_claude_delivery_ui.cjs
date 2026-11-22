@@ -1,26 +1,9 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {legacy} = require('./harness/frontend.cjs');
 
-const html = fs.readFileSync(process.env.DASHBOARD_HTML || 'assets/dashboard.html', 'utf8');
-function section(start, end) {
-  const a = html.indexOf(start), b = html.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `Missing slice: ${start} -> ${end}`);
-  return html.slice(a, b);
-}
-
-const code = [
-  section('  async function fetchBoardJson(', '  const $=id=>'),
-  section('  const CLAUDE_MODELS=', '  $(\'model-select\').addEventListener('),
-  section('  function providerName(', '  // Running:'),
-  section('  function claudeSettings(', '  function applyCachedConversation('),
-  section('  function optimisticItems(', '  function renderConversation('),
-  section('  async function refreshFollowup(', '  function refresh(){'),
-  section('  async function sendFollowup(', '  function newRequestId('),
-  section('  async function readJson(', '  function newDraftId('),
-  section('  let approvalAttempt=null;', '  async function decide('),
-].join('\n');
+const code = legacy('api.js', 'settings.js', 'hosts.js', 'composer.js', 'outbox.js', 'followups.js', 'approval.js');
 
 function node(tag) {
   return {
@@ -104,10 +87,7 @@ function fixture(provider = 'claude', taskValues = {}) {
 test('the sidebar and details show pending approval until the session resumes', () => {
   const f = fixture('claude', {status: 'running', needs_approval: true, updated_at: 1});
   Object.assign(f.scope, {boardPath: path => path, dateTime: new Intl.DateTimeFormat(), usageText: () => '', renderComposer() {}});
-  vm.runInContext([
-    section('  // Running:', '  const listModeKey='),
-    section('  function showTask(', '  function claudeSettings('),
-  ].join('\n'), f.scope);
+  vm.runInContext(legacy('task-row.js', 'task-view.js'), f.scope);
   const state = () => {
     f.scope.showTask();
     return [f.scope.taskRow(f.task).children[1].children[1].textContent, f.controls.get('detail-status').textContent];
@@ -303,7 +283,7 @@ test('a new Claude question group starts with empty answers even when it reuses 
       return {ok: true, text: async () => '{"ok":true,"notice":"收到"}'};
     },
   });
-  vm.runInContext(section('  function renderQuestions(', '  async function refreshQuestions('), scope);
+  vm.runInContext(legacy('questions.js'), scope);
   const show = (id, first, second) => {
     scope.questionGroups = [{kind: 'claude', id, turn_id: id, questions: [
       {id: 'q0', question: first, options: [{label: '是'}]},
