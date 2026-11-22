@@ -174,6 +174,26 @@ class OtherChangesAreCaughtTest(unittest.TestCase):
         report = analyse({'scripts/server.py': old}, new_tree(**{'tatai/core/uploads.py': new}))
         self.assertEqual(item(report, 'server:prune')['status'], 'other')
 
+    def test_a_rename_target_shadowed_by_a_local(self):
+        # `paths` is a parameter here, so `paths.UPLOADS_DIR` would read the argument, not the module.
+        old = OLD_SERVER.replace('def prune(now=None):', 'def prune(now=None, paths=()):')
+        new = NEW_UPLOADS.replace('def prune(now=None):', 'def prune(now=None, paths=()):')
+        report = analyse({'scripts/server.py': old}, new_tree(**{'tatai/core/uploads.py': new}))
+        entry = item(report, 'server:prune')
+        self.assertEqual(entry['status'], 'other')
+        self.assertTrue(any('paths 在这里是局部变量' in problem for problem in entry['problems']), entry['problems'])
+
+    def test_a_scoped_rule_for_a_module_that_imports_differently(self):
+        old = OLD_SERVER.replace('def prune(now=None):', 'def prune(now=None, paths=()):')
+        new = (NEW_UPLOADS.replace('def prune(now=None):', 'def prune(now=None, paths=()):')
+               .replace('from tatai import paths', 'import tatai.paths')
+               .replace('in paths.UPLOADS_DIR', 'in tatai.paths.UPLOADS_DIR'))
+        mapping = dict(MAPPING, rules=MAPPING['rules'] + [
+            {'from': 'UPLOADS_DIR', 'to': 'tatai.paths.UPLOADS_DIR', 'where': ['tatai.core.uploads']}])
+        report = analyse({'scripts/server.py': old}, new_tree(**{'tatai/core/uploads.py': new}), mapping)
+        self.assertEqual(item(report, 'server:prune')['status'], 'renamed')
+        self.assertEqual(report['issues'], [])
+
     def test_a_literal_rule_needs_the_same_value(self):
         report = analyse({'scripts/server.py': OLD_SERVER},
                          new_tree(**{'tatai/identity.py': "ENV_DATA_DIR = 'BOARD_DATA'\n"}))
@@ -209,6 +229,12 @@ class OtherChangesAreCaughtTest(unittest.TestCase):
                                   return None
                               ''')})
         self.assertEqual(report['copies'], [{'new': 'tatai.copied:handler', 'same_as': ['server:handler']}])
+        self.assertIn('复制而不是搬迁：tatai.copied:handler', report['issues'])
+        unrelated = {'explained': [{'statement': 'server', 'contains': 'x', 'reason': 'a statement, not the copy'}]}
+        report = analyse({'scripts/server.py': OLD_SERVER},
+                         {'scripts/server.py': OLD_SERVER, 'tatai/__init__.py': '',
+                          'tatai/copied.py': 'def handler(path):\n    if path == \'/\':\n        return prune()\n    return None\n'},
+                         unrelated)
         self.assertIn('复制而不是搬迁：tatai.copied:handler', report['issues'])
 
 

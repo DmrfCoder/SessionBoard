@@ -368,6 +368,26 @@ def free_globals(node):
     return names
 
 
+def bound_names(node):
+    """Names bound inside any function, lambda, comprehension or class scope of a definition.
+
+    A rename target such as `paths.DATA_DIR` is wrong there when `paths` is one of
+    them: the local (a parameter `paths`, say) shadows the module.
+    """
+    if isinstance(node, list):
+        node = _fragment_function(node)
+    table = symtable.symtable(ast.unparse(node), '<verify_move>', 'exec')
+    names = set()
+    pending = list(table.get_children())
+    while pending:
+        child = pending.pop()
+        pending.extend(child.get_children())
+        for symbol in child.get_symbols():
+            if (symbol.is_local() or symbol.is_parameter()) and not symbol.is_global():
+                names.add(symbol.get_name())
+    return names
+
+
 def function_locals(node):
     table = symtable.symtable(ast.unparse(node), '<verify_move>', 'exec').get_children()[0]
     return {symbol.get_name() for symbol in table.get_symbols() if symbol.is_local() or symbol.is_parameter()}
@@ -380,26 +400,35 @@ class Mapping:
 
     def __init__(self, data=None):
         data = data or {}
-        self.names = {}
+        self.names = {}  # 'X' or 'a.b' -> [(target node, target text, where)], scoped rules first
         self.literals = []
         self.labels = []
         for rule in data.get('rules', []):
             target = ast.parse(rule['to'], mode='eval').body
+            where = set(rule['where']) if rule.get('where') else None
             if 'literal' in rule:
-                where = set(rule['where']) if rule.get('where') else None
                 self.literals.append((rule['literal'], target, where, rule['to']))
                 self.labels.append(f"{rule['literal']!r} → {rule['to']}")
             else:
-                self.names[rule['from']] = (target, rule['to'])
+                self.names.setdefault(rule['from'], []).append((target, rule['to'], where))
+                self.names[rule['from']].sort(key=lambda item: item[2] is None)
                 self.labels.append(f"{rule['from']} → {rule['to']}")
         self.moves = dict(data.get('moves', {}))
         self.module_moves = dict(data.get('module_moves', {}))
         self.fragments = list(data.get('fragments', []))
         self.explained = list(data.get('explained', []))
 
+    def name_rule(self, name, location):
+        """The rule for `name` at a new location ('module:qualname'): a scoped one first."""
+        module = location.split(':', 1)[0]
+        for target, text, where in self.names.get(name, ()):
+            if where is None or location in where or module in where:
+                return target, text
+        return None
+
     def explanation(self, kind, **fields):
         for entry in self.explained:
-            if kind == 'def' and entry.get('def') in (fields.get('old'), fields.get('new')):
+            if kind == 'def' and entry.get('def') and entry['def'] in (fields.get('old'), fields.get('new')):
                 return entry['reason']
             if (kind == 'statement' and entry.get('statement') == fields['module']
                     and entry.get('contains', '') in fields['text']):
@@ -440,26 +469,31 @@ class Context:
 class _Rewriter(ast.NodeTransformer):
     """Apply the mapping to an old AST, only where the rename keeps the same referent."""
 
-    def __init__(self, ctx, old_module, new_module, location, globals_old):
+    def __init__(self, ctx, old_module, new_module, location, globals_old, shadowed=()):
         self.ctx = ctx
         self.old_module = old_module
         self.new_module = new_module
         self.location = location
         self.globals_old = globals_old
+        self.shadowed = set(shadowed)  # names bound locally in the new code
         self.applied = Counter()
         self.rejected = Counter()
         self.introduced = set()
 
     def _replace(self, node, target, label):
+        root = _dotted(_unwrap(target)[0])[0]
+        if root in self.shadowed:
+            self.rejected[f'{label}（{root} 在这里是局部变量）'] += 1
+            return node
         if self.ctx.same_reference(self.old_module, node, self.new_module, target):
             self.applied[label] += 1
-            self.introduced.add(_dotted(target)[0])
+            self.introduced.add(root)
             return ast.copy_location(copy.deepcopy(target), node)
         self.rejected[label] += 1
         return node
 
     def visit_Name(self, node):
-        rule = self.ctx.mapping.names.get(node.id)
+        rule = self.ctx.mapping.name_rule(node.id, self.location)
         if rule and isinstance(node.ctx, ast.Load) and node.id in self.globals_old:
             return self._replace(node, rule[0], f'{node.id} → {rule[1]}')
         return node
@@ -467,20 +501,22 @@ class _Rewriter(ast.NodeTransformer):
     def visit_Attribute(self, node):
         parts = _dotted(node)
         if parts and isinstance(node.ctx, ast.Load) and parts[0] in self.globals_old:
-            rule = self.ctx.mapping.names.get('.'.join(parts))
+            rule = self.ctx.mapping.name_rule('.'.join(parts), self.location)
             if rule:
                 return self._replace(node, rule[0], f"{'.'.join(parts)} → {rule[1]}")
         return self.generic_visit(node)
 
     def visit_Constant(self, node):
+        module = self.location.split(':', 1)[0]
         for value, target, where, label in self.ctx.mapping.literals:
             if type(node.value) is not type(value) or node.value != value:
                 continue
-            if where is not None and self.location not in where:
+            if where is not None and self.location not in where and module not in where:
                 continue
-            if self._literal_holds(value, target):
+            root = _dotted(_unwrap(target)[0])[0]
+            if root not in self.shadowed and self._literal_holds(value, target):
                 self.applied[f'{value!r} → {label}'] += 1
-                self.introduced.add(_dotted(_unwrap(target)[0])[0])
+                self.introduced.add(root)
                 return ast.copy_location(copy.deepcopy(target), node)
             self.rejected[f'{value!r} → {label}'] += 1
         return node
@@ -558,7 +594,8 @@ def compare(ctx, old_def, new_def):
     raw_equal = _dump(old_def.compare) == _dump(new_def.compare)
     mapped, applied, rejected, introduced = old_def.compare, Counter(), Counter(), set()
     if not raw_equal:
-        rewriter = _Rewriter(ctx, old_def.module, new_def.module, location, free_globals(old_def.compare))
+        rewriter = _Rewriter(ctx, old_def.module, new_def.module, location, free_globals(old_def.compare),
+                             bound_names(new_def.compare))
         mapped = rewriter.visit(copy.deepcopy(old_def.compare))
         applied, rejected, introduced = rewriter.applied, rewriter.rejected, rewriter.introduced
     equal = raw_equal or _dump(mapped) == _dump(new_def.compare)
@@ -571,7 +608,7 @@ def compare(ctx, old_def, new_def):
     else:
         result['status'] = 'other'
         if rejected:
-            problems.extend(f'映射规则在此处不成立（指向不同的定义）：{label}' for label in sorted(rejected))
+            problems.extend(f'映射规则在此处不成立：{label}' for label in sorted(rejected))
         if not equal:
             result['diff'] = _diff(mapped, new_def.compare, f'{old_def.key}（旧，已套用映射）', f'{new_def.key}（新）')
     old_comments, new_comments = old_def.comments(), new_def.comments()
@@ -606,7 +643,8 @@ def compare_fragment(ctx, old_def, test, new_def):
             and isinstance(new_body[0].value.value, str) and _dump(new_body[0]) != _dump(old_body[0])):
         new_body = new_body[1:]  # the extracted function may add a docstring
     old_locals = function_locals(old_def.node)
-    rewriter = _Rewriter(ctx, old_def.module, new_def.module, new_def.key, free_globals(old_body) - old_locals)
+    rewriter = _Rewriter(ctx, old_def.module, new_def.module, new_def.key, free_globals(old_body) - old_locals,
+                         bound_names(new_def.node))
     mapped = rewriter.visit(copy.deepcopy(_fragment_function(old_body))).body
     equal = _dump(mapped) == _dump(new_body)
     problems = check_names(ctx, old_def.module, new_def.module, old_body, mapped, new_def.node,
@@ -721,7 +759,7 @@ def analyse(old, new, mapping):
         mapped = []
         for stmt in old_statements:
             if after is not None:
-                rewriter = _Rewriter(ctx, before, after, f'{name}:<module>', free_globals(stmt))
+                rewriter = _Rewriter(ctx, before, after, f'{name}:<module>', free_globals(stmt), bound_names(stmt))
                 stmt = rewriter.visit(copy.deepcopy(stmt))
                 ctx.rule_uses.update(rewriter.applied)
             mapped.append(stmt)
@@ -767,7 +805,11 @@ def _explain(report, mapping):
     for item in report['ambiguous']:
         issues.append(f"无法确定去向：{item['old']}")
     for item in report['copies']:
-        issues.append(f"复制而不是搬迁：{item['new']}")
+        reason = mapping.explanation('def', new=item['new'])
+        if reason:
+            item['explained'] = reason
+        else:
+            issues.append(f"复制而不是搬迁：{item['new']}")
     for item in report['statements']:
         reason = mapping.explanation('statement', module=item['module'], text=item['text'])
         if reason:
@@ -863,7 +905,8 @@ def render(report, verbose=True):
         add('')
         add('与旧版本某个定义完全相同的新增定义（复制）')
         for item in report['copies']:
-            add(f"  {item['new']} ＝ {'、'.join(item['same_as'])}")
+            note = f"    说明：{item['explained']}" if item.get('explained') else ''
+            add(f"  {item['new']} ＝ {'、'.join(item['same_as'])}{note}")
     if report['statements']:
         add('')
         add('顶层语句（非定义、非 import）')
