@@ -933,6 +933,45 @@ class RelayLinkTest(unittest.TestCase):
         self.assertIsNone(relay.connector.device_of(conn_id))
         self.assertEqual(relay.connector.receive(envelope.encode_data(conn_id, b'\x01\x20'), T0), [])
 
+    def test_device_initiated_close_is_by_peer_and_sends_no_conn_close(self):
+        """The device's encrypted CLOSE ends the connection; the device closes its own link, so the agent sends
+        no CONN_CLOSE, and the relay's CONN_CLOSED that follows is ignored."""
+        relay = FakeRelay(make_connector())
+        device, agent_public, _ = pair(relay)
+        conn_id, session = connect(relay, device, agent_public)
+        session.close(ErrorCode.SHUTDOWN)
+        events = pump(relay, conn_id, session)
+        self.assertEqual([(type(e), e.code, e.by_peer) for e in events],
+                         [(ConnectionEnded, ErrorCode.SHUTDOWN, True)])
+        self.assertEqual(relay.drain(), ({}, []))
+        self.assertIsNone(relay.connector.device_of(conn_id))
+        self.assertEqual(relay.connector.receive(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id,
+                                                                      ErrorCode.SHUTDOWN), T0), [])
+        # A session the agent itself ends (here: the device stopped talking) still tells the relay.
+        conn_id, session = connect(relay, device, agent_public)
+        relay.drain()
+        events = [e for e in relay.connector.tick(T0 + 61) if e.conn_id == conn_id]
+        self.assertEqual([(type(e), e.code, e.by_peer) for e in events], [(ConnectionEnded, ErrorCode.TIMEOUT, False)])
+        data, control = relay.drain()
+        self.assertEqual([(m.type, m.code) for m in control if m.conn_id == conn_id],
+                         [(EnvelopeType.CONN_CLOSE, ErrorCode.TIMEOUT)])
+        self.assertEqual([(type(e), e.code) for e in session.receive(data[conn_id][-1], T0 + 61)],
+                         [(SessionClosed, ErrorCode.TIMEOUT)])
+
+    def test_relay_pings_are_answered_in_every_phase(self):
+        """The relay pings a quiet link (spec 9.4); the agent answers PONG whatever its connections are doing."""
+        relay = FakeRelay(make_connector())
+        connector = relay.connector
+        offer = connector.create_pairing(T0)
+        _, _, conn_id, events, _, _ = start_pairing(relay, parse_pairing_link(offer.url(ORIGIN)))
+        requested(events)
+        for n in range(3):
+            payload = struct.pack('>Q', n)
+            self.assertEqual(connector.receive(envelope.encode_ping(EnvelopeType.PING, payload), T0 + 30 * n), [])
+            self.assertEqual(connector.data_to_send(), [envelope.encode_ping(EnvelopeType.PONG, payload)])
+        self.assertEqual(len(connector.pending_pairings()), 1)   # still awaiting the user
+        self.assertEqual(connector.receive(envelope.encode_ping(EnvelopeType.PONG, b'\x00' * 8), T0), [])
+
     def test_connector_forwards_requests_with_the_device_identity(self):
         relay = FakeRelay(make_connector())
         device, agent_public, _ = pair(relay)
@@ -962,6 +1001,45 @@ class DependencyTest(unittest.TestCase):
         output = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
         self.assertEqual(output.returncode, 0, output.stderr)
         self.assertEqual(output.stdout.strip(), 'unavailable True')
+
+    def test_envelope_needs_only_the_small_modules(self):
+        """The relay vendors envelope.py and its relative-import closure; keep that closure small (no crypto, no
+        schedule), and keep the package import from loading crypto.py."""
+        import ast
+
+        def imports(name):
+            tree = ast.parse((ROOT / 'tatai' / 'remote' / name).read_text(encoding='utf-8'))
+            found = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    found.update([node.module.split('.')[0] + '.py'] if node.module
+                                 else [alias.name + '.py' for alias in node.names])
+            return found
+
+        seen, pending = set(), ['__init__.py', 'envelope.py']
+        while pending:
+            name = pending.pop()
+            if name not in seen:
+                seen.add(name)
+                pending.extend(imports(name) - seen)
+        self.assertEqual(sorted(seen), ['__init__.py', 'backend.py', 'constants.py', 'envelope.py', 'errors.py',
+                                        'ids.py', 'sig.py', 'wire.py'])
+        code = ('import sys; sys.path.insert(0, %r)\n'
+                'import tatai.remote, tatai.remote.envelope\n'
+                'print(sorted(m for m in sys.modules if m.startswith("tatai.remote.")))\n') % str(ROOT)
+        output = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(output.returncode, 0, output.stderr)
+        self.assertEqual(output.stdout.strip(), str(['tatai.remote.%s' % n for n in
+                                                     ('backend', 'constants', 'envelope', 'errors', 'ids', 'sig',
+                                                      'wire')]))
+        # Existing callers keep their names: crypto and schedule re-export what moved.
+        from tatai.remote import backend, ids, schedule, sig
+        self.assertIs(crypto.parse_public_key, sig.parse_public_key)
+        self.assertIs(crypto.ecdsa_verify, sig.ecdsa_verify)
+        self.assertEqual(crypto.P256_ORDER, sig.P256_ORDER)
+        self.assertIs(crypto.available, backend.available)
+        self.assertIs(schedule.agent_id_for, ids.agent_id_for)
+        self.assertIs(schedule.device_id_for, ids.device_id_for)
 
 
 NODE = shutil.which('node')

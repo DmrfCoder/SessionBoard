@@ -1,15 +1,16 @@
-"""The relay-visible outer envelope (section 10 of the specification) and the agent's signed relay challenge.
+"""The relay-visible outer envelope (section 9 of the specification) and the agent's signed relay challenge.
 
-The relay parses only these messages. Inner payloads are opaque bytes to it.
+The relay parses only these messages. Inner payloads are opaque bytes to it. The relay vendors this module
+together with its import closure, so it imports only small modules (ids, sig, wire), never crypto or schedule.
 """
 
 import re
 
-from . import crypto
 from .constants import (ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_ENVELOPE_SIZE, NONCE_SIZE, PING_SIZE,
                         PUBLIC_KEY_SIZE, RELAY_AUTH_LABEL, SIGNATURE_SIZE)
 from .errors import RelayProtocolError
-from .schedule import agent_id_for
+from .ids import agent_id_for
+from .sig import ecdsa_verify
 from .wire import Reader, u8, u16, u32
 
 _HOST = re.compile(r'[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?')
@@ -139,7 +140,7 @@ def verify_relay_auth(relay_host, nonce, agent_public, signature):
     """Relay side: return the authenticated agent_id or raise AGENT_AUTH_FAILED. No registry is consulted."""
     try:
         agent_id = agent_id_for(agent_public)
-        valid = crypto.ecdsa_verify(agent_public, signature, relay_auth_message(relay_host, nonce, agent_id))
+        valid = ecdsa_verify(agent_public, signature, relay_auth_message(relay_host, nonce, agent_id))
     except RelayProtocolError:
         valid = False
     if not valid:

@@ -1,54 +1,23 @@
 """Cryptographic primitives for relay protocol v1 (suite: P-256, ECDSA-SHA256, HKDF-SHA256, AES-256-GCM).
 
-``cryptography`` is imported lazily on first use, so importing this module never fails.
+``cryptography`` is imported lazily on first use (backend.py), so importing this module never fails.
 SHA-256, HMAC and constant-time comparison come from the standard library.
 """
 
 import hashlib
 import hmac
 import os
-from types import SimpleNamespace
 
-from .constants import ErrorCode, PUBLIC_KEY_SIZE, SIGNATURE_SIZE
-from .errors import CryptoUnavailable, RelayProtocolError
+from .backend import available, lib as _lib, require
+from .errors import RelayProtocolError
+from .sig import P256_ORDER, ecdsa_verify, parse_public_key
 
-# Order of the P-256 group (FIPS 186-4, D.1.2.3).
-P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
-
-_LIB = None
-
-
-def _lib():
-    global _LIB
-    if _LIB is None:
-        try:
-            from cryptography.exceptions import InvalidSignature, InvalidTag
-            from cryptography.hazmat.primitives import hashes, serialization
-            from cryptography.hazmat.primitives.asymmetric import ec
-            from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
-            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-        except ImportError:
-            raise CryptoUnavailable() from None
-        _LIB = SimpleNamespace(
-            InvalidSignature=InvalidSignature, InvalidTag=InvalidTag, hashes=hashes,
-            serialization=serialization, ec=ec, decode_dss_signature=decode_dss_signature,
-            encode_dss_signature=encode_dss_signature, AESGCM=AESGCM, HKDF=HKDF)
-    return _LIB
-
-
-def available():
-    """True when the optional dependency is installed and relay features can be offered."""
-    try:
-        _lib()
-    except CryptoUnavailable:
-        return False
-    return True
-
-
-def require():
-    """Raise CryptoUnavailable with a user-facing explanation when the dependency is missing."""
-    _lib()
+# available(), require(), P256_ORDER, parse_public_key() and ecdsa_verify() live in backend.py and sig.py (which the
+# relay vendors without this module) and are re-exported here, so existing callers keep using crypto.*.
+__all__ = ['P256_ORDER', 'aes_gcm_open', 'aes_gcm_seal', 'available', 'ct_equal', 'ecdh', 'ecdsa_sign',
+           'ecdsa_verify', 'generate_private_key', 'hkdf_sha256', 'hmac_sha256', 'parse_public_key',
+           'private_key_from_pkcs8_pem', 'private_key_from_scalar', 'private_key_scalar', 'private_key_to_pkcs8_pem',
+           'public_key_bytes', 'random_bytes', 'require', 'sha256']
 
 
 def sha256(data):
@@ -107,18 +76,6 @@ def public_key_bytes(public_key):
     return public_key.public_bytes(lib.serialization.Encoding.X962, lib.serialization.PublicFormat.UncompressedPoint)
 
 
-def parse_public_key(raw):
-    """Load a peer public key. Only 65-byte uncompressed points are accepted; OpenSSL rejects points off the curve."""
-    raw = bytes(raw)
-    if len(raw) != PUBLIC_KEY_SIZE or raw[0] != 0x04:
-        raise RelayProtocolError(ErrorCode.BAD_KEY, 'public key must be an uncompressed P-256 point')
-    lib = _lib()
-    try:
-        return lib.ec.EllipticCurvePublicKey.from_encoded_point(lib.ec.SECP256R1(), raw)
-    except ValueError:
-        raise RelayProtocolError(ErrorCode.BAD_KEY, 'public key is not a valid P-256 point') from None
-
-
 def ecdh(private_key, peer_public_raw):
     """Return the 32-byte x-coordinate of the shared point (identical to WebCrypto deriveBits(ECDH, 256))."""
     lib = _lib()
@@ -134,24 +91,6 @@ def ecdsa_sign(private_key, message, deterministic=False):
         algorithm = lib.ec.ECDSA(lib.hashes.SHA256())
     r, s = lib.decode_dss_signature(private_key.sign(bytes(message), algorithm))
     return r.to_bytes(32, 'big') + s.to_bytes(32, 'big')
-
-
-def ecdsa_verify(public_raw, signature, message):
-    """Verify a raw r || s signature. Returns False (never raises) on any malformed or invalid input except bad keys."""
-    lib = _lib()
-    public_key = parse_public_key(public_raw)
-    signature = bytes(signature)
-    if len(signature) != SIGNATURE_SIZE:
-        return False
-    r = int.from_bytes(signature[:32], 'big')
-    s = int.from_bytes(signature[32:], 'big')
-    if not (0 < r < P256_ORDER and 0 < s < P256_ORDER):
-        return False
-    try:
-        public_key.verify(lib.encode_dss_signature(r, s), bytes(message), lib.ec.ECDSA(lib.hashes.SHA256()))
-    except lib.InvalidSignature:
-        return False
-    return True
 
 
 def private_key_to_pkcs8_pem(private_key):

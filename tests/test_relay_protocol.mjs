@@ -532,6 +532,31 @@ test('key store keeps the non-extractable key handle', async () => {
   assert.equal(await R.requestPersistentStorage(), false);
 });
 
+test('client link: relay PINGs are answered before a session, and ERROR(replaced) ends the link', async () => {
+  const sent = [];
+  let closedWith = null;
+  const client = new R.RelayClient({
+    link: { send: (bytes) => sent.push(R.envelope.parseEnvelope(bytes)), close: (code) => { closedWith = code; } },
+    store: new R.MemoryKeyStore(),
+  });
+  const closed = new Promise((resolve) => { client.onclose = (code, info) => resolve({ code, ...info }); });
+  const agentId = new Uint8Array(32).fill(7);
+  const opening = client.open(agentId);
+  assert.deepEqual(sent.map((m) => m.type), [EnvelopeType.CLIENT_OPEN]);
+  client.receive(R.envelope.encodeClientOpened());
+  await opening;
+  // The relay pings a link that has been quiet for 30 s (spec 9.4), e.g. while the user confirms on the computer.
+  const payload = utf8('relay-01');
+  client.receive(R.envelope.encodePing(EnvelopeType.PING, payload));
+  await until(() => sent.length === 2);
+  assert.equal(sent[1].type, EnvelopeType.PONG);
+  assert.deepEqual(sent[1].payload, payload);
+  // The agent reconnected on a new link: the device should reconnect at once (not show "computer offline").
+  client.receive(R.envelope.encodeError(ErrorCode.REPLACED));
+  assert.deepEqual(await closed, { code: ErrorCode.REPLACED, authenticated: false });
+  assert.equal(closedWith, 4000 + ErrorCode.REPLACED);
+});
+
 // ----- interop: JS device <-> Python agent ----------------------------------------------------------------
 
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) => ![
