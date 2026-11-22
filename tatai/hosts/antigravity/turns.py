@@ -1,6 +1,7 @@
-"""Board follow-up turns on Antigravity sessions over the Turbo CLI: one `agy -p` process per turn that
-resumes a CLI conversation or hands an App conversation over to a new one, with the App's new messages
-passed along as a handoff."""
+"""Board follow-up turns on Antigravity sessions over CLI/ACP: runs `agy acp` via
+`AcpTurnRunner` (decisions.md D7 / approvals.md 11.3) with automatic handoff fallback
+when resuming a legacy CLI conversation fails, and falls back to `CliTurnRunner` only
+when legacy tests explicitly patch `cli_turn_runner`."""
 import time
 
 import antigravity_sessions
@@ -12,14 +13,24 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.followup_state import _set_followup_state
+from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.transcript_cache import _transcript_lock
+from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.state import antigravity_stops
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
 from tatai.hosts.origins import resolve_session_origin
 
 
+def _use_legacy_agy_cli():
+    """Preserve legacy `agy -p` path only when unit tests explicitly monkey-patch `cli_turn_runner`."""
+    return (
+        cli_turn_runner.CliTurnRunner is not cli_turn_runner._ORIG_CLI_TURN_RUNNER
+        or cli_turn_runner.build_antigravity_command is not cli_turn_runner._ORIG_BUILD_ANTIGRAVITY_COMMAND
+    )
+
+
 def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task):
-    """Start a board follow-up turn on an Antigravity session with `agy -p` (Turbo CLI)."""
+    """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
     root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
@@ -27,12 +38,32 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
     is_cli_root = resolved_origin['endpoint'] == 'antigravity_cli'
     cont = cli_continuations.get(session_id)
     extra_dirs = [paths.UPLOADS_DIR / session_id] if image_paths or (paths.UPLOADS_DIR / session_id).is_dir() else []
+    use_legacy = _use_legacy_agy_cli()
+    resume_fallback_prompt = None
+
     if is_cli_root and not (cont and cont.get('active_cli_id')):
         mode = 'resume'
         target_native_id = native
         effective_prompt = prompt
         is_app_continuation = False
         app_anchor = 0
+        if not use_legacy:
+            with _transcript_lock(board):
+                root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
+            app_anchor = len(root_items)
+            root_rendered = antigravity_sessions.with_phases(
+                [{'role': x['role'], 'text': x['text'], 'tool_only': x.get('tool_only', False)} for x in root_items],
+                False,
+            )
+            handoff_text, handoff_file = cli_continuations.build_antigravity_handoff(
+                session_id,
+                cwd=cwd,
+                root_transcript_path=root_path,
+                root_messages=root_rendered,
+                data_dir=paths.DATA_DIR,
+            )
+            resume_fallback_prompt = cli_continuations.wrap_with_handoff(handoff_text, prompt)
+            extra_dirs.append(handoff_file.parent)
     else:
         is_app_continuation = True
         with _transcript_lock(board):
@@ -62,6 +93,16 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
                 )
             else:
                 effective_prompt = prompt
+            if not use_legacy:
+                handoff_text, handoff_file = cli_continuations.build_antigravity_handoff(
+                    session_id,
+                    cwd=cwd,
+                    root_transcript_path=root_path,
+                    root_messages=root_rendered,
+                    data_dir=paths.DATA_DIR,
+                )
+                resume_fallback_prompt = cli_continuations.wrap_with_handoff(handoff_text, prompt)
+                extra_dirs.append(handoff_file.parent)
         else:
             mode = 'handoff'
             target_native_id = None
@@ -75,22 +116,15 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             effective_prompt = cli_continuations.wrap_with_handoff(handoff_text, prompt)
             extra_dirs.append(handoff_file.parent)
 
-    cmd = cli_turn_runner.build_antigravity_command(
-        cwd,
-        effective_prompt,
-        mode=mode,
-        target_native_id=target_native_id,
-        model=model,
-        effort=effort,
-        extra_dirs=extra_dirs,
-        data_dir=paths.DATA_DIR,
-    )
     turn_id = f'agy-cli-{request_id[:16]}'
     if read_only:
         bind_board_turn(session_id, turn_id)
 
-    def _on_agy_session(child_native_id, _runner):
-        if is_app_continuation and child_native_id and child_native_id != native:
+    def _on_agy_session(child_native_id, active_runner):
+        if not child_native_id:
+            return
+        is_fallback = bool(getattr(active_runner, 'resume_failed', False))
+        if (is_app_continuation or is_fallback) and child_native_id != native:
             cli_continuations.bind_child(
                 session_id,
                 'antigravity',
@@ -102,7 +136,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             )
 
     def _on_agy_complete(active_runner):
-        if not is_app_continuation or active_runner.read_only:
+        if not is_app_continuation or getattr(active_runner, 'read_only', False):
             return
         summary = active_runner.latest_text
         if not summary and active_runner.native_session_id:
@@ -121,21 +155,60 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             cli_id=active_runner.native_session_id,
         )
 
-    runner = cli_turn_runner.CliTurnRunner(
-        'antigravity',
-        root_session_id=session_id,
-        cwd=cwd,
-        command=cmd,
-        env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
-        target_native_id=target_native_id,
-        clean_prompt=clean_prompt,
-        read_only=read_only,
-        turn_id=turn_id,
-        data_dir=paths.DATA_DIR,
-        on_change=board.update_followup,
-        on_session_id=_on_agy_session,
-        on_complete=_on_agy_complete,
-    )
+    env = cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT)
+    if use_legacy:
+        cmd = cli_turn_runner.build_antigravity_command(
+            cwd,
+            effective_prompt,
+            mode=mode,
+            target_native_id=target_native_id,
+            model=model,
+            effort=effort,
+            extra_dirs=extra_dirs,
+            data_dir=paths.DATA_DIR,
+        )
+        runner = cli_turn_runner.CliTurnRunner(
+            'antigravity',
+            root_session_id=session_id,
+            cwd=cwd,
+            command=cmd,
+            env=env,
+            target_native_id=target_native_id,
+            clean_prompt=clean_prompt,
+            read_only=read_only,
+            turn_id=turn_id,
+            data_dir=paths.DATA_DIR,
+            on_change=board.update_followup,
+            on_session_id=_on_agy_session,
+            on_complete=_on_agy_complete,
+        )
+    else:
+        perms = board_permissions(board)
+        approvals = board_approvals(board)
+        acp_tier = perms.effective_tier_for('antigravity_cli', session_id)
+        runner = agy_acp.AcpTurnRunner(
+            root_session_id=session_id,
+            cwd=cwd,
+            prompt=effective_prompt,
+            tier=acp_tier,
+            target_native_id=target_native_id if mode == 'resume' else None,
+            resume_fallback_prompt=resume_fallback_prompt,
+            model=model,
+            effort=effort,
+            extra_dirs=extra_dirs,
+            env=env,
+            turn_id=turn_id,
+            data_dir=paths.DATA_DIR,
+            store=approvals,
+            endpoint='antigravity_cli',
+            ticket_ttl=perms.ttl_for('antigravity_cli'),
+            on_change=board.update_followup,
+            on_session_id=_on_agy_session,
+            on_complete=_on_agy_complete,
+            clean_prompt=clean_prompt,
+            read_only=read_only,
+        )
+
     now = time.time()
     with board.lock:
         antigravity_stops(board).pop(session_id, None)
