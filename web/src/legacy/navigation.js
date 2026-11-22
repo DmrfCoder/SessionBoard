@@ -12,6 +12,7 @@ function select(id,markAsRead=false){
   cancelAnimationFrame(listScrollFrame);
   listScrollFrame=0;
   if(draft)endDraft();
+  if(selected!==id&&typeof closeFilePreview==='function')closeFilePreview(true);
   selectionGeneration++;
   messagesAbort?.abort();
   syncFailed=false;
@@ -128,11 +129,13 @@ function navigateBackToList(){
 function handlePopState(){
   backPending=false;
   clearTimeout(backFallbackTimer);
+  if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen&&!$('lightbox').hidden&&history.state?.sbFilePreview&&!history.state?.sbLightbox){closeLightbox(true);return}
   closeTransientOverlays();
   const id=pathSelection();
-  if(!id&&history.state?.draft)history.replaceState({sbNav:'list'},'',boardPath('/'));else if(history.state?.sbLightbox){
+  if(!id&&history.state?.draft)history.replaceState({sbNav:'list'},'',boardPath('/'));else if(history.state?.sbLightbox||history.state?.sbFilePreview){
     const cleanState={...history.state};
     delete cleanState.sbLightbox;
+    delete cleanState.sbFilePreview;
     history.replaceState(cleanState,'',location.pathname+location.search)
   }
   if(id!==selected||!!draft)select(id,!!id);

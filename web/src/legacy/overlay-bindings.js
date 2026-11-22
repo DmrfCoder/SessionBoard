@@ -10,5 +10,6 @@ $('lightbox').addEventListener('click',event=>{
 $('lightbox-close').addEventListener('click',event=>{event.stopPropagation();closeLightbox()});
 
 document.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&!$('lightbox').hidden){event.preventDefault();closeLightbox()}
+  if(event.key!=='Escape')return;
+  if(!$('lightbox').hidden){event.preventDefault();closeLightbox()}else if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen){event.preventDefault();closeFilePreview()}
 });

@@ -984,6 +984,127 @@ sys.exit(1)
             stop.set()
             worker_thread.join(timeout=3.0)
 
+    def test_normal_stop_ignores_late_or_stale_stop_flag_and_new_turn_or_answer_clears_settled_followup(self):
+        tpath = self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n测试误报停止修复\n</USER_REQUEST>'},
+        ])
+        sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))
+
+        # (a) Real interrupt intercepted by PostInvocation -> still marks failed + stopped=True
+        st, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '将被中途停止的任务', 'client_request_id': 'req_real_stop_1',
+        })
+        self.assertEqual(st, 202)
+        _, p1 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p1['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        ist, _ = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'turn_id': 'inv-1'})
+        self.assertEqual(ist, 202)
+        term = self.hook('PostInvocation', invocationNum=2, transcriptPath=str(tpath))
+        self.assertEqual(term['output']['terminationBehavior'], 'terminate')
+        self.hook('Stop', executionNum=2, terminationReason='TERMINAL_CUSTOM_HOOK', fullyIdle=True, transcriptPath=str(tpath))
+        _, f_stopped = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_stopped['followup']['status'], 'failed')
+        self.assertTrue(f_stopped['followup']['stopped'])
+        self.assertEqual(f_stopped['followup']['error'], '这条追问已在看板上停止，没有执行完')
+
+        # (b) Subsequent native App turn (PreInvocation) clears the settled failed/stopped followup!
+        self.hook('PreInvocation', invocationNum=3, transcriptPath=str(tpath))
+        _, f_cleared = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertIsNone(f_cleared['followup'])
+        self.hook('Stop', executionNum=3, terminationReason='STOP', fullyIdle=True, transcriptPath=str(tpath))
+
+        # (c) Late interrupt in the final instant after invocations finished (Stop has terminationReason='STOP')
+        #     MUST clean up stops and settle as completed with error=None (NO false board_stopped!)
+        st2, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '最后瞬间才点停止的任务', 'client_request_id': 'req_late_stop_2',
+        })
+        self.assertEqual(st2, 202)
+        _, p2 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p2['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        ist2, _ = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'turn_id': 'inv-3'})
+        self.assertEqual(ist2, 202)
+        self.assertIn(sid, antigravity_state.antigravity_stops(self.board))
+        # Model already finished all invocations; Stop fires with normal STOP (custom_terminated=False)
+        self.hook('Stop', executionNum=4, terminationReason='STOP', fullyIdle=True, transcriptPath=str(tpath))
+        self.assertNotIn(sid, antigravity_state.antigravity_stops(self.board))
+        _, f_late = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_late['followup']['status'], 'completed')
+        self.assertIsNone(f_late['followup'].get('error'))
+        self.assertFalse(f_late['followup'].get('stopped'))
+
+        # (d) Stale antigravity_stops entry before launching a new followup is cleared on launch
+        with self.board.lock:
+            antigravity_state.antigravity_stops(self.board)[sid] = time.time() - 300
+        st3, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '带残留停止标记的新追问', 'client_request_id': 'req_stale_stop_3',
+        })
+        self.assertEqual(st3, 202)
+        self.assertNotIn(sid, antigravity_state.antigravity_stops(self.board))
+        _, p3 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p3['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        self.hook('Stop', executionNum=5, terminationReason='STOP', fullyIdle=True, transcriptPath=str(tpath))
+        _, f_clean = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_clean['followup']['status'], 'completed')
+        self.assertIsNone(f_clean['followup'].get('error'))
+
+        # (e) Stale antigravity_stops is also cleared when sync_antigravity_sessions marks idle completed
+        self.hook('PreInvocation', invocationNum=6, transcriptPath=str(tpath))
+        with self.board.lock:
+            antigravity_state.antigravity_stops(self.board)[sid] = time.time() - 60
+            self.board.sessions[sid]['updated_at'] = time.time() - 20
+        db_path = self.gemini / 'antigravity' / 'conversation_summaries.db'
+        con = sqlite3.connect(db_path)
+        con.execute('''CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT, title TEXT, preview TEXT, step_count INT,
+            last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+            agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT,
+            not_fully_idle INT, killed INT, last_user_input_time TEXT,
+            last_user_input_step_index INT)''')
+        con.execute('DELETE FROM conversation_summaries')
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            self.native, '测试误报停止修复', '', 6, '2026-11-22 02:00:00+00:00',
+            json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
+            '2026-11-22 01:59:00+00:00', 4,
+        ))
+        con.commit()
+        con.close()
+        core_watchers.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+        self.assertNotIn(sid, antigravity_state.antigravity_stops(self.board))
+
+        # (f) Answering an Antigravity question card clears a previously settled failed/stopped followup
+        with self.board.lock:
+            self.board.followups[sid] = {
+                'provider': 'antigravity',
+                'status': 'failed',
+                'stopped': True,
+                'error': '这条追问已在看板上停止，没有执行完',
+                'updated_at': time.time() - 120,
+            }
+        ticket = antigravity_state.antigravity_waits(self.board).open(
+            sid, 'question', 60, {'questions': [{'question': '继续？', 'options': ['是', '否']}]}
+        )
+        ans_st, _ = self.browser('POST', f'/api/sessions/{sid}/questions', {
+            'question_id': ticket['id'], 'turn_id': ticket['id'], 'answers': {'q0': '是'},
+        })
+        self.assertEqual(ans_st, 200)
+        _, f_after_ans = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertIsNone(f_after_ans['followup'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -20,7 +20,7 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups, mark_awaiting_confirmation, resolve_board_session
-from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import image_prompt
@@ -67,6 +67,8 @@ class AntigravityHandlers:
         if not waits.resolve(session_id, 'question', ticket['id'], result):
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
+        with self.server.lock:
+            _clear_settled_followup(self.server, session_id)
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Antigravity 接收'})
 
     def handle_set_antigravity_transport(self):
@@ -646,6 +648,8 @@ class AntigravityHandlers:
         effective_launch = launch_id or task.get('launch_id')
         waits = antigravity_waits(self.server)
         stops = antigravity_stops(self.server)
+        if not cli_runner and name == 'PreInvocation' and task.get('status') != 'running':
+            stops.pop(root_sid, None)
         if not cli_runner and name == 'PreToolUse' and root_sid in stops:
             waits.drop_session(root_sid, {'permission', 'question'})
             return (antigravity_queue.deny_tool_output(CLAUDE_STOP_REASON), None, False, None)
@@ -653,10 +657,12 @@ class AntigravityHandlers:
             waits.drop_session(root_sid, {'permission', 'question', 'standby'})
             event['board_stopped'] = True
             return (antigravity_queue.terminate_invocation_output(CLAUDE_STOP_REASON), None, False, None)
-        if not cli_runner and name == 'Stop' and (stops.pop(root_sid, None) is not None or event.get('custom_terminated')):
-            waits.drop_session(root_sid, {'permission', 'question', 'standby'})
-            event['board_stopped'] = True
-            return (antigravity_queue.allow_stop_output(), None, False, None)
+        if not cli_runner and name == 'Stop':
+            stops.pop(root_sid, None)
+            if event.get('custom_terminated'):
+                waits.drop_session(root_sid, {'permission', 'question', 'standby'})
+                event['board_stopped'] = True
+                return (antigravity_queue.allow_stop_output(), None, False, None)
         if name == 'PreInvocation':
             waits.drop_session(root_sid, {'standby', 'question', 'permission'})
             if not cli_runner:
@@ -831,6 +837,9 @@ class AntigravityHandlers:
                         f"inv-{event['invocation_num']}" if event.get('invocation_num') is not None else current.get('turn_id') or 'agy-turn')
                     current['turn_id'] = turn_tag
                     if name in {'SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'PostInvocation'}:
+                        if name == 'PreInvocation' and fstate.get('status') not in {'starting', 'waiting_relay', 'running', 'waiting_session'}:
+                            if _clear_settled_followup(self.server, sid):
+                                fstate = {}
                         if name == 'PreInvocation' and event.get('invocation_num') in {None, 1}:
                             current['prompt_at'] = now
                         if current.get('status') != 'running':

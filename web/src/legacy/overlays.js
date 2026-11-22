@@ -35,8 +35,17 @@ function handleAttachmentLightboxClick(event){
   openLightbox(image.currentSrc||image.src,image.alt)
 }
 
-function closeTransientOverlays(){
-  closeLightbox(true);
+function hasOpenOverlay(){
+  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden)
+}
+
+function closeOverlays(fromHistory=false){
+  closeLightbox(fromHistory);
+  if(typeof closeFilePreview==='function')closeFilePreview(fromHistory);
   $('new-task-modal').hidden=true;
   closeSettings()
+}
+
+function closeTransientOverlays(){
+  closeOverlays(true)
 }

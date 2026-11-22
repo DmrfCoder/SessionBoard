@@ -14,7 +14,7 @@ from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups, mark_awaiting_confirmation
 from tatai.core.followup_state import pending_cli_followups
 from tatai.core.observed import persist_observed
-from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, antigravity_waits
+from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, antigravity_stops, antigravity_waits
 
 
 def sync_antigravity_sessions(board, gemini_home=None):
@@ -113,6 +113,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
             recent_stop = current.get('last_event') == 'Stop' and (now - (current.get('updated_at') or 0)) < 5
             if current.get('status_pending') and item.get('idle') and not active_hook and not active_bridge and not sidecar_running:
                 current.update(status='completed', status_pending=False, last_event='host_idle_verified')
+                antigravity_stops(board).pop(sid, None)
                 changed = True
             elif current.get('status') == 'completed' and (item.get('running') or active_cli_bridge) and not recent_stop:
                 current.update(status='running', status_pending=False)
@@ -120,6 +121,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
             elif (current.get('status') == 'running' and item.get('idle') and not active_hook
                   and not active_bridge and now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)):
                 current.update(status='completed', status_pending=False, app_unread=True)
+                antigravity_stops(board).pop(sid, None)
                 changed = True
                 if sidecar_running:
                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))

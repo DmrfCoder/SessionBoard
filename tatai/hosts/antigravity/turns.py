@@ -13,6 +13,7 @@ import session_hosts
 from tatai import paths
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.transcript_cache import _transcript_lock
+from tatai.hosts.antigravity.state import antigravity_stops
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
 
 
@@ -135,8 +136,11 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
     )
     now = time.time()
     with board.lock:
+        antigravity_stops(board).pop(session_id, None)
         cur_task = board.sessions.get(session_id)
         if cur_task:
+            if cur_task.get('last_event') == 'board_stopped':
+                cur_task.pop('last_event', None)
             cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
                             prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
             if model:

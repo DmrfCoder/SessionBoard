@@ -1,4 +1,5 @@
-"""HTTP handlers for the session list: projects, image uploads, read and archive marks, outbox dismissal."""
+"""HTTP handlers for the session list: projects, image uploads, read and archive marks, outbox dismissal,
+and in-web file previews."""
 import json
 import os
 from pathlib import Path
@@ -6,8 +7,12 @@ import re
 import secrets
 import subprocess
 import time
+from urllib.parse import parse_qs, urlsplit
 
+import antigravity_sessions
 from app_server_bridge import query_app_server
+import cli_continuations
+import file_preview
 import followup_outbox
 
 from tatai import paths
@@ -163,3 +168,103 @@ class SessionHandlers:
                 ) and state.get('status') in {'failed', 'canceled'}:
                     state.update(status='dismissed', error=None, notice=None, dismissed=True, updated_at=time.time())
         self.send_json(200, {'ok': True, 'dismissed': dismiss_id})
+
+    def _session_file_preview_context(self, session_id):
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            task_snap = dict(task) if task else None
+        if task_snap is None:
+            return None, None
+        child_ids = []
+        cont = cli_continuations.get(session_id)
+        if cont:
+            if isinstance(cont.get('active_cli_id'), str) and cont['active_cli_id']:
+                child_ids.append(cont['active_cli_id'])
+            for entry in cont.get('cli_chain') or ():
+                cid = entry.get('cli_id') if isinstance(entry, dict) else None
+                if isinstance(cid, str) and cid and cid not in child_ids:
+                    child_ids.append(cid)
+        return task_snap, child_ids
+
+    def handle_file_preview(self, session_id):
+        task_snap, child_ids = self._session_file_preview_context(session_id)
+        if task_snap is None:
+            self.send_json(404, {'error': 'task not observed'})
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        raw_path = (query.get('path') or [''])[0]
+        raw_base = (query.get('base') or [''])[0] or None
+        try:
+            resolved, line_start, line_end = file_preview.resolve_preview_path(
+                raw_path,
+                task_snap,
+                base=raw_base,
+                child_native_ids=child_ids,
+                gemini_home=antigravity_sessions.GEMINI_HOME,
+                uploads_dir=paths.UPLOADS_DIR,
+                data_dir=paths.DATA_DIR,
+            )
+            roots_info = file_preview.session_roots(
+                task_snap,
+                child_native_ids=child_ids,
+                gemini_home=antigravity_sessions.GEMINI_HOME,
+                uploads_dir=paths.UPLOADS_DIR,
+            )
+            payload = file_preview.build_preview_payload(
+                resolved,
+                session_id,
+                line_start=line_start,
+                line_end=line_end,
+                allowed_roots=roots_info['allowed_roots'],
+                data_dir=paths.DATA_DIR,
+            )
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc) or '无效的文件路径'})
+            return
+        except PermissionError as exc:
+            self.send_json(403, {'error': str(exc) or '不允许预览此路径'})
+            return
+        except FileNotFoundError as exc:
+            self.send_json(404, {'error': str(exc) or '文件或目录不存在'})
+            return
+        except OSError as exc:
+            self.send_json(500, {'error': f'读取文件失败：{str(exc)[:200]}'})
+            return
+        self.send_json(200, payload)
+
+    def handle_file_raw(self, session_id):
+        task_snap, child_ids = self._session_file_preview_context(session_id)
+        if task_snap is None:
+            self.send_error(404)
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        raw_path = (query.get('path') or [''])[0]
+        raw_base = (query.get('base') or [''])[0] or None
+        download = (query.get('download') or [''])[0] in {'1', 'true', 'yes'}
+        try:
+            resolved, _, _ = file_preview.resolve_preview_path(
+                raw_path,
+                task_snap,
+                base=raw_base,
+                child_native_ids=child_ids,
+                gemini_home=antigravity_sessions.GEMINI_HOME,
+                uploads_dir=paths.UPLOADS_DIR,
+                data_dir=paths.DATA_DIR,
+            )
+            data, content_type, extra_headers = file_preview.read_raw_file(resolved, download=download)
+        except (ValueError, IsADirectoryError) as exc:
+            self.send_json(400, {'error': str(exc) or '无效的文件路径'})
+            return
+        except PermissionError as exc:
+            self.send_json(403, {'error': str(exc) or '不允许预览此路径'})
+            return
+        except FileNotFoundError as exc:
+            self.send_json(404, {'error': str(exc) or '文件不存在'})
+            return
+        except OverflowError as exc:
+            self.send_json(413, {'error': str(exc) or '文件过大'})
+            return
+        except OSError as exc:
+            self.send_json(500, {'error': f'读取文件失败：{str(exc)[:200]}'})
+            return
+        self.send_bytes(200, data, content_type, extra_headers=extra_headers)

@@ -24,3 +24,20 @@ def _set_followup_state(board, session_id, new_state):
         existing.update(new_state)
     else:
         board.followups[session_id] = new_state
+
+
+def _clear_settled_followup(board, session_id):
+    """Clear a previously settled followup record once a newer native turn or interaction supersedes it.
+
+    Caller must hold `board.lock`.
+    """
+    followups = getattr(board, 'followups', None)
+    if not isinstance(followups, dict):
+        return False
+    state = followups.get(session_id)
+    if (isinstance(state, dict)
+            and state.get('status') in {'completed', 'failed', 'canceled'}
+            and not state.get('confirmation_pending')):
+        followups.pop(session_id, None)
+        return True
+    return False

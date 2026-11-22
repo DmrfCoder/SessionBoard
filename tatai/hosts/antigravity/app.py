@@ -15,7 +15,7 @@ from tatai.core.followup_state import _set_followup_state
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
-from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar
+from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar, antigravity_stops
 
 
 ANTIGRAVITY_APP_PATH = '/Applications/Antigravity.app'
@@ -89,6 +89,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
             'created_by_board': True,
             'observed_by_board': True,
         }
+        antigravity_stops(board).pop(sid, None)
         if sid not in board.followups:
             board.followups[sid] = {
                 'provider': 'antigravity',
@@ -121,6 +122,9 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
         task = board.sessions.get(session_id)
         if not task:
             raise RuntimeError('任务未被看板收录')
+        antigravity_stops(board).pop(session_id, None)
+        if task.get('last_event') == 'board_stopped':
+            task.pop('last_event', None)
         native_id = task.get('native_session_id') or session_id
         _set_followup_state(board, session_id, {
             'provider': 'antigravity',

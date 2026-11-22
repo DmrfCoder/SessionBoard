@@ -20,6 +20,7 @@
     "new-task.css",
     "process-log.css",
     "badges.css",
+    "file-preview.css",
     "settings-chips.css"
   ],
   "legacy": [
@@ -66,7 +67,9 @@
     "draft.js",
     "draft-composer.js",
     "overlays.js",
+    "file-preview.js",
     "overlay-bindings.js",
+    "file-preview-bindings.js",
     "navigation.js",
     "new-task-modal-bindings.js",
     "boot.js"
