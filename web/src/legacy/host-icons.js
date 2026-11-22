@@ -1,0 +1,37 @@
+// Host icons and the label of assistant messages.
+
+const HOST_ICONS={
+  claude:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#d97757"/><g stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8"/></g></svg>',
+  codex:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#111827"/><path d="M4.2 5.2 7 8l-2.8 2.8" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.3 11h3.5" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  trae:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#16a34a"/><path d="M4.3 4.8h7.4M8 4.8v6.8" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  antigravity:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#1a73e8"/><path d="M3.2 12.6C5 11.4 6.1 3.8 8 3.8s3 7.6 4.8 8.8M5.7 9.8c.7-.5 1.5-.8 2.3-.8s1.6.3 2.3.8" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>'};
+
+let codexAppIcon=null,agyAppIcon=null; // false once the desktop app icon is unavailable on this Mac
+
+function hostIcon(provider){
+  const key=HOST_ICONS[provider]?provider:'codex';
+  const icon=document.createElement('span');
+  icon.className='host-icon';
+  if(key==='codex'&&codexAppIcon!==false){
+    const image=document.createElement('img');
+    image.src=boardPath('/api/host-icons/codex.png');
+    image.alt='';
+    image.addEventListener('error',()=>{codexAppIcon=false;icon.innerHTML=HOST_ICONS.codex},{once:true});
+    icon.append(image)
+  }else if(key==='antigravity'&&agyAppIcon!==false){
+    const image=document.createElement('img');
+    image.src=boardPath('/api/host-icons/antigravity.png');
+    image.alt='';
+    image.addEventListener('error',()=>{agyAppIcon=false;icon.innerHTML=HOST_ICONS.antigravity},{once:true});
+    icon.append(image)
+  }else icon.innerHTML=HOST_ICONS[key];
+  icon.title=providerName(key);
+  icon.setAttribute('role','img');
+  icon.setAttribute('aria-label',providerName(key));
+  return icon
+}
+
+function assistantLabel(label,provider,process){
+  label.classList.add('host-label');
+  label.replaceChildren(hostIcon(provider),document.createTextNode(process?'过程记录':'最终回复'))
+}

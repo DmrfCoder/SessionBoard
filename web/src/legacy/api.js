@@ -1,0 +1,32 @@
+// Reading board replies: bounded JSON reads and readable errors.
+
+// Keep the deadline active until the JSON has arrived. Public reads traverse the reverse tunnel.
+async function fetchBoardJson(path,options={},timeout=boardBase?20000:8000){
+  const controller=new AbortController(),outer=options.signal;
+  const abort=()=>controller.abort();
+  const timer=setTimeout(abort,timeout);
+  try{
+    if(outer?.aborted)abort();
+    else outer?.addEventListener('abort',abort,{once:true});
+    const response=await fetch(path,{cache:'no-store',...options,signal:controller.signal});
+    if(!response.ok)throw Error('HTTP '+response.status);
+    return await readJson(response);
+  }finally{
+    clearTimeout(timer);
+    outer?.removeEventListener('abort',abort);
+  }
+}
+
+// Parse a board reply. A refusal from the remote gateway or a dropped tunnel comes back as plain text,
+// which Safari would report only as "The string did not match the expected pattern".
+async function readJson(response){
+  const text=await response.text();
+  try{return JSON.parse(text)}catch(e){throw Error(responseProblem(response.status))}
+}
+
+function responseProblem(status){
+  if(status===403)return '外网网关拒绝了这个请求（403），服务器上的网关可能需要更新';
+  if(status===413)return '内容太大，外网网关没有接收（413）';
+  if(status===502||status===503||status===504)return '暂时连不上这台 Mac 上的看板，请稍后重试';
+  return status>=200&&status<300?'看板返回了无法识别的内容，请刷新后重试':'请求失败（HTTP '+status+'），请稍后重试'
+}

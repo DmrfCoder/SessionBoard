@@ -1,0 +1,12 @@
+{
+  "name": "tatai-web",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Build and verification tools for the Tatai board page (web/)",
+  "license": "UNLICENSED",
+  "type": "module",
+  "devDependencies": {
+    "acorn": "8.19.0",
+    "esbuild": "0.28.2"
+  }
+}

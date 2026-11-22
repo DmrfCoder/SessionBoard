@@ -1,0 +1,38 @@
+/* Composer: execution state, approval card, settings, compose box and photos. */
+.composer-area{padding:15px clamp(22px,5vw,72px) 20px;border-top:1px solid #e7ecf0;background:#fbfcfd}
+.composer-inner{max-width:850px;margin:auto}
+.relay-state{font-size:11px;color:#748292;margin-bottom:7px}
+.relay-state.connected{color:#27835d}
+.relay-state.disconnected{color:#a05b36}
+.sync-state{display:inline-block;font-size:12px;color:#7a6224;background:#fff7e0;border-radius:6px;padding:3px 10px;margin-bottom:8px}
+.sync-state.error{color:#b3453b;background:#fdeceb}
+.sync-state[hidden]{display:none}
+.followup-state{font-size:12px;color:#667a8c;margin-bottom:8px}
+.followup-state:empty{display:none}
+.followup-state.error{color:#b3453b}
+.approval{border:1px solid #e7cb90;background:#fffaf0;border-radius:10px;padding:12px 14px;margin-bottom:12px;color:#5d4b2b;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.approval-actions{display:flex;gap:8px;margin-top:10px}
+.approval button{border:1px solid #d8bd85;border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer;color:#574726}
+.approval-error{margin-top:8px;color:#b3453b;font-weight:600}
+.approval button:disabled{opacity:.6;cursor:wait}
+.approval button:first-child{background:#7a5520;color:#fff;border-color:#7a5520}
+.settings{display:flex;gap:12px;align-items:center;margin-bottom:10px}
+.settings label{display:flex;align-items:center;gap:7px;color:#62778a;font-size:12px;font-weight:600}
+.settings select{max-width:200px;min-width:105px;border:1px solid #ccd8e2;border-radius:7px;background:#fff;color:#2d4155;padding:7px 9px;font-size:12px}
+.settings select:disabled{color:#9aa7b3;background:#f2f4f6}
+.compose-box{display:flex;gap:10px;align-items:flex-end;border:1px solid #ccd8e2;background:#fff;border-radius:12px;padding:9px;box-shadow:0 2px 8px #26344308}
+.compose-box:focus-within{border-color:#6da7d4;box-shadow:0 0 0 3px #8bc0e22b}
+.compose-box textarea{resize:none;flex:1;min-height:55px;max-height:180px;padding:9px 10px;border:0;outline:0;background:transparent;color:#253545;font-size:13px;line-height:1.6}
+.compose-box textarea:disabled{color:#8997a4}
+.send{border:0;border-radius:8px;background:#184a75;color:#fff;padding:9px 16px;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap}
+.send:hover{background:#0c3c65}
+.send:disabled{background:#b6c3ce;cursor:not-allowed}
+.compose-note{font-size:11px;color:#98a4af;margin-top:8px;line-height:1.5}
+.photo-picker{border:1px solid #ccd8e2;border-radius:8px;background:#fff;color:#31536d;padding:9px 11px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
+.photo-picker:disabled{opacity:.5;cursor:not-allowed}
+.pending-photos{display:flex;gap:8px;overflow-x:auto;margin:0 0 9px}
+.pending-photo{position:relative;flex:none;width:86px;height:86px;border:1px solid #d4e0eb;border-radius:9px;overflow:hidden;background:#fff}
+.pending-photo img{width:100%;height:100%;object-fit:cover}
+.pending-photo button{position:absolute;top:3px;right:3px;border:0;border-radius:50%;width:22px;height:22px;background:#142b3dcc;color:#fff;cursor:pointer}
+.photo-error{font-size:12px;color:#b3453b;margin:0 0 7px}
+.photo-error:empty{display:none}

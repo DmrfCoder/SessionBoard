@@ -1,0 +1,45 @@
+// Event wiring of photos, quota titles, list modes and the composer form.
+
+$('photo-picker').addEventListener('click',()=>$('photo-input').click());
+for(const title of document.querySelectorAll('.quota-title[data-host]'))title.replaceChildren(hostIcon(title.dataset.host),document.createTextNode(title.dataset.label||'剩余'));
+for(const button of document.querySelectorAll('.list-mode button'))button.addEventListener('click',()=>setListMode(button.dataset.mode));
+
+$('photo-input').addEventListener('change',event=>{
+  const files=[...event.target.files];
+  event.target.value='';
+  addPhotos(files)
+});
+
+// Command+V / Ctrl+V: pasted screenshots and copied image files join the pending photos.
+$('prompt').addEventListener('paste',event=>{
+  const data=event.clipboardData;
+  if(!data||!(selected||draft))return;
+  const files=[...data.items].filter(item=>item.kind==='file'&&item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);
+  if(!files.length)return;
+  if(!data.types.includes('text/plain'))event.preventDefault();
+  addPhotos(files.map((file,index)=>file.name&&file.name!=='image.png'?file:new File([file],'粘贴图片-'+(pendingPhotos.length+index+1)+'.'+(file.type.split('/')[1]||'png'),{type:file.type})))
+});
+
+$('form').addEventListener('submit',event=>{
+  event.preventDefault();
+  if($('send').disabled)return;
+  if(draft&&!selected){sendDraft();return}
+  if($('send').dataset.mode==='interrupt'){interruptCurrent();return}
+  if($('send').dataset.mode==='cancel'){cancelQueued();return}
+  const id=selected,prompt=$('prompt').value.trim();
+  if(!id||(!prompt&&!pendingPhotos.length)||busy)return;
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:chosenModel,effort:chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  item.baselineMatches=landedCount(item);
+  optimisticItems(id).push(item);
+  pendingPhotos=[];
+  $('photo-input').value='';
+  renderPendingPhotos();
+  $('prompt').value='';
+  promptDrafts.save(id,'');
+  schedulePromptResize();
+  quote=null;
+  renderConversation();
+  conversationScroller.latest();
+  showTask();
+  sendFollowup(item)
+});

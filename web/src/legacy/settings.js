@@ -1,0 +1,160 @@
+// Model, effort and Antigravity transport settings of the composer.
+
+async function loadModels(){
+  try{
+    const response=await fetch('/api/models',{cache:'no-store'});
+    if(!response.ok)throw Error('model list');
+    modelCatalog=(await readJson(response)).models||[];
+    settingsSignature='';
+    showTask()
+  }catch(e){modelCatalog=[];settingsSignature='';showTask()}
+}
+
+const CLAUDE_MODELS=[['','默认模型'],['fable','Fable'],['opus','Opus'],['sonnet','Sonnet'],['haiku','Haiku']],CLAUDE_EFFORTS=[['','自动'],['low','低'],['medium','中'],['high','高'],['xhigh','超高'],['max','最大']];
+const AGY_MODELS=[['','默认模型'],['gemini-4-neon-xhigh','Gemini 4 Neon · 超高'],['gemini-4-neon-high','Gemini 4 Neon · 高'],['gemini-4-neon-medium','Gemini 4 Neon · 中'],['gemini-4-carbon-high','Gemini 4 Carbon · 高'],['gemini-4-carbon-medium','Gemini 4 Carbon · 中'],['gemini-4-argon-high','Gemini 4 Argon · 高'],['gemini-4-hydrogen-xhigh','Gemini 4 Hydrogen · 超高'],['gemini-3.8-flash-high','Gemini 3.8 Flash · 高']],AGY_EFFORTS=CLAUDE_EFFORTS;
+
+function antigravityUsesCli(){
+  return typeof antigravityStatus!=='undefined'&&antigravityStatus?.transport_mode==='cli'
+}
+
+function antigravitySidecarConnected(){
+  return typeof antigravityStatus!=='undefined'&&!!antigravityStatus?.sidecar_connected
+}
+
+function renderAntigravityTransportControl(isAntigravity){
+  const row=$('agy-transport-row');
+  if(!row)return;
+  row.hidden=!isAntigravity;
+  if(!isAntigravity)return;
+  const cli=antigravityUsesCli(),cur=$('agy-transport-current'),btn=$('agy-transport-switch');
+  if(cur)cur.textContent=cli?'当前通道：本机 Turbo CLI':'当前通道：App 原会话直连';
+  if(btn){
+    btn.textContent=cli?'切换为 App 原会话直连':'切换为本机 Turbo CLI';
+    btn.dataset.targetMode=cli?'app':'cli';
+    btn.disabled=typeof transportSwitching!=='undefined'&&!!transportSwitching
+  }
+}
+
+async function switchAntigravityTransport(targetMode){
+  if(typeof transportSwitching!=='undefined'&&transportSwitching)return;
+  const mode=targetMode||(antigravityUsesCli()?'app':'cli');
+  if(typeof transportSwitching!=='undefined')transportSwitching=true;
+  renderAntigravityTransportControl(true);
+  try{
+    const response=await fetch('/api/antigravity-transport',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'切换通道失败');
+    if(typeof antigravityStatus!=='undefined')antigravityStatus=data.antigravity||{...(antigravityStatus||{}),transport_mode:mode};
+    chosenModel='';
+    chosenEffort='';
+    settingsSignature='';
+    if(typeof draft!=='undefined'&&draft&&!selected){
+      draft.model='';
+      draft.effort='';
+      if(typeof renderDraftIntro==='function')renderDraftIntro();
+      if(typeof renderDraftComposer==='function')renderDraftComposer()
+    }else if(typeof showTask==='function')showTask();
+    if(typeof refresh==='function')await refresh()
+  }catch(e){
+    if(typeof draft!=='undefined'&&draft&&!selected){
+      draft.error='切换通道失败：'+e.message;
+      if(typeof renderDraftComposer==='function')renderDraftComposer()
+    }else{
+      followup={...(followup||{}),notice:'切换通道失败：'+e.message};
+      if(typeof showTask==='function')showTask()
+    }
+  }finally{
+    if(typeof transportSwitching!=='undefined')transportSwitching=false;
+    const isAgy=(typeof selectedProvider==='function'&&selectedProvider()==='antigravity')||(typeof draft!=='undefined'&&!!draft&&!selected&&draft.host==='antigravity');
+    renderAntigravityTransportControl(isAgy)
+  }
+}
+
+function claudeModelName(id){
+  const m=/^claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(id||'');
+  return m?m[1][0].toUpperCase()+m[1].slice(1)+' '+m[2]+(m[3]&&m[3].length<3?'.'+m[3]:''):(id||'')
+}
+
+function renderSettings(task){
+  const provider=task?.provider||'codex';
+  if(provider==='claude'||provider==='antigravity'){
+    const agy=provider==='antigravity',agyApp=agy&&!antigravityUsesCli(),models=agy?AGY_MODELS:CLAUDE_MODELS,efforts=agy?AGY_EFFORTS:CLAUDE_EFFORTS;
+    const curModelText=agy?(antigravityModelName(task?.model)||'默认模型'):(claudeModelName(task?.model)||'默认模型');
+    const curEffortText=(efforts.slice(1).find(x=>x[0]===task?.effort)?.[1])||task?.effort||'自动';
+    const selModelText=chosenModel?((models.find(x=>x[0]===chosenModel)?.[1])||chosenModel):curModelText;
+    const selEffortText=chosenEffort?((efforts.find(x=>x[0]===chosenEffort)?.[1])||chosenEffort):curEffortText;
+    $('settings-summary').textContent=agyApp?(curModelText&&curModelText!=='默认模型'?curModelText+' · App 直连':'App 原会话直连'):(selModelText+' · '+selEffortText);
+    const signature=[selected,provider,agyApp?'app':'cli',task?.model,task?.effort,chosenModel,chosenEffort].join('/');
+    if(signature===settingsSignature)return;
+    settingsSignature=signature;
+    const model=$('model-select'),effort=$('effort-select');
+    model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+curModelText:''),''),...models.slice(1).map(([v,t])=>new Option(t,v)));
+    model.value=chosenModel;
+    effort.replaceChildren(new Option('沿用当前 · '+curEffortText,''),...efforts.slice(1).map(([v,t])=>new Option(t,v)));
+    effort.value=chosenEffort;
+    return;
+  }
+  const modelName=chosenModel||task?.model||'任务模型',effortName=chosenEffort||task?.effort||'自动';
+  $('settings-summary').textContent=modelName+' · '+effortName;
+  const signature=[selected,provider,task?.model,task?.effort,chosenModel,chosenEffort,modelCatalog.map(x=>x.id+':'+x.efforts.join(',')).join('|')].join('/');
+  if(signature===settingsSignature)return;
+  settingsSignature=signature;
+  const model=$('model-select'),effort=$('effort-select');
+  model.replaceChildren(new Option('沿用当前'+(task?.model?' · '+task.model:''), ''),...modelCatalog.map(x=>new Option(x.name,x.id)));
+  model.value=chosenModel;
+  const selectedModel=modelCatalog.find(x=>x.id===(chosenModel||task?.model));
+  const currentLabel=chosenModel?'模型默认 · '+(selectedModel?.default_effort||'自动'):'沿用当前'+(task?.effort?' · '+task.effort:'');
+  effort.replaceChildren(new Option(currentLabel,''),...(selectedModel?.efforts||[]).map(x=>new Option(x,x)));
+  effort.value=chosenEffort;
+}
+
+// Mirror each hidden <select> as a row of chips: the select keeps the state and change handlers, the chips are the visible control.
+function chipLabel(option){
+  const text=String(option.text||''),i=text.indexOf(' · ');
+  if(option.value==='')return i>=0?{main:'沿用',sub:text.slice(i+3)}:{main:text==='自动'?'自动':'默认',sub:''};
+  return {main:i>=0?text.slice(0,i):text,sub:i>=0?text.slice(i+3):''}
+}
+
+function syncSettingChips(){
+  for(const [selectId,groupId] of [['model-select','model-chips'],['effort-select','effort-chips']]){
+    const select=$(selectId),group=$(groupId);
+    if(!select||!group)continue;
+    const options=Array.from(select.options||select.children||[]),value=select.value||'',disabled=!!select.disabled;
+    const signature=JSON.stringify([options.map(o=>[o.value,o.text]),value,disabled]);
+    if(group.dataset.signature===signature)continue;
+    group.dataset.signature=signature;
+    group.replaceChildren(...options.map(option=>{
+      const b=document.createElement('button'),label=chipLabel(option),active=(option.value||'')===value;
+      b.type='button';
+      b.className='chip'+(option.value===''?' chip-inherit':'')+(active?' active':'');
+      b.dataset.value=option.value||'';
+      b.disabled=disabled;
+      b.title=option.text||'';
+      b.setAttribute('role','radio');
+      b.setAttribute('aria-checked',String(active));
+      const main=document.createElement('span');
+      main.className='chip-main';
+      main.textContent=label.main;
+      b.append(main);
+      if(label.sub){
+        const sub=document.createElement('span');
+        sub.className='chip-sub';
+        sub.textContent=label.sub;
+        b.append(sub)
+      }
+      b.addEventListener('click',()=>{
+        if(b.disabled||select.value===b.dataset.value)return;
+        select.value=b.dataset.value;
+        select.dispatchEvent(new Event('change'))
+      });
+      return b
+    }))
+  }
+  const hint=$('settings-hint'),title=String($('settings-toggle')?.title||''),m=/（([^（）]*下一条消息[^（）]*)）/.exec(title);
+  if(hint){
+    const isAgyApp=((typeof selectedProvider==='function'&&selectedProvider()==='antigravity')||(typeof draft!=='undefined'&&!!draft&&!selected&&draft.host==='antigravity'))&&!antigravityUsesCli();
+    const msg=m?m[1]:(isAgyApp&&$('model-select')?.title?$('model-select').title:'');
+    hint.textContent=msg;
+    hint.hidden=!msg
+  }
+}

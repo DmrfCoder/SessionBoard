@@ -1,0 +1,17 @@
+/* Reply-source badges, host filters and file references. */
+.moved-link{cursor:pointer;color:#1d5a8c;text-decoration:underline}
+.reply-badge{display:inline-flex;align-items:center;border-radius:4px;padding:1px 6px;font-size:10px;line-height:1.3;font-weight:700;letter-spacing:.02em;white-space:nowrap;flex:none}
+.cli-badge{background:#e8f1fa;color:#18558a;border:1px solid #c9def3}
+.app-badge{background:#eef3f7;color:#44596d;border:1px solid #d5e0ea}
+.quota-window.alert{color:#9a5b13;font-weight:700}
+.standby-release{border:1px solid #bcd5ec;background:#f0f7fe;color:#18558a;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:650;cursor:pointer}
+.standby-release:hover:not(:disabled){background:#e1effc}
+.standby-release:disabled{opacity:.55;cursor:not-allowed}
+.host-filters{display:flex;flex-wrap:wrap;gap:5px;padding:2px 13px 6px}
+.host-filter{display:inline-flex;align-items:center;gap:4px;border:1px solid #d5e0e9;background:#fff;color:#526b7f;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:650;cursor:pointer}
+.host-filter:hover{background:#edf4fa}
+.host-filter[aria-pressed="true"]{border-color:#184a75;background:#184a75;color:#fff}
+.host-filter .host-icon{width:12px;height:12px}
+.markdown a.file-ref,.process-content a.file-ref,.markdown a.conv-ref,.process-content a.conv-ref{display:inline-flex;align-items:center;gap:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;background:#eef4fa;border:1px solid #d4e2ef;color:#184a75;padding:0 5px;border-radius:4px;cursor:pointer;text-decoration:none;vertical-align:baseline}
+.markdown a.file-ref:hover,.process-content a.file-ref:hover,.markdown a.conv-ref:hover,.process-content a.conv-ref:hover{background:#dfeaf6;border-color:#adc8e2}
+.markdown a.file-ref[data-copied="1"]:after,.process-content a.file-ref[data-copied="1"]:after,.markdown a.conv-ref[data-copied="1"]:after,.process-content a.conv-ref[data-copied="1"]:after{content:" · 已复制";font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:.92em;color:#27835d;font-weight:700}
