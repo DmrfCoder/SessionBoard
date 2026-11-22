@@ -12,7 +12,7 @@ function taskStatusLabel(task,detail=false){
 
 function statusIcon(task){
   const icon=document.createElement('i');
-  const state=task.needs_approval||task.awaiting?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
+  const state=task.needs_approval||Number(task.pending_approvals)>0||task.awaiting?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
   if(state.startsWith('done'))icon.innerHTML='<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -35,10 +35,18 @@ function taskRow(task){
   top.append(title,time);
   const bottom=document.createElement('div');
   bottom.className='task-bottom';
+  const pendingApprovals=Number(task.pending_approvals||0);
   const dot=statusIcon(task);
   const status=document.createElement('span');
-  status.textContent=taskStatusLabel(task);
+  status.textContent=pendingApprovals>0&&task.awaiting==='question'?uiText('status.awaitingQuestion','待回答'):taskStatusLabel(task);
+  if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
   bottom.append(dot,status);
+  if(pendingApprovals>0){
+    const badge=document.createElement('span');
+    badge.className='approval-badge';
+    badge.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingApprovals});
+    bottom.append(badge)
+  }
   if(task.unread){
     const badge=document.createElement('span');
     badge.className='unread-badge';

@@ -16,6 +16,7 @@ function isStaleFollowup(task,f){
 function antigravityStateText(task){
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length)return 'Antigravity 正在等待回答，请在问题框中选择或填写。';
+  if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Antigravity'});
   if(task?.desktop_awaiting_question&&task?.status==='running')return 'Antigravity 正在桌面端等待你回答提问。';
   const appMode=!antigravityUsesCli();
   if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||(appMode?'已排队：Antigravity 当前这一轮结束时自动在原会话继续。':'已排队：Antigravity 当前这一轮结束时立即通过 CLI 自动接力执行。');
@@ -33,6 +34,7 @@ function claudeStateText(task){
   if(task?.provider==='antigravity')return antigravityStateText(task);
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length)return 'Claude 正在等待回答，请在问题框中选择或填写。';
+  if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Claude'});
   if(task?.needs_approval)return 'Claude 正在等待你在桌面 App 中审批。';
   if(task?.needs_input&&task?.status==='running')return 'Claude 正在等待你在桌面 App 中处理。';
   if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||'已排队：Claude 当前这一轮结束时立即通过 CLI 自动接力执行。';
@@ -109,7 +111,8 @@ function renderComposer(task){
   const stopNotice=interruptNotice;
   $('confirmation-review').hidden=!followup?.confirmation_pending;
   $('confirmation-review-text').textContent='请先查看上方 '+providerName(task?.provider)+' 对需求的复述。确认后才会执行原任务。';
-  $('approval').hidden=followup?.status!=='needs_approval';
+  const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
+  $('approval').hidden=followup?.status!=='needs_approval'||hasUnifiedApprovals;
   $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
   const attempt=currentApprovalAttempt();
   $('approve').disabled=$('decline').disabled=!!attempt?.busy;
@@ -182,7 +185,7 @@ function renderComposer(task){
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
     state.textContent=stopNotice||(
-      waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
+      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
     renderClaudeComposer(task,action);
   }
   $('question-title').textContent=providerName(task?.provider)+' 正在等待你的回答';
@@ -192,6 +195,7 @@ function renderComposer(task){
   const preview=$('quote-preview');
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
+  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForTask==='function')Tatai.approvals.renderPermissionForTask(task,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips();
 }
 

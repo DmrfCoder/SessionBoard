@@ -45,5 +45,6 @@ function renderDraftComposer(){
   const state=$('followup-state');
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
+  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()
 }

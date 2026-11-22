@@ -699,13 +699,203 @@ p{margin:0}
   .tool-step{flex-wrap:wrap}
   .tool-summary{white-space:normal;word-break:break-word}
 }
+/* M2-3: Unified approval cards, sidebar approval badge, and composer permission tier control. */
+.approval-badge{display:inline-flex;align-items:center;border-radius:5px;background:#fff0d6;border:1px solid #f0b86b;color:#9a4508;padding:1px 6px;font-weight:750;font-size:10px;line-height:1.3;white-space:nowrap;flex:none}
+.approval-stream{max-width:850px;margin:18px auto 0;display:flex;flex-direction:column;gap:12px}
+.approval-stream[hidden]{display:none}
+.approval-card{border:1px solid #dce5ee;border-radius:12px;background:#fff;color:#223242;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.approval-card.is-pending{border-color:#e6c48a;border-left:4px solid #d97706;background:#fffdf8;padding:14px 16px;box-shadow:0 4px 16px rgba(24,52,80,.06)}
+.approval-card.is-restart-cancelled{border-color:#f0b86b;border-left:4px solid #c2410c;background:#fffaf2;padding:14px 16px;box-shadow:0 2px 10px rgba(194,65,12,.07)}
+.approval-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.approval-card-head-left{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.approval-meta{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.approval-status-pill{display:inline-flex;align-items:center;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:750;line-height:1.3;white-space:nowrap;flex:none}
+.approval-status-pill.is-pending{background:#fef0d5;color:#9a4508;border:1px solid #efc278}
+.approval-status-pill.is-restart{background:#fee8d6;color:#9a3412;border:1px solid #f3b07c}
+.approval-status-pill.is-approved{background:#e4f6ec;color:#186741;border:1px solid #b8e3cb}
+.approval-status-pill.is-denied{background:#fdeceb;color:#a33329;border:1px solid #f3c1bc}
+.approval-status-pill.is-expired{background:#f3f0ea;color:#786444;border:1px solid #ddd3c2}
+.approval-status-pill.is-superseded,.approval-status-pill.is-cancelled{background:#eef3f7;color:#52677b;border:1px solid #d3dfe9}
+.approval-kind{display:inline-flex;align-items:center;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700;background:#eef4fa;color:#27537a;border:1px solid #d2e1ef}
+.approval-kind.is-kind-command{background:#fef3d6;color:#8c540b;border-color:#f2d59a}
+.approval-kind.is-kind-file_change{background:#e3f5ec;color:#1c6e46;border-color:#bae2cd}
+.approval-kind.is-kind-network{background:#e3f5f8;color:#14687a;border-color:#bce2ea}
+.approval-kind.is-kind-mcp{background:#efe8fb;color:#5a3799;border-color:#d9c8f4}
+.approval-kind.is-kind-permission_grant{background:#fdece3;color:#9a3412;border-color:#f4cbb6}
+.approval-tool{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;color:#23394f;background:#edf2f7;border:1px solid #d8e2ec;border-radius:4px;padding:1px 6px}
+.approval-endpoint{font-size:11px;color:#5e7488}
+.approval-countdown{font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;color:#8a5514;background:#fdf3dd;border:1px solid #edd29d;border-radius:999px;padding:2px 9px;white-space:nowrap;flex:none}
+.approval-countdown.is-urgent{color:#b42318;background:#feeceb;border-color:#f5b7b1}
+.approval-countdown.is-expired{color:#6a5a44;background:#f3efe9;border-color:#dbd1c2}
+.approval-title{margin:0 0 8px;font-size:14px;font-weight:700;line-height:1.45;color:#1b2c3d}
+.approval-detail-content{display:flex;flex-direction:column;gap:8px}
+.approval-summary{margin:0;color:#41566a;font-size:12.5px;line-height:1.55;white-space:pre-wrap}
+.approval-risk{border:1px solid #f3b5a4;background:#fff2ed;border-radius:8px;padding:8px 10px;color:#9a2f1a;font-size:12px}
+.approval-risk-head{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.approval-risk-badge{display:inline-flex;align-items:center;border-radius:4px;background:#dc2626;color:#fff;padding:1px 6px;font-size:10.5px;font-weight:750;flex:none}
+.approval-risk-reason{font-weight:600;line-height:1.45}
+.approval-risk-flags{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.approval-risk-flag{display:inline-flex;align-items:center;border-radius:4px;background:#ffe4db;border:1px solid #f4b7a5;color:#8f2414;padding:1px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
+.approval-cwd{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;font-size:12px;color:#52697d}
+.approval-cwd-label{font-weight:650;flex:none}
+.approval-cwd-value{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:#eef3f8;border:1px solid #dbe4ee;border-radius:4px;padding:1px 6px;color:#22384e}
+.approval-command-wrap{border:1px solid #26384d;border-radius:8px;overflow:hidden;background:#172535}
+.approval-command-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:#1e3044;border-bottom:1px solid #2b4057;color:#a9bfd6;font-size:11px}
+.approval-command-label{font-weight:700}
+.approval-copy-btn{border:1px solid #3c546e;background:#263b52;color:#dce8f5;border-radius:5px;padding:2px 8px;font-size:11px;font-weight:650;cursor:pointer}
+.approval-copy-btn:hover{background:#324c68;color:#fff}
+.approval-copy-btn.is-copied{border-color:#2f9e5b;background:#1f6f43;color:#fff}
+.approval-code{margin:0;padding:10px 12px;background:#172535;color:#e6edf5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+.approval-code.is-collapsed{max-height:12.5em;overflow:hidden;position:relative}
+.approval-code.is-collapsed:after{content:"";position:absolute;left:0;right:0;bottom:0;height:36px;background:linear-gradient(to bottom,#17253500,#172535f5);pointer-events:none}
+.approval-fold-btn{display:block;width:100%;border:0;border-top:1px solid #2b4057;background:#1e3044;color:#bfd5ec;padding:5px 10px;font-size:11px;font-weight:650;cursor:pointer;text-align:center}
+.approval-fold-btn:hover{background:#273e57;color:#fff}
+.approval-files{display:flex;flex-direction:column;gap:6px}
+.approval-files-head{font-size:12px;font-weight:700;color:#3d556b}
+.approval-files-list{display:flex;flex-direction:column;gap:5px}
+.approval-file-item{border:1px solid #dde6ef;border-radius:8px;background:#f8fafc;padding:7px 10px}
+.approval-file-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.approval-file-change{display:inline-flex;align-items:center;border-radius:4px;padding:1px 6px;font-size:10.5px;font-weight:750;flex:none}
+.approval-file-change.is-add{background:#e3f5ec;color:#176940;border:1px solid #b7e2cb}
+.approval-file-change.is-update{background:#e6f1fc;color:#195793;border:1px solid #bfd9f4}
+.approval-file-change.is-delete{background:#fdeceb;color:#a82e25;border:1px solid #f4beb9}
+.approval-file-change.is-move{background:#efe8fb;color:#5a3799;border:1px solid #d9c8f4}
+.approval-file-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#22384e}
+.approval-file-diff{margin-top:6px}
+.approval-file-diff-summary{cursor:pointer;font-size:11.5px;font-weight:650;color:#245a8a;user-select:none}
+.approval-diff-pre{margin:6px 0 0;padding:8px 0;border-radius:6px;background:#152230;color:#dfe8f2;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.5;overflow-x:auto}
+.approval-diff-pre .diff-line{display:block;padding:0 10px;white-space:pre}
+.approval-diff-pre .diff-add{background:#163d2b;color:#a7f3c8}
+.approval-diff-pre .diff-del{background:#471e22;color:#fecaca}
+.approval-diff-pre .diff-hunk{background:#1d3550;color:#93c5fd}
+.approval-diff-pre .diff-meta{color:#94a8bd}
+.approval-text-label{margin-top:6px;font-size:11px;font-weight:700;color:#52697d}
+.approval-old-text,.approval-new-text{margin-top:4px;border-radius:6px;max-height:16em;overflow:auto}
+.approval-files-truncated{font-size:11.5px;color:#725d36;background:#fbf5e6;border:1px solid #ebdcba;border-radius:6px;padding:4px 8px}
+.approval-raw{border:1px solid #e1e8f0;border-radius:8px;background:#f7f9fb;padding:5px 9px}
+.approval-raw-summary{cursor:pointer;font-size:11.5px;font-weight:650;color:#526a80;user-select:none}
+.approval-raw-pre{margin-top:6px;border-radius:6px;max-height:16em;overflow:auto}
+.approval-remote-cap-notice{margin-top:10px;border:1px solid #ead19a;background:#fef8eb;border-radius:8px;padding:8px 10px;color:#7a5216;font-size:12px;line-height:1.5}
+.approval-restart-alert{border:1px solid #f2b46b;background:#fff4e5;border-radius:8px;padding:9px 11px;color:#92400e;font-size:12.5px;font-weight:650;line-height:1.55;margin-bottom:6px}
+.approval-card-notice{margin-top:10px;border-radius:8px;padding:8px 10px;font-size:12px;font-weight:600;line-height:1.5}
+.approval-card-notice.is-error{background:#fdeceb;border:1px solid #f3c1bc;color:#a33329}
+.approval-card-notice.is-warn{background:#fff4e5;border:1px solid #f0c282;color:#9a4508}
+.approval-card-notice.is-info{background:#eef5fc;border:1px solid #c7ddf3;color:#1d5485}
+.approval-card-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.approval-btn{border:1px solid #cddae6;border-radius:8px;padding:7px 12px;background:#fff;color:#274057;font-size:12px;font-weight:650;cursor:pointer;line-height:1.3;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.approval-btn:disabled{opacity:.55;cursor:not-allowed}
+.approval-btn:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
+.approval-btn.is-primary{background:#184a75;border-color:#184a75;color:#fff}
+.approval-btn.is-primary:hover:not(:disabled){background:#0f3b61;border-color:#0f3b61}
+.approval-btn.is-secondary{background:#eef5fb;border-color:#bdd5ea;color:#184a75}
+.approval-btn.is-secondary:hover:not(:disabled){background:#e0eef9;border-color:#9ec2e2}
+.approval-btn.is-danger-outline{background:#fff7f6;border-color:#e6b6b1;color:#a33329}
+.approval-btn.is-danger-outline:hover:not(:disabled){background:#fdebe9;border-color:#da9891}
+.approval-btn.is-danger{background:#b8372c;border-color:#b8372c;color:#fff}
+.approval-btn.is-danger:hover:not(:disabled){background:#9c2c22;border-color:#9c2c22}
+.approval-btn.is-turbo-confirm{background:#c2410c;border-color:#c2410c;color:#fff}
+.approval-btn.is-turbo-confirm:hover:not(:disabled){background:#9a3412;border-color:#9a3412}
+.approval-btn.is-ghost{background:transparent;border-color:#d4dfe9;color:#52697d}
+.approval-btn.is-ghost:hover:not(:disabled){background:#f1f5f9}
+.approval-deny-form{margin-top:10px;padding:10px 12px;border:1px solid #e6c6c2;border-radius:9px;background:#fff8f7;display:flex;flex-direction:column;gap:7px}
+.approval-deny-label{font-size:12px;font-weight:700;color:#7f2a22}
+.approval-deny-input{width:100%;padding:8px 10px;border:1px solid #d7b6b2;border-radius:7px;background:#fff;color:#223242;font:inherit;font-size:13px;line-height:1.5;resize:vertical;outline:none}
+.approval-deny-input:focus{border-color:#b8372c;box-shadow:0 0 0 3px #b8372c1a}
+.approval-inline-error{font-size:12px;font-weight:650;color:#b42318}
+.approval-deny-actions{display:flex;flex-wrap:wrap;gap:8px}
+details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border-radius:10px;padding:0}
+.approval-terminal-summary{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;list-style:none;font-size:12.5px}
+.approval-terminal-summary::-webkit-details-marker{display:none}
+.approval-terminal-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2d4256;font-weight:600}
+.approval-via-pill{font-size:11px;font-weight:650;color:#536b80;background:#e8eff6;border-radius:999px;padding:1px 8px;white-space:nowrap;flex:none}
+.approval-undelivered-pill{font-size:10.5px;font-weight:750;color:#9a4508;background:#ffedd5;border:1px solid #f4bc78;border-radius:999px;padding:1px 7px;white-space:nowrap;flex:none}
+.approval-terminal-body{padding:0 12px 12px;border-top:1px solid #e6edf4;display:flex;flex-direction:column;gap:8px}
+.approval-resolution-meta{padding-top:9px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:#4f6478}
+.approval-resolution-line{line-height:1.45}
+
+/* Composer permission tier indicator pill & override selector */
+.composer-toolbar{flex-wrap:wrap}
+.composer-toolbar-controls{display:flex;align-items:center;gap:6px;margin-left:auto;min-width:0;flex-wrap:wrap}
+.permission-control{display:inline-flex;align-items:center;min-width:0}
+.permission-control[hidden]{display:none}
+.permission-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border:1px solid #cddbe8;border-radius:999px;background:#f4f8fc;color:#294c6b;font-size:12px;font-weight:650;cursor:pointer;white-space:nowrap;line-height:1.3;transition:border-color .15s ease,background .15s ease,color .15s ease,box-shadow .15s ease}
+.permission-pill:hover{border-color:#9fc0de;background:#ebf3fb}
+.permission-pill:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
+.permission-pill .chevron{font-size:13px;line-height:1;margin-top:-2px;transition:transform .15s ease}
+.permission-pill[aria-expanded="true"] .chevron{transform:rotate(180deg)}
+.permission-dot{width:7px;height:7px;border-radius:50%;flex:none;background:currentColor}
+.permission-pill.tier-ask{border-color:#cddbe8;background:#f4f8fc;color:#274e70}
+.permission-pill.tier-ask .permission-dot{background:#3687e4}
+.permission-pill.tier-auto_edit{border-color:#b8dfc9;background:#effaf4;color:#176640}
+.permission-pill.tier-auto_edit:hover{border-color:#8eceac;background:#e4f5ec}
+.permission-pill.tier-auto_edit .permission-dot{background:#21965f}
+.permission-pill.tier-turbo{border:1.5px solid #dc5b16;background:linear-gradient(135deg,#fff1dd,#ffe1cc);color:#a9320a;font-weight:750;box-shadow:0 0 0 2px #f9731624}
+.permission-pill.tier-turbo:hover{border-color:#c2410c;background:linear-gradient(135deg,#ffe9ca,#ffd5b8);color:#8f2506}
+.permission-pill.tier-turbo .permission-dot{background:#dc2626}
+.permission-pill.tier-host{border:1px dashed #c8d5e1;background:#f4f7fa;color:#566b7e}
+.permission-pill.tier-host:hover{border-color:#aebfce;background:#edf2f7}
+.permission-pill.tier-host .permission-dot{background:#8295a7}
+.permission-override-tag{display:inline-flex;align-items:center;border-radius:999px;padding:0 5px;font-size:10px;font-weight:750;background:#184a7518;color:inherit;border:1px solid currentColor;line-height:1.4}
+.permission-pill.tier-turbo .permission-override-tag{background:#dc26261a}
+.permission-readonly-note{margin:0 0 10px;padding:7px 11px;border:1px solid #dce6ef;border-radius:8px;background:#f5f8fb;color:#4f667a;font-size:12px;line-height:1.5}
+.permission-readonly-note[hidden]{display:none}
+.permission-panel{display:flex;flex-direction:column;gap:10px;margin:0 0 10px;padding:12px 14px;border:1px solid #dbe5ef;border-radius:12px;background:#fff;box-shadow:0 8px 24px rgba(24,52,80,.08),0 1px 2px rgba(24,52,80,.06)}
+.permission-panel[hidden]{display:none}
+.permission-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.permission-panel-title-wrap{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.permission-panel-title{font-size:13px;font-weight:750;color:#1e3448}
+.permission-panel-endpoint{font-size:11.5px;font-weight:600;color:#5c7489}
+.permission-panel-default{font-size:11px;color:#6c8194;background:#f1f6fa;border-radius:999px;padding:2px 8px}
+.permission-option-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.permission-option{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:9px 10px;border:1px solid #d7e2ec;border-radius:10px;background:#fbfdff;color:#273e52;text-align:left;cursor:pointer;transition:border-color .12s ease,background .12s ease,box-shadow .12s ease}
+.permission-option:hover:not(:disabled){border-color:#9fbdd9;background:#f3f8fd}
+.permission-option:disabled{opacity:.55;cursor:not-allowed}
+.permission-option:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
+.permission-option.is-selected{border-color:#1f5f99;background:#edf5fd;box-shadow:0 0 0 1px #1f5f99}
+.permission-option.tier-auto_edit.is-selected{border-color:#1f8655;background:#eefaf4;box-shadow:0 0 0 1px #1f8655}
+.permission-option.tier-turbo{border-color:#f0c399;background:#fffaf4}
+.permission-option.tier-turbo:hover:not(:disabled){border-color:#e28d45;background:#fff2e3}
+.permission-option.tier-turbo.is-selected{border-color:#dc5b16;background:#ffeedd;box-shadow:0 0 0 1px #dc5b16}
+.permission-option.tier-turbo .permission-dot{background:#dc2626}
+.permission-option.tier-ask .permission-dot{background:#3687e4}
+.permission-option.tier-auto_edit .permission-dot{background:#21965f}
+.permission-option-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.permission-option-label{font-size:12.5px;font-weight:700}
+.permission-option.tier-turbo .permission-option-label{color:#a9320a}
+.permission-option-desc{font-size:11px;line-height:1.45;color:#5d7387}
+.permission-turbo-confirm{border:1px solid #eba56e;background:#fff4e8;border-radius:10px;padding:10px 12px;color:#8c2d0b;display:flex;flex-direction:column;gap:5px}
+.permission-turbo-confirm-title{font-size:12.5px;font-weight:750}
+.permission-turbo-confirm-body{margin:0;font-size:12.5px;font-weight:650;line-height:1.5}
+.permission-turbo-confirm-sub{margin:0;font-size:11.5px;color:#9a4a24;line-height:1.45}
+.permission-turbo-confirm-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
+.permission-error{border:1px solid #f3c1bc;background:#fdeceb;border-radius:8px;padding:8px 10px;color:#a33329;font-size:12px;font-weight:600;line-height:1.5}
+.permission-panel-foot{display:flex;justify-content:flex-end;border-top:1px solid #eaf0f5;padding-top:8px}
+.permission-reset-btn{border:1px solid #cad8e6;border-radius:7px;background:#f5f9fc;color:#27537a;padding:5px 10px;font-size:12px;font-weight:650;cursor:pointer}
+.permission-reset-btn:hover:not(:disabled){background:#e7f1fa;border-color:#a5c2dc}
+.permission-reset-btn:disabled{opacity:.55;cursor:not-allowed}
+.draft-permission-note{margin-top:8px;padding:8px 10px;border:1px solid #dce6ef;border-radius:8px;background:#f5f9fc;color:#3d576e;font-size:12px;line-height:1.5}
+.draft-permission-note.tier-turbo{border-color:#f0b878;background:#fff4e6;color:#9a3412}
+
+@media(max-width:760px){
+  .approval-card.is-pending,.approval-card.is-restart-cancelled{padding:12px 13px}
+  .approval-btn{padding:8px 12px;min-height:36px}
+  .approval-deny-input{font-size:16px}
+  .permission-option-list{grid-template-columns:1fr}
+  .composer-toolbar-controls{margin-left:0}
+  .permission-pill{font-size:11.5px}
+}
+@media(prefers-reduced-motion:reduce){
+  .approval-btn,.permission-pill,.permission-pill .chevron,.permission-option{transition:none}
+}
 </style>
 </head>
 <body><main class="shell" id="shell">
   <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"></span><h1>AI SessionBoard</h1><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quotas"><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><div class="counts"><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span><span id="connection" class="connection loading">看板服务连接中…</span></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label">最近任务</span><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">项目</button></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
-  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹ 任务</button><div class="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><div class="detail-meta"><span class="status" id="detail-status"></span><span id="detail-id"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="subtle-button pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话">置顶</button><button class="subtle-button" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="subtle-button" id="copy-screen" type="button" hidden>复制终端命令</button><a class="open-app" id="open-app" href="#">在 Codex 中打开 ↗</a></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div></div>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹ 任务</button><div class="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><div class="detail-meta"><span class="status" id="detail-status"></span><span id="detail-id"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="subtle-button pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话">置顶</button><button class="subtle-button" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="subtle-button" id="copy-screen" type="button" hidden>复制终端命令</button><a class="open-app" id="open-app" href="#">在 Codex 中打开 ↗</a></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
-      <div class="composer-toolbar"><div class="relay-state" id="relay-state" role="status" title="当前任务的追问执行通道">本机 CLI：就绪</div><div class="followup-state" id="followup-state" role="status"></div><button class="settings-toggle" id="settings-toggle" type="button" aria-expanded="false" aria-controls="settings-panel" aria-label="调整模型和思考深度"><span class="settings-icon" aria-hidden="true">✦</span><span id="settings-summary">任务默认设置</span><span class="chevron" aria-hidden="true">⌄</span></button></div>
+      <div class="composer-toolbar"><div class="relay-state" id="relay-state" role="status" title="当前任务的追问执行通道">本机 CLI：就绪</div><div class="followup-state" id="followup-state" role="status"></div><div class="composer-toolbar-controls"><div class="permission-control" id="permission-control" hidden><button class="permission-pill" id="permission-pill" type="button" aria-expanded="false" aria-controls="permission-panel" aria-label="当前会话权限档位"><span class="permission-dot" aria-hidden="true"></span><span class="permission-pill-label" id="permission-pill-label">每次询问</span><span class="permission-override-tag" id="permission-override-tag" hidden>本会话</span><span class="chevron" id="permission-pill-chevron" aria-hidden="true">⌄</span></button></div><button class="settings-toggle" id="settings-toggle" type="button" aria-expanded="false" aria-controls="settings-panel" aria-label="调整模型和思考深度"><span class="settings-icon" aria-hidden="true">✦</span><span id="settings-summary">任务默认设置</span><span class="chevron" aria-hidden="true">⌄</span></button></div></div>
+      <div class="permission-readonly-note" id="permission-readonly-note" role="note" hidden></div>
+      <div class="permission-panel" id="permission-panel" hidden role="region" aria-label="本会话权限档位"></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
       <section class="question-panel" id="question-panel" hidden aria-label="等待回答的问题"><h3 id="question-title">Codex 正在等待你的回答</h3><div id="question-forms"></div><div class="question-notice" id="question-notice" role="status"></div></section>
@@ -722,6 +912,1702 @@ p{margin:0}
 <script src="/assets/vendor/purify.min.js"></script>
 <script>'use strict';
 (() => {
+  // web/src/approvals/api.js
+  async function parseBody(response) {
+    if (!response) return { data: null, parseError: true };
+    if (typeof response.text === "function") {
+      const raw = await response.text();
+      if (!raw) return { data: {}, parseError: false };
+      try {
+        return { data: JSON.parse(raw), parseError: false };
+      } catch {
+        return { data: null, parseError: true };
+      }
+    }
+    if (typeof response.json === "function") {
+      try {
+        return { data: await response.json(), parseError: false };
+      } catch {
+        return { data: null, parseError: true };
+      }
+    }
+    return { data: null, parseError: true };
+  }
+  async function requestJson(net2, path, options = {}) {
+    if (!net2 || typeof net2.request !== "function") {
+      throw new Error("Tatai.net.request is unavailable");
+    }
+    const init = { cache: "no-store", ...options };
+    const response = await net2.request(path, init);
+    const { data, parseError } = await parseBody(response);
+    return {
+      ok: Boolean(response?.ok),
+      status: Number(response?.status || 0),
+      data: data && typeof data === "object" ? data : {},
+      parseError
+    };
+  }
+  function fetchSessionApprovals(net2, sessionId) {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return requestJson(net2, `/api/approvals${qs}`, { method: "GET" });
+  }
+  function fetchApprovalDetail(net2, ticketId) {
+    return requestJson(net2, `/api/approvals/${encodeURIComponent(ticketId)}`, { method: "GET" });
+  }
+  function decideApproval(net2, ticketId, { decision, message } = {}) {
+    const payload = { decision };
+    if (typeof message === "string") payload.message = message;
+    return requestJson(net2, `/api/approvals/${encodeURIComponent(ticketId)}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+  }
+  function fetchPermissions(net2) {
+    return requestJson(net2, "/api/permissions", { method: "GET" });
+  }
+  function updateSessionPermission(net2, sessionId, tier) {
+    return requestJson(net2, `/api/sessions/${encodeURIComponent(sessionId)}/permission`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tier })
+    });
+  }
+
+  // web/src/approvals/constants.js
+  var TIERS = Object.freeze(["ask", "auto_edit", "turbo", "host"]);
+  var CONFIGURABLE_TIERS = Object.freeze(["ask", "auto_edit", "turbo"]);
+  var ENDPOINTS = Object.freeze([
+    "claude_app",
+    "claude_cli",
+    "codex_app",
+    "codex_cli",
+    "antigravity_app",
+    "antigravity_cli",
+    "trae"
+  ]);
+  var HOST_ONLY_ENDPOINTS = /* @__PURE__ */ new Set(["antigravity_app", "trae"]);
+  var DECISION_ORDER = Object.freeze([
+    "allow_once",
+    "allow_session",
+    "deny",
+    "deny_with_message",
+    "deny_and_stop"
+  ]);
+  var ALLOW_DECISIONS = /* @__PURE__ */ new Set(["allow_once", "allow_session"]);
+  var DENY_DECISIONS = /* @__PURE__ */ new Set(["deny", "deny_with_message", "deny_and_stop"]);
+  var TERMINAL_STATES = /* @__PURE__ */ new Set(["approved", "denied", "expired", "superseded", "cancelled"]);
+  var TURBO_CONFIRM_STORAGE_KEY = "tatai-turbo-risk-confirmed";
+  var COMMAND_FOLD_LINES = 8;
+  var COMMAND_FOLD_CHARS = 480;
+  function isTerminalState(state) {
+    return TERMINAL_STATES.has(state);
+  }
+  function filterAllowedActions(actions) {
+    if (!Array.isArray(actions)) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const action of actions) {
+      if (DECISION_ORDER.includes(action) && !seen.has(action)) {
+        seen.add(action);
+        out.push(action);
+      }
+    }
+    return out;
+  }
+  function isRemoteCappedPending(ticket) {
+    if (!ticket || ticket.state !== "pending") return false;
+    const actions = filterAllowedActions(ticket.actions);
+    if (!actions.length) return false;
+    const hasAllow = actions.some((action) => ALLOW_DECISIONS.has(action));
+    if (hasAllow) return false;
+    const hasDeny = actions.some((action) => DENY_DECISIONS.has(action));
+    if (!hasDeny) return false;
+    if (Array.isArray(ticket.options) && ticket.options.length > 0) {
+      return ticket.options.some((action) => ALLOW_DECISIONS.has(action));
+    }
+    return true;
+  }
+  function isRestartCancelled(ticket) {
+    if (!ticket || ticket.state !== "cancelled") return false;
+    const reason = String(ticket.state_reason || "");
+    return /看板重启|重启.*作废|重启.*重新发起|重启|restart/i.test(reason);
+  }
+  function hasTicketDetail(ticket) {
+    const detail = ticket?.detail;
+    if (!detail || typeof detail !== "object") return false;
+    if (typeof detail.command === "string" && detail.command.length > 0) return true;
+    if (typeof detail.cwd === "string" && detail.cwd.length > 0) return true;
+    if (Array.isArray(detail.files) && detail.files.length > 0) return true;
+    if (Array.isArray(detail.actions) && detail.actions.length > 0) return true;
+    if (detail.raw !== void 0 && detail.raw !== null) return true;
+    return false;
+  }
+  function countLines(text) {
+    const raw = String(text || "");
+    if (!raw) return 0;
+    return raw.replace(/\r?\n$/, "").split(/\r?\n/).length;
+  }
+  function formatCountdown(expiresAt, nowSec = Date.now() / 1e3) {
+    const target = Number(expiresAt);
+    if (!Number.isFinite(target) || target <= 0) return null;
+    const remaining = Math.max(0, Math.ceil(target - nowSec));
+    if (remaining <= 0) {
+      return { remainingSeconds: 0, text: "00:00", expired: true, urgent: true };
+    }
+    let text;
+    if (remaining >= 6e3) {
+      const hours = Math.floor(remaining / 3600);
+      const mins = Math.floor(remaining % 3600 / 60);
+      const secs = remaining % 60;
+      text = `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    } else {
+      const mins = Math.floor(remaining / 60);
+      const secs = remaining % 60;
+      text = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    }
+    return {
+      remainingSeconds: remaining,
+      text,
+      expired: false,
+      urgent: remaining <= 60
+    };
+  }
+  function resolveSessionEndpoint(task, { antigravityUsesCli = false } = {}) {
+    if (task?.endpoint && ENDPOINTS.includes(task.endpoint)) return task.endpoint;
+    const provider = task?.provider || "codex";
+    if (provider === "trae") return "trae";
+    if (provider === "antigravity") return antigravityUsesCli ? "antigravity_cli" : "antigravity_app";
+    if (provider === "claude") return "claude_cli";
+    return "codex_cli";
+  }
+  function resolveDraftEndpoint(host, { antigravityUsesCli = false } = {}) {
+    if (host === "claude") return "claude_cli";
+    if (host === "antigravity") return antigravityUsesCli ? "antigravity_cli" : "antigravity_app";
+    if (host === "trae") return "trae";
+    return "codex_cli";
+  }
+  function allowedTiersForEndpoint(endpoint, permissionsSnapshot = null) {
+    const ep = permissionsSnapshot?.endpoints?.[endpoint];
+    if (Array.isArray(ep?.allowed_tiers) && ep.allowed_tiers.length > 0) {
+      return ep.allowed_tiers.slice();
+    }
+    if (HOST_ONLY_ENDPOINTS.has(endpoint)) return ["host"];
+    return CONFIGURABLE_TIERS.slice();
+  }
+  function isReadonlyEndpoint(endpoint, permissionsSnapshot = null) {
+    const ep = permissionsSnapshot?.endpoints?.[endpoint];
+    if (ep && typeof ep.readonly === "boolean") return ep.readonly;
+    const allowed = allowedTiersForEndpoint(endpoint, permissionsSnapshot);
+    return allowed.length === 1 && allowed[0] === "host";
+  }
+  function endpointDisplayName(endpoint, permissionsSnapshot, t) {
+    const ep = permissionsSnapshot?.endpoints?.[endpoint];
+    if (ep?.display_name) return ep.display_name;
+    return t(`permissions.endpoints.${endpoint}`, void 0, endpoint || "");
+  }
+  function tierLabel(tier, t) {
+    const key = TIERS.includes(tier) ? tier : "ask";
+    return t(`permissions.tiers.${key}`, void 0, key);
+  }
+  function tierDescription(tier, permissionsSnapshot, t) {
+    const opt = Array.isArray(permissionsSnapshot?.tier_options) ? permissionsSnapshot.tier_options.find((item) => item?.id === tier) : null;
+    if (opt?.description) return opt.description;
+    const key = TIERS.includes(tier) ? tier : "ask";
+    return t(`permissions.descriptions.${key}`, void 0, "");
+  }
+  function viaLabel(decidedBy, t) {
+    const via = decidedBy?.via;
+    if (via === "local" || via === "remote" || via === "feishu" || via === "system") {
+      return t(`approvals.via.${via}`, void 0, via);
+    }
+    return t("approvals.via.unknown", void 0, "其他端");
+  }
+  function outcomeKeyForTicket(ticket) {
+    if (!ticket) return "cancelled";
+    if (ticket.state === "approved") {
+      return ticket.decision === "allow_session" ? "approved_session" : "approved_once";
+    }
+    if (ticket.state === "denied") {
+      if (ticket.decision === "deny_and_stop") return "denied_and_stop";
+      if (ticket.decision === "deny_with_message") return "denied_with_message";
+      return "denied";
+    }
+    if (ticket.state === "expired") return "expired";
+    if (ticket.state === "superseded") return "superseded";
+    if (isRestartCancelled(ticket)) return "restart_cancelled";
+    return "cancelled";
+  }
+  function classifyDiffLines(diffText) {
+    const lines = String(diffText || "").replace(/\r\n/g, "\n").split("\n");
+    return lines.map((line) => {
+      if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
+        return { type: "meta", text: line };
+      }
+      if (line.startsWith("@@")) return { type: "hunk", text: line };
+      if (line.startsWith("+")) return { type: "add", text: line };
+      if (line.startsWith("-")) return { type: "del", text: line };
+      return { type: "ctx", text: line };
+    });
+  }
+  function formatRawDetail(raw) {
+    if (raw === void 0 || raw === null) return "";
+    if (typeof raw === "string") return raw;
+    try {
+      return JSON.stringify(raw, null, 2);
+    } catch {
+      return String(raw);
+    }
+  }
+
+  // web/src/approvals/cards.js
+  var ACTION_STYLE_CLASS = {
+    allow_once: "is-primary",
+    allow_session: "is-secondary",
+    deny: "is-danger-outline",
+    deny_with_message: "is-danger-outline",
+    deny_and_stop: "is-danger"
+  };
+  function makeEl(doc, tag, className = "", text = "") {
+    const el = doc.createElement(tag);
+    if (className) el.className = className;
+    if (text !== "" && text !== null && text !== void 0) el.textContent = String(text);
+    return el;
+  }
+  function formatDecisionTime(timestamp) {
+    const num = Number(timestamp);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    try {
+      return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date(num * 1e3));
+    } catch {
+      return "";
+    }
+  }
+  function createApprovalCardsRenderer({
+    doc = globalThis.document,
+    i18n: i18n2,
+    now = () => Date.now() / 1e3,
+    copyText = null,
+    setTimeoutFn = globalThis.setTimeout,
+    clearTimeoutFn = globalThis.clearTimeout,
+    onDecide = () => {
+    },
+    onFocusPrompt = null
+  } = {}) {
+    const t = (key, vars, fallback) => i18n2 && typeof i18n2.t === "function" ? i18n2.t(key, vars, fallback) : fallback ?? key;
+    const expandedTerminalIds = /* @__PURE__ */ new Set();
+    const expandedCommandIds = /* @__PURE__ */ new Set();
+    const denyFormOpenIds = /* @__PURE__ */ new Set();
+    const denyDraftByTicket = /* @__PURE__ */ new Map();
+    const denyErrorByTicket = /* @__PURE__ */ new Map();
+    const submittingByTicket = /* @__PURE__ */ new Map();
+    const noticeByTicket = /* @__PURE__ */ new Map();
+    let lastContainer = null;
+    let lastTickets = [];
+    let lastOptions = {};
+    function setSubmitting(ticketId, decision) {
+      if (decision) submittingByTicket.set(ticketId, decision);
+      else submittingByTicket.delete(ticketId);
+    }
+    function setNotice(ticketId, notice) {
+      if (notice && notice.text) noticeByTicket.set(ticketId, notice);
+      else noticeByTicket.delete(ticketId);
+    }
+    function markExpanded(ticketId, expanded = true) {
+      if (expanded) expandedTerminalIds.add(ticketId);
+      else expandedTerminalIds.delete(ticketId);
+    }
+    function clearDraft(ticketId) {
+      denyFormOpenIds.delete(ticketId);
+      denyDraftByTicket.delete(ticketId);
+      denyErrorByTicket.delete(ticketId);
+    }
+    function rerender() {
+      if (lastContainer) render(lastContainer, lastTickets, lastOptions);
+    }
+    async function runCopy(text) {
+      if (typeof copyText === "function") {
+        try {
+          return await copyText(text);
+        } catch {
+          return false;
+        }
+      }
+      try {
+        if (globalThis.navigator?.clipboard?.writeText) {
+          await globalThis.navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+    function buildRiskBanner(risk) {
+      if (!risk || typeof risk !== "object") return null;
+      const reason = typeof risk.reason === "string" ? risk.reason.trim() : "";
+      const flags = Array.isArray(risk.flags) ? risk.flags.filter((f) => f !== null && f !== void 0 && String(f).trim() !== "") : [];
+      if (!reason && !flags.length) return null;
+      const box = makeEl(doc, "div", "approval-risk");
+      box.setAttribute("role", "note");
+      const head = makeEl(doc, "div", "approval-risk-head");
+      head.append(makeEl(doc, "span", "approval-risk-badge", t("approvals.riskTitle", void 0, "风险提示")));
+      if (reason) head.append(makeEl(doc, "span", "approval-risk-reason", reason));
+      box.append(head);
+      if (flags.length) {
+        const list = makeEl(doc, "div", "approval-risk-flags");
+        for (const flag of flags) {
+          list.append(makeEl(doc, "span", "approval-risk-flag", String(flag)));
+        }
+        box.append(list);
+      }
+      return box;
+    }
+    function buildCommandBlock(ticketId, command) {
+      const raw = String(command || "");
+      if (!raw) return null;
+      const wrap = makeEl(doc, "div", "approval-command-wrap");
+      const bar = makeEl(doc, "div", "approval-command-bar");
+      bar.append(makeEl(doc, "span", "approval-command-label", t("approvals.commandLabel", void 0, "命令")));
+      const copyBtn = makeEl(doc, "button", "approval-copy-btn", t("common.copy", void 0, "复制"));
+      copyBtn.type = "button";
+      copyBtn.setAttribute("aria-label", t("approvals.copyCommand", void 0, "复制命令"));
+      let copyTimer = null;
+      copyBtn.addEventListener("click", async () => {
+        const ok = await runCopy(raw);
+        copyBtn.textContent = ok ? t("common.copied", void 0, "已复制") : t("common.copyFailed", void 0, "复制失败");
+        copyBtn.classList.toggle("is-copied", !!ok);
+        if (copyTimer) clearTimeoutFn(copyTimer);
+        copyTimer = setTimeoutFn(() => {
+          copyBtn.textContent = t("common.copy", void 0, "复制");
+          copyBtn.classList.remove("is-copied");
+        }, 1500);
+      });
+      bar.append(copyBtn);
+      wrap.append(bar);
+      const lineCount = countLines(raw);
+      const collapsible = lineCount > COMMAND_FOLD_LINES || raw.length > COMMAND_FOLD_CHARS;
+      const expanded = expandedCommandIds.has(ticketId);
+      const pre = makeEl(doc, "pre", "approval-code" + (collapsible && !expanded ? " is-collapsed" : ""));
+      const code = makeEl(doc, "code", "", raw);
+      pre.append(code);
+      wrap.append(pre);
+      if (collapsible) {
+        const foldBtn = makeEl(
+          doc,
+          "button",
+          "approval-fold-btn",
+          expanded ? t("approvals.collapseCommand", void 0, "收起命令") : t("approvals.expandCommand", { count: lineCount }, `展开全部命令（共 ${lineCount} 行）`)
+        );
+        foldBtn.type = "button";
+        foldBtn.setAttribute("aria-expanded", String(expanded));
+        foldBtn.addEventListener("click", () => {
+          const nextOpen = !expandedCommandIds.has(ticketId);
+          if (nextOpen) expandedCommandIds.add(ticketId);
+          else expandedCommandIds.delete(ticketId);
+          pre.classList.toggle("is-collapsed", !nextOpen);
+          foldBtn.setAttribute("aria-expanded", String(nextOpen));
+          foldBtn.textContent = nextOpen ? t("approvals.collapseCommand", void 0, "收起命令") : t("approvals.expandCommand", { count: lineCount }, `展开全部命令（共 ${lineCount} 行）`);
+        });
+        wrap.append(foldBtn);
+      }
+      return wrap;
+    }
+    function buildFilesBlock(files, truncatedCount) {
+      if (!Array.isArray(files) || !files.length) return null;
+      const section = makeEl(doc, "div", "approval-files");
+      section.append(makeEl(doc, "div", "approval-files-head", t("approvals.filesLabel", { count: files.length }, `文件变更（${files.length}）`)));
+      const list = makeEl(doc, "div", "approval-files-list");
+      for (const file of files) {
+        if (!file || typeof file !== "object") continue;
+        const item = makeEl(doc, "div", "approval-file-item");
+        const row = makeEl(doc, "div", "approval-file-row");
+        const change = ["add", "update", "delete", "move"].includes(file.change) ? file.change : "update";
+        row.append(makeEl(doc, "span", `approval-file-change is-${change}`, t(`approvals.fileChanges.${change}`, void 0, change)));
+        const pathText = file.move_path ? `${file.path || ""} → ${file.move_path}` : String(file.path || "");
+        row.append(makeEl(doc, "code", "approval-file-path", pathText));
+        item.append(row);
+        const hasDiff = typeof file.diff === "string" && file.diff.length > 0;
+        const hasOld = typeof file.old_text === "string" && file.old_text.length > 0;
+        const hasNew = typeof file.new_text === "string" && file.new_text.length > 0;
+        if (hasDiff || hasOld || hasNew) {
+          const details = makeEl(doc, "details", "approval-file-diff");
+          const summary = makeEl(
+            doc,
+            "summary",
+            "approval-file-diff-summary",
+            hasDiff ? t("approvals.viewDiff", void 0, "查看补丁详情") : t("approvals.viewFileChange", void 0, "查看变更内容")
+          );
+          details.append(summary);
+          if (hasDiff) {
+            const pre = makeEl(doc, "pre", "approval-diff-pre");
+            for (const line of classifyDiffLines(file.diff)) {
+              pre.append(makeEl(doc, "span", `diff-line diff-${line.type}`, line.text));
+            }
+            details.append(pre);
+          } else {
+            if (hasOld) {
+              details.append(makeEl(doc, "div", "approval-text-label", t("approvals.oldTextLabel", void 0, "修改前")));
+              const oldPre = makeEl(doc, "pre", "approval-code approval-old-text");
+              oldPre.append(makeEl(doc, "code", "", file.old_text));
+              details.append(oldPre);
+            }
+            if (hasNew) {
+              details.append(makeEl(doc, "div", "approval-text-label", t("approvals.newTextLabel", void 0, "修改后")));
+              const newPre = makeEl(doc, "pre", "approval-code approval-new-text");
+              newPre.append(makeEl(doc, "code", "", file.new_text));
+              details.append(newPre);
+            }
+          }
+          item.append(details);
+        }
+        list.append(item);
+      }
+      section.append(list);
+      const truncated = Number(truncatedCount || 0);
+      if (truncated > 0) {
+        section.append(makeEl(doc, "div", "approval-files-truncated", t("approvals.filesTruncated", { count: truncated }, `另有 ${truncated} 个文件未展开显示`)));
+      }
+      return section;
+    }
+    function buildDetailContent(ticket) {
+      const frag = makeEl(doc, "div", "approval-detail-content");
+      const detail = ticket.detail && typeof ticket.detail === "object" ? ticket.detail : {};
+      const riskEl = buildRiskBanner(ticket.risk);
+      if (riskEl) frag.append(riskEl);
+      if (ticket.summary) {
+        frag.append(makeEl(doc, "p", "approval-summary", ticket.summary));
+      }
+      if (detail.cwd) {
+        const cwdRow = makeEl(doc, "div", "approval-cwd");
+        cwdRow.append(makeEl(doc, "span", "approval-cwd-label", t("approvals.cwdLabel", void 0, "工作目录")));
+        cwdRow.append(makeEl(doc, "code", "approval-cwd-value", detail.cwd));
+        frag.append(cwdRow);
+      }
+      if (detail.command) {
+        const cmdEl = buildCommandBlock(ticket.id, detail.command);
+        if (cmdEl) frag.append(cmdEl);
+      }
+      if (Array.isArray(detail.files) && detail.files.length) {
+        const filesEl = buildFilesBlock(detail.files, detail.files_truncated);
+        if (filesEl) frag.append(filesEl);
+      }
+      if (detail.raw !== void 0 && detail.raw !== null) {
+        const rawText = formatRawDetail(detail.raw);
+        if (rawText) {
+          const rawDetails = makeEl(doc, "details", "approval-raw");
+          rawDetails.append(makeEl(doc, "summary", "approval-raw-summary", t("approvals.rawDetailSummary", void 0, "查看原始详情")));
+          const rawPre = makeEl(doc, "pre", "approval-code approval-raw-pre");
+          rawPre.append(makeEl(doc, "code", "", rawText));
+          rawDetails.append(rawPre);
+          frag.append(rawDetails);
+        }
+      }
+      return frag;
+    }
+    function buildMetaBadges(ticket, permissionsSnapshot) {
+      const meta = makeEl(doc, "div", "approval-meta");
+      const kind = ticket.kind || "other";
+      meta.append(makeEl(doc, "span", `approval-kind is-kind-${kind}`, t(`approvals.kinds.${kind}`, void 0, t("approvals.kinds.other", void 0, "其他操作"))));
+      if (ticket.tool) {
+        meta.append(makeEl(doc, "code", "approval-tool", ticket.tool));
+      }
+      if (ticket.endpoint && ticket.endpoint !== "unknown") {
+        meta.append(makeEl(doc, "span", "approval-endpoint", endpointDisplayName(ticket.endpoint, permissionsSnapshot, t)));
+      }
+      return meta;
+    }
+    function buildPendingCard(ticket, permissionsSnapshot) {
+      const card = makeEl(doc, "article", "approval-card is-pending");
+      card.dataset.ticketId = ticket.id;
+      card.dataset.state = "pending";
+      const head = makeEl(doc, "div", "approval-card-head");
+      const headLeft = makeEl(doc, "div", "approval-card-head-left");
+      headLeft.append(makeEl(doc, "span", "approval-status-pill is-pending", t("approvals.pendingBadge", void 0, "待审批")));
+      headLeft.append(buildMetaBadges(ticket, permissionsSnapshot));
+      head.append(headLeft);
+      const countdown = formatCountdown(ticket.expires_at, now());
+      if (countdown) {
+        const cdEl = makeEl(
+          doc,
+          "span",
+          "approval-countdown" + (countdown.urgent ? " is-urgent" : "") + (countdown.expired ? " is-expired" : ""),
+          countdown.expired ? t("approvals.countdownExpired", void 0, "已到期，正在同步…") : t("approvals.countdownRemaining", { time: countdown.text }, `剩余 ${countdown.text}`)
+        );
+        cdEl.dataset.expiresAt = String(ticket.expires_at);
+        cdEl.dataset.ticketId = ticket.id;
+        head.append(cdEl);
+      }
+      card.append(head);
+      card.append(makeEl(doc, "h4", "approval-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
+      const body = buildDetailContent(ticket);
+      if (body.children.length) card.append(body);
+      if (isRemoteCappedPending(ticket)) {
+        const capNotice = makeEl(
+          doc,
+          "div",
+          "approval-remote-cap-notice",
+          t("approvals.remoteCapDenyOnly", void 0, "当前通过远程访问，受远程权限上限保护仅允许拒绝；如需批准请在电脑端操作或调整远程上限")
+        );
+        capNotice.setAttribute("role", "note");
+        card.append(capNotice);
+      }
+      const notice = noticeByTicket.get(ticket.id);
+      if (notice && notice.text) {
+        const noticeEl = makeEl(doc, "div", `approval-card-notice is-${notice.type || "error"}`, notice.text);
+        noticeEl.setAttribute("role", "alert");
+        card.append(noticeEl);
+      }
+      const actions = filterAllowedActions(ticket.actions);
+      const busyDecision = submittingByTicket.get(ticket.id) || null;
+      const actionsBar = makeEl(doc, "div", "approval-card-actions");
+      for (const action of actions) {
+        const btn = makeEl(
+          doc,
+          "button",
+          `approval-btn ${ACTION_STYLE_CLASS[action] || "is-secondary"}`,
+          busyDecision === action ? t("approvals.submitting", void 0, "提交中…") : t(`approvals.actions.${action}`, void 0, action)
+        );
+        btn.type = "button";
+        btn.dataset.decision = action;
+        btn.disabled = Boolean(busyDecision);
+        if (action === "deny_with_message") {
+          btn.setAttribute("aria-expanded", String(denyFormOpenIds.has(ticket.id)));
+          btn.addEventListener("click", () => {
+            if (submittingByTicket.has(ticket.id)) return;
+            if (denyFormOpenIds.has(ticket.id)) {
+              denyFormOpenIds.delete(ticket.id);
+              denyErrorByTicket.delete(ticket.id);
+            } else {
+              denyFormOpenIds.add(ticket.id);
+            }
+            rerender();
+          });
+        } else {
+          btn.addEventListener("click", () => {
+            if (submittingByTicket.has(ticket.id)) return;
+            onDecide(ticket, action, null);
+          });
+        }
+        actionsBar.append(btn);
+      }
+      card.append(actionsBar);
+      if (actions.includes("deny_with_message") && denyFormOpenIds.has(ticket.id)) {
+        const form = makeEl(doc, "form", "approval-deny-form");
+        form.dataset.ticketId = ticket.id;
+        const label = makeEl(doc, "label", "approval-deny-label", t("approvals.denyMessageLabel", void 0, "填写拒绝说明"));
+        const textarea = makeEl(doc, "textarea", "approval-deny-input");
+        textarea.rows = 2;
+        textarea.maxLength = 2e3;
+        textarea.placeholder = t("approvals.denyMessagePlaceholder", void 0, "说明拒绝原因或给模型的替代指示…");
+        textarea.setAttribute("aria-label", t("approvals.denyMessageLabel", void 0, "填写拒绝说明"));
+        textarea.value = denyDraftByTicket.get(ticket.id) || "";
+        textarea.disabled = Boolean(busyDecision);
+        textarea.addEventListener("input", () => {
+          denyDraftByTicket.set(ticket.id, textarea.value);
+          if (textarea.value.trim() && denyErrorByTicket.has(ticket.id)) {
+            denyErrorByTicket.delete(ticket.id);
+            inlineErr.textContent = "";
+            inlineErr.hidden = true;
+          }
+        });
+        const inlineErr = makeEl(doc, "div", "approval-inline-error", denyErrorByTicket.get(ticket.id) || "");
+        inlineErr.setAttribute("role", "alert");
+        inlineErr.hidden = !denyErrorByTicket.has(ticket.id);
+        const formActions = makeEl(doc, "div", "approval-deny-actions");
+        const submitBtn = makeEl(
+          doc,
+          "button",
+          "approval-btn is-danger",
+          busyDecision === "deny_with_message" ? t("approvals.submitting", void 0, "提交中…") : t("approvals.denyMessageSubmit", void 0, "确认拒绝并发送说明")
+        );
+        submitBtn.type = "submit";
+        submitBtn.dataset.action = "submit-deny-message";
+        submitBtn.disabled = Boolean(busyDecision);
+        const cancelBtn = makeEl(doc, "button", "approval-btn is-ghost", t("common.cancel", void 0, "取消"));
+        cancelBtn.type = "button";
+        cancelBtn.dataset.action = "cancel-deny-message";
+        cancelBtn.disabled = Boolean(busyDecision);
+        cancelBtn.addEventListener("click", () => {
+          denyFormOpenIds.delete(ticket.id);
+          denyErrorByTicket.delete(ticket.id);
+          rerender();
+        });
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          if (submittingByTicket.has(ticket.id)) return;
+          const msg = String(textarea.value || "").trim();
+          if (!msg) {
+            const errText = t("approvals.denyMessageRequired", void 0, "请先填写拒绝说明，再提交");
+            denyErrorByTicket.set(ticket.id, errText);
+            inlineErr.textContent = errText;
+            inlineErr.hidden = false;
+            textarea.focus?.();
+            return;
+          }
+          denyErrorByTicket.delete(ticket.id);
+          onDecide(ticket, "deny_with_message", msg);
+        });
+        formActions.append(submitBtn, cancelBtn);
+        form.append(label, textarea, inlineErr, formActions);
+        card.append(form);
+      }
+      return card;
+    }
+    function buildRestartCancelledCard(ticket, permissionsSnapshot) {
+      const card = makeEl(doc, "article", "approval-card is-restart-cancelled");
+      card.dataset.ticketId = ticket.id;
+      card.dataset.state = "cancelled";
+      card.dataset.restartCancelled = "true";
+      const head = makeEl(doc, "div", "approval-card-head");
+      const headLeft = makeEl(doc, "div", "approval-card-head-left");
+      headLeft.append(makeEl(doc, "span", "approval-status-pill is-restart", t("approvals.restartBadge", void 0, "重启作废")));
+      headLeft.append(buildMetaBadges(ticket, permissionsSnapshot));
+      head.append(headLeft);
+      card.append(head);
+      card.append(makeEl(doc, "h4", "approval-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
+      const alert = makeEl(
+        doc,
+        "div",
+        "approval-restart-alert",
+        t("approvals.restartCancelledAlert", void 0, "看板重启导致该次待决审批已作废，请重新发送追问发起")
+      );
+      alert.setAttribute("role", "status");
+      card.append(alert);
+      if (ticket.summary) {
+        card.append(makeEl(doc, "p", "approval-summary", ticket.summary));
+      }
+      if (typeof onFocusPrompt === "function") {
+        const actionsBar = makeEl(doc, "div", "approval-card-actions");
+        const focusBtn = makeEl(doc, "button", "approval-btn is-secondary", t("approvals.focusPromptButton", void 0, "去输入框重新发起"));
+        focusBtn.type = "button";
+        focusBtn.dataset.action = "focus-prompt";
+        focusBtn.addEventListener("click", () => onFocusPrompt(ticket));
+        actionsBar.append(focusBtn);
+        card.append(actionsBar);
+      }
+      return card;
+    }
+    function buildTerminalCard(ticket, permissionsSnapshot) {
+      const state = ticket.state || "cancelled";
+      const details = makeEl(doc, "details", `approval-card is-terminal is-state-${state}`);
+      details.dataset.ticketId = ticket.id;
+      details.dataset.state = state;
+      details.open = expandedTerminalIds.has(ticket.id);
+      details.addEventListener("toggle", () => {
+        if (details.open) expandedTerminalIds.add(ticket.id);
+        else expandedTerminalIds.delete(ticket.id);
+      });
+      const outcomeKey = outcomeKeyForTicket(ticket);
+      const outcomeText = t(`approvals.outcomes.${outcomeKey}`, void 0, outcomeKey);
+      const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : "";
+      const deliveryFailed = typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
+      const summary = makeEl(doc, "summary", "approval-terminal-summary");
+      summary.append(makeEl(doc, "span", `approval-status-pill is-${state}`, outcomeText));
+      summary.append(makeEl(doc, "span", "approval-terminal-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
+      if (viaText) {
+        const viaEl = makeEl(doc, "span", "approval-via-pill", viaText);
+        if (ticket.decided_by?.device_id) viaEl.title = `${viaText} · ${ticket.decided_by.device_id}`;
+        summary.append(viaEl);
+      }
+      if (deliveryFailed) {
+        summary.append(makeEl(doc, "span", "approval-undelivered-pill", t("approvals.undeliveredBadge", void 0, "未送达宿主")));
+      }
+      details.append(summary);
+      const body = makeEl(doc, "div", "approval-terminal-body");
+      const notice = noticeByTicket.get(ticket.id);
+      if (notice && notice.text) {
+        const noticeEl = makeEl(doc, "div", `approval-card-notice is-${notice.type || "info"}`, notice.text);
+        noticeEl.setAttribute("role", "status");
+        body.append(noticeEl);
+      }
+      if (deliveryFailed && (!notice || !String(notice.text).includes(ticket.delivery))) {
+        const failEl = makeEl(
+          doc,
+          "div",
+          "approval-card-notice is-warn",
+          t("approvals.undeliveredNotice", { reason: ticket.delivery }, `决定已记录，但未能送达宿主（${ticket.delivery}）`)
+        );
+        failEl.setAttribute("role", "alert");
+        body.append(failEl);
+      }
+      const resMeta = makeEl(doc, "div", "approval-resolution-meta");
+      resMeta.append(buildMetaBadges(ticket, permissionsSnapshot));
+      if (viaText) {
+        const timeStr = formatDecisionTime(ticket.decided_by?.at || ticket.updated_at);
+        const deviceSuffix = ticket.decided_by?.device_id ? `（${ticket.decided_by.device_id}）` : "";
+        const byText = t("approvals.decidedByPrefix", { via: `${viaText}${deviceSuffix}${timeStr ? ` · ${timeStr}` : ""}` }, `处理来源：${viaText}`);
+        resMeta.append(makeEl(doc, "div", "approval-resolution-line", byText));
+      }
+      if (ticket.message) {
+        resMeta.append(makeEl(doc, "div", "approval-resolution-line", t("approvals.messageLabelPrefix", { message: ticket.message }, `附带说明：${ticket.message}`)));
+      }
+      if (ticket.state_reason) {
+        resMeta.append(makeEl(doc, "div", "approval-resolution-line", t("approvals.reasonLabelPrefix", { reason: ticket.state_reason }, `状态说明：${ticket.state_reason}`)));
+      }
+      body.append(resMeta);
+      const detailContent = buildDetailContent(ticket);
+      if (detailContent.children.length) body.append(detailContent);
+      details.append(body);
+      return details;
+    }
+    function render(container, tickets, options = {}) {
+      lastContainer = container;
+      lastTickets = Array.isArray(tickets) ? tickets : [];
+      lastOptions = options || {};
+      if (!container) return;
+      const list = lastTickets.filter((item) => item && typeof item === "object" && item.id);
+      if (!list.length) {
+        container.hidden = true;
+        container.replaceChildren();
+        return;
+      }
+      const pending = [];
+      const restartCancelled = [];
+      const terminal = [];
+      for (const ticket of list) {
+        if (ticket.state === "pending") pending.push(ticket);
+        else if (isRestartCancelled(ticket)) restartCancelled.push(ticket);
+        else if (isTerminalState(ticket.state)) terminal.push(ticket);
+        else terminal.push(ticket);
+      }
+      const permissionsSnapshot = options.permissionsSnapshot || null;
+      const nodes = [];
+      for (const ticket of pending) nodes.push(buildPendingCard(ticket, permissionsSnapshot));
+      for (const ticket of restartCancelled) nodes.push(buildRestartCancelledCard(ticket, permissionsSnapshot));
+      for (const ticket of terminal) nodes.push(buildTerminalCard(ticket, permissionsSnapshot));
+      container.hidden = false;
+      container.replaceChildren(...nodes);
+    }
+    function updateCountdowns(container, nowSec = now()) {
+      const expiredIds = [];
+      if (!container || typeof container.querySelectorAll !== "function") return expiredIds;
+      const nodes = container.querySelectorAll(".approval-countdown[data-expires-at]");
+      for (const node of nodes) {
+        const expiresAt = Number(node.dataset?.expiresAt || node.getAttribute?.("data-expires-at"));
+        const countdown = formatCountdown(expiresAt, nowSec);
+        if (!countdown) continue;
+        node.textContent = countdown.expired ? t("approvals.countdownExpired", void 0, "已到期，正在同步…") : t("approvals.countdownRemaining", { time: countdown.text }, `剩余 ${countdown.text}`);
+        node.classList?.toggle("is-urgent", countdown.urgent);
+        node.classList?.toggle("is-expired", countdown.expired);
+        if (countdown.expired) {
+          const tid = node.dataset?.ticketId || node.getAttribute?.("data-ticket-id");
+          if (tid) expiredIds.push(tid);
+        }
+      }
+      return expiredIds;
+    }
+    return {
+      render,
+      updateCountdowns,
+      setSubmitting,
+      setNotice,
+      markExpanded,
+      clearDraft,
+      rerender
+    };
+  }
+
+  // web/src/approvals/permissions-ui.js
+  function makeEl2(doc, tag, className = "", text = "") {
+    const el = doc.createElement(tag);
+    if (className) el.className = className;
+    if (text !== "" && text !== null && text !== void 0) el.textContent = String(text);
+    return el;
+  }
+  function createPermissionUI({
+    doc = globalThis.document,
+    i18n: i18n2,
+    storage = null,
+    onSelectTier = async () => ({ ok: false }),
+    onBeforeOpen = null
+  } = {}) {
+    const t = (key, vars, fallback) => i18n2 && typeof i18n2.t === "function" ? i18n2.t(key, vars, fallback) : fallback ?? key;
+    let turboConfirmedMemory = false;
+    let panelOpen = false;
+    let readonlyNoteOpen = false;
+    let turboConfirmPending = false;
+    let saving = false;
+    let errorText = "";
+    let currentContext = null;
+    let bound = false;
+    const byId = (id) => doc && typeof doc.getElementById === "function" ? doc.getElementById(id) : null;
+    function getStorage() {
+      if (storage) return storage;
+      try {
+        return globalThis.localStorage || null;
+      } catch {
+        return null;
+      }
+    }
+    function hasTurboConfirmed() {
+      if (turboConfirmedMemory) return true;
+      try {
+        const store = getStorage();
+        if (store && store.getItem(TURBO_CONFIRM_STORAGE_KEY) === "1") {
+          turboConfirmedMemory = true;
+          return true;
+        }
+      } catch {
+      }
+      return false;
+    }
+    function markTurboConfirmed() {
+      turboConfirmedMemory = true;
+      try {
+        const store = getStorage();
+        if (store) store.setItem(TURBO_CONFIRM_STORAGE_KEY, "1");
+      } catch {
+      }
+    }
+    function closePanel() {
+      panelOpen = false;
+      turboConfirmPending = false;
+      readonlyNoteOpen = false;
+      errorText = "";
+      const panel = byId("permission-panel");
+      const pill = byId("permission-pill");
+      const note = byId("permission-readonly-note");
+      if (panel) panel.hidden = true;
+      if (note) note.hidden = true;
+      if (pill) pill.setAttribute("aria-expanded", "false");
+    }
+    function isPanelOpen() {
+      const panel = byId("permission-panel");
+      return Boolean(panelOpen && panel && !panel.hidden);
+    }
+    function hide() {
+      currentContext = null;
+      closePanel();
+      const wrap = byId("permission-control");
+      if (wrap) wrap.hidden = true;
+    }
+    function applyPillAppearance(ctx) {
+      const wrap = byId("permission-control");
+      const pill = byId("permission-pill");
+      const labelEl = byId("permission-pill-label");
+      const overrideEl = byId("permission-override-tag");
+      const chevronEl = byId("permission-pill-chevron");
+      const noteEl = byId("permission-readonly-note");
+      if (!wrap || !pill) return;
+      if (!ctx || !ctx.tier) {
+        wrap.hidden = true;
+        closePanel();
+        return;
+      }
+      wrap.hidden = false;
+      const tier = ctx.tier;
+      const isReadonly = Boolean(ctx.readonly || ctx.mode === "draft" || tier === "host");
+      const tierText = tierLabel(tier, t);
+      const epName = endpointDisplayName(ctx.endpoint, ctx.permissionsSnapshot, t);
+      pill.className = `permission-pill tier-${tier}` + (isReadonly ? " is-readonly" : "") + (ctx.mode === "draft" ? " is-draft" : "") + (ctx.override ? " is-overridden" : "");
+      pill.dataset.tier = tier;
+      pill.dataset.endpoint = ctx.endpoint || "";
+      pill.dataset.readonly = String(isReadonly);
+      pill.dataset.override = ctx.override || "";
+      pill.dataset.mode = ctx.mode;
+      if (labelEl) {
+        labelEl.textContent = ctx.mode === "draft" && tier !== "host" ? t("permissions.draftPrefix", { tier: tierText }, `默认：${tierText}`) : tierText;
+      }
+      if (overrideEl) {
+        overrideEl.hidden = !(ctx.mode === "session" && !isReadonly && Boolean(ctx.override));
+        overrideEl.textContent = t("permissions.overrideTag", void 0, "本会话");
+      }
+      if (chevronEl) {
+        chevronEl.hidden = isReadonly;
+      }
+      const hostHint = t("permissions.hostReadonlyHint", void 0, "该端由桌面应用或 IDE 自身控制权限");
+      if (tier === "host") {
+        pill.title = `${tierText}：${hostHint}`;
+        pill.setAttribute("aria-label", `${tierText}：${hostHint}`);
+        pill.setAttribute("aria-haspopup", "false");
+        pill.setAttribute("aria-expanded", String(readonlyNoteOpen));
+        if (noteEl) {
+          noteEl.textContent = hostHint;
+          noteEl.hidden = !readonlyNoteOpen;
+        }
+      } else if (ctx.mode === "draft") {
+        const desc = tierDescription(tier, ctx.permissionsSnapshot, t);
+        const draftHint = t(
+          "permissions.draftNoteConfigurable",
+          { endpoint: epName, tier: tierText, desc },
+          `新建「${epName}」会话将使用端默认权限档位「${tierText}」：${desc}`
+        );
+        pill.title = draftHint;
+        pill.setAttribute("aria-label", draftHint);
+        pill.setAttribute("aria-haspopup", "false");
+        pill.setAttribute("aria-expanded", String(readonlyNoteOpen));
+        if (noteEl) {
+          noteEl.textContent = draftHint;
+          noteEl.hidden = !readonlyNoteOpen;
+        }
+      } else {
+        const desc = tierDescription(tier, ctx.permissionsSnapshot, t);
+        pill.title = `${epName} · ${tierText}：${desc}`;
+        pill.setAttribute("aria-label", `${t("permissions.pillAria", void 0, "当前会话权限档位")}：${tierText}`);
+        pill.setAttribute("aria-haspopup", "true");
+        pill.setAttribute("aria-expanded", String(panelOpen));
+        if (noteEl) noteEl.hidden = true;
+      }
+    }
+    async function submitTier(nextTier) {
+      if (!currentContext || currentContext.mode !== "session" || saving) return;
+      const sessionId = currentContext.sessionId;
+      saving = true;
+      errorText = "";
+      renderPanel();
+      try {
+        const result = await onSelectTier(sessionId, nextTier);
+        if (result && result.ok) {
+          if (currentContext && currentContext.sessionId === sessionId) {
+            currentContext.tier = result.permission_tier || currentContext.tier;
+            currentContext.override = result.permission_override ?? null;
+            saving = false;
+            closePanel();
+            applyPillAppearance(currentContext);
+          }
+          return;
+        }
+        if (result?.status === 403 && result?.error === "remote_cap_exceeded") {
+          const guidance = t("permissions.remoteCapGuidance", void 0, "请在电脑端操作或调整远程权限上限");
+          errorText = result.message ? result.message.includes("电脑端") ? result.message : `${result.message}（${guidance}）` : t("permissions.remoteCapExceeded", void 0, "受远程权限上限保护，当前远程设备无法切换至高于上限的权限档位；请在电脑端操作或调整远程上限。");
+        } else {
+          errorText = result?.message || t("permissions.saveFailed", { error: result?.error || t("permissions.networkError", void 0, "网络异常") }, "更新权限档位失败");
+        }
+      } catch (err) {
+        const msg = err?.message || t("permissions.networkError", void 0, "网络异常");
+        errorText = t("permissions.saveFailed", { error: msg }, `更新权限档位失败：${msg}`);
+      } finally {
+        saving = false;
+        if (currentContext && currentContext.sessionId === sessionId) {
+          renderPanel();
+        }
+      }
+    }
+    function handleTierClick(tier) {
+      if (!currentContext || currentContext.mode !== "session" || saving) return;
+      if (tier === currentContext.tier) {
+        closePanel();
+        return;
+      }
+      if (tier === "turbo" && currentContext.tier !== "turbo" && !hasTurboConfirmed()) {
+        turboConfirmPending = true;
+        errorText = "";
+        renderPanel();
+        return;
+      }
+      turboConfirmPending = false;
+      submitTier(tier);
+    }
+    function renderPanel() {
+      const panel = byId("permission-panel");
+      const pill = byId("permission-pill");
+      if (!panel) return;
+      if (!panelOpen || !currentContext || currentContext.mode !== "session" || currentContext.readonly || currentContext.tier === "host") {
+        panel.hidden = true;
+        if (pill && currentContext?.tier !== "host" && currentContext?.mode !== "draft") {
+          pill.setAttribute("aria-expanded", "false");
+        }
+        return;
+      }
+      const ctx = currentContext;
+      const epName = endpointDisplayName(ctx.endpoint, ctx.permissionsSnapshot, t);
+      const defaultTier = ctx.permissionsSnapshot?.endpoints?.[ctx.endpoint]?.tier || ctx.permissionsSnapshot?.tiers?.[ctx.endpoint] || null;
+      const allowed = allowedTiersForEndpoint(ctx.endpoint, ctx.permissionsSnapshot).filter((x) => CONFIGURABLE_TIERS.includes(x));
+      const options = allowed.length ? allowed : CONFIGURABLE_TIERS;
+      const head = makeEl2(doc, "div", "permission-panel-head");
+      const titleWrap = makeEl2(doc, "div", "permission-panel-title-wrap");
+      titleWrap.append(makeEl2(doc, "strong", "permission-panel-title", t("permissions.panelTitle", void 0, "本会话权限档位")));
+      if (epName) titleWrap.append(makeEl2(doc, "span", "permission-panel-endpoint", epName));
+      head.append(titleWrap);
+      if (defaultTier && defaultTier !== "host") {
+        head.append(
+          makeEl2(
+            doc,
+            "span",
+            "permission-panel-default",
+            t("permissions.endpointDefault", { tier: tierLabel(defaultTier, t) }, `端默认：${tierLabel(defaultTier, t)}`)
+          )
+        );
+      }
+      const list = makeEl2(doc, "div", "permission-option-list");
+      list.setAttribute("role", "radiogroup");
+      list.setAttribute("aria-label", t("permissions.panelTitle", void 0, "本会话权限档位"));
+      for (const tier of options) {
+        const selected = ctx.tier === tier;
+        const btn = makeEl2(doc, "button", `permission-option tier-${tier}` + (selected ? " is-selected" : ""));
+        btn.type = "button";
+        btn.dataset.tier = tier;
+        btn.setAttribute("role", "radio");
+        btn.setAttribute("aria-checked", String(selected));
+        btn.disabled = saving;
+        const top = makeEl2(doc, "span", "permission-option-top");
+        top.append(makeEl2(doc, "span", "permission-dot"));
+        top.append(makeEl2(doc, "span", "permission-option-label", tierLabel(tier, t)));
+        if (selected && ctx.override) {
+          top.append(makeEl2(doc, "span", "permission-override-tag", t("permissions.overrideTag", void 0, "本会话")));
+        }
+        btn.append(top);
+        btn.append(makeEl2(doc, "span", "permission-option-desc", tierDescription(tier, ctx.permissionsSnapshot, t)));
+        btn.addEventListener("click", () => handleTierClick(tier));
+        list.append(btn);
+      }
+      const children = [head, list];
+      if (turboConfirmPending) {
+        const confirmBox = makeEl2(doc, "div", "permission-turbo-confirm");
+        confirmBox.setAttribute("role", "alertdialog");
+        confirmBox.append(makeEl2(doc, "strong", "permission-turbo-confirm-title", t("permissions.turboConfirmTitle", void 0, "确认开启完全免授权 (Turbo)？")));
+        confirmBox.append(makeEl2(doc, "p", "permission-turbo-confirm-body", t("permissions.turboConfirmBody", void 0, "模型将直接执行命令与修改文件而不再询问确认")));
+        confirmBox.append(makeEl2(doc, "p", "permission-turbo-confirm-sub", t("permissions.turboConfirmSub", void 0, "此设置仅对当前会话生效，你随时可以切回「每次询问」或「自动放行编辑」。")));
+        const confirmActions = makeEl2(doc, "div", "permission-turbo-confirm-actions");
+        const approveBtn = makeEl2(
+          doc,
+          "button",
+          "approval-btn is-turbo-confirm",
+          saving ? t("permissions.saving", void 0, "保存中…") : t("permissions.turboConfirmApprove", void 0, "我了解风险，开启 Turbo")
+        );
+        approveBtn.type = "button";
+        approveBtn.dataset.action = "confirm-turbo";
+        approveBtn.disabled = saving;
+        approveBtn.addEventListener("click", () => {
+          markTurboConfirmed();
+          turboConfirmPending = false;
+          submitTier("turbo");
+        });
+        const cancelBtn = makeEl2(doc, "button", "approval-btn is-ghost", t("permissions.turboConfirmCancel", void 0, "取消"));
+        cancelBtn.type = "button";
+        cancelBtn.dataset.action = "cancel-turbo";
+        cancelBtn.disabled = saving;
+        cancelBtn.addEventListener("click", () => {
+          turboConfirmPending = false;
+          renderPanel();
+        });
+        confirmActions.append(approveBtn, cancelBtn);
+        confirmBox.append(confirmActions);
+        children.push(confirmBox);
+      }
+      if (errorText) {
+        const errEl = makeEl2(doc, "div", "permission-error", errorText);
+        errEl.setAttribute("role", "alert");
+        children.push(errEl);
+      }
+      if (ctx.override) {
+        const foot = makeEl2(doc, "div", "permission-panel-foot");
+        const resetBtn = makeEl2(
+          doc,
+          "button",
+          "permission-reset-btn",
+          saving ? t("permissions.saving", void 0, "保存中…") : t("permissions.resetDefault", void 0, "恢复默认端配置")
+        );
+        resetBtn.type = "button";
+        resetBtn.dataset.action = "reset-default";
+        resetBtn.disabled = saving;
+        resetBtn.addEventListener("click", () => {
+          turboConfirmPending = false;
+          submitTier(null);
+        });
+        foot.append(resetBtn);
+        children.push(foot);
+      }
+      panel.replaceChildren(...children);
+      panel.hidden = false;
+      if (pill) pill.setAttribute("aria-expanded", "true");
+    }
+    function handlePillClick() {
+      if (!currentContext) return;
+      if (currentContext.readonly || currentContext.mode === "draft" || currentContext.tier === "host") {
+        readonlyNoteOpen = !readonlyNoteOpen;
+        panelOpen = false;
+        const panel = byId("permission-panel");
+        if (panel) panel.hidden = true;
+        applyPillAppearance(currentContext);
+        return;
+      }
+      const nextOpen = !panelOpen;
+      if (nextOpen && typeof onBeforeOpen === "function") onBeforeOpen();
+      panelOpen = nextOpen;
+      if (!panelOpen) {
+        turboConfirmPending = false;
+        errorText = "";
+      }
+      renderPanel();
+    }
+    function bindEvents() {
+      if (bound || !doc) return;
+      bound = true;
+      const pill = byId("permission-pill");
+      pill?.addEventListener("click", handlePillClick);
+      doc.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && (panelOpen || readonlyNoteOpen)) {
+          closePanel();
+          byId("permission-pill")?.focus?.();
+        }
+      });
+      doc.addEventListener("pointerdown", (event) => {
+        if (!panelOpen && !readonlyNoteOpen) return;
+        const target = event.target;
+        const panel = byId("permission-panel");
+        const pillEl = byId("permission-pill");
+        const noteEl = byId("permission-readonly-note");
+        if (panel?.contains?.(target) || pillEl?.contains?.(target) || noteEl?.contains?.(target)) return;
+        closePanel();
+      });
+    }
+    function renderSession(task, { permissionsSnapshot = null, antigravityUsesCli = false } = {}) {
+      bindEvents();
+      if (!task) {
+        hide();
+        return;
+      }
+      const endpoint = resolveSessionEndpoint(task, { antigravityUsesCli });
+      const readonly = isReadonlyEndpoint(endpoint, permissionsSnapshot) || task.permission_tier === "host";
+      const tier = task.permission_tier || permissionsSnapshot?.endpoints?.[endpoint]?.tier || permissionsSnapshot?.tiers?.[endpoint] || (readonly ? "host" : null);
+      if (!tier) {
+        hide();
+        return;
+      }
+      const sessionChanged = currentContext?.mode !== "session" || currentContext?.sessionId !== task.session_id;
+      if (sessionChanged) {
+        panelOpen = false;
+        readonlyNoteOpen = false;
+        turboConfirmPending = false;
+        errorText = "";
+      }
+      currentContext = {
+        mode: "session",
+        sessionId: task.session_id,
+        endpoint,
+        tier: readonly ? "host" : tier,
+        override: readonly ? null : task.permission_override || null,
+        readonly,
+        permissionsSnapshot
+      };
+      applyPillAppearance(currentContext);
+      if (panelOpen) renderPanel();
+    }
+    function getDraftHint(draft, { permissionsSnapshot = null, antigravityUsesCli = false } = {}) {
+      if (!draft) return "";
+      const endpoint = resolveDraftEndpoint(draft.host, { antigravityUsesCli });
+      const readonly = isReadonlyEndpoint(endpoint, permissionsSnapshot);
+      const epName = endpointDisplayName(endpoint, permissionsSnapshot, t);
+      if (readonly) {
+        return t("permissions.draftNoteHost", { endpoint: epName }, `新建「${epName}」会话将沿用宿主设置：该端由桌面应用或 IDE 自身控制权限`);
+      }
+      const tier = permissionsSnapshot?.endpoints?.[endpoint]?.tier || permissionsSnapshot?.tiers?.[endpoint] || null;
+      if (!tier) return "";
+      const tierText = tierLabel(tier, t);
+      const desc = tierDescription(tier, permissionsSnapshot, t);
+      return t(
+        "permissions.draftNoteConfigurable",
+        { endpoint: epName, tier: tierText, desc },
+        `新建「${epName}」会话将使用端默认权限档位「${tierText}」：${desc}`
+      );
+    }
+    function renderDraft(draft, { permissionsSnapshot = null, antigravityUsesCli = false } = {}) {
+      bindEvents();
+      if (!draft) {
+        hide();
+        return "";
+      }
+      const endpoint = resolveDraftEndpoint(draft.host, { antigravityUsesCli });
+      const readonly = isReadonlyEndpoint(endpoint, permissionsSnapshot);
+      const tier = readonly ? "host" : permissionsSnapshot?.endpoints?.[endpoint]?.tier || permissionsSnapshot?.tiers?.[endpoint] || null;
+      const changed = currentContext?.mode !== "draft" || currentContext?.endpoint !== endpoint;
+      if (changed) {
+        panelOpen = false;
+        readonlyNoteOpen = false;
+        turboConfirmPending = false;
+        errorText = "";
+      }
+      currentContext = {
+        mode: "draft",
+        sessionId: null,
+        endpoint,
+        tier,
+        override: null,
+        readonly: true,
+        permissionsSnapshot
+      };
+      applyPillAppearance(currentContext);
+      const panel = byId("permission-panel");
+      if (panel) panel.hidden = true;
+      return getDraftHint(draft, { permissionsSnapshot, antigravityUsesCli });
+    }
+    return {
+      bindEvents,
+      renderSession,
+      renderDraft,
+      getDraftHint,
+      hide,
+      closePanel,
+      isPanelOpen,
+      hasTurboConfirmed,
+      markTurboConfirmed
+    };
+  }
+
+  // web/src/approvals/index.js
+  function mergeDetail(ticket, detailCache) {
+    if (!ticket || typeof ticket !== "object") return ticket;
+    if (hasTicketDetail(ticket)) {
+      detailCache.set(ticket.id, ticket.detail);
+      return ticket;
+    }
+    const cached = detailCache.get(ticket.id);
+    if (cached) return { ...ticket, detail: cached };
+    return ticket;
+  }
+  function createApprovals({
+    net: net2,
+    i18n: i18n2,
+    document: doc = globalThis.document,
+    storage = null,
+    now = () => Date.now() / 1e3,
+    setIntervalFn = globalThis.setInterval,
+    clearIntervalFn = globalThis.clearInterval,
+    setTimeoutFn = globalThis.setTimeout,
+    clearTimeoutFn = globalThis.clearTimeout,
+    copyText = null
+  } = {}) {
+    const t = (key, vars, fallback) => i18n2 && typeof i18n2.t === "function" ? i18n2.t(key, vars, fallback) : fallback ?? key;
+    let permissionsSnapshot = null;
+    let permissionsPromise = null;
+    let lastPermissionsAttemptAt = 0;
+    let selectedSessionId = null;
+    let eventDirty = false;
+    let countdownTimer = null;
+    let lastDraft = null;
+    let lastDraftOpts = null;
+    let lastTask = null;
+    let lastTaskOpts = null;
+    const ticketsBySession = /* @__PURE__ */ new Map();
+    const detailCache = /* @__PURE__ */ new Map();
+    const detailRequested = /* @__PURE__ */ new Set();
+    const sessionMeta = /* @__PURE__ */ new Map();
+    const fetchedSessions = /* @__PURE__ */ new Set();
+    const inFlightBySession = /* @__PURE__ */ new Map();
+    const refreshAgainSessions = /* @__PURE__ */ new Set();
+    const submittingIds = /* @__PURE__ */ new Set();
+    const expiredRefreshedIds = /* @__PURE__ */ new Set();
+    let hooks = {
+      onSessionsChanged: null,
+      onTaskPermissionChanged: null,
+      onDraftPermissionsLoaded: null,
+      onBeforePermissionOpen: null,
+      onFocusPrompt: null,
+      copyText: typeof copyText === "function" ? copyText : null
+    };
+    const getStreamEl = () => doc && typeof doc.getElementById === "function" ? doc.getElementById("approval-stream") : null;
+    const cards = createApprovalCardsRenderer({
+      doc,
+      i18n: i18n2,
+      now,
+      copyText: async (text) => {
+        if (typeof hooks.copyText === "function") return hooks.copyText(text);
+        if (globalThis.navigator?.clipboard?.writeText) {
+          await globalThis.navigator.clipboard.writeText(text);
+          return true;
+        }
+        return false;
+      },
+      setTimeoutFn,
+      clearTimeoutFn,
+      onDecide: (ticket, decision, message) => {
+        decideTicket(ticket.id, decision, message, ticket.session_id);
+      },
+      onFocusPrompt: (ticket) => {
+        if (typeof hooks.onFocusPrompt === "function") hooks.onFocusPrompt(ticket);
+      }
+    });
+    const permissionUI = createPermissionUI({
+      doc,
+      i18n: i18n2,
+      storage,
+      onBeforeOpen: () => {
+        if (typeof hooks.onBeforePermissionOpen === "function") hooks.onBeforePermissionOpen();
+      },
+      onSelectTier: async (sessionId, tier) => {
+        const res = await updateSessionPermission(net2, sessionId, tier);
+        if (res.ok) {
+          const updated = {
+            permission_tier: res.data.permission_tier,
+            permission_override: res.data.permission_override ?? null,
+            endpoint: res.data.endpoint
+          };
+          if (lastTask && lastTask.session_id === sessionId) {
+            lastTask = { ...lastTask, ...updated };
+          }
+          if (typeof hooks.onTaskPermissionChanged === "function") {
+            hooks.onTaskPermissionChanged(sessionId, updated);
+          }
+          return { ok: true, status: res.status, ...updated };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          error: res.data?.error || `HTTP ${res.status}`,
+          message: res.data?.message || ""
+        };
+      }
+    });
+    function renderCurrentStream() {
+      const stream = getStreamEl();
+      if (!stream) return;
+      if (!selectedSessionId) {
+        cards.render(stream, [], { permissionsSnapshot });
+        syncTimer();
+        return;
+      }
+      const list = ticketsBySession.get(selectedSessionId) || [];
+      cards.render(stream, list, { permissionsSnapshot });
+      syncTimer();
+    }
+    function stopTimer() {
+      if (countdownTimer !== null) {
+        clearIntervalFn(countdownTimer);
+        countdownTimer = null;
+      }
+    }
+    function hasActiveTimedPending() {
+      if (!selectedSessionId) return false;
+      const list = ticketsBySession.get(selectedSessionId) || [];
+      return list.some((ticket) => ticket?.state === "pending" && Number.isFinite(Number(ticket.expires_at)) && Number(ticket.expires_at) > 0);
+    }
+    function tickCountdowns() {
+      const stream = getStreamEl();
+      if (!stream || !selectedSessionId) {
+        stopTimer();
+        return [];
+      }
+      const expiredIds = cards.updateCountdowns(stream, now());
+      const newlyExpired = expiredIds.filter((id) => !expiredRefreshedIds.has(id));
+      if (newlyExpired.length) {
+        for (const id of newlyExpired) expiredRefreshedIds.add(id);
+        refreshSessionApprovals(selectedSessionId, { force: true });
+        if (typeof hooks.onSessionsChanged === "function") hooks.onSessionsChanged();
+      }
+      if (!hasActiveTimedPending()) stopTimer();
+      return newlyExpired;
+    }
+    function syncTimer() {
+      if (hasActiveTimedPending()) {
+        if (countdownTimer === null && typeof setIntervalFn === "function") {
+          countdownTimer = setIntervalFn(() => tickCountdowns(), 1e3);
+        }
+      } else {
+        stopTimer();
+      }
+    }
+    function replaceTicketInSession(sessionId, updatedTicket) {
+      if (!sessionId || !updatedTicket || !updatedTicket.id) return;
+      const merged = mergeDetail(updatedTicket, detailCache);
+      const list = (ticketsBySession.get(sessionId) || []).slice();
+      const idx = list.findIndex((item) => item.id === merged.id);
+      if (idx >= 0) list[idx] = merged;
+      else list.unshift(merged);
+      ticketsBySession.set(sessionId, list);
+    }
+    function findTicketSession(ticketId) {
+      for (const [sid, list] of ticketsBySession.entries()) {
+        if (list.some((item) => item.id === ticketId)) return sid;
+      }
+      return selectedSessionId;
+    }
+    async function ensureTicketDetails(sessionId, tickets) {
+      const pendingMissing = tickets.filter(
+        (ticket) => ticket?.state === "pending" && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id)
+      );
+      if (!pendingMissing.length) return;
+      for (const ticket of pendingMissing) {
+        detailRequested.add(ticket.id);
+        try {
+          const res = await fetchApprovalDetail(net2, ticket.id);
+          if (res.ok && res.data && res.data.id) {
+            replaceTicketInSession(sessionId, res.data);
+            if (selectedSessionId === sessionId) renderCurrentStream();
+          } else if (!res.ok) {
+            detailRequested.delete(ticket.id);
+          }
+        } catch {
+          detailRequested.delete(ticket.id);
+        }
+      }
+    }
+    async function loadPermissions({ force = false } = {}) {
+      if (permissionsSnapshot && !force) return permissionsSnapshot;
+      if (permissionsPromise) return permissionsPromise;
+      const nowSec = now();
+      if (!force && lastPermissionsAttemptAt > 0 && nowSec - lastPermissionsAttemptAt < 15) {
+        return permissionsSnapshot;
+      }
+      lastPermissionsAttemptAt = nowSec;
+      permissionsPromise = (async () => {
+        try {
+          const res = await fetchPermissions(net2);
+          if (res.ok && res.data && typeof res.data === "object") {
+            permissionsSnapshot = res.data;
+            if (lastDraft && !selectedSessionId) {
+              permissionUI.renderDraft(lastDraft, { permissionsSnapshot, ...lastDraftOpts || {} });
+              if (typeof hooks.onDraftPermissionsLoaded === "function") {
+                hooks.onDraftPermissionsLoaded(permissionsSnapshot);
+              }
+            } else if (lastTask && selectedSessionId === lastTask.session_id) {
+              permissionUI.renderSession(lastTask, { permissionsSnapshot, ...lastTaskOpts || {} });
+            }
+            if (selectedSessionId) renderCurrentStream();
+          }
+        } catch {
+        } finally {
+          permissionsPromise = null;
+        }
+        return permissionsSnapshot;
+      })();
+      return permissionsPromise;
+    }
+    async function fetchApprovalsOnce(sessionId) {
+      try {
+        const res = await fetchSessionApprovals(net2, sessionId);
+        if (!res.ok) return ticketsBySession.get(sessionId) || [];
+        const raw = Array.isArray(res.data?.approvals) ? res.data.approvals : [];
+        const merged = raw.map((ticket) => mergeDetail(ticket, detailCache));
+        ticketsBySession.set(sessionId, merged);
+        fetchedSessions.add(sessionId);
+        for (const ticket of merged) {
+          if (isTerminalState(ticket.state)) expiredRefreshedIds.delete(ticket.id);
+        }
+        if (selectedSessionId === sessionId) renderCurrentStream();
+        await ensureTicketDetails(sessionId, merged);
+        return ticketsBySession.get(sessionId) || merged;
+      } catch {
+        return ticketsBySession.get(sessionId) || [];
+      }
+    }
+    function refreshSessionApprovals(sessionId, { force = false } = {}) {
+      if (!sessionId) return Promise.resolve([]);
+      if (inFlightBySession.has(sessionId)) {
+        if (force) refreshAgainSessions.add(sessionId);
+        return inFlightBySession.get(sessionId);
+      }
+      const job = (async () => {
+        let result = [];
+        try {
+          do {
+            refreshAgainSessions.delete(sessionId);
+            result = await fetchApprovalsOnce(sessionId);
+          } while (refreshAgainSessions.has(sessionId));
+        } finally {
+          inFlightBySession.delete(sessionId);
+        }
+        return result;
+      })();
+      inFlightBySession.set(sessionId, job);
+      return job;
+    }
+    function selectSession(sessionId, task = null) {
+      selectedSessionId = sessionId || null;
+      lastDraft = null;
+      lastDraftOpts = null;
+      permissionUI.closePanel();
+      if (!selectedSessionId) {
+        lastTask = null;
+        lastTaskOpts = null;
+        renderCurrentStream();
+        return Promise.resolve([]);
+      }
+      if (task && task.session_id === selectedSessionId) {
+        sessionMeta.set(selectedSessionId, {
+          pending_approvals: Number(task.pending_approvals || 0),
+          needs_approval: Boolean(task.needs_approval),
+          status: task.status || ""
+        });
+      }
+      renderCurrentStream();
+      return refreshSessionApprovals(selectedSessionId, { force: true });
+    }
+    function markEventDirty() {
+      eventDirty = true;
+    }
+    function syncSession(task, { hadEvent = false } = {}) {
+      if (!task || !task.session_id) return Promise.resolve([]);
+      const sid = task.session_id;
+      const prev = sessionMeta.get(sid);
+      const pendingCount = Number(task.pending_approvals || 0);
+      const needsApproval = Boolean(task.needs_approval);
+      const status = task.status || "";
+      const localList = ticketsBySession.get(sid) || [];
+      const hadLocalPending = localList.some((ticket) => ticket?.state === "pending");
+      const countChanged = !prev || prev.pending_approvals !== pendingCount;
+      const needsChanged = !prev || prev.needs_approval !== needsApproval;
+      const justEnded = prev?.status === "running" && status !== "running";
+      const neverFetched = !fetchedSessions.has(sid);
+      const dirty = Boolean(hadEvent || eventDirty);
+      sessionMeta.set(sid, {
+        pending_approvals: pendingCount,
+        needs_approval: needsApproval,
+        status
+      });
+      if (sid === selectedSessionId) eventDirty = false;
+      const shouldFetch = neverFetched || pendingCount > 0 || countChanged || needsChanged || hadLocalPending || justEnded || dirty && status === "running";
+      if (!shouldFetch) return Promise.resolve(localList);
+      return refreshSessionApprovals(sid, { force: countChanged || needsChanged || justEnded });
+    }
+    function conflictMessageFor(code, ticket) {
+      if (code === "expired" || ticket?.state === "expired") {
+        return t("approvals.conflictExpired", void 0, "该审批已超时过期，已自动同步最新状态");
+      }
+      if (code === "closed" || ticket?.state === "superseded" || ticket?.state === "cancelled") {
+        if (isRestartCancelled(ticket)) {
+          return t("approvals.restartCancelledAlert", void 0, "看板重启导致该次待决审批已作废，请重新发送追问发起");
+        }
+        return t("approvals.conflictClosed", void 0, "该审批已被宿主撤回或取消，已自动同步最新状态");
+      }
+      const via = viaLabel(ticket?.decided_by, t);
+      return t("approvals.conflictAlreadyDecided", { via }, `该审批已被${via}处理，已自动同步最新结果`);
+    }
+    async function decideTicket(ticketId, decision, message = null, sessionHint = null) {
+      if (!ticketId || !decision || submittingIds.has(ticketId)) return null;
+      const sid = sessionHint || findTicketSession(ticketId);
+      submittingIds.add(ticketId);
+      cards.setSubmitting(ticketId, decision);
+      cards.setNotice(ticketId, null);
+      if (selectedSessionId === sid) renderCurrentStream();
+      let result = null;
+      try {
+        const res = await decideApproval(net2, ticketId, {
+          decision,
+          ...typeof message === "string" ? { message } : {}
+        });
+        result = res;
+        if (res.ok) {
+          cards.clearDraft(ticketId);
+          const ticket = res.data?.ticket;
+          if (ticket && sid) replaceTicketInSession(sid, ticket);
+          if (res.data?.delivered === false) {
+            const reason = ticket?.delivery || res.data?.message || t("approvals.hostDisconnected", void 0, "宿主连接已断开");
+            cards.setNotice(ticketId, {
+              type: "warn",
+              text: t("approvals.undeliveredNotice", { reason }, `决定已记录，但未能送达宿主（${reason}）`)
+            });
+            cards.markExpanded(ticketId, true);
+          } else {
+            cards.setNotice(ticketId, null);
+          }
+          if (typeof hooks.onSessionsChanged === "function") hooks.onSessionsChanged();
+        } else if (res.status === 409) {
+          cards.clearDraft(ticketId);
+          let latest = res.data?.ticket || null;
+          if (latest && sid) replaceTicketInSession(sid, latest);
+          try {
+            const fresh = await fetchApprovalDetail(net2, ticketId);
+            if (fresh.ok && fresh.data && fresh.data.id) {
+              latest = fresh.data;
+              if (sid) replaceTicketInSession(sid, latest);
+            }
+          } catch {
+          }
+          cards.setNotice(ticketId, {
+            type: "info",
+            text: conflictMessageFor(res.data?.code || res.data?.error, latest)
+          });
+          cards.markExpanded(ticketId, true);
+          if (typeof hooks.onSessionsChanged === "function") hooks.onSessionsChanged();
+        } else if (res.status === 403) {
+          cards.setNotice(ticketId, {
+            type: "error",
+            text: res.data?.message || t("approvals.forbiddenNotice", void 0, "当前来源受远程权限上限限制，无法执行该操作")
+          });
+          if (sid) refreshSessionApprovals(sid, { force: true });
+        } else if (res.status === 400) {
+          cards.setNotice(ticketId, {
+            type: "error",
+            text: res.data?.message || t("approvals.badRequestNotice", void 0, "审批决定无效，请检查后重试")
+          });
+        } else if (res.status === 404) {
+          cards.setNotice(ticketId, {
+            type: "error",
+            text: res.data?.message || t("approvals.notFoundNotice", void 0, "未找到该审批票据，已刷新状态")
+          });
+          if (sid) refreshSessionApprovals(sid, { force: true });
+        } else {
+          cards.setNotice(ticketId, {
+            type: "error",
+            text: res.data?.message || t("approvals.networkErrorNotice", void 0, "提交审批决定失败，请检查连接后重试")
+          });
+        }
+      } catch {
+        cards.setNotice(ticketId, {
+          type: "error",
+          text: t("approvals.networkErrorNotice", void 0, "提交审批决定失败，请检查连接后重试")
+        });
+      } finally {
+        submittingIds.delete(ticketId);
+        cards.setSubmitting(ticketId, null);
+        if (selectedSessionId === sid) renderCurrentStream();
+      }
+      return result;
+    }
+    function bindLegacy(nextHooks = {}) {
+      hooks = { ...hooks, ...nextHooks };
+      permissionUI.bindEvents();
+    }
+    function renderPermissionForTask(task, opts = {}) {
+      lastTask = task || null;
+      lastTaskOpts = opts || {};
+      lastDraft = null;
+      lastDraftOpts = null;
+      if (!permissionsSnapshot && !permissionsPromise) {
+        loadPermissions();
+      }
+      permissionUI.renderSession(task, { permissionsSnapshot, ...opts });
+    }
+    function renderPermissionForDraft(draft, opts = {}) {
+      lastDraft = draft || null;
+      lastDraftOpts = opts || {};
+      lastTask = null;
+      lastTaskOpts = null;
+      if (!permissionsSnapshot && !permissionsPromise) {
+        loadPermissions();
+      }
+      return permissionUI.renderDraft(draft, { permissionsSnapshot, ...opts });
+    }
+    function getDraftPermissionHint(draft, opts = {}) {
+      return permissionUI.getDraftHint(draft, { permissionsSnapshot, ...opts });
+    }
+    function hasPendingTickets(sessionId) {
+      if (!sessionId) return false;
+      const list = ticketsBySession.get(sessionId) || [];
+      return list.some((ticket) => ticket?.state === "pending");
+    }
+    function getSessionTickets(sessionId) {
+      return (ticketsBySession.get(sessionId) || []).slice();
+    }
+    function dispose() {
+      stopTimer();
+      permissionUI.closePanel();
+    }
+    return {
+      bindLegacy,
+      loadPermissions,
+      getPermissions: () => permissionsSnapshot,
+      selectSession,
+      markEventDirty,
+      syncSession,
+      refreshSessionApprovals,
+      decideTicket,
+      getSessionTickets,
+      hasPendingTickets,
+      renderPermissionForTask,
+      renderPermissionForDraft,
+      getDraftPermissionHint,
+      hidePermissionControl: () => permissionUI.hide(),
+      closePermissionPanel: () => permissionUI.closePanel(),
+      isPermissionPanelOpen: () => permissionUI.isPanelOpen(),
+      hasTurboConfirmed: () => permissionUI.hasTurboConfirmed(),
+      tickCountdowns,
+      dispose
+    };
+  }
+
   // web/src/i18n/zh-CN.js
   var ZH_CN = {
     common: {
@@ -801,6 +2687,7 @@ p{margin:0}
     },
     status: {
       needsApproval: "待审批",
+      pendingApprovalsBadge: "待审批（{count}）",
       awaitingQuestion: "待回答",
       pendingCheck: "状态待核对",
       waitingInput: "等待你处理",
@@ -874,6 +2761,133 @@ p{margin:0}
         agent: "代理",
         question: "提问",
         tool: "工具"
+      }
+    },
+    approvals: {
+      streamAria: "审批记录",
+      defaultTitle: "权限请求",
+      hostDisconnected: "宿主连接已断开",
+      pendingBadge: "待审批",
+      restartBadge: "重启作废",
+      waitingInBoard: "{host} 正在等待你在上方审批卡中处理。",
+      countdownRemaining: "剩余 {time}",
+      countdownExpired: "已到期，正在同步…",
+      cwdLabel: "工作目录",
+      commandLabel: "命令",
+      copyCommand: "复制命令",
+      expandCommand: "展开全部命令（共 {count} 行）",
+      collapseCommand: "收起命令",
+      filesLabel: "文件变更（{count}）",
+      filesTruncated: "另有 {count} 个文件未展开显示",
+      viewDiff: "查看补丁详情",
+      viewFileChange: "查看变更内容",
+      oldTextLabel: "修改前",
+      newTextLabel: "修改后",
+      rawDetailSummary: "查看原始详情",
+      riskTitle: "风险提示",
+      remoteCapDenyOnly: "当前通过远程访问，受远程权限上限保护仅允许拒绝；如需批准请在电脑端操作或调整远程上限",
+      restartCancelledAlert: "看板重启导致该次待决审批已作废，请重新发送追问发起",
+      focusPromptButton: "去输入框重新发起",
+      submitting: "提交中…",
+      denyMessageLabel: "填写拒绝说明",
+      denyMessagePlaceholder: "说明拒绝原因或给模型的替代指示…",
+      denyMessageSubmit: "确认拒绝并发送说明",
+      denyMessageRequired: "请先填写拒绝说明，再提交",
+      undeliveredBadge: "未送达宿主",
+      undeliveredNotice: "决定已记录，但未能送达宿主（{reason}）",
+      conflictAlreadyDecided: "该审批已被{via}处理，已自动同步最新结果",
+      conflictExpired: "该审批已超时过期，已自动同步最新状态",
+      conflictClosed: "该审批已被宿主撤回或取消，已自动同步最新状态",
+      forbiddenNotice: "当前来源受远程权限上限限制，无法执行该操作",
+      badRequestNotice: "审批决定无效，请检查后重试",
+      networkErrorNotice: "提交审批决定失败，请检查连接后重试",
+      notFoundNotice: "未找到该审批票据，已刷新状态",
+      decidedByPrefix: "处理来源：{via}",
+      decisionLabelPrefix: "结果：{decision}",
+      messageLabelPrefix: "附带说明：{message}",
+      reasonLabelPrefix: "状态说明：{reason}",
+      kinds: {
+        command: "命令执行",
+        file_change: "文件修改",
+        network: "网络请求",
+        permission_grant: "权限申请",
+        mcp: "MCP 工具",
+        plan: "计划确认",
+        question: "提问",
+        other: "其他操作"
+      },
+      fileChanges: {
+        add: "新增",
+        update: "修改",
+        delete: "删除",
+        move: "移动"
+      },
+      actions: {
+        allow_once: "批准一次",
+        allow_session: "本会话同类放行",
+        deny: "拒绝",
+        deny_with_message: "拒绝并附说明",
+        deny_and_stop: "拒绝并停止本轮"
+      },
+      outcomes: {
+        approved_once: "已批准",
+        approved_session: "已本会话放行",
+        denied: "已拒绝",
+        denied_with_message: "已拒绝并附说明",
+        denied_and_stop: "已拒绝并停止",
+        expired: "已过期",
+        superseded: "已取代",
+        cancelled: "已取消",
+        restart_cancelled: "重启作废"
+      },
+      via: {
+        local: "本机",
+        remote: "远程设备",
+        feishu: "飞书",
+        system: "系统超时",
+        unknown: "其他端"
+      }
+    },
+    permissions: {
+      pillAria: "当前会话权限档位",
+      panelTitle: "本会话权限档位",
+      overrideTag: "本会话",
+      endpointDefault: "端默认：{tier}",
+      resetDefault: "恢复默认端配置",
+      saving: "保存中…",
+      hostReadonlyHint: "该端由桌面应用或 IDE 自身控制权限",
+      draftPrefix: "默认：{tier}",
+      draftNoteConfigurable: "新建「{endpoint}」会话将使用端默认权限档位「{tier}」：{desc}",
+      draftNoteHost: "新建「{endpoint}」会话将沿用宿主设置：该端由桌面应用或 IDE 自身控制权限",
+      turboConfirmTitle: "确认开启完全免授权 (Turbo)？",
+      turboConfirmBody: "模型将直接执行命令与修改文件而不再询问确认",
+      turboConfirmSub: "此设置仅对当前会话生效，你随时可以切回「每次询问」或「自动放行编辑」。",
+      turboConfirmApprove: "我了解风险，开启 Turbo",
+      turboConfirmCancel: "取消",
+      remoteCapExceeded: "受远程权限上限保护，当前远程设备无法切换至高于上限的权限档位；请在电脑端操作或调整远程上限。",
+      remoteCapGuidance: "请在电脑端操作或调整远程权限上限",
+      networkError: "网络异常",
+      saveFailed: "更新权限档位失败：{error}",
+      tiers: {
+        ask: "每次询问",
+        auto_edit: "自动放行编辑",
+        turbo: "完全免授权 (Turbo)",
+        host: "沿用宿主设置"
+      },
+      descriptions: {
+        ask: "执行命令或修改文件前在看板发起审批",
+        auto_edit: "工作区内文件编辑自动通过，命令与工作区外改动仍需审批",
+        turbo: "自动执行全部操作，仅在模型主动提问或触发安全底线时询问",
+        host: "该端由桌面应用或 IDE 自身控制权限"
+      },
+      endpoints: {
+        claude_app: "Claude 桌面端",
+        claude_cli: "Claude Code 命令行",
+        codex_app: "Codex 桌面端",
+        codex_cli: "Codex 命令行",
+        antigravity_app: "Antigravity 桌面端",
+        antigravity_cli: "Antigravity 命令行",
+        trae: "TRAE IDE"
       }
     }
   };
@@ -983,9 +2997,13 @@ p{margin:0}
   }
 
   // web/src/bridge.js
+  var net = createNet(createDirectTransport({ base: pageBase() }));
+  var i18n = createI18n();
+  var approvals = createApprovals({ net, i18n });
   globalThis.Tatai = {
-    net: createNet(createDirectTransport({ base: pageBase() })),
-    i18n: createI18n()
+    net,
+    i18n,
+    approvals
   };
 })();
 </script>
@@ -1633,6 +3651,7 @@ $('effort-select').addEventListener('change',event=>{
 
 $('settings-toggle').addEventListener('click',()=>{
   const panel=$('settings-panel'),expanded=panel.hidden;
+  if(expanded&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.closePermissionPanel==='function')Tatai.approvals.closePermissionPanel();
   panel.hidden=!expanded;
   $('settings-toggle').setAttribute('aria-expanded',String(expanded));
   if(expanded)syncSettingChips()
@@ -1720,7 +3739,7 @@ function taskStatusLabel(task,detail=false){
 
 function statusIcon(task){
   const icon=document.createElement('i');
-  const state=task.needs_approval||task.awaiting?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
+  const state=task.needs_approval||Number(task.pending_approvals)>0||task.awaiting?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
   if(state.startsWith('done'))icon.innerHTML='<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -1743,10 +3762,18 @@ function taskRow(task){
   top.append(title,time);
   const bottom=document.createElement('div');
   bottom.className='task-bottom';
+  const pendingApprovals=Number(task.pending_approvals||0);
   const dot=statusIcon(task);
   const status=document.createElement('span');
-  status.textContent=taskStatusLabel(task);
+  status.textContent=pendingApprovals>0&&task.awaiting==='question'?uiText('status.awaitingQuestion','待回答'):taskStatusLabel(task);
+  if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
   bottom.append(dot,status);
+  if(pendingApprovals>0){
+    const badge=document.createElement('span');
+    badge.className='approval-badge';
+    badge.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingApprovals});
+    bottom.append(badge)
+  }
   if(task.unread){
     const badge=document.createElement('span');
     badge.className='unread-badge';
@@ -1817,7 +3844,7 @@ function listTime(seconds){
 }
 
 function isTaskPending(task){
-  return !!(task?.needs_approval||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
+  return !!(task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
 }
 
 function matchesTaskSearch(task,query){
@@ -2257,7 +4284,7 @@ function emptyListText(){
 }
 
 function renderList(restoring=false){
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived;
+  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived;
   if(signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
@@ -2286,14 +4313,16 @@ function showTask(){
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
+    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
     return
   }
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
   $('detail-title').textContent=(task?.project_name||uiText('sidebar.localTask','本地任务'))+'-'+(task?.title||'正在读取任务…');
   $('detail-id').textContent=selected.slice(0,8);
-  $('detail-status').textContent=taskStatusLabel(task,true);
-  $('detail-status').className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
+  const pendingCount=Number(task?.pending_approvals||0);
+  $('detail-status').textContent=pendingCount>0?uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingCount}):taskStatusLabel(task,true);
+  $('detail-status').className='status '+(task?.needs_approval||pendingCount>0||task?.awaiting?'approval':task?.status==='running'?'running':'');
   $('detail-usage').textContent=usageText(task);
   const pinBtn=$('pin-task');
   if(pinBtn){
@@ -2327,6 +4356,7 @@ function isStaleFollowup(task,f){
 function antigravityStateText(task){
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length)return 'Antigravity 正在等待回答，请在问题框中选择或填写。';
+  if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Antigravity'});
   if(task?.desktop_awaiting_question&&task?.status==='running')return 'Antigravity 正在桌面端等待你回答提问。';
   const appMode=!antigravityUsesCli();
   if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||(appMode?'已排队：Antigravity 当前这一轮结束时自动在原会话继续。':'已排队：Antigravity 当前这一轮结束时立即通过 CLI 自动接力执行。');
@@ -2344,6 +4374,7 @@ function claudeStateText(task){
   if(task?.provider==='antigravity')return antigravityStateText(task);
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   if(questionGroups.length)return 'Claude 正在等待回答，请在问题框中选择或填写。';
+  if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Claude'});
   if(task?.needs_approval)return 'Claude 正在等待你在桌面 App 中审批。';
   if(task?.needs_input&&task?.status==='running')return 'Claude 正在等待你在桌面 App 中处理。';
   if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||'已排队：Claude 当前这一轮结束时立即通过 CLI 自动接力执行。';
@@ -2420,7 +4451,8 @@ function renderComposer(task){
   const stopNotice=interruptNotice;
   $('confirmation-review').hidden=!followup?.confirmation_pending;
   $('confirmation-review-text').textContent='请先查看上方 '+providerName(task?.provider)+' 对需求的复述。确认后才会执行原任务。';
-  $('approval').hidden=followup?.status!=='needs_approval';
+  const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
+  $('approval').hidden=followup?.status!=='needs_approval'||hasUnifiedApprovals;
   $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
   const attempt=currentApprovalAttempt();
   $('approve').disabled=$('decline').disabled=!!attempt?.busy;
@@ -2493,7 +4525,7 @@ function renderComposer(task){
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
     state.textContent=stopNotice||(
-      waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
+      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
     renderClaudeComposer(task,action);
   }
   $('question-title').textContent=providerName(task?.provider)+' 正在等待你的回答';
@@ -2503,6 +4535,7 @@ function renderComposer(task){
   const preview=$('quote-preview');
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
+  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForTask==='function')Tatai.approvals.renderPermissionForTask(task,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips();
 }
 
@@ -3525,6 +5558,7 @@ function schedulePoll(){
 }
 
 function kick(){
+  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   clearTimeout(kickTimer);
   kickTimer=setTimeout(()=>{refresh()},120)
 }
@@ -3846,7 +5880,7 @@ async function refreshOnce(){
       renderList();
       showTask();
       const current=tasks.find(x=>x.session_id===selected),behind=!current?.content_stamp||current.content_stamp!==shownStamp||syncFailed||Date.now()-lastMessagesAt>10000;
-      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
       showSync();
       prefetchConversations()
     }
@@ -4392,8 +6426,18 @@ function renderDraftIntro(){
   }
   const note=document.createElement('p');
   note.className='draft-note';
-  note.textContent=draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后立即通过本机 CLI（Turbo 免审批模式）创建会话并开始执行。';
+  note.textContent=draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
   box.append(title,path,hosts,options,note);
+  const permHint=typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.getDraftPermissionHint==='function'?Tatai.approvals.getDraftPermissionHint(draft,{antigravityUsesCli:antigravityUsesCli()}):'';
+  if(permHint){
+    const permBox=document.createElement('div');
+    const perms=Tatai.approvals.getPermissions?.();
+    const ep=draft.host==='claude'?'claude_cli':draft.host==='antigravity'?(antigravityUsesCli()?'antigravity_cli':'antigravity_app'):'codex_cli';
+    const epTier=perms?.endpoints?.[ep]?.tier||perms?.tiers?.[ep]||'';
+    permBox.className='draft-permission-note'+(epTier==='turbo'?' tier-turbo':'');
+    permBox.textContent=permHint;
+    box.append(permBox)
+  }
   messages.className='detail-empty';
   messages.replaceChildren(box)
 }
@@ -4501,6 +6545,7 @@ function renderDraftComposer(){
   const state=$('followup-state');
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
+  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()
 }
 // Overlays above the conversation: the settings panel and the image lightbox.
@@ -4541,14 +6586,15 @@ function handleAttachmentLightboxClick(event){
 }
 
 function hasOpenOverlay(){
-  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden)
+  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden||(typeof Tatai!=='undefined'&&Tatai.approvals?.isPermissionPanelOpen?.()))
 }
 
 function closeOverlays(fromHistory=false){
   closeLightbox(fromHistory);
   if(typeof closeFilePreview==='function')closeFilePreview(fromHistory);
   $('new-task-modal').hidden=true;
-  closeSettings()
+  closeSettings();
+  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.closePermissionPanel==='function')Tatai.approvals.closePermissionPanel()
 }
 
 function closeTransientOverlays(){
@@ -4914,7 +6960,11 @@ function select(id,markAsRead=false){
     refreshFollowup();
     refreshQuestions();
     refreshConfirmation();
-  }else{messages.replaceChildren(empty('请选择左侧任务'));showTask()}
+    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,tasks.find(x=>x.session_id===id)||null);
+  }else{
+    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
+    messages.replaceChildren(empty('请选择左侧任务'));showTask()
+  }
 }
 
 // Two-level mobile navigation stack: [List] <-> [List, Detail|Draft].
@@ -5326,6 +7376,38 @@ function resetChatSearchForSession(nextId){
       }
     }
   })
+}
+// Runtime bridge between legacy scripts and Tatai.approvals (web/src/approvals/).
+
+if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.bindLegacy==='function'){
+  Tatai.approvals.bindLegacy({
+    copyText:text=>(typeof copyText==='function'?copyText(text):Promise.resolve(false)),
+    onSessionsChanged:()=>{if(typeof refresh==='function')refresh()},
+    onTaskPermissionChanged:(sessionId,updated)=>{
+      const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===sessionId):null;
+      if(task&&updated){
+        if(updated.permission_tier)task.permission_tier=updated.permission_tier;
+        task.permission_override=updated.permission_override??null;
+        if(updated.endpoint)task.endpoint=updated.endpoint
+      }
+      if(typeof listSignature!=='undefined')listSignature='';
+      if(typeof renderList==='function')renderList();
+      if(typeof showTask==='function'&&selected===sessionId)showTask()
+    },
+    onDraftPermissionsLoaded:()=>{
+      if(typeof draft!=='undefined'&&draft&&!selected){
+        if(typeof renderDraftIntro==='function')renderDraftIntro();
+        if(typeof renderDraftComposer==='function')renderDraftComposer()
+      }
+    },
+    onBeforePermissionOpen:()=>{if(typeof closeSettings==='function')closeSettings()},
+    onFocusPrompt:()=>{
+      const promptEl=typeof $==='function'?$('prompt'):null;
+      promptEl?.focus?.();
+      promptEl?.scrollIntoView?.({block:'nearest'})
+    }
+  });
+  Tatai.approvals.loadPermissions()
 }
 // Event wiring of the new task dialog buttons.
 

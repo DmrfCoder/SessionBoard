@@ -69,7 +69,11 @@ function select(id,markAsRead=false){
     refreshFollowup();
     refreshQuestions();
     refreshConfirmation();
-  }else{messages.replaceChildren(empty('请选择左侧任务'));showTask()}
+    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,tasks.find(x=>x.session_id===id)||null);
+  }else{
+    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
+    messages.replaceChildren(empty('请选择左侧任务'));showTask()
+  }
 }
 
 // Two-level mobile navigation stack: [List] <-> [List, Detail|Draft].
