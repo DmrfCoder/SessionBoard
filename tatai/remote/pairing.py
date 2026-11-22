@@ -2,7 +2,7 @@
 
 from . import crypto
 from .constants import (ErrorCode, ID_SIZE, InnerType, MAX_PAIRING_FAILURES, PAIRING_CONTEXT, PAIRING_SECRET_SIZE,
-                        PAIRING_TTL_SECONDS, PROTOCOL_VERSION, PUBLIC_KEY_SIZE, SIGNATURE_SIZE, SUPPORTED_VERSIONS)
+                        PAIRING_TTL_SECONDS, PUBLIC_KEY_SIZE, SIGNATURE_SIZE, SUPPORTED_VERSIONS)
 from .errors import RelayProtocolError
 from .messages import encode_hello, encode_reply_prefix, header, parse_hello, parse_reply, split_sealed
 from .schedule import (Transcript, agent_id_for, check_selected_version, derive_phase_keys, device_id_for,

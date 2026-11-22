@@ -178,8 +178,16 @@ class AgentConnector:
 
     def _drop_all(self, code, by_peer):
         for conn in list(self._conns.values()):
+            self._forget_pairing(conn)
             self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
         self._conns = {}
+
+    @staticmethod
+    def _forget_pairing(conn):
+        """Give back the offer's in-progress attempt slot held by this connection, however it ends."""
+        if conn.pairing is not None:
+            conn.pairing.offer.attempts -= 1
+            conn.pairing = None
 
     def _link_failure(self, code):
         self.link_state = 'failed'
@@ -222,6 +230,7 @@ class AgentConnector:
         elif kind == EnvelopeType.CONN_CLOSED:
             conn = self._conns.pop(message.conn_id, None)
             if conn is not None:
+                self._forget_pairing(conn)
                 self._events.append(ConnectionEnded(conn.id, conn.device_id, message.code, True))
         elif kind == EnvelopeType.DATA:
             conn = self._conns.get(message.conn_id)
@@ -257,6 +266,7 @@ class AgentConnector:
         """Forget a connection and, unless the peer already left, ask the relay to drop it."""
         if self._conns.pop(conn.id, None) is None:
             return
+        self._forget_pairing(conn)
         if conn.session is not None:
             conn.session.close(code)
             for record in conn.session.data_to_send():
@@ -296,11 +306,8 @@ class AgentConnector:
             else:
                 raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'message not valid in this phase')
         except RelayProtocolError as exc:
-            if conn.pairing is not None and conn.phase == 'pairing':
-                conn.pairing.offer.attempts -= 1
-                if exc.code != ErrorCode.PAIRING_INVALID:
-                    conn.pairing.offer.failures += 1
-                conn.pairing = None
+            if conn.pairing is not None and exc.code != ErrorCode.PAIRING_INVALID:
+                conn.pairing.offer.failures += 1
             self._abort(conn, exc.code)
 
     def _start_pairing(self, conn, payload, now):
@@ -323,8 +330,7 @@ class AgentConnector:
         pairing = conn.pairing
         offer = pairing.offer
         device = pairing.receive_auth(payload)
-        offer.attempts -= 1
-        conn.pairing = None
+        self._forget_pairing(conn)
         if not offer.usable(now):
             raise RelayProtocolError(ErrorCode.PAIRING_INVALID, 'pairing offer expired or used')
         if self.registry.count() >= self.max_devices:
@@ -432,9 +438,6 @@ class AgentConnector:
             if conn.phase == 'session':
                 self._on_session_events(conn, conn.session.tick(now))
             elif now - conn.phase_started >= HANDSHAKE_TIMEOUT_SECONDS:
-                if conn.pairing is not None:
-                    conn.pairing.offer.attempts -= 1
-                    conn.pairing = None
                 self._abort(conn, ErrorCode.TIMEOUT)
         if self._offer is not None and not self._offer.usable(now):
             self._offer = None

@@ -24,17 +24,16 @@ requires_crypto = unittest.skipUnless(CRYPTO, 'cryptography 未安装：跳过�
 if CRYPTO:
     from tatai.remote import crypto, envelope, handshake as handshake_module, mux, pairing as pairing_module
     from tatai.remote import session as session_module
-    from tatai.remote.agent import (AgentConnector, ConnectionEnded, LinkFailed, MemoryDeviceRegistry,
-                                    PairingCompleted, RelayReady, RemoteRequest, RemoteRequestData,
-                                    RemoteStreamCancelled, SessionOpened)
+    from tatai.remote.agent import (AgentConnector, ConnectionEnded, LinkFailed, MemoryDeviceRegistry, RelayReady,
+                                    RemoteRequest, RemoteStreamCancelled, SessionOpened)
     from tatai.remote.constants import (CONNECTION_WINDOW, EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE,
-                                        MAX_INNER_MESSAGE_SIZE, MAX_REQUEST_BODY, MuxType, STREAM_WINDOW)
+                                        MAX_INNER_MESSAGE_SIZE, MAX_REQUEST_BODY, STREAM_WINDOW)
     from tatai.remote.errors import RelayProtocolError
     from tatai.remote.handshake import AgentHandshake, DeviceHandshake
     from tatai.remote.keys import Identity, SystemRandomness
     from tatai.remote.messages import parse_alert
     from tatai.remote.pairing import DevicePairing, PairingLink, parse_pairing_link
-    from tatai.remote.schedule import agent_id_for, derive_traffic_keys, DirectionKeys, nonce_for, TrafficKeys
+    from tatai.remote.schedule import agent_id_for, DirectionKeys, nonce_for, TrafficKeys
     from tatai.remote.session import (Accepted, DataReceived, RecordLayer, ResponseReceived, SecureSession,
                                       SessionClosed, StreamCancelled)
     from tatai.remote.testvectors import build_vectors, frame_fields
@@ -271,6 +270,20 @@ class PairingTest(unittest.TestCase):
         flow = DevicePairing(link, Identity.generate(), '手机', SystemRandomness())
         _, replies, _ = self.relay.send(self.relay.open(), flow.start())
         self.assertEqual(alert_code(replies[0]), ErrorCode.PAIRING_INVALID)
+
+    def test_abandoned_attempts_free_their_slots(self):
+        """Attempts that end any way (relay drop, timeout) must not use up the offer's concurrency slots."""
+        offer = self.relay.connector.create_pairing(T0)
+        link = parse_pairing_link(offer.url(ORIGIN))
+        for _ in range(4):
+            conn_id = self.relay.open()
+            self.relay.send(conn_id, DevicePairing(link, Identity.generate(), '手机', SystemRandomness()).start())
+            self.relay.connector.receive(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id, ErrorCode.OK), T0)
+        self.relay.send(self.relay.open(), DevicePairing(link, Identity.generate(), '手机', SystemRandomness()).start())
+        self.relay.connector.tick(T0 + 25)
+        self.relay.drain()
+        self.assertEqual((offer.attempts, offer.failures), (0, 0))
+        pair(self.relay, now=T0 + 30, link=link)
 
     def test_expired_offer_is_refused(self):
         link = parse_pairing_link(self.relay.connector.create_pairing(T0).url(ORIGIN))

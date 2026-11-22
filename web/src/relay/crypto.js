@@ -69,12 +69,32 @@ export async function aesGcmOpen(key, nonce, ciphertext, aad, code) {
   }
 }
 
-// Peer public keys: only 65-byte uncompressed points; WebCrypto rejects points off the curve (DataError).
+// P-256 field prime and curve coefficient b (FIPS 186-4 D.1.2.3); a = -3.
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+
+const bigint = (bytes) => BigInt(`0x${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`);
+
+// The WebCrypto "raw" import steps only require rejecting decode errors and the identity point, so the
+// curve equation y^2 = x^3 - 3x + b (mod p) is checked here explicitly rather than trusting every browser.
+// Public keys are not secret, so this check need not be constant-time.
+export function isOnCurve(raw) {
+  const bytes = toBytes(raw);
+  if (bytes.length !== PUBLIC_KEY_SIZE || bytes[0] !== 0x04) return false;
+  const x = bigint(bytes.subarray(1, 33));
+  const y = bigint(bytes.subarray(33));
+  if (x >= P256_P || y >= P256_P) return false;
+  const rhs = (((x * x) % P256_P) * x - 3n * x + P256_B) % P256_P;
+  return (y * y) % P256_P === (rhs + P256_P) % P256_P;
+}
+
+// Peer public keys: only 65-byte uncompressed points that satisfy the curve equation.
 export async function importPublicKey(raw, algorithm) {
   const bytes = toBytes(raw);
   if (bytes.length !== PUBLIC_KEY_SIZE || bytes[0] !== 0x04) {
     throw new RelayProtocolError(ErrorCode.BAD_KEY, 'public key must be an uncompressed P-256 point');
   }
+  if (!isOnCurve(bytes)) throw new RelayProtocolError(ErrorCode.BAD_KEY, 'public key is not a valid P-256 point');
   try {
     return await subtle().importKey('raw', bytes, algorithm === 'ecdh' ? DH : EC, true, algorithm === 'ecdh' ? [] : ['verify']);
   } catch {

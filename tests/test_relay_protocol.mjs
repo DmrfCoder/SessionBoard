@@ -312,6 +312,13 @@ test('device keys are non-extractable and peer keys are validated', async () => 
   await rejectsWith(R.importPublicKey(offCurve, 'ecdsa'), ErrorCode.BAD_KEY);
   await rejectsWith(R.importPublicKey(offCurve, 'ecdh'), ErrorCode.BAD_KEY);
   await rejectsWith(R.importPublicKey(R.concat(Uint8Array.of(2), identity.publicRaw.slice(1, 33)), 'ecdsa'), ErrorCode.BAD_KEY);
+  // The explicit curve-equation check does not depend on the browser's import validation.
+  for (const entry of Object.values(V.keys)) assert.equal(R.isOnCurve(hex(entry.public)), true);
+  assert.equal(R.isOnCurve(identity.publicRaw), true);
+  assert.equal(R.isOnCurve(offCurve), false);
+  const beyondField = new Uint8Array(65).fill(0xff);
+  beyondField[0] = 4;
+  assert.equal(R.isOnCurve(beyondField), false);
   assert.equal(await R.ecdsaVerify(identity.publicRaw, new Uint8Array(64), utf8('x')), false);
   assert.equal(R.constantTimeEqual(Uint8Array.of(1, 2), Uint8Array.of(1, 2)), true);
   assert.equal(R.constantTimeEqual(Uint8Array.of(1, 2), Uint8Array.of(1, 3)), false);
