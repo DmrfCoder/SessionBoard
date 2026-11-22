@@ -20,7 +20,7 @@
             "type": "command",
             "command": "python3 -B ${PLUGIN_ROOT}/scripts/hook_client.py",
             "timeout": 10,
-            "additionalContextLimit": 0
+            "additionalContextLimit": 16000
           }
         ]
       }

@@ -1,0 +1,804 @@
+"""Read Google Antigravity transcripts and workspace project metadata (read only).
+
+Transcripts live in ~/.gemini/<antigravity|antigravity-ide|antigravity-cli>/brain/<uuid>/.system_generated/logs/
+as `transcript.jsonl` and `transcript_full.jsonl` (untruncated). The board only
+reads them; it never writes into host brain directories.
+"""
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import threading
+from urllib.parse import quote, unquote, urlsplit
+
+from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
+from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, clean_user_input
+
+GEMINI_HOME = Path.home() / '.gemini'
+PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
+UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+BOARD_REQUEST_RE = re.compile(r'\n<session-board-request>([A-Za-z0-9_-]{8,100})</session-board-request>\n')
+SYSTEM_WRAPPER_RE = re.compile(r'(?:^|\n)<SYSTEM_MESSAGE>\s*\n(.*?)\n?\s*</SYSTEM_MESSAGE>', re.DOTALL)
+MESSAGE_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bcontent=')
+WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
+BOARD_IMAGES_SUFFIX_RE = re.compile(r'\n\n<codex-board-images>\n.*?\n</codex-board-images>\s*$', re.DOTALL)
+IMAGE_TYPES = {
+    'image/png': lambda data: data.startswith(b'\x89PNG\r\n\x1a\n'),
+    'image/jpeg': lambda data: data.startswith(b'\xff\xd8\xff'),
+    'image/webp': lambda data: data.startswith(b'RIFF') and data[8:12] == b'WEBP',
+    'image/gif': lambda data: data.startswith((b'GIF87a', b'GIF89a')),
+}
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
+TEMPORARY_ROOTS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
+
+_paths = {}
+_lock = threading.Lock()
+
+
+def preferred_transcript(path):
+    """Prefer untruncated transcript_full.jsonl alongside transcript.jsonl when present."""
+    if path is None:
+        return None
+    path = Path(path)
+    if path.name == 'transcript.jsonl':
+        full = path.with_name('transcript_full.jsonl')
+        if full.is_file():
+            return full
+    return path if path.is_file() else None
+
+
+def find_transcript(native_id, hint=None, gemini_home=None):
+    """Locate the host's own transcript for this conversation UUID, or None."""
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
+        return None
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    candidates = []
+    if hint:
+        candidates.append(Path(hint).expanduser())
+    with _lock:
+        cached = _paths.get(native_id)
+    if cached:
+        candidates.append(cached)
+    for app in APP_DIRS:
+        logs = base / app / 'brain' / native_id / '.system_generated' / 'logs'
+        candidates.append(logs / 'transcript_full.jsonl')
+        candidates.append(logs / 'transcript.jsonl')
+    for candidate in candidates:
+        chosen = preferred_transcript(candidate)
+        if chosen is not None:
+            with _lock:
+                _paths[native_id] = chosen
+            return chosen
+    return None
+
+
+def known_transcript(native_id, hint=None):
+    """Fast path for list refreshes without scanning directories unless cached/hinted."""
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
+        return None
+    with _lock:
+        cached = _paths.get(native_id)
+    for candidate in ([Path(hint).expanduser()] if hint else []) + ([cached] if cached else []):
+        chosen = preferred_transcript(candidate)
+        if chosen is not None:
+            return chosen
+    return None
+
+
+def _decode_arg(value):
+    """Unwrap JSON-encoded scalar/container argument values in Antigravity transcripts."""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if len(text) >= 2 and ((text[0] == '"' and text[-1] == '"')
+                           or (text[0] == '[' and text[-1] == ']')
+                           or (text[0] == '{' and text[-1] == '}')):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    return value
+
+
+def _summarize_one_tool(call):
+    if not isinstance(call, dict) or not isinstance(call.get('name'), str):
+        return ''
+    name = call['name']
+    args = call.get('args') if isinstance(call.get('args'), dict) else {}
+    detail = ''
+    if name == 'ask_question':
+        questions = _decode_arg(args.get('questions'))
+        if isinstance(questions, list) and questions:
+            first = questions[0].get('question') if isinstance(questions[0], dict) else ''
+            if isinstance(first, str) and first.strip():
+                suffix = f'（共 {len(questions)} 题）' if len(questions) > 1 else ''
+                detail = first.strip()[:72] + suffix
+    elif name == 'invoke_subagent':
+        sub_type = _decode_arg(args.get('TypeName'))
+        role = _decode_arg(args.get('Role'))
+        bits = [x.strip() for x in (sub_type, role) if isinstance(x, str) and x.strip()]
+        detail = ' · '.join(bits)[:80]
+    elif name == 'send_message':
+        msg = _decode_arg(args.get('Message'))
+        if isinstance(msg, str) and msg.strip():
+            detail = msg.strip().splitlines()[0][:72]
+    elif name in {'manage_task', 'manage_subagents'}:
+        action = _decode_arg(args.get('Action'))
+        if isinstance(action, str) and action.strip():
+            detail = action.strip()[:40]
+    elif name == 'swarm':
+        action = _decode_arg(args.get('action'))
+        target = _decode_arg(args.get('name') or args.get('title'))
+        bits = [x.strip() for x in (action, target) if isinstance(x, str) and x.strip()]
+        detail = ' '.join(bits)[:60]
+    elif name == 'schedule':
+        prompt = _decode_arg(args.get('Prompt'))
+        if isinstance(prompt, str) and prompt.strip():
+            detail = prompt.strip().splitlines()[0][:72]
+    elif name == 'search_marketplace':
+        queries = _decode_arg(args.get('queries'))
+        if isinstance(queries, list):
+            detail = ', '.join(str(q).strip() for q in queries[:3] if str(q).strip())[:72]
+    if not detail:
+        for key in ('toolSummary', 'Path', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'SearchPath', 'query', 'Url'):
+            val = _decode_arg(args.get(key))
+            if isinstance(val, str) and val.strip():
+                detail = Path(val).name if key in {'Path', 'AbsolutePath', 'TargetFile'} and '/' in val else val.strip()
+                break
+    if not detail:
+        cmd = _decode_arg(args.get('CommandLine') or args.get('command'))
+        if isinstance(cmd, str) and cmd.strip():
+            detail = cmd.strip().splitlines()[0][:80]
+    return f'调用 `{name}`' + (f'：{detail[:80]}' if detail else '')
+
+
+def _summarize_tool_calls(tool_calls):
+    """Compact, deduplicated one-line progress note for tool-only planner steps."""
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return ''
+    counts = {}
+    order = []
+    for call in tool_calls:
+        summary = _summarize_one_tool(call)
+        if not summary:
+            continue
+        if summary not in counts:
+            counts[summary] = 0
+            order.append(summary)
+        counts[summary] += 1
+    parts = [f'{item} ×{counts[item]}' if counts[item] > 1 else item for item in order[:6]]
+    if len(order) > 6:
+        parts.append(f'另有 {len(order) - 6} 项调用')
+    return ' · '.join(parts)
+
+
+def extract_board_followup(raw_content, request_id=None):
+    """Extract a board-delivered follow-up from a SYSTEM_MESSAGE or USER_INPUT step."""
+    if not isinstance(raw_content, str) or BOARD_MARKER not in raw_content:
+        return None, None
+    candidates = []
+    wrappers = [m.group(1).strip() for m in SYSTEM_WRAPPER_RE.finditer(raw_content)]
+    if wrappers:
+        prioritized = [w for w in wrappers if BOARD_MARKER in w]
+        candidates.extend(prioritized or wrappers[:1])
+    user_match = USER_REQUEST_RE.search(raw_content)
+    if user_match:
+        candidates.append(user_match.group(1).strip())
+    cleaned = clean_user_input(raw_content)
+    if cleaned:
+        candidates.append(cleaned.strip())
+    candidates.append(raw_content.strip())
+
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        body = candidate
+        header = MESSAGE_HEADER_RE.match(body)
+        if header:
+            body = body[header.end():].lstrip()
+        if not body.startswith(BOARD_MARKER):
+            continue
+        rest = body[len(BOARD_MARKER):]
+        envelope = re.match(r'\n<session-board-request>([A-Za-z0-9_-]{8,100})</session-board-request>\n', rest)
+        found_id = envelope.group(1) if envelope else None
+        if request_id is not None and found_id != request_id:
+            return None, None
+        if envelope:
+            text = rest[envelope.end():].removeprefix(BOARD_QUESTION_GUIDANCE)
+        else:
+            text = rest.lstrip('\n')
+        return text.strip(), found_id
+    return None, None
+
+
+def _record_board_followup(record, request_id=None):
+    """Extract a board follow-up from either a SYSTEM_MESSAGE or USER_INPUT step."""
+    if not isinstance(record, dict) or record.get('type') not in {'SYSTEM_MESSAGE', 'USER_INPUT'}:
+        return None, None
+    raw = record.get('content')
+    followup, req_id = extract_board_followup(raw, request_id=request_id)
+    if followup is not None:
+        return followup, req_id
+    if record.get('type') == 'USER_INPUT':
+        cleaned = clean_user_input(raw) or ''
+        if cleaned:
+            return extract_board_followup(cleaned, request_id=request_id)
+    return None, None
+
+
+def _clean_board_title(text):
+    """Strip board relay/workspace wrappers so board-created sessions get a clean title."""
+    if not isinstance(text, str):
+        return None
+    body = WORKSPACE_PREFIX_RE.sub('', text.strip())
+    opening = '<待确认的用户需求>\n'
+    closing = '\n</待确认的用户需求>'
+    if body.startswith('请先理解并复述下面的用户需求') and opening in body and body.endswith(closing):
+        body = body.split(opening, 1)[1][:-len(closing)].strip()
+    quote_header = '用户新问题：\n'
+    quote_sep = '\n\n引用消息（JSON 数据）：\n'
+    if body.startswith('请回答下面的用户新问题。') and quote_header in body and quote_sep in body:
+        body = body.split(quote_header, 1)[1].rsplit(quote_sep, 1)[0].strip()
+    had_images = '<codex-board-images>' in body
+    body = BOARD_IMAGES_SUFFIX_RE.sub('', body).strip()
+    for line in body.splitlines():
+        clean = line.strip()
+        if clean:
+            return clean[:120]
+    return '查看图片' if had_images else None
+
+
+def parse_line(record):
+    """Map one Antigravity transcript JSONL step to a board message dict, or None."""
+    if not isinstance(record, dict):
+        return None
+    step_type = record.get('type')
+    source = record.get('source')
+    timestamp = record.get('created_at')
+    if step_type == 'USER_INPUT':
+        images = []
+        for item in record.get('media') if isinstance(record.get('media'), list) else []:
+            if not isinstance(item, dict):
+                continue
+            mime = item.get('mime_type') or item.get('mimeType')
+            uri = item.get('uri')
+            if mime in IMAGE_TYPES and isinstance(uri, str) and uri.strip():
+                images.append((uri.strip(), mime))
+        followup, req_id = _record_board_followup(record)
+        if followup is not None:
+            item = {'role': 'user', 'text': followup, 'timestamp': timestamp, 'images': images,
+                    'board': True, 'tool_only': False}
+            if req_id:
+                item['request_id'] = req_id
+            return item
+        if source != 'USER_EXPLICIT':
+            return None
+        text = clean_user_input(record.get('content')) or ''
+        if not text and not images:
+            return None
+        return {'role': 'user', 'text': text, 'timestamp': timestamp, 'images': images,
+                'board': False, 'tool_only': False}
+    if step_type == 'SYSTEM_MESSAGE':
+        followup, req_id = extract_board_followup(record.get('content'))
+        if followup is None:
+            return None
+        item = {'role': 'user', 'text': followup, 'timestamp': timestamp, 'images': [],
+                'board': True, 'tool_only': False}
+        if req_id:
+            item['request_id'] = req_id
+        return item
+    if step_type == 'PLANNER_RESPONSE' and source == 'MODEL':
+        content = record.get('content')
+        text = content.strip() if isinstance(content, str) else ''
+        if text:
+            return {'role': 'assistant', 'text': text, 'timestamp': timestamp, 'images': [],
+                    'board': False, 'tool_only': False}
+        summary = _summarize_tool_calls(record.get('tool_calls'))
+        if summary:
+            return {'role': 'assistant', 'text': summary, 'timestamp': timestamp, 'images': [],
+                    'board': False, 'tool_only': True}
+    if step_type == 'ERROR_MESSAGE' and source == 'SYSTEM':
+        err = record.get('error')
+        if isinstance(err, str) and err.strip():
+            compact = ' '.join(err.strip().split())[:280]
+            return {'role': 'assistant', 'text': f'系统重试/异常：{compact}', 'timestamp': timestamp,
+                    'images': [], 'board': False, 'tool_only': True}
+    return None
+
+
+def read_messages(path, offset=0):
+    """Parse complete lines from offset. Returns (messages, new_offset)."""
+    messages = []
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        if size < offset:
+            offset = 0
+        if size == offset:
+            return messages, offset
+        with path.open('rb') as stream:
+            stream.seek(offset)
+            data = stream.read()
+    except OSError:
+        return messages, offset
+    last_newline = data.rfind(b'\n')
+    if last_newline < 0:
+        return messages, offset
+    position = offset
+    for raw in data[:last_newline + 1].splitlines(keepends=True):
+        start = position
+        position += len(raw)
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        item = parse_line(record)
+        if item:
+            item['line'] = (start, len(raw))
+            messages.append(item)
+    return messages, offset + last_newline + 1
+
+
+def with_phases(messages, open_turn=False):
+    """Assign commentary vs final_answer phases.
+
+    Tool-only steps stay in commentary (collapsible process log). The last genuine
+    assistant text reply before the next user message (or at turn completion) is
+    marked `final_answer`.
+    """
+    result = []
+    for index, original in enumerate(messages):
+        item = dict(original)
+        tool_only = bool(item.pop('tool_only', False))
+        if item['role'] == 'assistant':
+            if tool_only:
+                item['phase'] = 'commentary'
+            else:
+                later_real = None
+                for rest in messages[index + 1:]:
+                    if rest['role'] == 'user':
+                        later_real = 'user'
+                        break
+                    if rest['role'] == 'assistant' and not rest.get('tool_only'):
+                        later_real = 'assistant'
+                        break
+                item['phase'] = ('final_answer' if later_real == 'user' or (later_real is None and not open_turn)
+                                 else 'commentary')
+        else:
+            item['phase'] = None
+        result.append(item)
+    return result
+
+
+def read_image(uri, mime_type, gemini_home=None):
+    """Safely read an attached user media file inside Antigravity's brain directory."""
+    validator = IMAGE_TYPES.get(mime_type)
+    if validator is None or not isinstance(uri, str):
+        return None
+    raw_path = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri
+    if '\x00' in raw_path:
+        return None
+    try:
+        candidate = Path(raw_path).expanduser()
+        info = candidate.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_IMAGE_BYTES:
+            return None
+        resolved = candidate.resolve(strict=True)
+        if not any(root in resolved.parents for root in allowed_brain_roots(gemini_home)):
+            return None
+        data = resolved.read_bytes()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if len(data) > MAX_IMAGE_BYTES or not validator(data):
+        return None
+    return (mime_type, data)
+
+
+def receipt_matches(path, request_id):
+    """Prove this transcript recorded a board follow-up with `request_id`."""
+    if not path or not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', request_id):
+        return False
+    chosen = preferred_transcript(path) or Path(path)
+    try:
+        with chosen.open('rb') as stream:
+            for raw in stream:
+                if not raw.endswith(b'\n'):
+                    break
+                try:
+                    record = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                text, found = _record_board_followup(record, request_id=request_id)
+                if text is not None and found == request_id:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def first_board_request_id(path):
+    """Return the first `<session-board-request>` id recorded near the start of a transcript."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return None
+    try:
+        with chosen.open('rb') as stream:
+            for _ in range(10):
+                raw = stream.readline(256 * 1024)
+                if not raw:
+                    break
+                try:
+                    record = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                _, req_id = _record_board_followup(record)
+                if req_id:
+                    return req_id
+    except OSError:
+        return None
+    return None
+
+
+def first_title(path):
+    """First human or board-created prompt title from a transcript."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return None
+    try:
+        with chosen.open('rb') as stream:
+            for _ in range(30):
+                raw = stream.readline(256 * 1024)
+                if not raw:
+                    break
+                try:
+                    record = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                followup, _ = _record_board_followup(record)
+                if followup is not None:
+                    title = _clean_board_title(followup)
+                    if title:
+                        return title
+                if record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
+                    text = clean_user_input(record.get('content'))
+                    if text:
+                        return text.splitlines()[0][:120]
+    except OSError:
+        return None
+    return None
+
+
+def _parse_timestamp(value):
+    """Convert an ISO 8601 / SQLite UTC timestamp string into Unix epoch seconds."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.year < 2000:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def first_timestamp(path):
+    """Earliest recorded step timestamp in a transcript, or None."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return None
+    try:
+        with chosen.open('rb') as stream:
+            for _ in range(15):
+                raw = stream.readline(256 * 1024)
+                if not raw:
+                    break
+                try:
+                    record = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(record, dict):
+                    stamp = _parse_timestamp(record.get('created_at'))
+                    if stamp is not None:
+                        return stamp
+    except OSError:
+        return None
+    return None
+
+
+def _workspace_cwd(raw_uris):
+    """First local folder path from Antigravity's `workspace_uris` JSON column."""
+    if not isinstance(raw_uris, str) or not raw_uris.strip():
+        return None
+    try:
+        uris = json.loads(raw_uris)
+    except ValueError:
+        return None
+    for uri in uris if isinstance(uris, list) else []:
+        if not isinstance(uri, str) or not uri.strip():
+            continue
+        raw = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri.strip()
+        if not os.path.isabs(raw) or '\x00' in raw:
+            continue
+        return os.path.realpath(raw) if os.path.isdir(raw) else os.path.normpath(raw)
+    return None
+
+
+def _open_readonly_sqlite(path):
+    """Open an Antigravity SQLite DB strictly read-only, with immutable fallback."""
+    encoded = quote(str(path), safe='/:')
+    for suffix in ('?mode=ro', '?mode=ro&immutable=1'):
+        try:
+            conn = sqlite3.connect(f'file:{encoded}{suffix}', uri=True, timeout=1.5)
+            conn.row_factory = sqlite3.Row
+            conn.execute('SELECT 1').fetchone()
+            return conn
+        except sqlite3.Error:
+            continue
+    return None
+
+
+def desktop_summaries(gemini_home=None):
+    """Read Antigravity's conversation_summaries.db across app data dirs (read only).
+
+    Returns `(summaries_by_id, subagent_ids)`. Subagents (nested, named agents,
+    child conversations, or killed/non-user cascades) are collected in
+    `subagent_ids` and never included in `summaries_by_id`.
+    """
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    summaries, subagents = {}, set()
+    for app in APP_DIRS:
+        db_path = base / app / 'conversation_summaries.db'
+        try:
+            info = db_path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+        except OSError:
+            continue
+        conn = _open_readonly_sqlite(db_path)
+        if conn is None:
+            continue
+        try:
+            try:
+                for row in conn.execute('SELECT conversation_id FROM conversation_parents'):
+                    cid = row[0]
+                    if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+                        subagents.add(cid)
+                        summaries.pop(cid, None)
+            except sqlite3.Error:
+                pass
+            rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            conn.close()
+        for row in rows:
+            data = dict(row)
+            cid = data.get('conversation_id')
+            if not isinstance(cid, str) or not UUID_RE.fullmatch(cid):
+                continue
+            if (cid in subagents
+                    or bool(data.get('parent_conversation_id'))
+                    or (isinstance(data.get('nesting_depth'), int) and data['nesting_depth'] > 0)
+                    or bool(data.get('agent_name'))):
+                subagents.add(cid)
+                summaries.pop(cid, None)
+                continue
+            if data.get('killed'):
+                continue
+            updated_at = _parse_timestamp(data.get('last_modified_time')) or 0.0
+            previous = summaries.get(cid)
+            if previous and previous.get('updated_at', 0.0) > updated_at:
+                continue
+            raw_title = data.get('title')
+            title = raw_title.strip()[:500] if isinstance(raw_title, str) and raw_title.strip() else None
+            status = data.get('status') or ''
+            not_idle = bool(data.get('not_fully_idle'))
+            summaries[cid] = {
+                'native_session_id': cid,
+                'summary_title': title,
+                'cwd': _workspace_cwd(data.get('workspace_uris')) or (previous or {}).get('cwd'),
+                'updated_at': updated_at,
+                'prompt_at': _parse_timestamp(data.get('last_user_input_time')),
+                'running': status == 'CASCADE_RUN_STATUS_RUNNING' or not_idle,
+                'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
+            }
+    return summaries, subagents
+
+
+def discover_sessions(gemini_home=None):
+    """Discover human Antigravity conversations from summaries DBs and brain transcripts.
+
+    Returns `(sessions, subagent_ids)` where `sessions` is a list of metadata
+    dicts sorted oldest-to-newest and `subagent_ids` is the set of native UUIDs
+    proven to belong to subagents.
+    """
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    summaries, subagents = desktop_summaries(base)
+    transcripts = {}
+    for app in APP_DIRS:
+        brain = base / app / 'brain'
+        try:
+            entries = list(brain.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            cid = entry.name
+            if not UUID_RE.fullmatch(cid) or cid in subagents:
+                continue
+            logs = entry / '.system_generated' / 'logs'
+            chosen = preferred_transcript(logs / 'transcript.jsonl') or preferred_transcript(logs / 'transcript_full.jsonl')
+            if chosen is None:
+                continue
+            if is_subagent_transcript(chosen):
+                subagents.add(cid)
+                summaries.pop(cid, None)
+                transcripts.pop(cid, None)
+                continue
+            try:
+                mtime = chosen.stat().st_mtime
+            except OSError:
+                continue
+            prev = transcripts.get(cid)
+            if prev is None or mtime > prev[1]:
+                transcripts[cid] = (chosen, mtime)
+                with _lock:
+                    _paths[cid] = chosen
+
+    sessions = []
+    for cid in sorted(set(summaries) | set(transcripts)):
+        if cid in subagents:
+            continue
+        summary = summaries.get(cid) or {}
+        chosen, mtime = transcripts.get(cid, (None, 0.0))
+        prompt_title = first_title(chosen) if chosen else None
+        summary_title = summary.get('summary_title')
+        if not summary and not prompt_title:
+            continue
+        created_at = (first_timestamp(chosen) if chosen else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
+        updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
+        stats = turn_stats(chosen) if chosen else {}
+        item = {
+            'native_session_id': cid,
+            'title': summary_title or prompt_title or 'Antigravity 任务',
+            'summary_title': summary_title,
+            'cwd': summary.get('cwd'),
+            'created_at': created_at,
+            'updated_at': updated_at,
+            'prompt_at': summary.get('prompt_at'),
+            'running': bool(summary.get('running')),
+            'idle': bool(summary.get('idle')) if summary else True,
+            'transcript_path': str(chosen) if chosen else None,
+            **stats,
+        }
+        sessions.append(item)
+    sessions.sort(key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
+    return sessions, subagents
+
+
+def is_subagent_transcript(path):
+    """Subagent conversations do not start with an explicit user or board prompt."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return False
+    try:
+        with chosen.open('rb') as stream:
+            raw = stream.readline(256 * 1024)
+        if not raw or not raw.endswith(b'\n'):
+            return False
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            return False
+        if record.get('step_index') != 0:
+            return False
+        if record.get('source') == 'USER_EXPLICIT':
+            return False
+        if _record_board_followup(record)[0] is not None:
+            return False
+        return True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+
+def turn_stats(path):
+    """Token use of the latest turn (since the last human or board user prompt)."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return {}
+    try:
+        with chosen.open('rb') as stream:
+            stream.seek(0, 2)
+            size = stream.tell()
+            stream.seek(max(0, size - 4 * 1024 * 1024))
+            data = stream.read()
+    except OSError:
+        return {}
+    lines = data.splitlines()
+    if size > 4 * 1024 * 1024 and lines:
+        lines = lines[1:]
+    by_step = {}
+    for raw in lines:
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
+            by_step = {}
+            continue
+        if _record_board_followup(record)[0] is not None:
+            by_step = {}
+            continue
+        if record.get('type') == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
+            idx = record.get('step_index')
+            if isinstance(idx, int):
+                step_total = 0
+                has_tokens = False
+                for key in ('input_tokens', 'cache_read_tokens', 'output_tokens'):
+                    val = record.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        step_total += val
+                        has_tokens = True
+                if has_tokens:
+                    by_step[idx] = step_total
+    return {'last_turn_tokens': sum(by_step.values())} if by_step else {}
+
+
+def known_projects(config_dir=None):
+    """Folders configured as Antigravity projects in ~/.gemini/config/projects/*.json."""
+    directory = Path(config_dir) if config_dir else PROJECTS_CONFIG_DIR
+    skip_temp = config_dir is None
+    result, seen = [], set()
+    try:
+        files = sorted(directory.glob('*.json'))
+    except OSError:
+        return []
+    home = os.path.realpath(str(Path.home()))
+    for path in files:
+        try:
+            if path.stat().st_size > 512 * 1024:
+                continue
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get('sidecar'):
+            continue
+        resources = ((data.get('projectResources') or {}).get('resources'))
+        for res in resources if isinstance(resources, list) else []:
+            if not isinstance(res, dict):
+                continue
+            uri = None
+            for kind in ('gitFolder', 'localFolder', 'folder'):
+                block = res.get(kind)
+                if isinstance(block, dict) and isinstance(block.get('folderUri'), str):
+                    uri = block['folderUri']
+                    break
+            if not uri:
+                continue
+            folder = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri
+            if not os.path.isabs(folder) or not os.path.isdir(folder):
+                continue
+            real = os.path.realpath(folder)
+            if real in seen or real == home or (skip_temp and real.startswith(TEMPORARY_ROOTS)):
+                continue
+            seen.add(real)
+            name = data.get('name').strip()[:120] if isinstance(data.get('name'), str) and data.get('name').strip() else Path(real).name
+            result.append({
+                'projectId': real,
+                'name': name,
+                'rootPath': real,
+                'isGitRepository': os.path.exists(os.path.join(real, '.git')),
+            })
+    return sorted(result, key=lambda item: item['name'].lower())

@@ -1,0 +1,550 @@
+"""End-to-end HTTP, Turbo CLI continuation, and Hook lifecycle tests for Google Antigravity."""
+import http.client
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import cli_continuations
+import confirmation_gate
+import feishu_bridge
+import server
+import session_hosts
+
+PNG_BYTES = (
+    b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+    b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0'
+    b'\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82'
+)
+
+
+class AntigravityHttpTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.data = self.root / 'data'
+        self.data.mkdir()
+        self.workspace = self.root / 'proj'
+        self.workspace.mkdir()
+        self.native = 'a1b2c3d4-e5f6-4789-89ab-cdef01234567'
+
+        patches = [
+            patch.object(server, 'DATA_DIR', self.data),
+            patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
+            patch.object(server, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
+            patch.object(server, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(server, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(server, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(server, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(server, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(server, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(server, 'DRAFTS_DIR', self.data / 'uploads/.drafts'),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+            patch.object(confirmation_gate, 'DATA_DIR', self.data),
+            patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
+            patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
+            patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        server.set_antigravity_transport_mode('cli', self.data)
+
+        self.board = server.Board(('127.0.0.1', 0), server.Handler)
+        self.port = self.board.server_address[1]
+        self.origin = f'http://127.0.0.1:{self.port}'
+        patcher = patch.object(server, 'PORT', self.port)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.thread = threading.Thread(target=self.board.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.board.server_close)
+        self.addCleanup(self.board.shutdown)
+
+    def hook(self, event_name, **extra):
+        payload = {
+            'hookEventName': event_name,
+            'conversationId': self.native,
+            'workspacePaths': [str(self.workspace)],
+            'cwd': str(self.workspace),
+            'modelName': 'gemini-4-pro',
+            'lastUserInput': '<USER_REQUEST>\n实现新特性\n</USER_REQUEST>',
+            **extra,
+        }
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('POST', '/internal/antigravity-hooks', json.dumps(payload).encode(),
+                         {'Content-Type': 'application/json', 'X-Board-Token': self.board.token})
+            resp = conn.getresponse()
+            body = json.loads(resp.read())
+            self.assertEqual(resp.status, 200, body)
+            return body
+        finally:
+            conn.close()
+
+    def poll_wait(self, ticket_id):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('POST', '/internal/antigravity-hooks/wait', json.dumps({'ticket': ticket_id}).encode(),
+                         {'Content-Type': 'application/json', 'X-Board-Token': self.board.token})
+            resp = conn.getresponse()
+            return json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def browser(self, method, path, body=None, *, local=True, content_type='application/json'):
+        headers = {'Host': f'127.0.0.1:{self.port}'}
+        if local:
+            headers['User-Agent'] = 'Mozilla/5.0 TestBrowser'
+        if method in {'POST', 'PUT'}:
+            headers['Origin'] = self.origin
+            headers['Content-Type'] = content_type
+        raw = (body if isinstance(body, (bytes, bytearray))
+               else json.dumps(body).encode() if body is not None else None)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request(method, path, body=raw, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, (json.loads(data) if data.startswith(b'{') else data)
+        finally:
+            conn.close()
+
+    def test_zero_standby_stop_and_proactive_cli_followup_with_return_to_app_injection(self):
+        first = self.hook('PreInvocation', invocationNum=1)
+        sid = first['session_id']
+
+        # Background task still active -> Stop passes through without blocking and keeps status running
+        bg_stop = self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=False)
+        self.assertEqual(bg_stop['output'], {'decision': 'allow'})
+        self.assertIsNone(bg_stop['wait'])
+        self.assertEqual(self.board.sessions[sid]['status'], 'running')
+
+        # Fully idle -> Stop finishes immediately without holding Working or opening any standby ticket
+        desktop_stop = self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True)
+        self.assertEqual(desktop_stop['output'], {'decision': 'allow'})
+        self.assertIsNone(desktop_stop['wait'])
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+
+        # Follow-up on idle Desktop App session immediately launches Turbo CLI runner with model/effort & handoff
+        child_native = 'c1111111-2222-4333-8444-555555555555'
+        captured = {}
+
+        def fake_build(cwd, prompt, **kw):
+            captured.update(cwd=cwd, prompt=prompt, **kw)
+            return ['/usr/local/bin/agy', '--dangerously-skip-permissions', '--output-format', 'stream-json', f'--prompt={prompt}']
+
+        class FakeRunner:
+            def __init__(self, provider, **kw):
+                self.provider = provider
+                self.root_session_id = kw['root_session_id']
+                self.native_session_id = None
+                self.read_only = kw.get('read_only', False)
+                self.latest_text = '已完成单元测试补充与验证。'
+                self._on_change = kw['on_change']
+                self._on_session_id = kw['on_session_id']
+                self._on_complete = kw['on_complete']
+                self.turn_id = kw['turn_id']
+
+            def start(self):
+                self.native_session_id = child_native
+                self._on_session_id(child_native, self)
+                self._on_change(self.root_session_id, status='running', turn_id=self.turn_id, model='gemini-4-neon-xhigh')
+                self._on_complete(self)
+                self._on_change(self.root_session_id, status='completed', turn_id=self.turn_id)
+
+        with patch.object(server.cli_turn_runner, 'build_antigravity_command', side_effect=fake_build), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner', FakeRunner):
+            status, res = self.browser('POST', f'/api/sessions/{sid}/followup', {
+                'prompt': '顺便补上单元测试',
+                'model': 'gemini-4-neon-xhigh',
+                'effort': 'xhigh',
+                'client_request_id': 'req_cli_01',
+            })
+        self.assertEqual(status, 202)
+        self.assertFalse(res['queued'])
+        self.assertEqual(captured['mode'], 'handoff')
+        self.assertEqual(captured['model'], 'gemini-4-neon-xhigh')
+        self.assertEqual(captured['effort'], 'xhigh')
+        self.assertIn('<session-board-context-handoff>', captured['prompt'])
+
+        # Child CLI continuation never creates a duplicate sidebar session; resume_command points to child_native
+        _, listing = self.browser('GET', '/api/sessions')
+        self.assertEqual([s['session_id'] for s in listing['sessions']], [sid])
+        task = listing['sessions'][0]
+        self.assertTrue(task['has_cli_continuation'])
+        self.assertIn(child_native, task['resume_command'])
+        self.assertIn('Antigravity 会话已完成', feishu_bridge.reminder(task))
+        card = feishu_bridge.card(task, {'text': '已完成补测', 'phase': 'final_answer'})
+        self.assertIn('✨', card['header']['title']['content'])
+
+        # Returning to Antigravity Desktop App injects the one-time CLI delta via PreInvocation injectSteps
+        back_to_app = self.hook('PreInvocation', invocationNum=2)
+        inject_steps = back_to_app['output']['injectSteps']
+        self.assertEqual(len(inject_steps), 1)
+        sys_msg = inject_steps[0]['systemMessage']
+        self.assertIn('顺便补上单元测试', sys_msg['systemMessage'])
+        self.assertIn('已完成单元测试补充与验证', sys_msg['systemMessage'])
+        self.assertIn('顺便补上单元测试', sys_msg['metadata']['user_markdown'])
+
+        # Next Desktop App prompt has no duplicate injection
+        next_app = self.hook('PreInvocation', invocationNum=3)
+        self.assertEqual(next_app['output'], {})
+
+    def test_busy_desktop_followup_queues_supports_cancel_and_auto_relays_on_stop(self):
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        status, queued = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '排队中的第一条',
+            'client_request_id': 'req_busy_cancel',
+        })
+        self.assertEqual((status, queued['queued']), (202, True))
+        _, fstate = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(fstate['followup']['status'], 'waiting_session')
+
+        # Cancel while queued
+        c_status, c_res = self.browser('POST', f'/api/sessions/{sid}/followup', {'cancel': True})
+        self.assertEqual((c_status, c_res['canceled']), (200, 'req_busy_cancel'))
+
+        # Queue another follow-up and verify Stop triggers automatic CLI continuation
+        started = threading.Event()
+        with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner_cls:
+            runner_cls.return_value.start.side_effect = started.set
+            self.browser('POST', f'/api/sessions/{sid}/followup', {
+                'prompt': '自动接力执行',
+                'client_request_id': 'req_busy_auto',
+            })
+            self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True)
+            self.assertTrue(started.wait(timeout=2.0))
+
+    def test_child_cli_question_routes_to_root_session_while_desktop_passes_through(self):
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        # Desktop App ask_question passes straight through without blocking
+        local_q = self.hook('PreToolUse', toolCall={
+            'name': 'ask_question',
+            'args': {'questions': [{'question': '本地弹窗确认？', 'options': ['好']}]},
+        })
+        self.assertEqual(local_q['output'], {'decision': 'allow'})
+        self.assertIsNone(local_q['wait'])
+
+        # Child CLI runner ask_question routes to root session `sid` and resolves via /questions
+        child_native = 'd2222222-3333-4444-8555-666666666666'
+        cli_continuations.bind_child(sid, 'antigravity', child_native, mode='handoff', cwd=str(self.workspace))
+        q_hook = self.hook(
+            'PreToolUse',
+            conversationId=child_native,
+            cliRunner=True,
+            rootSessionId=sid,
+            toolCall={
+                'name': 'ask_question',
+                'args': {'questions': [{'question': '采用哪种方案？', 'options': ['方案 A', '方案 B'], 'is_multi_select': True}]},
+            },
+        )
+        self.assertEqual(q_hook['session_id'], sid)
+        q_ticket = q_hook['wait']['ticket']
+
+        _, q_list = self.browser('GET', f'/api/sessions/{sid}/questions')
+        self.assertEqual(len(q_list['pending']), 1)
+        self.assertTrue(q_list['pending'][0]['questions'][0]['multi'])
+        _, awaiting_sessions = self.browser('GET', '/api/sessions')
+        awaiting_task = next(item for item in awaiting_sessions['sessions'] if item['session_id'] == sid)
+        self.assertEqual(awaiting_task['awaiting'], 'question')
+        acard = feishu_bridge.awaiting_card(awaiting_task)
+        self.assertIn('Antigravity 正在等你回答问题', acard['elements'][0]['text']['content'])
+
+        status, _ = self.browser('POST', f'/api/sessions/{sid}/questions', {
+            'question_id': q_ticket, 'turn_id': q_ticket, 'answers': {'q0': '方案 A、方案 B'},
+        })
+        self.assertEqual(status, 200)
+        q_done = self.poll_wait(q_ticket)
+        self.assertTrue(q_done['done'])
+        self.assertEqual(q_done['output']['decision'], 'deny')
+        self.assertIn('方案 A、方案 B', q_done['output']['reason'])
+
+    def test_confirmation_gate_running_stop_and_board_launch(self):
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        self.browser('PUT', f'/api/sessions/{sid}/confirmation', {'enabled': True})
+        self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True)
+
+        prompts = []
+        child_native = 'e3333333-4444-4555-8666-777777777777'
+        cli_continuations.bind_child(sid, 'antigravity', child_native, mode='handoff', cwd=str(self.workspace))
+
+        def fake_build(cwd, prompt, **kw):
+            prompts.append(prompt)
+            return ['/usr/local/bin/agy', f'--prompt={prompt}']
+
+        with patch.object(server.cli_turn_runner, 'build_antigravity_command', side_effect=fake_build), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner_cls:
+            status, _ = self.browser('POST', f'/api/sessions/{sid}/followup',
+                                     {'prompt': '重构配置加载', 'client_request_id': 'req_confirm_1'})
+            self.assertEqual(status, 202)
+            self.assertIn('<待确认的用户需求>', prompts[-1])
+
+            # Tool call during restatement is blocked on the CLI runner
+            blocked = self.hook('PreToolUse', conversationId=child_native, cliRunner=True, rootSessionId=sid,
+                                toolCall={'name': 'edit_file', 'args': {'Path': 'a.py'}})
+            self.assertEqual(blocked['output']['decision'], 'deny')
+
+            # Complete restatement -> confirmation_pending -> confirm -> launches execution CLI turn
+            self.board.update_followup(sid, status='completed')
+            _, fstate = self.browser('GET', f'/api/sessions/{sid}/followup')
+            self.assertTrue(fstate['followup']['confirmation_pending'])
+
+            status, _ = self.browser('POST', f'/api/sessions/{sid}/confirmation/resolve', {'decision': 'confirm'})
+            self.assertEqual(status, 202)
+            self.assertNotIn('<待确认的用户需求>', prompts[-1])
+            allowed = self.hook('PreToolUse', conversationId=child_native, cliRunner=True, rootSessionId=sid,
+                                toolCall={'name': 'edit_file', 'args': {'Path': 'a.py'}})
+            self.assertEqual(allowed['output'], {'decision': 'allow'})
+            self.board.update_followup(sid, status='completed')
+
+        # Native Desktop running turn Stop via /interrupt -> PreToolUse denies and PostInvocation terminates
+        self.hook('PreInvocation', invocationNum=2)
+        status, _ = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'turn_id': 'inv-2'})
+        self.assertEqual(status, 202)
+        deny_step = self.hook('PreToolUse', toolCall={'name': 'run_command', 'args': {'CommandLine': 'echo 1'}})
+        self.assertEqual(deny_step['output']['decision'], 'deny')
+        term_step = self.hook('PostInvocation', invocationNum=2)
+        self.assertEqual(term_step['output']['terminationBehavior'], 'terminate')
+
+        # Board +New session with draft image correlates launchId -> session_id and auto-approves upload read_file
+        draft_id = '99999999-8888-4777-8666-555555555555'
+        up_status, up = self.browser('POST', f'/api/drafts/{draft_id}/uploads', PNG_BYTES, content_type='image/png')
+        self.assertEqual(up_status, 201)
+        launched_native = '22222222-3333-4444-8555-666666666666'
+
+        class NewSessionRunner(server.cli_turn_runner.CliTurnRunner):
+            def start(self_runner):
+                self_runner.bind_external_native_id(launched_native)
+
+        with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner', NewSessionRunner):
+            c_status, created = self.browser('POST', '/api/threads', {
+                'host': 'antigravity', 'chat': True, 'prompt': '看图分析',
+                'draftId': draft_id, 'image_ids': [up['image_id']],
+            })
+        self.assertEqual(c_status, 201)
+        self.assertFalse(created['pending'])
+        launch_id = created['launchId']
+        _, info = self.browser('GET', f'/api/antigravity-launch/{launch_id}')
+        self.assertEqual(info['threadId'], created['threadId'])
+
+        upload_path = str(self.data / 'uploads' / launch_id / up['image_id'])
+        read_up = self.hook('PreToolUse', conversationId=launched_native, launchId=launch_id, cliRunner=True,
+                            toolCall={'name': 'read_file', 'args': {'Path': upload_path}})
+        self.assertEqual(read_up['output'], {'decision': 'auto_approve'})
+
+    def test_sync_antigravity_sessions_discovers_existing_conversations_and_hides_children(self):
+        import sqlite3
+        gemini_dir = self.root / 'gemini'
+        pre_native = '77777777-6666-4555-8444-333333333333'
+        sub_native = '12121212-3434-4565-8787-989898989898'
+        child_native = 'abababab-cdcd-4efe-8989-101010101010'
+        logs = gemini_dir / 'antigravity' / 'brain' / pre_native / '.system_generated' / 'logs'
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / 'transcript.jsonl').write_text(json.dumps({
+            'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+            'created_at': '2026-11-18T15:00:00Z', 'content': '<USER_REQUEST>\n早期会话提问\n</USER_REQUEST>',
+        }, ensure_ascii=False) + '\n', encoding='utf-8')
+        db_path = gemini_dir / 'antigravity' / 'conversation_summaries.db'
+        con = sqlite3.connect(db_path)
+        con.execute('''CREATE TABLE conversation_summaries (
+            conversation_id TEXT, title TEXT, preview TEXT, step_count INT,
+            last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+            agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT,
+            not_fully_idle INT, killed INT, last_user_input_time TEXT,
+            last_user_input_step_index INT)''')
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            pre_native, '历史远程控制讨论', '', 10, '2026-11-18 16:00:00+00:00',
+            json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
+            '2026-11-18 15:55:00+00:00', 4,
+        ))
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            sub_native, '', '', 3, '2026-11-18 16:00:00+00:00',
+            json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', 'research', pre_native, 1, 0, 0,
+            '0001-01-01 00:00:00+00:00', -1,
+        ))
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            child_native, 'CLI child', '', 2, '2026-11-18 16:05:00+00:00',
+            json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
+            '2026-11-18 16:04:00+00:00', 0,
+        ))
+        con.commit()
+        con.close()
+
+        pre_sid = session_hosts.canonical('antigravity', pre_native)
+        sub_sid = session_hosts.canonical('antigravity', sub_native)
+        child_sid = session_hosts.canonical('antigravity', child_native)
+        cli_continuations.bind_child(pre_sid, 'antigravity', child_native, mode='handoff', cwd=str(self.workspace))
+
+        with self.board.lock:
+            self.board.sessions[sub_sid] = {
+                'session_id': sub_sid, 'provider': 'antigravity', 'native_session_id': sub_native,
+                'title': 'sub', 'created_at': 1, 'updated_at': 1, 'last_activity_at': 1,
+                'status': 'running', 'observed_by_board': True,
+            }
+        server.sync_antigravity_sessions(self.board, gemini_home=gemini_dir)
+        _, listing = self.browser('GET', '/api/sessions')
+        by_sid = {row['session_id']: row for row in listing['sessions']}
+        self.assertIn(pre_sid, by_sid)
+        self.assertNotIn(sub_sid, by_sid)
+        self.assertNotIn(child_sid, by_sid)
+        self.assertEqual(by_sid[pre_sid]['title'], '历史远程控制讨论')
+        self.assertEqual(by_sid[pre_sid]['status'], 'completed')
+
+    def test_antigravity_usage_limits_endpoint(self):
+        status, empty = self.browser('GET', '/api/antigravity-usage-limits')
+        self.assertEqual(status, 200)
+        self.assertEqual(empty['windows'], [])
+
+        server.antigravity_statusline.record({
+            'plan_tier': 'Pro',
+            'quota': {
+                'gemini-5h': {'remaining_fraction': 0.75, 'reset_in_seconds': 3600},
+                'gemini-weekly': {'remaining_fraction': 0.88, 'reset_in_seconds': 200000},
+            },
+        }, self.data / 'antigravity-plan-usage.json', now=time.time())
+        status2, populated = self.browser('GET', '/api/antigravity-usage-limits')
+        self.assertEqual(status2, 200)
+        self.assertEqual(populated['planTier'], 'Pro')
+        self.assertEqual([w['windowDurationMins'] for w in populated['windows']], [300, 10080])
+        self.assertEqual(round(populated['windows'][0]['remainingPercent']), 75)
+        self.assertEqual(round(populated['windows'][1]['remainingPercent']), 88)
+
+    def test_hook_before_stdout_and_subagent_hooks_do_not_duplicate_cli_segment(self):
+        import antigravity_hook_dispatch
+        import io
+
+        gemini_dir = self.root / 'gemini'
+        app_logs = gemini_dir / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs'
+        app_logs.mkdir(parents=True)
+        app_transcript = app_logs / 'transcript_full.jsonl'
+        app_steps = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '<USER_REQUEST>\nApp Q1\n</USER_REQUEST>', 'created_at': '2026-11-20T01:00:00Z'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'content': 'App A1', 'created_at': '2026-11-20T01:00:05Z'},
+            {'step_index': 2, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '<USER_REQUEST>\nApp Q2\n</USER_REQUEST>', 'created_at': '2026-11-20T01:01:00Z'},
+            {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'content': 'App A2', 'created_at': '2026-11-20T01:01:05Z'},
+        ]
+        app_transcript.write_text(''.join(json.dumps(s, ensure_ascii=False) + '\n' for s in app_steps), encoding='utf-8')
+
+        child_native = 'c2222222-3333-4444-8555-666666666666'
+        cli_logs = gemini_dir / 'antigravity-cli' / 'brain' / child_native / '.system_generated' / 'logs'
+        cli_logs.mkdir(parents=True)
+        cli_transcript = cli_logs / 'transcript_full.jsonl'
+        cli_steps = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '<USER_REQUEST>\n<session-board-context-handoff>\nhandoff\n</session-board-context-handoff>\n继续第三轮\n</USER_REQUEST>', 'created_at': '2026-11-20T01:02:00Z'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'content': 'CLI A3', 'created_at': '2026-11-20T01:02:05Z'},
+        ]
+        cli_transcript.write_text(''.join(json.dumps(s, ensure_ascii=False) + '\n' for s in cli_steps), encoding='utf-8')
+
+        sub_native_1 = 'd3333333-4444-4555-8666-777777777777'
+        sub_logs = gemini_dir / 'antigravity-cli' / 'brain' / sub_native_1 / '.system_generated' / 'logs'
+        sub_logs.mkdir(parents=True)
+        sub_transcript = sub_logs / 'transcript_full.jsonl'
+        sub_transcript.write_text(json.dumps({'step_index': 0, 'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM', 'content': 'subagent init'}) + '\n', encoding='utf-8')
+        sub_native_2 = 'e4444444-5555-4666-8777-888888888888'
+
+        allow_roots = antigravity_hook_dispatch.allowed_brain_roots(gemini_dir)
+        with patch.object(server.antigravity_sessions, 'GEMINI_HOME', gemini_dir), \
+                patch.object(antigravity_hook_dispatch, 'allowed_brain_roots', return_value=allow_roots):
+            with server.antigravity_sessions._lock:
+                server.antigravity_sessions._paths.clear()
+            sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(app_transcript))['session_id']
+            self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True, transcriptPath=str(app_transcript))
+
+            allow_stdout = threading.Event()
+            popen_started = threading.Event()
+
+            class GatedStdout:
+                def __iter__(self_inner):
+                    popen_started.set()
+                    allow_stdout.wait(timeout=5.0)
+                    yield json.dumps({'type': 'assistant', 'conversation_id': child_native, 'content': 'CLI A3'}) + '\n'
+
+                def close(self_inner):
+                    pass
+
+            class FakeProc:
+                pid = 99991
+
+                def __init__(self_inner):
+                    self_inner.stdout = GatedStdout()
+                    self_inner.stderr = io.StringIO('')
+
+                def poll(self_inner):
+                    return 0 if allow_stdout.is_set() else None
+
+                def wait(self_inner, timeout=None):
+                    allow_stdout.wait(timeout=timeout or 5.0)
+                    return 0
+
+            with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                    patch.object(server.cli_turn_runner.subprocess, 'Popen', return_value=FakeProc()):
+                status, res = self.browser('POST', f'/api/sessions/{sid}/followup', {
+                    'prompt': '继续第三轮',
+                    'client_request_id': 'req_race_guard_1',
+                })
+                self.assertEqual((status, res['queued']), (202, False))
+                self.assertTrue(popen_started.wait(timeout=2.0))
+
+                # 1) Primary CLI SessionStart Hook arrives BEFORE stdout NDJSON
+                h_cli = self.hook(
+                    'SessionStart',
+                    conversationId=child_native,
+                    transcriptPath=str(cli_transcript),
+                    cliRunner=True,
+                    rootSessionId=sid,
+                )
+                self.assertEqual(h_cli['session_id'], sid)
+
+                # 2) Subagent SessionStart Hooks (both with subagent transcript & un-tagged subagent UUID)
+                self.hook(
+                    'SessionStart',
+                    conversationId=sub_native_1,
+                    transcriptPath=str(sub_transcript),
+                    cliRunner=True,
+                    rootSessionId=sid,
+                )
+                self.hook(
+                    'SessionStart',
+                    conversationId=sub_native_2,
+                    cliRunner=True,
+                    rootSessionId=sid,
+                )
+
+                # 3) Finally stdout NDJSON arrives and runner finishes
+                allow_stdout.set()
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    _, fstate = self.browser('GET', f'/api/sessions/{sid}/followup')
+                    if (fstate.get('followup') or {}).get('status') == 'completed':
+                        break
+                    time.sleep(0.03)
+                self.assertEqual(fstate['followup']['status'], 'completed')
+
+            cont_row = cli_continuations.get(sid)
+            self.assertEqual(cont_row['active_cli_id'], child_native)
+            self.assertEqual(len(cont_row['cli_chain']), 1)
+            self.assertEqual(cont_row['cli_chain'][0]['cli_id'], child_native)
+            self.assertEqual(cont_row['cli_chain'][0]['app_anchor_count'], 4)
+            self.assertEqual(cont_row['cli_chain'][0]['mode'], 'handoff')
+
+            _, msgs = self.browser('GET', f'/api/sessions/{sid}/messages')
+            self.assertEqual([m['text'] for m in msgs['messages']], ['App Q1', 'App A1', 'App Q2', 'App A2', '继续第三轮', 'CLI A3'])
+            self.assertEqual([bool(m.get('via_cli')) for m in msgs['messages']], [False, False, False, False, True, True])
+
+            _, listing = self.browser('GET', '/api/sessions')
+            self.assertEqual([s['session_id'] for s in listing['sessions']], [sid])
+
+
+if __name__ == '__main__':
+    unittest.main()

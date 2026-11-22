@@ -34,8 +34,14 @@ SessionBoard 独占远程网关、反向隧道和任务完成提醒。个人远�
 - 安装失败时回滚到安装前状态：新加的市场会被移除，升级失败会恢复旧版本的市场内容。
 - 只有设置过 Claude 集成的数据目录才会调用 Claude CLI；从未启用 Claude 的安装和卸载与原来完全一致。
 
+## Antigravity 集成
+
+- 插件 `session-board-antigravity` 由 `antigravity_integration.py` 通过官方 `agy plugin` 命令安装，插件快照与安装报告保存在数据目录内，绝不手动改写 `~/.gemini/config/config.json`。
+- 遇到同名但不属于本项目的插件时拒绝安装和卸载，不覆盖。
+- 安装或升级失败时自动回滚到此前快照版本；只有设置过 Antigravity 集成的数据目录在卸载时才会调用 `agy`。
+
 ## 原会话验收
 
-Codex App、TRAE 和 Claude 始终持有原会话执行权。两项目各自连接宿主，不能使用独立模型执行器接管原会话。忙碌时等待，投递不确定时核对，禁止重复发送。
+Codex App、TRAE、Claude 和 Antigravity 始终持有原会话执行权。两项目各自连接宿主，不能使用独立模型执行器接管原会话。忙碌时等待，投递不确定时核对，禁止重复发送。
 
 安装包和模拟宿主测试通过不等于真实宿主已加载。Codex MCP 与 TRAE 扩展须由各自应用加载后，才能验收双连接、真实投递及连接存活期间的独立卸载。

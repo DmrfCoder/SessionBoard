@@ -247,6 +247,11 @@ def apply(data, source=None, cli=None):
             'content_hash': item['content_hash'], 'snapshot': item['snapshot'],
             'marketplace_root': item['marketplace_root'], 'installed_at': time.time()})
         report['ok'] = True
+        try:
+            import claude_statusline
+            report['status_line'] = claude_statusline.install_user_status_line(data)
+        except Exception as exc:  # usage reporting is optional; never fail the plugin install
+            report['status_line'] = {'installed': False, 'error': str(exc)[:300]}
         if backup:
             shutil.rmtree(backup, ignore_errors=True)
         return report
@@ -302,6 +307,9 @@ def uninstall(data, cli=None, *, forget=False):
         if step['returncode']:
             raise ClaudeIntegrationError('Removing the own Claude marketplace failed: ' + step['stderr'][:200])
         removed.append('marketplace:' + MARKETPLACE)
+    import claude_statusline
+    if claude_statusline.remove_user_status_line(data)['removed']:
+        removed.append('statusLine')
     if forget and registration:
         install.atomic_json(data / REGISTRATION, {**registration, 'enabled': False, 'disabled_at': time.time()})
     return {'removed': removed, 'registration_kept': bool(registration) and not forget, 'data_preserved': str(data)}

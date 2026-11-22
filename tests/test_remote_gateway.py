@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 TOKEN = "0123456789abcdef"
 SID = "01a13323-1f19-7ec2-af68-1fe2ce0cd6ae"
+STREAM_GATE = threading.Event()
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -20,6 +21,16 @@ class Upstream(BaseHTTPRequestHandler):
         pass
 
     def serve(self):
+        if self.path == "/api/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"data: 1\n\n")
+            self.wfile.flush()
+            STREAM_GATE.wait(3)  # the gateway must relay the first event before the stream ends
+            self.wfile.write(b"data: 2\n\n")
+            return
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.send_response(200)
         if self.path.startswith("/api/"):
@@ -103,10 +114,32 @@ class GatewaySubpathTest(unittest.TestCase):
             self.assertEqual(json.loads(body)["body"], '{"prompt":"test"}')
             self.assertEqual(json.loads(body)["origin"], "http://127.0.0.1:50544")
 
+    def test_archive_and_draft_image_upload_are_forwarded(self):
+        status, _, body = self.exchange("/condex/api/sessions/" + SID + "/archive", "POST", '{"archived":true}', origin="https://jofun.net")
+        self.assertEqual((status, json.loads(body)["path"]), (200, "/api/sessions/" + SID + "/archive"))
+        t_status, _, t_body = self.exchange("/condex/api/antigravity-transport", "POST", '{"mode":"cli"}', origin="https://jofun.net")
+        self.assertEqual((t_status, json.loads(t_body)["path"]), (200, "/api/antigravity-transport"))
+        # Past the path allowlist (403), the upload is then held to image types (415 for JSON).
+        self.assertEqual(self.exchange("/condex/api/drafts/" + SID + "/uploads", "POST", "{}", origin="https://jofun.net")[0], 415)
+        self.assertEqual(self.exchange("/condex/api/drafts/" + SID + "/other", "POST", "{}", origin="https://jofun.net")[0], 403)
+
     def test_origin_host_and_internal_hook_access_are_checked(self):
         self.assertEqual(self.exchange("/condex/api/sessions/" + SID + "/followup", "POST", "{}", origin="https://other.example")[0], 403)
         self.assertEqual(self.exchange("/condex/api/sessions", host="other.example")[0], 403)
         self.assertEqual(self.exchange("/condex/api/hook")[0], 404)
+
+    def test_event_stream_is_relayed_as_it_arrives(self):
+        client = http.client.HTTPConnection("127.0.0.1", self.gateway.server_port, timeout=3)
+        client.request("GET", "/condex/api/events", headers={"Host": "jofun.net", "Cookie": "board_access=" + TOKEN})
+        response = client.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
+        self.assertEqual(response.getheader("X-Accel-Buffering"), "no")
+        self.assertEqual(response.readline(), b"data: 1\n", "first event arrives while the stream is still open")
+        STREAM_GATE.set()
+        self.assertEqual(response.read(), b"\ndata: 2\n\n")
+        client.close()
+        self.assertEqual(self.exchange("/condex/api/events", cookie=False)[0], 403)
 
 
 if __name__ == "__main__":

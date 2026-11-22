@@ -637,6 +637,7 @@ def _apply_locked(plan, report_dir, report, timeout):
         # Runtime and service only (e.g. Claude-only hosts): Codex config is untouched.
         report["service"] = migrate_service(plan, report_dir, timeout, locked=True)
         import tunnel_control
+        report["tunnel"] = {"attempted": True}  # roll back a part-way tunnel change too
         report["tunnel"] = tunnel_control.install(plan["release_root"], plan["data_dir"], report_dir)
         _backup(Path(plan["locator"]), report_dir, "runtime-location-before.json")
         atomic_json(Path(plan["locator"]), {"schema": 1, "root": plan["release_root"],
@@ -662,6 +663,7 @@ def _apply_locked(plan, report_dir, report, timeout):
         add_plugin(cli, package, report_dir)
     report["service"] = migrate_service(plan, report_dir, timeout, locked=True)
     import tunnel_control
+    report["tunnel"] = {"attempted": True}  # roll back a part-way tunnel change too
     report["tunnel"] = tunnel_control.install(plan["release_root"], plan["data_dir"], report_dir)
     _backup(Path(plan["locator"]), report_dir, "runtime-location-before.json")
     atomic_json(Path(plan["locator"]), {"schema": 1, "root": plan["release_root"],

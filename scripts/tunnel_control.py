@@ -19,6 +19,17 @@ def _run(*args, optional=False):
     return r
 
 
+def _bootstrap(domain, plist):
+    # Right after bootout launchd may still be tearing the old job down and
+    # answers "Bootstrap failed: 5: Input/output error"; that clears in a moment.
+    for attempt in range(8):
+        r=_run('bootstrap',domain,str(plist),optional=True)
+        if not r.returncode:
+            return r
+        time.sleep(0.5*(attempt+1))
+    raise RuntimeError('Tunnel service command failed: '+r.stderr[:300])
+
+
 def _owned(value, data, allow_legacy=False):
     args=value.get('ProgramArguments') or []
     if value.get('Label')!=LABEL or len(args)!=2 or args[0]!='/bin/sh':
@@ -52,7 +63,7 @@ def install(root, data, report_dir=None):
     domain='gui/'+str(os.getuid())
     _run('bootout',domain+'/'+LABEL,optional=True)
     p.write_bytes(plistlib.dumps(value));p.chmod(0o600)
-    _run('bootstrap',domain,str(p))
+    _bootstrap(domain,p)
     return {'enabled':True,'label':LABEL,'root':str(root)}
 
 
@@ -75,6 +86,6 @@ def restore(report_dir, data):
         previous=backup.read_bytes()
         _owned(plistlib.loads(previous),Path(data).resolve(),allow_legacy=True)
         p.write_bytes(previous);p.chmod(0o600)
-        _run('bootstrap','gui/'+str(os.getuid()),str(p))
+        _bootstrap('gui/'+str(os.getuid()),p)
     else:
         p.unlink(missing_ok=True)

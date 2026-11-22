@@ -1,0 +1,329 @@
+"""Own-project Antigravity plugin lifecycle: install, restore, uninstall.
+
+Installs `session-board-antigravity` from an immutable snapshot under
+`data/runtime/plugin-packages/session-board-antigravity/` using the official
+`agy plugin` CLI (`agy plugin install` / `uninstall` / `list --json`), without
+ever hand-editing `~/.gemini/config/config.json`. Foreign plugins with the same
+name are refused. Uninstall preserves the user's selection record unless
+`forget=True` (`antigravity-disable`).
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+import project_install as install
+
+PLUGIN = 'session-board-antigravity'
+SIDECAR_NAME = 'app_bridge'
+REGISTRATION = 'antigravity-integration.json'
+
+
+class AntigravityIntegrationError(RuntimeError):
+    pass
+
+
+def cli_path():
+    found = shutil.which('agy')
+    candidates = ([Path(found)] if found else []) + [Path.home() / '.local/bin/agy', Path('/usr/local/bin/agy')]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise AntigravityIntegrationError('Antigravity CLI (agy) was not found')
+
+
+def run(cli, *args, timeout=90, home=None):
+    env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}
+    if home is not None:
+        env['HOME'] = str(home)
+    result = subprocess.run([str(cli), *args], capture_output=True, text=True, timeout=timeout, env=env)
+    return {'args': list(args), 'returncode': result.returncode,
+            'stdout': result.stdout[-8000:], 'stderr': result.stderr[-4000:]}
+
+
+def _json(result, what):
+    if result['returncode']:
+        raise AntigravityIntegrationError(what + ' failed: ' + (result['stderr'] or result['stdout'])[:300])
+    try:
+        return json.loads(result['stdout'] or 'null')
+    except ValueError as exc:
+        raise AntigravityIntegrationError(what + ' returned invalid JSON') from exc
+
+
+def plugins(cli, home=None):
+    value = _json(run(cli, 'plugin', 'list', '--json', home=home), 'Listing Antigravity plugins')
+    return value if isinstance(value, list) else []
+
+
+def _validate_sidecars(root, *, required=False):
+    """Validate optional (1.0.0) or required (1.1.0+) sidecars/app_bridge layout and command."""
+    sidecars_dir = Path(root) / 'sidecars'
+    if not sidecars_dir.exists():
+        if required:
+            raise AntigravityIntegrationError('Antigravity plugin is missing sidecars/' + SIDECAR_NAME)
+        return True
+    if sidecars_dir.is_symlink() or not sidecars_dir.is_dir():
+        raise AntigravityIntegrationError('Antigravity plugin sidecars must be a regular directory')
+    entries = [item for item in sidecars_dir.iterdir() if item.name != '.DS_Store']
+    if len(entries) != 1 or entries[0].name != SIDECAR_NAME or entries[0].is_symlink() or not entries[0].is_dir():
+        raise AntigravityIntegrationError('Antigravity plugin contains unexpected Sidecar entries')
+    bridge_dir = entries[0]
+    spec_path = bridge_dir / 'sidecar.json'
+    client_path = bridge_dir / 'bridge_client.py'
+    if spec_path.is_symlink() or not spec_path.is_file() or client_path.is_symlink() or not client_path.is_file():
+        raise AntigravityIntegrationError('Antigravity plugin Sidecar is missing sidecar.json or bridge_client.py')
+    try:
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise AntigravityIntegrationError('Invalid Antigravity Sidecar manifest: ' + str(exc)) from exc
+    if not isinstance(spec, dict):
+        raise AntigravityIntegrationError('Antigravity Sidecar manifest must be an object')
+    command = spec.get('command')
+    args = spec.get('args')
+    if (not isinstance(command, str) or not command.strip()
+            or os.path.basename(command.strip()) not in {'python3', 'python'}
+            or not isinstance(args, list) or not args
+            or not all(isinstance(arg, str) for arg in args)
+            or any(arg in {'-c', '-m'} for arg in args)
+            or not any(arg == 'bridge_client.py' or arg.endswith('/bridge_client.py') for arg in args)):
+        raise AntigravityIntegrationError('Antigravity plugin Sidecar contains an unreviewed command')
+    return True
+
+
+def _is_our_installed_dir(path):
+    """True only when an installed plugin directory contains our reviewed Hook (and optional Sidecar) handlers."""
+    try:
+        root = Path(path)
+        manifest = json.loads((root / 'plugin.json').read_text(encoding='utf-8'))
+        hooks = json.loads((root / 'hooks.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if manifest.get('name') != PLUGIN or not isinstance(hooks, dict) or 'session-board' not in hooks:
+        return False
+    spec = hooks['session-board']
+    if not isinstance(spec, dict):
+        return False
+    for event_name, entries in spec.items():
+        if event_name == 'enabled':
+            continue
+        if not isinstance(entries, list):
+            return False
+        for item in entries:
+            handlers = item.get('hooks', []) if isinstance(item, dict) and 'hooks' in item else [item]
+            for handler in handlers:
+                if not isinstance(handler, dict) or 'antigravity_hook_client.py' not in handler.get('command', ''):
+                    return False
+    try:
+        _validate_sidecars(root, required=False)
+    except AntigravityIntegrationError:
+        return False
+    return True
+
+
+def ownership(cli, home=None):
+    """Return True if our plugin is currently installed, False if absent; raise if foreign."""
+    for item in plugins(cli, home=home):
+        if item.get('name') != PLUGIN:
+            continue
+        path = item.get('path')
+        if not isinstance(path, str) or not _is_our_installed_dir(path):
+            raise AntigravityIntegrationError('Another plugin named ' + PLUGIN + ' is installed; refusing to replace it')
+        return True
+    target = (Path(home) if home else Path.home()) / '.gemini/config/plugins' / PLUGIN
+    if target.exists() and not _is_our_installed_dir(target):
+        raise AntigravityIntegrationError('Foreign plugin directory exists at ' + str(target) + '; refusing to replace it')
+    return False
+
+
+def owned_here(data):
+    """True when this data directory ever set up the Antigravity integration."""
+    return (Path(data) / REGISTRATION).is_file()
+
+
+def read_registration(data):
+    path = Path(data) / REGISTRATION
+    if not path.is_file():
+        return None
+    value = json.loads(path.read_text(encoding='utf-8'))
+    return value if isinstance(value, dict) else None
+
+
+def package(source):
+    """Validate an Antigravity plugin source tree and describe it."""
+    source = Path(source)
+    if not source.is_dir() or source.is_symlink():
+        raise AntigravityIntegrationError('Antigravity plugin source is missing: ' + str(source))
+    files = install.file_manifest(source)
+    try:
+        manifest = json.loads((source / 'plugin.json').read_text(encoding='utf-8'))
+        hooks = json.loads((source / 'hooks.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise AntigravityIntegrationError('Invalid Antigravity plugin package: ' + str(exc)) from exc
+    version = manifest.get('version')
+    if manifest.get('name') != PLUGIN or not isinstance(version, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', version):
+        raise AntigravityIntegrationError('Antigravity plugin manifest name/version mismatch')
+    spec = hooks.get('session-board') if isinstance(hooks, dict) else None
+    if not isinstance(spec, dict) or not spec:
+        raise AntigravityIntegrationError('Antigravity plugin hooks.json missing session-board spec')
+    for event_name, entries in spec.items():
+        if event_name == 'enabled':
+            continue
+        if not isinstance(entries, list) or not entries:
+            raise AntigravityIntegrationError('Invalid Antigravity Hook event list: ' + str(event_name))
+        for item in entries:
+            handlers = item.get('hooks', []) if isinstance(item, dict) and 'hooks' in item else [item]
+            for handler in handlers:
+                if (not isinstance(handler, dict) or handler.get('type', 'command') != 'command'
+                        or 'antigravity_hook_client.py' not in handler.get('command', '')):
+                    raise AntigravityIntegrationError('Antigravity plugin contains an unreviewed Hook handler')
+    _validate_sidecars(source, required=True)
+    return {'source': str(source), 'files': files, 'version': version, 'content_hash': install.manifest_hash(files)}
+
+
+def plan(data, source=None):
+    data = Path(data).resolve()
+    if (data / 'service-disabled.json').is_file():
+        raise AntigravityIntegrationError('This project is uninstalled; install it before enabling Antigravity')
+    location = json.loads((data / 'runtime-location.json').read_text(encoding='utf-8'))
+    runtime = Path(location['root']).resolve()
+    if data / 'runtime/releases' not in runtime.parents or not (runtime / 'scripts/antigravity_hook.py').is_file():
+        raise AntigravityIntegrationError('Install this project runtime (with Antigravity support) before its Antigravity integration')
+    if source is None:
+        candidate = Path(__file__).resolve().parents[1] / 'plugins' / PLUGIN
+        if candidate.is_dir():
+            source = candidate
+        else:
+            saved = read_registration(data) or {}
+            source = saved.get('snapshot')
+            if not source:
+                raise AntigravityIntegrationError('No Antigravity plugin source or retained snapshot is available')
+    item = package(source)
+    # Named subdir so `agy plugin install` derives the exact install directory name `session-board-antigravity`.
+    item['snapshot'] = str(data / 'runtime/plugin-packages' / PLUGIN / item['content_hash'] / PLUGIN)
+    item.update(data_dir=str(data), runtime_root=str(runtime), plugin_id=PLUGIN)
+    return item
+
+
+def _verify_installed(cli, item, home=None):
+    for entry in plugins(cli, home=home):
+        if entry.get('name') == PLUGIN:
+            if entry.get('enabled') is False:
+                raise AntigravityIntegrationError('Antigravity plugin installed but disabled')
+            if entry.get('version') not in {None, item['version']}:
+                raise AntigravityIntegrationError('Antigravity plugin version does not match the reviewed package')
+            return entry
+    raise AntigravityIntegrationError('Antigravity plugin was not found after installation')
+
+
+def apply(data, source=None, cli=None, home=None):
+    """Install or upgrade the own Antigravity plugin; roll back own changes on failure."""
+    item = plan(data, source)
+    data = Path(item['data_dir'])
+    cli = cli or cli_path()
+    report_dir = data / 'antigravity-install-reports' / str(time.time_ns())
+    report_dir.mkdir(mode=0o700, parents=True)
+    report = {'ok': False, 'plugin_id': PLUGIN, 'version': item['version'],
+              'content_hash': item['content_hash'], 'steps': []}
+    plugin_before = ownership(cli, home=home)
+    report['plugin_before'] = plugin_before
+    previous = read_registration(data)
+    try:
+        install.stage_tree(Path(item['source']), Path(item['snapshot']), item['files'])
+        val = run(cli, 'plugin', 'validate', item['snapshot'], '--json', home=home)
+        report['steps'].append(val)
+        if val['returncode']:
+            raise AntigravityIntegrationError('Antigravity plugin validation failed: ' + (val['stderr'] or val['stdout'])[:300])
+        if plugin_before:
+            step = run(cli, 'plugin', 'uninstall', PLUGIN, home=home)
+            report['steps'].append(step)
+            if step['returncode']:
+                raise AntigravityIntegrationError('Replacing the previous own Antigravity plugin failed')
+        step = run(cli, 'plugin', 'install', item['snapshot'], home=home)
+        report['steps'].append(step)
+        if step['returncode']:
+            raise AntigravityIntegrationError('Official Antigravity plugin install failed: ' + (step['stderr'] or step['stdout'])[:300])
+        report['installed'] = _verify_installed(cli, item, home=home)
+        install.atomic_json(data / REGISTRATION, {
+            'schema': 1, 'enabled': True, 'plugin_id': PLUGIN, 'version': item['version'],
+            'content_hash': item['content_hash'], 'snapshot': item['snapshot'],
+            'installed_at': time.time()})
+        report['ok'] = True
+        try:
+            import antigravity_statusline
+            report['status_line'] = antigravity_statusline.install_user_status_line(data, home=home)
+        except Exception as exc:
+            report['status_line'] = {'installed': False, 'error': str(exc)[:300]}
+        return report
+    except Exception as exc:
+        report['error'] = str(exc)[:1000]
+        report['rollback'] = _rollback(cli, plugin_before, previous, home=home)
+        raise
+    finally:
+        install.atomic_json(report_dir / 'report.json', report)
+
+
+def _rollback(cli, plugin_before, previous, home=None):
+    steps = []
+    try:
+        if ownership(cli, home=home):
+            steps.append(run(cli, 'plugin', 'uninstall', PLUGIN, home=home))
+        if plugin_before and previous and isinstance(previous.get('snapshot'), str) and Path(previous['snapshot']).is_dir():
+            steps.append(run(cli, 'plugin', 'install', previous['snapshot'], home=home))
+        return {'ok': all(step['returncode'] == 0 for step in steps), 'steps': steps,
+                'registration_kept': previous is not None}
+    except Exception as exc:
+        return {'ok': False, 'error': str(exc)[:500], 'steps': steps}
+
+
+def uninstall(data, cli=None, *, forget=False, home=None):
+    """Remove only the own Antigravity plugin. Selection is kept unless forget=True."""
+    data = Path(data).resolve()
+    registration = read_registration(data)
+    removed = []
+    try:
+        cli = cli or cli_path()
+    except AntigravityIntegrationError:
+        if registration and registration.get('enabled'):
+            raise
+        return {'removed': removed, 'skipped': 'agy CLI not found and no Antigravity integration registered'}
+    if ownership(cli, home=home):
+        step = run(cli, 'plugin', 'uninstall', PLUGIN, home=home)
+        if step['returncode']:
+            raise AntigravityIntegrationError('Official Antigravity plugin uninstall failed: ' + (step['stderr'] or step['stdout'])[:200])
+        removed.append(PLUGIN)
+    import antigravity_statusline
+    if antigravity_statusline.remove_user_status_line(data, home=home)['removed']:
+        removed.append('statusLine')
+    if forget and registration:
+        install.atomic_json(data / REGISTRATION, {**registration, 'enabled': False, 'disabled_at': time.time()})
+    return {'removed': removed, 'registration_kept': bool(registration) and not forget, 'data_preserved': str(data)}
+
+
+def reinstall_registered(data, home=None):
+    """Restore the retained Antigravity selection after a backend (re)install."""
+    try:
+        registration = read_registration(data)
+    except (OSError, ValueError) as exc:
+        return {'ok': False, 'error': str(exc)[:500]}
+    if not registration or not registration.get('enabled'):
+        return {'ok': True, 'restored': False}
+    try:
+        report = apply(data, home=home)
+        return {'ok': True, 'restored': True, 'version': report['version']}
+    except Exception as exc:
+        return {'ok': False, 'restored': False, 'error': str(exc)[:1000]}
+
+
+def status(data, home=None):
+    data = Path(data).resolve()
+    registration = read_registration(data)
+    result = {'registered': bool(registration and registration.get('enabled')), 'registration': registration}
+    try:
+        cli = cli_path()
+        result['plugin'] = ownership(cli, home=home)
+    except Exception as exc:
+        result['error'] = str(exc)[:500]
+    return result

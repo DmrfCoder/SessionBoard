@@ -1,0 +1,149 @@
+// The open conversation keeps up with the board: no stale-cache lockout, no out-of-order replies,
+// no hung request, an immediate refresh on return, a visible sync state, pushed changes.
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const {getEventListeners}=require('node:events');
+const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
+const slice=(from,to)=>{const a=html.indexOf(from),b=html.indexOf(to,a);assert.ok(a>=0&&b>a,from);return html.slice(a,b)};
+const code=[slice('  async function fetchBoardJson(','  const $=id=>'),slice('  async function readJson(','  function newDraftId('),
+  slice('  // Splice a /messages reply','  function idbConversationStore('),
+  slice('  // One conversation request at a time','  // Unread sessions that changed'),
+  slice('  async function refreshQuestions(','  async function refreshFollowup(')].join('\n');
+const tick=()=>new Promise(r=>setTimeout(r,0));
+
+function fixture(responses){
+  const calls=[],saved=[],listeners={},docListeners={};
+  const scope={setTimeout,clearTimeout,AbortController,Date,Promise,Error,Number,boardBase:'',
+    selected:'s1',selectionGeneration:1,serverMessages:[],shownRevision:-1,draft:null,tasks:[{session_id:'s1',content_stamp:'9:completed'}],
+    pendingRead:false,messages:{replaceChildren(){}},empty:()=>null,optimisticItems:()=>[],renderConversation(){scope.renders++},renders:0,
+    messageCache:{save:(...a)=>saved.push(a)},markRead(){},boardPath:p=>p,
+    $:()=>scope.syncEl,syncEl:{hidden:true,textContent:'',classList:{toggle(){}}},
+    document:{visibilityState:'visible',addEventListener:(n,f)=>docListeners[n]=f},addEventListener:(n,f)=>listeners[n]=f,
+    questionLoading:false,questionConnected:true,questionGroups:[],renderQuestions(){},
+    refreshCalls:0,refresh(){scope.refreshCalls++},
+    fetch:(url,options={})=>{calls.push(url);const next=responses.shift();return new Promise((resolve,reject)=>{
+      const watchAbort=fail=>options.signal?.addEventListener('abort',()=>fail(Object.assign(Error('aborted'),{name:'AbortError'})),{once:true});
+      if(next==='hang'){watchAbort(reject);return}
+      if(next==='hang-body'){resolve({ok:true,text:()=>new Promise((_,fail)=>watchAbort(fail))});return}
+      const answer=()=>next instanceof Error?reject(next):resolve({ok:true,json:async()=>next,text:async()=>JSON.stringify(next)});
+      if(next?.delay)setTimeout(answer,next.delay);else answer()})}};
+  vm.createContext(scope);
+  vm.runInContext('var shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null;',scope);
+  vm.runInContext(code,scope);
+  return {scope,calls,saved,listeners,docListeners};
+}
+
+(async()=>{
+  {
+    const {scope}=fixture([]);
+    assert.deepEqual(scope.mergeMessages([1,2,3],{messages:[9]}),[9],'a full reply replaces');
+    assert.deepEqual(scope.mergeMessages([1,2,3],{start:1,messages:[7,8]}),[1,7,8],'a partial reply splices from its start');
+    assert.equal(scope.mergeMessages([1],{start:4,messages:[]}),null,'a reply starting past what we hold is not usable');
+  }
+  {
+    // A cached copy claiming a higher revision than the board must not block the board's real content.
+    const {scope,saved}=fixture([{messages:[{role:'user',text:'a'},{role:'assistant',text:'b'}],revision:5,stamp:'9:completed'}]);
+    scope.shownRevision=999;
+    await scope.refreshMessages();
+    assert.equal(scope.serverMessages.length,2);
+    assert.equal(scope.shownRevision,5);
+    assert.equal(vm.runInContext('shownStamp',scope),'9:completed');
+    assert.equal(saved.at(-1)[3],'9:completed','the cache remembers which board state it holds');
+  }
+  {
+    // Requests made while one is in flight run after it, one at a time: replies cannot cross.
+    const {scope,calls}=fixture([{messages:[{role:'user',text:'a'}],revision:3,stamp:'1:running',delay:20},
+      {start:0,messages:[{role:'user',text:'a'},{role:'assistant',text:'b'}],revision:5,stamp:'2:completed'}]);
+    const first=scope.refreshMessages();scope.refreshMessages();scope.refreshMessages();
+    await tick();assert.equal(calls.length,1,'only one request at a time');
+    await first;
+    assert.deepEqual(calls,['/api/sessions/s1/messages','/api/sessions/s1/messages?since=1']);
+    assert.equal(scope.serverMessages.length,2);
+    assert.equal(vm.runInContext('shownStamp',scope),'2:completed');
+  }
+  {
+    // A hung request gives up instead of stalling every later refresh.
+    const {scope}=fixture(['hang']);
+    const started=Date.now();
+    await assert.rejects(scope.fetchBoardJson('/x',{},30));
+    assert.ok(Date.now()-started<1000);
+  }
+  {
+    const {scope}=fixture(['hang-body']);
+    const outer=new AbortController();
+    await assert.rejects(scope.fetchBoardJson('/x',{signal:outer.signal},30),{name:'AbortError'},
+      'the deadline applies after headers while the JSON body is pending');
+    assert.equal(getEventListeners(outer.signal,'abort').length,0);
+  }
+  {
+    for(const [base,budget] of [['',8000],['/condex-mini',20000]]){
+      const {scope}=fixture(['hang']);
+      scope.boardBase=base;
+      let activeDeadline;
+      scope.setTimeout=(abort,ms)=>{activeDeadline={abort,ms};return 1};
+      scope.clearTimeout=()=>{activeDeadline=null};
+      const read=scope.fetchBoardJson('/x');
+      const decline=assert.rejects(read,{name:'AbortError'});
+      assert.equal(activeDeadline.ms,budget,'the read budget depends on whether a gateway serves the page');
+      activeDeadline.abort();
+      await decline;
+      assert.equal(activeDeadline,null);
+    }
+  }
+  {
+    const {scope}=fixture(['hang-body',{connected:true,pending:[]}]);
+    let abortRead;
+    scope.setTimeout=abort=>{abortRead=abort;return 1};
+    scope.clearTimeout=()=>{abortRead=null};
+    const first=scope.refreshQuestions();
+    await tick();
+    assert.equal(typeof abortRead,'function','refreshing questions uses a bounded read');
+    abortRead();
+    await first;
+    const second=scope.refreshQuestions();
+    await second;
+    assert.equal(scope.questionLoading,false,'a timed-out questions read does not lock out subsequent refreshes');
+  }
+  {
+    const {scope}=fixture([{ok:true},'hang-body']);
+    const outer=new AbortController();
+    assert.equal((await scope.fetchBoardJson('/x',{signal:outer.signal})).ok,true);
+    assert.equal(getEventListeners(outer.signal,'abort').length,0);
+    const pendingRead=scope.fetchBoardJson('/x',{signal:outer.signal});
+    const decline=assert.rejects(pendingRead,{name:'AbortError'});
+    await tick();
+    outer.abort();
+    await decline;
+    assert.equal(getEventListeners(outer.signal,'abort').length,0);
+  }
+  {
+    // Failure is shown, and the open conversation says when it is behind the list.
+    const {scope}=fixture([Error('offline')]);
+    scope.serverMessages=[{role:'user',text:'a'}];scope.shownRevision=1;
+    await scope.refreshMessages();
+    assert.equal(scope.syncEl.textContent,'同步失败，正在重试…');
+    assert.equal(scope.syncEl.hidden,false);
+    vm.runInContext('syncFailed=false;shownStamp="8:running";staleSince=Date.now()-5000',scope);
+    assert.equal(scope.syncText(),'正在同步最新内容…');
+    vm.runInContext('shownStamp="9:completed"',scope);
+    assert.equal(scope.syncText(),'','caught up: no notice');
+  }
+  {
+    // Returning to the page refreshes at once; pushed events refresh too, including after a reconnect.
+    const {scope,docListeners,listeners}=fixture([]);
+    let source;scope.EventSource=function(url){source=this;this.url=url;this.readyState=1;this.close=()=>{}};
+    scope.connectEvents();
+    assert.equal(source.url,'/api/events');
+    source.onmessage({data:'1.1'});await new Promise(r=>setTimeout(r,200));
+    assert.equal(scope.refreshCalls,0,'the first event only tells the current version');
+    assert.equal(vm.runInContext('liveEvents',scope),true);
+    source.onmessage({data:'1.2'});await new Promise(r=>setTimeout(r,200));
+    assert.equal(scope.refreshCalls,1,'a change refreshes');
+    source.onerror();assert.equal(vm.runInContext('liveEvents',scope),false,'a broken stream falls back to quick polling');
+    source.onmessage({data:'1.2'});await new Promise(r=>setTimeout(r,200));
+    assert.equal(scope.refreshCalls,2,'after a reconnect it refreshes once, in case something was missed');
+    docListeners.visibilitychange();listeners.focus();listeners.pageshow();await new Promise(r=>setTimeout(r,200));
+    assert.equal(scope.refreshCalls,3,'returning to the page refreshes once');
+    vm.runInContext('clearTimeout(pollTimer)',scope);
+  }
+  console.log('conversation sync ok');
+})().catch(e=>{console.error(e);process.exit(1)});

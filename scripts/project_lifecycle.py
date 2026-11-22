@@ -79,6 +79,11 @@ def _uninstall_locked(data, *, plugins=True, timeout=30, state=None):
                 # Only an installation that set up Claude ever calls the Claude CLI.
                 claude_cli = claude_integration.cli_path()
                 claude_integration.ownership(claude_cli, data)  # refuse foreign same-name entries first
+            import antigravity_integration
+            agy_cli = None
+            if antigravity_integration.owned_here(data):
+                agy_cli = antigravity_integration.cli_path()
+                antigravity_integration.ownership(agy_cli)
         data.mkdir(parents=True,exist_ok=True,mode=0o700)
         if state is not None:
             state['changed'] = True
@@ -106,6 +111,8 @@ def _uninstall_locked(data, *, plugins=True, timeout=30, state=None):
                 removed.append(trae_result['extension']['extension'])
             claude_result = claude_integration.uninstall(data, claude_cli) if claude_cli else {'removed': []}
             removed.extend(claude_result['removed'])
+            agy_result = antigravity_integration.uninstall(data, agy_cli) if agy_cli else {'removed': []}
+            removed.extend(agy_result['removed'])
             # A runtime-only (Claude-only) install never registered the Codex plugin.
             installed = list(install.PLUGIN_NAMES) if previous_codex_choice(data) else []
             if installed:
@@ -199,8 +206,8 @@ def previous_codex_choice(data):
     return True
 
 
-def install_with_integrations(data, *, retained=False, codex=None, enable_claude=False):
-    """Finish backend installation, then restore retained own TRAE/Claude selections."""
+def install_with_integrations(data, *, retained=False, codex=None, enable_claude=False, enable_antigravity=False):
+    """Finish backend installation, then restore retained own TRAE/Claude/Antigravity selections."""
     from contextlib import redirect_stdout
     from io import StringIO
     output=StringIO()
@@ -239,9 +246,20 @@ def install_with_integrations(data, *, retained=False, codex=None, enable_claude
     else:
         claude_restored=claude_integration.reinstall_registered(data)
     report['claude_restoration']=claude_restored
-    report['ok']=report.get('ok',True) and restored.get('ok') is True and claude_restored.get('ok') is True
+    import antigravity_integration
+    if enable_antigravity:
+        try:
+            agy=antigravity_integration.apply(data)
+            agy_restored={'ok':True,'restored':True,'version':agy['version']}
+        except Exception as exc:
+            agy_restored={'ok':False,'restored':False,'error':str(exc)[:1000]}
+    else:
+        agy_restored=antigravity_integration.reinstall_registered(data)
+    report['antigravity_restoration']=agy_restored
+    report['ok']=(report.get('ok',True) and restored.get('ok') is True
+                  and claude_restored.get('ok') is True and agy_restored.get('ok') is True)
     if not report['ok']:
-        report['error']='Backend installed, but retained TRAE/Claude integrations were not fully restored'
+        report['error']='Backend installed, but retained TRAE/Claude/Antigravity integrations were not fully restored'
     print(json.dumps(report,ensure_ascii=False))
     return 0 if report['ok'] else 1
 
@@ -249,7 +267,8 @@ def install_with_integrations(data, *, retained=False, codex=None, enable_claude
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=['status', 'restart', 'uninstall', 'install',
-                                      'claude-enable', 'claude-disable', 'claude-status'])
+                                      'claude-enable', 'claude-disable', 'claude-status',
+                                      'antigravity-enable', 'antigravity-disable', 'antigravity-status'])
     p.add_argument('--data-dir', type=Path, default=control._default_data_dir())
     p.add_argument('--service-only', action='store_true')
     codex = p.add_mutually_exclusive_group()
@@ -258,9 +277,27 @@ def main():
     codex.add_argument('--no-codex-plugin', dest='codex', action='store_false',
                        help='Install the backend without the Codex plugin (Codex config untouched)')
     p.add_argument('--claude', action='store_true', help='Also enable the Claude Code plugin during install')
+    p.add_argument('--antigravity', action='store_true', help='Also enable the Antigravity plugin during install')
     args = p.parse_args()
     if args.action == 'install':
-        return install_with_integrations(args.data_dir, codex=args.codex, enable_claude=args.claude)
+        return install_with_integrations(args.data_dir, codex=args.codex,
+                                         enable_claude=args.claude, enable_antigravity=args.antigravity)
+    if args.action.startswith('antigravity-'):
+        import antigravity_integration
+        try:
+            if args.action == 'antigravity-enable':
+                result = antigravity_integration.apply(args.data_dir)
+                result = {'ok': True, 'plugin_id': result['plugin_id'], 'version': result['version'],
+                          'restart_antigravity_sessions': 'Active and new Antigravity sessions discover global plugins automatically'}
+            elif args.action == 'antigravity-disable':
+                result = {'ok': True, **antigravity_integration.uninstall(args.data_dir, forget=True)}
+            else:
+                result = {'ok': True, **antigravity_integration.status(args.data_dir)}
+        except Exception as exc:
+            print(json.dumps({'ok': False, 'error': str(exc)[:2000]}, ensure_ascii=False))
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.action.startswith('claude-'):
         import claude_integration
         try:

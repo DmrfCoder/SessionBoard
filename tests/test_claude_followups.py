@@ -1,4 +1,4 @@
-"""Claude follow-ups (P2) and away mode (P3) through the real loopback handlers."""
+"""Claude observation, Turbo CLI continuation, question routing, and return-to-App sync tests."""
 import hashlib
 import importlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,8 +9,9 @@ import sys
 import tempfile
 import threading
 import types
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib import error, request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import claude_followups as cf
 import claude_hook_dispatch
 import claude_sessions
+import cli_continuations
 import confirmation_gate
 import server
 import session_hosts as hosts
@@ -47,7 +49,7 @@ class ClaudeFollowupTests(unittest.TestCase):
         board = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         board.token = 'test-token'
         board.lock = threading.RLock()
-        board.transcript_lock = threading.Lock()
+        board.transcript_lock = threading.RLock()
         board.sessions, board.excluded_sessions, board.transcripts = {}, set(), {}
         board.claude_transcripts, board.followups, board.rollout_paths, board.followup_requests = {}, {}, {}, {}
         board.update_followup = types.MethodType(server.Board.update_followup, board)
@@ -55,10 +57,10 @@ class ClaudeFollowupTests(unittest.TestCase):
         self.board = board
         self.thread = threading.Thread(target=board.serve_forever, daemon=True)
         self.thread.start()
-        self.addCleanup(self.stop)
+        self.addCleanup(self.shutdown_board)
         self.sid = hosts.canonical('claude', NATIVE)
 
-    def stop(self):
+    def shutdown_board(self):
         self.board.shutdown()
         self.board.server_close()
         self.thread.join()
@@ -70,8 +72,7 @@ class ClaudeFollowupTests(unittest.TestCase):
         if plugin:
             headers['X-Board-Token'] = 'test-token'
         else:
-            headers['Origin'] = LOCAL  # the gateway rewrites remote Origins to this too
-            # urllib adds its own User-Agent unless one is given; the gateway sends none.
+            headers['Origin'] = LOCAL
             headers['User-Agent'] = 'Mozilla/5.0 (Macintosh)' if local else ''
         req = request.Request(f'http://127.0.0.1:{self.board.server_port}{path}',
                               None if payload is None else json.dumps(payload).encode(), headers, method=method)
@@ -91,8 +92,11 @@ class ClaudeFollowupTests(unittest.TestCase):
         return self.call('POST', '/internal/claude-hooks/wait', {'ticket': ticket}, plugin=True)[1]
 
     def followup(self, prompt='继续做下一步', request_id='req-00000001', **kw):
-        return self.call('POST', f'/api/sessions/{self.sid}/followup',
-                         {'prompt': prompt, 'client_request_id': request_id}, **kw)
+        body = {'prompt': prompt, 'client_request_id': request_id}
+        for key in ('model', 'effort'):
+            if key in kw:
+                body[key] = kw.pop(key)
+        return self.call('POST', f'/api/sessions/{self.sid}/followup', body, **kw)
 
     def state(self):
         return self.call('GET', f'/api/sessions/{self.sid}/followup')[1]['followup']
@@ -103,191 +107,234 @@ class ClaudeFollowupTests(unittest.TestCase):
     def start_session(self):
         self.hook('UserPromptSubmit', prompt='修复登录', prompt_id='p1')
 
-    # ------------------------------------------------------------- P2 delivery
+    def stop(self, **payload):
+        return self.call('POST', f'/api/sessions/{self.sid}/interrupt', payload or {'turn_id': 'p1'})
 
-    def test_followup_queued_while_running_is_delivered_at_turn_end_and_completed(self):
+    def test_pre_tool_use_allows_only_regular_uploads_from_the_owning_session(self):
         self.start_session()
-        status, value = self.followup()
-        self.assertEqual(status, 202)
-        self.assertEqual(self.state()['status'], 'waiting_session')
-        self.assertIn('当前这一轮结束时送达', self.state()['notice'])
-        result = self.hook('Stop', stop_hook_active=False, last_assistant_message='第一轮完成')
-        self.assertEqual(result['output'], {'decision': 'block', 'reason': '【看板追问】\n继续做下一步'})
-        self.assertEqual(self.board.sessions[self.sid]['status'], 'running')
-        self.assertEqual(self.state()['status'], 'running')
-        self.assertIsNone(self.hook('Stop', stop_hook_active=True, last_assistant_message='追问完成')['output'])
-        self.assertEqual(self.state()['status'], 'completed')
+        uploads = self.root / 'uploads'
+        attached = uploads / self.sid / ('A' * 24 + '.png')
+        attached.parent.mkdir(parents=True)
+        attached.write_bytes(b'\x89PNG\r\n\x1a\n')
+        foreign = uploads / '6375b737-8b97-4e31-aa7a-1be424770e7a' / attached.name
+        foreign.parent.mkdir()
+        foreign.write_bytes(attached.read_bytes())
+        symlink = attached.with_name('B' * 24 + '.png')
+        symlink.symlink_to(foreign)
+        hardlink = attached.with_name('C' * 24 + '.png')
+        os.link(foreign, hardlink)
+        missing = attached.with_name('D' * 24 + '.png')
+        with patch.object(server, 'UPLOADS_DIR', uploads):
+            for tool, path, decision in [
+                ('Read', attached, {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}),
+                ('Write', attached, None),
+                ('Read', foreign, None),
+                ('Read', symlink, None),
+                ('Read', hardlink, None),
+                ('Read', missing, None),
+            ]:
+                with self.subTest(tool=tool, path=path):
+                    result = self.hook('PreToolUse', tool_name=tool, tool_input={'file_path': str(path)})
+                    output = result['output'] or {}
+                    self.assertEqual(output.get('hookSpecificOutput'), decision)
+
+    def test_stop_ends_desktop_turn_at_next_tool_hook_and_kills_cli_runner_immediately(self):
+        self.start_session()
+        status, value = self.stop()
+        self.assertEqual((status, value['status']), (202, 'stopping'))
+        output = self.hook('PreToolUse', tool_name='Bash', tool_input={'command': 'make'})['output']
+        self.assertIs(output['continue'], False)
+        self.assertEqual(output['hookSpecificOutput']['permissionDecision'], 'deny')
         task = self.board.sessions[self.sid]
-        self.assertEqual((task['status'], task['app_unread']), ('completed', True))
+        self.assertEqual((task['status'], task['last_event']), ('completed', 'board_stopped'))
 
-    def test_idle_session_waits_for_its_next_turn_and_is_never_injected_into_prompts(self):
+        # Active CLI runner is interrupted immediately via process-group signal
+        fake_runner = server.cli_turn_runner.CliTurnRunner.__new__(server.cli_turn_runner.CliTurnRunner)
+        fake_runner.interrupt = Mock(return_value=True)
+        self.board.followups[self.sid] = {'provider': 'claude', 'status': 'running', 'bridge': fake_runner}
+        status2, _ = self.stop(turn_id='')
+        self.assertEqual(status2, 202)
+        fake_runner.interrupt.assert_called_once()
+
+    def test_stop_is_refused_when_nothing_runs_or_turn_changed(self):
         self.start_session()
-        self.hook('Stop', last_assistant_message='完成')
-        self.followup()
-        self.assertIn('会话已空闲', self.state()['notice'])
-        self.assertIsNone(self.hook('UserPromptSubmit', prompt='我在 App 里继续')['output'])
-        self.assertEqual(self.state()['status'], 'waiting_session')
-        self.assertEqual(self.hook('Stop', last_assistant_message='好')['output']['decision'], 'block')
+        self.assertEqual(self.stop(turn_id='other-turn')[0], 409)
+        self.hook('Stop', stop_hook_active=False, prompt_id='p1')
+        self.assertEqual(self.stop()[0], 409)
 
-    def test_unproven_delivery_becomes_uncertain_and_is_never_resent(self):
-        self.start_session()
-        self.followup()
-        self.hook('Stop')
-        self.assertIsNone(self.hook('Stop', stop_hook_active=False)['output'])
-        state = self.state()
-        self.assertEqual(state['status'], 'failed')
-        self.assertIn('不确定', state['error'])
-        self.assertIsNone(cf.open_request(self.sid))
-        self.assertIsNone(self.hook('Stop')['output'])
-
-    def test_duplicate_and_concurrent_followups(self):
-        self.start_session()
-        self.assertEqual(self.followup()[0], 202)
-        status, value = self.followup()
-        self.assertEqual((status, value['duplicate']), (202, True))
-        self.assertEqual(self.followup(request_id='req-00000002')[0], 409)
-        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup',
-                                   {'prompt': 'x', 'client_request_id': 'req-00000003', 'model': 'gpt'})[0], 400)
-
-    def test_cancel_only_before_delivery(self):
-        self.start_session()
-        self.followup()
-        status, _ = self.call('POST', f'/api/sessions/{self.sid}/followup', {'cancel': True})
-        self.assertEqual(status, 200)
-        self.assertEqual(self.state()['status'], 'canceled')
-        self.assertIsNone(self.hook('Stop')['output'])
-        self.followup(request_id='req-00000009')
-        self.hook('Stop')  # delivered now
-        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup', {'cancel': True})[0], 409)
-
-    # ------------------------------------------------------------- P2 standby
-
-    def test_standby_holds_the_turn_and_delivers_a_followup_immediately(self):
-        self.start_session()
-        status, value = self.settings(standby_minutes=15)
-        self.assertEqual((status, value['standby_minutes']), (200, 15))
-        result = self.hook('Stop', last_assistant_message='完成')
-        self.assertIsNone(result['output'])
-        ticket = result['wait']['ticket']
-        self.assertEqual(result['wait']['kind'], 'standby')
-        self.assertIn('standby_until', self.board.sessions[self.sid])
-        self.assertEqual(self.poll(ticket), {'done': False, 'output': None})
-        self.followup()
-        self.assertIn('待命中', self.state()['notice'])
-        value = self.poll(ticket)
-        self.assertTrue(value['done'])
-        self.assertEqual(value['output']['decision'], 'block')
-        self.assertEqual(self.board.sessions[self.sid]['status'], 'running')
+    def test_zero_standby_on_stop_and_proactive_cli_fork_and_return_to_app_sync(self):
+        app_transcript = self.root / 'projects' / 'demo' / f'{NATIVE}.jsonl'
+        app_transcript.parent.mkdir(parents=True, exist_ok=True)
+        app_transcript.write_text(
+            json.dumps({'type': 'user', 'message': {'role': 'user', 'content': '修复登录'}}) + '\n'
+            + json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': '已定位问题'}]}}) + '\n',
+            encoding='utf-8',
+        )
+        self.hook('UserPromptSubmit', prompt='修复登录', prompt_id='p1', transcript_path=str(app_transcript))
+        stop_res = self.hook('Stop', prompt_id='p1', transcript_path=str(app_transcript))
+        self.assertIsNone(stop_res['output'])
+        self.assertIsNone(stop_res['wait'])
         self.assertNotIn('standby_until', self.board.sessions[self.sid])
 
-    def test_standby_dropped_by_new_prompt_or_dead_hook_keeps_the_followup_queued(self):
+        captured = {}
+
+        def fake_build(cwd, prompt, **kw):
+            captured.update(cwd=cwd, prompt=prompt, **kw)
+            return ['/bin/claude', '-p', '--', prompt]
+
+        class FakeRunner:
+            def __init__(self, provider, **kw):
+                self.provider = provider
+                self.root_session_id = kw['root_session_id']
+                self.native_session_id = kw['target_native_id']
+                self.read_only = kw.get('read_only', False)
+                self.latest_text = '已在 CLI 中完成登录修复与测试。'
+                self._on_change = kw['on_change']
+                self._on_complete = kw['on_complete']
+                self.turn_id = kw['turn_id']
+
+            def start(self):
+                self._on_change(self.root_session_id, status='running', turn_id=self.turn_id)
+                self._on_complete(self)
+                self._on_change(self.root_session_id, status='completed', turn_id=self.turn_id)
+
+        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner', FakeRunner):
+            status, res = self.followup(prompt='加上单元测试', model='opus', effort='xhigh')
+        self.assertEqual((status, res['queued']), (202, False))
+        self.assertEqual(captured['mode'], 'fork')
+        self.assertEqual(captured['source_native_id'], NATIVE)
+        self.assertEqual((captured['model'], captured['effort']), ('opus', 'xhigh'))
+
+        # Returning to Claude Desktop App injects one-time additionalContext on UserPromptSubmit
+        back = self.hook('UserPromptSubmit', prompt='我在 App 里继续调 UI', prompt_id='p2', transcript_path=str(app_transcript))
+        injected = back['output']['hookSpecificOutput']['additionalContext']
+        self.assertIn('加上单元测试', injected)
+        self.assertIn('已在 CLI 中完成登录修复与测试', injected)
+
+        # Next prompt does not re-inject already-synced context
+        back2 = self.hook('UserPromptSubmit', prompt='再看下样式', prompt_id='p3', transcript_path=str(app_transcript))
+        self.assertIsNone(back2['output'])
+
+    def test_busy_followup_queues_cancels_and_auto_relays_on_stop(self):
         self.start_session()
-        self.settings(standby_minutes=5)
-        ticket = self.hook('Stop')['wait']['ticket']
-        self.hook('UserPromptSubmit', prompt='我直接在 App 输入了')
-        self.assertEqual(self.poll(ticket), {'done': True, 'output': None})
-        ticket = self.hook('Stop')['wait']['ticket']
-        with patch.object(cf, 'WAIT_POLL_GRACE', -1):
-            self.assertEqual(self.poll(ticket), {'done': True, 'output': None})
-        self.followup()
-        self.assertEqual(cf.open_request(self.sid)['state'], 'queued')
+        status, res = self.followup()
+        self.assertEqual((status, res['queued']), (202, True))
+        self.assertEqual(self.state()['status'], 'waiting_session')
 
-    def test_standby_choices_are_bounded(self):
-        self.start_session()
-        self.assertEqual(self.settings(standby_minutes=61)[0], 400)
-        self.assertEqual(self.settings(standby_minutes=0)[1]['standby_minutes'], 0)
-        self.assertIsNone(self.hook('Stop')['wait'])
+        # Duplicate request ID returns duplicate=True; concurrent second request returns 409; invalid model returns 400
+        dup_status, dup_val = self.followup()
+        self.assertEqual((dup_status, dup_val['duplicate']), (202, True))
+        self.assertEqual(self.followup(request_id='req-00000002')[0], 409)
+        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup',
+                                   {'prompt': 'x', 'client_request_id': 'req-00000003', 'model': 'gpt-5'})[0], 400)
 
-    # ------------------------------------------------------------- P3 away mode
+        # Cancel queued follow-up before Desktop App finishes
+        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup', {'cancel': True})[0], 200)
+        self.assertEqual(self.state()['status'], 'canceled')
 
-    def test_without_away_mode_the_app_handles_approvals_and_questions(self):
+        # Queue another follow-up and verify Stop auto-launches CliTurnRunner
+        started = threading.Event()
+        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner_cls:
+            runner_cls.return_value.start.side_effect = started.set
+            self.followup(request_id='req-00000009')
+            self.hook('Stop', prompt_id='p1')
+            self.assertTrue(started.wait(timeout=2.0))
+
+    def test_desktop_ignores_approvals_and_questions_while_cli_runner_routes_questions_to_root(self):
         self.start_session()
         self.assertIsNone(self.hook('PermissionRequest', tool_name='Bash', tool_input={'command': 'ls'})['wait'])
         self.assertIsNone(self.hook('PreToolUse', tool_name='AskUserQuestion',
                                     tool_input={'questions': [{'question': 'Q?', 'options': []}]})['wait'])
 
-    def test_remote_can_only_decline_unless_remote_allow_was_enabled_locally(self):
-        self.start_session()
-        self.settings(away=True)
-        wait = self.hook('PermissionRequest', tool_name='Bash', tool_input={'command': 'rm -rf build', 'description': '清理'})['wait']
-        state = self.call('GET', f'/api/sessions/{self.sid}/followup', local=False)[1]['followup']
-        self.assertEqual(state['status'], 'needs_approval')
-        self.assertIn('rm -rf build', state['approval']['detail'])
-        self.assertFalse(state['approval']['can_accept'])
-        status, value = self.call('POST', f'/api/sessions/{self.sid}/approval', {'decision': 'accept'}, local=False)
-        self.assertEqual(status, 403)
-        self.assertEqual(self.poll(wait['ticket'])['done'], False)
-        self.assertEqual(self.settings(local=False, remote_allow=True)[0], 403)
-        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/approval', {'decision': 'decline'}, local=False)[0], 200)
-        value = self.poll(wait['ticket'])
-        self.assertEqual(value['output']['hookSpecificOutput']['decision']['behavior'], 'deny')
-        self.assertTrue((self.root / 'claude-remote-decisions.log').read_text().count('"via": "remote"'), 1)
-        # Enabled on this Mac, a relayed approval may now allow.
-        self.assertTrue(self.settings(remote_allow=True)[1]['remote_allow'])
-        wait = self.hook('PermissionRequest', tool_name='ExitPlanMode', tool_input={'plan': '# 计划\n1. 做事'})['wait']
-        detail = self.call('GET', f'/api/sessions/{self.sid}/followup', local=False)[1]['followup']['approval']
-        self.assertIn('批准计划', detail['detail'])
-        self.assertTrue(detail['can_accept'])
-        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/approval', {'decision': 'accept'}, local=False)[0], 200)
-        self.assertEqual(self.poll(wait['ticket'])['output']['hookSpecificOutput']['decision'], {'behavior': 'allow'})
-        # Leaving away mode turns remote allow off as well.
-        self.assertFalse(self.settings(away=False)[1]['remote_allow'])
-
-    def test_remote_answers_fill_ask_user_question(self):
-        self.start_session()
-        self.settings(away=True, local=False)
+        # Child CLI continuation routes AskUserQuestion to root session `self.sid`
+        child_native = '77777777-8888-4999-8aaa-bbbbbbbbbbbb'
+        cli_continuations.bind_child(self.sid, 'claude', child_native, mode='fork', cwd='/work/demo')
         tool_input = {'questions': [
+            None,
             {'question': '你喜欢哪些颜色？', 'multiSelect': True, 'options': [{'label': '红色'}, {'label': '蓝色'}]},
-            {'question': '你最喜欢的动物？', 'options': [{'label': '猫', 'description': '喵'}]}]}
-        wait = self.hook('PreToolUse', tool_name='AskUserQuestion', tool_input=tool_input)['wait']
+            {'question': '你最喜欢的动物？', 'options': [{'label': '猫', 'description': '喵'}]},
+        ]}
+        q_res = self.call('POST', '/internal/claude-hooks', {
+            'hook_event_name': 'PreToolUse',
+            'session_id': child_native,
+            'cwd': '/work/demo',
+            'cliRunner': True,
+            'rootSessionId': self.sid,
+            'tool_name': 'AskUserQuestion',
+            'tool_input': tool_input,
+        }, plugin=True)[1]
+        self.assertEqual(q_res['session_id'], self.sid)
+        wait = q_res['wait']
         groups = self.call('GET', f'/api/sessions/{self.sid}/questions', local=False)[1]['pending']
         self.assertEqual(len(groups), 1)
         group = groups[0]
-        self.assertEqual([q['id'] for q in group['questions']], ['q0', 'q1'])
+        self.assertEqual([q['id'] for q in group['questions']], ['q1', 'q2'])
         self.assertIn('可多选', group['questions'][0]['question'])
-        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/questions',
-                                   {'question_id': group['id'], 'turn_id': group['turn_id'], 'answers': {'q0': '红色'}},
-                                   local=False)[0], 400)
-        status, value = self.call('POST', f'/api/sessions/{self.sid}/questions',
-                                  {'question_id': group['id'], 'turn_id': group['turn_id'],
-                                   'answers': {'q0': '红色, 蓝色', 'q1': '熊猫'}, 'client_request_id': 'ans-00000001'},
-                                  local=False)
+
+        status, value = self.call('POST', f'/api/sessions/{self.sid}/questions', {
+            'question_id': group['id'],
+            'turn_id': group['turn_id'],
+            'answers': {'q1': '红色, 蓝色', 'q2': '熊猫'},
+            'client_request_id': 'ans-00000001',
+        }, local=False)
         self.assertEqual((status, value['ok']), (200, True))
         output = self.poll(wait['ticket'])['output']['hookSpecificOutput']
         self.assertEqual(output['permissionDecision'], 'allow')
         self.assertEqual(output['updatedInput']['answers'], {'你喜欢哪些颜色？': '红色, 蓝色', '你最喜欢的动物？': '熊猫'})
-        self.assertEqual(output['updatedInput']['questions'], tool_input['questions'])
 
-    def test_unanswered_wait_times_out_to_the_app(self):
+    def test_question_replay_and_timeout_in_cli_runner(self):
         self.start_session()
-        self.settings(away=True)
-        with patch.object(cf, 'DECISION_TIMEOUT', -1):
-            wait = self.hook('PermissionRequest', tool_name='Bash', tool_input={'command': 'ls'})['wait']
-        self.assertEqual(self.poll(wait['ticket']), {'done': True, 'output': None})
+        wait = self.hook('PreToolUse', cliRunner=True, tool_name='AskUserQuestion',
+                         tool_input={'questions': [{'question': '要上传吗？', 'options': [{'label': '确认'}]}]})['wait']
+        waits = server.claude_waits(self.board)
+        waits.tickets[wait['ticket']]['deadline'] = time.time() - 1
+        value = self.poll(wait['ticket'])
+        self.assertTrue(value['done'])
+        self.assertEqual(value['output']['hookSpecificOutput']['permissionDecision'], 'deny')
 
-    # ------------------------------------------------------------- confirmation
+        # Board restart replay support
+        wait2 = self.hook('PreToolUse', cliRunner=True, tool_name='AskUserQuestion',
+                          tool_input={'questions': [{'question': 'Q?', 'options': [{'label': 'A'}]}]})['wait']
+        self.board.claude_waits = cf.Waits()
+        replay = self.call('POST', '/internal/claude-hooks/wait', {'ticket': wait2['ticket'], 'replay': True}, plugin=True)[1]
+        self.assertEqual(replay, {'done': True, 'output': None, 'lost': True})
 
-    def test_confirm_before_execution_flow(self):
+    def test_confirm_before_execution_flow_via_cli_runner(self):
         self.start_session()
+        self.hook('Stop', prompt_id='p1')
         self.settings(enabled=True)
-        self.followup(prompt='重构登录模块')
-        output = self.hook('Stop')['output']
-        self.assertIn('请先理解并复述', output['reason'])
-        denied = self.hook('PreToolUse', tool_name='Bash', tool_input={'command': 'ls'})['output']
-        self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-        self.hook('Stop', stop_hook_active=True, last_assistant_message='我理解的需求是……确认吗？')
-        state = self.state()
-        self.assertEqual((state['status'], state['confirmation_pending']), ('completed', True))
-        status, _ = self.call('POST', f'/api/sessions/{self.sid}/confirmation/resolve', {'decision': 'confirm'})
-        self.assertEqual(status, 202)
-        output = self.hook('UserPromptSubmit', prompt='x') and self.hook('Stop')['output']
-        self.assertEqual(output['reason'], '【看板追问】\n重构登录模块')
-        self.assertIsNone(self.hook('PreToolUse', tool_name='Bash', tool_input={'command': 'ls'})['output'])
+        prompts = []
+        read_only_flags = []
+
+        def fake_build(cwd, prompt, **kw):
+            prompts.append(prompt)
+            read_only_flags.append(kw.get('read_only'))
+            return ['/bin/claude', '-p', '--', prompt]
+
+        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=fake_build), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner'):
+            self.followup(prompt='重构登录模块')
+            self.assertIn('请先理解并复述', prompts[-1])
+            self.assertTrue(read_only_flags[-1])
+
+            denied = self.hook('PreToolUse', cliRunner=True, tool_name='Bash', tool_input={'command': 'ls'})['output']
+            self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
+
+            self.board.update_followup(self.sid, status='completed')
+            state = self.state()
+            self.assertEqual((state['status'], state['confirmation_pending']), ('completed', True))
+
+            status, _ = self.call('POST', f'/api/sessions/{self.sid}/confirmation/resolve', {'decision': 'confirm'})
+            self.assertEqual(status, 202)
+            self.assertNotIn('请先理解并复述', prompts[-1])
+            self.assertFalse(read_only_flags[-1])
+            self.assertIsNone(self.hook('PreToolUse', cliRunner=True, tool_name='Bash', tool_input={'command': 'ls'})['output'])
 
 
 class GatewayContractTests(unittest.TestCase):
     def test_gateway_never_forwards_user_agent(self):
-        """server.Handler.from_local_browser relies on this to keep remote allow local-only."""
         seen = {}
 
         class Upstream(BaseHTTPRequestHandler):
@@ -322,7 +369,7 @@ class GatewayContractTests(unittest.TestCase):
             self.addCleanup(gateway.server_close)
             self.addCleanup(gateway.shutdown)
             req = request.Request(f'http://127.0.0.1:{gateway.server_port}/condex-mini/api/sessions/{"0" * 8}-0000-0000-0000-{"0" * 12}/confirmation',
-                                  b'{"remote_allow": true}', {
+                                  b'{"enabled": true}', {
                                       'Host': 'gw.test', 'Origin': 'https://gw.test', 'Content-Type': 'application/json',
                                       'Cookie': 'board_access=' + token, 'User-Agent': 'Mozilla/5.0 (iPhone)'}, method='PUT')
             with request.urlopen(req, timeout=5) as response:
@@ -333,19 +380,24 @@ class GatewayContractTests(unittest.TestCase):
 
 
 class HookClientBudgetTests(unittest.TestCase):
-    def test_only_holding_events_get_a_long_budget(self):
+    def test_only_ask_user_question_gets_a_long_budget_and_stop_never_blocks(self):
         sys.path.insert(0, str(ROOT / 'plugins/session-board-claude/scripts'))
         import claude_hook_client as client
-        long_events = [{'hook_event_name': 'Stop'}, {'hook_event_name': 'PermissionRequest'},
-                       {'hook_event_name': 'PreToolUse', 'tool_name': 'AskUserQuestion'}]
-        for event in long_events:
-            self.assertEqual(client.budget(json.dumps(event).encode()), client.LONG_TIMEOUT, event)
-        for event in [{'hook_event_name': 'PreToolUse', 'tool_name': 'Bash'}, {'hook_event_name': 'PostToolUse'},
-                      {'hook_event_name': 'UserPromptSubmit'}]:
+        self.assertEqual(
+            client.budget(json.dumps({'hook_event_name': 'PreToolUse', 'tool_name': 'AskUserQuestion'}).encode()),
+            client.LONG_TIMEOUT,
+        )
+        for event in [
+            {'hook_event_name': 'Stop'},
+            {'hook_event_name': 'PermissionRequest'},
+            {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash'},
+            {'hook_event_name': 'PostToolUse'},
+            {'hook_event_name': 'UserPromptSubmit'},
+        ]:
             self.assertEqual(client.budget(json.dumps(event).encode()), client.SHORT_TIMEOUT, event)
         self.assertEqual(client.budget(b'not json'), client.SHORT_TIMEOUT)
         hooks = json.loads((ROOT / 'plugins/session-board-claude/hooks/hooks.json').read_text())['hooks']
-        self.assertGreater(hooks['Stop'][0]['hooks'][0]['timeout'], client.LONG_TIMEOUT)
+        self.assertLessEqual(hooks['Stop'][0]['hooks'][0]['timeout'], 15)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,56 @@
+{
+  "session-board": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PostInvocation",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PreToolUse",
+            "timeout": 3780
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

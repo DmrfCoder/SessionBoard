@@ -121,6 +121,24 @@ class PackageRollbackTest(unittest.TestCase):
                 install.apply_plan(self.plan)
         return json.loads(Path(failure.exception.install_report).read_text())
 
+    def test_tunnel_failure_part_way_restores_tunnel_with_runtime(self):
+        self.existing_install()
+        with patch.object(install.control,'startup_lock',return_value=nullcontext()),\
+             patch.object(install.control,'_assert_idle'),\
+             patch.object(install.control,'_plist_path',return_value=self.plist),\
+             patch.object(install.control,'_launch_info',return_value=None),\
+             patch.object(install,'config_state',side_effect=self.config_state),\
+             patch.object(install,'config_write',side_effect=self.config_write),\
+             patch.object(app_server_bridge,'resolve_codex_cli',return_value='/official/codex'),\
+             patch.object(install.subprocess,'run',side_effect=self.official_cli),\
+             patch.object(install,'migrate_service',side_effect=self.service),\
+             patch.object(tunnel_control,'install',side_effect=RuntimeError('Bootstrap failed: 5')),\
+             patch.object(tunnel_control,'restore') as restore:
+            with self.assertRaisesRegex(RuntimeError,'Bootstrap failed'):
+                install.apply_plan(self.plan)
+        restore.assert_called_once()
+        self.assertEqual(self.runtime['root'],str(self.old_runtime))
+
     def test_late_upgrade_failure_restores_old_runtime_registration_cache_and_exact_hook_plan(self):
         self.existing_install()
         report=self.failed_apply()

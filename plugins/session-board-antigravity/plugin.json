@@ -1,0 +1,7 @@
+{
+  "name": "session-board-antigravity",
+  "displayName": "SessionBoard Antigravity",
+  "version": "1.1.0",
+  "description": "独立会话看板：观测 Antigravity 原会话，并通过官方 Sidecar (agentapi) 在桌面端原会话直接执行看板追问与新建任务（支持一键切换本机 Turbo CLI），仅连接本机看板服务。",
+  "logo": "assets/logo.svg"
+}

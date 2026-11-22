@@ -17,6 +17,7 @@ from app_native_bridge import NativeBusy, NativeUnavailable
 
 SID='01a1bf0d-720f-7763-b544-b8daa71b4042'
 OTHER='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
+SUGGESTION='This is an app-generated request for a suggested next user message. The user did not write this message.'
 
 
 def item(sid=SID,status='completed',updated=10):
@@ -107,6 +108,29 @@ class ObservedSessionsTest(unittest.TestCase):
             with self.assertRaises(StopIteration):server.refresh_display_metadata(board)
         self.assertIn(SID,board.sessions)
         self.assertIn(SID,observations.read(self.path))
+
+    def test_restored_suggestion_is_removed_but_same_title_with_rollout_stays(self):
+        observations.upsert(self.path,[dict(item(SID),title=SUGGESTION,last_event='Interrupt'),
+                                       dict(item(OTHER),title=SUGGESTION,last_event='Interrupt')])
+        server.SESSIONS_DIR.mkdir()
+        (server.SESSIONS_DIR/f'rollout-{OTHER}.jsonl').write_text('{}\n')
+
+        board=self.board()
+        board.save_observed_sessions()
+
+        self.assertEqual(set(board.sessions),{OTHER})
+        self.assertEqual(set(observations.read(self.path)),{OTHER})
+
+    def test_suggestion_hook_does_not_create_a_task(self):
+        board=self.board()
+        handler=server.Handler.__new__(server.Handler);handler.server=board
+        event={'hook_event_name':'UserPromptSubmit','turn_id':'original-turn','cwd':'/own/project'}
+        handler.record_plugin_activity(dict(event,session_id=SID,prompt=SUGGESTION+'\n\nSuggest the next message.'))
+        handler.record_plugin_activity(dict(event,session_id=OTHER,prompt='Explain this message:\n'+SUGGESTION))
+        handler.record_plugin_activity(dict(event,session_id=SID,hook_event_name='Interrupt'))
+
+        self.assertEqual(set(board.sessions),{OTHER})
+        self.assertEqual(set(observations.read(self.path)),{OTHER})
 
     def test_live_persistence_preserves_a_concurrent_import_it_has_not_loaded(self):
         board=self.board();board.sessions[OTHER]=item(OTHER)

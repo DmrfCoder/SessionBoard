@@ -11,7 +11,9 @@ import re
 import session_hosts
 
 EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
-                    'PermissionRequest', 'Notification', 'Stop', 'SubagentStop', 'SessionEnd'})
+                    'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SubagentStop',
+                    'SessionEnd'})
+REWAKE_EVENTS = frozenset({'Stop', 'StopFailure', 'SessionStart'})
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 PROJECTS_DIR = Path.home() / '.claude' / 'projects'
 # Prompts the host injects on its own; they are not the person's words.
@@ -54,6 +56,12 @@ def normalize(raw):
     if tool_input is not None and len(json.dumps(tool_input, ensure_ascii=False)) > 256 * 1024:
         tool_input = None  # oversized inputs are observed but never echoed back to the host
     agent_id = _text(raw.get('agent_id'), 100)
+    error = None
+    if name == 'StopFailure':  # the turn ended on an API error instead of a normal Stop
+        parts = [_text(raw.get(key), 500) for key in ('last_assistant_message', 'error_details', 'error')]
+        error = next((part.strip() for part in parts if part and part.strip()), None) or 'API 错误'
+    root_sid = raw.get('rootSessionId')
+    root_sid = root_sid if isinstance(root_sid, str) and UUID_RE.fullmatch(root_sid) else None
     return {
         'hook_event_name': name, 'provider': 'claude', 'session_id': sid,
         'native_session_id': native, 'cwd': cwd,
@@ -66,9 +74,13 @@ def normalize(raw):
         'tool_input': tool_input,
         'notification_type': _text(raw.get('notification_type'), 80),
         'stop_hook_active': raw.get('stop_hook_active') is True,
+        'async_rewake': raw.get('board_async_rewake') is True and name in REWAKE_EVENTS,
+        'error': error,
         'last_assistant_message': _text(raw.get('last_assistant_message'), 16000),
         'agent_id': agent_id,
         'subagent': agent_id is not None or name == 'SubagentStop',
+        'cli_runner': raw.get('cliRunner') is True,
+        'root_session_id': root_sid,
         'transcript_path': transcript_path(raw, native),
     }
 

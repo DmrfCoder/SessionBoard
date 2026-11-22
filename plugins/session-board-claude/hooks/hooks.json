@@ -1,5 +1,5 @@
 {
-  "description": "独立会话观测、看板追问投递与外出模式，仅访问看板自身的本机服务；看板不在线时不影响原会话。",
+  "description": "独立会话观测、看板 CLI 增量回传与结构化提问桥接，仅访问看板自身的本机服务；看板不在线时不影响原会话。",
   "hooks": {
     "SessionStart": [
       {
@@ -62,7 +62,18 @@
           {
             "type": "command",
             "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 3780
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
+            "timeout": 10
           }
         ]
       }
@@ -98,7 +109,7 @@
           {
             "type": "command",
             "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/claude_hook_client.py\"",
-            "timeout": 3780
+            "timeout": 10
           }
         ]
       }

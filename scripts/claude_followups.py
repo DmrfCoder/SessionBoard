@@ -9,6 +9,7 @@ Delivery model (see docs/claude-host-plan.md):
 - Waits (standby, remote approval, remote answer) are tickets the Hook process
   polls. A ticket nobody polls expires, so a killed Hook leaves nothing claimed.
 """
+import collections
 from contextlib import closing
 import json
 import os
@@ -21,9 +22,21 @@ import time
 import session_hosts
 
 BOARD_MARKER = '【看板追问】'
+BOARD_QUESTION_GUIDANCE = (
+    '<session-board-interaction>\n'
+    '这是一条看板转交的请求。如果执行某个操作需要用户本人确认，请调用 Claude 原生 AskUserQuestion。'
+    '在问题中写明具体操作和对象，提供“确认”和“取消”，等待用户在该问题卡片上作答。'
+    '仅在收到明确肯定答复后执行需要确认的操作。'
+    '请用这个工具收集答复，因为用户在看板普通输入框里发送的追问仍会作为系统通知送达。'
+    '项目或宿主指定其他授权渠道时，遵守该要求。\n'
+    '</session-board-interaction>\n'
+)
 STANDBY_CHOICES = (0, 5, 15, 30, 60)
 WAIT_POLL_GRACE = 8          # seconds without a poll before a ticket is dropped
 DECISION_TIMEOUT = 600       # remote approval / answer wait before the App takes over
+HEADLESS_DECISION_TIMEOUT = 60 * 60  # a background terminal has no App to take over; wait as long as the Hook may
+REWAKE_TIMEOUT = 24 * 60 * 60  # the host bounds each background receiver to one day
+REWAKE_VERIFY_TIMEOUT = 10    # allow the host's asynchronous transcript write to catch up
 REQUEST_ID = re.compile(r'^[A-Za-z0-9_-]{8,100}$')
 ACTIVE_STATES = ('queued', 'delivered')
 
@@ -74,6 +87,18 @@ def open_request(session_id):
                                'ORDER BY created_at LIMIT 1', (session_id,)).fetchone())
 
 
+def queued_requests():
+    with closing(_db()) as db:
+        return [dict(row) for row in db.execute("SELECT * FROM claude_requests WHERE state='queued' ORDER BY created_at")]
+
+
+def latest_request(session_id):
+    """Restore the public state of the last durable request after a board restart."""
+    with closing(_db()) as db:
+        return _row(db.execute('SELECT * FROM claude_requests WHERE session_id=? '
+                               'ORDER BY created_at DESC LIMIT 1', (session_id,)).fetchone())
+
+
 def delivered(session_id):
     with closing(_db()) as db:
         return _row(db.execute("SELECT * FROM claude_requests WHERE session_id=? AND state='delivered'",
@@ -118,6 +143,20 @@ def complete(session_id, answer=None):
     return _finish(session_id, 'completed', answer=(answer or '')[:16000])
 
 
+def move(session_id, target):
+    """Hand a still-queued follow-up to a new session; `answer` keeps where it went."""
+    return _finish(session_id, 'moved', answer=target, from_states=('queued',))
+
+
+def unmove(request_id):
+    """Put a follow-up back in the queue when its new session could not be started."""
+    with closing(_db()) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute("UPDATE claude_requests SET state='queued',answer=NULL,updated_at=? WHERE request_id=? AND state='moved'",
+                   (time.time(), request_id))
+        db.commit()
+
+
 def mark_uncertain(session_id, reason):
     return _finish(session_id, 'uncertain', error=reason[:500])
 
@@ -127,8 +166,13 @@ def cancel(session_id):
     return _finish(session_id, 'canceled', from_states=('queued',))
 
 
-def delivery_text(prompt):
-    return BOARD_MARKER + '\n' + prompt
+def delivery_text(prompt, request_id=None):
+    if request_id is None:
+        return BOARD_MARKER + '\n' + prompt
+    if not REQUEST_ID.fullmatch(request_id):
+        raise ValueError('invalid Claude request id')
+    return (BOARD_MARKER + '\n<session-board-request>' + request_id +
+            '</session-board-request>\n' + BOARD_QUESTION_GUIDANCE + prompt)
 
 
 # ---------------------------------------------------------------- preferences
@@ -188,23 +232,48 @@ class Waits:
     def __init__(self):
         self.lock = threading.Lock()
         self.tickets = {}
+        # Ticket ids carry this process's boot tag, so a ticket that vanished in a
+        # board restart can be told apart from one this board closed on purpose.
+        self.boot = secrets.token_hex(4)
+        # Tickets this board closed on purpose (a person prompt, a new turn end,
+        # delivery, the session ending). Anything else that vanished only lost
+        # its heartbeat, e.g. behind one slow board answer.
+        self.closed = collections.OrderedDict()
+
+    def from_earlier_boot(self, ticket_id):
+        boot, dot, _rest = ticket_id.partition('.') if isinstance(ticket_id, str) else ('', '', '')
+        return bool(dot) and len(boot) == 8 and boot != self.boot
+
+    def renewable(self, ticket_id):
+        """True for a ticket id that vanished without this board closing it."""
+        if self.from_earlier_boot(ticket_id):
+            return True
+        with self.lock:
+            return (isinstance(ticket_id, str) and ticket_id.startswith(self.boot + '.')
+                    and ticket_id not in self.tickets and ticket_id not in self.closed)
+
+    def _closed(self, ticket_id):
+        self.closed[ticket_id] = True
+        while len(self.closed) > 4096:
+            self.closed.popitem(last=False)
 
     def _expire(self, now):
         for key, ticket in list(self.tickets.items()):
             if now - ticket['last_poll'] > WAIT_POLL_GRACE or (ticket['result'] is None and now > ticket['deadline'] + WAIT_POLL_GRACE):
                 self.tickets.pop(key, None)
 
-    def open(self, session_id, kind, seconds, detail=None):
+    def open(self, session_id, kind, seconds, detail=None, *, replace=True):
         now = time.time()
-        ticket = {'id': secrets.token_urlsafe(12), 'session_id': session_id, 'kind': kind,
+        ticket = {'id': self.boot + '.' + secrets.token_urlsafe(12), 'session_id': session_id, 'kind': kind,
                   'created': now, 'deadline': now + seconds, 'last_poll': now, 'detail': detail or {},
                   'result': None}
         with self.lock:
             self._expire(now)
-            # One wait of a kind per session: a newer Hook supersedes an older one.
-            for key, other in list(self.tickets.items()):
-                if other['session_id'] == session_id and other['kind'] == kind:
-                    self.tickets.pop(key)
+            if replace:
+                for key, other in list(self.tickets.items()):
+                    if other['session_id'] == session_id and other['kind'] == kind:
+                        self._closed(key)
+                        self.tickets.pop(key)
             self.tickets[ticket['id']] = ticket
         return dict(ticket)
 
@@ -221,14 +290,31 @@ class Waits:
 
     def close(self, ticket_id):
         with self.lock:
+            self._closed(ticket_id)
             return self.tickets.pop(ticket_id, None)
+
+    def renew(self, ticket_id, seconds):
+        """Keep the host's existing listener after its completion was verified."""
+        with self.lock:
+            ticket = self.tickets.get(ticket_id)
+            if ticket is None:
+                return False
+            for key, other in list(self.tickets.items()):
+                if (key != ticket_id and other['session_id'] == ticket['session_id']
+                        and other['kind'] == ticket['kind']):
+                    self._closed(key)
+                    self.tickets.pop(key)
+            ticket.update(deadline=time.time() + seconds, last_poll=time.time(), detail={})
+            return True
 
     def resolve(self, session_id, kind, ticket_id, result):
         """Record a decision for a live ticket. Returns False if it is gone or decided."""
         with self.lock:
-            self._expire(time.time())
+            now = time.time()
+            self._expire(now)
             ticket = self.tickets.get(ticket_id)
-            if not ticket or ticket['session_id'] != session_id or ticket['kind'] != kind or ticket['result'] is not None:
+            if (not ticket or ticket['session_id'] != session_id or ticket['kind'] != kind
+                    or now > ticket['deadline'] or ticket['result'] is not None):
                 return False
             ticket['result'] = result
             return True
@@ -237,7 +323,13 @@ class Waits:
         with self.lock:
             for key, ticket in list(self.tickets.items()):
                 if ticket['session_id'] == session_id and (kinds is None or ticket['kind'] in kinds):
+                    self._closed(key)
                     self.tickets.pop(key)
+
+    def signature(self):
+        """What a watching browser needs to notice: which waits exist and which are decided."""
+        with self.lock:
+            return sorted([t['session_id'], t['kind'], t['id'], t['result'] is None] for t in self.tickets.values())
 
     def pending(self, session_id, kind=None):
         now = time.time()
@@ -249,8 +341,8 @@ class Waits:
 
 # ---------------------------------------------------------------- Hook outputs
 
-def block_output(prompt):
-    return {'decision': 'block', 'reason': delivery_text(prompt)}
+def block_output(prompt, request_id=None):
+    return {'decision': 'block', 'reason': delivery_text(prompt, request_id)}
 
 
 def permission_output(decision, message=None):

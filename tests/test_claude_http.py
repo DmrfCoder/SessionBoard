@@ -135,6 +135,18 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertEqual(saved['provider'], 'claude')
         self.assertNotIn('turn_started_at', saved)
 
+    def test_list_order_time_is_when_the_message_was_sent(self):
+        with patch.object(server.time, 'time', return_value=1000.0):
+            self.hook('UserPromptSubmit', prompt='做事')
+        with patch.object(server.time, 'time', return_value=1300.0):
+            self.hook('PostToolUse', tool_name='Bash')
+        task = self.board.sessions[self.sid]
+        self.assertEqual((task['prompt_at'], task['last_activity_at']), (1000.0, 1300.0),
+                         'work during the turn moves activity, not the time the message was sent')
+        with patch.object(server.time, 'time', return_value=2000.0):
+            self.hook('UserPromptSubmit', prompt='再做一件事')
+        self.assertEqual(self.board.sessions[self.sid]['prompt_at'], 2000.0)
+
     def test_session_end_closes_a_running_turn_without_unread(self):
         self.hook('UserPromptSubmit', prompt='做事')
         self.hook('SessionEnd', reason='other')
@@ -148,6 +160,16 @@ class ClaudeHTTPTests(unittest.TestCase):
                                                       'prompt': 'x', 'transcript_path': str(outside)})
         self.assertNotIn(self.sid, self.board.claude_transcripts)
 
+    def test_board_followup_message_carries_its_request_id(self):
+        wrapper = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n'
+                   'Stop hook blocking error from command "Stop": 【看板追问】\n'
+                   '<session-board-request>req_abcdef12</session-board-request>\n现在留的余额的作用是什么\n\n</system-reminder>')
+        self.write({'type': 'user', 'origin': {'kind': 'task-notification', 'producer': 'session-task'}, 'timestamp': 't1',
+                    'message': {'role': 'user', 'content': wrapper}})
+        self.hook('UserPromptSubmit', prompt='x')
+        user = [m for m in self.call('GET', f'/api/sessions/{self.sid}/messages')[1]['messages'] if m['role'] == 'user']
+        self.assertEqual((user[0]['text'], user[0].get('request_id')), ('现在留的余额的作用是什么', 'req_abcdef12'))
+
     def test_messages_and_images_come_from_the_hosts_transcript(self):
         data = base64.b64encode(PNG).decode()
         self.write({'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': 't1',
@@ -159,17 +181,65 @@ class ClaudeHTTPTests(unittest.TestCase):
         status, value = self.call('GET', f'/api/sessions/{self.sid}/messages')
         self.assertEqual(status, 200)
         self.assertEqual([(m['role'], m['text'], m['phase']) for m in value['messages']],
-                         [('user', '看图', None), ('assistant', '处理中', 'commentary'), ('assistant', '完成', 'final_answer')])
+                         [('user', '看图', None), ('assistant', '处理中', 'commentary'), ('assistant', '完成', 'commentary')],
+                         'a running turn has no final answer yet')
+        running = value['revision']
+        self.hook('Stop')
+        status, value = self.call('GET', f'/api/sessions/{self.sid}/messages?since=3')
+        self.assertEqual([(m['text'], m['phase']) for m in value['messages']],
+                         [('看图', None), ('处理中', 'commentary'), ('完成', 'final_answer')])
+        self.assertGreater(value['revision'], running, 'the ended turn reaches a browser holding the same messages')
         self.assertEqual(value['messages'][0]['images'][0]['url'], f'/api/sessions/{self.sid}/images/0/0')
         status, body = self.call('GET', f'/api/sessions/{self.sid}/images/0/0')
         self.assertEqual((status, body), (200, PNG))
 
-    def test_interrupt_is_refused_for_claude_sessions(self):
+    def test_content_stamp_tells_a_browser_its_copy_is_behind(self):
+        self.write({'type': 'user', 'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': '做事'}})
+        self.hook('UserPromptSubmit', prompt='做事')
+        stamp = lambda: server.content_stamp(self.board, self.board.sessions[self.sid])
+        first = stamp()
+        self.assertEqual(self.call('GET', f'/api/sessions/{self.sid}/messages')[1]['stamp'], first)
+        self.write({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '好了'}]}})
+        grown = stamp()
+        self.assertNotEqual(grown, first, 'a longer transcript is a new stamp')
+        self.hook('Stop')
+        self.assertNotEqual(stamp(), grown, 'the turn ending settles the final answer: also a new stamp')
+        self.assertEqual(self.call('GET', f'/api/sessions/{self.sid}/messages?since=1')[1]['stamp'], stamp())
+
+    def test_change_stream_wakes_browsers_on_any_board_change(self):
+        self.board.events, self.board.event_seq, self.board.booted_at = threading.Condition(), 0, 1.0
+        server.watch_board_events(self.board, interval=0, rounds=1)
+        self.assertEqual(self.board.event_seq, 1)
+        server.watch_board_events(self.board, interval=0, rounds=1)
+        self.assertEqual(self.board.event_seq, 2, 'a fresh watcher always announces once')
+        before = server.board_signature(self.board)
+        self.hook('UserPromptSubmit', prompt='做事')
+        self.assertNotEqual(server.board_signature(self.board), before)
+        before = server.board_signature(self.board)
+        server.claude_waits(self.board).open(self.sid, 'permission', 60, {'text': 'x'})
+        self.assertNotEqual(server.board_signature(self.board), before, 'a new approval wakes the board at once')
+
+        with patch.object(server, 'EVENT_STREAM_SECONDS', 1.0), patch.object(server, 'EVENT_PING', 0.3):
+            def bump():
+                with self.board.events:
+                    self.board.event_seq += 1
+                    self.board.events.notify_all()
+            timer = threading.Timer(0.1, bump)
+            timer.start()
+            status, body = self.call('GET', '/api/events')
+            timer.join()
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertTrue(text.startswith('retry: 3000\ndata: 1.0.2\n\n'), text)
+        self.assertIn('data: 1.0.3\n\n', text)
+        self.assertIn(': ping\n\n', text)
+
+    def test_interrupt_requests_a_hook_stop_for_claude_sessions(self):
         self.hook('UserPromptSubmit', prompt='x')
         status, value = self.call('POST', f'/api/sessions/{self.sid}/interrupt', {'turn_id': 'p'},
                                   origin=f'http://127.0.0.1:{server.PORT}')
-        self.assertEqual(status, 409)
-        self.assertIn('Claude', value['error'])
+        self.assertEqual((status, value['status']), (202, 'stopping'))
+        self.assertIn(self.sid, server.claude_stops(self.board))
 
     def test_codex_only_maintenance_skips_claude_sessions(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'status': 'running',
