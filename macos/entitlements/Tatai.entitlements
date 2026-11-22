@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Tatai (塔台) minimal Hardened Runtime entitlements (M5-1).
+
+  Principle of least privilege (docs/design/macos-app.md section 3.3):
+  - Default release builds grant NO broad Hardened Runtime exceptions.
+  - Because every embedded Mach-O binary (.so, .dylib, python3) is signed
+    inside-out with the same Developer ID team certificate, macOS Library
+    Validation succeeds without com.apple.security.cs.disable-library-validation.
+  - NEVER add com.apple.security.get-task-allow to a Developer ID release build:
+    Apple notarytool rejects any binary bearing get-task-allow.
+
+  Optional Python ctypes / cffi callback switch:
+  If real-machine verification of the bundled universal2 CPython 3.12 runtime
+  shows that ctypes/cffi dynamic trampolines require writable+executable JIT
+  pages under Hardened Runtime, either pass the allow-unsigned-exec-memory
+  option to macos/scripts/sign-app.sh (or set TATAI_ALLOW_UNSIGNED_EXEC_MEMORY=1)
+  or uncomment the single key below:
+
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+-->
+<plist version="1.0">
+<dict/>
+</plist>
