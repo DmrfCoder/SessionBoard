@@ -1,22 +1,22 @@
-# 电脑端中继连接器 I/O 层（M3-3a）
+# 电脑端中继连接器 I/O 层与本机服务接入（M3-3a / M3-3）
 
-> 任务：M3-3a　｜　日期：2026-11-22　｜　规范：`docs/design/relay-protocol.md`（第 5、6、9、10、11、12、14、19 节）
+> 任务：M3-3a、M3-3　｜　日期：2026-11-22　｜　规范：`docs/design/relay-protocol.md`（第 5、6、9、10、11、12、14、19 节）
 
-协议核心 `tatai/remote/agent.py` 的 `AgentConnector` 是纯状态机：喂入中继发来的信封，吐出要发的信封和事件。本层把它接到真实世界：磁盘上的身份密钥与设备注册表、到中继的 WSS 长连接、把远程请求转给本机服务的 HTTP 客户端，以及给本机服务的 HTTP 接口直接调用的配对与设备管理函数。
-
-本层**没有**接入 `scripts/server.py`（见第 9 节的交接要点），也没有改动协议核心的任何模块或线上字节格式。
+协议核心 `tatai/remote/agent.py` 的 `AgentConnector` 是纯状态机：喂入中继发来的信封，吐出要发的信封和事件。本层把它接到真实世界：磁盘上的身份密钥、设备注册表与远程配置、到中继的 WSS 长连接、把远程请求转给本机服务的 HTTP 客户端，以及已正式接入本机看板服务（`Board` / `tatai/web/app.py` / `tatai/web/handlers/remote.py`）的 HTTP 接口族。
 
 ## 1. 模块划分
 
 | 模块 | 职责 | 依赖 |
 |---|---|---|
 | `storage.py` | `<数据目录>/relay/` 目录（0700）与其中 0600 文件的安全读、原子写；错误为 `StorageError` | 标准库 |
+| `settings.py` | `<数据目录>/remote-settings.json`（0600 原子读写、拒绝符号链接）的配置校验与持久化 | 标准库 |
 | `identity_store.py` | `IdentityStore`：身份密钥文件的生成、加载、重置 | `cryptography`（用到时才导入） |
 | `device_store.py` | `PersistentDeviceRegistry`：已配对设备的持久化，实现 `AgentConnector` 需要的 `get/add/remove/count`，另有 `list/rename/touch/flush/clear` | 标准库 |
 | `routes.py` | 白名单数据 `ROUTES` 与判定函数 `check_request()`，两个能力开关的名字与默认值 | 标准库 |
 | `forward.py` | `LocalForwarder`：把 `RemoteRequest` 等事件变成对本机服务的 HTTP 交换 | 标准库（`http.client`） |
 | `link.py` | `RelayLink`（链路线程、拨号、收发、`tick()`、重连）、`RelayEndpoint`（地址规则）、`ReconnectPolicy`、`LinkStatus` | `websockets`（延迟导入） |
 | `service.py` | `RelayConfig`、`RelayService`：组装以上各部分，提供应用层调用 | — |
+| `tatai/web/handlers/remote.py` | `RemoteHandlers`：本机看板的 `/api/remote/*` HTTP 接口与主体权限边界 | 标准库 |
 
 导入 `tatai.remote` 及以上任何模块都不需要 `cryptography` 或 `websockets`；`RelayService.start()` 在依赖缺失时返回 `False`，状态为 `unavailable`，`message` 是中文提示（D5）。规范 19.1 规定的「中继复用的模块闭包」不受影响：新模块没有被 `envelope.py` 的闭包导入。
 
@@ -230,24 +230,60 @@
 
   测试守卫只允许进程读本检出和临时目录；中继子进程需要读它自己的检出，所以测试只给这个子进程的 `TATAI_TEST_ALLOW` 追加了 `TATAI_RELAY_REPO` 指向的目录（只读、显式选择加入）。中继把所有 `TATAI_RELAY_*` 环境变量当作自己的配置并拒绝未知项，所以子进程的环境里去掉了这些变量。未设置时这组测试跳过并给出说明。
 
-## 9. 接入本机服务时要做的事（交给 M3-3）
+## 9. 本机服务接入与 HTTP 接口契约（M3-3 已落地）
 
-1. **启动与关闭**：本机服务启动、读完设置后创建 `RelayService(RelayConfig(...))` 并调用 `start()`（不阻塞，运行期问题只反映在状态里）；关闭时调用 `stop()`（会写入节流中的 `last_seen`）。设置里关闭远程访问时调用 `stop()`，重新打开时用新配置重建再 `start()`。
-2. **内部令牌**：本机服务启动时生成，存在数据目录里 0600 的文件中（与现有 `X-Board-Token` 同类，D8），传给 `connector_token`；服务端只在令牌常数时间比较通过时承认 `X-Tatai-Principal` 与 `X-Tatai-Device-Id`，否则带了这两个头就 403（规范 11.1）。
-3. **设置项**：`remote.enabled`、`remote.relay_url`、`remote.allow_folder_browse`（默认开）、`remote.allow_global_settings`（默认关）、`remote.confirmation_timeout`、电脑显示名。两个能力开关只能由本机主体修改，修改后调用 `set_capabilities()`。
-4. **需要新增的 HTTP 接口**（本机主体；其中配对确认类按规范 11.6 也可以给已配对的远程设备，届时要把路径加进 11.3 的表、`ROUTES` 和测试）：
-   - `GET /api/remote/status` → `status()`（健康面板）；
-   - `POST /api/remote/pairing` → `create_pairing_link()`（前端把链接画成二维码），`DELETE`/`POST …/cancel` → `cancel_pairing()`；`GET /api/remote/pairing` → `current_pairing()`；
-   - `GET /api/remote/pairing/requests` → `pending_pairings()`；`POST …/requests/<attempt_id>/confirm`、`…/reject`；界面必须并排显示设备名与校验码，并提示「只确认与手机上显示的校验码一致的那一个」，不提供「全部允许」（规范 16.9）；
-   - `GET /api/remote/devices`、`POST /api/remote/devices/<id>/rename`、`POST /api/remote/devices/<id>/revoke`；
-   - `POST /api/remote/identity/reset`（二次确认）、`POST /api/remote/reconnect`；
-   - 路径名只是建议。确认请求的实时提示可以用 `listener` 把 `pairing_requested` / `pairing_ended` 推到现有的 `/api/events` 事件流。
-5. **健康面板要读的状态**：`state`、`message`（中文，可直接显示）、`last_error`、`retry_in`、`online_since`、`devices`、`sessions`、`registry_error`、`quota_exceeded_at`、`relay_limits`。`state = offline` 且 `reason = replaced` 时要醒目提示「另一台电脑在用同一身份」；`reason = tls` 时提示证书问题。
-6. **D8 落地后**：本机服务按主体判断「本机还是远程」，然后把 `legacy_forwarding_headers` 关掉（不再发 `Origin`）。
+本节定义供设置页（M4-1）、健康面板（M4-2）、中继浏览器端联调（M3-4）与菜单栏应用对接的本机服务行为与接口契约。
+
+### 9.1 配置文件与生命周期
+
+- **持久化文件**：`paths.DATA_DIR / 'remote-settings.json'`，权限 `0600` 原子读写，拒绝符号链接、非普通文件、非当前用户所有或组/其他可读写的配置（`tatai/remote/settings.py`）：
+  - `enabled`（`bool`，默认 `false`）
+  - `relay_url`（`str`，默认 `""`；启用时或非空时须为合法 `wss://...` 地址）
+  - `allow_folder_browse`（`bool`，默认 `true`，对应 `remote.allow_folder_browse`）
+  - `allow_global_settings`（`bool`，默认 `false`，对应 `remote.allow_global_settings`）
+  - `confirmation_timeout`（`int`，默认 `120`，范围 `15..3600` 秒）
+  - `agent_name`（`str`，默认本机 `platform.node()` 清洗并按 UTF-8 截断至 ≤ 64 字节，为空时回退 `'我的电脑'`；校验范围 1–96 字节 UTF-8 且无控制字符）
+- **`Board` 生命周期**（`tatai/core/board.py`、`tatai/web/app.py`）：
+  - `tatai/web/app.py:serve()` 启动时调用 `board.start_relay()`（非阻塞；默认 `enabled=false` 时不联网、不导入 `cryptography`/`websockets`），退出时 `try...finally` 调用 `board.stop_relay()` 冲刷设备 `last_seen`。
+  - `Board.server_close()` 自动调用 `stop_relay()`，防止测试或异常退出泄漏后台链路线程。
+  - 连接器创建参数：`local_port=self.server_port`（兼容端口 `0` 的测试实例）、`connector_token=self.connector_token`（由 D8 生成）、**`legacy_forwarding_headers=False`**（正式关闭过渡期伪造 `Origin` 头）。
+  - 传入 `listener` 回调：收到 `pairing_requested`、`pairing_ended`、`device_paired`、`device_online`、`device_offline`、`relay_online`、`relay_offline` 时非阻塞推进 `board.event_seq` 并 `notify_all()` 唤醒 `/api/events` SSE 流。
+
+### 9.2 主体权限边界
+
+- 所有 `/api/remote/*` 接口在 `auth.enforce=True` 时均须先通过本机鉴权（未认证回 `401`），且**默认严格限制仅允许本机主体**（`principal.is_local == True`，即本机浏览器 Cookie 或持 `X-Board-Token` 无 `Origin` 的本机工具）；非本机主体一律回 `403`。本机浏览器写操作（`POST` / `PUT`）仍执行同源 `Origin` 校验。
+- **唯一例外（规范 11.6、D6）**：已配对且通过连接器认证的 `remote_device` 可以调用 `GET /api/remote/pairing/requests`、`POST /api/remote/pairing/requests/<attempt_id>/confirm`、`POST /api/remote/pairing/requests/<attempt_id>/reject` 辅助确认新设备配对。这 3 条路径同时在连接器白名单（`tatai/remote/routes.py`）和服务端防线（`tatai/web/auth.py:remote_path_allowed` 与 `RemoteHandlers`）放行；其余全部 `/api/remote/*` 路径（状态、设置、创建/作废二维码、设备列表/改名/撤销、重置身份、立即重连）在两层均对 `remote_device` 返回 `403`。
+- 即使在过渡模式（`auth.enforce=False`），未认证的远程请求（`is_local=False` 且非 `remote_device`）同样无法访问任何 `/api/remote/*` 接口（包括配对确认接口），一律返回 `403`。
+
+### 9.3 本机 HTTP 接口表
+
+配对链接含一次性配对密钥，**绝不写入任何日志**；按规范 16.9 不提供批量「全部确认」接口。
+
+| 方法与路径 | 允许主体 | 请求体 | 成功响应（200） | 常见错误码 |
+|---|---|---|---|---|
+| `GET /api/remote/status` | 仅本机 | — | `{enabled, relay_url, agent_url, crypto_available, websockets_available, state, reason, message, last_error, since, retry_at, retry_in, online_since, connects, failures, relay_limits, agent_id, devices, sessions, pending_pairings, registry_error, quota_exceeded_at, capabilities}` | `401`/`403` |
+| `GET /api/remote/settings` | 仅本机 | — | `{enabled, relay_url, allow_folder_browse, allow_global_settings, confirmation_timeout, agent_name}` | `401`/`403`、`503`（文件不安全/损坏） |
+| `PUT /api/remote/settings` | 仅本机 | JSON（支持部分或全量字段，≤ 8 KiB） | `{ok: true, settings: {...}, status: {...}}`；仅改两项能力开关时热调 `set_capabilities()` 不掉线，改其余四项时平滑停止并按新配置重启 | `400`（字段/地址非法或含未知键）、`403`、`503` |
+| `GET /api/remote/pairing` | 仅本机 | — | `{active: bool, expires_in: int\|null, pairing: {expires_in}\|null}` | `401`/`403` |
+| `POST /api/remote/pairing` | 仅本机 | 空或 `{}` JSON（≤ 1 KiB） | `{ok: true, pairing_url, expires_in}` | `403`、`503`（未启用、缺依赖或尚未连上中继 `state != online`，附中文原因） |
+| `POST /api/remote/pairing/cancel` | 仅本机 | 空或 `{}` JSON（≤ 1 KiB） | `{ok: true}`（作废当前二维码并中止待确认请求） | `403` |
+| `GET /api/remote/pairing/requests` | 本机或已配对 `remote_device` | — | `{requests: [{attempt_id, device_name, device_id, verification_code, expires_in}]}` | `401`/`403` |
+| `POST /api/remote/pairing/requests/<attempt_id>/confirm` | 本机或已配对 `remote_device` | 空或 `{}` JSON（≤ 1 KiB；远程须带 `Content-Type: application/json`） | `{ok: true, attempt_id, confirmed: true}` | `403`、`409`（不存在/已过期/已处理）、`503`（未运行） |
+| `POST /api/remote/pairing/requests/<attempt_id>/reject` | 本机或已配对 `remote_device` | 同上 | `{ok: true, attempt_id, rejected: true}` | `403`、`409`、`503` |
+| `GET /api/remote/devices` | 仅本机 | — | `{devices: [{device_id, name, paired_at, last_seen, online}]}`（服务未运行时亦可读盘返回离线列表） | `401`/`403`、`503`（注册表损坏） |
+| `POST /api/remote/devices/<device_id>/rename` | 仅本机 | `{"name": "..."}`（≤ 1 KiB） | `{ok: true, device_id, name}` | `400`（ID 或名称非法）、`403`、`404`（未知设备）、`503` |
+| `POST /api/remote/devices/<device_id>/revoke` | 仅本机 | 空或 `{}` JSON（≤ 1 KiB） | `{ok: true, device_id, revoked: true}`（立即落盘并以认证的 `revoked` 断开在线会话） | `400`、`403`、`404`、`503` |
+| `POST /api/remote/identity/reset` | 仅本机 | 须显式 `{"confirm": true}`（≤ 1 KiB） | `{ok: true, agent_id}`（生成新密钥、清空旧配对记录，运行中自动以新身份重连） | `400`（未确认）、`403`、`503` |
+| `POST /api/remote/reconnect` | 仅本机 | 空或 `{}` JSON（≤ 1 KiB） | `{ok: true, status: {...}}` | `403`、`503`（未启用或无法启动） |
+
+### 9.4 菜单栏轻量摘要与健康面板要点
+
+- `GET /api/summary` 新增轻量无副作用的 `remote` 字段：`{enabled, state, reason, message, devices, sessions, pending_pairings, online_since}`（直接读内存锁快照，不阻塞事件循环，禁用时不触发依赖导入或磁盘写入）。
+- 健康面板（M4-2）读取 `GET /api/remote/status`：`state`、`message`（中文，可直接展示）、`crypto_available` / `websockets_available`、`last_error`、`retry_in`、`online_since`、`devices`、`sessions`、`pending_pairings`、`registry_error`、`quota_exceeded_at`、`relay_limits`。`state = offline` 且 `reason = replaced` 时醒目提示「另一台电脑在用同一身份」；`reason = tls` 时提示证书问题；`state = unavailable` 时提示缺少可选依赖。
 
 ## 10. 实现中发现的问题（供规范修订时参考）
 
-1. 规范 11.3 表里 `/api/claude-usage-limits` 没有查询参数，但前端 `web/src/legacy/usage.js` 会请求 `/api/claude-usage-limits?refresh=1`（服务端也支持），按规范远程强制刷新会得到 400。本层严格按规范实现，建议在表里给这一行加上 `refresh=1`。
+1. ~~规范 11.3 表里 `/api/claude-usage-limits` 没有查询参数，但前端 `web/src/legacy/usage.js` 会请求 `/api/claude-usage-limits?refresh=1`。~~（已在 M3-3 中同步补入规范 11.3、`routes.py` 与逐行单测。）
 2. 规范 11.3 没有规定路径形状不合法（`//`、`%` 等）时的状态码，本层用 403（等同「不在表中」）。
 3. 规范 11.1 的过渡期规则里「`Host` 设为本机地址」与「不发 `User-Agent`」在关掉过渡期规则之后也应保持（HTTP/1.1 必须有 `Host`；发 `User-Agent` 在现有服务上是不安全的方向），所以开关只控制 `Origin`。
 4. 规范没有规定本机服务提前回应（例如只看 `Content-Length` 就回 413）时剩余请求体如何处理；本层继续接收并立即确认、丢弃，不取消流，以免设备在读到响应之前收到 CANCEL。
