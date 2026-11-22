@@ -6,7 +6,18 @@ from pathlib import Path
 import sys
 import argparse
 
+ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home()/'.codex/session-board-ui')
+
+
+def _spool_observation(payload):
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(1, str(ROOT))
+        from tatai.core.hook_spool import try_spool_event
+        return try_spool_event(DATA_DIR, '/internal/trae-hooks', payload)
+    except Exception:
+        return None
 
 
 def in_workspace(payload,workspace):
@@ -25,6 +36,10 @@ def main():
     parser.add_argument('--workspace',type=Path)
     args=parser.parse_args()
     raw = sys.stdin.buffer.read(2*1024*1024+1)
+    payload = None
+    workspace_ok = False
+    posted = False
+    http_status = None
     try:
         if len(raw)>2*1024*1024:
             raise ValueError('Hook 输入过长')
@@ -33,19 +48,24 @@ def main():
             raise ValueError('Hook 输入无效')
         if not in_workspace(payload,args.workspace):
             return
+        workspace_ok = True
         token=(DATA_DIR/'token').read_text().strip()
         client=http.client.HTTPConnection('127.0.0.1',int(os.environ.get('BOARD_PORT','50544')),timeout=8)
         try:
             client.request('POST','/internal/trae-hooks',body=json.dumps(payload,ensure_ascii=False).encode(),
                            headers={'Content-Type':'application/json','X-Board-Token':token})
             response=client.getresponse()
+            http_status = response.status
             value=json.loads(response.read(2*1024*1024+1))
             if response.status!=200:
                 raise ValueError(value.get('error') or '服务未接收 Hook')
+            posted = True
             output=value.get('output')
         finally:
             client.close()
     except Exception:
+        if workspace_ok and not posted and isinstance(payload, dict) and http_status not in {400, 403}:
+            _spool_observation(payload)
         # Observation is independent of business execution. An offline board
         # never blocks tools or completion in the original TRAE conversation.
         output = None

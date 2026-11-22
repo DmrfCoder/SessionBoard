@@ -15,6 +15,7 @@ import cli_continuations
 import followup_outbox
 
 from tatai.core.approvals.store import ApprovalStore
+from tatai.core.hook_spool import replay_pending_spool
 from tatai.core.permissions import PermissionSettings
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.claude.state import claude_waits
@@ -95,12 +96,21 @@ def board_signature(board):
 
 
 EVENT_INTERVAL = 0.5
+SPOOL_REPLAY_INTERVAL = 2.0
 
 
 def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
     """One shared poller bumps board.event_seq when anything visible changes; streams only wait on it."""
     last = None
+    last_spool = 0.0
     while rounds is None or rounds > 0:
+        now_mono = time.monotonic()
+        if last_spool == 0.0 or (now_mono - last_spool) >= SPOOL_REPLAY_INTERVAL:
+            last_spool = now_mono
+            try:
+                replay_pending_spool(board)
+            except Exception:
+                pass
         try:
             signature = board_signature(board)
         except Exception:
