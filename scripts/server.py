@@ -17,7 +17,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(1, str(Path(__file__).resolve().parents[1]))  # tatai/ sits beside scripts/ in a checkout and in a release
 import shlex
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server
-from app_native_bridge import AppNativeBridge, NativeUnavailable, native_session_idle, relay_health
+from app_native_bridge import relay_health
 from app_questions import QuestionService, QuestionError
 from app_controls import interrupt_app_turn, StaleTurnError
 from confirmation_gate import read_enabled, set_enabled, begin_board_request, make_confirmation_prompt, finish_board_restatement, approve_board_request, cancel_board_request, finish_board_execution, pending_board_request, bind_board_turn, should_block_tool
@@ -30,6 +30,7 @@ import observed_sessions
 import claude_launch
 import folder_picker
 import claude_sessions
+import claude_statusline
 import claude_followups as claude_queue
 import antigravity_launch
 import antigravity_sessions
@@ -42,17 +43,22 @@ from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, UPLOADED_IMAGE_PATH_RE, adopt_draft_images, antigravity_can_read_upload, claude_can_read_upload, draft_images, prune_drafts, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.core.transcript_cache import _transcript_lock
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.events import content_stamp, watch_board_events
 from tatai.core.outbox import _synthetic_followup_id, build_session_outbox
+from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
+from tatai.core.observed import persist_observed
+from tatai.hosts.antigravity.app import _bind_antigravity_app_launch, dispatch_antigravity_sidecar_followup, expire_stale_sidecar_jobs, wake_antigravity_app
+from tatai.hosts.antigravity.turns import launch_antigravity_followup
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup, set_antigravity_transport_mode
-from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
+from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, claude_stop_output, claude_unanswered_output, mark_claude_stopped
+from tatai.hosts.claude.metadata import refresh_claude_metadata
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
-from tatai.hosts.claude.transcript import _read_claude_file_items
-from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, app_unread_ids, cached_codex_suggestions, codex_project_roots, codex_task, relay_connected
-from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items, is_subagent_meta, rollout_time, rollout_title
+from tatai.hosts.claude.turns import launch_claude_followup
+from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, cached_codex_suggestions, codex_project_roots, codex_task, relay_connected
+from tatai.hosts.codex.turns import launch_codex_followup
+from tatai.hosts.codex.watch import refresh_display_metadata, retry_waiting_followups, watch_observed_status, watch_rollouts
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -80,222 +86,10 @@ PAGE = (paths.ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
 VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (paths.ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (paths.ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
 
 
-CLAUDE_STOP_REASON = '已在看板上停止本轮任务'
-
-
-def claude_stop_output(name):
-    """Official hook output that ends the turn (`continue: false`); a pending tool call is also refused."""
-    output = {'continue': False, 'stopReason': CLAUDE_STOP_REASON}
-    if name == 'PreToolUse':
-        output.update(claude_queue.deny_tool_output(CLAUDE_STOP_REASON))
-    elif name == 'PermissionRequest':
-        output.update(claude_queue.permission_output('deny', CLAUDE_STOP_REASON))
-        output['hookSpecificOutput']['decision']['interrupt'] = True
-    return output
-
-
-CLAUDE_UNANSWERED = ('用户在看板上 {minutes} 分钟内没有处理这个{what}，已自动{action}。这是看板在后台终端启动的会话，'
-                     '没有人看着终端，不要再提问或重试这一步：请结束本轮，在最终回复里写明需要用户确认的事项和可选项，'
-                     '用户会在看板上看到并通过追问回答。')
-
-
-def claude_unanswered_output(kind):
-    """A background session's question or approval nobody handled in time: refuse it and let the
-    turn end with the question in the reply, instead of a terminal prompt nobody watches."""
-    minutes = int(claude_queue.HEADLESS_DECISION_TIMEOUT // 60)
-    if kind == 'permission':
-        return claude_queue.permission_output('deny', CLAUDE_UNANSWERED.format(minutes=minutes, what='操作审批', action='拒绝'))
-    return claude_queue.deny_tool_output(CLAUDE_UNANSWERED.format(minutes=minutes, what='问题', action='撤回'))
-
-
-def mark_claude_stopped(task, now=None):
-    """`continue: false` may end the turn without a Stop hook; show the turn as ended."""
-    if task is None:
-        return
-    now = time.time() if now is None else now
-    task.pop('turn_started_at', None)
-    task.update(status='completed', status_pending=False, needs_input=False,
-                updated_at=now, last_activity_at=now, last_event='board_stopped')
-
-
-ANTIGRAVITY_APP_PATH = '/Applications/Antigravity.app'
-ANTIGRAVITY_WAKE_ENABLED = True
-SIDE_CAR_CLAIM_TIMEOUT = 15.0
 SIDECAR_NEW_TIMEOUT = 12.0
-_antigravity_wake_lock = threading.Lock()
-_antigravity_last_wake = 0.0
-
-
-def wake_antigravity_app(now=None):
-    """Best-effort macOS background wake of Antigravity.app, throttled to once per 30s."""
-    global _antigravity_last_wake
-    if not ANTIGRAVITY_WAKE_ENABLED or sys.platform != 'darwin':
-        return False
-    if not os.path.isdir(ANTIGRAVITY_APP_PATH):
-        return False
-    ts = time.time() if now is None else float(now)
-    with _antigravity_wake_lock:
-        if ts - _antigravity_last_wake < 30.0:
-            return False
-        _antigravity_last_wake = ts
-    try:
-        subprocess.Popen(
-            ['/usr/bin/open', '-g', '-a', ANTIGRAVITY_APP_PATH],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return True
-    except OSError:
-        return False
-
-
 def mark_awaiting_confirmation(session_id, restatement=''):
     """Transition a pending board confirmation request from restating to awaiting."""
     return finish_board_restatement(session_id, summary=restatement if isinstance(restatement, str) else '')
-
-
-def _bind_antigravity_app_launch(board, launch_id, conv_id):
-    """Bind a Sidecar new-conversation launch to its native Antigravity UUID."""
-    if not launch_id or not isinstance(conv_id, str) or not UUID_TEXT.fullmatch(conv_id.lower()):
-        return None
-    conv_id = conv_id.lower()
-    with board.lock:
-        info = antigravity_launches(board).get(launch_id)
-        if not isinstance(info, dict):
-            return None
-        root = info.get('cwd')
-        title = info.get('title') or 'Antigravity 任务'
-        prompt = info.get('prompt') or ''
-        launch_req_id = info.get('launch_req_id')
-    sid = session_hosts.register('antigravity', conv_id, root)
-    now = time.time()
-    with board.lock:
-        info = antigravity_launches(board).get(launch_id)
-        if isinstance(info, dict):
-            info['session_id'] = sid
-        existing = board.sessions.get(sid) or {}
-        effective_cwd = root or existing.get('cwd')
-        existing_title = existing.get('title')
-        board.sessions[sid] = {
-            **existing,
-            'session_id': sid,
-            'provider': 'antigravity',
-            'native_session_id': conv_id,
-            'title': existing_title if existing_title and existing_title != 'Antigravity 任务' else title,
-            'cwd': effective_cwd,
-            'project_name': Path(effective_cwd).name if effective_cwd else '本地任务',
-            'created_at': existing.get('created_at') or now,
-            'updated_at': now,
-            'last_activity_at': now,
-            'prompt_at': existing.get('prompt_at') or now,
-            'turn_started_at': existing.get('turn_started_at') or now,
-            'launch_id': launch_id,
-            'status': existing.get('status') if existing.get('status') in {'running', 'completed'} and existing.get('last_event') == 'Stop' else 'running',
-            'status_pending': False,
-            'created_by_board': True,
-            'observed_by_board': True,
-        }
-        if sid not in board.followups:
-            board.followups[sid] = {
-                'provider': 'antigravity',
-                'transport': 'app_sidecar',
-                'status': 'running',
-                'error': None,
-                'approval': None,
-                'updated_at': now,
-                'submitted_at': now,
-                'client_request_id': launch_req_id,
-                'original_prompt': prompt,
-            }
-    persist_observed(board)
-    return sid
-
-
-def dispatch_antigravity_sidecar_followup(board, session_id, spec):
-    """Dispatch a prepared Antigravity follow-up spec to the Desktop App via Sidecar agentapi."""
-    sidecar = antigravity_sidecar(board)
-    connected = sidecar.is_connected()
-    job_id = 'sc_' + secrets.token_hex(8)
-    now = time.time()
-    request_id = spec['request_id']
-    stage = spec.get('stage')
-    clean_prompt = spec.get('clean_prompt') or editable_prompt(spec.get('raw_prompt') or spec['prompt']) or ''
-    saved_images = [str(p) for p in (spec.get('image_paths') or [])]
-    status = 'starting' if connected else 'waiting_relay'
-    notice = None if connected else '正在连接 Antigravity 桌面端桥接…'
-    with board.lock:
-        task = board.sessions.get(session_id)
-        if not task:
-            raise RuntimeError('任务未被看板收录')
-        native_id = task.get('native_session_id') or session_id
-        _set_followup_state(board, session_id, {
-            'provider': 'antigravity',
-            'transport': 'app_sidecar',
-            'sidecar_job_id': job_id,
-            'status': status,
-            'notice': notice,
-            'error': None,
-            'approval': None,
-            'updated_at': now,
-            'submitted_at': now,
-            'client_request_id': request_id,
-            'confirmation_stage': stage,
-            'confirmation_pending': False,
-            'original_prompt': clean_prompt,
-            'model': None,
-            'effort': None,
-            'image_paths': saved_images,
-        })
-    followup_outbox.sync_from_followup(session_id, request_id, status=status)
-    job = sidecar.enqueue(
-        'send_message',
-        job_id=job_id,
-        session_id=session_id,
-        native_session_id=native_id,
-        prompt=spec['prompt'],
-        request_id=request_id,
-        now=now,
-    )
-    if not connected:
-        wake_antigravity_app()
-    return job
-
-
-def expire_stale_sidecar_jobs(board, now=None):
-    """Fail unclaimed send_message Sidecar jobs older than SIDE_CAR_CLAIM_TIMEOUT."""
-    sidecar = antigravity_sidecar(board)
-    expired = sidecar.expire_unclaimed_send_jobs(SIDE_CAR_CLAIM_TIMEOUT, now=now)
-    failed = 0
-    for job in expired:
-        sid = job.get('session_id')
-        job_id = job.get('job_id')
-        if not sid:
-            continue
-        with board.lock:
-            state = board.followups.get(sid)
-            if not state or state.get('sidecar_job_id') != job_id or state.get('status') not in {'starting', 'waiting_relay'}:
-                continue
-        board.update_followup(
-            sid,
-            status='failed',
-            error='Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」后点击重试。',
-        )
-        failed += 1
-    return failed
-
-
-def pending_cli_followups(board):
-    pending = getattr(board, 'pending_cli_followups', None)
-    if pending is None:
-        pending = board.pending_cli_followups = {}
-    return pending
-
-
-def _is_cli_runner(obj):
-    if obj is None:
-        return False
-    cls = cli_turn_runner.CliTurnRunner
-    return isinstance(obj, cls) if isinstance(cls, type) else callable(getattr(obj, 'interrupt', None))
 
 
 def _is_app_bridge(obj):
@@ -358,15 +152,6 @@ def resolve_board_session(board, provider, sid, native_id=None, root_hint=None, 
     return sid, False
 
 
-def _set_followup_state(board, session_id, new_state):
-    existing = board.followups.get(session_id)
-    if isinstance(existing, dict):
-        existing.clear()
-        existing.update(new_state)
-    else:
-        board.followups[session_id] = new_state
-
-
 def sticky_model_effort(provider, task, model, effort):
     """Each `claude -p` / `agy -p` turn is a fresh process that forgets the previous
     turn's --model/--effort, so "沿用当前" re-sends the session's last known values."""
@@ -407,378 +192,19 @@ def launch_cli_followup_spec(board, session_id, spec):
         model, effort = sticky_model_effort(provider, task, model, effort)
 
     if provider == 'codex':
-        root_path = _find_codex_rollout(board, session_id)
-        with _transcript_lock(board):
-            root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
-        current_app_count = len(root_items)
-        cont = cli_continuations.get(session_id)
-        effective_prompt = prompt
-        if cont and cont.get('active_cli_id'):
-            if current_app_count > cont.get('synced_app_count', 0):
-                target_thread_id = session_id
-                fork_base_count = current_app_count
-                unsynced = cli_continuations.consume_unsynced_for_app(session_id)
-                if unsynced:
-                    effective_prompt = cli_continuations.wrap_with_handoff(unsynced['system_message'], effective_prompt)
-            else:
-                target_thread_id = cont['active_cli_id']
-                child_path = _find_codex_rollout(board, target_thread_id)
-                with _transcript_lock(board):
-                    fork_base_count = len(_read_codex_file_items(board, f'codex:{target_thread_id}', child_path)) if child_path else 0
-        else:
-            target_thread_id = session_id
-            fork_base_count = current_app_count
-
-        def _on_codex_fork(forked_id):
-            cli_continuations.bind_child(
-                session_id,
-                'codex',
-                forked_id,
-                fork_msg_count=fork_base_count,
-                app_anchor_count=current_app_count,
-                mode='fork',
-                cwd=cwd,
-            )
-
-        def _on_codex_complete(active_bridge):
-            if active_bridge.read_only:
-                return
-            if active_bridge.task_id != session_id:
-                cli_continuations.record_completed_cli_turn(
-                    session_id,
-                    'codex',
-                    prompt=clean_prompt,
-                    summary=active_bridge.latest_agent_text,
-                    cli_id=active_bridge.task_id,
-                )
-            else:
-                latest_path = _find_codex_rollout(board, session_id)
-                with _transcript_lock(board):
-                    new_count = len(_read_codex_file_items(board, f'codex:{session_id}:root', latest_path)) if latest_path else current_app_count
-                cli_continuations.advance_synced_app_count(session_id, 'codex', new_count)
-
-        bridge = AppServerBridge(
-            target_thread_id,
-            effective_prompt,
-            board.update_followup,
-            paths.DATA_DIR / 'companion.log',
-            model=model,
-            effort=effort,
-            root_session_id=session_id,
-            read_only=read_only,
-            cwd=cwd,
-            on_fork=_on_codex_fork,
-            on_complete=_on_codex_complete,
-            clean_prompt=clean_prompt,
-        )
-        now = time.time()
-        with board.lock:
-            cur_task = board.sessions.get(session_id)
-            if cur_task:
-                cur_task.update(status='running', status_pending=False, prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
-                if model:
-                    cur_task['model'] = model
-                if effort:
-                    cur_task['effort'] = effort
-            _set_followup_state(board, session_id, {
-                'provider': 'codex',
-                'status': 'starting',
-                'error': None,
-                'approval': None,
-                'updated_at': now,
-                'submitted_at': now,
-                'client_request_id': request_id,
-                'confirmation_stage': stage,
-                'confirmation_pending': False,
-                'original_prompt': clean_prompt,
-                'model': model,
-                'effort': effort,
-                'image_paths': [str(p) for p in image_paths],
-                'bridge': bridge,
-            })
-        followup_outbox.sync_from_followup(session_id, request_id, status='starting')
-        bridge.start()
-        return bridge
+        return launch_codex_followup(
+            board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
+            prompt=prompt, read_only=read_only, request_id=request_id, stage=stage)
 
     if provider == 'claude':
-        with board.lock:
-            hints = dict(getattr(board, 'claude_transcripts', {}))
-        root_path = claude_sessions.find_transcript(native, hints.get(session_id)) if native else None
-        with _transcript_lock(board):
-            root_items = _read_claude_file_items(board, f'claude:{session_id}:root', root_path) if root_path else []
-        current_app_count = len(root_items)
-        cont = cli_continuations.get(session_id)
-        effective_prompt = prompt
-        if task.get('created_by_board') and not task.get('desktop_local_id') and not (cont and cont.get('active_cli_id')):
-            mode = 'resume' if (root_path and root_path.is_file()) else 'new'
-            source_native_id = None
-            target_native_id = native
-            is_app_continuation = False
-        elif cont and cont.get('active_cli_id') and current_app_count <= cont.get('synced_app_count', 0):
-            mode = 'resume'
-            source_native_id = None
-            target_native_id = cont['active_cli_id']
-            is_app_continuation = True
-        else:
-            new_cli_id = str(uuid.uuid4())
-            if cont:
-                unsynced = cli_continuations.consume_unsynced_for_app(session_id)
-                if unsynced:
-                    effective_prompt = cli_continuations.wrap_with_handoff(unsynced['system_message'], effective_prompt)
-            if root_path is not None and root_path.is_file():
-                mode = 'fork'
-                source_native_id = native
-                target_native_id = new_cli_id
-                cli_continuations.bind_child(
-                    session_id,
-                    'claude',
-                    new_cli_id,
-                    fork_msg_count=current_app_count,
-                    app_anchor_count=current_app_count,
-                    mode='fork',
-                    cwd=cwd,
-                )
-            else:
-                mode = 'new'
-                source_native_id = None
-                target_native_id = new_cli_id
-                cli_continuations.bind_child(
-                    session_id,
-                    'claude',
-                    new_cli_id,
-                    fork_msg_count=0,
-                    app_anchor_count=current_app_count,
-                    mode='new',
-                    cwd=cwd,
-                )
-            is_app_continuation = True
-
-        cmd = cli_turn_runner.build_claude_command(
-            cwd,
-            effective_prompt,
-            mode=mode,
-            target_native_id=target_native_id,
-            source_native_id=source_native_id,
-            model=model,
-            effort=effort,
-            read_only=read_only,
-            readable=image_paths,
-            upload_dirs=[paths.UPLOADS_DIR / session_id],
-            usage_path=paths.CLAUDE_USAGE_PATH,
-        )
-        turn_id = f'claude-cli-{request_id[:16]}'
-        if read_only:
-            bind_board_turn(session_id, turn_id)
-
-        def _on_claude_complete(active_runner):
-            if not is_app_continuation or active_runner.read_only:
-                return
-            summary = active_runner.latest_text
-            if not summary and active_runner.native_session_id:
-                cp = claude_sessions.find_transcript(active_runner.native_session_id)
-                if cp:
-                    citems, _ = claude_sessions.read_messages(cp, 0)
-                    for m in reversed(citems):
-                        if m.get('role') == 'assistant' and m.get('text'):
-                            summary = m['text']
-                            break
-            cli_continuations.record_completed_cli_turn(
-                session_id,
-                'claude',
-                prompt=clean_prompt,
-                summary=summary,
-                cli_id=active_runner.native_session_id,
-            )
-
-        runner = cli_turn_runner.CliTurnRunner(
-            'claude',
-            root_session_id=session_id,
-            cwd=cwd,
-            command=cmd,
-            env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
-            target_native_id=target_native_id,
-            clean_prompt=clean_prompt,
-            read_only=read_only,
-            turn_id=turn_id,
-            data_dir=paths.DATA_DIR,
-            on_change=board.update_followup,
-            on_complete=_on_claude_complete,
-        )
-        now = time.time()
-        with board.lock:
-            cur_task = board.sessions.get(session_id)
-            if cur_task:
-                cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
-                                prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
-                if model:
-                    cur_task['model'] = model
-                if effort:
-                    cur_task['effort'] = effort
-            _set_followup_state(board, session_id, {
-                'provider': 'claude',
-                'status': 'running',
-                'error': None,
-                'approval': None,
-                'updated_at': now,
-                'submitted_at': now,
-                'client_request_id': request_id,
-                'confirmation_stage': stage,
-                'confirmation_pending': False,
-                'original_prompt': clean_prompt,
-                'model': model,
-                'effort': effort,
-                'image_paths': [str(p) for p in image_paths],
-                'bridge': runner,
-            })
-        followup_outbox.sync_from_followup(session_id, request_id, status='running')
-        runner.start()
-        return runner
+        return launch_claude_followup(
+            board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
+            native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task)
 
     if provider == 'antigravity':
-        with board.lock:
-            hints = dict(getattr(board, 'antigravity_transcripts', {}))
-        root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
-        is_cli_root = bool(task.get('created_by_board') or (root_path and 'antigravity-cli' in root_path.parts))
-        cont = cli_continuations.get(session_id)
-        extra_dirs = [paths.UPLOADS_DIR / session_id] if image_paths or (paths.UPLOADS_DIR / session_id).is_dir() else []
-        if is_cli_root and not (cont and cont.get('active_cli_id')):
-            mode = 'resume'
-            target_native_id = native
-            effective_prompt = prompt
-            is_app_continuation = False
-            app_anchor = 0
-        else:
-            is_app_continuation = True
-            with _transcript_lock(board):
-                root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
-            current_app_count = len(root_items)
-            app_anchor = current_app_count
-            root_rendered = antigravity_sessions.with_phases(
-                [{'role': x['role'], 'text': x['text'], 'tool_only': x.get('tool_only', False)} for x in root_items],
-                False,
-            )
-            if cont and cont.get('active_cli_id'):
-                mode = 'resume'
-                target_native_id = cont['active_cli_id']
-                if current_app_count > cont.get('synced_app_count', 0):
-                    delta_text = cli_continuations.build_app_delta_handoff(root_rendered[cont.get('synced_app_count', 0):])
-                    effective_prompt = cli_continuations.wrap_with_handoff(delta_text, prompt)
-                    child_sid = session_hosts.canonical('antigravity', target_native_id)
-                    child_path = antigravity_sessions.find_transcript(target_native_id, hints.get(child_sid))
-                    with _transcript_lock(board):
-                        child_count = len(_read_antigravity_file_items(board, f'agy:{target_native_id}', child_path)) if child_path else 0
-                    cli_continuations.record_delta_segment(
-                        session_id,
-                        'antigravity',
-                        target_native_id,
-                        current_child_msg_count=child_count,
-                        new_app_count=current_app_count,
-                    )
-                else:
-                    effective_prompt = prompt
-            else:
-                mode = 'handoff'
-                target_native_id = None
-                handoff_text, handoff_file = cli_continuations.build_antigravity_handoff(
-                    session_id,
-                    cwd=cwd,
-                    root_transcript_path=root_path,
-                    root_messages=root_rendered,
-                    data_dir=paths.DATA_DIR,
-                )
-                effective_prompt = cli_continuations.wrap_with_handoff(handoff_text, prompt)
-                extra_dirs.append(handoff_file.parent)
-
-        cmd = cli_turn_runner.build_antigravity_command(
-            cwd,
-            effective_prompt,
-            mode=mode,
-            target_native_id=target_native_id,
-            model=model,
-            effort=effort,
-            extra_dirs=extra_dirs,
-            data_dir=paths.DATA_DIR,
-        )
-        turn_id = f'agy-cli-{request_id[:16]}'
-        if read_only:
-            bind_board_turn(session_id, turn_id)
-
-        def _on_agy_session(child_native_id, _runner):
-            if is_app_continuation and child_native_id and child_native_id != native:
-                cli_continuations.bind_child(
-                    session_id,
-                    'antigravity',
-                    child_native_id,
-                    fork_msg_count=0,
-                    app_anchor_count=app_anchor,
-                    mode='handoff',
-                    cwd=cwd,
-                )
-
-        def _on_agy_complete(active_runner):
-            if not is_app_continuation or active_runner.read_only:
-                return
-            summary = active_runner.latest_text
-            if not summary and active_runner.native_session_id:
-                cp = antigravity_sessions.find_transcript(active_runner.native_session_id)
-                if cp:
-                    citems, _ = antigravity_sessions.read_messages(cp, 0)
-                    for m in reversed(citems):
-                        if m.get('role') == 'assistant' and not m.get('tool_only') and m.get('text'):
-                            summary = m['text']
-                            break
-            cli_continuations.record_completed_cli_turn(
-                session_id,
-                'antigravity',
-                prompt=clean_prompt,
-                summary=summary,
-                cli_id=active_runner.native_session_id,
-            )
-
-        runner = cli_turn_runner.CliTurnRunner(
-            'antigravity',
-            root_session_id=session_id,
-            cwd=cwd,
-            command=cmd,
-            env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
-            target_native_id=target_native_id,
-            clean_prompt=clean_prompt,
-            read_only=read_only,
-            turn_id=turn_id,
-            data_dir=paths.DATA_DIR,
-            on_change=board.update_followup,
-            on_session_id=_on_agy_session,
-            on_complete=_on_agy_complete,
-        )
-        now = time.time()
-        with board.lock:
-            cur_task = board.sessions.get(session_id)
-            if cur_task:
-                cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
-                                prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
-                if model:
-                    cur_task['model'] = model
-                if effort:
-                    cur_task['effort'] = effort
-            _set_followup_state(board, session_id, {
-                'provider': 'antigravity',
-                'status': 'running',
-                'error': None,
-                'approval': None,
-                'updated_at': now,
-                'submitted_at': now,
-                'client_request_id': request_id,
-                'confirmation_stage': stage,
-                'confirmation_pending': False,
-                'original_prompt': clean_prompt,
-                'model': model,
-                'effort': effort,
-                'image_paths': [str(p) for p in image_paths],
-                'bridge': runner,
-            })
-        followup_outbox.sync_from_followup(session_id, request_id, status='running')
-        runner.start()
-        return runner
+        return launch_antigravity_followup(
+            board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
+            native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task)
 
     raise ValueError(f'unsupported CLI continuation provider: {provider}')
 
@@ -1138,193 +564,6 @@ def board_archived(task, archived_at):
     return task.get('status') == 'running' or task.get('last_activity_at', task.get('updated_at', 0)) <= archived_at
 
 
-def watch_rollouts(board):
-    """Observe new turns in already-open App tasks whose hooks predate install."""
-    offsets = {}
-    active_turns = {}
-    stats_by_session = {}
-    while True:
-        try:
-            for (root, _, names) in os.walk(paths.SESSIONS_DIR):
-                for name in names:
-                    match = SESSION_ID_RE.search(name)
-                    if not match:
-                        continue
-                    path = Path(root) / name
-                    try:
-                        stat = path.stat()
-                        offset = offsets.get(path, 0)
-                        if stat.st_mtime < board.observed_since or stat.st_size == offset:
-                            continue
-                        if stat.st_size < offset:
-                            offset = 0
-                        with path.open('rb') as stream:
-                            stream.seek(offset)
-                            data = stream.read()
-                        last_newline = data.rfind(b'\n')
-                        if last_newline < 0:
-                            continue
-                        lines = data[:last_newline + 1].splitlines()
-                        offsets[path] = offset + last_newline + 1
-                    except OSError:
-                        continue
-                    session_id = match.group(1)
-                    root_for_codex = cli_continuations.root_for_child(session_id, 'codex')
-                    stats = stats_by_session.setdefault(session_id, {})
-                    latest_activity = None
-                    with board.lock:
-                        board.rollout_paths[session_id] = path
-                        if root_for_codex:
-                            board.sessions.pop(session_id, None)
-                    for raw in lines:
-                        try:
-                            record = json.loads(raw)
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        when = rollout_time(record.get('timestamp'))
-                        if when is None:
-                            continue
-                        payload = record.get('payload') or {}
-                        if not isinstance(payload, dict):
-                            continue
-                        kind = record.get('type')
-                        if kind == 'session_meta':
-                            if is_subagent_meta(payload):
-                                with board.lock:
-                                    board.excluded_sessions.add(session_id)
-                                    board.sessions.pop(session_id, None)
-                                    board.followups.pop(session_id, None)
-                                continue
-                            if isinstance(payload.get('cwd'), str):
-                                stats['cwd'] = payload['cwd']
-                        if session_id in board.excluded_sessions:
-                            continue
-                        if kind == 'turn_context':
-                            for key in ('model', 'effort'):
-                                if isinstance(payload.get(key), str):
-                                    stats[key] = payload[key]
-                        elif kind == 'event_msg':
-                            event = payload.get('type')
-                            if event == 'task_started':
-                                stats['turn_baseline_tokens'] = stats.get('total_tokens', 0)
-                                stats['turn_started_at'] = when
-                            elif event == 'token_count':
-                                usage = (payload.get('info') or {}).get('total_token_usage') or {}
-                                total = usage.get('total_tokens')
-                                if isinstance(total, int) and total >= 0:
-                                    stats['total_tokens'] = total
-                                    if 'turn_baseline_tokens' in stats:
-                                        stats['current_turn_tokens'] = max(0, total - stats['turn_baseline_tokens'])
-                            elif event in {'task_complete', 'turn_aborted'}:
-                                duration = payload.get('duration_ms')
-                                if not isinstance(duration, (int, float)) and 'turn_started_at' in stats:
-                                    duration = max(0, round((when - stats['turn_started_at']) * 1000))
-                                if isinstance(duration, (int, float)) and duration >= 0:
-                                    stats['last_turn_duration_ms'] = round(duration)
-                                stats['last_turn_tokens'] = stats.get('current_turn_tokens')
-                                stats.pop('turn_baseline_tokens', None)
-                                stats.pop('turn_started_at', None)
-                                stats.pop('current_turn_tokens', None)
-                        if when < board.observed_since:
-                            continue
-                        latest_activity = max(latest_activity or 0, when)
-                        if root_for_codex:
-                            continue
-                        if kind == 'event_msg':
-                            event = payload.get('type')
-                            turn_id = payload.get('turn_id')
-                            if event == 'task_started':
-                                active_turns[session_id] = turn_id
-                            if event in {'task_started', 'task_complete', 'turn_aborted'}:
-                                board.record_rollout_event(session_id, event, when, turn_id)
-                        elif kind == 'response_item' and payload.get('type') == 'message' and (payload.get('role') == 'user'):
-                            if session_id in active_turns:
-                                board.record_rollout_event(session_id, 'user_message', when, active_turns[session_id], rollout_title(payload))
-                    with board.lock:
-                        target_sid = root_for_codex or session_id
-                        task = board.sessions.get(target_sid)
-                        if task:
-                            for key in ('cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens', 'last_turn_duration_ms'):
-                                if key in stats and (key != 'cwd' or not task.get('cwd')):
-                                    task[key] = stats[key]
-                            if latest_activity is not None:
-                                task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
-            persist_observed(board)
-        except Exception as exc:
-            with (paths.DATA_DIR / 'watcher.log').open('a') as output:
-                output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
-        time.sleep(2)
-
-def persist_observed(board):
-    save = getattr(board, 'save_observed_sessions', None)
-    if save is not None:
-        try:
-            save()
-        except (OSError, ValueError, TypeError) as exc:
-            print('SessionBoard metadata save failed: ' + str(exc)[:200], file=__import__('sys').stderr)
-
-
-def reconcile_observed_status(board):
-    """A restored running record remains running until its original host is read."""
-    with board.lock:
-        pending = [(sid, row.get('turn_id'), row.get('updated_at')) for sid, row in board.sessions.items()
-            if row.get('status') == 'running' and row.get('status_pending') and codex_task(row)]
-    for sid, turn, updated in pending:
-        try:
-            native_session_idle(sid)
-        except NativeUnavailable:
-            continue
-        with board.lock:
-            current = board.sessions.get(sid)
-            if (not current or not current.get('status_pending') or current.get('status') != 'running'
-                    or current.get('turn_id') != turn or current.get('updated_at') != updated):
-                continue
-            current.update(status='completed', status_pending=False, last_event='host_idle_verified', updated_at=time.time())
-    persist_observed(board)
-
-
-def watch_observed_status(board):
-    while True:
-        try:
-            reconcile_observed_status(board)
-        except Exception as exc:
-            print('SessionBoard status verification unavailable: ' + str(exc)[:200], file=__import__('sys').stderr)
-        time.sleep(10)
-
-
-def retry_waiting_followups(board):
-    """Retry only proven-unsent board requests against their original idle host."""
-    with board.lock:
-        pending = [(sid, state, state.get('bridge')) for sid, state in board.followups.items()
-            if state.get('status') in {'waiting_relay', 'waiting_session'}
-            and state.get('not_sent') is True and isinstance(state.get('bridge'), AppNativeBridge)]
-    if not pending:
-        return
-    health = relay_health()
-    if health.get('status') != 'ready' or health.get('app_connected') is not True:
-        return
-    for sid, state, bridge in pending:
-        if not bridge.request_id or bridge.request_id != state.get('client_request_id'):
-            continue
-        try:
-            native_session_idle(sid)
-        except NativeUnavailable:
-            continue
-        with board.lock:
-            current = board.followups.get(sid)
-            if (current is not state or current.get('status') not in {'waiting_relay', 'waiting_session'}
-                    or current.get('not_sent') is not True):
-                continue
-            current.update(status='starting', not_sent=False, error=None, updated_at=time.time())
-            retry_req_id = current.get('client_request_id')
-        if retry_req_id:
-            followup_outbox.sync_from_followup(sid, retry_req_id, status='starting')
-        try:
-            bridge.start()
-        except Exception as exc:
-            board.update_followup(sid, status='waiting_relay', not_sent=True, error=str(exc)[:500])
-
-
 def dispatch_ready_cli_followups(board):
     """Auto-start any follow-up queued while its Desktop App session was mid-turn."""
     ready = []
@@ -1360,97 +599,6 @@ def watch_waiting_followups(board):
             with (paths.DATA_DIR / 'companion.log').open('a') as output:
                 output.write(f'{time.time():.0f} retry: {type(exc).__name__}: {exc}\n')
         time.sleep(1.5)
-
-
-def refresh_display_metadata(board):
-    """Use Codex's saved task names and local project labels for the sidebar."""
-    while True:
-        try:
-            with board.lock:
-                session_ids = [sid for (sid, task) in board.sessions.items() if codex_task(task)]
-            if session_ids:
-                try:
-                    state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    state = {}
-                projects = state.get('local-projects') or {}
-                assignments = state.get('thread-project-assignments') or {}
-                unread_ids = app_unread_ids(state)
-                results = query_app_server([('thread/read', {'threadId': sid, 'includeTurns': False}) for sid in session_ids])
-                with board.lock:
-                    for (session_id, result) in zip(session_ids, results):
-                        task = board.sessions.get(session_id)
-                        if not task:
-                            continue
-                        if unread_ids is not None:
-                            keep_fork_unread = (
-                                task.get('app_unread')
-                                and task.get('last_event') == 'browser_followup'
-                                and task.get('last_activity_at', 0) > board.read_markers.get(session_id, 0)
-                            )
-                            task['app_unread'] = True if keep_fork_unread else (session_id in unread_ids)
-                        thread = result.get('thread') or {}
-                        name = thread.get('name')
-                        if isinstance(name, str) and name.strip():
-                            task['title'] = name.strip()
-                        cwd = thread.get('cwd') or task.get('cwd')
-                        if isinstance(cwd, str):
-                            task['cwd'] = cwd
-                        assignment = assignments.get(session_id) or {}
-                        project = projects.get(assignment.get('projectId')) or {}
-                        if not project and cwd:
-                            project = next((p for p in projects.values() if cwd in p.get('rootPaths', [])), {})
-                        project_name = project.get('name') if isinstance(project, dict) else None
-                        task['project_name'] = project_name or (Path(cwd).name if cwd else '本地任务')
-                        updated_at = thread.get('updatedAt')
-                        if isinstance(updated_at, (int, float)):
-                            task['last_activity_at'] = max(task.get('last_activity_at', 0), updated_at)
-            cutoff = time.time() - 180
-            with board.lock:
-                transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
-            for session_id in transient_ids:
-                if next(paths.SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
-                    continue
-                with board.lock:
-                    task = board.sessions.get(session_id)
-                    if task and (not task.get('observed_by_board')) and (not task.get('created_by_board')) and (task.get('created_at', 0) < cutoff) and (session_id not in board.rollout_paths):
-                        board.sessions.pop(session_id, None)
-                        board.followups.pop(session_id, None)
-            persist_observed(board)
-        except Exception as exc:
-            with (paths.DATA_DIR / 'metadata.log').open('a') as output:
-                output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
-        time.sleep(20)
-
-
-def apply_claude_metadata(board, metadata):
-    """Desktop App titles and local ids for observed Claude sessions (best effort)."""
-    changed = False
-    with board.lock:
-        for task in board.sessions.values():
-            if task.get('provider') != 'claude':
-                continue
-            item = metadata.get(task.get('native_session_id')) or {}
-            for key in ('title', 'desktop_local_id'):
-                if item.get(key) and task.get(key) != item[key]:
-                    task[key] = item[key]
-                    changed = True
-    if changed:
-        persist_observed(board)
-    return changed
-
-
-def refresh_claude_metadata(board):
-    while True:
-        try:
-            with board.lock:
-                wanted = any(task.get('provider') == 'claude' for task in board.sessions.values())
-            if wanted:
-                apply_claude_metadata(board, claude_sessions.desktop_metadata())
-        except Exception as exc:
-            with (paths.DATA_DIR / 'metadata.log').open('a') as output:
-                output.write(f'{time.time():.0f} claude: {type(exc).__name__}: {exc}\n')
-        time.sleep(20)
 
 
 def sync_antigravity_sessions(board, gemini_home=None):
@@ -1801,8 +949,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_bytes(200, icon, 'image/png', cache='private, max-age=86400')
         elif path == '/api/claude-usage-limits':
-            usage = claude_sessions.latest_plan_usage(paths.CLAUDE_USAGE_PATH)
-            self.send_json(200, usage or {'windows': [], 'sampledAt': None})
+            force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+            if force:
+                snapshot = claude_statusline.sample_now(paths.DATA_DIR, force=True)
+            else:
+                snapshot = claude_statusline.probe_snapshot(paths.CLAUDE_USAGE_PATH)
+                sampled_at = snapshot.get('sampledAt')
+                windows = snapshot.get('windows') or []
+                has_resets = any(isinstance(w, dict) and isinstance(w.get('resetsAt'), (int, float)) for w in windows)
+                if (not windows or not isinstance(sampled_at, (int, float))
+                        or time.time() - sampled_at > claude_statusline.AUTO_PROBE_INTERVAL
+                        or not has_resets):
+                    if claude_statusline.trigger_background_sample(paths.DATA_DIR):
+                        snapshot = dict(snapshot, sampling=True)
+            self.send_json(200, snapshot)
         elif path == '/api/antigravity-transport':
             self.send_json(200, {'mode': get_antigravity_transport_mode(),
                                  'antigravity': antigravity_status(self.server)})
@@ -3863,6 +3023,12 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+            if (not event.get('subagent') and not is_child and not event.get('cli_runner')
+                    and event['hook_event_name'] == 'Stop'):
+                try:
+                    claude_statusline.trigger_background_sample(paths.DATA_DIR, min_age=30)
+                except Exception:
+                    pass
             self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
         except PermissionError:
             self.send_error(403)

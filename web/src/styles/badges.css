@@ -4,6 +4,7 @@
 .cli-badge{background:#e8f1fa;color:#18558a;border:1px solid #c9def3}
 .app-badge{background:#eef3f7;color:#44596d;border:1px solid #d5e0ea}
 .quota-window.alert{color:#9a5b13;font-weight:700}
+.quotas .quota-window.alert strong,.quota-window.alert strong{color:#b3453b}
 .standby-release{border:1px solid #bcd5ec;background:#f0f7fe;color:#18558a;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:650;cursor:pointer}
 .standby-release:hover:not(:disabled){background:#e1effc}
 .standby-release:disabled{opacity:.55;cursor:not-allowed}

@@ -1,0 +1,151 @@
+"""Board follow-up turns on Claude sessions: one `claude -p` process per turn that resumes or forks
+the session, records the fork as a CLI continuation and hands its summary back to the App session."""
+import time
+import uuid
+
+import claude_sessions
+import cli_continuations
+import cli_turn_runner
+from confirmation_gate import bind_board_turn
+import followup_outbox
+
+from tatai import paths
+from tatai.core.followup_state import _set_followup_state
+from tatai.core.transcript_cache import _transcript_lock
+from tatai.hosts.claude.transcript import _read_claude_file_items
+
+
+def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task):
+    """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
+    with board.lock:
+        hints = dict(getattr(board, 'claude_transcripts', {}))
+    root_path = claude_sessions.find_transcript(native, hints.get(session_id)) if native else None
+    with _transcript_lock(board):
+        root_items = _read_claude_file_items(board, f'claude:{session_id}:root', root_path) if root_path else []
+    current_app_count = len(root_items)
+    cont = cli_continuations.get(session_id)
+    effective_prompt = prompt
+    if task.get('created_by_board') and not task.get('desktop_local_id') and not (cont and cont.get('active_cli_id')):
+        mode = 'resume' if (root_path and root_path.is_file()) else 'new'
+        source_native_id = None
+        target_native_id = native
+        is_app_continuation = False
+    elif cont and cont.get('active_cli_id') and current_app_count <= cont.get('synced_app_count', 0):
+        mode = 'resume'
+        source_native_id = None
+        target_native_id = cont['active_cli_id']
+        is_app_continuation = True
+    else:
+        new_cli_id = str(uuid.uuid4())
+        if cont:
+            unsynced = cli_continuations.consume_unsynced_for_app(session_id)
+            if unsynced:
+                effective_prompt = cli_continuations.wrap_with_handoff(unsynced['system_message'], effective_prompt)
+        if root_path is not None and root_path.is_file():
+            mode = 'fork'
+            source_native_id = native
+            target_native_id = new_cli_id
+            cli_continuations.bind_child(
+                session_id,
+                'claude',
+                new_cli_id,
+                fork_msg_count=current_app_count,
+                app_anchor_count=current_app_count,
+                mode='fork',
+                cwd=cwd,
+            )
+        else:
+            mode = 'new'
+            source_native_id = None
+            target_native_id = new_cli_id
+            cli_continuations.bind_child(
+                session_id,
+                'claude',
+                new_cli_id,
+                fork_msg_count=0,
+                app_anchor_count=current_app_count,
+                mode='new',
+                cwd=cwd,
+            )
+        is_app_continuation = True
+
+    cmd = cli_turn_runner.build_claude_command(
+        cwd,
+        effective_prompt,
+        mode=mode,
+        target_native_id=target_native_id,
+        source_native_id=source_native_id,
+        model=model,
+        effort=effort,
+        read_only=read_only,
+        readable=image_paths,
+        upload_dirs=[paths.UPLOADS_DIR / session_id],
+        usage_path=paths.CLAUDE_USAGE_PATH,
+    )
+    turn_id = f'claude-cli-{request_id[:16]}'
+    if read_only:
+        bind_board_turn(session_id, turn_id)
+
+    def _on_claude_complete(active_runner):
+        if not is_app_continuation or active_runner.read_only:
+            return
+        summary = active_runner.latest_text
+        if not summary and active_runner.native_session_id:
+            cp = claude_sessions.find_transcript(active_runner.native_session_id)
+            if cp:
+                citems, _ = claude_sessions.read_messages(cp, 0)
+                for m in reversed(citems):
+                    if m.get('role') == 'assistant' and m.get('text'):
+                        summary = m['text']
+                        break
+        cli_continuations.record_completed_cli_turn(
+            session_id,
+            'claude',
+            prompt=clean_prompt,
+            summary=summary,
+            cli_id=active_runner.native_session_id,
+        )
+
+    runner = cli_turn_runner.CliTurnRunner(
+        'claude',
+        root_session_id=session_id,
+        cwd=cwd,
+        command=cmd,
+        env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
+        target_native_id=target_native_id,
+        clean_prompt=clean_prompt,
+        read_only=read_only,
+        turn_id=turn_id,
+        data_dir=paths.DATA_DIR,
+        on_change=board.update_followup,
+        on_complete=_on_claude_complete,
+    )
+    now = time.time()
+    with board.lock:
+        cur_task = board.sessions.get(session_id)
+        if cur_task:
+            cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
+                            prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
+            if model:
+                cur_task['model'] = model
+            if effort:
+                cur_task['effort'] = effort
+        _set_followup_state(board, session_id, {
+            'provider': 'claude',
+            'status': 'running',
+            'error': None,
+            'approval': None,
+            'updated_at': now,
+            'submitted_at': now,
+            'client_request_id': request_id,
+            'confirmation_stage': stage,
+            'confirmation_pending': False,
+            'original_prompt': clean_prompt,
+            'model': model,
+            'effort': effort,
+            'image_paths': [str(p) for p in image_paths],
+            'bridge': runner,
+        })
+    followup_outbox.sync_from_followup(session_id, request_id, status='running')
+    runner.start()
+    return runner

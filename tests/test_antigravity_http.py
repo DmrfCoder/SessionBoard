@@ -14,6 +14,7 @@ import cli_continuations
 import confirmation_gate
 import feishu_bridge
 import server
+from tatai.hosts.antigravity import app as antigravity_app
 from tatai import paths
 import session_hosts
 
@@ -37,9 +38,10 @@ class AntigravityHttpTests(unittest.TestCase):
 
         patches = [
             patch.object(paths, 'DATA_DIR', self.data),
-            patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
+            patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
             patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),

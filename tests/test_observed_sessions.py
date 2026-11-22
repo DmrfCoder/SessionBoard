@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.hosts.codex import watch as codex_watch
 from tatai import paths
 import observed_sessions as observations
 import import_observed_sessions as importer
@@ -66,16 +67,16 @@ class ObservedSessionsTest(unittest.TestCase):
 
     def test_running_restore_waits_for_real_host_read_and_never_assumes_completion(self):
         observations.upsert(self.path,[item(status='running')])
-        with patch.object(server,'native_session_idle') as check:
+        with patch.object(codex_watch,'native_session_idle') as check:
             board=self.board()
             check.assert_not_called()
         self.assertEqual(board.sessions[SID]['status'],'running')
         self.assertTrue(board.sessions[SID]['status_pending'])
         for failure in [NativeUnavailable('offline'),NativeBusy('busy')]:
-            with patch.object(server,'native_session_idle',side_effect=failure):server.reconcile_observed_status(board)
+            with patch.object(codex_watch,'native_session_idle',side_effect=failure):codex_watch.reconcile_observed_status(board)
             self.assertEqual(board.sessions[SID]['status'],'running')
-        with patch.object(server,'native_session_idle',return_value=True) as check:
-            server.reconcile_observed_status(board)
+        with patch.object(codex_watch,'native_session_idle',return_value=True) as check:
+            codex_watch.reconcile_observed_status(board)
         check.assert_called_once_with(SID)
         self.assertEqual(board.sessions[SID]['status'],'completed')
         self.assertFalse(board.sessions[SID]['status_pending'])
@@ -87,7 +88,7 @@ class ObservedSessionsTest(unittest.TestCase):
         def host_read(_sid):
             board.record_rollout_event(SID,'task_started',20,'new-turn')
             return True
-        with patch.object(server,'native_session_idle',side_effect=host_read):server.reconcile_observed_status(board)
+        with patch.object(codex_watch,'native_session_idle',side_effect=host_read):codex_watch.reconcile_observed_status(board)
         self.assertEqual(board.sessions[SID]['status'],'running')
         self.assertEqual(board.sessions[SID]['turn_id'],'new-turn')
         self.assertFalse(board.sessions[SID]['status_pending'])
@@ -105,7 +106,7 @@ class ObservedSessionsTest(unittest.TestCase):
 
     def test_metadata_refresh_does_not_prune_persisted_hook_only_sessions(self):
         observations.upsert(self.path,[item()]);board=self.board()
-        with patch.object(server,'query_app_server',return_value=[{}]),patch.object(server.time,'sleep',side_effect=StopIteration):
+        with patch.object(codex_watch,'query_app_server',return_value=[{}]),patch.object(server.time,'sleep',side_effect=StopIteration):
             with self.assertRaises(StopIteration):server.refresh_display_metadata(board)
         self.assertIn(SID,board.sessions)
         self.assertIn(SID,observations.read(self.path))

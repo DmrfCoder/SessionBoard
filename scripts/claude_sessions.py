@@ -497,7 +497,7 @@ def plan_usage(path=None):
 
 
 def board_plan_usage(path):
-    """Plan usage a board-launched session's status line recorded (claude_statusline.py)."""
+    """Plan usage recorded by the status line or `/usage` PTY sampler (claude_statusline.py)."""
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
     except (OSError, ValueError, TypeError):
@@ -519,11 +519,31 @@ def board_plan_usage(path):
         if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
             window['resetsAt'] = resets_at
         windows.append(window)
-    return {'windows': windows, 'sampledAt': when} if windows else None
+    if not windows:
+        return None
+    result = {'windows': windows, 'sampledAt': when}
+    extra = []
+    for item in data.get('extraModels') or []:
+        if not isinstance(item, dict):
+            continue
+        model = item.get('model')
+        remaining = item.get('remainingPercent')
+        if not isinstance(model, str) or not model.strip():
+            continue
+        if not isinstance(remaining, (int, float)) or isinstance(remaining, bool):
+            continue
+        entry = {'model': model.strip()[:80], 'remainingPercent': max(0, min(100, remaining))}
+        resets_at = item.get('resetsAt')
+        if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
+            entry['resetsAt'] = resets_at
+        extra.append(entry)
+    if extra:
+        result['extraModels'] = extra
+    return result
 
 
 def latest_plan_usage(board_path, app_path=None):
     """The newer of the desktop App's sample and the board sessions' status line sample."""
-    samples = [usage for usage in (plan_usage(app_path), board_plan_usage(board_path)) if usage]
+    samples = [usage for usage in (board_plan_usage(board_path), plan_usage(app_path)) if usage]
     return max(samples, key=lambda usage: usage['sampledAt']) if samples else None
 

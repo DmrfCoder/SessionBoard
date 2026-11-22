@@ -15,6 +15,8 @@ import claude_hook_dispatch
 import claude_sessions
 import observed_sessions
 import server
+from tatai.hosts.claude import metadata as claude_metadata
+from tatai.hosts.codex import watch as codex_watch
 from tatai.core import events
 from tatai import paths
 import session_hosts as hosts
@@ -34,7 +36,9 @@ class ClaudeHTTPTests(unittest.TestCase):
         for target, name, value in [(hosts, 'DATA_DIR', self.root), (hosts, 'DB', self.root / 'hosts.sqlite3'),
                                     (claude_hook_dispatch, 'PROJECTS_DIR', self.projects),
                                     (claude_sessions, 'PROJECTS_DIR', self.projects),
-                                    (paths, 'DATA_DIR', self.root)]:
+                                    (paths, 'DATA_DIR', self.root),
+                                    (paths, 'CLAUDE_USAGE_PATH', self.root / 'claude-plan-usage.json'),
+                                    (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False)]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -246,17 +250,17 @@ class ClaudeHTTPTests(unittest.TestCase):
     def test_codex_only_maintenance_skips_claude_sessions(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'status': 'running',
                                          'status_pending': True, 'updated_at': 1}
-        with patch.object(server, 'native_session_idle', side_effect=AssertionError('Codex App queried')):
-            server.reconcile_observed_status(self.board)
+        with patch.object(codex_watch, 'native_session_idle', side_effect=AssertionError('Codex App queried')):
+            codex_watch.reconcile_observed_status(self.board)
         self.assertTrue(self.board.sessions[self.sid]['status_pending'])
 
     def test_desktop_metadata_supplies_title_and_local_id(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'native_session_id': NATIVE,
                                          'title': '旧'}
-        self.assertTrue(server.apply_claude_metadata(self.board, {NATIVE: {'title': '新', 'desktop_local_id': 'local_x1'}}))
+        self.assertTrue(claude_metadata.apply_claude_metadata(self.board, {NATIVE: {'title': '新', 'desktop_local_id': 'local_x1'}}))
         self.assertEqual(self.board.sessions[self.sid]['title'], '新')
         self.assertEqual(observed_sessions.metadata(self.board.sessions[self.sid])['desktop_local_id'], 'local_x1')
-        self.assertFalse(server.apply_claude_metadata(self.board, {NATIVE: {'title': '新'}}))
+        self.assertFalse(claude_metadata.apply_claude_metadata(self.board, {NATIVE: {'title': '新'}}))
 
 
 if __name__ == '__main__':

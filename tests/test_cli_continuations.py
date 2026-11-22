@@ -160,11 +160,13 @@ class CliContinuationsTests(unittest.TestCase):
         import json
         import server
         from tatai import paths
+        from tatai.core import transcript_cache
+        from tatai.hosts.codex import watch as codex_watch
         import threading
         import time
         from unittest.mock import patch
 
-        self.assertIs(type(threading.RLock()), type(server._transcript_lock(type('B', (), {})())))
+        self.assertIs(type(threading.RLock()), type(transcript_cache._transcript_lock(type('B', (), {})())))
 
         # Verify Board.__init__ uses RLock and refresh_display_metadata preserves forked Codex unread flag
         codex_sid = '66666666-6666-4666-8666-666666666666'
@@ -205,7 +207,7 @@ class CliContinuationsTests(unittest.TestCase):
             class StopLoop(Exception):
                 pass
 
-            with patch.object(server, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
+            with patch.object(codex_watch, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
                     patch.object(server.time, 'sleep', side_effect=StopLoop):
                 with self.assertRaises(StopLoop):
                     server.refresh_display_metadata(board)
@@ -213,7 +215,7 @@ class CliContinuationsTests(unittest.TestCase):
 
             # Once marked read past last_activity_at, refresh_display_metadata clears app_unread
             board.read_markers[codex_sid] = 250.0
-            with patch.object(server, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
+            with patch.object(codex_watch, 'query_app_server', return_value=[{'thread': {'name': 'Forked Task', 'cwd': str(self.data)}}]), \
                     patch.object(server.time, 'sleep', side_effect=StopLoop):
                 with self.assertRaises(StopLoop):
                     server.refresh_display_metadata(board)

@@ -14,6 +14,8 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.hosts.codex import turns as codex_turns
+from tatai.hosts.antigravity import app as antigravity_app
 from tatai.core import events
 from tatai.core import transcripts
 from tatai import paths
@@ -89,9 +91,10 @@ class CrossDeviceSyncTests(unittest.TestCase):
 
         patches = [
             patch.object(paths, 'DATA_DIR', self.data),
-            patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
+            patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
             patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
@@ -471,7 +474,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(up_st, 201)
         image_id = up['image_id']
 
-        with patch.object(server, 'AppServerBridge') as bridge_cls:
+        with patch.object(codex_turns, 'AppServerBridge') as bridge_cls:
             st, res = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': '',
                 'image_ids': [image_id],

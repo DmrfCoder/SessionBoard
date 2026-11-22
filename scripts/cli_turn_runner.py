@@ -19,6 +19,7 @@ import uuid
 import antigravity_launch
 import antigravity_statusline
 import claude_launch
+import claude_statusline
 
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.IGNORECASE)
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
@@ -412,6 +413,12 @@ class CliTurnRunner:
                     found_uuid = _extract_session_uuid(record)
                     if found_uuid:
                         self._notify_session_id(found_uuid)
+                    if (self.provider == 'claude' and self.data_dir is not None
+                            and isinstance(record.get('rate_limits'), dict)):
+                        try:
+                            claude_statusline.record(record, self.data_dir / 'claude-plan-usage.json')
+                        except Exception:
+                            pass
                     text, model = _extract_text_and_model(record)
                     if model:
                         self.detected_model = model
@@ -461,6 +468,11 @@ class CliTurnRunner:
                 if self.provider == 'antigravity' and self.data_dir is not None:
                     try:
                         antigravity_statusline.trigger_background_sample(self.data_dir)
+                    except Exception:
+                        pass
+                elif self.provider == 'claude' and self.data_dir is not None:
+                    try:
+                        claude_statusline.trigger_background_sample(self.data_dir, min_age=15)
                     except Exception:
                         pass
             else:

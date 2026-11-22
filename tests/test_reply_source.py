@@ -42,6 +42,8 @@ class ReplySourceTests(unittest.TestCase):
             (session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
             (paths, 'DATA_DIR', self.data),
             (paths, 'SESSIONS_DIR', self.codex_sessions),
+            (paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
+            (server.claude_statusline, 'trigger_background_sample', lambda *a, **k: False),
             (claude_sessions, 'PROJECTS_DIR', self.claude_projects),
             (antigravity_sessions, 'GEMINI_HOME', self.gemini),
         ]:

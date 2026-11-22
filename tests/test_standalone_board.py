@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai.hosts.codex import turns as codex_turns
+from tatai.hosts.codex import watch as codex_watch
 from tatai.core import prompts
 from tatai import paths
 import confirmation_gate as gate
@@ -75,7 +77,7 @@ class StandaloneBoardTest(unittest.TestCase):
 
     def test_plain_followup_is_exact_and_has_no_archive_side_effect(self):
         handler = self.handler()
-        with patch.object(server, 'AppServerBridge') as bridge:
+        with patch.object(codex_turns, 'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         self.assertEqual(bridge.call_args.args[1], server.with_reply_language(QUESTION))
         bridge.return_value.start.assert_called_once()
@@ -85,7 +87,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_explicit_quote_is_validated_and_delivered_as_reference(self):
         quote = {'role':'assistant','text':'此前的结论','timestamp':None,'phase':'final_answer'}
         handler = self.handler({'prompt':QUESTION,'quote':quote,'client_request_id':'quoted-request'})
-        with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(server,'AppServerBridge') as bridge:
+        with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         sent = bridge.call_args.args[1]
         self.assertEqual(prompts.presented_prompt(sent)[:2], (QUESTION,quote))
@@ -94,7 +96,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_confirm_modify_cancel_and_execute_remain_board_owned(self):
         gate.set_enabled(SID, True)
         handler = self.handler()
-        with patch.object(server,'AppServerBridge') as bridge:
+        with patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(server.with_reply_language(QUESTION)))
         self.assertTrue(bridge.call_args.kwargs['read_only'])
@@ -108,7 +110,7 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertTrue(state['confirmation_pending'])
         self.assertFalse(gate.should_block_tool(SID,'board-preview'))
         handler.read_browser_json.return_value = {'decision':'confirm'}
-        with patch.object(server,'AppServerBridge') as confirmed:
+        with patch.object(codex_turns,'AppServerBridge') as confirmed:
             handler.handle_confirmation_resolve(SID)
         self.assertEqual(confirmed.call_args.args[1],server.with_reply_language(QUESTION))
         self.assertFalse(confirmed.call_args.kwargs['read_only'])
@@ -164,7 +166,7 @@ class StandaloneBoardTest(unittest.TestCase):
 
     def test_duplicate_uncertain_request_does_not_send_again(self):
         handler=self.handler();handler.server.followup_requests[f'{SID}:board-test-request']=1
-        with patch.object(server,'AppServerBridge') as bridge:
+        with patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         bridge.assert_not_called()
         self.assertTrue(handler.send_json.call_args.args[1]['delivery_uncertain'])
@@ -180,7 +182,7 @@ class StandaloneBoardTest(unittest.TestCase):
 
 class WaitingFollowupTest(unittest.TestCase):
     def setUp(self):
-        class WaitingBridge(server.AppNativeBridge):
+        class WaitingBridge(codex_watch.AppNativeBridge):
             def __init__(self):
                 self.request_id='queued-board-request'
                 self.start=Mock()
@@ -188,18 +190,18 @@ class WaitingFollowupTest(unittest.TestCase):
         self.state={'status':'waiting_session','not_sent':True,'bridge':self.bridge,
                     'client_request_id':self.bridge.request_id}
         self.board=SimpleNamespace(lock=threading.Lock(),followups={SID:self.state},update_followup=Mock())
-        ready=patch.object(server,'relay_health',return_value={'status':'ready','app_connected':True})
+        ready=patch.object(codex_watch,'relay_health',return_value={'status':'ready','app_connected':True})
         ready.start();self.addCleanup(ready.stop)
 
     def test_busy_original_host_is_not_retried(self):
         from app_native_bridge import NativeBusy
-        with patch.object(server,'native_session_idle',side_effect=NativeBusy('busy')):
+        with patch.object(codex_watch,'native_session_idle',side_effect=NativeBusy('busy')):
             server.retry_waiting_followups(self.board)
         self.bridge.start.assert_not_called()
         self.assertEqual(self.state['status'],'waiting_session')
 
     def test_idle_original_host_reuses_frozen_bridge_and_request_once(self):
-        with patch.object(server,'native_session_idle',return_value=True) as idle:
+        with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
             server.retry_waiting_followups(self.board)
             server.retry_waiting_followups(self.board)
         idle.assert_called_once_with(SID)
@@ -211,13 +213,13 @@ class WaitingFollowupTest(unittest.TestCase):
         for field,value in [('not_sent',False),('client_request_id','other-request')]:
             before=dict(self.state)
             self.state[field]=value
-            with patch.object(server,'native_session_idle',return_value=True) as idle:
+            with patch.object(codex_watch,'native_session_idle',return_value=True) as idle:
                 server.retry_waiting_followups(self.board)
             idle.assert_not_called();self.bridge.start.assert_not_called()
             self.state.update(before)
 
     def test_downstream_disconnected_never_queries_or_sends(self):
-        with patch.object(server,'relay_health',return_value={'status':'reconnecting','app_connected':False}),patch.object(server,'native_session_idle') as idle:
+        with patch.object(codex_watch,'relay_health',return_value={'status':'reconnecting','app_connected':False}),patch.object(codex_watch,'native_session_idle') as idle:
             server.retry_waiting_followups(self.board)
         idle.assert_not_called();self.bridge.start.assert_not_called()
 

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.hosts.codex import turns as codex_turns
 from tatai import paths
 
 SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
@@ -84,7 +85,7 @@ class BoardHTTPTest(unittest.TestCase):
         status,body=self.call(f'/api/sessions/{SID}/uploads','POST',PNG,'image/png')
         self.assertEqual(status,201);image_id=json.loads(body)['image_id']
         self.assertEqual(self.call(f'/api/sessions/{SID}/uploads/{image_id}'),(200,PNG))
-        with patch.object(server,'AppServerBridge') as bridge:
+        with patch.object(codex_turns,'AppServerBridge') as bridge:
             status,body=self.call(f'/api/sessions/{SID}/followup','POST',
                 {'prompt':'查看图片','image_ids':[image_id],'client_request_id':'http-photo-request'})
             self.assertEqual(status,202);bridge.return_value.start.assert_called_once()
