@@ -79,8 +79,18 @@ function renderDraftIntro(){
   }
   const note=document.createElement('p');
   note.className='draft-note';
-  note.textContent=draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后立即通过本机 CLI（Turbo 免审批模式）创建会话并开始执行。';
+  note.textContent=draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
   box.append(title,path,hosts,options,note);
+  const permHint=typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.getDraftPermissionHint==='function'?Tatai.approvals.getDraftPermissionHint(draft,{antigravityUsesCli:antigravityUsesCli()}):'';
+  if(permHint){
+    const permBox=document.createElement('div');
+    const perms=Tatai.approvals.getPermissions?.();
+    const ep=draft.host==='claude'?'claude_cli':draft.host==='antigravity'?(antigravityUsesCli()?'antigravity_cli':'antigravity_app'):'codex_cli';
+    const epTier=perms?.endpoints?.[ep]?.tier||perms?.tiers?.[ep]||'';
+    permBox.className='draft-permission-note'+(epTier==='turbo'?' tier-turbo':'');
+    permBox.textContent=permHint;
+    box.append(permBox)
+  }
   messages.className='detail-empty';
   messages.replaceChildren(box)
 }

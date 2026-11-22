@@ -26,6 +26,7 @@ $('effort-select').addEventListener('change',event=>{
 
 $('settings-toggle').addEventListener('click',()=>{
   const panel=$('settings-panel'),expanded=panel.hidden;
+  if(expanded&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.closePermissionPanel==='function')Tatai.approvals.closePermissionPanel();
   panel.hidden=!expanded;
   $('settings-toggle').setAttribute('aria-expanded',String(expanded));
   if(expanded)syncSettingChips()

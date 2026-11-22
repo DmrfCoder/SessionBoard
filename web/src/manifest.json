@@ -22,7 +22,8 @@
     "badges.css",
     "file-preview.css",
     "settings-chips.css",
-    "ui-polish.css"
+    "ui-polish.css",
+    "approvals.css"
   ],
   "legacy": [
     "base-path.js",
@@ -75,6 +76,7 @@
     "navigation.js",
     "ui-polish.js",
     "ui-polish-bindings.js",
+    "approvals-bindings.js",
     "new-task-modal-bindings.js",
     "boot.js"
   ]

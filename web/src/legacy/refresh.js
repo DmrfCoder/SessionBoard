@@ -27,7 +27,7 @@ async function refreshOnce(){
       renderList();
       showTask();
       const current=tasks.find(x=>x.session_id===selected),behind=!current?.content_stamp||current.content_stamp!==shownStamp||syncFailed||Date.now()-lastMessagesAt>10000;
-      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
       showSync();
       prefetchConversations()
     }

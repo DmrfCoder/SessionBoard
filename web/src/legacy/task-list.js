@@ -34,7 +34,7 @@ function listTime(seconds){
 }
 
 function isTaskPending(task){
-  return !!(task?.needs_approval||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
+  return !!(task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
 }
 
 function matchesTaskSearch(task,query){
@@ -474,7 +474,7 @@ function emptyListText(){
 }
 
 function renderList(restoring=false){
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived;
+  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived;
   if(signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();

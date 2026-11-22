@@ -23,6 +23,12 @@ web/
       sse.js                 text/event-stream 解析器
       streams.js             每个会话的并发流上限（ACCEPT.max_streams）
       images.js              图片缓存：blob: 地址、去重、上限与释放
+    approvals/             统一审批卡与输入区权限档位组件（ES 模块，本机与外壳共用）
+      constants.js           词表、倒计时格式化、远程上限/重启作废判定、diff 分行
+      api.js                 经 Tatai.net 访问 /api/approvals 与 /api/permissions
+      cards.js               审批卡渲染与交互（严格 CSP 纯文本 DOM）
+      permissions-ui.js      输入区权限胶囊、本会话覆盖选择器与 Turbo 首次风险确认
+      index.js               外观 createApprovals，挂到 Tatai.approvals
     remote/                外壳的设备端（ES 模块，只进外壳）
       link.js                一条 client link：WebSocket ↔ RelayClient
       connection.js          RelayConnection：连接、重连与退避、状态
@@ -106,6 +112,7 @@ node web/tools/verify-split.mjs --before-ref <版本> --src <源码目录>
 |---|---|
 | `Tatai.net` | 传输层外观（`src/net/transport.js` 的 `createNet`）：`request`、`upload`、`canStream`、`events`、`image`，以及 `use(transport)` 切换实现、`transport` 读取当前实现 |
 | `Tatai.i18n` | 前端文案资源化（`src/i18n/index.js`、`src/i18n/zh-CN.js`）：`locale`、`messages`、`locales`、`t(key, vars, fallback)`、`has(key)`、`setLocale(locale)` |
+| `Tatai.approvals` | 统一审批卡与输入区权限档位控制（`src/approvals/index.js` 的 `createApprovals`）：票据拉取/按需详情补全/提交/倒计时、输入区权限胶囊与按会话覆盖（本机页面与中继外壳共用） |
 | `Tatai.relay` | 只在外壳里有：`{mode: 'relay', connection}`，`connection` 是 `src/remote/connection.js` 的 `RelayConnection`（`status`、`subscribe()`） |
 
 ### 传输层
