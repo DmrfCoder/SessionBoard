@@ -2,7 +2,7 @@
 
 import {
   AGENT_ID_LABEL, DEVICE_ID_LABEL, ErrorCode, FINISHED_SIZE, HKDF_SALT, IV_SIZE, KEY_SIZE, LABEL_PREFIX,
-  MAX_VERSIONS, PAIRING_ID_LABEL, PAIRING_ID_SIZE,
+  MAX_VERSIONS, PAIRING_ID_LABEL, PAIRING_ID_SIZE, VERIFICATION_CODE_DIGITS, VERIFICATION_CODE_SIZE,
 } from './constants.js';
 import { asciiBytes, concat, toBytes, u32 } from './bytes.js';
 import { hkdfSha256, hmacSha256, sha256 } from './crypto.js';
@@ -54,6 +54,20 @@ export async function derivePhaseKeys(ikm, phase, th) {
 
 export async function deriveTrafficKeys(ikm, th) {
   return { a2d: await direction(ikm, 'app', 'a2d', th), d2a: await direction(ikm, 'app', 'd2a', th) };
+}
+
+// The 6-digit pairing code both screens show: u64(KDF(IKM, "pair verification code", th, 8)) mod 10^6, where IKM is
+// the pairing IKM (ECDH shared secret || pairing secret) and th the complete pairing transcript. Bias < 2^-44.
+export async function verificationCode(ikm, transcriptHash) {
+  const raw = await kdf(ikm, 'pair verification code', transcriptHash, VERIFICATION_CODE_SIZE);
+  const value = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(0);
+  return Number(value % (10n ** BigInt(VERIFICATION_CODE_DIGITS)));
+}
+
+// Display form: zero-padded and split in two groups, e.g. "042 917".
+export function formatVerificationCode(code) {
+  const digits = String(code).padStart(VERIFICATION_CODE_DIGITS, '0');
+  return `${digits.slice(0, 3)} ${digits.slice(3)}`;
 }
 
 // 96-bit AES-GCM nonce: the per-direction IV XOR the 64-bit big-endian sequence number.

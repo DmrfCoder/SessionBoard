@@ -1,15 +1,21 @@
 """First-contact pairing: the QR link, its one-time secret, and both sides of the PAIR_* exchange."""
 
 from . import crypto
-from .constants import (ErrorCode, ID_SIZE, InnerType, MAX_PAIRING_FAILURES, PAIRING_CONTEXT, PAIRING_SECRET_SIZE,
-                        PAIRING_TTL_SECONDS, PUBLIC_KEY_SIZE, SIGNATURE_SIZE, SUPPORTED_VERSIONS)
+from .constants import (ErrorCode, ID_SIZE, InnerType, MAX_CONFIRMATION_TIMEOUT_SECONDS, MAX_PAIRING_FAILURES,
+                        PAIRING_CONTEXT, PAIRING_SECRET_SIZE, PAIRING_TTL_SECONDS, PUBLIC_KEY_SIZE, SIGNATURE_SIZE,
+                        SUPPORTED_VERSIONS)
 from .errors import RelayProtocolError
 from .messages import encode_hello, encode_reply_prefix, header, parse_hello, parse_reply, split_sealed
 from .schedule import (Transcript, agent_id_for, check_selected_version, derive_phase_keys, device_id_for,
-                       finished_mac, nonce_for, pairing_id_for, select_version, signature_message, validate_versions)
+                       finished_mac, nonce_for, pairing_id_for, select_version, signature_message, validate_versions,
+                       verification_code)
 from .wire import Reader, b64url_decode, b64url_encode, decode_name, name_field, read_name, u16
 
 LINK_VERSION = 1
+
+# Fixed AES-GCM sequence numbers under the pairing keys, one per message type.
+A2D_REPLY, A2D_WAIT, A2D_DONE = 0, 1, 2
+D2A_AUTH = 0
 
 
 class PairingOffer:
@@ -81,12 +87,13 @@ def parse_pairing_link(text):
 
 
 class PairedDevice:
-    __slots__ = ('public_raw', 'device_id', 'name')
+    __slots__ = ('public_raw', 'device_id', 'name', 'verification_code')
 
-    def __init__(self, public_raw, device_id, name):
+    def __init__(self, public_raw, device_id, name, verification_code):
         self.public_raw = public_raw
         self.device_id = device_id
         self.name = name
+        self.verification_code = verification_code
 
 
 class PairingResult:
@@ -104,7 +111,7 @@ def _fail(detail):
 
 
 class AgentPairing:
-    """Agent side of one pairing attempt: PAIR_HELLO -> PAIR_REPLY, PAIR_AUTH -> device, then PAIR_DONE."""
+    """Agent side of one attempt: PAIR_HELLO -> PAIR_REPLY; PAIR_AUTH -> device; optionally PAIR_WAIT; PAIR_DONE."""
 
     def __init__(self, identity, offer, randomness, versions=SUPPORTED_VERSIONS):
         self._identity = identity
@@ -127,13 +134,14 @@ class AgentPairing:
         shared = ephemeral.exchange(hello.ephemeral)
         self._transcript = Transcript(PAIRING_CONTEXT)
         self._transcript.add(data, prefix)
-        self._keys = derive_phase_keys(shared + self.offer.secret, 'pair', self._transcript.digest())
+        self._ikm = shared + self.offer.secret
+        self._keys = derive_phase_keys(self._ikm, 'pair', self._transcript.digest())
         self._transcript.add(self._identity.public_raw)
         signature = self._identity.sign(signature_message('pair agent-sig', self._transcript.digest()))
         self._transcript.add(signature)
         finished = finished_mac(self._keys.finished_agent, self._transcript.digest())
         self._transcript.add(finished)
-        sealed = crypto.aes_gcm_seal(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, 0),
+        sealed = crypto.aes_gcm_seal(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, A2D_REPLY),
                                      self._identity.public_raw + signature + finished, prefix)
         self._state = 'replied'
         return prefix + sealed
@@ -143,7 +151,7 @@ class AgentPairing:
             raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting auth')
         self._state = 'failed'
         aad, ciphertext = split_sealed(data, InnerType.PAIR_AUTH, self.version)
-        plaintext = crypto.aes_gcm_open(self._keys.d2a.key, nonce_for(self._keys.d2a.iv, 0), ciphertext, aad,
+        plaintext = crypto.aes_gcm_open(self._keys.d2a.key, nonce_for(self._keys.d2a.iv, D2A_AUTH), ciphertext, aad,
                                         ErrorCode.PAIRING_FAILED)
         reader = Reader(plaintext)
         device_public = reader.take(PUBLIC_KEY_SIZE)
@@ -160,21 +168,40 @@ class AgentPairing:
         self._transcript.add(signature)
         if not crypto.ct_equal(finished, finished_mac(self._keys.finished_device, self._transcript.digest())):
             raise _fail('device finished mismatch')
+        self._transcript.add(finished)
+        code = verification_code(self._ikm, self._transcript.digest())
         self._state = 'authenticated'
-        return PairedDevice(device_public, device_id_for(device_public), name)
+        return PairedDevice(device_public, device_id_for(device_public), name, code)
+
+    @property
+    def authenticated(self):
+        """True once PAIR_AUTH verified, until PAIR_DONE: the agent can then answer with an encrypted PAIR_DONE."""
+        return self._state in ('authenticated', 'waiting')
+
+    def wait(self, timeout_seconds):
+        """PAIR_WAIT: tell the device its proof was accepted and the user now has timeout_seconds to confirm."""
+        if self._state != 'authenticated':
+            raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not authenticated')
+        if not 1 <= timeout_seconds <= MAX_CONFIRMATION_TIMEOUT_SECONDS:
+            raise ValueError('confirmation timeout out of range')
+        self._state = 'waiting'
+        aad = header(self.version, InnerType.PAIR_WAIT)
+        return aad + crypto.aes_gcm_seal(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, A2D_WAIT),
+                                         u16(timeout_seconds), aad)
 
     def done(self, status, agent_name):
-        if self._state != 'authenticated':
+        if not self.authenticated:
             raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not authenticated')
         self._state = 'done'
         aad = header(self.version, InnerType.PAIR_DONE)
-        sealed = crypto.aes_gcm_seal(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, 1),
+        sealed = crypto.aes_gcm_seal(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, A2D_DONE),
                                      u16(status) + name_field(agent_name), aad)
         return aad + sealed
 
 
 class DevicePairing:
-    """Device side: start() -> PAIR_HELLO, receive_reply() -> PAIR_AUTH, receive_done() -> PairingResult."""
+    """Device side: start() -> PAIR_HELLO, receive_reply() -> PAIR_AUTH (``verification_code`` is then known),
+    receive_wait() for an optional PAIR_WAIT, receive_done() -> PairingResult."""
 
     def __init__(self, link, identity, device_name, randomness, versions=SUPPORTED_VERSIONS):
         if link.version != LINK_VERSION:
@@ -207,9 +234,10 @@ class DevicePairing:
         self._ephemeral = None
         transcript = Transcript(PAIRING_CONTEXT)
         transcript.add(self._hello, reply.prefix)
-        keys = derive_phase_keys(shared + self._link.secret, 'pair', transcript.digest())
-        plaintext = crypto.aes_gcm_open(keys.a2d.key, nonce_for(keys.a2d.iv, 0), reply.ciphertext, reply.prefix,
-                                        ErrorCode.PAIRING_FAILED)
+        ikm = shared + self._link.secret
+        keys = derive_phase_keys(ikm, 'pair', transcript.digest())
+        plaintext = crypto.aes_gcm_open(keys.a2d.key, nonce_for(keys.a2d.iv, A2D_REPLY), reply.ciphertext,
+                                        reply.prefix, ErrorCode.PAIRING_FAILED)
         agent_public = plaintext[:PUBLIC_KEY_SIZE]
         signature = plaintext[PUBLIC_KEY_SIZE:PUBLIC_KEY_SIZE + SIGNATURE_SIZE]
         finished = plaintext[PUBLIC_KEY_SIZE + SIGNATURE_SIZE:]
@@ -225,8 +253,10 @@ class DevicePairing:
         device_signature = self._identity.sign(signature_message('pair device-sig', transcript.digest()))
         transcript.add(device_signature)
         device_finished = finished_mac(keys.finished_device, transcript.digest())
+        transcript.add(device_finished)
+        self.verification_code = verification_code(ikm, transcript.digest())
         aad = header(self.version, InnerType.PAIR_AUTH)
-        sealed = crypto.aes_gcm_seal(keys.d2a.key, nonce_for(keys.d2a.iv, 0),
+        sealed = crypto.aes_gcm_seal(keys.d2a.key, nonce_for(keys.d2a.iv, D2A_AUTH),
                                      self._identity.public_raw + self._name_field + device_signature + device_finished,
                                      aad)
         self._keys = keys
@@ -234,12 +264,27 @@ class DevicePairing:
         self._state = 'authenticated'
         return aad + sealed
 
-    def receive_done(self, data):
+    def receive_wait(self, data):
+        """PAIR_WAIT: the computer verified this device and asks its user to confirm; returns the timeout in seconds."""
         if self._state != 'authenticated':
+            raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting confirmation')
+        self._state = 'failed'
+        aad, ciphertext = split_sealed(data, InnerType.PAIR_WAIT, self.version)
+        reader = Reader(crypto.aes_gcm_open(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, A2D_WAIT), ciphertext,
+                                            aad, ErrorCode.PAIRING_FAILED))
+        timeout = reader.u16()
+        reader.end()
+        if not 1 <= timeout <= MAX_CONFIRMATION_TIMEOUT_SECONDS:
+            raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'confirmation timeout out of range')
+        self._state = 'waiting'
+        return timeout
+
+    def receive_done(self, data):
+        if self._state not in ('authenticated', 'waiting'):
             raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'pairing not awaiting done')
         self._state = 'failed'
         aad, ciphertext = split_sealed(data, InnerType.PAIR_DONE, self.version)
-        plaintext = crypto.aes_gcm_open(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, 1), ciphertext, aad,
+        plaintext = crypto.aes_gcm_open(self._keys.a2d.key, nonce_for(self._keys.a2d.iv, A2D_DONE), ciphertext, aad,
                                         ErrorCode.PAIRING_FAILED)
         reader = Reader(plaintext)
         status = reader.u16()

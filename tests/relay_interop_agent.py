@@ -3,6 +3,8 @@
 Each line on stdin/stdout is one JSON object:
   in : {"op": "env", "data": <base64 envelope from the relay>} | {"op": "cmd", "cmd": ...}
   out: {"op": "env", "data": <base64 envelope for the relay>} | {"op": "event", "type": ...}
+Pairing needs confirmation, as in production: a "confirm_request" event (name, code) is answered by the test
+with a "confirm" or "reject" command, standing in for the user at the computer.
 A tiny fake "local service" answers forwarded requests; nothing touches the network or the real board.
 """
 import base64
@@ -33,7 +35,8 @@ def main():
         emit(op='unavailable')
         return 0
     from tatai.remote.agent import (AgentConnector, ConnectionEnded, MemoryDeviceRegistry, PairingCompleted,
-                                    RemoteRequest, RemoteRequestData, RemoteStreamCancelled, SessionOpened)
+                                    PairingConfirmationEnded, PairingConfirmationRequested, RemoteRequest,
+                                    RemoteRequestData, RemoteStreamCancelled, SessionOpened)
     from tatai.remote.keys import Identity
 
     connector = AgentConnector(Identity.generate(), MemoryDeviceRegistry(), 'relay.test', 'Interop Mac')
@@ -51,7 +54,13 @@ def main():
 
     def handle(events):
         for event in events:
-            if isinstance(event, PairingCompleted):
+            if isinstance(event, PairingConfirmationRequested):
+                emit(op='event', type='confirm_request', attempt_id=event.attempt_id, name=event.device_name,
+                     device_id=event.device_id.hex(), code=event.verification_code, display=event.display_code,
+                     timeout=round(event.expires_at - time.monotonic()))
+            elif isinstance(event, PairingConfirmationEnded):
+                emit(op='event', type='confirm_ended', attempt_id=event.attempt_id, code=event.code)
+            elif isinstance(event, PairingCompleted):
                 emit(op='event', type='paired', device_id=event.device.device_id.hex(), name=event.device.name)
             elif isinstance(event, SessionOpened):
                 emit(op='event', type='session', conn_id=event.conn_id, device_id=event.device_id.hex())
@@ -102,6 +111,12 @@ def main():
         elif message['cmd'] == 'sse':
             for conn_id, stream_id in sse:
                 connector.send_body(conn_id, stream_id, ('data: %s\n\n' % message['data']).encode('utf-8'))
+        elif message['cmd'] == 'confirm':
+            emit(op='event', type='confirmed', ok=connector.confirm_pairing(message['attempt_id'], now))
+            handle(connector.tick(now))
+        elif message['cmd'] == 'reject':
+            emit(op='event', type='rejected', ok=connector.reject_pairing(message['attempt_id']))
+            handle(connector.tick(now))
         elif message['cmd'] == 'revoke':
             emit(op='event', type='revoked', removed=connector.revoke_device(bytes.fromhex(message['device_id'])))
         elif message['cmd'] == 'quit':

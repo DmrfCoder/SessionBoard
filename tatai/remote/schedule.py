@@ -5,7 +5,8 @@ import struct
 
 from . import crypto
 from .constants import (AGENT_ID_LABEL, DEVICE_ID_LABEL, ErrorCode, HKDF_SALT, IV_SIZE, KEY_SIZE, LABEL_PREFIX,
-                        MAX_VERSIONS, PAIRING_ID_LABEL, PAIRING_ID_SIZE, FINISHED_SIZE)
+                        MAX_VERSIONS, PAIRING_ID_LABEL, PAIRING_ID_SIZE, FINISHED_SIZE, VERIFICATION_CODE_DIGITS,
+                        VERIFICATION_CODE_SIZE)
 from .errors import RelayProtocolError
 
 
@@ -103,6 +104,22 @@ def derive_traffic_keys(ikm, transcript_hash):
         return DirectionKeys(kdf(ikm, 'app %s key' % name, transcript_hash, KEY_SIZE),
                              kdf(ikm, 'app %s iv' % name, transcript_hash, IV_SIZE))
     return TrafficKeys(direction('a2d'), direction('d2a'))
+
+
+def verification_code(ikm, transcript_hash):
+    """The 6-digit pairing code both screens show: u64(KDF(IKM, "pair verification code", th, 8)) mod 10**6.
+
+    IKM is the pairing IKM (ECDH shared secret || pairing secret) and th is the complete pairing transcript.
+    The modulo bias is below 2**-44 per value (2**64 mod 10**6 = 551616), which is negligible.
+    """
+    raw = kdf(ikm, 'pair verification code', transcript_hash, VERIFICATION_CODE_SIZE)
+    return int.from_bytes(raw, 'big') % 10 ** VERIFICATION_CODE_DIGITS
+
+
+def format_verification_code(code):
+    """Display form: zero-padded and split in two groups, e.g. 042 917."""
+    digits = '%06d' % code
+    return digits[:3] + ' ' + digits[3:]
 
 
 def nonce_for(iv, sequence):

@@ -2,7 +2,7 @@
 // encrypted session. Network-agnostic: the caller supplies `link` ({ send(bytes), close(code) }) and feeds
 // every incoming WebSocket message to `receive(bytes)`; `linkClosed(code)` reports a closed socket.
 
-import { EnvelopeType, ErrorCode, InnerType, SUPPORTED_VERSIONS } from './constants.js';
+import { CLIENT_LINK_PING_SECONDS, EnvelopeType, ErrorCode, InnerType, SUPPORTED_VERSIONS } from './constants.js';
 import { b64urlDecode, b64urlEncode, concat, toBytes } from './bytes.js';
 import { generateIdentity, identityFromKeys, systemRandomness } from './crypto.js';
 import { encodeClientData, encodeClientOpen, encodePing, parseEnvelope } from './envelope.js';
@@ -10,7 +10,7 @@ import { RelayProtocolError } from './errors.js';
 import { DeviceHandshake } from './handshake.js';
 import { parseAlert, peekType } from './messages.js';
 import { DevicePairing, parsePairingLink } from './pairing.js';
-import { deviceIdFor } from './schedule.js';
+import { deviceIdFor, formatVerificationCode } from './schedule.js';
 import { SecureSession } from './session.js';
 
 const encoder = new TextEncoder();
@@ -134,7 +134,7 @@ export class RelayClient {
   #link; #store; #randomness; #versions; #clock;
   #chain = Promise.resolve(); #out = Promise.resolve();
   #inbox = []; #waiters = []; #opened = null; #accept = null;
-  #session = null; #streams = new Map(); #linkClosed = false;
+  #session = null; #streams = new Map(); #linkClosed = false; #lastLinkSend = 0; #linkPings = 0n;
 
   constructor({ link, store, randomness = systemRandomness, versions = SUPPORTED_VERSIONS, clock = () => Date.now() / 1000 }) {
     this.#link = link;
@@ -162,7 +162,9 @@ export class RelayClient {
   }
 
   #send(bytes) {
-    if (!this.#linkClosed) this.#link.send(bytes);
+    if (this.#linkClosed) return;
+    this.#lastLinkSend = this.#clock();
+    this.#link.send(bytes);
   }
 
   async #process(bytes) {
@@ -234,11 +236,11 @@ export class RelayClient {
     return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
   }
 
-  async #expect(kind) {
+  async #expect(...kinds) {
     const payload = await this.#nextInner();
     const [, type] = peekType(payload);
     if (type === InnerType.ALERT) throw closedError(parseAlert(payload), false);
-    if (type !== kind) throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected message');
+    if (!kinds.includes(type)) throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected message');
     return payload;
   }
 
@@ -298,7 +300,10 @@ export class RelayClient {
   }
 
   // Pair from the QR link; stores and returns the pairing record. The link may then go on to connect().
-  async pair(linkText, deviceName) {
+  // When the computer asks its user to confirm, `onConfirmationRequired({ code, display, timeoutSeconds })` is
+  // called: show `display` (e.g. "042 917") and ask the user to check it matches the computer's screen. While
+  // waiting, call tick() about once a second so the relay link stays alive.
+  async pair(linkText, deviceName, { onConfirmationRequired = null } = {}) {
     const link = parsePairingLink(linkText);
     if (this.phase === 'idle') await this.open(link.agentId);
     if (this.phase !== 'open') throw new TypeError('link not ready for pairing');
@@ -308,7 +313,15 @@ export class RelayClient {
       const flow = new DevicePairing(link, identity, deviceName, this.#randomness, this.#versions);
       this.#sendInner(await flow.start());
       this.#sendInner(await flow.receiveReply(await this.#expect(InnerType.PAIR_REPLY)));
-      const result = await flow.receiveDone(await this.#expect(InnerType.PAIR_DONE));
+      let next = await this.#expect(InnerType.PAIR_WAIT, InnerType.PAIR_DONE);
+      if (next[1] === InnerType.PAIR_WAIT) {
+        const timeoutSeconds = await flow.receiveWait(next);
+        this.phase = 'awaitingConfirmation';
+        const code = flow.verificationCode;
+        onConfirmationRequired?.({ code, display: formatVerificationCode(code), timeoutSeconds });
+        next = await this.#expect(InnerType.PAIR_DONE);
+      }
+      const result = await flow.receiveDone(next);
       if (result.status !== ErrorCode.OK) throw closedError(result.status, true);
       const record = {
         agentId: b64urlEncode(link.agentId), agentPublic: result.agentPublic, agentName: result.agentName,
@@ -368,12 +381,19 @@ export class RelayClient {
     return stream.response;
   }
 
-  // Drive heartbeats and idle timeouts; call about once a second.
+  // Drive timers; call about once a second. In a session the end-to-end heartbeat keeps the link alive; before
+  // that (pairing, waiting for confirmation, handshaking) an envelope PING goes out every 20 idle seconds.
   async tick(now = this.#clock()) {
-    if (this.phase !== 'session') return;
-    const events = this.#session.tick(now);
-    await this.#flush();
-    this.#dispatch(events);
+    if (this.phase === 'session') {
+      const events = this.#session.tick(now);
+      await this.#flush();
+      this.#dispatch(events);
+    } else if (this.phase !== 'idle' && this.phase !== 'closed' && now - this.#lastLinkSend >= CLIENT_LINK_PING_SECONDS) {
+      this.#linkPings += 1n;
+      const payload = new Uint8Array(8);
+      new DataView(payload.buffer).setBigUint64(0, this.#linkPings);
+      this.#send(encodePing(EnvelopeType.PING, payload));
+    }
   }
 
   async close(code = ErrorCode.SHUTDOWN) {

@@ -3,17 +3,24 @@
 Sans-I/O. The I/O layer (a later task) opens the WebSocket, calls ``link_opened()``, feeds every received
 message to ``receive()``, writes everything ``data_to_send()`` returns, and calls ``tick()`` about once a second.
 Request events are answered with ``respond()`` / ``send_body()``; forwarding rules live in the specification.
+
+Pairing needs the user's confirmation by default: a verified attempt yields ``PairingConfirmationRequested``
+(device name plus the 6-digit code both screens show) and waits for ``confirm_pairing()`` / ``reject_pairing()``.
 """
 
+import os
+import struct
+
 from . import crypto, envelope
-from .constants import (DEFAULT_MAX_DEVICES, EnvelopeType, ErrorCode, HANDSHAKE_TIMEOUT_SECONDS, InnerType,
+from .constants import (AGENT_LINK_PING_SECONDS, CONFIRMATION_TIMEOUT_SECONDS, DEFAULT_MAX_DEVICES, EnvelopeType,
+                        ErrorCode, HANDSHAKE_TIMEOUT_SECONDS, InnerType, MAX_CONFIRMATION_TIMEOUT_SECONDS,
                         MAX_PAIRING_ATTEMPTS, SUPPORTED_VERSIONS)
 from .errors import RelayProtocolError
 from .handshake import AgentHandshake
 from .keys import SystemRandomness
 from .messages import encode_alert, parse_alert, parse_hello, peek_type
 from .pairing import AgentPairing, PairingOffer
-from .schedule import agent_id_for
+from .schedule import agent_id_for, format_verification_code
 from .session import DataReceived, RequestReceived, SecureSession, SessionClosed, StreamCancelled
 
 
@@ -78,6 +85,33 @@ class PairingCompleted:
         self.device = device
 
 
+class PairingConfirmationRequested:
+    """A device proved it holds the QR code; show its name and code and ask the user to confirm or reject."""
+    __slots__ = ('attempt_id', 'conn_id', 'device_id', 'device_name', 'verification_code', 'expires_at')
+
+    def __init__(self, attempt_id, conn_id, device_id, device_name, verification_code, expires_at):
+        self.attempt_id = attempt_id
+        self.conn_id = conn_id
+        self.device_id = device_id
+        self.device_name = device_name
+        self.verification_code = verification_code      # int 0..999999
+        self.expires_at = expires_at
+
+    @property
+    def display_code(self):
+        return format_verification_code(self.verification_code)
+
+
+class PairingConfirmationEnded:
+    """A pending request went away unconfirmed (rejected, timed out, superseded, cancelled, or the device left)."""
+    __slots__ = ('attempt_id', 'conn_id', 'code')
+
+    def __init__(self, attempt_id, conn_id, code):
+        self.attempt_id = attempt_id
+        self.conn_id = conn_id
+        self.code = code
+
+
 class SessionOpened:
     __slots__ = ('conn_id', 'device_id')
 
@@ -131,7 +165,8 @@ class ConnectionEnded:
 
 
 class _Conn:
-    __slots__ = ('id', 'phase', 'phase_started', 'pairing', 'handshake', 'session', 'device_id', 'version')
+    __slots__ = ('id', 'phase', 'phase_started', 'pairing', 'handshake', 'session', 'device_id', 'version',
+                 'ready_sent', 'attempt', 'paired_device')
 
     def __init__(self, conn_id, now):
         self.id = conn_id
@@ -142,11 +177,19 @@ class _Conn:
         self.session = None
         self.device_id = None
         self.version = None
+        self.ready_sent = False
+        self.attempt = None          # the PairingConfirmationRequested while awaiting the user
+        self.paired_device = None
 
 
 class AgentConnector:
     def __init__(self, identity, registry, relay_host, agent_name, randomness=None, versions=SUPPORTED_VERSIONS,
-                 max_devices=DEFAULT_MAX_DEVICES, session_options=None):
+                 max_devices=DEFAULT_MAX_DEVICES, session_options=None, require_confirmation=True,
+                 confirmation_timeout=CONFIRMATION_TIMEOUT_SECONDS):
+        """``require_confirmation=False`` pairs anyone holding the QR code without asking the user. It exists only
+        for tests and future headless setups; the specification (5.8) explains why it must stay on otherwise."""
+        if not 1 <= confirmation_timeout <= MAX_CONFIRMATION_TIMEOUT_SECONDS:
+            raise ValueError('confirmation timeout out of range')
         self.identity = identity
         self.agent_id = agent_id_for(identity.public_raw)
         self.registry = registry
@@ -161,6 +204,11 @@ class AgentConnector:
         self._events = []
         self._conns = {}
         self.link_state = 'closed'
+        self.require_confirmation = require_confirmation
+        self.confirmation_timeout = confirmation_timeout
+        self._link_last_sent = None
+        self._link_sent_since_tick = False
+        self._link_pings = 0
 
     # ----- relay link -----------------------------------------------------------------------------------------
 
@@ -178,16 +226,18 @@ class AgentConnector:
 
     def _drop_all(self, code, by_peer):
         for conn in list(self._conns.values()):
-            self._forget_pairing(conn)
+            self._forget_pairing(conn, code)
             self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
         self._conns = {}
 
-    @staticmethod
-    def _forget_pairing(conn):
-        """Give back the offer's in-progress attempt slot held by this connection, however it ends."""
+    def _forget_pairing(self, conn, code):
+        """However a connection ends: give back its attempt slot and retire its pending confirmation request."""
         if conn.pairing is not None:
             conn.pairing.offer.attempts -= 1
             conn.pairing = None
+        if conn.attempt is not None:
+            self._events.append(PairingConfirmationEnded(conn.attempt.attempt_id, conn.id, code))
+            conn.attempt = None
 
     def _link_failure(self, code):
         self.link_state = 'failed'
@@ -210,6 +260,8 @@ class AgentConnector:
                 self._link_failure(ErrorCode.AGENT_AUTH_FAILED)
             else:
                 self.link_state = 'ready'
+                self._link_last_sent = now
+                self._link_sent_since_tick = False
                 if message.max_devices:   # 0: the relay announces no device limit
                     self.max_devices = min(self.max_devices, message.max_devices)
                 self._events.append(RelayReady(message.max_clients, message.max_devices, message.max_envelope,
@@ -230,7 +282,7 @@ class AgentConnector:
         elif kind == EnvelopeType.CONN_CLOSED:
             conn = self._conns.pop(message.conn_id, None)
             if conn is not None:
-                self._forget_pairing(conn)
+                self._forget_pairing(conn, message.code)
                 self._events.append(ConnectionEnded(conn.id, conn.device_id, message.code, True))
         elif kind == EnvelopeType.DATA:
             conn = self._conns.get(message.conn_id)
@@ -248,6 +300,8 @@ class AgentConnector:
         for conn in list(self._conns.values()):
             self._flush(conn)
         out, self._out = self._out, []
+        if out:
+            self._link_sent_since_tick = True
         return out
 
     def _flush(self, conn):
@@ -262,11 +316,17 @@ class AgentConnector:
     def _send_inner(self, conn, payload):
         self._out.append(envelope.encode_data(conn.id, payload))
 
+    def _mark_ready(self, conn):
+        """CONN_READY: the peer is authenticated, so the relay lifts its handshake timer. Sent once per connection."""
+        if not conn.ready_sent:
+            conn.ready_sent = True
+            self._out.append(envelope.encode_conn(EnvelopeType.CONN_READY, conn.id))
+
     def _end(self, conn, code, by_peer):
         """Forget a connection and, unless the peer already left, ask the relay to drop it."""
         if self._conns.pop(conn.id, None) is None:
             return
-        self._forget_pairing(conn)
+        self._forget_pairing(conn, code)
         if conn.session is not None:
             conn.session.close(code)
             for record in conn.session.data_to_send():
@@ -276,8 +336,13 @@ class AgentConnector:
         self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
 
     def _abort(self, conn, code):
+        """End a connection with ``code``: an encrypted CLOSE in a session, an encrypted PAIR_DONE once a pairing is
+        authenticated, otherwise a plaintext ALERT."""
         if conn.session is None:
-            self._send_inner(conn, encode_alert(code, conn.version or 1))
+            if conn.pairing is not None and conn.pairing.authenticated:
+                self._send_inner(conn, conn.pairing.done(code, self.agent_name))
+            else:
+                self._send_inner(conn, encode_alert(code, conn.version or 1))
         self._end(conn, code, by_peer=False)
 
     # ----- end-to-end messages --------------------------------------------------------------------------------
@@ -306,7 +371,8 @@ class AgentConnector:
             else:
                 raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'message not valid in this phase')
         except RelayProtocolError as exc:
-            if conn.pairing is not None and exc.code != ErrorCode.PAIRING_INVALID:
+            if conn.phase == 'pairing' and conn.pairing is not None and not conn.pairing.authenticated \
+                    and exc.code != ErrorCode.PAIRING_INVALID:
                 conn.pairing.offer.failures += 1
             self._abort(conn, exc.code)
 
@@ -328,22 +394,43 @@ class AgentConnector:
 
     def _finish_pairing(self, conn, payload, now):
         pairing = conn.pairing
-        offer = pairing.offer
         device = pairing.receive_auth(payload)
-        self._forget_pairing(conn)
-        if not offer.usable(now):
+        if not pairing.offer.usable(now):
             raise RelayProtocolError(ErrorCode.PAIRING_INVALID, 'pairing offer expired or used')
         if self.registry.count() >= self.max_devices:
-            self._send_inner(conn, pairing.done(ErrorCode.DEVICE_LIMIT, self.agent_name))
-            self._end(conn, ErrorCode.DEVICE_LIMIT, by_peer=False)
+            raise RelayProtocolError(ErrorCode.DEVICE_LIMIT, 'too many paired devices')
+        conn.paired_device = device
+        if not self.require_confirmation:
+            self._complete_pairing(conn, now)
             return
+        conn.attempt = PairingConfirmationRequested(os.urandom(8).hex(), conn.id, device.device_id, device.name,
+                                                    device.verification_code, now + self.confirmation_timeout)
+        conn.phase, conn.phase_started = 'awaiting_confirmation', now
+        self._send_inner(conn, pairing.wait(self.confirmation_timeout))
+        self._mark_ready(conn)
+        self._events.append(conn.attempt)
+
+    def _complete_pairing(self, conn, now):
+        """Register the device, burn the offer, answer PAIR_DONE(ok) and end every other attempt on that offer."""
+        pairing = conn.pairing
+        offer = pairing.offer
+        device = conn.paired_device
         offer.consumed = True
-        self._offer = None
+        if self._offer is offer:
+            self._offer = None
         record = DeviceRecord(device.device_id, device.public_raw, device.name, now)
         self.registry.add(record)
         self._send_inner(conn, pairing.done(ErrorCode.OK, self.agent_name))
+        conn.attempt = None
+        self._forget_pairing(conn, ErrorCode.OK)
         conn.phase, conn.phase_started = 'paired', now
         self._events.append(PairingCompleted(conn.id, record))
+        self._retire_attempts(offer, ErrorCode.PAIRING_SUPERSEDED)
+
+    def _retire_attempts(self, offer, code):
+        for other in list(self._conns.values()):
+            if other.pairing is not None and other.pairing.offer is offer:
+                self._abort(other, code)
 
     def _finish_handshake(self, conn, payload, now):
         result = conn.handshake.receive_auth(payload)
@@ -361,7 +448,7 @@ class AgentConnector:
         conn.session.accept(self.agent_name, now * 1000)
         conn.phase, conn.phase_started = 'session', now
         self._flush(conn)
-        self._out.append(envelope.encode_conn(EnvelopeType.CONN_READY, conn.id))
+        self._mark_ready(conn)
         self._events.append(SessionOpened(conn.id, conn.device_id))
 
     def _on_session_events(self, conn, events):
@@ -378,12 +465,52 @@ class AgentConnector:
     # ----- pairing and devices --------------------------------------------------------------------------------
 
     def create_pairing(self, now):
-        """Start a new pairing offer. Any earlier offer stops working, so only the QR on screen is valid."""
+        """Start a new pairing offer. Any earlier offer stops working, so only the QR on screen is valid; attempts
+        still running or awaiting confirmation on the old offer end with ``pairing_invalid``."""
+        self.cancel_pairing()
         self._offer = PairingOffer.create(self.agent_id, now, self._randomness)
         return self._offer
 
     def cancel_pairing(self):
-        self._offer = None
+        offer, self._offer = self._offer, None
+        if offer is not None:
+            self._retire_attempts(offer, ErrorCode.PAIRING_INVALID)
+
+    def pending_pairings(self):
+        """Requests awaiting the user, oldest first (several devices may have scanned the same QR code)."""
+        return sorted((conn.attempt for conn in self._conns.values() if conn.attempt is not None),
+                      key=lambda attempt: attempt.expires_at)
+
+    def _awaiting(self, attempt_id):
+        wanted = str(attempt_id).encode('utf-8')
+        for conn in self._conns.values():
+            if conn.attempt is not None and crypto.ct_equal(conn.attempt.attempt_id.encode('ascii'), wanted):
+                return conn
+        return None
+
+    def confirm_pairing(self, attempt_id, now):
+        """The user confirmed (on this computer or on an already paired device). Returns True when the device was
+        registered; False when the request is gone or can no longer succeed (it then ends with the reason)."""
+        conn = self._awaiting(attempt_id)
+        if conn is None:
+            return False
+        if conn.pairing.offer.consumed:
+            self._abort(conn, ErrorCode.PAIRING_SUPERSEDED)
+            return False
+        if self.registry.count() >= self.max_devices:
+            self._abort(conn, ErrorCode.DEVICE_LIMIT)
+            return False
+        self._complete_pairing(conn, now)
+        return True
+
+    def reject_pairing(self, attempt_id):
+        """The user rejected the request. Counts as a failed attempt on the offer (three end the QR code)."""
+        conn = self._awaiting(attempt_id)
+        if conn is None:
+            return False
+        conn.pairing.offer.failures += 1
+        self._abort(conn, ErrorCode.PAIRING_REJECTED)
+        return True
 
     def revoke_device(self, device_id):
         """Delete the device and close its live sessions at once. Returns True when a record was removed."""
@@ -434,11 +561,24 @@ class AgentConnector:
         return conn.device_id if conn and conn.phase == 'session' else None
 
     def tick(self, now):
+        """Timers: phase timeouts, confirmation deadlines, session heartbeats and the agent-link keepalive."""
         for conn in list(self._conns.values()):
             if conn.phase == 'session':
                 self._on_session_events(conn, conn.session.tick(now))
+            elif conn.phase == 'awaiting_confirmation':
+                if now >= conn.attempt.expires_at:
+                    self._abort(conn, ErrorCode.PAIRING_UNCONFIRMED)
             elif now - conn.phase_started >= HANDSHAKE_TIMEOUT_SECONDS:
                 self._abort(conn, ErrorCode.TIMEOUT)
+        # An expired offer accepts no new attempts; attempts already awaiting confirmation keep their own deadline.
         if self._offer is not None and not self._offer.usable(now):
             self._offer = None
+        if self.link_state == 'ready':
+            if self._link_sent_since_tick:
+                self._link_last_sent = now
+                self._link_sent_since_tick = False
+            if now - self._link_last_sent >= AGENT_LINK_PING_SECONDS:
+                self._link_pings += 1
+                self._out.append(envelope.encode_ping(EnvelopeType.PING, struct.pack('>Q', self._link_pings)))
+                self._link_last_sent = now
         return self._take_events()

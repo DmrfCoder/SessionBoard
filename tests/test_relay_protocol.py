@@ -24,8 +24,9 @@ requires_crypto = unittest.skipUnless(CRYPTO, 'cryptography 未安装：跳过�
 if CRYPTO:
     from tatai.remote import crypto, envelope, handshake as handshake_module, mux, pairing as pairing_module
     from tatai.remote import session as session_module
-    from tatai.remote.agent import (AgentConnector, ConnectionEnded, LinkFailed, MemoryDeviceRegistry, RelayReady,
-                                    RemoteRequest, RemoteStreamCancelled, SessionOpened)
+    from tatai.remote.agent import (AgentConnector, ConnectionEnded, DeviceRecord, LinkFailed, MemoryDeviceRegistry,
+                                    PairingCompleted, PairingConfirmationEnded, PairingConfirmationRequested,
+                                    RelayReady, RemoteRequest, RemoteStreamCancelled, SessionOpened)
     from tatai.remote.constants import (CONNECTION_WINDOW, EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE,
                                         MAX_INNER_MESSAGE_SIZE, MAX_REQUEST_BODY, STREAM_WINDOW)
     from tatai.remote.errors import RelayProtocolError
@@ -33,7 +34,8 @@ if CRYPTO:
     from tatai.remote.keys import Identity, SystemRandomness
     from tatai.remote.messages import parse_alert
     from tatai.remote.pairing import DevicePairing, PairingLink, parse_pairing_link
-    from tatai.remote.schedule import agent_id_for, DirectionKeys, nonce_for, TrafficKeys
+    from tatai.remote.schedule import (agent_id_for, device_id_for, DirectionKeys, format_verification_code, nonce_for,
+                                       TrafficKeys, verification_code)
     from tatai.remote.session import (Accepted, DataReceived, RecordLayer, ResponseReceived, SecureSession,
                                       SessionClosed, StreamCancelled)
     from tatai.remote.testvectors import build_vectors, frame_fields
@@ -85,16 +87,32 @@ def make_connector(**kwargs):
     return AgentConnector(Identity.generate(), MemoryDeviceRegistry(), HOST, 'MacBook Pro', **kwargs)
 
 
-def pair(relay, now=T0, name='测试手机', link=None):
-    """Pair a fresh device; returns (device identity, agent public key, conn_id)."""
-    connector = relay.connector
-    if link is None:
-        link = parse_pairing_link(connector.create_pairing(now).url(ORIGIN))
+def start_pairing(relay, link, now=T0, name='测试手机'):
+    """Run a device up to PAIR_AUTH; returns (flow, device identity, conn_id, agent events, replies, control)."""
     device = Identity.generate()
     flow = DevicePairing(link, device, name, SystemRandomness())
     conn_id = relay.open(now)
     _, replies, _ = relay.send(conn_id, flow.start(), now)
-    _, replies, _ = relay.send(conn_id, flow.receive_reply(replies[0]), now)
+    events, replies, control = relay.send(conn_id, flow.receive_reply(replies[0]), now)
+    return flow, device, conn_id, events, replies, control
+
+
+def requested(events):
+    found = [event for event in events if isinstance(event, PairingConfirmationRequested)]
+    assert len(found) == 1, events
+    return found[0]
+
+
+def pair(relay, now=T0, name='测试手机', link=None):
+    """Pair a fresh device, confirming on the computer when asked; returns (device identity, agent key, conn_id)."""
+    connector = relay.connector
+    if link is None:
+        link = parse_pairing_link(connector.create_pairing(now).url(ORIGIN))
+    flow, device, conn_id, events, replies, _ = start_pairing(relay, link, now, name)
+    if replies[0][1] == InnerType.PAIR_WAIT:
+        flow.receive_wait(replies[0])
+        assert connector.confirm_pairing(requested(events).attempt_id, now)
+        replies = relay.drain()[0][conn_id]
     result = flow.receive_done(replies[0])
     assert result.status == ErrorCode.OK
     return device, result.agent_public, conn_id
@@ -298,7 +316,8 @@ class PairingTest(unittest.TestCase):
         conn_id = self.relay.open(T0 + 590)
         _, replies, _ = self.relay.send(conn_id, flow.start(), T0 + 590)
         _, replies, _ = self.relay.send(conn_id, flow.receive_reply(replies[0]), T0 + 601)
-        self.assertEqual(alert_code(replies[0]), ErrorCode.PAIRING_INVALID)
+        # The device already proved the secret, so the refusal is an encrypted, authenticated PAIR_DONE.
+        self.assertEqual(flow.receive_done(replies[0]).status, ErrorCode.PAIRING_INVALID)
         self.assertEqual(self.relay.connector.registry.count(), 0)
 
     def test_new_offer_replaces_the_old_one(self):
@@ -342,6 +361,178 @@ class PairingTest(unittest.TestCase):
             DevicePairing(PairingLink(2, bytes(32), bytes(16)), Identity.generate(), '手机', SystemRandomness())
         with self.assertRaises(ValueError):
             DevicePairing(PairingLink(1, bytes(32), bytes(16)), Identity.generate(), 'bad\nname', SystemRandomness())
+
+
+@requires_crypto
+class ConfirmationTest(unittest.TestCase):
+    """Pairing completes only after the user confirms on the computer, comparing a 6-digit code."""
+
+    def setUp(self):
+        self.relay = FakeRelay(make_connector())
+        self.connector = self.relay.connector
+        self.offer = self.connector.create_pairing(T0)
+        self.link = parse_pairing_link(self.offer.url(ORIGIN))
+
+    def wait_for_user(self, now=T0, name='张三的 iPhone'):
+        flow, device, conn_id, events, replies, control = start_pairing(self.relay, self.link, now, name)
+        self.assertEqual([r[1] for r in replies], [InnerType.PAIR_WAIT])
+        self.assertEqual(flow.receive_wait(replies[0]), 120)
+        request = requested(events)
+        return flow, device, conn_id, request, control
+
+    def done_status(self, flow, conn_id):
+        data, control = self.relay.drain()
+        return flow.receive_done(data[conn_id][0]).status, [(m.type, m.code) for m in control]
+
+    def test_confirmation_is_required_and_codes_match(self):
+        flow, device, conn_id, request, control = self.wait_for_user()
+        self.assertEqual((request.device_name, request.device_id), ('张三的 iPhone', device_id_for(device.public_raw)))
+        self.assertEqual(request.verification_code, flow.verification_code)
+        self.assertRegex(request.display_code, r'^\d{3} \d{3}$')
+        self.assertEqual(request.expires_at, T0 + 120)
+        self.assertEqual([(m.type, m.conn_id) for m in control], [(EnvelopeType.CONN_READY, conn_id)])
+        self.assertEqual(self.connector.registry.count(), 0)   # nothing is registered before the user decides
+        self.assertFalse(self.offer.consumed)
+        self.assertEqual([p.attempt_id for p in self.connector.pending_pairings()], [request.attempt_id])
+        self.assertTrue(self.connector.confirm_pairing(request.attempt_id, T0 + 5))
+        events = self.connector.tick(T0 + 5)
+        self.assertEqual([type(e) for e in events], [PairingCompleted])
+        self.assertEqual(self.done_status(flow, conn_id), (ErrorCode.OK, []))
+        self.assertEqual(self.connector.registry.count(), 1)
+        self.assertEqual(self.connector.pending_pairings(), [])
+        self.assertFalse(self.connector.confirm_pairing(request.attempt_id, T0 + 6))
+        # The QR code is spent.
+        late = DevicePairing(self.link, Identity.generate(), '后来者', SystemRandomness())
+        _, replies, _ = self.relay.send(self.relay.open(), late.start())
+        self.assertEqual(alert_code(replies[0]), ErrorCode.PAIRING_INVALID)
+        # The same connection goes on to a handshake; CONN_READY is not sent a second time.
+        _, session = connect(self.relay, device, self.connector.identity.public_raw, conn_id=conn_id)
+        self.assertIsInstance(session.accept_events[0], Accepted)
+        self.assertEqual(session.control, [])
+
+    def test_rejection(self):
+        flow, _, conn_id, request, _ = self.wait_for_user()
+        self.assertTrue(self.connector.reject_pairing(request.attempt_id))
+        self.assertEqual(self.done_status(flow, conn_id),
+                         (ErrorCode.PAIRING_REJECTED, [(EnvelopeType.CONN_CLOSE, ErrorCode.PAIRING_REJECTED)]))
+        ended = [e for e in self.connector.tick(T0) if isinstance(e, PairingConfirmationEnded)]
+        self.assertEqual([(e.attempt_id, e.code) for e in ended], [(request.attempt_id, ErrorCode.PAIRING_REJECTED)])
+        self.assertEqual((self.connector.registry.count(), self.offer.failures), (0, 1))
+        pair(self.relay, link=self.link)   # the genuine phone can still use the same QR code
+
+    def test_unconfirmed_request_times_out(self):
+        flow, _, conn_id, request, _ = self.wait_for_user()
+        self.assertEqual([e for e in self.connector.tick(T0 + 119) if isinstance(e, PairingConfirmationEnded)], [])
+        ended = [e for e in self.connector.tick(T0 + 120) if isinstance(e, PairingConfirmationEnded)]
+        self.assertEqual([e.code for e in ended], [ErrorCode.PAIRING_UNCONFIRMED])
+        self.assertEqual(self.done_status(flow, conn_id),
+                         (ErrorCode.PAIRING_UNCONFIRMED, [(EnvelopeType.CONN_CLOSE, ErrorCode.PAIRING_UNCONFIRMED)]))
+        self.assertEqual((self.offer.failures, self.offer.attempts), (0, 0))
+        relay = FakeRelay(make_connector(confirmation_timeout=30))
+        offer = relay.connector.create_pairing(T0)
+        flow, _, conn_id, events, replies, _ = start_pairing(relay, parse_pairing_link(offer.url(ORIGIN)))
+        self.assertEqual(flow.receive_wait(replies[0]), 30)
+        self.assertEqual(requested(events).expires_at, T0 + 30)
+        for bad in (0, 3601):
+            with self.assertRaises(ValueError):
+                make_connector(confirmation_timeout=bad)
+
+    def test_offer_expiring_while_waiting(self):
+        """The 10-minute QR validity bounds new attempts; one already awaiting the user keeps its own deadline."""
+        flow, _, conn_id, request, _ = self.wait_for_user(now=T0 + 590)
+        self.assertEqual(request.expires_at, T0 + 710)
+        self.connector.tick(T0 + 601)
+        self.assertEqual(len(self.connector.pending_pairings()), 1)
+        late = DevicePairing(self.link, Identity.generate(), '后来者', SystemRandomness())
+        _, replies, _ = self.relay.send(self.relay.open(T0 + 650), late.start(), T0 + 650)
+        self.assertEqual(alert_code(replies[0]), ErrorCode.PAIRING_INVALID)
+        self.assertTrue(self.connector.confirm_pairing(request.attempt_id, T0 + 700))
+        self.assertEqual(self.done_status(flow, conn_id)[0], ErrorCode.OK)
+
+    def test_concurrent_attempts_confirming_one_supersedes_the_rest(self):
+        first = self.wait_for_user(name='我的手机')
+        second = self.wait_for_user(name='陌生设备')
+        self.assertNotEqual(first[3].attempt_id, second[3].attempt_id)
+        self.assertEqual([p.device_name for p in self.connector.pending_pairings()], ['我的手机', '陌生设备'])
+        for flow, _, _, request, _ in (first, second):
+            self.assertEqual(request.verification_code, flow.verification_code)
+        self.assertTrue(self.connector.confirm_pairing(first[3].attempt_id, T0))
+        events = self.connector.tick(T0)
+        self.assertEqual([type(e) for e in events if not isinstance(e, ConnectionEnded)],
+                         [PairingCompleted, PairingConfirmationEnded])
+        self.assertEqual([e.code for e in events if isinstance(e, PairingConfirmationEnded)], [ErrorCode.PAIRING_SUPERSEDED])
+        data, control = self.relay.drain()
+        self.assertEqual(first[0].receive_done(data[first[2]][0]).status, ErrorCode.OK)
+        self.assertEqual(second[0].receive_done(data[second[2]][0]).status, ErrorCode.PAIRING_SUPERSEDED)
+        self.assertEqual([(m.conn_id, m.code) for m in control], [(second[2], ErrorCode.PAIRING_SUPERSEDED)])
+        self.assertEqual(self.connector.registry.count(), 1)
+        self.assertFalse(self.connector.confirm_pairing(second[3].attempt_id, T0))
+
+    def test_new_qr_code_or_departing_device_ends_the_request(self):
+        flow, _, conn_id, request, _ = self.wait_for_user()
+        self.connector.create_pairing(T0 + 1)
+        self.assertEqual(self.done_status(flow, conn_id)[0], ErrorCode.PAIRING_INVALID)
+        self.assertEqual([e.code for e in self.connector.tick(T0 + 1) if isinstance(e, PairingConfirmationEnded)],
+                         [ErrorCode.PAIRING_INVALID])
+        self.offer = self.connector._offer
+        self.link = parse_pairing_link(self.offer.url(ORIGIN))
+        _, _, conn_id, request, _ = self.wait_for_user()
+        events = self.connector.receive(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id, ErrorCode.OK), T0)
+        self.assertEqual([type(e) for e in events], [PairingConfirmationEnded, ConnectionEnded])
+        self.assertEqual((self.connector.pending_pairings(), self.offer.attempts), ([], 0))
+        self.assertFalse(self.connector.confirm_pairing(request.attempt_id, T0))
+
+    def test_device_limit_reached_while_waiting(self):
+        flow, _, conn_id, request, _ = self.wait_for_user()
+        for i in range(5):
+            self.connector.registry.add(DeviceRecord(bytes([i]) * 32, b'', 'x', T0))
+        self.assertFalse(self.connector.confirm_pairing(request.attempt_id, T0))
+        self.assertEqual(self.done_status(flow, conn_id)[0], ErrorCode.DEVICE_LIMIT)
+
+    def test_unexpected_message_while_waiting(self):
+        flow, _, conn_id, request, _ = self.wait_for_user()
+        _, replies, _ = self.relay.send(conn_id, bytes([1, InnerType.PAIR_AUTH]) + b'\x00' * 200)
+        self.assertEqual(flow.receive_done(replies[0]).status, ErrorCode.UNEXPECTED_MESSAGE)
+        self.assertEqual(self.offer.failures, 0)
+
+    def test_confirmation_can_be_disabled_for_tests_and_headless_use(self):
+        relay = FakeRelay(make_connector(require_confirmation=False))
+        link = parse_pairing_link(relay.connector.create_pairing(T0).url(ORIGIN))
+        flow, _, conn_id, events, replies, control = start_pairing(relay, link)
+        self.assertEqual([r[1] for r in replies], [InnerType.PAIR_DONE])
+        self.assertEqual(flow.receive_done(replies[0]).status, ErrorCode.OK)
+        self.assertEqual([type(e) for e in events], [PairingCompleted])
+        self.assertEqual((control, relay.connector.registry.count()), ([], 1))
+
+    def test_verification_code_derivation(self):
+        vectors = json.loads(VECTORS.read_text(encoding='utf-8'))['pairing']
+        ikm = bytes.fromhex(vectors['ecdh_shared']) + bytes.fromhex(
+            json.loads(VECTORS.read_text(encoding='utf-8'))['inputs']['pairing_secret'])
+        th = bytes.fromhex(vectors['th_complete'])
+        self.assertEqual(verification_code(ikm, th), vectors['verification_code']['code'])
+        self.assertEqual(format_verification_code(vectors['verification_code']['code']),
+                         vectors['verification_code']['display'])
+        tampered = bytes([th[0] ^ 1]) + th[1:]
+        other_secret = ikm[:32] + bytes(16)
+        codes = {verification_code(ikm, th), verification_code(ikm, tampered), verification_code(other_secret, th)}
+        self.assertEqual(len(codes), 3)   # a different transcript, or no pairing secret, gives a different code
+        self.assertEqual([format_verification_code(c) for c in (0, 7, 42917, 999999)],
+                         ['000 000', '000 007', '042 917', '999 999'])
+
+    def test_agent_link_keepalive(self):
+        relay = FakeRelay(make_connector())
+        connector = relay.connector
+        connector.tick(T0 + 29)
+        self.assertEqual(connector.data_to_send(), [])
+        connector.tick(T0 + 30)
+        pings = [envelope.parse_envelope(m) for m in connector.data_to_send()]
+        self.assertEqual([m.type for m in pings], [EnvelopeType.PING])
+        connector.tick(T0 + 45)   # the ping counts as traffic from this tick on (ticks run every second in practice)
+        self.assertEqual(connector.data_to_send(), [])
+        connector.tick(T0 + 74)
+        self.assertEqual(connector.data_to_send(), [])
+        connector.tick(T0 + 75)
+        self.assertEqual(len(connector.data_to_send()), 1)
 
 
 @requires_crypto
