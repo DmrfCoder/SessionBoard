@@ -14,26 +14,56 @@ function renderDraft(){
 }
 
 function renderDraftComposer(){
-  const send=$('send'),toggle=$('settings-toggle'),claude=draft.host==='claude',agy=draft.host==='antigravity',agyApp=agy&&!antigravityUsesCli(),configurable=claude||agy;
+  const send=$('send'),toggle=$('settings-toggle'),codex=draft.host==='codex',claude=draft.host==='claude',agy=draft.host==='antigravity',agyApp=agy&&!antigravityUsesCli();
+  const codexModels=codex&&typeof modelCatalog!=='undefined'&&Array.isArray(modelCatalog)&&modelCatalog.length>0;
+  const configurable=claude||agy||codexModels;
   document.body.classList.toggle('draft-claude',configurable);
   renderAntigravityTransportControl(agy);
   toggle.hidden=!configurable;
   toggle.disabled=draft.sending;
-  toggle.title=agyApp?'当前为 App 原会话直连模式（沿用桌面端模型）；点击可切换为本机 Turbo CLI':configurable?'新会话的模型和思考深度，启动时生效':'';
+  toggle.title=agyApp?'可在新建 Antigravity 桌面端会话时指定初始模型；思考深度由桌面端管理，也可切换为本机 Turbo CLI':configurable?'新会话的模型和思考深度，启动时生效':'';
   if(configurable){
-    const models=agy?AGY_MODELS:CLAUDE_MODELS,efforts=agy?AGY_EFFORTS:CLAUDE_EFFORTS;
-    $('settings-summary').textContent=agyApp?'App 原会话直连':((models.find(x=>x[0]===draft.model)||models[0])[1]+' · '+(efforts.find(x=>x[0]===draft.effort)||efforts[0])[1]);
     const model=$('model-select'),effort=$('effort-select');
-    if(model.dataset.draft!==draft.host){
-      model.replaceChildren(...models.map(([v,t])=>new Option(t,v)));
-      effort.replaceChildren(...efforts.map(([v,t])=>new Option(t,v)));
-      model.dataset.draft=effort.dataset.draft=draft.host;
-      settingsSignature=''
+    if(codexModels){
+      const models=[['','默认模型'],...modelCatalog.map(x=>[x.id,x.name||x.id])];
+      const chosenMeta=modelCatalog.find(x=>x.id===draft.model)||modelCatalog[0];
+      const efforts=[['','自动'],...((chosenMeta?.efforts)||[]).map(x=>[x,x])];
+      const modelSig='codex:'+modelCatalog.map(x=>x.id).join(',');
+      if(model.dataset.draft!==modelSig){
+        model.replaceChildren(...models.map(([v,t])=>new Option(t,v)));
+        model.dataset.draft=modelSig;
+        settingsSignature=''
+      }
+      const effortSig='codex:'+(chosenMeta?.id||'')+':'+efforts.map(x=>x[0]).join(',');
+      if(effort.dataset.draft!==effortSig){
+        effort.replaceChildren(...efforts.map(([v,t])=>new Option(t,v)));
+        effort.dataset.draft=effortSig;
+        if(draft.effort&&!efforts.some(x=>x[0]===draft.effort))draft.effort='';
+        settingsSignature=''
+      }
+      $('settings-summary').textContent=(models.find(x=>x[0]===draft.model)||models[0])[1]+' · '+(efforts.find(x=>x[0]===draft.effort)||efforts[0])[1];
+      model.value=draft.model;
+      effort.value=draft.effort;
+      model.disabled=effort.disabled=draft.sending;
+      model.title=effort.title=''
+    }else{
+      const models=agy?AGY_MODELS:CLAUDE_MODELS,efforts=agy?AGY_EFFORTS:CLAUDE_EFFORTS;
+      const modelLabel=(models.find(x=>x[0]===draft.model)||models[0])[1];
+      $('settings-summary').textContent=agyApp?(draft.model?modelLabel+' · App 直连':'App 原会话直连'):(modelLabel+' · '+(efforts.find(x=>x[0]===draft.effort)||efforts[0])[1]);
+      if(model.dataset.draft!==draft.host){
+        model.replaceChildren(...models.map(([v,t])=>new Option(t,v)));
+        effort.replaceChildren(...efforts.map(([v,t])=>new Option(t,v)));
+        model.dataset.draft=effort.dataset.draft=draft.host;
+        settingsSignature=''
+      }
+      model.value=draft.model;
+      effort.value=draft.effort;
+      // G12: Antigravity App draft unlocks initial model selection while keeping effort disabled.
+      model.disabled=draft.sending;
+      effort.disabled=draft.sending||agyApp;
+      model.title=agyApp?'可在新建 Antigravity 桌面端会话时选择初始模型；思考深度由桌面端管理':'';
+      effort.title=agyApp?'App 原会话直连模式下思考深度由桌面端管理；切换为 Turbo CLI 后可按轮调整':''
     }
-    model.value=draft.model;
-    effort.value=draft.effort;
-    model.disabled=effort.disabled=draft.sending||agyApp;
-    model.title=effort.title=agyApp?'App 原会话直连模式沿用桌面端当前模型；切换为 Turbo CLI 后可按轮选择模型':''
   }else $('settings-panel').hidden=true;
   $('prompt').disabled=draft.sending;
   $('photo-picker').disabled=draft.sending;

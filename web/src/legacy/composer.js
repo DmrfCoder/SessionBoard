@@ -137,12 +137,13 @@ function renderComposer(task){
     $('settings-toggle').hidden=true;
     $('settings-toggle').disabled=false;
     $('relay-state').textContent='TRAE：通过原对话 Hook 接入';
+    $('relay-state').title='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作';
     $('relay-state').className='relay-state connected';
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError);
-    if(running)state.textContent='请在 TRAE 原对话中继续、批准操作或终止任务。';
-    else if(activeFollowup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 对话继续后领取。';
-    else state.textContent='沿用 TRAE 原对话的模型和思考深度；新请求在该对话继续时领取。';
+    if(running)state.textContent='在 TRAE 原对话中执行追问；任务正在运行，停止、批准与模型切换请在 TRAE 内操作。';
+    else if(activeFollowup?.status==='waiting_session')state.textContent='请求已登记，等待绑定的 TRAE 原对话领取；停止与模型切换请在 TRAE 内操作。';
+    else state.textContent='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作。';
   }else if(claude||agy){
     const hostLabel=agy?'Antigravity':'Claude';
     if(agy&&!antigravityUsesCli()){

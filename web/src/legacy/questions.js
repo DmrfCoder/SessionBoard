@@ -20,14 +20,34 @@ function renderQuestions(){
       const draftKey=sendKey+':'+question.id,draft=questionDrafts.get(draftKey)||{option:'',options:[],custom:''};
       if(!Array.isArray(draft.options))draft.options=[];
       questionDrafts.set(draftKey,draft);
+      const isOtherOption=opt=>typeof opt==='object'&&!!opt&&(opt.isOther===true||opt.is_other===true);
+      const otherOpt=question.options.find(isOtherOption);
+      const otherValue=otherOpt?(typeof otherOpt==='string'?otherOpt:otherOpt.label):'';
+      let otherInput=null;
+      const custom=document.createElement(question.secret?'input':'textarea');
+      if(question.secret)custom.type='password';else custom.rows=2;
+      custom.placeholder=multi?'补充其他回答（可选，与上方已勾选项一并提交）':(otherValue||question.isOther||question.is_other?'请输入自定义回答（选「其他」时必填）':'自定义回答');
+      custom.setAttribute('aria-label','自定义回答：'+question.question);
+      custom.maxLength=4000;
+      custom.value=draft.custom;
+      custom.disabled=!!sending||!questionConnected;
+      const syncOtherHighlight=()=>{
+        const active=multi?Boolean(otherValue&&draft.options.includes(otherValue)):Boolean((otherValue&&draft.option===otherValue)||draft.custom);
+        custom.classList?.toggle?.('question-custom-active',active);
+      };
       for(const [index,option] of question.options.entries()){
         const value=typeof option==='string'?option:option.label,label=document.createElement('label');
-        label.className='question-option';
+        const isOther=isOtherOption(option);
+        label.className='question-option'+(isOther?' question-option-other':'');
         const input=document.createElement('input');
         input.type=multi?'checkbox':'radio';
         input.name=question.id;
         input.value=value;
-        input.checked=multi?draft.options.includes(value):(draft.option===value&&!draft.custom);
+        if(isOther){
+          input.dataset.isOther='true';
+          otherInput=input;
+        }
+        input.checked=multi?draft.options.includes(value):(isOther?(draft.option===value||(!!draft.custom&&!draft.option)):(draft.option===value&&!draft.custom));
         input.disabled=!!sending||!questionConnected;
         const text=document.createElement('span');
         text.textContent=value;
@@ -39,25 +59,50 @@ function renderQuestions(){
         input.addEventListener('change',()=>{
           if(multi){
             const at=draft.options.indexOf(value);
-            if(input.checked&&at<0)draft.options.push(value);else if(!input.checked&&at>=0)draft.options.splice(at,1)
-          }else{draft.option=value;draft.custom='';custom.value=''}
+            if(input.checked&&at<0)draft.options.push(value);else if(!input.checked&&at>=0)draft.options.splice(at,1);
+            if(isOther&&input.checked)custom.focus?.();
+          }else if(isOther){
+            draft.option=value;
+            custom.focus?.();
+          }else{
+            draft.option=value;
+            draft.custom='';
+            custom.value=''
+          }
+          syncOtherHighlight()
         });
         label.append(input,text);
         field.append(label);
       }
-      const custom=document.createElement(question.secret?'input':'textarea');
-      if(question.secret)custom.type='password';else custom.rows=2;
-      custom.placeholder=multi?'补充其他回答（可选，与上方已勾选项一并提交）':'自定义回答';
-      custom.setAttribute('aria-label','自定义回答：'+question.question);
-      custom.maxLength=4000;
-      custom.value=draft.custom;
-      custom.disabled=!!sending||!questionConnected;
       custom.addEventListener('input',()=>{
         draft.custom=custom.value;
-        if(!multi&&custom.value)for(const radio of field.querySelectorAll('input[type=radio]'))radio.checked=false
+        if(!multi&&custom.value){
+          if(otherInput){
+            draft.option=otherValue;
+            for(const radio of field.querySelectorAll('input[type=radio]'))radio.checked=(radio===otherInput);
+          }else{
+            for(const radio of field.querySelectorAll('input[type=radio]'))radio.checked=false
+          }
+        }
+        syncOtherHighlight()
       });
+      syncOtherHighlight();
       field.append(custom);
       form.append(field);
+    }
+    const deadlineMs=Number(group.autoResolutionMs||group.auto_resolution_ms||0);
+    const expiresAt=Number(group.expires_at||group.deadline_at||0);
+    if(deadlineMs>0||expiresAt>0){
+      const dl=document.createElement('div');
+      dl.className='question-deadline';
+      if(deadlineMs>0){
+        const secs=Math.max(1,Math.round(deadlineMs/1000));
+        dl.textContent='提示：该问题设有自动超时处理（约 '+(secs>=60?Math.round(secs/60)+' 分钟':secs+' 秒')+'），请及时提交回答。';
+      }else{
+        const leftSecs=Math.max(0,Math.round(expiresAt-Date.now()/1000));
+        dl.textContent=leftSecs>0?'提示：请在约 '+(leftSecs>=60?Math.ceil(leftSecs/60)+' 分钟':leftSecs+' 秒')+' 内提交回答。':'提示：该问题可能已接近超时，请尽快提交或查看宿主窗口。';
+      }
+      form.append(dl)
     }
     const submit=document.createElement('button');
     submit.type='submit';
@@ -75,7 +120,25 @@ function renderQuestions(){
       const answers={};
       for(const q of group.questions){
         const d=questionDrafts.get(sendKey+':'+q.id);
-        const answer=q.multi?[...(d?.options||[]),...(d?.custom?.trim()?[d.custom.trim()]:[])].join('、'):(d?.custom||d?.option||'').trim();
+        const otherOpt=Array.isArray(q.options)?q.options.find(opt=>typeof opt==='object'&&!!opt&&(opt.isOther===true||opt.is_other===true)):null;
+        const otherVal=otherOpt?(typeof otherOpt==='string'?otherOpt:otherOpt.label):'';
+        const customTrim=String(d?.custom||'').trim();
+        let answer='';
+        if(q.multi){
+          const chosen=Array.isArray(d?.options)?d.options:[];
+          if(otherVal&&chosen.includes(otherVal)&&!customTrim){
+            notice.textContent='选择「'+otherVal+'」时请填写自定义回答';
+            return
+          }
+          const filtered=otherVal&&customTrim?chosen.filter(x=>x!==otherVal):chosen;
+          answer=[...filtered,...(customTrim?[customTrim]:[])].join('、')
+        }else{
+          if(otherVal&&d?.option===otherVal&&!customTrim){
+            notice.textContent='选择「'+otherVal+'」时请填写自定义回答';
+            return
+          }
+          answer=(customTrim||(d?.option===otherVal?'':d?.option)||'').trim()
+        }
         if(!answer){notice.textContent='请回答每个问题，也可以填写自定义回答';return}
         answers[q.id]=answer
       }

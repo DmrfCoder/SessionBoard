@@ -5,7 +5,7 @@ function renderHostChoice(){
     button.setAttribute('aria-pressed',String(button.dataset.host===newTaskHost));
     if(!button.querySelector('.host-icon'))button.prepend(hostIcon(button.dataset.host))
   }
-  $('new-task-note').textContent=newTaskHost==='claude'?'Claude 会话通过本机 claude CLI（Turbo 免审批模式）直接启动并流式同步到看板，结构化提问也会在看板展示。':newTaskHost==='antigravity'?(antigravityUsesCli()?'Antigravity 会话通过本机 agy CLI（Turbo 免审批模式）直接启动并流式同步到看板，结构化提问也会在看板展示。':'Antigravity 会话通过官方 Sidecar (agentapi) 直接在桌面端创建原会话，沿用桌面端账号与订阅额度（可在设置中切换本机 Turbo CLI）。'):'Codex 会话通过本机 App Server（Turbo 免审批模式）直接启动并同步到看板。'
+  $('new-task-note').textContent=newTaskHost==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续；结构化提问与审批均会在看板展示。':newTaskHost==='antigravity'?(antigravityUsesCli()?'Antigravity 会话通过本机 agy CLI 直接启动并流式同步到看板，结构化提问也会在看板展示。':'Antigravity 会话通过官方 Sidecar (agentapi) 直接在桌面端创建原会话，沿用桌面端账号与订阅额度（可在设置中切换本机 Turbo CLI）。'):'Codex 会话通过本机 App Server 直接启动并同步到看板，可在对话草稿中自选初始模型与思考深度。'
 }
 
 async function loadNewTaskProjects(){

@@ -90,7 +90,8 @@ function renderSettings(task){
   if(provider==='claude'||provider==='antigravity'){
     const agy=provider==='antigravity',agyApp=agy&&!antigravityUsesCli(),models=agy?AGY_MODELS:CLAUDE_MODELS,efforts=agy?AGY_EFFORTS:CLAUDE_EFFORTS;
     const curModelText=agy?(antigravityModelName(taskModel)||'默认模型'):(claudeModelName(taskModel)||'默认模型');
-    const curEffortText=(efforts.slice(1).find(x=>x[0]===task?.effort)?.[1])||task?.effort||'自动';
+    const missingEffortLabel=agy?(typeof uiText==='function'?uiText('hosts.antigravityEffortUnknown','深度未知'):'深度未知'):'自动';
+    const curEffortText=(efforts.slice(1).find(x=>x[0]===task?.effort)?.[1])||task?.effort||missingEffortLabel;
     const selModelText=chosenModel?((models.find(x=>x[0]===chosenModel)?.[1])||chosenModel):curModelText;
     const selEffortText=chosenEffort?((efforts.find(x=>x[0]===chosenEffort)?.[1])||chosenEffort):curEffortText;
     $('settings-summary').textContent=agyApp?(curModelText&&curModelText!=='默认模型'?curModelText+' · App 直连':'App 原会话直连'):(selModelText+' · '+selEffortText);

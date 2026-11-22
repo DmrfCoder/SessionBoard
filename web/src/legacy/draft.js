@@ -79,7 +79,7 @@ function renderDraftIntro(){
   }
   const note=document.createElement('p');
   note.className='draft-note';
-  note.textContent=draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
+  note.textContent=draft.host==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续。在下方输入第一条消息，可以添加或直接粘贴图片。':draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行（可在右上角选择初始模型）。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
   box.append(title,path,hosts,options,note);
   const permHint=typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.getDraftPermissionHint==='function'?Tatai.approvals.getDraftPermissionHint(draft,{antigravityUsesCli:antigravityUsesCli()}):'';
   if(permHint){
@@ -132,9 +132,11 @@ async function sendDraft(){
     const target={...(d.target||await draftTarget(d))};
     if(d.host==='claude'&&target.folderPath&&d.trust)target.trustFolder=true;
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
-    if(d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){
+    if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){
       if(d.model)body.model=d.model;
       if(d.effort)body.effort=d.effort
+    }else if(d.host==='antigravity'){
+      if(d.model)body.model=d.model
     }
     const response=await fetch('/api/threads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const data=await readJson(response);

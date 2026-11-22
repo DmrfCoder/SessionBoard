@@ -1,0 +1,253 @@
+// Settings 6-Tab Modal Controller (`Tatai.settings`, M4-1).
+// Works identically in local mode (`isRelay: false`) and encrypted relay web shell (`isRelay: true`)
+// with graceful degradation banner and full support for permitted remote actions.
+
+import {createAboutTab} from './about-tab.js';
+import {clear, el, noticeBox} from './dom.js';
+import {createFeishuTab} from './feishu-tab.js';
+import {createHostsTab} from './hosts-tab.js';
+import {createPermissionsTab} from './permissions-tab.js';
+import {createRemoteTab} from './remote-tab.js';
+import {createStorageTab} from './storage-tab.js';
+
+export const SETTINGS_TABS = [
+  {id: 'hosts', label: '宿主接入', localOnly: false},
+  {id: 'permissions', label: '权限默认值', localOnly: false},
+  {id: 'remote', label: '远程访问与设备', localOnly: false},
+  {id: 'feishu', label: '通知与集成', localOnly: true},
+  {id: 'storage', label: '数据与存储', localOnly: true},
+  {id: 'about', label: '关于与更新', localOnly: false},
+];
+
+export function createSettings({
+  net,
+  i18n = null,
+  isRelay = false,
+  document: doc = globalThis.document,
+  setIntervalFn = globalThis.setInterval,
+  clearIntervalFn = globalThis.clearInterval,
+  copyText = null,
+  onNotify = null,
+  onPermissionsSaved = null,
+  onHealthChanged = null,
+  onPairingCountChanged = null,
+  onDataCleared = null,
+  onOpenOnboarding = null,
+} = {}) {
+  let modalEl = null;
+  let bodyEl = null;
+  let navButtons = new Map();
+  let activeTabId = isRelay ? 'permissions' : 'hosts';
+  let activeController = null;
+  let isOpen = false;
+  let keydownHandler = null;
+
+  const hooks = {
+    onNotify,
+    onPermissionsSaved,
+    onHealthChanged,
+    onPairingCountChanged,
+    onDataCleared,
+    onOpenOnboarding,
+  };
+
+  function getHostRoot() {
+    if (!doc) return null;
+    return (typeof doc.getElementById === 'function' && doc.getElementById('console-modal-root'))
+      || doc.body
+      || doc.documentElement;
+  }
+
+  function makeTabController(tabId) {
+    const common = {
+      net,
+      i18n,
+      doc,
+      isRelay,
+      onNotify: (...args) => hooks.onNotify?.(...args),
+    };
+    switch (tabId) {
+      case 'hosts':
+        return createHostsTab({...common, onHealthChanged: (h) => hooks.onHealthChanged?.(h)});
+      case 'permissions':
+        return createPermissionsTab({...common, onPermissionsSaved: (s) => hooks.onPermissionsSaved?.(s)});
+      case 'remote':
+        return createRemoteTab({
+          ...common,
+          setIntervalFn,
+          clearIntervalFn,
+          copyText,
+          onPairingCountChanged: (n) => hooks.onPairingCountChanged?.(n),
+        });
+      case 'feishu':
+        return createFeishuTab(common);
+      case 'storage':
+        return createStorageTab({...common, onDataCleared: (d) => hooks.onDataCleared?.(d)});
+      case 'about':
+        return createAboutTab({
+          ...common,
+          onOpenOnboarding: () => {
+            close();
+            hooks.onOpenOnboarding?.();
+          },
+        });
+      default:
+        return createHostsTab(common);
+    }
+  }
+
+  function switchTab(tabId) {
+    const valid = SETTINGS_TABS.some((t) => t.id === tabId) ? tabId : (isRelay ? 'permissions' : 'hosts');
+    activeTabId = valid;
+    for (const [id, btn] of navButtons.entries()) {
+      if (id === activeTabId) btn.classList.add('active');
+      else btn.classList.remove('active');
+      btn.setAttribute('aria-selected', id === activeTabId ? 'true' : 'false');
+    }
+    if (activeController && typeof activeController.destroy === 'function') {
+      activeController.destroy();
+    }
+    activeController = makeTabController(activeTabId);
+    if (bodyEl) {
+      clear(bodyEl);
+      const panel = el(doc, 'div', {className: 'cn-tab-panel', dataset: {tabPanel: activeTabId}});
+      bodyEl.append(panel);
+      return activeController.mount(panel);
+    }
+    return Promise.resolve();
+  }
+
+  function buildModal() {
+    navButtons = new Map();
+    const nav = el(doc, 'div', {className: 'cn-tabs', attrs: {role: 'tablist'}});
+    for (const tab of SETTINGS_TABS) {
+      const btn = el(doc, 'button', {
+        type: 'button',
+        className: `cn-tab-btn${tab.id === activeTabId ? ' active' : ''}`,
+        text: tab.label,
+        dataset: {settingsTab: tab.id},
+        attrs: {role: 'tab', 'aria-selected': tab.id === activeTabId ? 'true' : 'false'},
+        on: {click: () => { switchTab(tab.id); }},
+      });
+      navButtons.set(tab.id, btn);
+      nav.append(btn);
+    }
+
+    bodyEl = el(doc, 'div', {className: 'cn-modal-body'});
+
+    const header = el(
+      doc,
+      'div',
+      {className: 'cn-modal-header'},
+      el(
+        doc,
+        'div',
+        {className: 'cn-modal-title-row'},
+        el(doc, 'h2', {className: 'cn-modal-title', text: '设置'}),
+        isRelay ? el(doc, 'span', {className: 'cn-badge cn-badge-info', text: '远程连接模式'}) : null,
+      ),
+      el(doc, 'button', {
+        type: 'button',
+        className: 'cn-icon-close',
+        text: '×',
+        attrs: {'aria-label': '关闭设置'},
+        dataset: {action: 'close-settings'},
+        on: {click: () => close()},
+      }),
+    );
+
+    const remoteBanner = isRelay
+      ? noticeBox(
+          doc,
+          '当前为远程连接，宿主插件、飞书密钥与数据清理请在电脑端设置；以下为当前会话与权限信息。',
+          'info',
+        )
+      : null;
+
+    const dialog = el(
+      doc,
+      'div',
+      {className: 'cn-modal cn-settings-modal', attrs: {role: 'dialog', 'aria-modal': 'true', 'aria-label': '设置'}},
+      header,
+      remoteBanner,
+      el(doc, 'div', {className: 'cn-settings-shell'}, nav, bodyEl),
+    );
+
+    const backdrop = el(
+      doc,
+      'div',
+      {
+        className: 'cn-modal-backdrop',
+        id: 'settings-modal-backdrop',
+        dataset: {modal: 'settings'},
+        on: {
+          click: (e) => {
+            if (e.target === backdrop) close();
+          },
+        },
+      },
+      dialog,
+    );
+    return backdrop;
+  }
+
+  function open(tabId = null) {
+    const host = getHostRoot();
+    if (!host) return Promise.resolve();
+    if (!isOpen) {
+      if (tabId && SETTINGS_TABS.some((t) => t.id === tabId)) {
+        activeTabId = tabId;
+      } else if (isRelay && !tabId) {
+        activeTabId = 'permissions';
+      }
+      modalEl = buildModal();
+      host.append(modalEl);
+      isOpen = true;
+      keydownHandler = (e) => {
+        if (e.key === 'Escape') close();
+      };
+      doc.addEventListener?.('keydown', keydownHandler);
+      return switchTab(activeTabId);
+    }
+    if (tabId && tabId !== activeTabId) {
+      return switchTab(tabId);
+    }
+    return activeController?.refresh ? activeController.refresh() : Promise.resolve();
+  }
+
+  function close() {
+    if (!isOpen) return;
+    isOpen = false;
+    if (activeController && typeof activeController.destroy === 'function') {
+      activeController.destroy();
+    }
+    activeController = null;
+    if (keydownHandler) {
+      doc.removeEventListener?.('keydown', keydownHandler);
+      keydownHandler = null;
+    }
+    if (modalEl && typeof modalEl.remove === 'function') modalEl.remove();
+    modalEl = null;
+    bodyEl = null;
+    navButtons = new Map();
+  }
+
+  function bindHooks(nextHooks = {}) {
+    Object.assign(hooks, nextHooks);
+  }
+
+  return {
+    open,
+    close,
+    switchTab,
+    bindHooks,
+    isOpen: () => isOpen,
+    activeTab: () => activeTabId,
+    refreshActive() {
+      return isOpen && activeController?.refresh ? activeController.refresh() : Promise.resolve();
+    },
+  };
+}
+
+export {encodeQrMatrix, qrSvgPath, createQrSvgElement} from './qr.js';
+export {buildEditablePermissionsState} from './permissions-tab.js';

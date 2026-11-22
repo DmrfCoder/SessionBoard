@@ -15,6 +15,7 @@ from tatai.core.board import board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
 from tatai.hosts.antigravity.state import get_antigravity_transport_mode
 from tatai.hosts.codex import app as codex_app
+from tatai.web.handlers.admin import read_app_prefs_readonly
 from tatai.web.handlers.codex import _is_app_bridge
 
 ACTIVE_FOLLOWUP_STATUSES = frozenset({'starting', 'running', 'sending', 'dispatching', 'needs_approval'})
@@ -303,6 +304,7 @@ def build_summary(board):
         },
         'remote': remote_info,
         'feishu': feishu_info,
+        'app_prefs': read_app_prefs_readonly(paths.DATA_DIR),
         'booted_at': booted_at,
         'event_seq': event_seq,
     }

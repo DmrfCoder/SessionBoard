@@ -141,6 +141,7 @@ def build_shell_to_dir(out_dir):
 
 # Local-only API prefixes that MUST always be rejected (403) by the remote connector whitelist.
 _LOCAL_ONLY_API_PREFIXES = (
+    '/api/admin/',
     '/api/hosts',
     '/api/hook',
     '/api/claude-launch/',
@@ -193,6 +194,9 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/remote/devices', False),
         ('/api/feishu/status', False),
         ('/api/feishu/settings', False),
+        ('/api/admin/health', False),
+        ('/api/admin/storage', False),
+        ('/api/admin/app-prefs', False),
         ('/auth/bootstrap', False),
     ],
     'POST': [
@@ -229,6 +233,11 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/feishu/test-token', False),
         ('/api/feishu/test-card', False),
         ('/api/feishu/reconnect', False),
+        ('/api/admin/hosts/codex/install', False),
+        ('/api/admin/hosts/codex/uninstall', False),
+        ('/api/admin/hosts/codex/repair', False),
+        ('/api/admin/storage/prune', False),
+        ('/api/admin/storage/clear', False),
         ('/internal/auth/bootstrap-ticket', False),
     ],
     'PUT': [
@@ -237,6 +246,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/confirmation', True),
         ('/api/remote/settings', False),
         ('/api/feishu/settings', False),
+        ('/api/admin/app-prefs', False),
     ],
 }
 
@@ -334,6 +344,8 @@ def _reconstruct_js_api_target(expr):
         raw = re.sub(r'\$\{[^}]+\}', SID, raw)
         if '/approvals/' in raw:
             raw = raw.replace(SID, TICKET_SAMPLE)
+        if '/pairing/requests/' in raw:
+            raw = raw.replace(SID, ATTEMPT_HEX)
         return raw if '?session_id=' in raw else raw.split('?', 1)[0]
     lit_m = re.search(r"""['"](/api/[A-Za-z0-9._/-]+(?:\?[A-Za-z0-9._=&%-]*)?)['"]""", arg0)
     if not lit_m:

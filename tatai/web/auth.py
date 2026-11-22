@@ -300,6 +300,10 @@ def remote_path_allowed(path):
         return False
     if path == '/api/hook' or path.startswith('/api/claude-launch/'):
         return False
+    if path == '/api/admin' or path.startswith('/api/admin/'):
+        return False
+    if path == '/api/feishu' or path.startswith('/api/feishu/'):
+        return False
     if path == '/api/remote' or path.startswith('/api/remote/'):
         return path == '/api/remote/pairing/requests' or bool(_REMOTE_PAIRING_ACTION_RE.fullmatch(path))
     return True

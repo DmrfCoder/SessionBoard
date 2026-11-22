@@ -14,6 +14,7 @@
 // (assets/dashboard.html) never contains this code, so it can only ever talk to its own server directly.
 
 import { createApprovals } from './approvals/index.js';
+import { createHealth } from './health/index.js';
 import { createI18n } from './i18n/index.js';
 import { createNet } from './net/transport.js';
 import { createRelayTransport } from './net/relay.js';
@@ -27,6 +28,7 @@ import { PairingFlow, defaultDeviceName, parsePairingFragment } from './remote/p
 import { chooseActive, forgetActive, listRecords, rememberActive } from './remote/records.js';
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
+import { createSettings } from './settings/index.js';
 
 const win = globalThis;
 const doc = win.document;
@@ -38,14 +40,20 @@ const connection = new RelayConnection({url: endpoint, store: keys});
 const transport = createRelayTransport({connection, document: doc});
 
 const net = createNet(transport);
+net.isRelay = true;
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, document: doc});
+const settings = createSettings({net, i18n, isRelay: true, document: doc});
+const health = createHealth({net, i18n, isRelay: true, document: doc});
 
 win.Tatai = {
   net,
+  shell: {mode: 'relay', strictCsp: true},
   relay: {mode: 'relay', connection},
   i18n,
   approvals,
+  settings,
+  health,
 };
 
 // The pairing secret must not stay in the address bar, history or synced bookmarks (specification 5.1).

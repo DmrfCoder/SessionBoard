@@ -473,6 +473,22 @@ function emptyListText(){
   return uiText('sidebar.emptyFiltered','当前筛选下没有会话。')
 }
 
+function emptyListNode(){
+  const box=document.createElement('div');
+  box.className='sidebar-empty';
+  box.append(document.createTextNode(emptyListText()));
+  if(!tasks.length&&typeof openNewTask==='function'){
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='sidebar-empty-action';
+    btn.id='empty-new-task';
+    btn.textContent=uiText('console.firstSessionCta','＋ 新建第一个会话');
+    btn.addEventListener('click',()=>openNewTask());
+    box.append(document.createElement('br'),btn)
+  }
+  return box
+}
+
 function renderList(restoring=false){
   const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived;
   if(signature===listSignature)return;
@@ -482,7 +498,7 @@ function renderList(restoring=false){
   const rows=listRows();
   restoringListScroll=true;
   try{
-    list.replaceChildren(...(tasks.length?[...listTools(),...(rows.length?rows:[Object.assign(document.createElement('div'),{className:'sidebar-empty',textContent:emptyListText()})])]:[Object.assign(document.createElement('div'),{className:'sidebar-empty',textContent:emptyListText()})]));
+    list.replaceChildren(...(tasks.length?[...listTools(),...(rows.length?rows:[emptyListNode()])]:[emptyListNode()]));
     if(listVisible)list.scrollTop=savedListScrollTop
   }finally{restoringListScroll=false}
 }

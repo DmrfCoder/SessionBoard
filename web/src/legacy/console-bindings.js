@@ -1,0 +1,110 @@
+// Bindings between sidebar/topbar entry buttons and Tatai.{settings,health,onboarding} (M4-1/2/3).
+
+(function initConsoleBindings(){
+  if(typeof Tatai==='undefined')return;
+  const isRelay=Boolean(Tatai.shell||Tatai.relay?.mode==='relay'||Tatai.net?.isRelay);
+
+  function updateHealthIndicator(summary){
+    const dot=typeof $==='function'?$('health-status-dot'):null;
+    const badge=typeof $==='function'?$('health-issue-badge'):null;
+    const btn=typeof $==='function'?$('open-health'):null;
+    if(!summary)return;
+    const status=summary.overall_status||'ok';
+    const issues=Number(summary.issue_count)||0;
+    if(dot){
+      dot.classList.remove('is-ok','is-warn','is-error');
+      dot.classList.add(status==='error'?'is-error':status==='warn'?'is-warn':'is-ok');
+    }
+    if(badge){
+      badge.hidden=issues<=0;
+      badge.textContent=issues>99?'99+':String(issues);
+      badge.classList.toggle('is-warn',status==='warn');
+    }
+    if(btn){
+      btn.title=issues>0?'健康状态：发现 '+issues+' 项待处理问题，点击查看并一键修复':'健康状态：全部正常';
+    }
+  }
+
+  function updatePairingBadge(count){
+    const badge=typeof $==='function'?$('settings-pairing-badge'):null;
+    if(!badge)return;
+    const n=Number(count)||0;
+    badge.hidden=n<=0;
+    badge.textContent=n>9?'9+':String(n);
+  }
+
+  async function pollPendingPairings(){
+    try{
+      const res=await Tatai.net.request('/api/remote/pairing/requests',{method:'GET',cache:'no-store'});
+      if(!res.ok)return;
+      const data=await res.json();
+      updatePairingBadge(Array.isArray(data?.requests)?data.requests.length:0);
+    }catch{}
+  }
+
+  const openSettingsBtn=typeof $==='function'?$('open-settings'):null;
+  const openHealthBtn=typeof $==='function'?$('open-health'):null;
+
+  openSettingsBtn?.addEventListener('click',()=>{
+    Tatai.settings?.open();
+  });
+
+  openHealthBtn?.addEventListener('click',()=>{
+    Tatai.health?.open({probe:true,refresh:true});
+  });
+
+  Tatai.settings?.bindHooks?.({
+    onPermissionsSaved(){
+      Tatai.approvals?.loadPermissions?.({force:true});
+      if(typeof showTask==='function')showTask();
+    },
+    onHealthChanged(snapshot){
+      updateHealthIndicator(snapshot);
+    },
+    onPairingCountChanged(count){
+      updatePairingBadge(count);
+    },
+    onDataCleared(){
+      if(typeof selected!=='undefined'&&selected&&typeof select==='function')select(null);
+      if(typeof refresh==='function')refresh();
+    },
+    onOpenOnboarding(){
+      Tatai.onboarding?.open?.({startStep:1});
+    },
+  });
+
+  Tatai.health?.bindHooks?.({
+    onOpenSettings(tabId){
+      Tatai.settings?.open?.(tabId);
+    },
+    onSummaryChange(summary){
+      updateHealthIndicator(summary);
+    },
+  });
+
+  Tatai.onboarding?.bindHooks?.({
+    onPermissionsSaved(){
+      Tatai.approvals?.loadPermissions?.({force:true});
+      if(typeof showTask==='function')showTask();
+    },
+    onOpenNewTask(){
+      if(typeof openNewTask==='function')openNewTask();
+    },
+    onComplete(){
+      Tatai.health?.refreshSummary?.();
+      if(typeof refresh==='function')refresh();
+    },
+  });
+
+  if(!isRelay){
+    Tatai.health?.refreshSummary?.();
+    pollPendingPairings();
+    Tatai.onboarding?.maybeAutoOpen?.();
+    if(typeof setInterval==='function'){
+      setInterval(()=>{
+        Tatai.health?.refreshSummary?.();
+        pollPendingPairings();
+      },30000);
+    }
+  }
+})();
