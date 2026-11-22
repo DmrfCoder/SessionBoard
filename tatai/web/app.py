@@ -25,6 +25,7 @@ def serve():
         write_private_text(paths.DATA_DIR / 'token', board.token)
         write_private_text(paths.DATA_DIR / 'connector-token', board.connector_token)
         board.start_relay()
+        board.start_feishu()
         threading.Thread(target=watch_rollouts, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_display_metadata, args=(board,), daemon=True).start()
         threading.Thread(target=refresh_claude_metadata, args=(board,), daemon=True, name='board-claude-metadata').start()
@@ -35,13 +36,46 @@ def serve():
         import trae_native_transport
         trae_native_transport.start_worker()
 
+        legacy_lock = threading.Lock()
+        legacy_instances = {'notifier': None, 'replies': None}
+
+        def stop_legacy_feishu():
+            with legacy_lock:
+                notifier = legacy_instances.get('notifier')
+                replies = legacy_instances.get('replies')
+            if notifier is not None:
+                notifier.stop = True
+            if replies is not None:
+                replies.stop = True
+                proc = getattr(replies, 'process', None)
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+
+        board.register_legacy_feishu_stopper(stop_legacy_feishu)
+
         def notify_completions():
             while True:
                 try:
+                    if board.feishu_direct_enabled():
+                        time.sleep(10)
+                        continue
                     config = json.loads(feishu_bridge.CONFIG_PATH.read_text(encoding='utf-8'))
                     if config.get('profile') and config.get('chat_id'):
                         time.sleep(0.5)
-                        feishu_bridge.Notifier(config).run()
+                        if board.feishu_direct_enabled():
+                            continue
+                        notifier = feishu_bridge.Notifier(config)
+                        with legacy_lock:
+                            legacy_instances['notifier'] = notifier
+                        try:
+                            notifier.run()
+                        finally:
+                            with legacy_lock:
+                                if legacy_instances.get('notifier') is notifier:
+                                    legacy_instances['notifier'] = None
                 except Exception as exc:
                     with (paths.DATA_DIR / 'feishu-bridge.log').open('a') as output:
                         output.write(f'{time.time():.0f} notifier: {exc}\n')
@@ -51,9 +85,22 @@ def serve():
         def listen_card_replies():
             while True:
                 try:
+                    if board.feishu_direct_enabled():
+                        time.sleep(30)
+                        continue
                     config = json.loads(feishu_bridge.CONFIG_PATH.read_text(encoding='utf-8'))
                     if config.get('profile') and config.get('chat_id') and config.get('card_replies', True) is not False:
-                        feishu_bridge.CardReplies(config).run()
+                        if board.feishu_direct_enabled():
+                            continue
+                        replies = feishu_bridge.CardReplies(config)
+                        with legacy_lock:
+                            legacy_instances['replies'] = replies
+                        try:
+                            replies.run()
+                        finally:
+                            with legacy_lock:
+                                if legacy_instances.get('replies') is replies:
+                                    legacy_instances['replies'] = None
                 except Exception as exc:
                     with (paths.DATA_DIR / 'feishu-bridge.log').open('a') as output:
                         output.write(f'{time.time():.0f} card replies: {exc}\n')
@@ -66,4 +113,7 @@ def serve():
             try:
                 board.approvals.close()
             finally:
-                board.stop_relay()
+                try:
+                    board.stop_feishu()
+                finally:
+                    board.stop_relay()

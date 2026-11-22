@@ -1,0 +1,1781 @@
+"""Feishu direct-channel runtime service wired into :class:`~tatai.core.board.Board`.
+
+Responsibilities:
+- Manage :class:`FeishuApiClient`, :class:`FeishuChannel` and :class:`LongConnectionClient`
+  lifecycles according to ``<DATA_DIR>/feishu-settings.json`` (disabled by default: zero network
+  connections until explicitly enabled).
+- Subscribe to ``board.approvals`` for real-time two-way approval card delivery and sync
+  (Feishu clicks decide via ``ApprovalStore.decide(..., decided_by={'via': 'feishu', ...})`` and
+  update cards inline within 2.5 s; local/remote/expired/cancelled decisions PATCH the Feishu card).
+- Observe session completions, errors and pending structured questions (Claude / Antigravity /
+  Codex) with category/endpoint/project filtering, initial seed of existing sessions (no old
+  completion flood), 10-minute card folding (``superseded=True``), and interactive question-card
+  answering + board-side sync.
+- Generate direct deep links: ``https://<relay-host>/?task=<sid>`` when remote relay is enabled,
+  falling back to ``http://127.0.0.1:<port>/?task=<sid>``.
+- Support ``test-token``, interactive ``test-card`` (including email ``确认是我`` ``open_id``
+  capture), manual ``reconnect``, status & setup-step guidance, and lightweight summary snapshots.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import ipaddress
+import logging
+import re
+import secrets
+import threading
+import time
+from urllib.parse import quote, urlsplit
+
+import antigravity_followups as antigravity_queue
+from app_server_bridge import BridgeError
+import claude_followups as claude_queue
+import cli_continuations
+
+from tatai import paths, storage
+from tatai.core.approvals import store as approval_store
+from tatai.core.followup_state import _clear_settled_followup
+from tatai.core.transcripts import read_transcript
+from tatai.hosts.antigravity.state import antigravity_waits
+from tatai.hosts.claude.state import claude_waits
+from tatai.hosts.origins import resolve_session_origin
+
+from ..channel import ActionReply, Delivery, Notice
+from . import cards
+from .api import FeishuApiClient
+from .channel import FeishuChannel, action_from_event, callback_response
+from .config import DOMAINS
+from .errors import FeishuConfigError, FeishuError, FeishuUnavailable, scrub
+from .longconn import LongConnectionClient, websockets_available
+from .settings import (
+    CATEGORIES,
+    PERSISTED_KEYS,
+    UPDATE_KEYS,
+    FeishuStorageError,
+    SecretStore,
+    _OPEN_ID_RE,
+    build_feishu_config,
+    default_feishu_settings,
+    default_secret_store,
+    is_operator_allowed,
+    load_feishu_settings,
+    public_feishu_settings,
+    save_feishu_settings,
+    should_notify,
+    validate_app_secret,
+    validate_feishu_settings,
+)
+
+log = logging.getLogger('tatai.integrations.feishu')
+
+STATE_NAMESPACE = 'direct_v1'
+MERGE_SECONDS = 10 * 60
+DEFAULT_SCAN_INTERVAL = 2.0
+TEST_CARD_TTL = 30 * 60
+MAX_APPROVAL_HISTORY = 200
+MAX_COMPLETION_KEYS = 500
+MAX_COMPLETION_CARDS = 200
+MAX_TEST_CARDS = 20
+
+HOST_LABELS = {
+    'claude': 'Claude',
+    'codex': 'Codex',
+    'antigravity': 'Antigravity',
+    'trae': 'TRAE',
+}
+
+
+def _is_loopback_host(host):
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def session_url(board, session_id):
+    """Build a direct session URL: relay HTTPS web shell when enabled, else local loopback."""
+    sid_q = quote(str(session_id or ''), safe='')
+    relay = None
+    relay_fn = getattr(board, 'relay_settings', None)
+    if callable(relay_fn):
+        try:
+            relay = relay_fn()
+        except Exception:
+            relay = None
+    if isinstance(relay, dict) and relay.get('enabled') and isinstance(relay.get('relay_url'), str):
+        raw = relay['relay_url'].strip()
+        if raw:
+            parts = urlsplit(raw)
+            scheme = (parts.scheme or '').lower()
+            host = (parts.hostname or '').lower()
+            if host and not parts.username and not parts.password:
+                web_scheme = None
+                if scheme in ('wss', 'https'):
+                    web_scheme = 'https'
+                elif scheme in ('ws', 'http') and _is_loopback_host(host):
+                    web_scheme = 'http'
+                if web_scheme is not None:
+                    try:
+                        port = parts.port
+                    except ValueError:
+                        port = None
+                    host_fmt = ('[%s]' % host) if ':' in host else host
+                    default_port = 443 if web_scheme == 'https' else 80
+                    if port is None or port == default_port:
+                        authority = host_fmt
+                    else:
+                        authority = '%s:%d' % (host_fmt, port)
+                    return '%s://%s/?task=%s' % (web_scheme, authority, sid_q)
+    port = getattr(board, 'server_port', None) or paths.PORT
+    return 'http://%s:%s/?task=%s' % (paths.HOST, port, sid_q)
+
+
+def _plain_summary(text, limit=760):
+    """Readable plain text from a Markdown assistant reply (safe for card 2.0 plain_text)."""
+    raw = str(text or '')
+    raw = re.sub(r'```.*?(```|$)', '\n（代码略）\n', raw, flags=re.S)
+    raw = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', raw)
+    raw = re.sub(r'^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+)', '', raw, flags=re.M)
+    raw = re.sub(r'[`*_~]', '', raw)
+    raw = re.sub(r'\n{2,}', '\n', raw).strip()
+    return cards.clip(raw, limit)
+
+
+def _duration_text(ms):
+    if not isinstance(ms, (int, float)) or isinstance(ms, bool) or ms <= 0:
+        return ''
+    seconds = int(round(ms / 1000.0))
+    if seconds >= 60:
+        return '%d 分 %d 秒' % (seconds // 60, seconds % 60)
+    return '%d 秒' % seconds
+
+
+def _host_label(provider=None, endpoint=None):
+    if provider in HOST_LABELS:
+        return HOST_LABELS[provider]
+    ep = str(endpoint or '')
+    for prefix, label in cards.HOST_PREFIXES:
+        if ep.startswith(prefix):
+            return label
+    return 'Codex'
+
+
+def _final_assistant_message(messages):
+    for msg in reversed(messages or ()):
+        if isinstance(msg, dict) and msg.get('role') == 'assistant' and msg.get('phase') == 'final_answer':
+            return msg
+    return None
+
+
+def _completion_key(task, final_msg):
+    err = str(task.get('last_error') or '')
+    if final_msg is not None:
+        material = 'msg:%s\n%s\nerr:%s' % (final_msg.get('timestamp'), final_msg.get('text', ''), err)
+    else:
+        stamp = task.get('last_activity_at') or task.get('updated_at') or 0
+        material = 'meta:%s:%s:%s:%s' % (task.get('turn_id') or '', stamp, task.get('last_event') or '', err)
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def _session_endpoint(board, sid, task):
+    provider = task.get('provider') or 'codex'
+    tpath_hint = (
+        getattr(board, 'antigravity_transcripts', {}).get(sid) if provider == 'antigravity'
+        else getattr(board, 'claude_transcripts', {}).get(sid) if provider == 'claude'
+        else None
+    )
+    rpath_hint = getattr(board, 'rollout_paths', {}).get(sid) if provider == 'codex' else None
+    try:
+        info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
+        ep = info.get('endpoint')
+        if ep:
+            return ep
+    except Exception:
+        pass
+    return task.get('endpoint') or ('claude_cli' if provider == 'claude' else 'codex_app')
+
+
+def _is_bridge_with_questions(obj):
+    return obj is not None and callable(getattr(obj, 'pending_questions', None)) and callable(getattr(obj, 'answer_question', None))
+
+
+def _legacy_config_present():
+    try:
+        cfg_path = paths.DATA_DIR / 'feishu-config.json'
+        if not cfg_path.is_file():
+            return False
+        data = json_load_safe(cfg_path)
+        return bool(isinstance(data, dict) and data.get('profile') and data.get('chat_id'))
+    except Exception:
+        return False
+
+
+def json_load_safe(path):
+    import json
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def build_setup_steps(domain, *, credentials_set, token_ok, connection_state, recipient_set, test_clicked):
+    console_url = DOMAINS.get(domain, DOMAINS['feishu'])['console']
+    return [
+        {
+            'id': 'create_app',
+            'step': 1,
+            'title': '创建企业自建应用并开启机器人能力',
+            'done': bool(credentials_set),
+            'detail': '在开发者后台创建企业自建应用，并在「添加应用能力」中添加「机器人」。',
+            'url': console_url,
+        },
+        {
+            'id': 'permissions',
+            'step': 2,
+            'title': '开通发消息权限',
+            'done': bool(credentials_set and recipient_set and test_clicked),
+            'detail': '在「权限管理」开通 im:message:send_as_bot（或 im:message）。',
+        },
+        {
+            'id': 'credentials',
+            'step': 3,
+            'title': '填写 App ID / App Secret 并验证凭据',
+            'done': bool(credentials_set and token_ok),
+            'detail': '复制「凭证与基础信息」中的 App ID 与 App Secret 填入塔台并验证令牌。',
+        },
+        {
+            'id': 'long_connection',
+            'step': 4,
+            'title': '启用长连接并配置卡片回调',
+            'done': connection_state == 'connected',
+            'detail': '先启用塔台飞书通道使长连接显示「已连接」，再到飞书后台「事件与回调 → 回调配置」选「使用长连接接收回调」保存，并添加 card.action.trigger（新版）。',
+        },
+        {
+            'id': 'publish',
+            'step': 5,
+            'title': '发布应用版本',
+            'done': bool(test_clicked),
+            'detail': '在「版本管理与发布」创建版本，确保可用范围包含你自己或目标群成员并提交发布。',
+        },
+        {
+            'id': 'recipient',
+            'step': 6,
+            'title': '设置通知接收者与操作授权',
+            'done': bool(recipient_set),
+            'detail': '推荐使用 open_id（ou_ 开头），或先填邮箱发确认卡点击「确认是我」自动捕获；发往群聊时请填写允许点击审批/答题按钮的成员 open_id。',
+        },
+        {
+            'id': 'test_card',
+            'step': 7,
+            'title': '发送测试卡片并验证按钮回传',
+            'done': bool(test_clicked),
+            'detail': '点击「发送测试卡片」，在飞书里点击卡片按钮，卡片原地变为已处理即完成接入。',
+        },
+    ]
+
+
+class FeishuService:
+    """Manages Feishu settings, long connection, outbound cards and two-way sync on a Board."""
+
+    def __init__(self, board, *, runtime_options=None):
+        self.board = board
+        self._runtime_options = dict(runtime_options or {})
+        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._scan_lock = threading.Lock()
+
+        self._settings = default_feishu_settings()
+        self._settings_error = ''
+        self._conn_key = None
+        self._api = None
+        self._channel = None
+        self._longconn = None
+        self._last_error = ''
+        self._unavailable_reason = ''
+
+        self._unsubscribe_approvals = None
+        self._worker = None
+        self._scanner = None
+        self._stop_event = threading.Event()
+        self._scan_wakeup = threading.Event()
+        self._running = False
+        self._seeded = False
+
+        # Runtime tracking (guarded by self._state_lock).
+        self._state = self._load_state()
+        self._inline_feishu_tickets = {}  # ticket_id -> event_id while Feishu callback decides
+        self._questions = {}              # request_id -> record dict
+        self._question_by_ticket = {}     # ticket_key -> request_id
+        self._recent_board_answered = {}  # session_id -> timestamp
+        self._test_cards = {}             # request_id -> test card record
+        self._last_test_card = None
+
+    # -- runtime option helpers ---------------------------------------------------------------
+
+    def set_runtime_options(self, **options):
+        with self._lock:
+            self._runtime_options.update(options)
+
+    def _secret_store(self):
+        with self._lock:
+            store = self._runtime_options.get('secret_store')
+        if isinstance(store, SecretStore) or (store is not None and hasattr(store, 'get') and hasattr(store, 'set')):
+            return store
+        return default_secret_store(paths.DATA_DIR)
+
+    def _clock(self):
+        fn = self._runtime_options.get('clock')
+        return fn() if callable(fn) else time.time()
+
+    def _monotonic(self):
+        fn = self._runtime_options.get('monotonic')
+        return fn() if callable(fn) else time.monotonic()
+
+    def _merge_seconds(self):
+        val = self._runtime_options.get('merge_seconds')
+        return float(val) if isinstance(val, (int, float)) and val > 0 else float(MERGE_SECONDS)
+
+    def _scan_interval(self):
+        val = self._runtime_options.get('scan_interval')
+        return float(val) if isinstance(val, (int, float)) and val > 0 else float(DEFAULT_SCAN_INTERVAL)
+
+    def _has_custom_longconn(self):
+        opts = self._runtime_options
+        return bool(opts.get('longconn_factory') or opts.get('connector') or opts.get('connector_factory'))
+
+    def _make_api(self, config, *, max_attempts=4):
+        opts = self._runtime_options
+        kwargs = {'max_attempts': max_attempts}
+        if opts.get('transport') is not None:
+            kwargs['transport'] = opts['transport']
+        if callable(opts.get('monotonic')):
+            kwargs['clock'] = opts['monotonic']
+        if callable(opts.get('sleep')):
+            kwargs['sleep'] = opts['sleep']
+        if callable(opts.get('rng')):
+            kwargs['rng'] = opts['rng']
+        if opts.get('timeout') is not None:
+            kwargs['timeout'] = float(opts['timeout'])
+        return FeishuApiClient(config, **kwargs)
+
+    def _make_longconn(self, config, *, on_card_action):
+        opts = self._runtime_options
+        custom_factory = opts.get('longconn_factory')
+        if callable(custom_factory):
+            return custom_factory(config=config, on_card_action=on_card_action, on_state=self._on_longconn_state)
+        kwargs = {
+            'on_card_action': on_card_action,
+            'on_state': self._on_longconn_state,
+        }
+        connector = opts.get('connector')
+        if connector is None and callable(opts.get('connector_factory')):
+            connector = opts['connector_factory']()
+        if connector is not None:
+            kwargs['connector'] = connector
+        if opts.get('transport') is not None:
+            kwargs['transport'] = opts['transport']
+        if callable(opts.get('monotonic')):
+            kwargs['clock'] = opts['monotonic']
+        if callable(opts.get('rng')):
+            kwargs['rng'] = opts['rng']
+        for opt_key in ('handler_deadline', 'reconnect_base', 'pong_grace', 'poll', 'timeout'):
+            if opts.get(opt_key) is not None:
+                kwargs[opt_key] = opts[opt_key]
+        return LongConnectionClient(config, **kwargs)
+
+    # -- persistent direct_state (inside storage feishu_state table) --------------------------
+
+    def _default_state(self):
+        return {
+            'version': 1,
+            'started_at': self._clock(),
+            'last_completion_keys': {},
+            'active_sessions': [],
+            'completion_cards': {},
+            'approvals': {},
+            'detected_open_id': None,
+            'detected_at': None,
+            'last_token_ok_at': None,
+        }
+
+    def _load_state(self):
+        base = self._default_state()
+        try:
+            all_state = storage.load_feishu_state(paths.DATA_DIR)
+        except Exception:
+            return base
+        saved = all_state.get(STATE_NAMESPACE) if isinstance(all_state, dict) else None
+        if not isinstance(saved, dict):
+            return base
+        merged = dict(base)
+        for key in ('started_at', 'detected_open_id', 'detected_at', 'last_token_ok_at'):
+            if key in saved:
+                merged[key] = saved[key]
+        if isinstance(saved.get('last_completion_keys'), dict):
+            merged['last_completion_keys'] = dict(saved['last_completion_keys'])
+        if isinstance(saved.get('active_sessions'), list):
+            merged['active_sessions'] = [s for s in saved['active_sessions'] if isinstance(s, str)]
+        if isinstance(saved.get('completion_cards'), dict):
+            merged['completion_cards'] = dict(saved['completion_cards'])
+        if isinstance(saved.get('approvals'), dict):
+            merged['approvals'] = dict(saved['approvals'])
+        return merged
+
+    def _save_state(self):
+        with self._state_lock:
+            # Prune bounded maps so state stays compact.
+            comp_keys = self._state.setdefault('last_completion_keys', {})
+            if len(comp_keys) > MAX_COMPLETION_KEYS:
+                drop = list(comp_keys.keys())[:-MAX_COMPLETION_KEYS]
+                for k in drop:
+                    comp_keys.pop(k, None)
+            comp_cards = self._state.setdefault('completion_cards', {})
+            if len(comp_cards) > MAX_COMPLETION_CARDS:
+                oldest = sorted(comp_cards.items(), key=lambda kv: kv[1].get('at', 0))[:-MAX_COMPLETION_CARDS]
+                for k, _ in oldest:
+                    comp_cards.pop(k, None)
+            approvals = self._state.setdefault('approvals', {})
+            if len(approvals) > MAX_APPROVAL_HISTORY:
+                oldest = sorted(approvals.items(), key=lambda kv: kv[1].get('at', 0))[:-MAX_APPROVAL_HISTORY]
+                for k, _ in oldest:
+                    approvals.pop(k, None)
+            snapshot = {
+                'version': 1,
+                'started_at': self._state.get('started_at'),
+                'last_completion_keys': dict(comp_keys),
+                'active_sessions': list(self._state.get('active_sessions') or [])[-200:],
+                'completion_cards': dict(comp_cards),
+                'approvals': dict(approvals),
+                'detected_open_id': self._state.get('detected_open_id'),
+                'detected_at': self._state.get('detected_at'),
+                'last_token_ok_at': self._state.get('last_token_ok_at'),
+            }
+        try:
+            all_state = storage.load_feishu_state(paths.DATA_DIR)
+            if not isinstance(all_state, dict):
+                all_state = {}
+            all_state[STATE_NAMESPACE] = snapshot
+            storage.save_feishu_state(paths.DATA_DIR, all_state)
+        except Exception as exc:
+            log.warning('feishu direct state persist failed: %s', scrub(exc, 160))
+
+    # -- settings management ------------------------------------------------------------------
+
+    def load_settings(self):
+        """Read current settings from disk (does not mutate disk)."""
+        return load_feishu_settings(paths.DATA_DIR)
+
+    def _secret_is_set(self, app_id):
+        if not app_id:
+            return False
+        try:
+            return bool(self._secret_store().has(app_id))
+        except Exception:
+            return False
+
+    def public_settings(self):
+        """Sanitized settings payload for GET /api/feishu/settings (never exposes app_secret)."""
+        settings = self.load_settings()
+        return public_feishu_settings(settings, app_secret_set=self._secret_is_set(settings.get('app_id')))
+
+    def direct_enabled(self):
+        """True when new direct Feishu channel is enabled and has an app_id (no keychain call)."""
+        with self._lock:
+            if self._running and self._settings.get('enabled') and self._settings.get('app_id'):
+                return True
+        try:
+            cfg = load_feishu_settings(paths.DATA_DIR)
+        except Exception:
+            return False
+        return bool(cfg.get('enabled') and cfg.get('app_id'))
+
+    def update_settings(self, payload):
+        """Validate, persist settings & write-only secret, and hot-reload/reconnect the service."""
+        if not isinstance(payload, dict):
+            raise FeishuConfigError('settings', '飞书配置必须是 JSON 对象')
+        unknown = sorted(set(payload.keys()) - UPDATE_KEYS)
+        if unknown:
+            raise FeishuConfigError(unknown[0], '包含不支持的飞书配置项：%s' % unknown[0])
+
+        try:
+            current = load_feishu_settings(paths.DATA_DIR)
+        except (FeishuStorageError, FeishuConfigError):
+            current = default_feishu_settings()
+
+        clear_secret = payload.get('clear_app_secret', False)
+        if not isinstance(clear_secret, bool):
+            raise FeishuConfigError('clear_app_secret', 'clear_app_secret 必须是布尔值')
+
+        adopt_detected = payload.get('adopt_detected_open_id', False)
+        if not isinstance(adopt_detected, bool):
+            raise FeishuConfigError('adopt_detected_open_id', 'adopt_detected_open_id 必须是布尔值')
+
+        raw_secret = payload.get('app_secret', None)
+        if raw_secret is not None and not isinstance(raw_secret, str):
+            raise FeishuConfigError('app_secret', 'App Secret 必须是字符串')
+        new_secret = raw_secret.strip() if isinstance(raw_secret, str) else ''
+        if clear_secret and new_secret:
+            raise FeishuConfigError('app_secret', '不能同时传入新的 App Secret 与 clear_app_secret=true')
+        if new_secret:
+            validate_app_secret(new_secret)
+
+        persisted_patch = {k: v for k, v in payload.items() if k in PERSISTED_KEYS}
+        if adopt_detected:
+            with self._state_lock:
+                detected = self._state.get('detected_open_id')
+            if not detected or not _OPEN_ID_RE.match(str(detected)):
+                raise FeishuConfigError('adopt_detected_open_id', '尚未捕获到有效的飞书 open_id，请先发送确认卡并点击按钮')
+            persisted_patch['recipient'] = {'type': 'open_id', 'id': detected}
+            existing_ops = list(persisted_patch.get('allowed_operators')
+                                if 'allowed_operators' in persisted_patch
+                                else (current.get('allowed_operators') or []))
+            if detected not in existing_ops:
+                existing_ops.append(detected)
+            persisted_patch['allowed_operators'] = existing_ops
+
+        # Pre-validate target app_id and secret availability before mutating disk/secret store.
+        candidate_app_id = persisted_patch.get('app_id', current.get('app_id', ''))
+        if isinstance(candidate_app_id, str):
+            candidate_app_id = candidate_app_id.strip()
+
+        if new_secret and not candidate_app_id:
+            raise FeishuConfigError('app_id', '保存 App Secret 前请先填写 App ID')
+
+        store = self._secret_store()
+        if clear_secret:
+            has_secret_after = False
+        elif new_secret:
+            has_secret_after = True
+        else:
+            has_secret_after = bool(candidate_app_id and store.has(candidate_app_id))
+
+        normalized = validate_feishu_settings(persisted_patch, base=current, has_secret=has_secret_after)
+
+        # Persist secret first (or clear it), then persist settings file atomically.
+        if clear_secret:
+            for aid in {normalized['app_id'], current.get('app_id') or ''}:
+                if aid:
+                    store.delete(aid)
+        elif new_secret:
+            store.set(normalized['app_id'], new_secret)
+
+        saved = save_feishu_settings(normalized, paths.DATA_DIR, has_secret=has_secret_after)
+        self._apply_settings(saved, force_reconnect=False)
+        self.board.bump_event_seq()
+        return public_feishu_settings(saved, app_secret_set=has_secret_after)
+
+    # -- lifecycle ----------------------------------------------------------------------------
+
+    def start(self):
+        """Start according to ``feishu-settings.json`` (no network/threads when disabled)."""
+        try:
+            settings = load_feishu_settings(paths.DATA_DIR)
+        except (FeishuStorageError, FeishuConfigError) as exc:
+            with self._lock:
+                self._settings = default_feishu_settings()
+                self._settings_error = scrub(exc, 240)
+                self._last_error = self._settings_error
+            return False
+        with self._lock:
+            self._settings_error = ''
+        return self._apply_settings(settings, force_reconnect=False)
+
+    def stop(self):
+        """Stop long connection, scanner, approval subscription and background sync worker."""
+        with self._lock:
+            longconn = self._longconn
+            self._longconn = None
+            self._channel = None
+            self._api = None
+            self._conn_key = None
+            unsub = self._unsubscribe_approvals
+            self._unsubscribe_approvals = None
+            worker = self._worker
+            self._worker = None
+            scanner = self._scanner
+            self._scanner = None
+            self._running = False
+            self._seeded = False
+            self._stop_event.set()
+            self._scan_wakeup.set()
+        if unsub is not None:
+            try:
+                unsub()
+            except Exception:
+                pass
+        if longconn is not None:
+            try:
+                longconn.stop()
+            except Exception:
+                pass
+        if scanner is not None and scanner is not threading.current_thread():
+            scanner.join(timeout=2.0)
+        if worker is not None:
+            try:
+                worker.shutdown(wait=False)
+            except Exception:
+                pass
+
+    def reconnect(self):
+        """Force re-establishment of the Feishu long connection."""
+        settings = self.load_settings()
+        if not settings.get('enabled'):
+            raise FeishuConfigError('enabled', '飞书通知未启用')
+        if not settings.get('app_id') or not self._secret_is_set(settings['app_id']):
+            raise FeishuConfigError('app_secret', '飞书凭据未配置完整')
+        if not self._has_custom_longconn() and not websockets_available():
+            raise FeishuUnavailable()
+        self._apply_settings(settings, force_reconnect=True)
+        self.board.bump_event_seq()
+        return self.status()
+
+    def ensure_connected(self):
+        """Ensure long connection is running when saved settings are enabled."""
+        try:
+            settings = self.load_settings()
+        except Exception:
+            return False
+        if not settings.get('enabled'):
+            return False
+        with self._lock:
+            lc = self._longconn
+            lc_state = lc.state if lc is not None else 'idle'
+            if self._running and lc is not None and lc_state in ('connected', 'connecting', 'reconnecting'):
+                return True
+        return self._apply_settings(settings, force_reconnect=True)
+
+    def _apply_settings(self, settings, *, force_reconnect=False):
+        if not settings.get('enabled'):
+            with self._lock:
+                self._settings = dict(settings)
+                self._settings_error = ''
+                self._last_error = ''
+                self._unavailable_reason = ''
+            self.stop()
+            return False
+
+        app_id = settings.get('app_id') or ''
+        secret = self._secret_store().get(app_id) if app_id else None
+        if not app_id or not secret:
+            with self._lock:
+                self._settings = dict(settings)
+                self._last_error = '飞书凭据不完整，请填写 App ID 和 App Secret'
+            self.stop()
+            return False
+
+        try:
+            base_cfg = build_feishu_config(settings, secret, need_recipient=False)
+            full_cfg = build_feishu_config(settings, secret, need_recipient=True) if settings.get('recipient') else None
+        except FeishuConfigError as exc:
+            with self._lock:
+                self._settings = dict(settings)
+                self._last_error = scrub(exc, 240)
+            self.stop()
+            return False
+
+        conn_key = (
+            settings['domain'],
+            settings['open_base'],
+            settings['accounts_base'],
+            settings['token_api'],
+            app_id,
+            hashlib.sha256(secret.encode('utf-8')).hexdigest(),
+        )
+
+        old_longconn = None
+        need_new_conn = False
+        with self._lock:
+            self._settings = dict(settings)
+            self._settings_error = ''
+            self._last_error = ''
+            self._unavailable_reason = ''
+            same_conn = (not force_reconnect and self._conn_key == conn_key and self._api is not None)
+            if same_conn:
+                api = self._api
+                if full_cfg is not None:
+                    ch = FeishuChannel(full_cfg, api=api)
+                    ch.longconn = self._longconn
+                    self._channel = ch
+                else:
+                    self._channel = None
+                if self._longconn is None or self._longconn.state in ('stopped', 'failed'):
+                    old_longconn = self._longconn
+                    self._longconn = None
+                    need_new_conn = True
+            else:
+                old_longconn = self._longconn
+                self._longconn = None
+                api = self._make_api(base_cfg)
+                self._api = api
+                self._conn_key = conn_key
+                self._channel = FeishuChannel(full_cfg, api=api) if full_cfg is not None else None
+                need_new_conn = True
+
+            if self._worker is None:
+                self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='feishu-sync')
+            if self._unsubscribe_approvals is None and getattr(self.board, 'approvals', None) is not None:
+                self._unsubscribe_approvals = self.board.approvals.subscribe(self._on_approval_event)
+            self._stop_event.clear()
+            self._running = True
+            should_seed = not self._seeded
+
+        if old_longconn is not None:
+            try:
+                old_longconn.stop()
+            except Exception:
+                pass
+
+        if need_new_conn:
+            if self._has_custom_longconn() or websockets_available():
+                try:
+                    new_lc = self._make_longconn(base_cfg, on_card_action=self._on_raw_card_action)
+                    new_lc.start()
+                    with self._lock:
+                        if self._running:
+                            self._longconn = new_lc
+                            if self._channel is not None:
+                                self._channel.longconn = new_lc
+                        else:
+                            new_lc.stop()
+                except FeishuUnavailable as exc:
+                    with self._lock:
+                        self._unavailable_reason = scrub(exc, 240)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = scrub(exc, 240)
+            else:
+                with self._lock:
+                    self._unavailable_reason = FeishuUnavailable().args[0]
+
+        if should_seed:
+            self.seed_existing()
+            self._submit_work(self._reconcile_persisted_approvals)
+
+        # Start scanner thread if not alive.
+        with self._lock:
+            if self._running and (self._scanner is None or not self._scanner.is_alive()):
+                self._scanner = threading.Thread(target=self._scan_loop, name='feishu-scanner', daemon=True)
+                self._scanner.start()
+
+        # Yield legacy lark-cli bridge if active.
+        stop_legacy = getattr(self.board, 'stop_legacy_feishu', None)
+        if callable(stop_legacy):
+            try:
+                stop_legacy()
+            except Exception:
+                pass
+
+        return True
+
+    def _on_longconn_state(self, state, error):
+        with self._lock:
+            if error:
+                self._last_error = scrub(error, 200)
+            elif state == 'connected':
+                self._last_error = ''
+        try:
+            self.board.bump_event_seq()
+        except Exception:
+            pass
+
+    # -- status & summary ---------------------------------------------------------------------
+
+    def status(self):
+        """Detailed status snapshot for GET /api/feishu/status (local-only)."""
+        try:
+            settings = self.load_settings()
+            storage_err = ''
+        except (FeishuStorageError, FeishuConfigError) as exc:
+            settings = default_feishu_settings()
+            storage_err = scrub(exc, 240)
+
+        app_id = settings.get('app_id') or ''
+        app_secret_set = self._secret_is_set(app_id)
+        credentials_set = bool(app_id and app_secret_set)
+        recipient = settings.get('recipient')
+        recipient_set = isinstance(recipient, dict) and bool(recipient.get('type') and recipient.get('id'))
+        configured = bool(credentials_set and recipient_set)
+        ws_ok = websockets_available()
+        has_custom_lc = self._has_custom_longconn()
+
+        with self._lock:
+            lc = self._longconn
+            lc_snap = lc.status() if lc is not None else None
+            last_error = storage_err or self._settings_error or self._last_error
+            unavail = self._unavailable_reason
+
+        if lc_snap is not None:
+            conn_state = lc_snap.get('state') or 'idle'
+            if lc_snap.get('last_error'):
+                last_error = scrub(lc_snap['last_error'], 200)
+            conn_id = lc_snap.get('conn_id') or ''
+            connected_at = lc_snap.get('connected_at')
+            connections = int(lc_snap.get('connections') or 0)
+        else:
+            conn_state = 'idle'
+            conn_id = ''
+            connected_at = None
+            connections = 0
+
+        enabled = bool(settings.get('enabled'))
+        available = bool(enabled and configured and not storage_err)
+        actions = bool(enabled and credentials_set and (ws_ok or has_custom_lc) and conn_state != 'failed')
+        reason = ''
+        if storage_err:
+            reason = storage_err
+        elif not enabled:
+            reason = '飞书通知尚未启用'
+        elif not credentials_set:
+            reason = '尚未填写完整的 App ID 和 App Secret'
+        elif not ws_ok and not has_custom_lc:
+            reason = unavail or FeishuUnavailable().args[0]
+        elif conn_state == 'failed':
+            reason = '卡片按钮长连接已停止：' + (last_error or '未知错误')
+        elif not recipient_set:
+            reason = '长连接已就绪，请设置通知接收者以开启卡片推送'
+
+        with self._state_lock:
+            detected_open_id = self._state.get('detected_open_id')
+            detected_at = self._state.get('detected_at')
+            last_token_ok_at = self._state.get('last_token_ok_at')
+            last_test = dict(self._last_test_card) if isinstance(self._last_test_card, dict) else None
+
+        domain = settings.get('domain') or 'feishu'
+        legacy_present = _legacy_config_present()
+        steps = build_setup_steps(
+            domain,
+            credentials_set=credentials_set,
+            token_ok=bool(last_token_ok_at or conn_state == 'connected'),
+            connection_state=conn_state,
+            recipient_set=recipient_set,
+            test_clicked=bool(last_test and last_test.get('clicked')),
+        )
+
+        return {
+            'enabled': enabled,
+            'configured': configured,
+            'credentials_set': credentials_set,
+            'recipient_set': recipient_set,
+            'available': available,
+            'actions': actions,
+            'websockets_available': ws_ok,
+            'connection_state': conn_state,
+            'last_error': scrub(last_error, 200) if last_error else '',
+            'reason': scrub(reason, 240) if reason else '',
+            'conn_id': conn_id,
+            'connected_at': connected_at,
+            'connections': connections,
+            'domain': domain,
+            'console_url': DOMAINS.get(domain, DOMAINS['feishu'])['console'],
+            'recipient': ({'type': recipient['type'], 'id': recipient['id']} if recipient_set else None),
+            'detected_open_id': detected_open_id,
+            'detected_at': detected_at,
+            'last_test_card': last_test,
+            'legacy_bridge_detected': legacy_present,
+            'legacy_bridge_active': bool(legacy_present and not (enabled and app_id)),
+            'setup_steps': steps,
+        }
+
+    def summary(self):
+        """Lightweight in-memory summary for GET /api/summary (no I/O, no keychain, no lazy import)."""
+        with self._lock:
+            settings = self._settings
+            enabled = bool(settings.get('enabled'))
+            app_id = bool(settings.get('app_id'))
+            rec = settings.get('recipient')
+            configured = bool(enabled and app_id and self._api is not None and isinstance(rec, dict))
+            lc = self._longconn
+            lc_state = lc.state if lc is not None else ('idle' if enabled else 'disabled')
+            last_err = self._settings_error or self._last_error
+            if lc is not None and lc.last_error:
+                last_err = lc.last_error
+            if self._settings_error:
+                state = 'error'
+            elif not enabled:
+                state = 'disabled'
+            else:
+                state = lc_state
+            available = bool(enabled and self._channel is not None and not self._settings_error)
+            actions = bool(enabled and lc is not None and lc_state != 'failed' and not self._unavailable_reason)
+        return {
+            'enabled': enabled,
+            'configured': configured,
+            'state': state,
+            'available': available,
+            'actions': actions,
+            'last_error': scrub(last_err, 160) if last_err else '',
+        }
+
+    # -- test-token & test-card ---------------------------------------------------------------
+
+    def test_token(self, overrides=None):
+        """Verify App ID / App Secret via ``tenant_token(force=True)``; starts longconn if enabled."""
+        overrides = dict(overrides or {})
+        try:
+            saved = load_feishu_settings(paths.DATA_DIR)
+        except (FeishuStorageError, FeishuConfigError):
+            saved = default_feishu_settings()
+
+        domain = overrides.get('domain') if overrides.get('domain') is not None else saved.get('domain', 'feishu')
+        open_base = overrides.get('open_base') if overrides.get('open_base') is not None else saved.get('open_base', '')
+        accounts_base = (overrides.get('accounts_base') if overrides.get('accounts_base') is not None
+                         else saved.get('accounts_base', ''))
+        token_api = overrides.get('token_api') if overrides.get('token_api') is not None else saved.get('token_api', 'internal')
+        app_id = overrides.get('app_id') if overrides.get('app_id') is not None else saved.get('app_id', '')
+        if not isinstance(app_id, str):
+            raise FeishuConfigError('app_id', 'app_id 必须是字符串')
+        app_id = app_id.strip()
+
+        raw_secret = overrides.get('app_secret')
+        if raw_secret is not None and not isinstance(raw_secret, str):
+            raise FeishuConfigError('app_secret', 'App Secret 必须是字符串')
+        secret = raw_secret.strip() if isinstance(raw_secret, str) else ''
+        if not secret and app_id and app_id == saved.get('app_id'):
+            secret = self._secret_store().get(app_id) or ''
+
+        probe_settings = validate_feishu_settings({
+            'enabled': False,
+            'domain': domain,
+            'open_base': open_base,
+            'accounts_base': accounts_base,
+            'token_api': token_api,
+            'app_id': app_id,
+            'recipient': None,
+        })
+        cfg = build_feishu_config(probe_settings, secret, need_recipient=False)
+        api = self._make_api(cfg, max_attempts=2)
+        api.tenant_token(force=True)
+        expires_in = api.token_expires_in()
+
+        with self._state_lock:
+            self._state['last_token_ok_at'] = self._clock()
+        self._save_state()
+
+        if saved.get('enabled') and saved.get('app_id'):
+            self.ensure_connected()
+
+        self.board.bump_event_seq()
+        return {
+            'ok': True,
+            'expires_in': int(round(expires_in)) if expires_in is not None else 0,
+            'status': self.status(),
+        }
+
+    def send_test_card(self, overrides=None):
+        """Send an interactive test (or email ``确认是我`` bind) card."""
+        overrides = dict(overrides or {})
+        saved = load_feishu_settings(paths.DATA_DIR)
+        app_id = saved.get('app_id') or ''
+        secret = self._secret_store().get(app_id) if app_id else ''
+
+        merged = dict(saved)
+        if 'recipient' in overrides:
+            merged['recipient'] = overrides['recipient']
+        merged = validate_feishu_settings(merged)
+        cfg = build_feishu_config(merged, secret, need_recipient=True)
+
+        rec = merged['recipient']
+        mode = 'bind' if (overrides.get('mode') == 'bind' or rec['type'] == 'email') else 'test'
+        auto_bind = bool(overrides.get('auto_bind', False))
+        request_id = 'test_' + secrets.token_hex(8)
+        if mode == 'bind':
+            card_data = {
+                'request_id': request_id,
+                'title': '塔台飞书绑定确认',
+                'host': '塔台',
+                'project': '连接测试',
+                'question': '如果你收到了这张卡片，请点击下方「确认是我」完成身份绑定。塔台会记录你的飞书 open_id 并验证长连接回调。',
+                'options': [{'id': 'confirm_me', 'label': '确认是我'}],
+                'state': 'pending',
+            }
+        else:
+            card_data = {
+                'request_id': request_id,
+                'title': '塔台飞书连接测试',
+                'host': '塔台',
+                'project': '连接测试',
+                'question': '这是塔台发送的交互测试卡片。点击下方按钮验证长连接回调（不会执行任何本机操作）。',
+                'options': [{'id': 'confirm_ok', 'label': '确认收到'}],
+                'state': 'pending',
+            }
+
+        with self._lock:
+            api = self._api if (self._api is not None and self._api.config.app_id == cfg.app_id
+                                and self._api.config.open_url == cfg.open_url) else None
+        if api is None:
+            api = self._make_api(cfg, max_attempts=2)
+        channel = FeishuChannel(cfg, api=api)
+        delivery = channel.deliver(Notice('question', card_data), idempotency_key=request_id)
+
+        now = self._clock()
+        record = {
+            'request_id': request_id,
+            'message_id': delivery.message_id,
+            'mode': mode,
+            'auto_bind': auto_bind,
+            'recipient': dict(rec),
+            'card_data': card_data,
+            'created_at': now,
+            'clicked': False,
+            'operator': '',
+            'clicked_at': None,
+        }
+        with self._state_lock:
+            self._test_cards[request_id] = record
+            if len(self._test_cards) > MAX_TEST_CARDS:
+                oldest = sorted(self._test_cards.items(), key=lambda kv: kv[1]['created_at'])[:-MAX_TEST_CARDS]
+                for k, _ in oldest:
+                    self._test_cards.pop(k, None)
+            self._last_test_card = {
+                'request_id': request_id,
+                'message_id': delivery.message_id,
+                'mode': mode,
+                'clicked': False,
+                'operator': '',
+                'clicked_at': None,
+            }
+
+        if saved.get('enabled'):
+            self.ensure_connected()
+
+        self.board.bump_event_seq()
+        return {
+            'ok': True,
+            'request_id': request_id,
+            'message_id': delivery.message_id,
+            'mode': mode,
+            'recipient': dict(rec),
+            'status': self.status(),
+        }
+
+    # -- approval ticket two-way sync ---------------------------------------------------------
+
+    def _submit_work(self, fn, *args, **kwargs):
+        with self._lock:
+            worker = self._worker
+            running = self._running
+        if not running or worker is None:
+            return
+        try:
+            worker.submit(fn, *args, **kwargs)
+        except RuntimeError:
+            pass
+
+    def _on_approval_event(self, event):
+        if not isinstance(event, dict):
+            return
+        ev_type = event.get('type')
+        ticket = event.get('ticket')
+        if not isinstance(ticket, dict) or not ticket.get('id'):
+            return
+        if ev_type == approval_store.EVENT_CREATED:
+            self._submit_work(self._sync_approval_created, dict(ticket))
+        elif ev_type == approval_store.EVENT_UPDATED:
+            tid = ticket['id']
+            decided_via = (ticket.get('decided_by') or {}).get('via') if isinstance(ticket.get('decided_by'), dict) else None
+            with self._state_lock:
+                inline = tid in self._inline_feishu_tickets and decided_via == 'feishu'
+            if inline:
+                # The Feishu callback response is updating this card inline; avoid a racing PATCH.
+                with self._state_lock:
+                    entry = self._state.setdefault('approvals', {}).get(tid)
+                    if isinstance(entry, dict):
+                        entry['state'] = ticket.get('state')
+                self._save_state()
+                return
+            self._submit_work(self._sync_approval_updated, dict(ticket))
+
+    def _ticket_context(self, ticket):
+        sid = ticket.get('session_id') or ''
+        with self.board.lock:
+            task = dict(self.board.sessions.get(sid) or {}) if sid else {}
+        endpoint = ticket.get('endpoint')
+        if not endpoint or endpoint == 'unknown':
+            endpoint = _session_endpoint(self.board, sid, task) if task else ''
+        detail = ticket.get('detail') if isinstance(ticket.get('detail'), dict) else {}
+        cwd = detail.get('cwd') or task.get('cwd') or ''
+        project_name = task.get('project_name') or ''
+        host = _host_label(task.get('provider'), endpoint=endpoint)
+        url = session_url(self.board, sid) if sid else ''
+        return {
+            'session_id': sid,
+            'endpoint': endpoint,
+            'cwd': cwd,
+            'project_name': project_name,
+            'host': host,
+            'url': url,
+        }
+
+    def _sync_approval_created(self, ticket):
+        with self._lock:
+            channel = self._channel
+            settings = dict(self._settings)
+        if channel is None:
+            return
+        ctx = self._ticket_context(ticket)
+        if not should_notify(
+            settings,
+            category='approval',
+            endpoint=ctx['endpoint'],
+            project_name=ctx['project_name'],
+            cwd=ctx['cwd'],
+        ):
+            return
+        tid = ticket['id']
+        notice = Notice('approval', {'ticket': ticket, 'url': ctx['url'], 'host': ctx['host']})
+        try:
+            delivery = channel.deliver(notice, idempotency_key='apr:' + tid)
+        except Exception as exc:
+            log.warning('feishu approval card deliver failed for %s: %s', tid, scrub(exc, 160))
+            return
+        with self._state_lock:
+            self._state.setdefault('approvals', {})[tid] = {
+                'message_id': delivery.message_id,
+                'session_id': ctx['session_id'],
+                'url': ctx['url'],
+                'host': ctx['host'],
+                'state': ticket.get('state') or 'pending',
+                'at': self._clock(),
+            }
+        self._save_state()
+
+    def _sync_approval_updated(self, ticket):
+        tid = ticket['id']
+        with self._state_lock:
+            entry = dict(self._state.setdefault('approvals', {}).get(tid) or {})
+        message_id = entry.get('message_id')
+        if not message_id:
+            return
+        with self._lock:
+            channel = self._channel
+        if channel is None:
+            return
+        sid = ticket.get('session_id') or entry.get('session_id') or ''
+        url = session_url(self.board, sid) if sid else entry.get('url') or ''
+        host = entry.get('host') or _host_label(endpoint=ticket.get('endpoint'))
+        notice = Notice('approval', {'ticket': ticket, 'url': url, 'host': host})
+        try:
+            channel.update(Delivery('feishu', message_id), notice)
+        except Exception as exc:
+            log.warning('feishu approval card update failed for %s: %s', tid, scrub(exc, 160))
+            return
+        with self._state_lock:
+            stored = self._state.setdefault('approvals', {}).get(tid)
+            if isinstance(stored, dict):
+                stored['state'] = ticket.get('state') or stored.get('state')
+        self._save_state()
+
+    # -- incoming Feishu card callback handling -----------------------------------------------
+
+    def _on_raw_card_action(self, event):
+        action = action_from_event(event)
+        if action is None:
+            return None
+        try:
+            reply = self.on_action(action)
+        except Exception as exc:
+            log.warning('feishu action handler failed: %s', scrub(exc, 200))
+            return callback_response(ActionReply('处理失败，请到看板查看', 'error'))
+        return callback_response(reply if isinstance(reply, ActionReply) else None)
+
+    def on_action(self, action):
+        """Handle a card button click (``Action``) and return an ``ActionReply`` quickly (<2.5 s)."""
+        if action.kind == 'question':
+            with self._state_lock:
+                is_test = action.ref_id in self._test_cards
+            if is_test:
+                return self._handle_test_card_action(action)
+            return self._handle_question_action(action)
+        if action.kind == 'approval':
+            return self._handle_approval_action(action)
+        return ActionReply('暂不支持此操作', 'warning')
+
+    def _handle_test_card_action(self, action):
+        now = self._clock()
+        with self._state_lock:
+            entry = self._test_cards.get(action.ref_id)
+            if entry is None:
+                return ActionReply('测试卡片已过期', 'warning')
+            if now - entry.get('created_at', 0) > TEST_CARD_TTL:
+                return ActionReply('测试卡片已过期，请重新发送', 'warning')
+            operator = str(action.operator or '').strip()
+            valid_open_id = bool(_OPEN_ID_RE.match(operator))
+            entry['clicked'] = True
+            entry['clicked_at'] = now
+            if valid_open_id:
+                entry['operator'] = operator
+                self._state['detected_open_id'] = operator
+                self._state['detected_at'] = now
+            if isinstance(self._last_test_card, dict) and self._last_test_card.get('request_id') == action.ref_id:
+                self._last_test_card['clicked'] = True
+                self._last_test_card['clicked_at'] = now
+                if valid_open_id:
+                    self._last_test_card['operator'] = operator
+            mode = entry['mode']
+            auto_bind = bool(entry.get('auto_bind'))
+            chosen_label = '确认是我' if mode == 'bind' else '确认收到'
+            updated_data = dict(entry['card_data'], state='answered', answer=chosen_label, answered_via='feishu')
+            entry['card_data'] = updated_data
+
+        self._save_state()
+        if auto_bind and valid_open_id:
+            try:
+                self.update_settings({'adopt_detected_open_id': True})
+            except Exception as exc:
+                log.warning('feishu auto_bind failed: %s', scrub(exc, 160))
+        else:
+            self.board.bump_event_seq()
+
+        toast = ('已确认身份，已记录你的 open_id' if (mode == 'bind' and valid_open_id)
+                 else '测试成功，长连接回传正常')
+        return ActionReply(toast, 'success', Notice('question', updated_data))
+
+    def _handle_approval_action(self, action):
+        with self._lock:
+            settings = dict(self._settings)
+        allowed, reason = is_operator_allowed(settings, action.operator)
+        if not allowed:
+            return ActionReply(reason or '无权操作此审批卡片', 'error')
+
+        store = getattr(self.board, 'approvals', None)
+        if store is None:
+            return ActionReply('审批服务未就绪', 'error')
+
+        tid = action.ref_id
+        started = self._monotonic()
+        with self._state_lock:
+            self._inline_feishu_tickets[tid] = action.event_id or secrets.token_hex(4)
+        try:
+            result = store.decide(
+                tid,
+                action.choice,
+                decided_by={'via': 'feishu', 'device_id': action.operator or 'feishu'},
+            )
+        finally:
+            with self._state_lock:
+                self._inline_feishu_tickets.pop(tid, None)
+
+        ticket = result.ticket if isinstance(result.ticket, dict) else None
+        notice = None
+        if ticket is not None:
+            ctx = self._ticket_context(ticket)
+            notice = Notice('approval', {'ticket': ticket, 'url': ctx['url'], 'host': ctx['host']})
+
+        if result.ok:
+            deadline = float(self._runtime_options.get('handler_deadline') or 2.5)
+            if ticket is not None and (self._monotonic() - started) >= max(deadline - 0.1, 0.1):
+                # Callback response may have already hit the late reply deadline; fall back to PATCH.
+                self._submit_work(self._sync_approval_updated, dict(ticket))
+            done_text = cards.DECISION_DONE.get(action.choice, '已处理')
+            return ActionReply(done_text, 'success', notice)
+
+        if result.code == approval_store.FORBIDDEN:
+            return ActionReply('受远程权限上限限制，请在电脑端批准', 'error')
+        if result.code == approval_store.ALREADY_DECIDED:
+            return ActionReply('该审批已在别处处理', 'warning', notice)
+        if result.code == approval_store.EXPIRED_CODE:
+            return ActionReply('该审批已过期', 'warning', notice)
+        if result.code == approval_store.CLOSED:
+            return ActionReply('该审批已失效或已被撤回', 'warning', notice)
+        if result.code == approval_store.NOT_FOUND:
+            return ActionReply('审批票据不存在或看板已重启', 'warning')
+        return ActionReply('该操作当前不可用，请到看板处理', 'error')
+
+    def _handle_question_action(self, action):
+        with self._lock:
+            settings = dict(self._settings)
+        allowed, reason = is_operator_allowed(settings, action.operator)
+        if not allowed:
+            return ActionReply(reason or '无权回答此问题卡片', 'error')
+
+        with self._state_lock:
+            record = self._questions.get(action.ref_id)
+            if record is None:
+                return ActionReply('该问题卡片已过期或看板已重启', 'warning')
+            if record['state'] != 'pending':
+                return ActionReply('该问题已处理', 'warning', Notice('question', dict(record['card_data'])))
+            chosen_label = record['options_map'].get(action.choice)
+            if not chosen_label:
+                return ActionReply('无效选项，请到看板处理', 'error')
+            provider = record['provider']
+            sid = record['session_id']
+            ticket_id = record['ticket_id']
+            question_id = record['question_id']
+            original_question = record['original_question']
+
+        resolved = False
+        if provider == 'claude':
+            waits = claude_waits(self.board)
+            resolved = waits.resolve(sid, 'question', ticket_id, {original_question: chosen_label})
+            if resolved:
+                with self.board.lock:
+                    _clear_settled_followup(self.board, sid)
+        elif provider == 'antigravity':
+            waits = antigravity_waits(self.board)
+            resolved = waits.resolve(sid, 'question', ticket_id, {original_question: chosen_label})
+            if resolved:
+                with self.board.lock:
+                    _clear_settled_followup(self.board, sid)
+        elif provider == 'codex':
+            with self.board.lock:
+                fstate = self.board.followups.get(sid)
+                bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
+            if _is_bridge_with_questions(bridge):
+                try:
+                    bridge.answer_question({'question_id': ticket_id, 'answers': {question_id: chosen_label}})
+                    resolved = True
+                    with self.board.lock:
+                        _clear_settled_followup(self.board, sid)
+                except (BridgeError, ValueError):
+                    resolved = False
+
+        if resolved:
+            with self._state_lock:
+                record['state'] = 'answered'
+                record['card_data'] = dict(
+                    record['card_data'],
+                    state='answered',
+                    answer=chosen_label,
+                    answered_via='feishu',
+                )
+                updated_data = dict(record['card_data'])
+            self.board.bump_event_seq()
+            return ActionReply('已回答：' + cards.clip(chosen_label, 30), 'success', Notice('question', updated_data))
+
+        # Already answered on board / expired / cancelled.
+        final_state, final_answer, final_via = self._infer_question_resolution(record)
+        with self._state_lock:
+            record['state'] = final_state
+            record['card_data'] = dict(
+                record['card_data'],
+                state=final_state,
+                answer=final_answer,
+                answered_via=final_via,
+            )
+            updated_data = dict(record['card_data'])
+        return ActionReply('该问题已在别处处理或已过期', 'warning', Notice('question', updated_data))
+
+    # -- session scanner: seed, completions, errors, pending questions ------------------------
+
+    def trigger_scan(self):
+        """Wake the background scanner immediately (non-blocking)."""
+        self._scan_wakeup.set()
+
+    def notify_question_answered(self, session_id):
+        """Called when a question is answered via the board UI so the Feishu card syncs immediately."""
+        with self._state_lock:
+            self._recent_board_answered[session_id] = self._clock()
+        self.trigger_scan()
+
+    def _visible_sessions(self):
+        try:
+            child_ids = cli_continuations.all_child_ids()
+        except Exception:
+            child_ids = set()
+        with self.board.lock:
+            rollout_paths = getattr(self.board, 'rollout_paths', {})
+            items = []
+            for sid, task in list(getattr(self.board, 'sessions', {}).items()):
+                if not isinstance(task, dict) or sid in child_ids:
+                    continue
+                provider = task.get('provider') or 'codex'
+                visible = (
+                    task.get('observed_by_board')
+                    or task.get('created_by_board')
+                    or provider == 'trae'
+                    or sid in rollout_paths
+                )
+                if visible:
+                    items.append(dict(task))
+        return items
+
+    def _read_final_message(self, sid):
+        try:
+            transcript = read_transcript(self.board, sid)
+            return _final_assistant_message(transcript.get('messages') or [])
+        except Exception:
+            return None
+
+    def seed_existing(self):
+        """Record existing completed sessions on first enable so historical turns are never re-sent."""
+        sessions = self._visible_sessions()
+        now = self._clock()
+        changed = False
+        with self._state_lock:
+            if not self._state.get('started_at'):
+                self._state['started_at'] = now
+            active = set(self._state.get('active_sessions') or [])
+            keys = self._state.setdefault('last_completion_keys', {})
+            for task in sessions:
+                sid = task['session_id']
+                if task.get('status') == 'running':
+                    if sid not in active:
+                        active.add(sid)
+                        changed = True
+                elif task.get('status') == 'completed':
+                    final_msg = self._read_final_message(sid)
+                    key = _completion_key(task, final_msg)
+                    if keys.get(sid) != key:
+                        keys[sid] = key
+                        changed = True
+            self._state['active_sessions'] = list(active)
+            self._seeded = True
+        if changed:
+            self._save_state()
+
+    def _reconcile_persisted_approvals(self):
+        """Sync any previously sent pending approval cards whose tickets settled during a restart."""
+        store = getattr(self.board, 'approvals', None)
+        if store is None:
+            return
+        with self._state_lock:
+            pending_ids = [
+                tid for tid, entry in (self._state.get('approvals') or {}).items()
+                if isinstance(entry, dict) and entry.get('state') == 'pending' and entry.get('message_id')
+            ]
+        for tid in pending_ids:
+            ticket = store.get(tid)
+            if isinstance(ticket, dict) and ticket.get('state') != 'pending':
+                self._sync_approval_updated(ticket)
+
+    def _scan_loop(self):
+        while not self._stop_event.is_set():
+            self._scan_wakeup.clear()
+            try:
+                self.scan_once(blocking=False)
+            except Exception as exc:
+                log.warning('feishu scanner pass failed: %s', scrub(exc, 160))
+            self._scan_wakeup.wait(self._scan_interval())
+
+    def scan_once(self, *, blocking=True):
+        """One synchronous scan pass for completions/errors and pending questions."""
+        if not self._scan_lock.acquire(blocking=blocking):
+            return
+        try:
+            with self._lock:
+                if not self._running or not self._settings.get('enabled'):
+                    return
+                channel = self._channel
+                settings = dict(self._settings)
+            if channel is None:
+                return
+            sessions = self._visible_sessions()
+            active_q_keys = set()
+            for task in sessions:
+                try:
+                    self._scan_task_questions(task, settings, channel, active_q_keys)
+                except Exception as exc:
+                    log.warning('feishu question scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                try:
+                    self._scan_task_completion(task, settings, channel)
+                except Exception as exc:
+                    log.warning('feishu completion scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+            self._reconcile_resolved_questions(active_q_keys, channel)
+        finally:
+            self._scan_lock.release()
+
+    def _collect_pending_questions(self, task):
+        sid = task['session_id']
+        provider = task.get('provider') or 'codex'
+        found = []
+        if provider == 'claude':
+            for ticket in claude_waits(self.board).pending(sid, 'question'):
+                group = claude_queue.question_group(ticket)
+                found.append({
+                    'ticket_key': 'claude:%s:%s' % (sid, ticket['id']),
+                    'provider': 'claude',
+                    'ticket_id': ticket['id'],
+                    'deadline': ticket.get('deadline'),
+                    'questions': group.get('questions') or [],
+                    'original_questions': (ticket.get('detail') or {}).get('questions') or [],
+                })
+        elif provider == 'antigravity':
+            for ticket in antigravity_waits(self.board).pending(sid, 'question'):
+                group = antigravity_queue.question_group(ticket)
+                found.append({
+                    'ticket_key': 'antigravity:%s:%s' % (sid, ticket['id']),
+                    'provider': 'antigravity',
+                    'ticket_id': ticket['id'],
+                    'deadline': ticket.get('deadline'),
+                    'questions': group.get('questions') or [],
+                    'original_questions': (ticket.get('detail') or {}).get('questions') or [],
+                })
+        elif provider == 'codex':
+            with self.board.lock:
+                fstate = self.board.followups.get(sid)
+                bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
+            if _is_bridge_with_questions(bridge):
+                for group in bridge.pending_questions():
+                    found.append({
+                        'ticket_key': 'codex:%s:%s' % (sid, group['id']),
+                        'provider': 'codex',
+                        'ticket_id': str(group['id']),
+                        'deadline': None,
+                        'questions': group.get('questions') or [],
+                        'original_questions': group.get('questions') or [],
+                    })
+        return found
+
+    def _scan_task_questions(self, task, settings, channel, active_q_keys):
+        sid = task['session_id']
+        pending_items = self._collect_pending_questions(task)
+        if not pending_items:
+            return
+        endpoint = _session_endpoint(self.board, sid, task)
+        allow_send = should_notify(
+            settings,
+            category='question',
+            endpoint=endpoint,
+            project_name=task.get('project_name'),
+            cwd=task.get('cwd'),
+        )
+        for item in pending_items:
+            tkey = item['ticket_key']
+            active_q_keys.add(tkey)
+            if not allow_send:
+                continue
+            with self._state_lock:
+                if tkey in self._question_by_ticket:
+                    continue
+            questions = item['questions']
+            if not questions:
+                continue
+            orig_qs = item['original_questions']
+            request_id = 'q_' + secrets.token_hex(8)
+            options = []
+            options_map = {}
+            question_id = questions[0].get('id') or 'q0'
+            if len(questions) == 1:
+                q0 = questions[0]
+                question_text = q0.get('question') or ''
+                is_multi = bool(q0.get('multi') or (orig_qs and isinstance(orig_qs[0], dict) and orig_qs[0].get('multiSelect')))
+                raw_opts = [o for o in (q0.get('options') or [])
+                            if isinstance(o, dict) and isinstance(o.get('label'), str) and o['label'].strip()]
+                if not is_multi and raw_opts:
+                    for idx, opt in enumerate(raw_opts[:cards.MAX_OPTIONS]):
+                        label = opt['label'].strip()
+                        oid = str(idx)
+                        options.append({'id': oid, 'label': label})
+                        options_map[oid] = label
+                orig_q_text = (orig_qs[0]['question']
+                               if orig_qs and isinstance(orig_qs[0], dict) and isinstance(orig_qs[0].get('question'), str)
+                               else question_text)
+            else:
+                lines = ['%d. %s' % (i + 1, q.get('question') or '') for i, q in enumerate(questions)]
+                question_text = '\n'.join(lines) + '\n（共 %d 个问题，请打开看板作答）' % len(questions)
+                orig_q_text = question_text
+
+            card_data = {
+                'request_id': request_id,
+                'question': question_text,
+                'options': options,
+                'title': task.get('title') or sid[:8],
+                'host': _host_label(task.get('provider'), endpoint=endpoint),
+                'endpoint': endpoint,
+                'project': task.get('project_name') or '',
+                'url': session_url(self.board, sid),
+                'state': 'pending',
+            }
+            try:
+                delivery = channel.deliver(Notice('question', card_data), idempotency_key='q:' + tkey)
+            except Exception as exc:
+                log.warning('feishu question card deliver failed for %s: %s', sid, scrub(exc, 160))
+                continue
+            record = {
+                'request_id': request_id,
+                'ticket_key': tkey,
+                'provider': item['provider'],
+                'session_id': sid,
+                'ticket_id': item['ticket_id'],
+                'question_id': question_id,
+                'original_question': orig_q_text,
+                'options_map': options_map,
+                'card_data': card_data,
+                'delivery': delivery,
+                'state': 'pending',
+                'deadline': item['deadline'],
+                'created_at': self._clock(),
+            }
+            with self._state_lock:
+                self._questions[request_id] = record
+                self._question_by_ticket[tkey] = request_id
+
+    def _infer_question_resolution(self, record):
+        provider = record['provider']
+        sid = record['session_id']
+        ticket_id = record['ticket_id']
+        now = self._clock()
+        if provider in ('claude', 'antigravity'):
+            waits = claude_waits(self.board) if provider == 'claude' else antigravity_waits(self.board)
+            with waits.lock:
+                ticket = waits.tickets.get(ticket_id)
+                was_closed = ticket_id in waits.closed
+            if isinstance(ticket, dict) and ticket.get('result') is not None:
+                res = ticket['result']
+                if isinstance(res, dict) and res:
+                    ans = '、'.join(str(v) for v in res.values())
+                else:
+                    ans = str(res)
+                return 'answered', ans, 'local'
+            with self._state_lock:
+                recent_board = sid in self._recent_board_answered
+            if recent_board:
+                return 'answered', '已在看板回答', 'local'
+            if was_closed:
+                return 'cancelled', '', None
+            if isinstance(record.get('deadline'), (int, float)) and now > record['deadline']:
+                return 'expired', '', None
+            return 'answered', '已在看板回答', 'local'
+        # Codex bridge question disappeared: either answered on board or turn interrupted/finished.
+        with self._state_lock:
+            recent_board = sid in self._recent_board_answered
+        if recent_board:
+            return 'answered', '已在看板回答', 'local'
+        with self.board.lock:
+            task = self.board.sessions.get(sid) or {}
+            status = task.get('status')
+        if status == 'running':
+            return 'answered', '已在看板回答', 'local'
+        return 'answered', '已在看板处理', 'local'
+
+    def _reconcile_resolved_questions(self, active_q_keys, channel):
+        to_update = []
+        with self._state_lock:
+            pending_records = [r for r in self._questions.values() if r['state'] == 'pending']
+        for record in pending_records:
+            if record['ticket_key'] in active_q_keys:
+                continue
+            final_state, final_answer, final_via = self._infer_question_resolution(record)
+            with self._state_lock:
+                if record['state'] != 'pending':
+                    continue
+                record['state'] = final_state
+                record['card_data'] = dict(
+                    record['card_data'],
+                    state=final_state,
+                    answer=final_answer,
+                    answered_via=final_via,
+                )
+                to_update.append((record['delivery'], dict(record['card_data'])))
+        for delivery, card_data in to_update:
+            try:
+                channel.update(delivery, Notice('question', card_data))
+            except Exception as exc:
+                log.warning('feishu question card sync update failed: %s', scrub(exc, 160))
+
+    def _scan_task_completion(self, task, settings, channel):
+        sid = task['session_id']
+        status = task.get('status')
+        if status == 'running':
+            changed = False
+            with self._state_lock:
+                active = self._state.setdefault('active_sessions', [])
+                if sid not in active:
+                    active.append(sid)
+                    changed = True
+            if changed:
+                self._save_state()
+            return
+        if status != 'completed':
+            return
+
+        final_msg = self._read_final_message(sid)
+        key = _completion_key(task, final_msg)
+        now = self._clock()
+        with self._state_lock:
+            keys = self._state.setdefault('last_completion_keys', {})
+            previous = keys.get(sid)
+            if previous == key:
+                return
+            active = self._state.setdefault('active_sessions', [])
+            was_active = sid in active
+            started_at = self._state.get('started_at') or 0
+            last_active = task.get('last_activity_at')
+            historical_idle = isinstance(last_active, (int, float)) and 0 < last_active < now - 600
+            if (previous is None and not was_active
+                    and (task.get('created_at', 0) < started_at or historical_idle)):
+                keys[sid] = key
+                self._save_state()
+                return
+
+        failed = bool(task.get('last_error'))
+        category = 'error' if failed else 'completion'
+        endpoint = _session_endpoint(self.board, sid, task)
+        allowed = should_notify(
+            settings,
+            category=category,
+            endpoint=endpoint,
+            project_name=task.get('project_name'),
+            cwd=task.get('cwd'),
+        )
+        if not allowed:
+            with self._state_lock:
+                self._state.setdefault('last_completion_keys', {})[sid] = key
+                if sid in self._state.setdefault('active_sessions', []):
+                    self._state['active_sessions'].remove(sid)
+            self._save_state()
+            return
+
+        with self._state_lock:
+            cards_map = self._state.setdefault('completion_cards', {})
+            prev_card = dict(cards_map.get(sid) or {})
+
+        merge_window = self._merge_seconds()
+        recent = bool(prev_card.get('message_id') and (now - prev_card.get('at', 0)) < merge_window)
+        count = int(prev_card.get('count', 1)) + 1 if recent else 1
+
+        step = (final_msg or {}).get('next_step') if isinstance(final_msg, dict) else None
+        recap = step.get('recap') if isinstance(step, dict) else ''
+        if failed:
+            summary_text = _plain_summary(task.get('last_error') or '')
+        else:
+            summary_text = _plain_summary(recap or (final_msg or {}).get('text') or '')
+        note = ('10 分钟内第 %d 次完成' % count) if count > 1 else ''
+        url = session_url(self.board, sid)
+        host = _host_label(task.get('provider'), endpoint=endpoint)
+        card_data = {
+            'title': task.get('title') or sid[:8],
+            'host': host,
+            'endpoint': endpoint,
+            'project': task.get('project_name') or '',
+            'summary': summary_text,
+            'url': url,
+            'failed': failed,
+            'duration': _duration_text(task.get('last_turn_duration_ms')),
+            'note': note,
+        }
+        try:
+            delivery = channel.deliver(Notice('completion', card_data), idempotency_key='done:%s:%s' % (sid, key[:24]))
+        except Exception as exc:
+            log.warning('feishu completion card deliver failed for %s: %s', sid, scrub(exc, 160))
+            return
+
+        with self._state_lock:
+            self._state.setdefault('last_completion_keys', {})[sid] = key
+            if sid in self._state.setdefault('active_sessions', []):
+                self._state['active_sessions'].remove(sid)
+            self._state.setdefault('completion_cards', {})[sid] = {
+                'message_id': delivery.message_id,
+                'at': now,
+                'count': count,
+                'title': card_data['title'],
+                'host': host,
+                'project': card_data['project'],
+                'url': url,
+            }
+        self._save_state()
+
+        if recent and prev_card.get('message_id') and prev_card['message_id'] != delivery.message_id:
+            folded = {
+                'title': prev_card.get('title') or card_data['title'],
+                'host': prev_card.get('host') or host,
+                'project': prev_card.get('project') or card_data['project'],
+                'url': url,
+                'superseded': True,
+            }
+            try:
+                channel.update(Delivery('feishu', prev_card['message_id']), Notice('completion', folded))
+            except Exception as exc:
+                log.warning('feishu fold earlier card failed for %s: %s', sid, scrub(exc, 160))
