@@ -330,10 +330,11 @@ def _reconstruct_js_api_target(expr):
     tmpl_m = re.search(r'`(/api/[^`]+)`', arg0)
     if tmpl_m:
         raw = tmpl_m.group(1)
+        raw = re.sub(r'\$\{(?:qs|query)\}', f'?session_id={SID}', raw)
         raw = re.sub(r'\$\{[^}]+\}', SID, raw)
         if '/approvals/' in raw:
             raw = raw.replace(SID, TICKET_SAMPLE)
-        return raw.split('?', 1)[0]
+        return raw if '?session_id=' in raw else raw.split('?', 1)[0]
     lit_m = re.search(r"""['"](/api/[A-Za-z0-9._/-]+(?:\?[A-Za-z0-9._=&%-]*)?)['"]""", arg0)
     if not lit_m:
         return None
