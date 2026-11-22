@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
 from tatai.core import transcripts as core_transcripts
 from tatai.core import board as core_board
-from tatai import paths
+from tatai import paths, storage
 
 
 def conversation():
@@ -55,10 +55,10 @@ class ArchiveTests(unittest.TestCase):
             board = SimpleNamespace(lock=threading.RLock(), sessions={'s1': {}})
             with patch.object(paths, 'ARCHIVED_FILE', path):
                 self.assertTrue(core_board.Board.set_archived(board, 's1', True))
-                self.assertIn('s1', json.loads(path.read_text()))
+                self.assertIn('s1', storage.load_archived_sessions(Path(root)))
                 self.assertFalse(core_board.Board.set_archived(board, 'unknown', True))
                 self.assertTrue(core_board.Board.set_archived(board, 's1', False))
-                self.assertEqual(json.loads(path.read_text()), {})
+                self.assertEqual(storage.load_archived_sessions(Path(root)), {})
 
 
 if __name__ == '__main__':

@@ -19,7 +19,7 @@ from tatai.web.handlers import followups as followup_handlers
 import session_hosts
 from tatai.core import board as core_board
 from tatai.hosts.codex import turns as codex_turns
-from tatai import paths
+from tatai import paths, storage
 
 SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=')
@@ -100,10 +100,11 @@ class BoardHTTPTest(unittest.TestCase):
             status,body=self.call(f'/api/sessions/{SID}/followup','POST',
                 {'prompt':'查看图片','image_ids':[image_id],'client_request_id':'http-photo-request'})
             self.assertEqual(status,202);bridge.return_value.start.assert_called_once()
-        self.assertTrue((self.folder/'followup-requests.json').is_file())
+        self.assertTrue((self.folder/'board-state.sqlite3').is_file())
+        self.assertIn(f'{SID}:http-photo-request',storage.load_followup_requests(self.folder))
         self.assertEqual(self.call(f'/api/sessions/{SID}/questions','POST',{'answers':{}})[0],200)
         self.assertEqual(self.call(f'/api/sessions/{SID}/read','POST',{})[0],200)
-        self.assertIn(SID,json.loads((self.folder/'read-markers.json').read_text()))
+        self.assertIn(SID,storage.load_read_markers(self.folder))
         result={'project':{'name':'项目','roots':[{'path':str(self.folder)}]}}
         with patch.object(codex_handlers,'query_app_server',side_effect=[[result]]),patch.object(codex_handlers,'AppServerBridge') as bridge:
             bridge.return_value.start_error=None;bridge.return_value.task_id='01a13323-1f19-7ec2-af68-1fe2ce0cd6af'
