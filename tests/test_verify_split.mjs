@@ -53,7 +53,7 @@ test('changing one literal is reported where it happened', {skip}, () => {
   assert.equal(found.length, 1);
   // Inside a function: the function, the path to the literal and both positions.
   assertReported(replaceOnce(page, "return '已完成'\n}", "return '已完成 '\n}"),
-    'script', /^function taskStatusLabel differs at body\.body\[\d+\]\.argument\.raw: .*before page \d+:\d+ .*after page \d+:\d+/);
+    'script', /^function taskStatusLabel differs at body\.body\[\d+\]\.argument\.value: "已完成" before, "已完成 " after; before page \d+:\d+ .*after page \d+:\d+/);
   // Same value, different spelling: still a change to the literal.
   assertReported(replaceOnce(page, 'setInterval(loadModels,300000);', 'setInterval(loadModels,3e5);'), 'script', /"300000" before, "3e5" after/);
 });

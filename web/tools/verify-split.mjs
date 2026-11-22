@@ -85,7 +85,9 @@ function firstDifference(a, b, at = '', na = a, nb = b) {
     return null;
   }
   if (a && b && typeof a === 'object' && typeof b === 'object') {
-    const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => !POSITION_KEYS.has(k)).sort();
+    // acorn lists a node's children in source order; keep that order so the first difference is the
+    // first one in the text.
+    const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => !POSITION_KEYS.has(k));
     for (const key of keys) {
       if (key === 'value' && (a.regex || b.regex)) continue;
       const d = firstDifference(a[key], b[key], at ? `${at}.${key}` : key, na, nb);
@@ -94,7 +96,9 @@ function firstDifference(a, b, at = '', na = a, nb = b) {
     return null;
   }
   const same = typeof a === 'bigint' || typeof b === 'bigint' ? String(a) === String(b) : Object.is(a, b);
-  return same ? null : {path: at, detail: `${JSON.stringify(String(a))} before, ${JSON.stringify(String(b))} after`, before: na, after: nb};
+  if (same) return null;
+  const show = x => x && typeof x === 'object' ? (x.type || 'a node') : x === undefined ? 'nothing' : JSON.stringify(String(x));
+  return {path: at, detail: `${show(a)} before, ${show(b)} after`, before: na, after: nb};
 }
 
 // Longest common subsequence alignment of two lists of keys: a list of [i, j] pairs where either side
