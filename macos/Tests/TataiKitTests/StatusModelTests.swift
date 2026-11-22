@@ -58,6 +58,48 @@ final class PayloadTests: XCTestCase {
         XCTAssertEqual(snapshot.trae?.status, "not_connected")
         XCTAssertNil(SessionsSnapshot.decode(Data("{}".utf8)))
     }
+
+    func testDecodesServiceSummaryAndActivity() throws {
+        let summaryBody = try JSONSerialization.data(withJSONObject: [
+            "running_count": 2,
+            "needs_action_count": 1,
+            "unread_count": 3,
+            "total_count": 5,
+            "booted_at": 1700000000.5,
+            "event_seq": 42,
+            "hosts": [
+                "codex": ["relay_connected": true, "sessions": 2],
+                "claude": ["status": "hooks_observed", "sessions": 1],
+                "antigravity": ["status": "hooks_observed", "transport_mode": "app",
+                                "plugin_enabled": true, "sidecar_connected": false, "sessions": 1],
+                "trae": ["status": "not_connected", "sessions": 0],
+            ],
+        ] as [String: Any])
+        let summary = try XCTUnwrap(ServiceSummary.decode(summaryBody))
+        XCTAssertEqual(summary.runningCount, 2)
+        XCTAssertEqual(summary.needsActionCount, 1)
+        XCTAssertEqual(summary.unreadCount, 3)
+        XCTAssertEqual(summary.totalCount, 5)
+        XCTAssertEqual(summary.codexAppConnected, true)
+        XCTAssertEqual(summary.codexSessions, 2)
+        XCTAssertEqual(summary.claude?.status, "hooks_observed")
+        XCTAssertEqual(summary.claude?.sessions, 1)
+        XCTAssertEqual(summary.antigravity?.sidecarConnected, false)
+        XCTAssertEqual(summary.trae?.status, "not_connected")
+        XCTAssertEqual(summary.bootedAt, 1700000000.5)
+        XCTAssertEqual(summary.eventSeq, 42)
+        XCTAssertNil(ServiceSummary.decode(Data("{}".utf8)))
+
+        let activityBody = try JSONSerialization.data(withJSONObject: [
+            "active_cli_turns": 1,
+            "pending_followups": 2,
+            "active_count": 3,
+            "idle": false,
+        ] as [String: Any])
+        let activity = try XCTUnwrap(ServiceActivity.decode(activityBody))
+        XCTAssertEqual(activity, ServiceActivity(activeCliTurns: 1, pendingFollowups: 2, activeCount: 3, idle: false))
+        XCTAssertNil(ServiceActivity.decode(Data("{}".utf8)))
+    }
 }
 
 final class StatusReducerTests: XCTestCase {
