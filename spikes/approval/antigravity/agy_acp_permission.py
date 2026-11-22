@@ -9,6 +9,8 @@ its `session/request_permission` requests. Standard library only.
   --cancel-after     send a session/cancel notification this many seconds after a request arrives
   --crash-after      exit abruptly (no answer) this many seconds after a request arrives
   --resume ID        session/resume (or session/load) an existing conversation instead of session/new
+  --inspect          no model call: with --resume, list what the agent sends within 10 seconds of resuming
+  --skip-permissions start `agy acp --dangerously-skip-permissions` (the turbo tier)
 
 Every line sent and received is appended to --log as JSONL with a timestamp.
 Note: the board's Antigravity plugin cannot be disabled for a single `agy` process (its switch lives in
@@ -38,6 +40,9 @@ def parse_args(argv=None):
     p.add_argument('--crash-after', type=float, default=None)
     p.add_argument('--resume', default=None)
     p.add_argument('--probe', action='store_true')
+    p.add_argument('--inspect', action='store_true',
+                   help='no model call: with --resume, list what the agent sends within 10 seconds of resuming')
+    p.add_argument('--skip-permissions', action='store_true', help='start `agy acp --dangerously-skip-permissions`')
     p.add_argument('--timeout', type=float, default=1800.0)
     p.add_argument('--log', default=None)
     return p.parse_args(argv)
@@ -115,7 +120,8 @@ def pick_option(options, decision):
 def main(argv=None):
     args = parse_args(argv)
     log_path = args.log or str(Path(args.cwd) / ('acp-%d.jsonl' % time.time()))
-    rpc = Rpc([args.agy, 'acp'], args.cwd, log_path)
+    rpc = Rpc([args.agy, 'acp'] + (['--dangerously-skip-permissions'] if args.skip_permissions else []),
+              args.cwd, log_path)
     with open(Path(log_path).with_suffix('.pid'), 'w') as fh:
         fh.write(str(rpc.proc.pid))
     backlog = []
@@ -135,7 +141,20 @@ def main(argv=None):
         return 1
     result = resp.get('result') or {}
     print('session:', session_id, 'modes:', json.dumps(result.get('modes'), ensure_ascii=False)[:800])
-    if args.probe:
+    if args.inspect:
+        for msg in backlog:
+            print('during resume:', msg.get('method'), json.dumps(msg.get('params'), ensure_ascii=False)[:300])
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            try:
+                msg = rpc.inbox.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if msg is None:
+                break
+            print('after resume:', msg.get('method'), 'REQUEST' if 'id' in msg else '',
+                  json.dumps(msg.get('params'), ensure_ascii=False)[:300], flush=True)
+    if args.probe or args.inspect:
         rpc.proc.terminate()
         print('acp log:', log_path)
         return 0
