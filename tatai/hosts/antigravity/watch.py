@@ -1,0 +1,147 @@
+"""Antigravity background session sync: discover human conversations, reconcile running/idle
+state and return session IDs whose queued follow-ups are ready to dispatch.
+
+This module stays strictly inside the host layer (backend-split-plan.md 3.1, C1):
+it never imports cross-host dispatchers such as `tatai.core.dispatch`; instead
+`tatai.core.watchers` calls it and launches `dispatch_ready_cli_followups` when
+`dispatch_queued` is non-empty.
+"""
+from pathlib import Path
+import time
+
+import antigravity_sessions
+import cli_continuations
+from confirmation_gate import finish_board_restatement, pending_board_request
+import session_hosts
+
+from tatai.core.followup_state import pending_cli_followups
+from tatai.core.observed import persist_observed
+from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, antigravity_waits
+from tatai.hosts.origins import apply_session_origin
+
+
+def sync_antigravity_sessions(board, gemini_home=None):
+    """Discover existing and active Antigravity human conversations and sync summary metadata.
+
+    Returns `(changed, dispatch_queued)` where `dispatch_queued` is the list of
+    session IDs that just settled to idle while having a queued board follow-up.
+    """
+    sessions, subagent_natives = antigravity_sessions.discover_sessions(gemini_home=gemini_home)
+    changed = False
+    now = time.time()
+    for sub_native in subagent_natives:
+        sub_sid = session_hosts.canonical('antigravity', sub_native)
+        with board.lock:
+            if sub_sid not in board.excluded_sessions:
+                board.excluded_sessions.add(sub_sid)
+            if board.sessions.pop(sub_sid, None) is not None:
+                board.followups.pop(sub_sid, None)
+                changed = True
+
+    child_ids = cli_continuations.all_child_ids()
+    sidecar_idle_completions = []
+    dispatch_queued = []
+    for item in sessions:
+        native_id = item['native_session_id']
+        cwd = item.get('cwd')
+        sid = session_hosts.register('antigravity', native_id, cwd)
+        root_sid = cli_continuations.root_for_child(sid, 'antigravity') if sid in child_ids else None
+        with board.lock:
+            if sid in board.excluded_sessions:
+                continue
+            if item.get('transcript_path'):
+                board.antigravity_transcripts[sid] = Path(item['transcript_path'])
+            if root_sid:
+                if board.sessions.pop(sid, None) is not None:
+                    board.followups.pop(sid, None)
+                    changed = True
+                root_task = board.sessions.get(root_sid)
+                if root_task:
+                    if isinstance(item.get('last_turn_tokens'), int) and root_task.get('last_turn_tokens') != item['last_turn_tokens']:
+                        root_task['last_turn_tokens'] = item['last_turn_tokens']
+                        changed = True
+                    if item.get('updated_at') and item['updated_at'] > root_task.get('last_activity_at', 0):
+                        root_task['last_activity_at'] = item['updated_at']
+                        root_task['updated_at'] = max(root_task.get('updated_at', 0), item['updated_at'])
+                        changed = True
+                continue
+            waits = antigravity_waits(board)
+            active_hook = bool(waits.pending(sid, 'question'))
+            fstate = board.followups.get(sid) or {}
+            is_sidecar_f = fstate.get('transport') == 'app_sidecar'
+            sidecar_starting = is_sidecar_f and fstate.get('status') in {'starting', 'waiting_relay'}
+            sidecar_running = is_sidecar_f and fstate.get('status') == 'running'
+            active_cli_bridge = (not is_sidecar_f) and fstate.get('status') in {'starting', 'running'}
+            active_bridge = active_cli_bridge or sidecar_starting
+            current = board.sessions.get(sid)
+            if current is None:
+                created_at = item.get('created_at') or item.get('updated_at') or now
+                updated_at = item.get('updated_at') or created_at
+                row = {
+                    'session_id': sid,
+                    'provider': 'antigravity',
+                    'native_session_id': native_id,
+                    'title': item['title'],
+                    'cwd': cwd,
+                    'project_name': Path(cwd).name if cwd else '本地任务',
+                    'created_at': created_at,
+                    'updated_at': updated_at,
+                    'last_activity_at': updated_at,
+                    'status': 'running' if (item.get('running') or active_hook or active_bridge or sidecar_running) else 'completed',
+                    'status_pending': False,
+                    'observed_by_board': True,
+                    'app_unread': False,
+                }
+                if item.get('prompt_at'):
+                    row['prompt_at'] = item['prompt_at']
+                if isinstance(item.get('last_turn_tokens'), int):
+                    row['last_turn_tokens'] = item['last_turn_tokens']
+                apply_session_origin(row, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir'))
+                board.sessions[sid] = row
+                changed = True
+                continue
+            if apply_session_origin(current, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir')):
+                changed = True
+            summary_title = item.get('summary_title')
+            if summary_title and current.get('title') != summary_title:
+                current['title'] = summary_title
+                changed = True
+            if cwd and current.get('cwd') != cwd:
+                current['cwd'] = cwd
+                current['project_name'] = Path(cwd).name
+                changed = True
+            if isinstance(item.get('last_turn_tokens'), int) and current.get('last_turn_tokens') != item['last_turn_tokens']:
+                current['last_turn_tokens'] = item['last_turn_tokens']
+                changed = True
+            if item.get('prompt_at') and item['prompt_at'] > current.get('prompt_at', 0):
+                current['prompt_at'] = item['prompt_at']
+                changed = True
+            if item.get('updated_at') and item['updated_at'] > current.get('last_activity_at', 0):
+                current['last_activity_at'] = item['updated_at']
+                current['updated_at'] = max(current.get('updated_at', 0), item['updated_at'])
+                changed = True
+            recent_stop = current.get('last_event') == 'Stop' and (now - (current.get('updated_at') or 0)) < 5
+            if current.get('status_pending') and item.get('idle') and not active_hook and not active_bridge and not sidecar_running:
+                current.update(status='completed', status_pending=False, last_event='host_idle_verified')
+                changed = True
+            elif current.get('status') == 'completed' and (item.get('running') or active_cli_bridge) and not recent_stop:
+                current.update(status='running', status_pending=False)
+                changed = True
+            elif (current.get('status') == 'running' and item.get('idle') and not active_hook
+                  and not active_bridge and now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)):
+                current.update(status='completed', status_pending=False, app_unread=True)
+                changed = True
+                if sidecar_running:
+                    sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
+                if sid in pending_cli_followups(board):
+                    dispatch_queued.append(sid)
+    for sid, native_id, tpath, stage in sidecar_idle_completions:
+        if stage == 'restating' and (pending_board_request(sid) or {}).get('phase') == 'restating':
+            restatement = _latest_antigravity_assistant_text(board, sid, native_id=native_id, transcript_hint=tpath)
+            awaiting = finish_board_restatement(sid, summary=restatement if isinstance(restatement, str) else '')
+            board.update_followup(sid, status='completed', confirmation_pending=awaiting)
+        else:
+            board.update_followup(sid, status='completed')
+    if changed:
+        persist_observed(board)
+    return changed, dispatch_queued
