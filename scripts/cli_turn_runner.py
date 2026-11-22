@@ -1,9 +1,15 @@
-"""Non-interactive streaming Turbo CLI runner for Claude (`claude -p`) and Antigravity (`agy -p`).
+"""Non-interactive streaming CLI runner for Claude (`claude -p`) and Antigravity (`agy -p`).
 
 Runs both board-created sessions ("+ 新建") and board follow-ups on existing
-Desktop App / CLI sessions without detached `screen` sessions or manual
-permission prompts. Supports instant process-group interruption (`interrupt()`).
+Desktop App / CLI sessions without detached `screen` sessions.
+
+For Claude, supports both the legacy Turbo argv path (for backwards compatibility)
+and the streaming stdio control protocol (`--input-format stream-json` +
+`--permission-prompt-tool stdio`, decisions.md D7 / approvals.md 11.1), handling
+`can_use_tool` approvals, `AskUserQuestion` question cards, `control_cancel_request`,
+and clean `interrupt` control requests.
 """
+import copy
 import json
 import os
 from pathlib import Path
@@ -16,15 +22,42 @@ import threading
 import time
 import uuid
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
 import antigravity_launch
 import antigravity_statusline
+import claude_followups
 import claude_launch
 import claude_statusline
 from observed_sessions import clean_model_name
 
+from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
+
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.IGNORECASE)
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+
+CLAUDE_TIER_PERMISSION_MODES = {
+    apolicy.ASK: 'default',
+    apolicy.AUTO_EDIT: 'acceptEdits',
+    apolicy.TURBO: 'bypassPermissions',
+}
+CLAUDE_READ_ONLY_TOOLS = frozenset({'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'})
+CLAUDE_TOOL_KINDS = {
+    'Bash': 'command',
+    'Edit': 'file_change',
+    'Write': 'file_change',
+    'MultiEdit': 'file_change',
+    'NotebookEdit': 'file_change',
+    'WebFetch': 'network',
+    'WebSearch': 'network',
+    'ExitPlanMode': 'plan',
+}
+STOPPED_ERROR = '这条追问已在看板上停止，没有执行完'
+DENY_STOPPED_ERROR = '已在看板上拒绝这次操作并停止这一轮'
+CLAUDE_PROCESS_GONE_REASON = 'Claude 进程已退出，请重新发起'
 
 
 def clean_cli_env(*, root_session_id=None, launch_id=None, data_dir=None, port=None):
@@ -60,6 +93,26 @@ def validate_model_effort(provider, model, effort):
             raise ValueError('不支持的思考深度')
 
 
+def claude_settings_allow_rules(session_rules, session_id, *, endpoint=None, cwd=None):
+    """Translate exact per-session Bash rules into `--settings` `permissions.allow` entries."""
+    if session_rules is None or not session_id:
+        return []
+    cwd_real = arules.resolve_path(cwd) if cwd else None
+    out = []
+    for rule in session_rules.list(session_id):
+        if endpoint and rule.get('endpoint') and rule['endpoint'] != endpoint:
+            continue
+        if rule.get('type') == 'command' and rule.get('tool') == 'Bash':
+            if cwd_real and rule.get('cwd') and rule['cwd'] != cwd_real:
+                continue
+            cmd = rule.get('command')
+            if isinstance(cmd, str) and cmd.strip():
+                entry = f'Bash({cmd.strip()})'
+                if entry not in out:
+                    out.append(entry)
+    return out
+
+
 def build_claude_command(
     cwd,
     prompt,
@@ -76,10 +129,24 @@ def build_claude_command(
     usage_path=None,
     claude_bin=None,
     config_path=None,
+    permission_tier=None,
+    stdio_control=None,
+    allowed_rules=(),
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('prompt')
     validate_model_effort('claude', model, effort)
+    if permission_tier is None:
+        perm_mode = 'bypassPermissions'
+    elif permission_tier in CLAUDE_TIER_PERMISSION_MODES:
+        perm_mode = CLAUDE_TIER_PERMISSION_MODES[permission_tier]
+    else:
+        raise ValueError(f'不支持的 Claude 权限档位：{permission_tier}')
+    if stdio_control is None:
+        use_stdio = permission_tier in (apolicy.ASK, apolicy.AUTO_EDIT)
+    else:
+        use_stdio = bool(stdio_control)
+
     claude = claude_bin or claude_launch.resolve_claude()
     if not claude:
         raise RuntimeError('本机没有找到 claude 命令行')
@@ -87,10 +154,21 @@ def build_claude_command(
     command = [
         claude,
         '-p',
-        '--permission-mode', 'bypassPermissions',
-        '--output-format', 'stream-json',
-        '--verbose',
+        '--permission-mode', perm_mode,
     ]
+    if use_stdio:
+        command += [
+            '--input-format', 'stream-json',
+            '--output-format', 'stream-json',
+            '--verbose',
+            '--permission-prompt-tool', 'stdio',
+        ]
+    else:
+        command += [
+            '--output-format', 'stream-json',
+            '--verbose',
+        ]
+
     if mode == 'new':
         if not target_native_id:
             target_native_id = str(uuid.uuid4())
@@ -122,8 +200,12 @@ def build_claude_command(
         if skipped:
             settings['disabledMcpjsonServers'] = skipped
     files = [str(Path(p)) for p in readable if p]
-    if files:
-        settings['permissions'] = {'allow': ['Read(/' + p + ')' for p in files if Path(p).is_absolute()]}
+    allow_list = ['Read(/' + p + ')' for p in files if Path(p).is_absolute()]
+    for rule in allowed_rules or ():
+        if isinstance(rule, str) and rule.strip() and rule.strip() not in allow_list:
+            allow_list.append(rule.strip())
+    if allow_list:
+        settings['permissions'] = {'allow': allow_list}
     exempt = []
     for folder in upload_dirs or ():
         folder = str(folder)
@@ -143,7 +225,8 @@ def build_claude_command(
     if settings:
         command += ['--settings', json.dumps(settings, ensure_ascii=False)]
 
-    command += ['--', prompt.strip()]
+    if not use_stdio:
+        command += ['--', prompt.strip()]
     return command
 
 
@@ -257,6 +340,71 @@ def _extract_error(record):
     return None
 
 
+def _claude_tool_kind(tool_name):
+    if tool_name in CLAUDE_TOOL_KINDS:
+        return CLAUDE_TOOL_KINDS[tool_name]
+    if isinstance(tool_name, str) and tool_name.startswith('mcp__'):
+        return 'mcp'
+    return 'other'
+
+
+def _claude_files_from_input(tool_name, tool_input, cwd=None):
+    files = []
+    if not isinstance(tool_input, dict):
+        return files
+    if tool_name == 'Write':
+        fpath = tool_input.get('file_path')
+        if isinstance(fpath, str) and fpath:
+            resolved = arules.resolve_path(fpath, cwd)
+            exists = bool(resolved and os.path.exists(resolved))
+            files.append({
+                'path': fpath,
+                'change': 'update' if exists else 'add',
+                'new_text': tool_input.get('content'),
+            })
+    elif tool_name == 'Edit':
+        fpath = tool_input.get('file_path')
+        if isinstance(fpath, str) and fpath:
+            files.append({
+                'path': fpath,
+                'change': 'update',
+                'old_text': tool_input.get('old_string'),
+                'new_text': tool_input.get('new_string'),
+            })
+    elif tool_name == 'MultiEdit':
+        fpath = tool_input.get('file_path')
+        if isinstance(fpath, str) and fpath:
+            edits = tool_input.get('edits') if isinstance(tool_input.get('edits'), list) else []
+            old_parts = [e.get('old_string', '') for e in edits if isinstance(e, dict)]
+            new_parts = [e.get('new_string', '') for e in edits if isinstance(e, dict)]
+            entry = {'path': fpath, 'change': 'update'}
+            if old_parts:
+                entry['old_text'] = '\n---\n'.join(str(x) for x in old_parts)
+            if new_parts:
+                entry['new_text'] = '\n---\n'.join(str(x) for x in new_parts)
+            files.append(entry)
+    elif tool_name == 'NotebookEdit':
+        fpath = tool_input.get('notebook_path')
+        if isinstance(fpath, str) and fpath:
+            files.append({
+                'path': fpath,
+                'change': 'update',
+                'new_text': tool_input.get('new_source'),
+            })
+    return files
+
+
+def _rewrite_suggestions_for_session(suggestions):
+    """Force every Claude permission suggestion's destination to `session` (never localSettings)."""
+    out = []
+    for item in suggestions or ():
+        if isinstance(item, dict):
+            copied = copy.deepcopy(item)
+            copied['destination'] = 'session'
+            out.append(copied)
+    return out
+
+
 class CliTurnRunner:
     """Manage one non-interactive `claude -p` or `agy -p` turn in a background thread."""
 
@@ -277,6 +425,15 @@ class CliTurnRunner:
         on_session_id=None,
         on_complete=None,
         popen=None,
+        prompt=None,
+        permission_tier=None,
+        stdio_control=False,
+        approval_store=None,
+        endpoint=None,
+        question_waits=None,
+        workspace_roots=(),
+        ticket_ttl=None,
+        cancel_grace=2.5,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
@@ -293,6 +450,16 @@ class CliTurnRunner:
         self.on_complete = on_complete
         self._popen = popen or subprocess.Popen
 
+        self.prompt = prompt.strip() if isinstance(prompt, str) and prompt.strip() else None
+        self.permission_tier = permission_tier
+        self.stdio_control = bool(stdio_control)
+        self.approval_store = approval_store
+        self.endpoint = endpoint or ('claude_cli' if provider == 'claude' else 'antigravity_cli')
+        self.question_waits = question_waits
+        self.workspace_roots = tuple(workspace_roots or ())
+        self.ticket_ttl = ticket_ttl
+        self.cancel_grace = float(cancel_grace)
+
         self.process = None
         self.completed = False
         self.stop_requested = threading.Event()
@@ -302,7 +469,17 @@ class CliTurnRunner:
         self.latest_text = ''
         self.detected_model = None
         self.stream_error = None
+        self.denied_and_stopped = False
+        self.tickets = []
+        self.auto_approvals = []
+
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
+        self._stdin_closed = False
+        self._open_approvals = {}   # request_id -> {'ticket_id', 'input', 'suggestions'}
+        self._open_questions = {}   # request_id -> {'ticket_id', 'cancel'}
+        self._finished = threading.Event()
+        self._result_received = False
 
     def _notify_session_id(self, native_id):
         with self._lock:
@@ -310,12 +487,12 @@ class CliTurnRunner:
                 return False
             changed = self.native_session_id != native_id
             self.native_session_id = native_id
-        self.session_ready.set()
         if changed and self.on_session_id is not None:
             try:
                 self.on_session_id(native_id, self)
             except Exception:
                 pass
+        self.session_ready.set()
         return True
 
     def bind_external_native_id(self, native_id):
@@ -323,6 +500,343 @@ class CliTurnRunner:
         if isinstance(native_id, str) and UUID_RE.fullmatch(native_id):
             return self._notify_session_id(native_id.lower())
         return False
+
+    # -- stdio control helpers ---------------------------------------------
+
+    def _write_stdin(self, message):
+        data = json.dumps(message, ensure_ascii=False) + '\n'
+        with self._stdin_lock:
+            proc = self.process
+            if self._stdin_closed or proc is None or proc.stdin is None:
+                return False
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def _close_stdin(self):
+        with self._stdin_lock:
+            self._stdin_closed = True
+            proc = self.process
+            if proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+    def _send_control_response(self, request_id, response_body):
+        ok = self._write_stdin({
+            'type': 'control_response',
+            'response': {
+                'subtype': 'success',
+                'request_id': request_id,
+                'response': response_body,
+            },
+        })
+        if not ok:
+            raise RuntimeError('写入 Claude 控制管道失败')
+
+    def _send_interrupt_control(self):
+        return self._write_stdin({
+            'type': 'control_request',
+            'request_id': 'int_' + uuid.uuid4().hex[:12],
+            'request': {'subtype': 'interrupt'},
+        })
+
+    def _supersede_open_approvals(self, reason, *, state=amodel.SUPERSEDED):
+        with self._lock:
+            open_map, self._open_approvals = self._open_approvals, {}
+        if self.approval_store is None:
+            return
+        for item in open_map.values():
+            tid = item.get('ticket_id')
+            if tid:
+                if state == amodel.CANCELLED:
+                    self.approval_store.cancel(tid, reason)
+                else:
+                    self.approval_store.supersede(tid, reason)
+
+    def _cancel_open_questions(self):
+        with self._lock:
+            q_map, self._open_questions = self._open_questions, {}
+        for item in q_map.values():
+            item['cancel'].set()
+            if self.question_waits is not None and item.get('ticket_id'):
+                self.question_waits.close(item['ticket_id'])
+
+    def _handle_control_cancel(self, record):
+        rid = record.get('request_id')
+        if not isinstance(rid, str):
+            return
+        with self._lock:
+            approval_item = self._open_approvals.pop(rid, None)
+            question_item = self._open_questions.pop(rid, None)
+        if approval_item is not None and approval_item.get('ticket_id') and self.approval_store is not None:
+            self.approval_store.supersede(approval_item['ticket_id'], amodel.REASON_WITHDRAWN)
+        if question_item is not None:
+            question_item['cancel'].set()
+            if self.question_waits is not None and question_item.get('ticket_id'):
+                self.question_waits.close(question_item['ticket_id'])
+
+    def _wait_claude_question(self, request_id, ticket_id, tool_input, cancel_event):
+        answered = False
+        try:
+            while not cancel_event.is_set() and not self.stop_requested.is_set() and not self.completed:
+                polled = self.question_waits.poll(ticket_id)
+                if polled is None:
+                    break
+                if polled['result'] is not None:
+                    answers = polled['result']
+                    self.question_waits.close(ticket_id)
+                    updated = dict(tool_input)
+                    updated['answers'] = answers
+                    try:
+                        self._send_control_response(request_id, {'behavior': 'allow', 'updatedInput': updated})
+                    except RuntimeError:
+                        pass
+                    answered = True
+                    break
+                if time.time() > polled['deadline']:
+                    self.question_waits.close(ticket_id)
+                    try:
+                        self._send_control_response(
+                            request_id,
+                            {'behavior': 'deny', 'message': '看板问题等待超时，请直接说明假设并继续'},
+                        )
+                    except RuntimeError:
+                        pass
+                    answered = True
+                    break
+                cancel_event.wait(timeout=0.1)
+            if not answered:
+                self.question_waits.close(ticket_id)
+                if not cancel_event.is_set():
+                    reason = amodel.REASON_STOPPED if self.stop_requested.is_set() else '看板问题等待已取消'
+                    try:
+                        self._send_control_response(request_id, {'behavior': 'deny', 'message': reason})
+                    except RuntimeError:
+                        pass
+        finally:
+            with self._lock:
+                self._open_questions.pop(request_id, None)
+            if self.root_session_id and not self.completed:
+                try:
+                    self.on_change(self.root_session_id, status='running', turn_id=self.active_turn_id, awaiting_question=False)
+                except Exception:
+                    pass
+
+    def _handle_can_use_tool(self, request_id, req):
+        tool_name = req.get('tool_name') if isinstance(req.get('tool_name'), str) else ''
+        tool_input = req.get('input') if isinstance(req.get('input'), dict) else {}
+        tool_use_id = req.get('tool_use_id')
+
+        if self.stop_requested.is_set():
+            try:
+                self._send_control_response(request_id, {'behavior': 'deny', 'message': amodel.REASON_STOPPED})
+            except RuntimeError:
+                pass
+            return
+
+        if self.read_only and tool_name in CLAUDE_READ_ONLY_TOOLS:
+            try:
+                self._send_control_response(
+                    request_id,
+                    {'behavior': 'deny', 'message': '这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'},
+                )
+            except RuntimeError:
+                pass
+            return
+
+        if tool_name == 'AskUserQuestion':
+            questions = tool_input.get('questions')
+            if (
+                isinstance(questions, list)
+                and questions
+                and self.question_waits is not None
+                and self.root_session_id
+            ):
+                ticket = self.question_waits.open(
+                    self.root_session_id,
+                    'question',
+                    claude_followups.HEADLESS_DECISION_TIMEOUT,
+                    {'questions': questions, 'tool_input': tool_input},
+                )
+                cancel_event = threading.Event()
+                with self._lock:
+                    self._open_questions[request_id] = {'ticket_id': ticket['id'], 'cancel': cancel_event}
+                self.on_change(
+                    self.root_session_id,
+                    status='running',
+                    turn_id=self.active_turn_id,
+                    awaiting_question=True,
+                )
+                threading.Thread(
+                    target=self._wait_claude_question,
+                    args=(request_id, ticket['id'], tool_input, cancel_event),
+                    daemon=True,
+                    name='claude-stdio-question',
+                ).start()
+            else:
+                try:
+                    self._send_control_response(
+                        request_id,
+                        {'behavior': 'deny', 'message': '当前无法展示问题卡，请直接说明假设并继续'},
+                    )
+                except RuntimeError:
+                    pass
+            return
+
+        kind = _claude_tool_kind(tool_name)
+        command = tool_input.get('command') if isinstance(tool_input.get('command'), str) else None
+        files = _claude_files_from_input(tool_name, tool_input, cwd=self.cwd)
+        if kind == 'command' and command:
+            title = command
+        elif files:
+            title = files[0]['path']
+        else:
+            title = tool_input.get('url') or req.get('title') or req.get('display_name') or tool_name or '权限请求'
+        summary = req.get('description') or tool_input.get('description') or ''
+        blocked_path = req.get('blocked_path')
+        risk = {
+            'reason': req.get('decision_reason') or '',
+            'reason_type': req.get('decision_reason_type') or '',
+            'flags': [str(blocked_path)] if blocked_path else [],
+        }
+        detail = {
+            'command': command,
+            'cwd': self.cwd or '',
+            'actions': [],
+            'files': files,
+            'raw': tool_input,
+        }
+        session_key = self.root_session_id or self.native_session_id or 'claude'
+        draft = {
+            'session_id': session_key,
+            'turn_id': self.active_turn_id,
+            'endpoint': self.endpoint,
+            'kind': kind,
+            'tool': tool_name,
+            'title': title,
+            'summary': summary,
+            'detail': detail,
+        }
+
+        if self.approval_store is None:
+            if self.permission_tier == apolicy.TURBO:
+                try:
+                    self._send_control_response(request_id, {'behavior': 'allow', 'updatedInput': tool_input})
+                except RuntimeError:
+                    pass
+            else:
+                try:
+                    self._send_control_response(request_id, {'behavior': 'deny', 'message': '看板审批服务未就绪'})
+                except RuntimeError:
+                    pass
+            return
+
+        auto = self.approval_store.auto_resolve(draft, tier=self.permission_tier)
+        if auto is not None:
+            try:
+                self._send_control_response(request_id, {'behavior': 'allow', 'updatedInput': tool_input})
+                self.auto_approvals.append({'request_id': request_id, 'tool_use_id': tool_use_id, 'cause': auto['cause']})
+            except RuntimeError:
+                pass
+            return
+
+        suggestions = req.get('permission_suggestions') if isinstance(req.get('permission_suggestions'), list) else []
+        roots = list(self.workspace_roots) or ([self.cwd] if self.cwd else [])
+        if suggestions:
+            remember = arules.rules_from_claude_suggestions(suggestions, cwd=self.cwd, roots=roots)
+        else:
+            remember = arules.rule_for_request(draft)
+
+        host_ref = {
+            'request_id': request_id,
+            'tool_use_id': tool_use_id,
+            'input': tool_input,
+        }
+        with self._lock:
+            self._open_approvals[request_id] = {
+                'ticket_id': None,
+                'input': tool_input,
+                'suggestions': suggestions,
+            }
+        ticket = self.approval_store.open(
+            session_id=session_key,
+            turn_id=self.active_turn_id,
+            endpoint=self.endpoint,
+            channel='claude_stdio',
+            kind=kind,
+            tool=tool_name,
+            title=title,
+            summary=summary,
+            detail=detail,
+            risk=risk,
+            options=amodel.DECISIONS,
+            host_ref=host_ref,
+            remember=remember,
+            resumable=False,
+            ttl=self.ticket_ttl,
+            on_decide=lambda res, rid=request_id: self._answer_claude_approval(rid, res),
+        )
+        with self._lock:
+            still_open = request_id in self._open_approvals
+            if still_open:
+                self._open_approvals[request_id]['ticket_id'] = ticket['id']
+            self.tickets.append(ticket['id'])
+        if not still_open:
+            self.approval_store.supersede(ticket['id'], amodel.REASON_STOPPED)
+            return
+        if self.root_session_id:
+            self.on_change(
+                self.root_session_id,
+                status='running',
+                turn_id=self.active_turn_id,
+                pending_approval=ticket['id'],
+            )
+
+    def _answer_claude_approval(self, request_id, resolution):
+        with self._lock:
+            item = self._open_approvals.pop(request_id, None)
+        if item is None:
+            raise RuntimeError('权限请求已失效')
+        decision = resolution.decision
+        orig_input = item.get('input') if isinstance(item.get('input'), dict) else {}
+        if decision == amodel.DENY_AND_STOP:
+            self.denied_and_stopped = True
+            self.stop_requested.set()
+            self._supersede_open_approvals(amodel.REASON_STOPPED)
+            self._cancel_open_questions()
+            if not self._send_interrupt_control():
+                raise RuntimeError('发送 Claude 中断控制请求失败')
+            threading.Thread(target=self._wait_or_kill_after_interrupt, daemon=True, name='claude-deny-stop').start()
+            return
+        if decision == amodel.ALLOW_ONCE:
+            body = {'behavior': 'allow', 'updatedInput': orig_input}
+        elif decision == amodel.ALLOW_SESSION:
+            body = {'behavior': 'allow', 'updatedInput': orig_input}
+            rewritten = _rewrite_suggestions_for_session(item.get('suggestions'))
+            if rewritten:
+                body['updatedPermissions'] = rewritten
+        else:  # deny / deny_with_message / expiry
+            body = {'behavior': 'deny', 'message': resolution.message or amodel.DEFAULT_DENY_MESSAGE}
+        self._send_control_response(request_id, body)
+
+    def _wait_or_kill_after_interrupt(self):
+        if not self._finished.wait(self.cancel_grace):
+            self._terminate_process_group()
+
+    def _stop_stdio(self):
+        self._supersede_open_approvals(amodel.REASON_STOPPED)
+        self._cancel_open_questions()
+        if not self._stdin_closed and self._send_interrupt_control():
+            if self._finished.wait(self.cancel_grace):
+                return
+        self._terminate_process_group()
+
+    # -- process management ------------------------------------------------
 
     def _terminate_process_group(self):
         proc = self.process
@@ -351,11 +865,14 @@ class CliTurnRunner:
                 time.sleep(0.05)
 
     def interrupt(self):
-        """Immediately stop the CLI subprocess group."""
+        """Stop the CLI subprocess cleanly via stdio interrupt control or process-group signal."""
         if self.completed:
             return False
         self.stop_requested.set()
-        threading.Thread(target=self._terminate_process_group, daemon=True, name='cli-runner-stop').start()
+        if self.stdio_control:
+            threading.Thread(target=self._stop_stdio, daemon=True, name='cli-runner-stop').start()
+        else:
+            threading.Thread(target=self._terminate_process_group, daemon=True, name='cli-runner-stop').start()
         return True
 
     def run(self):
@@ -379,7 +896,7 @@ class CliTurnRunner:
                 self.command,
                 cwd=run_cwd,
                 env=self.env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if self.stdio_control else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -389,7 +906,14 @@ class CliTurnRunner:
                 start_new_session=True,
             )
             if self.stop_requested.is_set():
+                if self.stdio_control:
+                    self._close_stdin()
                 self._terminate_process_group()
+            elif self.stdio_control and self.prompt:
+                self._write_stdin({
+                    'type': 'user',
+                    'message': {'role': 'user', 'content': self.prompt},
+                })
             if self.root_session_id:
                 self.on_change(self.root_session_id, status='running', error=None, turn_id=self.active_turn_id)
 
@@ -408,6 +932,21 @@ class CliTurnRunner:
                         continue
                     if not isinstance(record, dict):
                         continue
+
+                    if self.stdio_control:
+                        rtype = record.get('type')
+                        if rtype == 'control_request':
+                            rid = record.get('request_id')
+                            req = record.get('request') if isinstance(record.get('request'), dict) else {}
+                            if isinstance(rid, str) and req.get('subtype') == 'can_use_tool':
+                                self._handle_can_use_tool(rid, req)
+                            continue
+                        if rtype == 'control_cancel_request':
+                            self._handle_control_cancel(record)
+                            continue
+                        if rtype == 'control_response':
+                            continue
+
                     found_uuid = _extract_session_uuid(record)
                     if found_uuid:
                         self._notify_session_id(found_uuid)
@@ -425,6 +964,9 @@ class CliTurnRunner:
                     err = _extract_error(record)
                     if err:
                         self.stream_error = err[:800]
+                    if self.stdio_control and record.get('type') == 'result':
+                        self._result_received = True
+                        self._close_stdin()
                     now = time.monotonic()
                     if self.root_session_id and now - last_ping >= 0.4:
                         last_ping = now
@@ -437,19 +979,24 @@ class CliTurnRunner:
 
             err_thread.join(timeout=1.5)
             rc = self.process.wait(timeout=5)
+            self._finished.set()
 
             if self.stop_requested.is_set():
+                self._supersede_open_approvals(amodel.REASON_STOPPED)
+                self._cancel_open_questions()
                 self.completed = True
                 if self.root_session_id:
                     self.on_change(
                         self.root_session_id,
                         status='failed',
                         stopped=True,
-                        error='这条追问已在看板上停止，没有执行完',
+                        error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
                     )
                 return
 
             if rc == 0 and not self.stream_error:
+                self._supersede_open_approvals(amodel.REASON_TURN_ENDED)
+                self._cancel_open_questions()
                 self.completed = True
                 if self.on_complete is not None:
                     try:
@@ -474,18 +1021,26 @@ class CliTurnRunner:
                     except Exception:
                         pass
             else:
+                self._supersede_open_approvals(CLAUDE_PROCESS_GONE_REASON, state=amodel.CANCELLED)
+                self._cancel_open_questions()
                 self.completed = True
                 stderr_tail = ''.join(stderr_chunks).strip()[-600:]
                 reason = self.stream_error or stderr_tail or f'{self.provider} CLI 异常退出（code {rc}）'
                 if self.root_session_id:
                     self.on_change(self.root_session_id, status='failed', error=reason[:800])
         except Exception as exc:
+            self._supersede_open_approvals(CLAUDE_PROCESS_GONE_REASON, state=amodel.CANCELLED)
+            self._cancel_open_questions()
             self.completed = True
             self.session_ready.set()
+            self._finished.set()
             if self.root_session_id:
                 self.on_change(self.root_session_id, status='failed', error=str(exc)[:800])
         finally:
+            self._finished.set()
             self.session_ready.set()
+            if self.stdio_control:
+                self._close_stdin()
             if self.process is not None:
                 if self.process.poll() is None:
                     self._terminate_process_group()
@@ -503,3 +1058,7 @@ class CliTurnRunner:
             name=f'cli-{self.provider}-{(self.root_session_id or "new")[:8]}',
         ).start()
         return self
+
+
+_ORIG_CLI_TURN_RUNNER = CliTurnRunner
+_ORIG_BUILD_ANTIGRAVITY_COMMAND = build_antigravity_command
