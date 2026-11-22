@@ -29,12 +29,14 @@ class BaseHandler(BaseHTTPRequestHandler):
     def log_message(self, format_string, *args):
         return
 
-    def send_bytes(self, status, data, content_type, cache='no-store'):
+    def send_bytes(self, status, data, content_type, cache='no-store', extra_headers=None):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', cache)
         self.send_header('X-Content-Type-Options', 'nosniff')
+        for header_name, header_value in (extra_headers or {}).items():
+            self.send_header(header_name, header_value)
         self.end_headers()
         self.wfile.write(data)
 

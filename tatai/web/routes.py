@@ -54,6 +54,8 @@ ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
+FILE_PREVIEW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file$')
+FILE_RAW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file-raw$')
 
 # The code snapshot this process loaded (service_runtime.capture_runtime), reported by /health.
 # scripts/server.py computes it before it imports tatai and sets it here.
@@ -384,6 +386,14 @@ def get_questions(self, path, match):
     self.send_json(200 if known else 404, self.server.questions.get(sid) if known else {'error': 'task not observed'})
 
 
+def get_file_preview(self, path, match):
+    self.handle_file_preview(match.group(1))
+
+
+def get_file_raw(self, path, match):
+    self.handle_file_raw(match.group(1))
+
+
 def post_hook(self, path, match):
     self.handle_hook()
 
@@ -503,6 +513,8 @@ GET_ROUTES = [
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), get_questions),
+    (lambda path: FILE_PREVIEW_PATH_RE.fullmatch(path), get_file_preview),
+    (lambda path: FILE_RAW_PATH_RE.fullmatch(path), get_file_raw),
 ]
 
 
