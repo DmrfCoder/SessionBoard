@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import claude_app_wake as wake
 import claude_followups as cf
 import server
+from tatai.hosts.claude import legacy as claude_legacy
 from tatai import paths
 import session_hosts as hosts
 
@@ -86,29 +87,29 @@ class BoardWakeTests(unittest.TestCase):
     def test_queued_request_reopens_the_session_once_then_retries_later(self):
         cf.enqueue(self.sid, 'req_wake_0001', '确认，准备上线')
         created = cf.open_request(self.sid)['created_at']
-        self.assertEqual(server.wake_claude_app_sessions(self.board, now=created + 1, opener=self.opener), [])
-        self.assertEqual(server.wake_claude_app_sessions(self.board, now=created + 5, opener=self.opener), [self.sid])
-        self.assertEqual(server.wake_claude_app_sessions(self.board, now=created + 7, opener=self.opener), [])
+        self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=created + 1, opener=self.opener), [])
+        self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=created + 5, opener=self.opener), [self.sid])
+        self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=created + 7, opener=self.opener), [])
         later = created + 5 + wake.RETRY_AFTER
-        self.assertEqual(server.wake_claude_app_sessions(self.board, now=later, opener=self.opener), [self.sid])
-        self.assertEqual(server.wake_claude_app_sessions(self.board, now=later + wake.RETRY_AFTER, opener=self.opener), [])
+        self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=later, opener=self.opener), [self.sid])
+        self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=later + wake.RETRY_AFTER, opener=self.opener), [])
         self.assertEqual(self.opened, [LOCAL_ID, LOCAL_ID])
 
     def test_live_receiver_means_no_wake(self):
         cf.enqueue(self.sid, 'req_wake_0002', 'hi')
         server.claude_waits(self.board).open(self.sid, 'rewake', 60)
         created = cf.open_request(self.sid)['created_at']
-        self.assertEqual(server.wake_claude_app_sessions(self.board, now=created + 10, opener=self.opener), [])
+        self.assertEqual(claude_legacy.wake_claude_app_sessions(self.board, now=created + 10, opener=self.opener), [])
         self.assertEqual(self.opened, [])
 
     def test_delivered_request_forgets_its_attempts(self):
         cf.enqueue(self.sid, 'req_wake_0003', 'hi')
         created = cf.open_request(self.sid)['created_at']
-        server.wake_claude_app_sessions(self.board, now=created + 5, opener=self.opener)
-        self.assertIn('req_wake_0003', server.claude_app_wakes(self.board))
+        claude_legacy.wake_claude_app_sessions(self.board, now=created + 5, opener=self.opener)
+        self.assertIn('req_wake_0003', claude_legacy.claude_app_wakes(self.board))
         cf.claim(self.sid)
-        server.wake_claude_app_sessions(self.board, now=created + 6, opener=self.opener)
-        self.assertEqual(server.claude_app_wakes(self.board), {})
+        claude_legacy.wake_claude_app_sessions(self.board, now=created + 6, opener=self.opener)
+        self.assertEqual(claude_legacy.claude_app_wakes(self.board), {})
 
 
 if __name__ == '__main__':

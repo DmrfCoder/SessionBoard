@@ -13,6 +13,7 @@ import claude_app_wake as wake
 import claude_followups as cf
 import claude_launch
 import server
+from tatai.hosts.claude import legacy as claude_legacy
 from tatai import paths
 import session_hosts as hosts
 
@@ -85,8 +86,8 @@ class BoardHandoffTests(unittest.TestCase):
                   '</codex-board-images>' % image)
         cf.enqueue(self.sid, 'req_handoff_01', prompt)
         created = cf.open_request(self.sid)['created_at']
-        self.assertEqual(server.hand_off_stale_claude_followups(self.board, now=created + 10, launcher=self.launcher), [])
-        moved = server.hand_off_stale_claude_followups(self.board, now=created + wake.HANDOFF_AFTER, launcher=self.launcher)
+        self.assertEqual(claude_legacy.hand_off_stale_claude_followups(self.board, now=created + 10, launcher=self.launcher), [])
+        moved = claude_legacy.hand_off_stale_claude_followups(self.board, now=created + wake.HANDOFF_AFTER, launcher=self.launcher)
         self.assertEqual(len(moved), 1)
         target = moved[0][1]
         cwd, sent, options = self.launched[0]
@@ -101,7 +102,7 @@ class BoardHandoffTests(unittest.TestCase):
         self.assertIsNone(cf.open_request(self.sid), 'the original session can take a new follow-up')
         restored = server.restore_claude_followup(SimpleNamespace(followups={}), self.sid)
         self.assertEqual((restored['status'], restored['moved_to']), ('moved', target))
-        self.assertEqual(server.hand_off_stale_claude_followups(self.board, now=created + 9999, launcher=self.launcher), [])
+        self.assertEqual(claude_legacy.hand_off_stale_claude_followups(self.board, now=created + 9999, launcher=self.launcher), [])
         self.assertEqual(len(self.launched), 1, 'one hand-off per follow-up')
 
     def test_a_failed_start_puts_the_follow_up_back_and_says_why(self):
@@ -111,15 +112,15 @@ class BoardHandoffTests(unittest.TestCase):
         def broken(*args, **kwargs):
             raise RuntimeError('本机没有找到 claude 命令行')
 
-        self.assertEqual(server.hand_off_stale_claude_followups(self.board, now=created + wake.HANDOFF_AFTER, launcher=broken), [])
+        self.assertEqual(claude_legacy.hand_off_stale_claude_followups(self.board, now=created + wake.HANDOFF_AFTER, launcher=broken), [])
         self.assertEqual(cf.open_request(self.sid)['state'], 'queued')
-        self.assertIn('claude 命令行', server.claude_handoffs(self.board)['req_handoff_02']['error'])
+        self.assertIn('claude 命令行', claude_legacy.claude_handoffs(self.board)['req_handoff_02']['error'])
 
     def test_untrusted_folder_is_not_trusted_on_the_users_behalf(self):
         cf.enqueue(self.sid, 'req_handoff_03', '继续')
         created = cf.open_request(self.sid)['created_at']
         with patch.object(claude_launch, 'is_trusted', return_value=False):
-            server.hand_off_stale_claude_followups(self.board, now=created + wake.HANDOFF_AFTER, launcher=self.launcher)
+            claude_legacy.hand_off_stale_claude_followups(self.board, now=created + wake.HANDOFF_AFTER, launcher=self.launcher)
         self.assertEqual((self.launched, cf.open_request(self.sid)['state']), ([], 'queued'))
 
 
