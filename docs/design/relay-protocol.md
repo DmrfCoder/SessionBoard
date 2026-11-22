@@ -730,36 +730,47 @@ sequenceDiagram
 
 ### 11.3 路径与方法白名单
 
-`<uuid>` 指 `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`。路径按原样做完整正则匹配，不做解码与规范化；路径部分（`?` 之前）只允许 `[A-Za-z0-9._~/-]`，出现 `//`、`/./`、`/../`、`%`、`\` 一律拒绝。查询串只允许下表列出的参数，其他路由带查询串即 400。不在表中的一律 403，不转发。
+`<uuid>` 指 `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`；`<attempt_id>` 指 `[0-9a-f]{16}`；`<ticket_id>` 指 `apr_[0-9a-f]{32}`。路径按原样做完整正则匹配，不做解码与规范化；路径部分（`?` 之前）只允许 `[A-Za-z0-9._~/-]`，出现 `//`、`/./`、`/../`、`%`、`\` 一律拒绝。查询串只允许下表列出的参数，其他路由带查询串即 400。不在表中的一律 403，不转发。
 
 | 方法 | 路径 | 查询参数 | 请求体 | 说明 |
 |---|---|---|---|---|
+| GET | `/api/summary` | — | — | 轻量状态摘要（含计数、宿主与远程状态） |
 | GET | `/api/sessions` | — | — | 会话列表 |
 | GET | `/api/events` | — | — | 事件流，不缓冲，逐块转发 |
 | GET | `/api/models` | — | — | |
 | GET | `/api/projects` | `host=claude\|antigravity` | — | |
 | GET | `/api/folders` | `path=<编码后的绝对路径>` | — | 列出个人目录下的文件夹名；受开关 `remote.allow_folder_browse` 约束，**默认允许**（11.5） |
-| GET | `/api/usage-limits`、`/api/claude-usage-limits` | — | — | |
+| GET | `/api/usage-limits` | — | — | |
+| GET | `/api/claude-usage-limits` | `refresh=1` | — | 可选强制刷新 Claude 额度 |
 | GET | `/api/antigravity-usage-limits` | `refresh=1` | — | |
 | GET | `/api/antigravity-transport` | — | — | |
 | GET | `/api/antigravity-launch/<uuid>` | — | — | 新建 Antigravity 会话时轮询 |
 | GET | `/api/host-icons/(codex\|claude\|antigravity).png` | — | — | |
+| GET | `/api/permissions` | — | — | 只读权限档位与远程上限 |
+| GET | `/api/approvals` | `session_id=<uuid>`、`state=<状态列表>` | — | 审批票据列表（`state` 为 `pending\|approved\|denied\|expired\|cancelled\|superseded`，可逗号分隔） |
+| GET | `/api/approvals/<ticket_id>` | — | — | 单张审批票据详情 |
+| GET | `/api/remote/pairing/requests` | — | — | 已配对设备查看待确认的新设备配对请求（11.6） |
 | GET | `/api/sessions/<uuid>/messages` | `since=<非负整数>` | — | |
 | GET | `/api/sessions/<uuid>/images/<n>/<n>` | — | — | `n` 为十进制整数 |
 | GET | `/api/sessions/<uuid>/uploads/[A-Za-z0-9_-]{24}.(jpg\|png\|webp\|gif)` | — | — | |
+| GET | `/api/sessions/<uuid>/file` | `path=<编码后的文件引用>`、`base=<编码后的绝对路径>` | — | 会话内文件只读预览（严禁 NUL 字节，本机 `file_preview.py` 强制目录白名单与敏感路径黑名单） |
+| GET | `/api/sessions/<uuid>/file-raw` | `path=<编码后的文件引用>`、`base=<编码后的绝对路径>`、`download=1\|true\|yes` | — | 会话内文件原始字节与下载（同上安全边界） |
 | GET | `/api/sessions/<uuid>/followup`、`/questions`、`/confirmation` | — | — | |
 | POST | `/api/threads` | — | JSON ≤ 256 KiB | 新建会话 |
 | POST | `/api/antigravity-transport` | — | JSON ≤ 1 KiB | 修改全局设置；受开关 `remote.allow_global_settings` 约束，**默认不允许**（11.5） |
+| POST | `/api/approvals/<ticket_id>/decide` | — | JSON ≤ 8 KiB | 审批票据决定（受「远程上限」策略约束） |
+| POST | `/api/remote/pairing/requests/<attempt_id>/confirm`、`/reject` | — | JSON ≤ 1 KiB | 已配对设备确认或拒绝单条待确认配对请求（11.6、16.9） |
 | POST | `/api/sessions/<uuid>/followup` | — | JSON ≤ 256 KiB | |
 | POST | `/api/sessions/<uuid>/questions` | — | JSON ≤ 32 KiB | |
 | POST | `/api/sessions/<uuid>/approval` | — | JSON ≤ 1 KiB | 本机服务自己限 256 B |
 | POST | `/api/sessions/<uuid>/interrupt`、`/confirmation/resolve`、`/read`、`/archive` | — | JSON ≤ 1 KiB | |
 | POST | `/api/sessions/<uuid>/uploads`、`/api/drafts/<uuid>/uploads` | — | `image/jpeg\|png\|webp\|gif\|heic\|heif` ≤ 8 MiB | |
 | PUT | `/api/sessions/<uuid>/confirmation` | — | JSON ≤ 1 KiB | |
+| PUT | `/api/sessions/<uuid>/permission` | — | JSON ≤ 1 KiB | 会话级临时权限档位覆盖 |
 
 JSON 请求的 `content-type` 必须是 `application/json`（可带参数），图片上传必须是表中的图片类型，否则 415；超限 413（连接器在收到 REQUEST 时即可按 `body_length` 判断，不必收完）。
 
-**明确不转发**：`/`、`/tasks/*`、`/assets/*`（网页外壳由中继域名下发）、`/health`、`/api/hook`、`/internal/*`、`/api/claude-launch/*`、所有 HEAD 请求，以及上表以外的任何方法与路径。
+**明确不转发**：`/`、`/tasks/*`、`/assets/*`（网页外壳由中继域名下发）、`/health`、`/api/hook`、`/internal/*`、`/api/claude-launch/*`、除 11.6 配对确认 3 条路由外的全部 `/api/remote/*`（状态/设置/创建二维码/设备管理/身份重置/重连仅允许本机主体）、`PUT /api/permissions`、所有 HEAD 请求，以及上表以外的任何方法与路径。
 
 ### 11.4 与现有网关和服务端的核对结果
 
@@ -786,10 +797,10 @@ JSON 请求的 `content-type` 必须是 `application/json`（可带参数），�
 
 ### 11.6 配对确认接口
 
-配对确认与拒绝（5.8 节）在本机服务上的接口属于后续任务（M3-3）。规则：
+配对确认与拒绝（5.8 节）在本机服务上已由 M3-3 落地，对应 3 条路由：`GET /api/remote/pairing/requests`、`POST /api/remote/pairing/requests/<attempt_id>/confirm`、`POST /api/remote/pairing/requests/<attempt_id>/reject`。规则：
 
-- 可以由本机浏览器调用，也可以由一台已配对的远程设备调用（例如人不在电脑旁、用已配对的手机批准平板）。远程调用走 11.3 的白名单，届时把具体路径加进表里。
-- 接口必须返回并展示每个等待中请求的设备名与校验码，让确认者比对；只确认 `attempt_id` 指定的那一个。
+- 可以由本机主体（本机浏览器或本机受信任工具）调用，也可以由一台已配对的远程设备调用（例如人不在电脑旁、用已配对的手机批准平板）。远程调用走 11.3 的白名单，且服务端在 `remote_path_allowed` 与处理器两层仅放行这 3 条路径；创建配对二维码、修改远程设置、管理/撤销其他设备与重置本机身份仍严格限于本机主体。
+- 接口必须返回并展示每个等待中请求的设备名与 6 位校验码，让确认者比对；只确认 `attempt_id` 指定的那一个，不提供批量「全部确认」接口（16.9）。
 - 远程设备不得确认它自己发起的配对（它此时还不是已配对设备，本来也无法建立会话）。
 
 ### 11.7 其他转发规则

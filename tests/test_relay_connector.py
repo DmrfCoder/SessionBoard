@@ -158,7 +158,10 @@ class FakeRelay:
             return
         nonce = os.urandom(32)
         await ws.send(envelope.encode_challenge(nonce))
-        auth = envelope.parse_envelope(await ws.recv())
+        try:
+            auth = envelope.parse_envelope(await ws.recv())
+        except ConnectionClosed:
+            return
         agent_id = envelope.verify_relay_auth(self.host, nonce, auth.agent_public, auth.signature)
         self.auths += 1
         link = _AgentLink(ws)
@@ -752,6 +755,10 @@ class WhitelistTest(unittest.TestCase):
         for query in ('?', '?x=1', '?since=1', '?refresh=1'):
             self.assertEqual(decide(method, target + query, content_type, body_length), 400, target + query)
 
+    def test_row_get_summary(self):
+        self.assertOnly('GET', '/api/summary')
+        self.assertNoQuery('GET', '/api/summary')
+
     def test_row_get_sessions(self):
         self.assertOnly('GET', '/api/sessions')
         self.assertNoQuery('GET', '/api/sessions')
@@ -781,9 +788,14 @@ class WhitelistTest(unittest.TestCase):
             self.assertEqual(decide('GET', '/api/folders' + bad), 400, bad)
 
     def test_row_get_usage_limits(self):
-        for path in ('/api/usage-limits', '/api/claude-usage-limits'):
-            self.assertOnly('GET', path)
-            self.assertNoQuery('GET', path)
+        self.assertOnly('GET', '/api/usage-limits')
+        self.assertNoQuery('GET', '/api/usage-limits')
+
+    def test_row_get_claude_usage_limits(self):
+        self.assertOnly('GET', '/api/claude-usage-limits')
+        self.assertEqual(decide('GET', '/api/claude-usage-limits?refresh=1'), 200)
+        for bad in ('?refresh=0', '?refresh=1&refresh=1', '?force=1'):
+            self.assertEqual(decide('GET', '/api/claude-usage-limits' + bad), 400, bad)
 
     def test_row_get_antigravity_usage_limits(self):
         self.assertOnly('GET', '/api/antigravity-usage-limits')
@@ -806,6 +818,63 @@ class WhitelistTest(unittest.TestCase):
             self.assertOnly('GET', '/api/host-icons/%s.png' % app)
         self.assertEqual(decide('GET', '/api/host-icons/trae.png'), 403)
         self.assertEqual(decide('GET', '/api/host-icons/codexXpng'), 403)
+
+    def test_row_get_permissions(self):
+        self.assertOnly('GET', '/api/permissions')
+        self.assertNoQuery('GET', '/api/permissions')
+
+    def test_row_approvals_routes(self):
+        ticket_id = 'apr_' + '0123456789abcdef' * 2
+        self.assertOnly('GET', '/api/approvals')
+        self.assertEqual(decide('GET', '/api/approvals?session_id=' + SID), 200)
+        self.assertEqual(decide('GET', '/api/approvals?state=pending'), 200)
+        self.assertEqual(decide('GET', '/api/approvals?session_id=%s&state=pending,approved' % SID), 200)
+        for bad in ('?session_id=bad', '?state=unknown', '?state=pending,', '?state=pending&state=denied', '?limit=5'):
+            self.assertEqual(decide('GET', '/api/approvals' + bad), 400, bad)
+        self.assertOnly('GET', '/api/approvals/' + ticket_id)
+        self.assertNoQuery('GET', '/api/approvals/' + ticket_id)
+        for bad_id in ('not_apr', 'apr_1234', 'apr_' + 'G' * 32, 'apr_' + '0' * 33):
+            self.assertEqual(decide('GET', '/api/approvals/' + bad_id), 403, bad_id)
+            self.assertEqual(decide('POST', '/api/approvals/%s/decide' % bad_id, 'application/json', 10), 403, bad_id)
+        decide_path = '/api/approvals/%s/decide' % ticket_id
+        self.assertOnly('POST', decide_path, 'application/json', 8 * 1024)
+        self.assertEqual(decide('POST', decide_path, 'application/json', 8 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', decide_path, 'text/plain', 10), 415)
+        self.assertNoQuery('POST', decide_path, 'application/json', 10)
+
+    def test_row_remote_pairing_confirmation_routes(self):
+        attempt = '0123456789abcdef'
+        self.assertOnly('GET', '/api/remote/pairing/requests')
+        self.assertNoQuery('GET', '/api/remote/pairing/requests')
+        for action in ('confirm', 'reject'):
+            target = '/api/remote/pairing/requests/%s/%s' % (attempt, action)
+            self.assertOnly('POST', target, 'application/json', 1024)
+            self.assertEqual(decide('POST', target, 'application/json', 0), 200)
+            self.assertEqual(decide('POST', target, 'application/json', 1025), 413)
+            self.assertEqual(decide('POST', target, 'text/plain', 2), 415)
+            self.assertNoQuery('POST', target, 'application/json', 2)
+            for bad_attempt in ('short', '0123456789ABCDEF', '0123456789abcdef0', 'not-hex-attempt1'):
+                self.assertEqual(
+                    decide('POST', '/api/remote/pairing/requests/%s/%s' % (bad_attempt, action),
+                           'application/json', 2),
+                    403,
+                    (bad_attempt, action),
+                )
+
+    def test_row_get_session_file_and_file_raw(self):
+        self.assertOnly('GET', S + '/file?path=docs%2Ffoo.md')
+        self.assertEqual(decide('GET', S + '/file?path=file%3A%2F%2F%2FUsers%2Fme%2Fapp.py%23L10-L20'), 200)
+        self.assertEqual(decide('GET', S + '/file?path=foo.py:10&base=%2FUsers%2Fme%2Fproj'), 200)
+        for bad in ('?path=%2Fa%00b', '?path=a%00', '?path=%20%20', '?path=%ZZ', '?path=%FF',
+                    '?path=a.md&base=relative', '?path=a.md&base=%2Fdir%00', '?path=a.md&download=1',
+                    '?path=a.md&path=b.md'):
+            self.assertEqual(decide('GET', S + '/file' + bad), 400, bad)
+        self.assertOnly('GET', S + '/file-raw?path=docs%2Fshot.png')
+        for dl in ('1', 'true', 'yes'):
+            self.assertEqual(decide('GET', S + '/file-raw?path=docs%2Fshot.png&base=%2FUsers%2Fme&download=' + dl), 200)
+        for bad in ('?path=%00', '?path=a.png&download=0', '?path=a.png&download=2', '?path=a.png&base=rel',
+                    '?path=a.png&extra=1'):
+            self.assertEqual(decide('GET', S + '/file-raw' + bad), 400, bad)
 
     def test_row_get_messages(self):
         self.assertOnly('GET', S + '/messages')
@@ -885,14 +954,25 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('PUT', S + '/confirmation', 'application/json', 1025), 413)
         self.assertEqual(decide('PUT', S + '/confirmation', 'text/plain', 10), 415)
 
+    def test_row_put_permission(self):
+        self.assertOnly('PUT', S + '/permission', 'application/json', 1024)
+        self.assertEqual(decide('PUT', S + '/permission', 'application/json', 1025), 413)
+        self.assertEqual(decide('PUT', S + '/permission', 'text/plain', 10), 415)
+        self.assertNoQuery('PUT', S + '/permission', 'application/json', 10)
+
     def test_explicitly_not_forwarded(self):
-        """11.3: /, /tasks/*, /assets/*, /health, /api/hook, /internal/*, /api/claude-launch/*, every HEAD."""
+        """11.3: /, /tasks/*, /assets/*, /health, /api/hook, /internal/*, /api/claude-launch/*, admin /api/remote/*, every HEAD."""
+        dev_id = 'A' * 43
         for target in ('/', '/tasks/' + SID, '/tasks/x/y', '/assets/vendor/app.js', '/assets/dashboard.html',
                        '/health', '/health?scope=runtime', '/api/hook', '/internal/feishu', '/internal/x/y',
-                       '/api/claude-launch/' + SID):
+                       '/api/claude-launch/' + SID, '/api/remote/status', '/api/remote/settings',
+                       '/api/remote/pairing', '/api/remote/pairing/cancel', '/api/remote/devices',
+                       '/api/remote/devices/%s/rename' % dev_id, '/api/remote/devices/%s/revoke' % dev_id,
+                       '/api/remote/identity/reset', '/api/remote/reconnect'):
             for method in ('GET', 'POST', 'PUT', 'HEAD'):
                 self.assertEqual(decide(method, target, 'application/json', 1 if method != 'GET' else 0), 403,
                                  (method, target))
+        self.assertEqual(decide('PUT', '/api/permissions', 'application/json', 10), 403)
         for target in ('/api/sessions', '/api/events', S + '/messages', '/api/host-icons/codex.png'):
             self.assertEqual(decide('HEAD', target), 403)
         self.assertEqual(decide('DELETE', '/api/sessions'), 403)
@@ -918,29 +998,42 @@ class WhitelistTest(unittest.TestCase):
         table = [(r.method, r.pattern, tuple(sorted(r.params)), r.body, r.max_body, r.capability)
                  for r in routes.ROUTES]
         u, s = routes.UUID, '/api/sessions/' + routes.UUID
+        a, t = routes.ATTEMPT_ID, routes.TICKET_ID
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
+            ('GET', '/api/summary', (), None, 0, None),
             ('GET', '/api/sessions', (), None, 0, None), ('GET', '/api/events', (), None, 0, None),
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
             ('GET', '/api/folders', ('path',), None, 0, routes.FOLDER_BROWSE),
-            ('GET', '/api/usage-limits', (), None, 0, None), ('GET', '/api/claude-usage-limits', (), None, 0, None),
+            ('GET', '/api/usage-limits', (), None, 0, None),
+            ('GET', '/api/claude-usage-limits', ('refresh',), None, 0, None),
             ('GET', '/api/antigravity-usage-limits', ('refresh',), None, 0, None),
             ('GET', '/api/antigravity-transport', (), None, 0, None),
             ('GET', '/api/antigravity-launch/' + u, (), None, 0, None),
             ('GET', '/api/host-icons/(codex|claude|antigravity)\\.png', (), None, 0, None),
+            ('GET', '/api/permissions', (), None, 0, None),
+            ('GET', '/api/approvals', ('session_id', 'state'), None, 0, None),
+            ('GET', '/api/approvals/' + t, (), None, 0, None),
+            ('GET', '/api/remote/pairing/requests', (), None, 0, None),
             ('GET', s + '/messages', ('since',), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
+            ('GET', s + '/file', ('base', 'path'), None, 0, None),
+            ('GET', s + '/file-raw', ('base', 'download', 'path'), None, 0, None),
             ('GET', s + '/followup', (), None, 0, None), ('GET', s + '/questions', (), None, 0, None),
             ('GET', s + '/confirmation', (), None, 0, None),
             ('POST', '/api/threads', (), j, 256 * k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
+            ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
+            ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
+            ('POST', '/api/remote/pairing/requests/' + a + '/reject', (), j, k, None),
             ('POST', s + '/followup', (), j, 256 * k, None), ('POST', s + '/questions', (), j, 32 * k, None),
             ('POST', s + '/approval', (), j, k, None), ('POST', s + '/interrupt', (), j, k, None),
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
             ('PUT', s + '/confirmation', (), j, k, None),
+            ('PUT', s + '/permission', (), j, k, None),
         ])
 
 

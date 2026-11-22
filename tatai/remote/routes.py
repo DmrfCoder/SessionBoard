@@ -22,6 +22,10 @@ from urllib.parse import unquote
 
 UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
+ATTEMPT_ID = '[0-9a-f]{16}'
+TICKET_ID = 'apr_[0-9a-f]{32}'
+_APPROVAL_STATE_NAME = '(?:pending|approved|denied|expired|cancelled|superseded)'
+APPROVAL_STATE = _APPROVAL_STATE_NAME + '(?:,' + _APPROVAL_STATE_NAME + ')*'
 _SAFE_PATH = re.compile('/[A-Za-z0-9._~/-]*')
 _DOT_SEGMENT = re.compile('(^|/)\\.{1,2}(/|$)')
 
@@ -45,7 +49,15 @@ def _absolute_path(value):
     if not re.fullmatch("[A-Za-z0-9._~!*'()%/+-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
         return False
     decoded = unquote(value, errors='strict')
-    return decoded.startswith('/') and '\x00' not in decoded
+    return decoded.startswith('/') and '\x00' not in decoded and len(decoded) <= 4096
+
+
+def _file_ref(value):
+    """``path=<encoded file ref>``: percent-encoded file path or file:// URI without NUL bytes."""
+    if not re.fullmatch("[A-Za-z0-9._~!*'()%/+:@,-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
+        return False
+    decoded = unquote(value, errors='strict')
+    return bool(decoded.strip()) and '\x00' not in decoded and len(decoded) <= 4096
 
 
 class Param:
@@ -77,6 +89,7 @@ S = '/api/sessions/' + UUID
 
 ROUTES = (
     # ---- GET ----
+    Route('GET', '/api/summary', note='轻量状态摘要'),
     Route('GET', '/api/sessions', note='会话列表'),
     Route('GET', '/api/events', note='事件流，不缓冲，逐块转发'),
     Route('GET', '/api/models'),
@@ -84,14 +97,24 @@ ROUTES = (
     Route('GET', '/api/folders', params=[Param('path', _absolute_path)], capability=FOLDER_BROWSE,
           note='列出个人目录下的文件夹名'),
     Route('GET', '/api/usage-limits'),
-    Route('GET', '/api/claude-usage-limits'),
+    Route('GET', '/api/claude-usage-limits', params=[Param('refresh', '1')]),
     Route('GET', '/api/antigravity-usage-limits', params=[Param('refresh', '1')]),
     Route('GET', '/api/antigravity-transport'),
     Route('GET', '/api/antigravity-launch/' + UUID, note='新建 Antigravity 会话时轮询'),
     Route('GET', '/api/host-icons/(codex|claude|antigravity)\\.png'),
+    Route('GET', '/api/permissions', note='只读权限档位与远程上限'),
+    Route('GET', '/api/approvals', params=[Param('session_id', UUID), Param('state', APPROVAL_STATE)],
+          note='审批票据列表'),
+    Route('GET', '/api/approvals/' + TICKET_ID, note='单张审批票据详情'),
+    Route('GET', '/api/remote/pairing/requests', note='已配对设备查看待确认配对请求（11.6）'),
     Route('GET', S + '/messages', params=[Param('since', NUMBER)]),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
     Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
+    Route('GET', S + '/file', params=[Param('path', _file_ref), Param('base', _absolute_path)],
+          note='会话内文件预览'),
+    Route('GET', S + '/file-raw',
+          params=[Param('path', _file_ref), Param('base', _absolute_path), Param('download', '1|true|yes')],
+          note='会话内文件原始字节与下载'),
     Route('GET', S + '/followup'),
     Route('GET', S + '/questions'),
     Route('GET', S + '/confirmation'),
@@ -99,6 +122,11 @@ ROUTES = (
     Route('POST', '/api/threads', body=JSON, max_body=256 * KIB, note='新建会话'),
     Route('POST', '/api/antigravity-transport', body=JSON, max_body=1 * KIB, capability=GLOBAL_SETTINGS,
           note='修改全局设置'),
+    Route('POST', '/api/approvals/' + TICKET_ID + '/decide', body=JSON, max_body=8 * KIB, note='审批票据决定'),
+    Route('POST', '/api/remote/pairing/requests/' + ATTEMPT_ID + '/confirm', body=JSON, max_body=1 * KIB,
+          note='已配对设备确认新设备配对（11.6）'),
+    Route('POST', '/api/remote/pairing/requests/' + ATTEMPT_ID + '/reject', body=JSON, max_body=1 * KIB,
+          note='已配对设备拒绝新设备配对（11.6）'),
     Route('POST', S + '/followup', body=JSON, max_body=256 * KIB),
     Route('POST', S + '/questions', body=JSON, max_body=32 * KIB),
     Route('POST', S + '/approval', body=JSON, max_body=1 * KIB, note='本机服务自己限 256 B'),
@@ -110,6 +138,7 @@ ROUTES = (
     Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
     # ---- PUT ----
     Route('PUT', S + '/confirmation', body=JSON, max_body=1 * KIB),
+    Route('PUT', S + '/permission', body=JSON, max_body=1 * KIB, note='会话级权限档位覆盖'),
 )
 
 
