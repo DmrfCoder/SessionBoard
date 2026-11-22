@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "description": "Allowed renames for the backend split, read by tools/verify_move.py (see docs/design/backend-split-plan.md, section 6). A name rule only counts where the old and the new name resolve to the same definition; a literal rule only where the target constant has exactly that value. Every 'explained' entry states why a difference is not a pure move.",
+  "rules": [],
+  "moves": {},
+  "module_moves": {},
+  "fragments": [],
+  "explained": []
+}
