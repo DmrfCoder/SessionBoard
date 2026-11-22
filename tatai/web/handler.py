@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from tatai import paths
 from tatai.core.board import Board
 from tatai.web.auth import Principal, authorize_request, header_values, read_auth_enforce, resolve_principal
+from tatai.web.handlers.admin import AdminHandlers
 from tatai.web.handlers.antigravity import AntigravityHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
@@ -184,7 +185,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, FeishuHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, FeishuHandlers, AdminHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

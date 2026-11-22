@@ -72,6 +72,9 @@ REMOTE_PAIRING_CONFIRM_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-
 REMOTE_PAIRING_REJECT_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/reject$')
 REMOTE_DEVICE_RENAME_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/rename$')
 REMOTE_DEVICE_REVOKE_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/revoke$')
+ADMIN_HOST_INSTALL_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/install$')
+ADMIN_HOST_UNINSTALL_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/uninstall$')
+ADMIN_HOST_REPAIR_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/repair$')
 
 # The code snapshot this process loaded (service_runtime.capture_runtime), reported by /health.
 # scripts/server.py computes it before it imports tatai and sets it here.
@@ -772,6 +775,42 @@ def post_feishu_reconnect(self, path, match):
     self.handle_feishu_reconnect()
 
 
+def get_admin_health(self, path, match):
+    self.handle_admin_health()
+
+
+def post_admin_host_install(self, path, match):
+    self.handle_admin_host_install(match.group(1))
+
+
+def post_admin_host_uninstall(self, path, match):
+    self.handle_admin_host_uninstall(match.group(1))
+
+
+def post_admin_host_repair(self, path, match):
+    self.handle_admin_host_repair(match.group(1))
+
+
+def get_admin_storage(self, path, match):
+    self.handle_admin_storage_get()
+
+
+def post_admin_storage_prune(self, path, match):
+    self.handle_admin_storage_prune()
+
+
+def post_admin_storage_clear(self, path, match):
+    self.handle_admin_storage_clear()
+
+
+def get_admin_app_prefs(self, path, match):
+    self.handle_admin_app_prefs_get()
+
+
+def put_admin_app_prefs(self, path, match):
+    self.handle_admin_app_prefs_put()
+
+
 def route(handler, routes, path):
     """Run the first route whose test accepts `path`, as the old if/elif chain did; 404 when none does.
 
@@ -822,6 +861,9 @@ GET_ROUTES = [
     (lambda path: path == '/api/remote/devices', get_remote_devices),
     (lambda path: path == '/api/feishu/status', get_feishu_status),
     (lambda path: path == '/api/feishu/settings', get_feishu_settings),
+    (lambda path: path == '/api/admin/health', get_admin_health),
+    (lambda path: path == '/api/admin/storage', get_admin_storage),
+    (lambda path: path == '/api/admin/app-prefs', get_admin_app_prefs),
     (lambda path: path == '/auth/bootstrap', get_auth_bootstrap),
 ]
 
@@ -860,6 +902,11 @@ POST_ROUTES = [
     (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
     (lambda path: path == '/api/feishu/test-card', post_feishu_test_card),
     (lambda path: path == '/api/feishu/reconnect', post_feishu_reconnect),
+    (lambda path: ADMIN_HOST_INSTALL_RE.fullmatch(path), post_admin_host_install),
+    (lambda path: ADMIN_HOST_UNINSTALL_RE.fullmatch(path), post_admin_host_uninstall),
+    (lambda path: ADMIN_HOST_REPAIR_RE.fullmatch(path), post_admin_host_repair),
+    (lambda path: path == '/api/admin/storage/prune', post_admin_storage_prune),
+    (lambda path: path == '/api/admin/storage/clear', post_admin_storage_clear),
     (lambda path: path == '/internal/auth/bootstrap-ticket', post_auth_bootstrap_ticket),
 ]
 
@@ -870,4 +917,5 @@ PUT_ROUTES = [
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
     (lambda path: path == '/api/remote/settings', put_remote_settings),
     (lambda path: path == '/api/feishu/settings', put_feishu_settings),
+    (lambda path: path == '/api/admin/app-prefs', put_admin_app_prefs),
 ]
