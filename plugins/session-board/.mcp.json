@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "session_board_ui_relay": {
-      "command": "python3",
+      "command": "/bin/sh",
       "args": [
+        "./scripts/run-python.sh",
         "-B",
         "./scripts/relay_launcher.py"
       ],
