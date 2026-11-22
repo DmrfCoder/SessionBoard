@@ -8,3 +8,7 @@ artifacts/
 *.log
 
 .claude/settings.local.json
+
+# Local development environments and agent worktrees
+.venv/
+.claude/worktrees/
