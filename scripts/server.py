@@ -52,6 +52,8 @@ from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup, set_antigravity_transport_mode
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
+from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, claude_stop_output, claude_unanswered_output, mark_claude_stopped
+from tatai.hosts.claude.metadata import apply_claude_metadata, refresh_claude_metadata
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.claude.transcript import _read_claude_file_items
 from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, app_unread_ids, cached_codex_suggestions, codex_project_roots, codex_task, relay_connected
@@ -81,44 +83,6 @@ MAX_PROMPT_BODY = 256 * 1024  # 20000 CJK characters are about 60 KB of JSON, pl
 
 PAGE = (paths.ASSETS_DIR / 'dashboard.html').read_text(encoding='utf-8')
 VENDOR_SCRIPTS = {'/assets/vendor/marked.umd.js': (paths.ASSETS_DIR / 'vendor' / 'marked.umd.js').read_bytes(), '/assets/vendor/purify.min.js': (paths.ASSETS_DIR / 'vendor' / 'purify.min.js').read_bytes()}
-
-
-CLAUDE_STOP_REASON = '已在看板上停止本轮任务'
-
-
-def claude_stop_output(name):
-    """Official hook output that ends the turn (`continue: false`); a pending tool call is also refused."""
-    output = {'continue': False, 'stopReason': CLAUDE_STOP_REASON}
-    if name == 'PreToolUse':
-        output.update(claude_queue.deny_tool_output(CLAUDE_STOP_REASON))
-    elif name == 'PermissionRequest':
-        output.update(claude_queue.permission_output('deny', CLAUDE_STOP_REASON))
-        output['hookSpecificOutput']['decision']['interrupt'] = True
-    return output
-
-
-CLAUDE_UNANSWERED = ('用户在看板上 {minutes} 分钟内没有处理这个{what}，已自动{action}。这是看板在后台终端启动的会话，'
-                     '没有人看着终端，不要再提问或重试这一步：请结束本轮，在最终回复里写明需要用户确认的事项和可选项，'
-                     '用户会在看板上看到并通过追问回答。')
-
-
-def claude_unanswered_output(kind):
-    """A background session's question or approval nobody handled in time: refuse it and let the
-    turn end with the question in the reply, instead of a terminal prompt nobody watches."""
-    minutes = int(claude_queue.HEADLESS_DECISION_TIMEOUT // 60)
-    if kind == 'permission':
-        return claude_queue.permission_output('deny', CLAUDE_UNANSWERED.format(minutes=minutes, what='操作审批', action='拒绝'))
-    return claude_queue.deny_tool_output(CLAUDE_UNANSWERED.format(minutes=minutes, what='问题', action='撤回'))
-
-
-def mark_claude_stopped(task, now=None):
-    """`continue: false` may end the turn without a Stop hook; show the turn as ended."""
-    if task is None:
-        return
-    now = time.time() if now is None else now
-    task.pop('turn_started_at', None)
-    task.update(status='completed', status_pending=False, needs_input=False,
-                updated_at=now, last_activity_at=now, last_event='board_stopped')
 
 
 ANTIGRAVITY_APP_PATH = '/Applications/Antigravity.app'
@@ -1391,36 +1355,6 @@ def refresh_display_metadata(board):
         except Exception as exc:
             with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
-        time.sleep(20)
-
-
-def apply_claude_metadata(board, metadata):
-    """Desktop App titles and local ids for observed Claude sessions (best effort)."""
-    changed = False
-    with board.lock:
-        for task in board.sessions.values():
-            if task.get('provider') != 'claude':
-                continue
-            item = metadata.get(task.get('native_session_id')) or {}
-            for key in ('title', 'desktop_local_id'):
-                if item.get(key) and task.get(key) != item[key]:
-                    task[key] = item[key]
-                    changed = True
-    if changed:
-        persist_observed(board)
-    return changed
-
-
-def refresh_claude_metadata(board):
-    while True:
-        try:
-            with board.lock:
-                wanted = any(task.get('provider') == 'claude' for task in board.sessions.values())
-            if wanted:
-                apply_claude_metadata(board, claude_sessions.desktop_metadata())
-        except Exception as exc:
-            with (paths.DATA_DIR / 'metadata.log').open('a') as output:
-                output.write(f'{time.time():.0f} claude: {type(exc).__name__}: {exc}\n')
         time.sleep(20)
 
 
