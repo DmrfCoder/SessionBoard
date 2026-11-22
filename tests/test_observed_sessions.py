@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
-from tatai.web import handler as web_handler
+from tatai.web import routes as web_routes
 import session_hosts
 from tatai.core import board as core_board
 from tatai.hosts.codex import watch as codex_watch
@@ -64,7 +64,7 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertEqual(second.followups,{})
         handler.server=second;handler.path='/api/sessions';handler.headers={'Host':paths.HOST}
         handler.send_json=Mock()
-        with patch.object(web_handler,'relay_connected',return_value=False),patch.object(session_hosts,'status',return_value={}):
+        with patch.object(web_routes,'relay_connected',return_value=False),patch.object(session_hosts,'status',return_value={}):
             handler.do_GET()
         self.assertEqual([row['session_id'] for row in handler.send_json.call_args.args[1]['sessions']],[SID])
 

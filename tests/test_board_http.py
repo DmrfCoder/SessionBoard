@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
-from tatai.web import handler as web_handler
+from tatai.web import routes as web_routes
 from tatai.web.handlers import antigravity as antigravity_handlers
 from tatai.web.handlers import claude as claude_handlers
 from tatai.web.handlers import codex as codex_handlers
@@ -39,9 +39,9 @@ class BoardHTTPTest(unittest.TestCase):
                      patch.object(session_hosts,'owner',return_value={'provider':'codex'}),
                      patch.object(session_hosts,'status',return_value={}),
                      patch.object(core_board,'observation_boundary',return_value=1),
-                     patch.object(web_handler,'relay_health',return_value={'connected':False}),
-                     patch.object(web_handler,'relay_connected',return_value=False),
-                     patch.object(web_handler,'read_enabled',return_value=False),
+                     patch.object(web_routes,'relay_health',return_value={'connected':False}),
+                     patch.object(web_routes,'relay_connected',return_value=False),
+                     patch.object(web_routes,'read_enabled',return_value=False),
                      patch.object(followup_handlers,'read_enabled',return_value=False),
                      patch.object(claude_handlers,'read_enabled',return_value=False),
                      patch.object(antigravity_handlers,'read_enabled',return_value=False)]:
@@ -81,7 +81,7 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertEqual(self.call(path,'POST',{})[0],404,path)
 
     def test_runtime_health_does_not_probe_external_host_connections(self):
-        with patch.object(web_handler,'relay_health',return_value={}) as relay, patch.object(session_hosts,'status',return_value={}) as hosts:
+        with patch.object(web_routes,'relay_health',return_value={}) as relay, patch.object(session_hosts,'status',return_value={}) as hosts:
             status,body=self.call('/health?scope=runtime')
             self.assertEqual(status,200)
             value=json.loads(body)

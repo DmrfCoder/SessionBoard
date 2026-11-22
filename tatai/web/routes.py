@@ -1,5 +1,44 @@
-"""The board's HTTP paths: the patterns of the per-session and per-launch endpoints."""
+"""The board's HTTP routes: the path patterns, one function per route, and the tables that
+Handler.do_GET, do_POST and do_PUT look paths up in.
+
+Each route is one branch of the if/elif chain the do_* method had before (backend split step 3d),
+moved verbatim: it takes the handler as `self`, the request path and the match of its test, and
+the tables list the branch conditions in the old order, so the first matching route wins as the
+first matching branch did."""
+import os
 import re
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import antigravity_followups as antigravity_queue
+import antigravity_launch
+import antigravity_sessions
+import antigravity_statusline
+from app_native_bridge import relay_health
+import claude_followups as claude_queue
+import claude_launch
+import claude_statusline
+import cli_continuations
+from confirmation_gate import pending_board_request, read_enabled
+import folder_picker
+import project_groups
+import session_hosts
+
+from tatai import identity, paths
+from tatai.core.board import board_archived
+from tatai.core.dispatch import terminal_resume_command
+from tatai.core.events import content_stamp
+from tatai.core.outbox import build_session_outbox
+from tatai.core.prompts import editable_prompt
+from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
+from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
+from tatai.core.workspace import chat_folder
+from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup
+from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
+from tatai.hosts.codex.app import codex_project_roots, relay_connected
+from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.icons import HOST_ICON_APPS, host_app_icon
+from tatai.web.static import PAGE, VENDOR_SCRIPTS
 
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -15,3 +54,482 @@ ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
+
+# The code snapshot this process loaded (service_runtime.capture_runtime), reported by /health.
+# scripts/server.py computes it before it imports tatai and sets it here.
+RUNTIME = None
+
+
+def get_page(self, path, match):
+    self.send_bytes(200, PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+
+
+def get_vendor_script(self, path, match):
+    self.send_bytes(200, VENDOR_SCRIPTS[path], 'text/javascript; charset=utf-8')
+
+
+def get_health(self, path, match):
+    status = {'service': identity.SERVICE, 'pid': RUNTIME['pid'],
+        'runtime': dict(RUNTIME), 'booted_at': self.server.booted_at,
+        'observed_since': self.server.observed_since}
+    if parse_qs(urlsplit(self.path).query).get('scope') != ['runtime']:
+        status.update(native_relay=relay_health(),
+            session_hosts={'codex': {'transport': 'native_relay'}, 'trae': session_hosts.status(),
+                           'claude': claude_status(self.server),
+                           'antigravity': antigravity_status(self.server)})
+    self.send_json(200, status)
+
+
+def get_sessions(self, path, match):
+    child_ids = cli_continuations.all_child_ids()
+    is_local = self.from_local_browser()
+    backfill_claude_effort(self.server)
+    with self.server.lock:
+        for cid in child_ids:
+            self.server.sessions.pop(cid, None)
+        sessions = sorted(
+            (
+                item.copy()
+                for item in self.server.sessions.values()
+                if item['session_id'] not in child_ids
+                and (
+                    item.get('observed_by_board')
+                    or item.get('created_by_board')
+                    or item.get('provider') == 'trae'
+                    or item['session_id'] in self.server.rollout_paths
+                )
+            ),
+            key=lambda x: (x.get('last_activity_at', x['updated_at']), x['session_id']),
+            reverse=True,
+        )
+        project_groups.apply(sessions, codex_project_roots())
+        for task in sessions:
+            task.setdefault('provider', 'codex')
+            task.setdefault('native_session_id', task['session_id'])
+            sid = task['session_id']
+            seen_at = self.server.read_markers.get(sid, 0)
+            task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
+            task['board_archived'] = board_archived(task, getattr(self.server, 'archived_sessions', {}).get(sid))
+            task.pop('app_unread', None)
+            task['content_stamp'] = content_stamp(self.server, task)
+            cont = cli_continuations.get(sid)
+            task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
+            if is_local:
+                cmd = terminal_resume_command(task)
+                if cmd:
+                    task['resume_command'] = cmd
+            if task['provider'] == 'claude':
+                waits = claude_waits(self.server)
+                task['stop_requested'] = sid in claude_stops(self.server)
+                questions = waits.pending(sid, 'question')
+                task['needs_approval'] = False
+                if questions:
+                    task.update(awaiting='question', awaiting_ticket=questions[0]['id'],
+                                awaiting_deadline=questions[0]['deadline'], needs_input=True)
+            elif task['provider'] == 'antigravity':
+                waits = antigravity_waits(self.server)
+                task['stop_requested'] = sid in antigravity_stops(self.server)
+                questions = waits.pending(sid, 'question')
+                task['needs_approval'] = False
+                if questions:
+                    task.update(awaiting='question',
+                                awaiting_ticket=questions[0]['id'],
+                                awaiting_deadline=questions[0]['deadline'],
+                                needs_input=True)
+                else:
+                    task['needs_input'] = bool(task.get('status') == 'running' and task.get('desktop_awaiting_question'))
+                task.pop('desktop_awaiting_question', None)
+            elif task['provider'] == 'codex':
+                state = self.server.followups.get(sid)
+                bridge = state.get('bridge') if state else None
+                bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
+                task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
+                if bridge_qs:
+                    task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
+    self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server)})
+
+
+def get_events(self, path, match):
+    self.stream_events()
+
+
+def get_models(self, path, match):
+    try:
+        self.send_json(200, {'models': self.server.available_models()})
+    except Exception as exc:
+        self.send_json(503, {'error': str(exc)[:400]})
+
+
+def get_claude_launch(self, path, match):
+    native = match.group(1)
+    self.send_json(200, {'screen': claude_launch.screen_name(native),
+                         'terminal': claude_launch.startup_screen(native, paths.DATA_DIR / 'claude-launch')})
+
+
+def get_antigravity_launch(self, path, match):
+    launch_id = match.group(1)
+    with self.server.lock:
+        info = dict(antigravity_launches(self.server).get(launch_id) or {})
+    self.send_json(200, {'launchId': launch_id,
+                         'screen': antigravity_launch.screen_name(launch_id),
+                         'threadId': info.get('session_id'),
+                         'terminal': antigravity_launch.launch_terminal(launch_id, paths.DATA_DIR / 'antigravity-launch')})
+
+
+def get_folders(self, path, match):
+    query = parse_qs(urlsplit(self.path).query)
+    try:
+        listing = folder_picker.list_folders((query.get('path') or [None])[0])
+    except ValueError as exc:
+        self.send_json(400, {'error': str(exc)})
+    else:
+        listing['claudeTrusted'] = claude_launch.is_trusted(listing['path'])
+        listing['local'] = self.from_local_browser()
+        self.send_json(200, listing)
+
+
+def get_projects(self, path, match):
+    host_param = parse_qs(urlsplit(self.path).query).get('host')
+    if host_param == ['claude']:
+        chat = chat_folder()  # offered separately as 不选择项目（纯聊天）
+        self.send_json(200, {'projects': [p for p in claude_launch.trusted_projects() if p['rootPath'] != chat],
+                             'needsTrust': claude_launch.needs_trust()})
+    elif host_param == ['antigravity']:
+        chat = chat_folder()
+        projects = [p for p in antigravity_sessions.known_projects() if p['rootPath'] != chat]
+        seen = {os.path.realpath(p['rootPath']) for p in projects}
+        for root_path, name in sorted(codex_project_roots().items(), key=lambda pair: pair[1].lower()):
+            if os.path.isdir(root_path):
+                real = os.path.realpath(root_path)
+                if real != chat and real not in seen:
+                    seen.add(real)
+                    projects.append({'projectId': real, 'name': name, 'rootPath': real,
+                                     'isGitRepository': os.path.exists(os.path.join(real, '.git'))})
+        for p in claude_launch.trusted_projects():
+            real = os.path.realpath(p['rootPath'])
+            if real != chat and real not in seen:
+                seen.add(real)
+                projects.append({'projectId': real, 'name': p['name'], 'rootPath': real,
+                                 'isGitRepository': p['isGitRepository']})
+        self.send_json(200, {'projects': projects})
+    else:
+        self.handle_projects()
+
+
+def get_confirmation(self, path, match):
+    sid = match.group(1)
+    value = {'enabled': read_enabled(sid)}
+    provider = session_hosts.owner(sid)['provider']
+    if provider == 'claude':
+        value.update(claude_prefs(self.server).get(sid), claude=True,
+                     local=self.from_local_browser())
+    elif provider == 'antigravity':
+        with self.server.lock:
+            headless = antigravity_is_headless(self.server, sid)
+        value.update(antigravity_prefs(self.server).get(sid, headless=headless), antigravity=True,
+                     headless=headless, local=self.from_local_browser())
+    self.send_json(200, value)
+
+
+def get_host_icon(self, path, match):
+    icon = host_app_icon(*HOST_ICON_APPS[path])
+    if icon is None:
+        self.send_error(404)
+    else:
+        self.send_bytes(200, icon, 'image/png', cache='private, max-age=86400')
+
+
+def get_claude_usage_limits(self, path, match):
+    force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    if force:
+        snapshot = claude_statusline.sample_now(paths.DATA_DIR, force=True)
+    else:
+        snapshot = claude_statusline.probe_snapshot(paths.CLAUDE_USAGE_PATH)
+        sampled_at = snapshot.get('sampledAt')
+        windows = snapshot.get('windows') or []
+        has_resets = any(isinstance(w, dict) and isinstance(w.get('resetsAt'), (int, float)) for w in windows)
+        if (not windows or not isinstance(sampled_at, (int, float))
+                or time.time() - sampled_at > claude_statusline.AUTO_PROBE_INTERVAL
+                or not has_resets):
+            if claude_statusline.trigger_background_sample(paths.DATA_DIR):
+                snapshot = dict(snapshot, sampling=True)
+    self.send_json(200, snapshot)
+
+
+def get_antigravity_transport(self, path, match):
+    self.send_json(200, {'mode': get_antigravity_transport_mode(),
+                         'antigravity': antigravity_status(self.server)})
+
+
+def get_antigravity_usage_limits(self, path, match):
+    force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    if force:
+        snapshot = antigravity_statusline.sample_now(paths.DATA_DIR, force=True)
+    else:
+        snapshot = antigravity_statusline.probe_Snapshot(paths.ANTIGRAVITY_USAGE_PATH)
+        sampled_at = snapshot.get('sampledAt')
+        if not snapshot.get('windows') or not isinstance(sampled_at, (int, float)) or time.time() - sampled_at > 600:
+            if antigravity_statusline.trigger_background_sample(paths.DATA_DIR):
+                snapshot = dict(snapshot, sampling=True)
+    self.send_json(200, snapshot)
+
+
+def get_usage_limits(self, path, match):
+    try:
+        self.send_json(200, self.server.available_usage_limits())
+    except Exception as exc:
+        self.send_json(503, {'error': str(exc)[:400]})
+
+
+def get_messages(self, path, match):
+    session_id = match.group(1)
+    with self.server.lock:
+        known = session_id in self.server.sessions
+    if not known:
+        self.send_json(404, {'error': 'task not observed'})
+        return
+    with self.server.lock:
+        # Taken before reading: if the transcript grows meanwhile, the list's newer stamp asks again.
+        stamp = content_stamp(self.server, dict(self.server.sessions[session_id]))
+    data = transcript_since(read_transcript(self.server, session_id),
+                            parse_qs(urlsplit(self.path).query).get('since', [''])[0])
+    self.send_json(200, dict(data, stamp=stamp))
+
+
+def get_transcript_image(self, path, match):
+    (session_id, message_index, image_index) = match.groups()
+    with self.server.lock:
+        known = session_id in self.server.sessions
+    if not known:
+        self.send_error(404)
+        return
+    image = read_transcript_image(self.server, session_id, int(message_index), int(image_index))
+    if image is None:
+        self.send_error(404)
+        return
+    self.send_bytes(200, image[1], image[0])
+
+
+def get_uploaded_image(self, path, match):
+    (session_id, image_id) = match.groups()
+    with self.server.lock:
+        known = (
+            session_id in self.server.sessions
+            or session_id in antigravity_launches(self.server)
+            or any(t.get('launch_id') == session_id for t in self.server.sessions.values())
+        )
+    if not known:
+        self.send_error(404)
+        return
+    try:
+        image_path = uploaded_image_path(session_id, image_id)
+        image = image_path.read_bytes()
+    except (OSError, ValueError):
+        self.send_error(404)
+        return
+    content_type = {'jpg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}[image_id.rsplit('.', 1)[1]]
+    self.send_bytes(200, image, content_type)
+
+
+def get_followup(self, path, match):
+    sid = match.group(1)
+    with self.server.lock:
+        state = self.server.followups.get(sid)
+        provider = (self.server.sessions.get(sid) or {}).get('provider')
+        if provider == 'claude':
+            state = restore_claude_followup(self.server, sid)
+        elif provider == 'antigravity':
+            state = restore_antigravity_followup(self.server, sid)
+        if state is None:
+            pending = pending_board_request(sid)
+            if pending and pending.get('phase') == 'awaiting':
+                state = {'status': 'completed', 'confirmation_stage': 'restating',
+                         'confirmation_pending': True, 'original_prompt': editable_prompt(pending['prompt'])}
+                self.server.followups[sid] = state
+        known = sid in self.server.sessions
+        state_snap = dict(state) if isinstance(state, dict) else None
+        public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state else None
+    if not known:
+        self.send_json(404, {'error': 'task not observed'})
+        return
+    owner_provider = session_hosts.owner(sid)['provider']
+    if owner_provider == 'claude':
+        public = self.claude_public_followup(sid, public)
+    elif owner_provider == 'antigravity':
+        public = self.antigravity_public_followup(sid, public)
+    outbox = build_session_outbox(self.server, sid, state_snap)
+    self.send_json(200, {'followup': public, 'outbox': outbox})
+
+
+def get_questions(self, path, match):
+    sid = match.group(1)
+    with self.server.lock:
+        known = sid in self.server.sessions
+        state = self.server.followups.get(sid) if known else None
+        bridge = state.get('bridge') if state else None
+    owner_provider = session_hosts.owner(sid)['provider'] if known else None
+    if owner_provider == 'claude':
+        groups = [claude_queue.question_group(t) for t in claude_waits(self.server).pending(sid, 'question')]
+        self.send_json(200, {'connected': True, 'pending': groups})
+        return
+    if owner_provider == 'antigravity':
+        groups = [antigravity_queue.question_group(t) for t in antigravity_waits(self.server).pending(sid, 'question')]
+        self.send_json(200, {'connected': True, 'pending': groups})
+        return
+    if known and _is_app_bridge(bridge):
+        bridge_qs = bridge.pending_questions()
+        if bridge_qs:
+            self.send_json(200, {'connected': True, 'pending': bridge_qs})
+            return
+    self.send_json(200 if known else 404, self.server.questions.get(sid) if known else {'error': 'task not observed'})
+
+
+def post_hook(self, path, match):
+    self.handle_hook()
+
+
+def post_board_hooks(self, path, match):
+    self.handle_board_hook()
+
+
+def post_trae_hooks(self, path, match):
+    self.handle_trae_hook()
+
+
+def post_claude_hooks(self, path, match):
+    self.handle_claude_hook()
+
+
+def post_claude_hooks_wait(self, path, match):
+    self.handle_claude_wait()
+
+
+def post_antigravity_hooks(self, path, match):
+    self.handle_antigravity_hook()
+
+
+def post_antigravity_hooks_wait(self, path, match):
+    self.handle_antigravity_wait()
+
+
+def post_antigravity_sidecar_poll(self, path, match):
+    self.handle_antigravity_sidecar_poll()
+
+
+def post_antigravity_sidecar_complete(self, path, match):
+    self.handle_antigravity_sidecar_complete()
+
+
+def post_antigravity_transport(self, path, match):
+    self.handle_set_antigravity_transport()
+
+
+def post_threads(self, path, match):
+    self.handle_create_thread()
+
+
+def post_upload(self, path, match):
+    self.handle_image_upload(match.group(1))
+
+
+def post_draft_upload(self, path, match):
+    self.handle_image_upload(match.group(1), draft=True)
+
+
+def post_followup(self, path, match):
+    self.handle_followup(match.group(1))
+
+
+def post_interrupt(self, path, match):
+    self.handle_interrupt(match.group(1))
+
+
+def post_confirmation_resolve(self, path, match):
+    self.handle_confirmation_resolve(match.group(1))
+
+
+def post_approval(self, path, match):
+    self.handle_approval(match.group(1))
+
+
+def post_questions(self, path, match):
+    self.handle_question_answer(match.group(1))
+
+
+def post_read(self, path, match):
+    self.handle_read(match.group(1))
+
+
+def post_archive(self, path, match):
+    self.handle_archive(match.group(1))
+
+
+def put_confirmation(self, path, match):
+    self.handle_confirmation_setting(match.group(1))
+
+
+def route(handler, routes, path):
+    """Run the first route whose test accepts `path`, as the old if/elif chain did; 404 when none does.
+
+    A test returns its regular expression match, or a truth value for exact paths; the route receives it
+    as `match`."""
+    for test, target in routes:
+        match = test(path)
+        if match:
+            target(handler, path, match)
+            return
+    handler.send_error(404)
+
+
+GET_ROUTES = [
+    (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
+    (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
+    (lambda path: path == '/health', get_health),
+    (lambda path: path == '/api/sessions', get_sessions),
+    (lambda path: path == '/api/events', get_events),
+    (lambda path: path == '/api/models', get_models),
+    (lambda path: CLAUDE_LAUNCH_PATH_RE.fullmatch(path), get_claude_launch),
+    (lambda path: ANTIGRAVITY_LAUNCH_PATH_RE.fullmatch(path), get_antigravity_launch),
+    (lambda path: path == '/api/folders', get_folders),
+    (lambda path: path == '/api/projects', get_projects),
+    (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), get_confirmation),
+    (lambda path: path in HOST_ICON_APPS, get_host_icon),
+    (lambda path: path == '/api/claude-usage-limits', get_claude_usage_limits),
+    (lambda path: path == '/api/antigravity-transport', get_antigravity_transport),
+    (lambda path: path == '/api/antigravity-usage-limits', get_antigravity_usage_limits),
+    (lambda path: path == '/api/usage-limits', get_usage_limits),
+    (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
+    (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
+    (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
+    (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),
+    (lambda path: QUESTIONS_PATH_RE.fullmatch(path), get_questions),
+]
+
+
+POST_ROUTES = [
+    (lambda path: path == '/api/hook', post_hook),
+    (lambda path: path == '/internal/board-hooks', post_board_hooks),
+    (lambda path: path == '/internal/trae-hooks', post_trae_hooks),
+    (lambda path: path == '/internal/claude-hooks', post_claude_hooks),
+    (lambda path: path == '/internal/claude-hooks/wait', post_claude_hooks_wait),
+    (lambda path: path == '/internal/antigravity-hooks', post_antigravity_hooks),
+    (lambda path: path == '/internal/antigravity-hooks/wait', post_antigravity_hooks_wait),
+    (lambda path: path == '/internal/antigravity-sidecar/poll', post_antigravity_sidecar_poll),
+    (lambda path: path == '/internal/antigravity-sidecar/complete', post_antigravity_sidecar_complete),
+    (lambda path: path == '/api/antigravity-transport', post_antigravity_transport),
+    (lambda path: path == '/api/threads', post_threads),
+    (lambda path: UPLOAD_PATH_RE.fullmatch(path), post_upload),
+    (lambda path: DRAFT_UPLOAD_PATH_RE.fullmatch(path), post_draft_upload),
+    (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), post_followup),
+    (lambda path: INTERRUPT_PATH_RE.fullmatch(path), post_interrupt),
+    (lambda path: CONFIRMATION_RESOLVE_PATH_RE.fullmatch(path), post_confirmation_resolve),
+    (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
+    (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
+    (lambda path: READ_PATH_RE.fullmatch(path), post_read),
+    (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
+]
+
+
+PUT_ROUTES = [
+    (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
+]

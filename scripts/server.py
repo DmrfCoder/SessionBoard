@@ -19,9 +19,9 @@ from tatai.core.watchers import refresh_antigravity_metadata
 from tatai.hosts.claude.metadata import refresh_claude_metadata
 from tatai.hosts.codex.watch import refresh_display_metadata, watch_observed_status, watch_rollouts
 from tatai.web.handler import Handler
-import tatai.web.handler
+import tatai.web.routes
 RUNTIME['data_dir'] = str(paths.DATA_DIR.resolve())
-tatai.web.handler.RUNTIME = RUNTIME
+tatai.web.routes.RUNTIME = RUNTIME
 
 
 def main():
