@@ -1,26 +1,47 @@
 #!/bin/sh
 # Assemble the menu bar app into an unsigned .app bundle (docs/design/macos-app.md 2.1).
 #
-#   macos/scripts/build-app.sh            release build into macos/.build/app/<AppName>.app
-#   CONFIGURATION=debug macos/scripts/build-app.sh
-#   OUTPUT_DIR=/some/dir VERSION=0.1.0 macos/scripts/build-app.sh
-#   ARCHS="arm64 x86_64" macos/scripts/build-app.sh      universal binary
+#   macos/scripts/build-app.sh                                  # offline: real payload + plugins, placeholder python README
+#   macos/scripts/build-app.sh --use-local-python-shim          # offline CI/test: real payload + plugins + relocatable local python shim
+#   TATAI_BUNDLED_PYTHON_SRC=/path/to/python macos/scripts/build-app.sh  # full bundled universal2 runtime + precompiled .pyc
+#   CONFIGURATION=debug OUTPUT_DIR=/some/dir VERSION=1.0.0 macos/scripts/build-app.sh
+#   ARCHS="arm64 x86_64" macos/scripts/build-app.sh             # universal Swift binary
 #
 # Names and identifiers come from the executable itself (--print-identity, read
 # from TataiKit/Identity.swift), so nothing here spells them out.
-#
-# Not done here, by design (later tasks):
-#   - no code signing, no notarization (M5-1, needs a Developer ID)
-#   - no Python runtime: Contents/Resources/python is a placeholder (M4-5)
-#   - no service payload: Contents/Resources/payload is a placeholder (M4-5)
-# The result builds and has the right shape; it cannot run the service yet.
+# Code signing and notarization happen in M5-1 (requires Developer ID).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH= cd -- "$here/.." && pwd)
 configuration=${CONFIGURATION:-release}
 output=${OUTPUT_DIR:-$here/.build/app}
 version=${VERSION:-0.0.0}
-build_number=$(git -C "$here" rev-list --count HEAD 2>/dev/null || echo 0)
+python_src=${TATAI_BUNDLED_PYTHON_SRC:-}
+use_local_shim=${TATAI_USE_LOCAL_PYTHON_SHIM:-0}
+shim_python=${SHIM_PYTHON:-}
+build_python=${BUILD_PYTHON:-/usr/bin/python3}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --use-local-python-shim) use_local_shim=1; shift ;;
+        --python-src) python_src="$2"; shift 2 ;;
+        --shim-python) shim_python="$2"; shift 2 ;;
+        --output-dir) output="$2"; shift 2 ;;
+        --version) version="$2"; shift 2 ;;
+        --configuration) configuration="$2"; shift 2 ;;
+        --archs) ARCHS="$2"; shift 2 ;;
+        -h|--help)
+            cat <<EOF
+Usage: $(basename "$0") [--use-local-python-shim] [--shim-python PATH] [--python-src DIR] [--output-dir DIR] [--version VER] [--configuration debug|release] [--archs "arm64 x86_64"]
+EOF
+            exit 0
+            ;;
+        *) echo "build-app: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+build_number=$(git -C "$repo" rev-list --count HEAD 2>/dev/null || echo 0)
 
 arch_flags=""
 for arch in ${ARCHS:-}; do arch_flags="$arch_flags --arch $arch"; done
@@ -42,7 +63,7 @@ case "$app_name" in ''|*/*|.*) echo "build-app: unusable app name '$app_name'" >
 
 app="$output/$app_name.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/python" "$app/Contents/Resources/payload"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/$app_name"
 chmod 755 "$app/Contents/MacOS/$app_name"
 printf 'APPL????' > "$app/Contents/PkgInfo"
@@ -83,21 +104,48 @@ else
     echo "build-app: placeholder icon not rendered; the bundle has no icon" >&2
 fi
 
-cat > "$app/Contents/Resources/python/README.txt" <<'EOF'
-内置 Python 运行时的位置（M4-5 填充，见 docs/design/macos-app.md 第 3 节）。
+# Assemble real payload (+ manifest.json), plugins, and optional bundled Python runtime.
+if [ ! -x "$build_python" ]; then
+    build_python=$(command -v python3)
+fi
 
-计划内容：python-build-standalone 的 install_only 发行版（bin/python3、lib/），
-裁掉测试与 tkinter，site-packages 里预装 cryptography 与 websockets，
-全部 Mach-O 在签名时逐个用 Developer ID 加 hardened runtime 签名。
-当前骨架不内置运行时；打包模式下启动会报告找不到 scripts/server.py。
-EOF
-cat > "$app/Contents/Resources/payload/README.txt" <<'EOF'
-后台服务代码的位置（M4-5 填充，见 docs/design/macos-app.md 第 2 节）。
+if [ -n "$python_src" ]; then
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo" "$build_python" -B -m tatai.install.cli assemble-bundle \
+        --project-root "$repo" \
+        --resources-dir "$app/Contents/Resources" \
+        --app-version "$version" \
+        --python-src "$python_src" \
+        --compile-pyc > "$work/assemble.json"
+elif [ "$use_local_shim" = "1" ]; then
+    if [ -n "$shim_python" ]; then
+        PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo" "$build_python" -B -m tatai.install.cli assemble-bundle \
+            --project-root "$repo" \
+            --resources-dir "$app/Contents/Resources" \
+            --app-version "$version" \
+            --use-local-python-shim \
+            --shim-python "$shim_python" > "$work/assemble.json"
+    else
+        PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo" "$build_python" -B -m tatai.install.cli assemble-bundle \
+            --project-root "$repo" \
+            --resources-dir "$app/Contents/Resources" \
+            --app-version "$version" \
+            --use-local-python-shim > "$work/assemble.json"
+    fi
+else
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo" "$build_python" -B -m tatai.install.cli assemble-bundle \
+        --project-root "$repo" \
+        --resources-dir "$app/Contents/Resources" \
+        --app-version "$version" > "$work/assemble.json"
+    mkdir -p "$app/Contents/Resources/python"
+    cat > "$app/Contents/Resources/python/README.txt" <<'EOF'
+内置 Python 运行时未在本次离线构建中打包。
 
-计划内容：仓库的 scripts/、tatai/、assets/ 与 README.md，按 project_install.py
-的清单复制并预编译 .pyc。应用首次启动时把它安装成数据目录下的不可变版本
-runtime/releases/<内容哈希>/，后台服务从那里运行，钩子也只认那里。
+- 正式发版：先运行 macos/scripts/fetch-python-runtime.sh 拉取并裁剪 universal2 CPython 3.12，
+  再通过 TATAI_BUNDLED_PYTHON_SRC=<目录> macos/scripts/build-app.sh 打包并预编译 .pyc。
+- 离线 CI / 本地打包模式测试：运行 macos/scripts/build-app.sh --use-local-python-shim。
 EOF
+fi
 
 echo "build-app: $app"
-find "$app" | sed "s|^$output/||" | sort
+cat "$work/assemble.json"
+find "$app" -maxdepth 4 | sed "s|^$output/||" | sort

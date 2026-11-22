@@ -1,0 +1,21 @@
+# Bundled macOS app runtime dependencies (decisions.md D5, docs/design/macos-app.md 3.4).
+#
+# The local board service itself uses only the Python standard library.
+# These packages are imported lazily for the remote relay connector and Feishu
+# WebSocket long connection, and are pre-installed into the bundled CPython 3.12
+# runtime at build time so end users never require network access during install.
+#
+# Target runtime: relocatable CPython 3.12 (universal2: arm64 + x86_64) assembled
+# by macos/scripts/fetch-python-runtime.sh.
+#
+# Note on hashes: pin `--hash=sha256:...` lines on the online release build machine
+# after downloading verified macosx_*_universal2 wheels (fetch-python-runtime.sh
+# automatically passes `--require-hashes` when `--hash=` entries are present).
+
+cryptography==50.0.2
+websockets==15.0.1
+
+# Transitive dependencies of cryptography, pinned for reproducible builds.
+cffi==2.0.0
+pycparser==2.23
+typing_extensions==4.16.0
