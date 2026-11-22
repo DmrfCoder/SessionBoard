@@ -134,3 +134,9 @@
 - 宿主命令行工具的绝对路径由宿主适配层探测（M1-4），不依赖应用进程的 PATH。
 - 「脚本安装切换到应用」在改名切换（M4-7）之前单独演练一次。
 - 待主人决定：退出应用时是否同时停掉后台服务（会打断正在执行的回合）；「登录时自动打开」在引导里是否默认勾选。
+
+## D14 Wave 6–8 调度裁决记录
+
+1. **`M1-5` 存储合并单源落盘（方案 A）**：`Board` 运行时状态彻底收口至 `<DATA_DIR>/board-state.sqlite3`，不再双写散落 JSON；对 `test_board_http.py`、`test_board_cache_archive.py`、`test_observed_sessions.py` 中直接检查旧磁盘 JSON 文件介质的断言等价改为核对 `board-state.sqlite3` 及 `-wal` 原始字节，保留全部持久化、无敏感正文、无变更零写入的语义断言强度。
+2. **`M4-5` 应用退出与登录自启默认策略**：应用退出保持优雅停止后台服务的默认行为，并在 `/internal/service/activity` 有在途回合时先弹窗确认（支持等待结束或仍然退出，完全可逆）；首次引导第 6 步「登录时自动打开」默认勾选并附清晰说明（用户可一键取消，持久化至 `app_prefs` 并经 `/api/summary` 同步给菜单栏应用）。
+3. **`M4-1` / `G12` 前端存量测试精准适配**：`tests/test_web_shell.mjs` 将对本机包过于宽泛的子串检查（`'pairing'`、`'wss:'`）精炼为中继外壳专有符号（`PairingFlow`、`parsePairingFragment`、`pairingPage`、`relayEndpoint`、`new WebSocket` 等），继续保证本机包零中继传输代码的同时允许设置页管理配对与中继地址；`tests/test_antigravity_sidecar_ui.cjs` 按 `G12` 解锁 Antigravity App 新建草稿的模型选择，保留既有会话追问禁用模型与草稿禁用思考深度。
