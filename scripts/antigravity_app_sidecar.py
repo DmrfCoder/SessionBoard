@@ -29,6 +29,7 @@ MAX_CONCURRENT_JOBS = 8
 RETRY_SLEEP = 2.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
+MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 
 
 def resolve_agentapi(env=None):
@@ -85,7 +86,13 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
         cmd = [*base_cmd, 'send-message', native_id, safe_prompt]
     elif kind == 'new_conversation':
         prompt = str(job.get('prompt') or '')
-        cmd = [*base_cmd, 'new-conversation', '--', prompt]
+        model = job.get('model')
+        cmd = [*base_cmd, 'new-conversation']
+        if isinstance(model, str):
+            cleaned_model = model.strip()
+            if cleaned_model and MODEL_RE.fullmatch(cleaned_model):
+                cmd.append(f'--model={cleaned_model}')
+        cmd += ['--', prompt]
     else:
         return {
             'job_id': job_id,

@@ -73,6 +73,16 @@ class CodexHandlers:
             if not isinstance(prompt, str) or len(prompt) > MAX_PROMPT_CHARS:
                 raise ValueError('prompt')
             prompt = prompt.strip()
+            model = payload.get('model') or None
+            effort = payload.get('effort') or None
+            if model is not None and not isinstance(model, str):
+                raise ValueError('model')
+            if effort is not None and not isinstance(effort, str):
+                raise ValueError('effort')
+            if isinstance(model, str):
+                model = model.strip() or None
+            if isinstance(effort, str):
+                effort = effort.strip() or None
             images = draft_images(payload.get('draftId'), payload.get('image_ids'))
         except PermissionError:
             self.send_json(403, {'error': 'origin'})
@@ -80,6 +90,27 @@ class CodexHandlers:
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
             self.send_json(400, {'error': '无效的项目或任务内容'})
             return
+        if model or effort:
+            try:
+                catalog = {item['id']: item for item in self.server.available_models()}
+            except Exception as exc:
+                self.send_json(503, {'error': f'暂时无法读取可用模型：{exc}'})
+                return
+            if model:
+                selected = catalog.get(model)
+                if not selected:
+                    self.send_json(400, {'error': '所选模型当前不可用'})
+                    return
+                if not effort:
+                    effort = selected.get('default_effort')
+                if effort and effort not in selected.get('efforts', []):
+                    self.send_json(400, {'error': '该模型不支持所选思考深度'})
+                    return
+            else:
+                supported_efforts = {e for item in catalog.values() for e in (item.get('efforts') or [])}
+                if not supported_efforts or effort not in supported_efforts:
+                    self.send_json(400, {'error': '所选思考深度当前不可用'})
+                    return
         try:
             project_result = query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
             if 'error' in project_result:
@@ -92,6 +123,9 @@ class CodexHandlers:
                 self.send_json(409, {'error': '项目目录当前不可用'})
                 return
             bridge = None
+            start_params = {'projectId': project_id, 'cwd': root}
+            if model:
+                start_params['model'] = model
             if prompt or images:
                 # One app-server process creates the thread and runs its first turn.
                 perms = board_permissions(self.server)
@@ -102,7 +136,9 @@ class CodexHandlers:
                     '',
                     self.server.update_followup,
                     tatai.paths.DATA_DIR / 'companion.log',
-                    start_params={'projectId': project_id, 'cwd': root},
+                    model=model,
+                    effort=effort,
+                    start_params=start_params,
                     cwd=root,
                     permission_tier=codex_tier,
                     approval_store=approvals,
@@ -115,7 +151,7 @@ class CodexHandlers:
                     raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')
                 session_id = bridge.task_id
             else:
-                result = query_app_server([('thread/start', {'projectId': project_id, 'cwd': root})], experimental=True)[0]
+                result = query_app_server([('thread/start', start_params)], experimental=True)[0]
                 if 'error' in result:
                     raise RuntimeError(result['error'])
                 session_id = (result.get('thread') or {}).get('id')
@@ -124,16 +160,42 @@ class CodexHandlers:
             now = time.time()
             paths = adopt_draft_images(images, session_id)
             question = image_prompt(prompt, paths)
+            session_row = {
+                'session_id': session_id,
+                'title': prompt[:120] or ('查看图片' if paths else '未命名任务'),
+                'created_at': now,
+                'updated_at': now,
+                'last_activity_at': now,
+                'status': 'running' if question else 'completed',
+                'prompt_at': now,
+                'project_name': project.get('name') or Path(root).name,
+                'cwd': root,
+                'last_event': 'board_created',
+                'created_by_board': True,
+                'observed_by_board': True,
+                'status_pending': False,
+                'origin': 'board',
+                'endpoint': 'codex_cli',
+            }
+            if model:
+                session_row['model'] = model
+            if effort:
+                session_row['effort'] = effort
             with self.server.lock:
-                self.server.sessions[session_id] = {'session_id': session_id, 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'), 'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'running' if question else 'completed', 'prompt_at': now, 'project_name': project.get('name') or Path(root).name, 'cwd': root, 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True, 'status_pending': False, 'origin': 'board', 'endpoint': 'codex_cli'}
+                self.server.sessions[session_id] = session_row
                 try:
                     self.server.save_created_threads()
                 except OSError:
                     pass
             if bridge is not None:
                 bridge.prompt = question
+                followup_row = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'bridge': bridge}
+                if model:
+                    followup_row['model'] = model
+                if effort:
+                    followup_row['effort'] = effort
                 with self.server.lock:
-                    self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'bridge': bridge}
+                    self.server.followups[session_id] = followup_row
                 bridge.proceed.set()
             self.send_json(201, {'threadId': session_id, 'hostId': 'local'})
         except Exception as exc:

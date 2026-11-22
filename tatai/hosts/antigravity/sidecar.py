@@ -39,12 +39,15 @@ class AntigravitySidecarQueue:
                 continue
             job['claimed_at'] = time.time()
             job['worker_id'] = worker_id
-            return {
+            claimed = {
                 'job_id': job['job_id'],
                 'kind': job['kind'],
                 'native_session_id': job.get('native_session_id'),
                 'prompt': job.get('prompt') or '',
             }
+            if job.get('model'):
+                claimed['model'] = job['model']
+            return claimed
         return None
 
     def poll(self, *, worker_id=None, pid=None, has_agentapi=True, wait_seconds=SIDECAR_POLL_WAIT, on_connect=None):
@@ -74,7 +77,7 @@ class AntigravitySidecarQueue:
                 self.last_poll_at = time.time()
 
     def enqueue(self, kind, *, job_id=None, session_id=None, native_session_id=None, prompt='',
-                request_id=None, launch_id=None, launch_req_id=None, now=None):
+                model=None, request_id=None, launch_id=None, launch_req_id=None, now=None):
         jid = job_id or ('sc_' + secrets.token_hex(8))
         ts = time.time() if now is None else float(now)
         job = {
@@ -83,6 +86,7 @@ class AntigravitySidecarQueue:
             'session_id': session_id,
             'native_session_id': native_session_id,
             'prompt': prompt,
+            'model': model,
             'request_id': request_id,
             'launch_id': launch_id,
             'launch_req_id': launch_req_id,

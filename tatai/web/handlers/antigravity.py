@@ -224,10 +224,18 @@ class AntigravityHandlers:
             return
         prompt = prompt.strip()
         transport_mode = get_antigravity_transport_mode()
+        model = payload.get('model') or None
+        if isinstance(model, str):
+            model = model.strip() or None
         if transport_mode == 'app':
-            model, effort = None, None
+            effort = None
+            try:
+                cli_turn_runner.validate_model_effort('antigravity', model, None)
+            except ValueError:
+                self.send_json(400, {'error': '不支持的模型名称'})
+                return
         else:
-            model, effort = payload.get('model') or None, payload.get('effort') or None
+            effort = payload.get('effort') or None
             try:
                 cli_turn_runner.validate_model_effort('antigravity', model, effort)
             except ValueError:
@@ -263,7 +271,7 @@ class AntigravityHandlers:
                 sidecar = antigravity_sidecar(self.server)
                 connected = sidecar.is_connected()
                 with self.server.lock:
-                    antigravity_launches(self.server)[launch_id] = {
+                    launch_entry = {
                         'session_id': None,
                         'cwd': root,
                         'images': [str(p) for p in paths],
@@ -273,10 +281,14 @@ class AntigravityHandlers:
                         'launch_req_id': launch_req_id,
                         'transport': 'app_sidecar',
                     }
+                    if model:
+                        launch_entry['model'] = model
+                    antigravity_launches(self.server)[launch_id] = launch_entry
                 sidecar.register_launch_request(launch_req_id, launch_id)
                 job = sidecar.enqueue(
                     'new_conversation',
                     prompt=envelope,
+                    model=model,
                     launch_id=launch_id,
                     launch_req_id=launch_req_id,
                 )

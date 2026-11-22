@@ -61,6 +61,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
         title = info.get('title') or 'Antigravity 任务'
         prompt = info.get('prompt') or ''
         launch_req_id = info.get('launch_req_id')
+        launch_model = info.get('model')
     sid = session_hosts.register('antigravity', conv_id, root)
     now = time.time()
     with board.lock:
@@ -70,7 +71,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
         existing = board.sessions.get(sid) or {}
         effective_cwd = root or existing.get('cwd')
         existing_title = existing.get('title')
-        board.sessions[sid] = {
+        session_row = {
             **existing,
             'session_id': sid,
             'provider': 'antigravity',
@@ -91,6 +92,9 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
             'origin': 'board',
             'endpoint': 'antigravity_app',
         }
+        if launch_model and not session_row.get('model'):
+            session_row['model'] = launch_model
+        board.sessions[sid] = session_row
         antigravity_stops(board).pop(sid, None)
         if sid not in board.followups:
             board.followups[sid] = {

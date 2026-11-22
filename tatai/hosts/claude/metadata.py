@@ -2,6 +2,7 @@
 import time
 
 import claude_sessions
+import observed_sessions
 
 from tatai import paths
 from tatai.core.observed import persist_observed
@@ -15,6 +16,9 @@ def apply_claude_metadata(board, metadata):
         for task in board.sessions.values():
             if task.get('provider') != 'claude':
                 continue
+            if 'model' in task and not observed_sessions.clean_model_name(task.get('model')):
+                task.pop('model', None)
+                changed = True
             item = metadata.get(task.get('native_session_id')) or {}
             for key in ('title', 'desktop_local_id'):
                 if item.get(key) and task.get(key) != item[key]:

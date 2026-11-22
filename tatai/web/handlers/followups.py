@@ -30,6 +30,49 @@ from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
 
+CODEX_CLI_NATIVE_STOP_HINT = '该会话正在终端命令行中运行，无法通过桌面端通道中断，请在对应终端按 Ctrl+C 停止'
+CODEX_MISSING_OWNER_STOP_HINT = '未找到接管该会话的 Codex 桌面端客户端（若正在终端命令行中运行，请在对应终端按 Ctrl+C 停止）'
+
+
+def _is_missing_codex_app_owner(exc):
+    if isinstance(exc, KeyError) and exc.args and exc.args[0] == 'handledByClientId':
+        return True
+    text = str(exc or '').lower()
+    markers = (
+        'no-client', 'no client', 'no_client',
+        'no-handler', 'no handler', 'no_handler',
+        'client not found', 'not found', 'not_found',
+        'no owner', 'no_owner', 'owner not found',
+        'handledbyclientid', 'unowned',
+        '找不到所属', '未找到所属',
+    )
+    return any(marker in text for marker in markers)
+
+
+def _normalize_question_answers_payload(payload):
+    """Allow custom free-text answers (e.g. `isOther` objects or strings) in question submissions."""
+    if not isinstance(payload, dict) or not isinstance(payload.get('answers'), dict):
+        return payload
+    normalized = {}
+    changed = False
+    for qid, val in payload['answers'].items():
+        if isinstance(val, dict):
+            custom = next(
+                (
+                    val[k].strip()
+                    for k in ('other', 'custom', 'text', 'value')
+                    if isinstance(val.get(k), str) and val[k].strip()
+                ),
+                None,
+            )
+            normalized[qid] = custom if custom is not None else val
+            changed = True
+        else:
+            normalized[qid] = val
+    if not changed:
+        return payload
+    return {**payload, 'answers': normalized}
+
 
 class FollowupHandlers:
     """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
@@ -43,7 +86,7 @@ class FollowupHandlers:
             self.handle_antigravity_answer(session_id)
             return
         try:
-            payload = self.read_browser_json(32768)
+            payload = _normalize_question_answers_payload(self.read_browser_json(32768))
             with self.server.lock:
                 known = session_id in self.server.sessions
                 state = self.server.followups.get(session_id) if known else None
@@ -51,12 +94,16 @@ class FollowupHandlers:
             if not known:
                 self.send_json(404, {'error': 'task not observed'})
                 return
-            if _is_app_bridge(bridge) and bridge.pending_questions():
-                result = bridge.answer_question(payload)
-                with self.server.lock:
-                    _clear_settled_followup(self.server, session_id)
-                self.send_json(200, result)
-                return
+            if _is_app_bridge(bridge):
+                if bridge.pending_questions():
+                    result = bridge.answer_question(payload)
+                    with self.server.lock:
+                        _clear_settled_followup(self.server, session_id)
+                    self.send_json(200, result)
+                    return
+                was_expired = getattr(bridge, 'was_question_expired', None)
+                if callable(was_expired) and was_expired(payload.get('question_id') if isinstance(payload, dict) else None):
+                    raise BridgeError('此问题已回答或已过期，请刷新看板')
             result = self.server.questions.answer(session_id, payload)
             if result.get('ok'):
                 with self.server.lock:
@@ -94,6 +141,7 @@ class FollowupHandlers:
             task = self.server.sessions.get(session_id)
             turn_id = task.get('turn_id') if task else None
             status = task.get('status') if task else None
+            origin = task.get('origin') if task else None
             followup = self.server.followups.get(session_id)
             bridge = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
             stop_req_id = followup.get('client_request_id') if followup else None
@@ -119,12 +167,18 @@ class FollowupHandlers:
         if status != 'running' or not turn_id:
             self.send_json(409, {'error': '当前没有可中断的运行回合'})
             return
+        if origin == 'cli':
+            self.send_json(409, {'error': CODEX_CLI_NATIVE_STOP_HINT})
+            return
         try:
             result = interrupt_app_turn(session_id, expected)
             self.send_json(200, result)
         except StaleTurnError as exc:
             self.send_json(409, {'error': str(exc)})
         except (QuestionError, OSError, ValueError, KeyError) as exc:
+            if _is_missing_codex_app_owner(exc):
+                self.send_json(409, {'error': CODEX_MISSING_OWNER_STOP_HINT})
+                return
             self.send_json(503, {'error': str(exc)[:400]})
 
     def handle_confirmation_setting(self, session_id):
