@@ -14,6 +14,10 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
 from tatai.hosts.origins import resolve_session_origin
+from tatai.storage.stores import read_observed_sessions as _db_read_observed
+from tatai.storage.stores import upsert_observed_sessions as _db_upsert_observed
+
+STANDARD_FILENAME = 'observed-sessions.json'
 
 SESSION_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 TEXT_FIELDS = {'title': 1000, 'cwd': 4096, 'project_name': 500, 'native_session_id': 100,
@@ -75,7 +79,8 @@ def metadata(row, *, restoring=False):
     return result
 
 
-def read(path, *, restoring=False):
+def read_json(path, *, restoring=False):
+    """Read an observed-sessions JSON file directly (used for custom paths and legacy compatibility)."""
     path = Path(path)
     if not path.exists():
         return {}
@@ -91,6 +96,13 @@ def read(path, *, restoring=False):
     return result
 
 
+def read(path, *, restoring=False, readonly=False):
+    path = Path(path)
+    if path.name == STANDARD_FILENAME:
+        return _db_read_observed(path.parent, restoring=restoring, readonly=readonly)
+    return read_json(path, restoring=restoring)
+
+
 @contextmanager
 def locked(path):
     path = Path(path)
@@ -102,12 +114,14 @@ def locked(path):
 
 
 def upsert(path, rows, *, excluded=(), prefer_newer=True):
-    """Merge under an own-file lock, including imports unknown to a live process."""
+    """Merge observed session metadata atomically into SQLite (or custom JSON path)."""
     path = Path(path)
+    if path.name == STANDARD_FILENAME:
+        return _db_upsert_observed(path.parent, rows, excluded=excluded, prefer_newer=prefer_newer)
     incoming = {row['session_id']: metadata(row) for row in rows}
     excluded = set(excluded)
     with locked(path):
-        previous = read(path)
+        previous = read_json(path)
         merged = dict(previous)
         for sid, item in incoming.items():
             current = merged.get(sid)

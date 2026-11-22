@@ -56,7 +56,8 @@ class ObservedSessionsTest(unittest.TestCase):
         handler=web_handler.Handler.__new__(web_handler.Handler);handler.server=first
         handler.record_plugin_activity({'hook_event_name':'UserPromptSubmit','session_id':SID,
             'turn_id':'original-turn','prompt':'Observed conversation','cwd':'/own/project'})
-        self.assertTrue(self.path.is_file())
+        self.assertTrue((self.data/'board-state.sqlite3').is_file())
+        self.assertIn(SID,observations.read(self.path))
         first.record_rollout_event(SID,'task_complete',first.sessions[SID]['updated_at']+1,'original-turn')
         first.sessions[SID]['model']='model';first.save_observed_sessions()
         second=self.board()
@@ -103,9 +104,10 @@ class ObservedSessionsTest(unittest.TestCase):
         row=item();row.update(prompt='private prompt',messages=['private transcript'],
             delivery={'private':'business result'},bridge=object(),workflow_state='private state')
         board.sessions[SID]=row;board.save_observed_sessions()
-        text=self.path.read_text()
+        db_file=self.data/'board-state.sqlite3';wal_file=self.data/'board-state.sqlite3-wal'
+        raw=db_file.read_bytes()+(wal_file.read_bytes() if wal_file.is_file() else b'')
         for forbidden in ['private prompt','private transcript','business result','private state','bridge','workflow_state']:
-            self.assertNotIn(forbidden,text)
+            self.assertNotIn(forbidden.encode('utf-8'),raw)
         board.sessions.pop(SID);board.excluded_sessions.add(SID);board.save_observed_sessions()
         self.assertNotIn(SID,observations.read(self.path))
 
@@ -182,10 +184,13 @@ class ImportObservedSessionsTest(unittest.TestCase):
         self.assertEqual(plan['sessions'],2);self.assertFalse(self.data.exists())
         applied=importer.import_snapshot(self.snapshot,self.data,apply=True)
         self.assertEqual(applied['added'],2)
-        path=self.data/'observed-sessions.json';before=path.stat().st_mtime_ns
+        path=self.data/'observed-sessions.json'
+        db_file=self.data/'board-state.sqlite3';wal_file=self.data/'board-state.sqlite3-wal'
+        before=(db_file.stat().st_mtime_ns,wal_file.stat().st_mtime_ns if wal_file.exists() else None)
         again=importer.import_snapshot(self.snapshot,self.data,apply=True)
         self.assertEqual(again['added'],0);self.assertEqual(again['updated'],0)
-        self.assertEqual(path.stat().st_mtime_ns,before)
+        after=(db_file.stat().st_mtime_ns,wal_file.stat().st_mtime_ns if wal_file.exists() else None)
+        self.assertEqual(after,before)
         self.assertTrue(observations.read(path)[OTHER]['status_pending'])
 
     def test_old_import_never_replaces_newer_observation_or_imports_business_fields(self):
@@ -196,7 +201,9 @@ class ImportObservedSessionsTest(unittest.TestCase):
         saved=observations.read(self.data/'observed-sessions.json')
         self.assertEqual(saved[SID]['title'],'Newer title')
         self.assertIn(OTHER,saved)
-        self.assertNotIn('must not transfer',(self.data/'observed-sessions.json').read_text())
+        db_file=self.data/'board-state.sqlite3';wal_file=self.data/'board-state.sqlite3-wal'
+        raw=db_file.read_bytes()+(wal_file.read_bytes() if wal_file.is_file() else b'')
+        self.assertNotIn(b'must not transfer',raw)
 
     def test_bad_identity_or_duplicate_snapshot_is_rejected_before_write(self):
         for rows in [[item(),item()],[dict(item(),session_id='not-a-session')]]:

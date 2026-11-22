@@ -16,10 +16,16 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
 import session_hosts
+from tatai import storage as _board_storage
 
 BOARD_MARKER = '【看板追问】'
 BOARD_QUESTION_GUIDANCE = (
@@ -178,11 +184,16 @@ def delivery_text(prompt, request_id=None):
 # ---------------------------------------------------------------- preferences
 
 class Preferences:
-    """Per-session Claude options persisted in the board data directory."""
+    """Per-session Claude options persisted in board-state.sqlite3 (or custom JSON path)."""
+
+    STANDARD_FILENAME = 'claude-prefs.json'
 
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.Lock()
+
+    def _use_sqlite(self):
+        return self.path.name == self.STANDARD_FILENAME
 
     def _read(self):
         try:
@@ -193,7 +204,10 @@ class Preferences:
 
     def get(self, session_id):
         with self.lock:
-            item = self._read().get(session_id) or {}
+            if self._use_sqlite():
+                item = _board_storage.get_session_prefs(self.path.parent, 'claude', session_id)
+            else:
+                item = self._read().get(session_id) or {}
         minutes = item.get('standby_minutes')
         return {'standby_minutes': minutes if minutes in STANDBY_CHOICES else 0,
                 'away': item.get('away') is True, 'remote_allow': item.get('remote_allow') is True}
@@ -210,17 +224,25 @@ class Preferences:
                     raise ValueError(key + ' 必须为布尔值')
                 clean[key] = values[key]
         with self.lock:
-            data = self._read()
-            item = {**(data.get(session_id) or {}), **clean}
-            if not item.get('away'):
-                item['remote_allow'] = False  # remote allow only exists inside away mode
-            data[session_id] = item
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            temporary = self.path.with_name('.' + self.path.name + '.' + secrets.token_hex(4))
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                json.dump(data, output, ensure_ascii=False)
-            os.replace(temporary, self.path)
+            if self._use_sqlite():
+                def apply(current):
+                    item = {**(current or {}), **clean}
+                    if not item.get('away'):
+                        item['remote_allow'] = False  # remote allow only exists inside away mode
+                    return item
+                _board_storage.update_session_prefs(self.path.parent, 'claude', session_id, apply)
+            else:
+                data = self._read()
+                item = {**(data.get(session_id) or {}), **clean}
+                if not item.get('away'):
+                    item['remote_allow'] = False  # remote allow only exists inside away mode
+                data[session_id] = item
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                temporary = self.path.with_name('.' + self.path.name + '.' + secrets.token_hex(4))
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                    json.dump(data, output, ensure_ascii=False)
+                os.replace(temporary, self.path)
         return self.get(session_id)
 
 

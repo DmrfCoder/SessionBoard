@@ -13,13 +13,21 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import time
 import urllib.request
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+from tatai import storage as _board_storage
 
 
 DATA_DIR = Path(os.environ.get("BOARD_DATA_DIR") or Path.home() / ".codex/session-board-ui")
 CONFIG_PATH = DATA_DIR / "feishu-config.json"
 STATE_PATH = DATA_DIR / "feishu-state.json"
+_INITIAL_STATE_PATH = STATE_PATH
 REMOTE_URL_PATH = DATA_DIR / "remote-personal-url"
 BOARD = "http://127.0.0.1:" + os.environ.get("BOARD_PORT", "50544")
 CLI_ENV = {**os.environ, "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
@@ -204,12 +212,19 @@ def card(task, message=None, include_summary=True, finished_at=None, count=1, ke
             "elements": elements}
 
 
+def _feishu_state_target():
+    data_dir = _board_storage.resolve_patched_data_dir(STATE_PATH, _INITIAL_STATE_PATH, DATA_DIR)
+    extra = {"feishu_state": Path(STATE_PATH)} if Path(STATE_PATH) != _INITIAL_STATE_PATH else None
+    return data_dir, extra
+
+
 class Notifier:
     def __init__(self, config):
         self.config = config
         self.stop = False
         try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            data_dir, extra = _feishu_state_target()
+            state = _board_storage.load_feishu_state(data_dir, extra_sources=extra)
         except (OSError, ValueError):
             state = {}
         if state.get("version") == 2:
@@ -222,7 +237,8 @@ class Notifier:
             self.save()
 
     def save(self):
-        atomic_json(STATE_PATH, self.state)
+        data_dir, extra = _feishu_state_target()
+        _board_storage.save_feishu_state(data_dir, self.state, extra_sources=extra)
 
     def messages(self, sid):
         return board(f"/api/sessions/{sid}/messages")["messages"]
