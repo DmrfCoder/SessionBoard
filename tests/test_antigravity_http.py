@@ -14,6 +14,11 @@ import cli_continuations
 import confirmation_gate
 import feishu_bridge
 import server
+import claude_statusline
+import antigravity_statusline
+from tatai.hosts.antigravity import state as antigravity_state
+import cli_turn_runner
+import antigravity_sessions
 from tatai.core import watchers as core_watchers
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai import paths
@@ -42,8 +47,8 @@ class AntigravityHttpTests(unittest.TestCase):
             patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
-            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
-            patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(claude_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(antigravity_statusline, 'trigger_background_sample', return_value=False),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
             patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
@@ -60,7 +65,7 @@ class AntigravityHttpTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        server.set_antigravity_transport_mode('cli', self.data)
+        antigravity_state.set_antigravity_transport_mode('cli', self.data)
 
         self.board = server.Board(('127.0.0.1', 0), server.Handler)
         self.port = self.board.server_address[1]
@@ -165,8 +170,8 @@ class AntigravityHttpTests(unittest.TestCase):
                 self._on_complete(self)
                 self._on_change(self.root_session_id, status='completed', turn_id=self.turn_id)
 
-        with patch.object(server.cli_turn_runner, 'build_antigravity_command', side_effect=fake_build), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', FakeRunner):
+        with patch.object(cli_turn_runner, 'build_antigravity_command', side_effect=fake_build), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeRunner):
             status, res = self.browser('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': '顺便补上单元测试',
                 'model': 'gemini-4-neon-xhigh',
@@ -219,8 +224,8 @@ class AntigravityHttpTests(unittest.TestCase):
 
         # Queue another follow-up and verify Stop triggers automatic CLI continuation
         started = threading.Event()
-        with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner_cls:
+        with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner_cls:
             runner_cls.return_value.start.side_effect = started.set
             self.browser('POST', f'/api/sessions/{sid}/followup', {
                 'prompt': '自动接力执行',
@@ -286,8 +291,8 @@ class AntigravityHttpTests(unittest.TestCase):
             prompts.append(prompt)
             return ['/usr/local/bin/agy', f'--prompt={prompt}']
 
-        with patch.object(server.cli_turn_runner, 'build_antigravity_command', side_effect=fake_build), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner_cls:
+        with patch.object(cli_turn_runner, 'build_antigravity_command', side_effect=fake_build), \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner_cls:
             status, _ = self.browser('POST', f'/api/sessions/{sid}/followup',
                                      {'prompt': '重构配置加载', 'client_request_id': 'req_confirm_1'})
             self.assertEqual(status, 202)
@@ -326,12 +331,12 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(up_status, 201)
         launched_native = '22222222-3333-4444-8555-666666666666'
 
-        class NewSessionRunner(server.cli_turn_runner.CliTurnRunner):
+        class NewSessionRunner(cli_turn_runner.CliTurnRunner):
             def start(self_runner):
                 self_runner.bind_external_native_id(launched_native)
 
-        with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner', NewSessionRunner):
+        with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', NewSessionRunner):
             c_status, created = self.browser('POST', '/api/threads', {
                 'host': 'antigravity', 'chat': True, 'prompt': '看图分析',
                 'draftId': draft_id, 'image_ids': [up['image_id']],
@@ -410,7 +415,7 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(empty['windows'], [])
 
-        server.antigravity_statusline.record({
+        antigravity_statusline.record({
             'plan_tier': 'Pro',
             'quota': {
                 'gemini-5h': {'remaining_fraction': 0.75, 'reset_in_seconds': 3600},
@@ -458,10 +463,10 @@ class AntigravityHttpTests(unittest.TestCase):
         sub_native_2 = 'e4444444-5555-4666-8777-888888888888'
 
         allow_roots = antigravity_hook_dispatch.allowed_brain_roots(gemini_dir)
-        with patch.object(server.antigravity_sessions, 'GEMINI_HOME', gemini_dir), \
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_dir), \
                 patch.object(antigravity_hook_dispatch, 'allowed_brain_roots', return_value=allow_roots):
-            with server.antigravity_sessions._lock:
-                server.antigravity_sessions._paths.clear()
+            with antigravity_sessions._lock:
+                antigravity_sessions._paths.clear()
             sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(app_transcript))['session_id']
             self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True, transcriptPath=str(app_transcript))
 
@@ -491,8 +496,8 @@ class AntigravityHttpTests(unittest.TestCase):
                     allow_stdout.wait(timeout=timeout or 5.0)
                     return 0
 
-            with patch.object(server.cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
-                    patch.object(server.cli_turn_runner.subprocess, 'Popen', return_value=FakeProc()):
+            with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                    patch.object(cli_turn_runner.subprocess, 'Popen', return_value=FakeProc()):
                 status, res = self.browser('POST', f'/api/sessions/{sid}/followup', {
                     'prompt': '继续第三轮',
                     'client_request_id': 'req_race_guard_1',

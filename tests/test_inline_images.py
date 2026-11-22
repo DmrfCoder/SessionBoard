@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import inline_images as images
 import server
+from tatai.core import transcripts as core_transcripts
 from tatai import paths
 
 SID = "01a13466-d540-77d1-aa45-31a91ffb6766"
@@ -80,12 +81,12 @@ class InlineImageTest(unittest.TestCase):
         board = SimpleNamespace(lock=threading.Lock(), transcript_lock=threading.Lock(),
                                 rollout_paths={SID: path}, transcripts={})
         with patch.object(paths, "DATA_DIR", self.cache):
-            message = server.read_transcript(board, SID)["messages"][0]
+            message = core_transcripts.read_transcript(board, SID)["messages"][0]
             self.assertEqual(message["text"], text)
             self.assertEqual(message["images"], [])
             self.assertEqual(len(message["inline_images"]), 1)
-            self.assertEqual(server.read_transcript_image(board, SID, 0, 0), ("image/png", PNG))
-            self.assertIsNone(server.read_transcript_image(board, SID, 0, 1))
+            self.assertEqual(core_transcripts.read_transcript_image(board, SID, 0, 0), ("image/png", PNG))
+            self.assertIsNone(core_transcripts.read_transcript_image(board, SID, 0, 1))
 
 
 if __name__ == "__main__":

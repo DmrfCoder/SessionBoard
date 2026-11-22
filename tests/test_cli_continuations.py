@@ -11,6 +11,7 @@ import board_hook_dispatch
 import cli_continuations as cont
 import confirmation_gate
 import session_hosts
+from tatai.web.handlers import followups as followup_handlers
 
 
 class CliContinuationsTests(unittest.TestCase):
@@ -236,7 +237,7 @@ class CliContinuationsTests(unittest.TestCase):
                 'observed_by_board': True,
             }
             confirmation_gate.set_enabled(claude_sid, True)
-            server.begin_board_request(claude_sid, '结合截图修改按钮')
+            confirmation_gate.begin_board_request(claude_sid, '结合截图修改按钮')
             confirmation_gate.bind_board_turn(claude_sid, 'turn-restate-1')
             confirmation_gate.finish_board_restatement(claude_sid)
             board.followups[claude_sid] = {
@@ -255,7 +256,7 @@ class CliContinuationsTests(unittest.TestCase):
             handler.read_browser_json = lambda _limit: {'decision': 'confirm'}
             responses = []
             handler.send_json = lambda code, body: responses.append((code, body))
-            with patch.object(server, 'launch_cli_followup_spec', side_effect=lambda _b, _s, spec: captured_specs.append(spec)):
+            with patch.object(followup_handlers, 'launch_cli_followup_spec', side_effect=lambda _b, _s, spec: captured_specs.append(spec)):
                 handler.handle_confirmation_resolve(claude_sid)
             self.assertEqual(responses[-1][0], 202)
             self.assertEqual(len(captured_specs), 1)

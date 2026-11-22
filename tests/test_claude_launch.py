@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import test_claude_followups
 import server
+import cli_turn_runner
 from tatai import paths
 import claude_launch
 import session_hosts as hosts
@@ -180,8 +181,8 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
         self.assertEqual((status, [p['rootPath'] for p in value['projects']]), (200, [self.project]))
 
     def test_create_starts_a_cli_turn_runner_session_immediately(self):
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']) as build_cmd, \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner:
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']) as build_cmd, \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner:
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': '修复登录'})
         native = value['launchId']
         sid = hosts.canonical('claude', native)
@@ -192,14 +193,14 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
         self.assertTrue(self.board.sessions[sid]['created_by_board'])
 
     def test_create_rejects_untrusted_folders_and_empty_prompts(self):
-        with patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner:
+        with patch.object(cli_turn_runner, 'CliTurnRunner') as runner:
             self.assertEqual(self.call('POST', '/api/threads', {'host': 'claude', 'projectId': '/etc', 'prompt': 'x'})[0], 400)
             self.assertEqual(self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': ' '})[0], 400)
         runner.assert_not_called()
 
     def test_create_defaults_to_bypass_permissions_in_non_interactive_cli(self):
         with patch.object(claude_launch, 'resolve_claude', return_value='/bin/claude'), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner:
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner:
             status, _ = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': '修复登录'})
         self.assertEqual(status, 201)
         command = runner.call_args.kwargs['command']
@@ -223,8 +224,8 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
             self.addCleanup(patcher.stop)
         draft = '5d5d5d5d-0000-4000-8000-000000000002'
         image_id = self.upload_draft_image(draft)
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']) as build_cmd, \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner'):
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']) as build_cmd, \
+                patch.object(cli_turn_runner, 'CliTurnRunner'):
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': '',
                                                                'draftId': draft, 'image_ids': [image_id]})
         self.assertEqual(status, 201)
@@ -240,15 +241,15 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
         self.assertEqual(build_cmd.call_args.kwargs['upload_dirs'], [uploads / value['threadId']],
                          'follow-up images land in this folder later; the read block must not stop on them')
         # A stale or foreign image id never launches anything.
-        with patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner:
+        with patch.object(cli_turn_runner, 'CliTurnRunner') as runner:
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': 'x',
                                                                'draftId': draft, 'image_ids': [image_id]})
         self.assertEqual(status, 400)
         runner.assert_not_called()
 
     def test_create_forwards_model_and_effort_and_rejects_unknown_ones(self):
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复']) as build_cmd, \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner'):
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复']) as build_cmd, \
+                patch.object(cli_turn_runner, 'CliTurnRunner'):
             status, _ = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': '修复',
                                                            'model': 'sonnet', 'effort': 'high'})
             self.assertEqual(status, 201)
@@ -262,7 +263,7 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
             build_cmd.assert_not_called()
 
     def test_launch_error_is_a_clear_failure(self):
-        with patch.object(server.cli_turn_runner, 'build_claude_command', side_effect=RuntimeError('未找到 Claude 命令行')):
+        with patch.object(cli_turn_runner, 'build_claude_command', side_effect=RuntimeError('未找到 Claude 命令行')):
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': '修复'})
         self.assertEqual((status, value['error']), (503, '未找到 Claude 命令行'))
 

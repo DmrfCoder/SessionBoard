@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai.web.handlers import followups as followup_handlers
+import session_hosts
 from tatai.hosts.codex import turns as codex_turns
 from tatai.hosts.codex import watch as codex_watch
 from tatai.core import prompts
@@ -34,9 +36,9 @@ class StandaloneBoardTest(unittest.TestCase):
             patch.object(gate, 'SETTINGS_FILE', self.data/'settings.json'),
             patch.object(gate, 'PENDING_FILE', self.data/'pending.json'),
             patch.object(gate, 'LOCK_FILE', self.data/'confirmation.lock'),
-            patch.object(server.session_hosts, 'DATA_DIR', self.data),
-            patch.object(server.session_hosts, 'DB', self.data/'hosts.sqlite3'),
-            patch.object(server.session_hosts, 'owner', return_value={'provider': 'codex'}),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data/'hosts.sqlite3'),
+            patch.object(session_hosts, 'owner', return_value={'provider': 'codex'}),
             patch.object(paths, 'DATA_DIR', self.data)]
         for item in self.patches:
             item.start()
@@ -79,7 +81,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler = self.handler()
         with patch.object(codex_turns, 'AppServerBridge') as bridge:
             handler.handle_followup(SID)
-        self.assertEqual(bridge.call_args.args[1], server.with_reply_language(QUESTION))
+        self.assertEqual(bridge.call_args.args[1], prompts.with_reply_language(QUESTION))
         bridge.return_value.start.assert_called_once()
         self.assertEqual(handler.send_json.call_args.args[0], 202)
         self.assertNotIn('topic_turn_id', handler.server.followups[SID])
@@ -87,7 +89,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_explicit_quote_is_validated_and_delivered_as_reference(self):
         quote = {'role':'assistant','text':'此前的结论','timestamp':None,'phase':'final_answer'}
         handler = self.handler({'prompt':QUESTION,'quote':quote,'client_request_id':'quoted-request'})
-        with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(codex_turns,'AppServerBridge') as bridge:
+        with patch.object(followup_handlers,'read_transcript',return_value={'messages':[quote]}), patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         sent = bridge.call_args.args[1]
         self.assertEqual(prompts.presented_prompt(sent)[:2], (QUESTION,quote))
@@ -98,7 +100,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler = self.handler()
         with patch.object(codex_turns,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
-        self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(server.with_reply_language(QUESTION)))
+        self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(prompts.with_reply_language(QUESTION)))
         self.assertTrue(bridge.call_args.kwargs['read_only'])
         state = handler.server.followups[SID]
         handler.server.sessions[SID]['status'] = 'running'
@@ -112,7 +114,7 @@ class StandaloneBoardTest(unittest.TestCase):
         handler.read_browser_json.return_value = {'decision':'confirm'}
         with patch.object(codex_turns,'AppServerBridge') as confirmed:
             handler.handle_confirmation_resolve(SID)
-        self.assertEqual(confirmed.call_args.args[1],server.with_reply_language(QUESTION))
+        self.assertEqual(confirmed.call_args.args[1],prompts.with_reply_language(QUESTION))
         self.assertFalse(confirmed.call_args.kwargs['read_only'])
         self.assertFalse(state['confirmation_pending'])
         server.Board.update_followup(handler.server,SID,status='completed')
@@ -124,12 +126,12 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertIsNone(gate.pending_board_request(SID))
 
     def test_reply_language_note_is_sent_but_never_shown(self):
-        sent = server.with_reply_language(QUESTION)
+        sent = prompts.with_reply_language(QUESTION)
         self.assertTrue(sent.endswith('</board-reply-language>'))
         self.assertEqual(prompts.presented_prompt(sent)[:3], (QUESTION, None, None))
         self.assertEqual(prompts.presented_prompt(gate.make_confirmation_prompt(sent))[:3], (QUESTION, None, 'preview'))
-        self.assertEqual(server.editable_prompt(sent), QUESTION)
-        self.assertIsNone(server.editable_prompt(None))
+        self.assertEqual(prompts.editable_prompt(sent), QUESTION)
+        self.assertIsNone(prompts.editable_prompt(None))
 
     def test_ordinary_original_prompts_are_not_captured_by_board_settings(self):
         gate.set_enabled(SID,True)
@@ -174,7 +176,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_photo_prompt_restores_original_message_and_only_indexed_attachments(self):
         with patch.object(paths,'UPLOADS_DIR',self.data/'uploads'):
             path=paths.UPLOADS_DIR/SID/'abcdefghijklmnopqrstuvwx.png';path.parent.mkdir(parents=True);path.write_bytes(b'png')
-            sent=server.image_prompt(QUESTION,[path])
+            sent=prompts.image_prompt(QUESTION,[path])
             text, quote, stage, images=prompts.presented_prompt(sent)
             self.assertEqual(text,QUESTION);self.assertIsNone(quote)
             self.assertEqual(images,[{'url':f'/api/sessions/{SID}/uploads/abcdefghijklmnopqrstuvwx.png','alt':'图片 1'}])

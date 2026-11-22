@@ -5,6 +5,7 @@ from unittest.mock import patch
 import test_claude_followups
 import claude_launch
 import server
+import cli_turn_runner
 from tatai import paths
 from tatai.web import limits, static
 
@@ -12,8 +13,8 @@ from tatai.web import limits, static
 class PromptLimitTests(test_claude_followups.ClaudeFollowupTests):
     def test_follow_up_of_20000_cjk_characters_is_accepted_and_one_more_is_not(self):
         self.start_session()
-        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']), \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner'):
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner'):
             status, value = self.followup('字' * limits.MAX_PROMPT_CHARS)
             self.assertIn(status, (200, 202), value)
         status, value = self.call('POST', f'/api/sessions/{self.sid}/followup',
@@ -23,8 +24,8 @@ class PromptLimitTests(test_claude_followups.ClaudeFollowupTests):
     def test_new_claude_session_of_20000_cjk_characters_fits_the_request_body(self):
         root = str(self.root)
         with patch.object(claude_launch, 'trusted_projects', return_value=[{'projectId': root, 'rootPath': root, 'name': 'demo'}]), \
-                patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']) as build_cmd, \
-                patch.object(server.cli_turn_runner, 'CliTurnRunner'):
+                patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'x']) as build_cmd, \
+                patch.object(cli_turn_runner, 'CliTurnRunner'):
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': root, 'prompt': '字' * 20000})
             self.assertEqual(status, 201, value)
             self.assertEqual(len(build_cmd.call_args.args[1]), 20000)

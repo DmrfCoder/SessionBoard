@@ -13,6 +13,7 @@ import claude_app_wake as wake
 import claude_followups as cf
 import claude_launch
 import server
+from tatai.hosts.claude import state as claude_state
 from tatai.hosts.claude import legacy as claude_legacy
 from tatai import paths
 import session_hosts as hosts
@@ -100,7 +101,7 @@ class BoardHandoffTests(unittest.TestCase):
                          'its own later follow-up images and the moved images pass the read block')
         self.assertEqual(cf.latest_request(self.sid)['state'], 'moved')
         self.assertIsNone(cf.open_request(self.sid), 'the original session can take a new follow-up')
-        restored = server.restore_claude_followup(SimpleNamespace(followups={}), self.sid)
+        restored = claude_state.restore_claude_followup(SimpleNamespace(followups={}), self.sid)
         self.assertEqual((restored['status'], restored['moved_to']), ('moved', target))
         self.assertEqual(claude_legacy.hand_off_stale_claude_followups(self.board, now=created + 9999, launcher=self.launcher), [])
         self.assertEqual(len(self.launched), 1, 'one hand-off per follow-up')

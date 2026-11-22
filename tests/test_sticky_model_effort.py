@@ -6,6 +6,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import server
+import claude_sessions
+import cli_continuations
+from tatai.hosts.claude import state as claude_state
 from tatai.core import dispatch as core_dispatch
 
 
@@ -39,11 +42,11 @@ class BackfillEffortTests(unittest.TestCase):
             'b': {'provider': 'claude', 'native_session_id': 'n-b', 'model': 'claude-opus-5-5', 'effort': 'high'},
             'c': {'provider': 'codex', 'native_session_id': 'n-c'},
         }
-        with patch.object(server.claude_sessions, 'find_transcript', return_value=Path('/x.jsonl')) as find, \
-                patch.object(server.claude_sessions, 'turn_stats', return_value={'effort': 'medium'}), \
-                patch.object(server.cli_continuations, 'active_native_id', side_effect=lambda sid, native: native):
-            server.backfill_claude_effort(board)
-            server.backfill_claude_effort(board)
+        with patch.object(claude_sessions, 'find_transcript', return_value=Path('/x.jsonl')) as find, \
+                patch.object(claude_sessions, 'turn_stats', return_value={'effort': 'medium'}), \
+                patch.object(cli_continuations, 'active_native_id', side_effect=lambda sid, native: native):
+            claude_state.backfill_claude_effort(board)
+            claude_state.backfill_claude_effort(board)
         self.assertEqual(board.sessions['a']['effort'], 'medium')
         self.assertEqual(board.sessions['b']['effort'], 'high')
         self.assertNotIn('effort', board.sessions['c'])
@@ -76,10 +79,10 @@ class BackfillEffortTests(unittest.TestCase):
                 Path('/root-3.jsonl'): {},
             }.get(path, {})
 
-        with patch.object(server.cli_continuations, 'active_native_id', side_effect=fake_active), \
-                patch.object(server.claude_sessions, 'find_transcript', side_effect=fake_find), \
-                patch.object(server.claude_sessions, 'turn_stats', side_effect=fake_stats):
-            server.backfill_claude_effort(board, limit=10)
+        with patch.object(cli_continuations, 'active_native_id', side_effect=fake_active), \
+                patch.object(claude_sessions, 'find_transcript', side_effect=fake_find), \
+                patch.object(claude_sessions, 'turn_stats', side_effect=fake_stats):
+            claude_state.backfill_claude_effort(board, limit=10)
 
         self.assertEqual(board.sessions['poisoned']['model'], 'claude-fable-5-2')
         self.assertEqual(board.sessions['child-synth']['model'], 'claude-opus-5-5')
@@ -98,9 +101,9 @@ class BackfillEffortTests(unittest.TestCase):
         board.followups = {'s1': {'status': 'starting', 'provider': 'claude'}}
         board.save_observed_sessions = Mock()
 
-        with patch.object(server.cli_continuations, 'active_native_id', return_value='n1'), \
-                patch.object(server.claude_sessions, 'find_transcript', return_value=Path('/n1.jsonl')), \
-                patch.object(server.claude_sessions, 'turn_stats', return_value={'last_turn_tokens': 42}):
+        with patch.object(cli_continuations, 'active_native_id', return_value='n1'), \
+                patch.object(claude_sessions, 'find_transcript', return_value=Path('/n1.jsonl')), \
+                patch.object(claude_sessions, 'turn_stats', return_value={'last_turn_tokens': 42}):
             server.Board.update_followup(board, 's1', status='running', model='<synthetic>')
             self.assertEqual(board.sessions['s1']['model'], 'claude-fable-5-2')
             self.assertNotEqual(board.followups['s1'].get('model'), '<synthetic>')

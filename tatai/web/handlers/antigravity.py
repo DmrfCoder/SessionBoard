@@ -1,0 +1,934 @@
+"""HTTP handlers for Antigravity: new sessions, transport mode, the desktop Sidecar's job queue,
+answers, stop, settings, approvals, follow-ups and the Antigravity plugin's hooks and waits."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+import uuid
+
+import antigravity_followups as antigravity_queue
+import antigravity_sessions
+import cli_continuations
+import cli_turn_runner
+from confirmation_gate import pending_board_request, read_enabled, set_enabled
+import folder_picker
+import followup_outbox
+import observed_sessions
+import session_hosts
+
+from tatai import paths
+from tatai.core.dispatch import dispatch_ready_cli_followups, mark_awaiting_confirmation, resolve_board_session
+from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
+from tatai.core.ids import UUID_TEXT
+from tatai.core.observed import persist_observed
+from tatai.core.prompts import image_prompt
+from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
+from tatai.core.workspace import chat_folder
+from tatai.hosts.antigravity.app import _bind_antigravity_app_launch, wake_antigravity_app
+from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
+from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, set_antigravity_transport_mode
+from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, mark_claude_stopped
+import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.limits import MAX_PROMPT_CHARS
+
+
+SIDECAR_NEW_TIMEOUT = 12.0
+
+
+class AntigravityHandlers:
+    """Antigravity: new sessions, the transport switch, the desktop Sidecar's job queue, answers, stop and settings, approvals and follow-ups, and the hooks of the Antigravity plugin."""
+
+    def handle_antigravity_answer(self, session_id):
+        try:
+            payload = self.read_browser_json(32768)
+            answers = payload.get('answers')
+            if (not isinstance(answers, dict) or not answers
+                    or any(not isinstance(v, str) or not v.strip() or len(v) > 4000 for v in answers.values())):
+                raise ValueError('answers')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '答案格式不正确'})
+            return
+        waits = antigravity_waits(self.server)
+        ticket = next((t for t in waits.pending(session_id, 'question') if t['id'] == payload.get('question_id')), None)
+        if ticket is None or payload.get('turn_id', ticket['id']) != ticket['id']:
+            self.send_json(409, {'error': '此问题已回答或已过期（可能已回到 Antigravity 处理），请刷新看板'})
+            return
+        group = antigravity_queue.question_group(ticket)
+        if set(answers) != {q['id'] for q in group['questions']}:
+            self.send_json(400, {'error': '请回答本组所有问题'})
+            return
+        originals = ticket['detail']['questions']
+        result = {originals[int(qid[1:])]['question']: answers[qid].strip() for qid in answers}
+        if not waits.resolve(session_id, 'question', ticket['id'], result):
+            self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
+            return
+        self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Antigravity 接收'})
+
+    def handle_set_antigravity_transport(self):
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+            mode = payload.get('mode')
+            if mode not in ANTIGRAVITY_TRANSPORT_MODES:
+                raise ValueError('Antigravity 通道只能是 app 或 cli')
+            set_antigravity_transport_mode(mode)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        except OSError as exc:
+            self.send_json(503, {'error': str(exc)[:200]})
+            return
+        with self.server.events:
+            self.server.event_seq += 1
+            self.server.events.notify_all()
+        self.send_json(200, {'ok': True, 'mode': mode, 'antigravity': antigravity_status(self.server)})
+
+    def handle_antigravity_sidecar_poll(self):
+        try:
+            payload = self.read_plugin_json()
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        worker_id = payload.get('worker_id')
+        pid = payload.get('pid')
+        has_agentapi = bool(payload.get('has_agentapi', True))
+        raw_wait = payload.get('wait_seconds')
+        if isinstance(raw_wait, (int, float)) and not isinstance(raw_wait, bool):
+            wait_seconds = max(0.0, min(float(raw_wait), SIDECAR_POLL_WAIT))
+        else:
+            wait_seconds = SIDECAR_POLL_WAIT
+
+        def _notify_connected():
+            with self.server.events:
+                self.server.event_seq += 1
+                self.server.events.notify_all()
+
+        job = antigravity_sidecar(self.server).poll(
+            worker_id=worker_id if isinstance(worker_id, str) else None,
+            pid=pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+            has_agentapi=has_agentapi,
+            wait_seconds=wait_seconds,
+            on_connect=_notify_connected,
+        )
+        self.send_json(200, {'job': job})
+
+    def handle_antigravity_sidecar_complete(self):
+        try:
+            payload = self.read_plugin_json()
+            job_id = payload.get('job_id')
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError('job_id')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        ok = bool(payload.get('ok'))
+        stdout = payload.get('stdout') if isinstance(payload.get('stdout'), str) else ''
+        stderr = payload.get('stderr') if isinstance(payload.get('stderr'), str) else ''
+        conv_id = payload.get('conversation_id') if isinstance(payload.get('conversation_id'), str) else None
+
+        sidecar = antigravity_sidecar(self.server)
+        job = sidecar.complete(job_id, {
+            'ok': ok,
+            'returncode': payload.get('returncode'),
+            'stdout': stdout[:4000],
+            'stderr': stderr[:4000],
+            'conversation_id': conv_id,
+        }, notify=False)
+        if job is None:
+            self.send_json(200, {'ok': True, 'unknown': True})
+            return
+
+        try:
+            if job.get('kind') == 'send_message':
+                sid = job.get('session_id')
+                if sid:
+                    if ok:
+                        now = time.time()
+                        sync_req = None
+                        with self.server.lock:
+                            state = self.server.followups.get(sid)
+                            if state and state.get('sidecar_job_id') == job_id and state.get('status') in {'starting', 'waiting_relay'}:
+                                task = self.server.sessions.get(sid)
+                                if task is not None:
+                                    task.update(
+                                        status='running',
+                                        status_pending=False,
+                                        needs_input=False,
+                                        prompt_at=now,
+                                        turn_started_at=now,
+                                        updated_at=now,
+                                        last_activity_at=now,
+                                    )
+                                state.update(status='running', notice=None, error=None, updated_at=now)
+                                sync_req = state.get('client_request_id')
+                        if sync_req:
+                            followup_outbox.sync_from_followup(sid, sync_req, status='running')
+                    else:
+                        err_detail = (stderr or stdout or 'agentapi error').strip()[:240]
+                        stopped_already = False
+                        matches = False
+                        with self.server.lock:
+                            state = self.server.followups.get(sid)
+                            task = self.server.sessions.get(sid)
+                            if (state and state.get('sidecar_job_id') == job_id
+                                    and state.get('status') in {'starting', 'waiting_relay', 'running'}
+                                    and not state.get('stopped')):
+                                matches = True
+                                stopped_already = (
+                                    sid in antigravity_stops(self.server)
+                                    or bool(task and task.get('last_event') == 'board_stopped')
+                                )
+                        if matches:
+                            if stopped_already:
+                                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
+                            else:
+                                self.server.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}')
+            elif job.get('kind') == 'new_conversation':
+                if ok and conv_id and UUID_TEXT.fullmatch(conv_id.lower()):
+                    _bind_antigravity_app_launch(self.server, job.get('launch_id'), conv_id.lower())
+        finally:
+            sidecar.notify_done(job_id)
+        self.send_json(200, {'ok': True})
+
+    def handle_create_antigravity_session(self, payload):
+        """Start a brand-new Antigravity session via App Sidecar (`agentapi`) or Turbo CLI (`agy -p`)."""
+        prompt = payload.get('prompt')
+        try:
+            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+        except ValueError:
+            self.send_json(400, {'error': '图片已失效，请重新添加后再发送'})
+            return
+        if not isinstance(prompt, str) or (not prompt.strip() and not images) or len(prompt) > MAX_PROMPT_CHARS:
+            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
+            return
+        prompt = prompt.strip()
+        transport_mode = get_antigravity_transport_mode()
+        if transport_mode == 'app':
+            model, effort = None, None
+        else:
+            model, effort = payload.get('model') or None, payload.get('effort') or None
+            try:
+                cli_turn_runner.validate_model_effort('antigravity', model, effort)
+            except ValueError:
+                self.send_json(400, {'error': '不支持的模型或思考深度'})
+                return
+        if payload.get('chat') is True:
+            root = chat_folder()
+        elif payload.get('folderPath') is not None:
+            folder, new_name = payload.get('folderPath'), payload.get('newFolder')
+            if folder_picker.inside_home(folder) is None:
+                self.send_json(400, {'error': '请选择个人目录下的文件夹'})
+                return
+            try:
+                root = folder_picker.target_folder(folder, new_name)
+            except (ValueError, OSError) as exc:
+                self.send_json(400, {'error': str(exc)[:200]})
+                return
+        else:
+            root = payload.get('projectId')
+            if not isinstance(root, str) or folder_picker.inside_home(root) is None or not os.path.isdir(root):
+                self.send_json(400, {'error': '请选择有效的项目文件夹'})
+                return
+            root = os.path.realpath(root)
+        launch_id = str(uuid.uuid4())
+        title = (prompt or '查看图片').splitlines()[0][:120]
+        if transport_mode == 'app':
+            try:
+                paths = adopt_draft_images(images, launch_id)
+                prefix = f'请在工作目录 {root} 下处理以下任务：\n\n' if root and root != chat_folder() else ''
+                raw_prompt = prefix + image_prompt(prompt, paths, tool='read_file')
+                launch_req_id = 'launch_' + launch_id.replace('-', '')
+                envelope = antigravity_queue.delivery_text(raw_prompt, request_id=launch_req_id)
+                sidecar = antigravity_sidecar(self.server)
+                connected = sidecar.is_connected()
+                with self.server.lock:
+                    antigravity_launches(self.server)[launch_id] = {
+                        'session_id': None,
+                        'cwd': root,
+                        'images': [str(p) for p in paths],
+                        'created_at': time.time(),
+                        'title': title,
+                        'prompt': prompt,
+                        'launch_req_id': launch_req_id,
+                        'transport': 'app_sidecar',
+                    }
+                sidecar.register_launch_request(launch_req_id, launch_id)
+                job = sidecar.enqueue(
+                    'new_conversation',
+                    prompt=envelope,
+                    launch_id=launch_id,
+                    launch_req_id=launch_req_id,
+                )
+                if not connected:
+                    wake_antigravity_app()
+                done, result, _claimed = sidecar.wait_result(job['job_id'], timeout=SIDECAR_NEW_TIMEOUT)
+                if not done:
+                    if sidecar.cancel_unclaimed(job['job_id']):
+                        sidecar.remove_launch_request(launch_req_id)
+                        with self.server.lock:
+                            antigravity_launches(self.server).pop(launch_id, None)
+                        self.send_json(503, {
+                            'error': 'Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」后再新建会话。',
+                        })
+                        return
+                elif not result.get('ok'):
+                    sidecar.remove_launch_request(launch_req_id)
+                    err = (result.get('stderr') or result.get('stdout') or 'agentapi error').strip()[:240]
+                    self.send_json(503, {'error': 'Antigravity 创建会话失败：' + err})
+                    return
+                else:
+                    with self.server.lock:
+                        bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
+                    conv_id = result.get('conversation_id')
+                    if not bound_sid and isinstance(conv_id, str) and UUID_TEXT.fullmatch(conv_id.lower()):
+                        bound_sid = _bind_antigravity_app_launch(self.server, launch_id, conv_id.lower())
+                    if bound_sid:
+                        self.send_json(201, {
+                            'threadId': bound_sid,
+                            'hostId': 'antigravity',
+                            'pending': False,
+                            'launchId': launch_id,
+                        })
+                        return
+            except (RuntimeError, ValueError, OSError) as exc:
+                self.send_json(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
+                return
+            with self.server.lock:
+                bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
+            self.send_json(201, {
+                'threadId': bound_sid,
+                'hostId': 'antigravity',
+                'pending': bound_sid is None,
+                'launchId': launch_id,
+            })
+            return
+
+        try:
+            paths = adopt_draft_images(images, launch_id)
+            extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
+            full_prompt = image_prompt(prompt, paths, tool='read_file')
+            cmd = cli_turn_runner.build_antigravity_command(
+                root,
+                full_prompt,
+                mode='new',
+                model=model,
+                effort=effort,
+                extra_dirs=extra_dirs,
+                data_dir=tatai.paths.DATA_DIR,
+            )
+            turn_id = f'agy-new-{launch_id[:8]}'
+
+            def _bind_new_agy(native_id, active_runner):
+                sid = session_hosts.register('antigravity', native_id, root)
+                now = time.time()
+                with self.server.lock:
+                    active_runner.root_session_id = sid
+                    antigravity_launches(self.server)[launch_id] = {
+                        'session_id': sid,
+                        'cwd': root,
+                        'images': [str(p) for p in paths],
+                        'created_at': now,
+                    }
+                    existing = self.server.sessions.get(sid) or {}
+                    self.server.sessions[sid] = {
+                        **existing,
+                        'session_id': sid,
+                        'provider': 'antigravity',
+                        'native_session_id': native_id,
+                        'title': existing.get('title') or title,
+                        'cwd': root,
+                        'project_name': Path(root).name if root else '本地任务',
+                        'created_at': existing.get('created_at') or now,
+                        'updated_at': now,
+                        'last_activity_at': now,
+                        'prompt_at': existing.get('prompt_at') or now,
+                        'turn_started_at': existing.get('turn_started_at') or now,
+                        'turn_id': turn_id,
+                        'launch_id': launch_id,
+                        'status': 'running',
+                        'status_pending': False,
+                        'created_by_board': True,
+                        'observed_by_board': True,
+                        **({'model': model} if model else {}),
+                        **({'effort': effort} if effort else {}),
+                    }
+                    self.server.followups[sid] = {
+                        'provider': 'antigravity',
+                        'status': 'running',
+                        'error': None,
+                        'approval': None,
+                        'updated_at': now,
+                        'submitted_at': now,
+                        'original_prompt': prompt,
+                        'bridge': active_runner,
+                    }
+                    persist_observed(self.server)
+
+            runner = cli_turn_runner.CliTurnRunner(
+                'antigravity',
+                root_session_id=None,
+                cwd=root,
+                command=cmd,
+                env=cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT),
+                clean_prompt=prompt,
+                turn_id=turn_id,
+                data_dir=tatai.paths.DATA_DIR,
+                on_change=self.server.update_followup,
+                on_session_id=_bind_new_agy,
+            )
+            with self.server.lock:
+                antigravity_launches(self.server)[launch_id] = {
+                    'session_id': None,
+                    'cwd': root,
+                    'images': [str(p) for p in paths],
+                    'created_at': time.time(),
+                    'runner': runner,
+                }
+            runner.start()
+            runner.session_ready.wait(timeout=2.5)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            self.send_json(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
+            return
+        with self.server.lock:
+            bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
+        self.send_json(201, {
+            'threadId': bound_sid,
+            'hostId': 'antigravity',
+            'pending': bound_sid is None,
+            'launchId': launch_id,
+        })
+
+    def handle_antigravity_stop(self, session_id):
+        """Stop an active board `agy -p` runner immediately, or signal a native Desktop App turn via hook."""
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效请求'})
+            return
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            if not task:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            followup = self.server.followups.get(session_id)
+            runner = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
+            stop_req_id = followup.get('client_request_id') if followup else None
+            if _is_cli_runner(runner):
+                antigravity_waits(self.server).drop_session(session_id, {'question'})
+                runner.interrupt()
+                if stop_req_id:
+                    followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
+                self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已立即终止当前 Antigravity CLI 任务。'})
+                return
+            if (followup and followup.get('transport') == 'app_sidecar'
+                    and followup.get('status') in {'starting', 'waiting_relay'}
+                    and antigravity_sidecar(self.server).cancel_unclaimed(followup.get('sidecar_job_id'))):
+                self.server.update_followup(session_id, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
+                self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已停止尚未投递的 Antigravity 追问。'})
+                return
+            if task.get('status') != 'running':
+                self.send_json(409, {'error': '当前没有正在执行的任务'})
+                return
+            antigravity_stops(self.server)[session_id] = time.time()
+        self.send_json(202, {'ok': True, 'status': 'stopping',
+                             'notice': '已请求停止：Antigravity 桌面会话做完当前这一步就会停下。'})
+
+    def handle_antigravity_settings(self, session_id):
+        """Confirmation plus Antigravity standby/away/remote_allow options."""
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError('payload')
+            if 'enabled' in payload and not isinstance(payload['enabled'], bool):
+                raise ValueError('enabled 必须为布尔值')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        with self.server.lock:
+            known = session_id in self.server.sessions
+            headless = antigravity_is_headless(self.server, session_id) if known else False
+        if not known:
+            self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        try:
+            prefs = antigravity_prefs(self.server).update(
+                session_id, {k: payload[k] for k in ('standby_minutes', 'away', 'remote_allow') if k in payload},
+                headless=headless)
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)})
+            return
+        if 'enabled' in payload:
+            set_enabled(session_id, payload['enabled'])
+            if not payload['enabled']:
+                with self.server.lock:
+                    state = self.server.followups.get(session_id)
+                    if state:
+                        state['confirmation_pending'] = False
+        if not prefs['standby_minutes']:
+            waits = antigravity_waits(self.server)
+            had_standby = bool(waits.pending(session_id, 'standby'))
+            waits.drop_session(session_id, {'standby'})
+            if had_standby:
+                with self.server.lock:
+                    task = self.server.sessions.get(session_id)
+                    if task:
+                        task.pop('standby_until', None)
+                        task['standby_closed_at'] = time.time()
+        if not prefs['away']:
+            antigravity_waits(self.server).drop_session(session_id, {'permission', 'question'})
+        self.send_json(200, {'enabled': read_enabled(session_id), **prefs,
+                             'antigravity': True, 'headless': headless, 'local': self.from_local_browser()})
+
+    def antigravity_public_followup(self, session_id, public):
+        """Overlay live queue notices on the Antigravity follow-up state."""
+        if public and public.get('status') == 'waiting_session':
+            public = dict(public)
+            if public.get('transport') == 'app_sidecar':
+                public['notice'] = public.get('notice') or '已排队：Antigravity 当前这一轮结束时自动在桌面端原会话继续。'
+            else:
+                public['notice'] = public.get('notice') or '已排队：Antigravity 当前这一轮结束时立即通过 CLI 自动接力执行。'
+        return public
+
+    def handle_antigravity_followup(self, session_id):
+        self._handle_cli_host_followup(session_id, 'antigravity')
+
+    def handle_antigravity_approval(self, session_id):
+        try:
+            payload = self.read_browser_json(256)
+            decision = payload.get('decision')
+            if decision not in {'accept', 'decline'}:
+                raise ValueError('decision')
+            wanted = payload.get('ticket')
+            if wanted is not None and not isinstance(wanted, str):
+                raise ValueError('ticket')
+        except PermissionError:
+            self.send_json(403, {'error': '请求来源不是看板页面，请重新打开看板后再试'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效的操作'})
+            return
+        via = 'local' if self.from_local_browser() else 'remote'
+
+        def audit(result, tool=None):
+            with (paths.DATA_DIR / 'antigravity-remote-decisions.log').open('a', encoding='utf-8') as out:
+                out.write(json.dumps({'at': time.time(), 'session_id': session_id, 'decision': decision,
+                                      'tool': tool, 'via': via, 'result': result}, ensure_ascii=False) + '\n')
+
+        waits = antigravity_waits(self.server)
+        pending = waits.pending(session_id, 'permission')
+        ticket = next((t for t in pending if t['id'] == wanted), None) or (pending[0] if pending else None)
+        if not ticket:
+            audit('no_pending')
+            self.send_json(409, {'error': '当前没有待处理的批准请求（可能已回到 Antigravity 处理）'})
+            return
+        tool = ticket['detail'].get('tool_name')
+        if decision == 'accept' and via == 'remote' and not antigravity_prefs(self.server).get(session_id)['remote_allow']:
+            audit('remote_locked', tool)
+            self.send_json(403, {'error': '远程放行未开启：只能拒绝。如需远程放行，请先为该会话开启"允许远程放行"'})
+            return
+        if not waits.resolve(session_id, 'permission', ticket['id'], 'allow' if decision == 'accept' else 'deny'):
+            audit('gone', tool)
+            self.send_json(409, {'error': '批准请求已处理或已过期'})
+            return
+        audit('ok', tool)
+        self.send_json(200, {'ok': True})
+
+    def handle_antigravity_hook(self):
+        try:
+            import antigravity_hook_dispatch
+            event = antigravity_hook_dispatch.normalize(self.read_plugin_json())
+            sid = event['session_id']
+            if event.get('transcript_path') and antigravity_sessions.is_subagent_transcript(event['transcript_path']):
+                name = event['hook_event_name']
+                default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
+                    antigravity_queue.allow_stop_output() if name == 'Stop' else {})
+                with self.server.lock:
+                    self.server.excluded_sessions.add(sid)
+                    self.server.sessions.pop(sid, None)
+                    self.server.followups.pop(sid, None)
+                self.send_json(200, {'output': default_out, 'wait': None, 'session_id': sid})
+                return
+            launch_id = event.get('launch_id')
+            if not launch_id and not event.get('cli_runner'):
+                sidecar = antigravity_sidecar(self.server)
+                found_req_id = None
+                if event.get('raw_last_user_input'):
+                    _, found_req_id = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
+                if not found_req_id and event.get('transcript_path'):
+                    found_req_id = antigravity_sessions.first_board_request_id(event['transcript_path'])
+                matched_launch = sidecar.lookup_launch_request(found_req_id) if found_req_id else None
+                if matched_launch:
+                    launch_id = matched_launch
+                    event['launch_id'] = launch_id
+                    if event.get('native_session_id'):
+                        _bind_antigravity_app_launch(self.server, launch_id, event['native_session_id'])
+            if launch_id:
+                with self.server.lock:
+                    launch_info = antigravity_launches(self.server).get(launch_id)
+                    launch_runner = launch_info.get('runner') if isinstance(launch_info, dict) else None
+                if _is_cli_runner(launch_runner) and event.get('native_session_id'):
+                    launch_runner.bind_external_native_id(event['native_session_id'])
+            root_sid, is_child = resolve_board_session(
+                self.server,
+                'antigravity',
+                event['session_id'],
+                event.get('native_session_id'),
+                event.get('root_session_id'),
+                event.get('cwd'),
+            )
+            event['root_board_sid'] = root_sid
+            event['is_child_continuation'] = is_child
+            with self.server.lock:
+                (output, wait, continuing, standby_until) = self.antigravity_decide(event)
+                self.record_antigravity_activity(event, continuing=continuing, standby_until=standby_until)
+                if event.get('board_stopped'):
+                    mark_claude_stopped(self.server.sessions.get(root_sid))
+                dispatch_pending = (
+                    not is_child
+                    and not event.get('cli_runner')
+                    and event['hook_event_name'] == 'Stop'
+                    and event.get('fully_idle', True)
+                    and root_sid in pending_cli_followups(self.server)
+                )
+            if dispatch_pending:
+                threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+            self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
+        except PermissionError:
+            self.send_error(403)
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:500]})
+        except Exception as exc:
+            self.send_json(503, {'error': str(exc)[:500]})
+
+    def antigravity_decide(self, event):
+        """Hook decision for Antigravity Desktop observation, CLI delta injection, and CLI question cards."""
+        name, sid = event['hook_event_name'], event['session_id']
+        root_sid = event.get('root_board_sid') or sid
+        is_child = bool(event.get('is_child_continuation'))
+        cli_runner = bool(event.get('cli_runner')) or is_child
+        default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
+            antigravity_queue.allow_stop_output() if name == 'Stop' else {})
+        if sid in self.server.excluded_sessions or root_sid in self.server.excluded_sessions:
+            return (default_out, None, False, None)
+        if event.get('transcript_path') and antigravity_sessions.is_subagent_transcript(event['transcript_path']):
+            self.server.excluded_sessions.add(sid)
+            self.server.sessions.pop(sid, None)
+            self.server.followups.pop(sid, None)
+            event['subagent'] = True
+            return (default_out, None, False, None)
+        launch_id = event.get('launch_id')
+        if launch_id and launch_id in antigravity_launches(self.server) and not is_child:
+            antigravity_launches(self.server)[launch_id]['session_id'] = root_sid
+        task = self.server.sessions.get(root_sid) or {}
+        effective_launch = launch_id or task.get('launch_id')
+        waits = antigravity_waits(self.server)
+        stops = antigravity_stops(self.server)
+        if not cli_runner and name == 'PreToolUse' and root_sid in stops:
+            waits.drop_session(root_sid, {'permission', 'question'})
+            return (antigravity_queue.deny_tool_output(CLAUDE_STOP_REASON), None, False, None)
+        if not cli_runner and name in {'PreInvocation', 'PostInvocation'} and stops.pop(root_sid, None) is not None:
+            waits.drop_session(root_sid, {'permission', 'question', 'standby'})
+            event['board_stopped'] = True
+            return (antigravity_queue.terminate_invocation_output(CLAUDE_STOP_REASON), None, False, None)
+        if not cli_runner and name == 'Stop' and (stops.pop(root_sid, None) is not None or event.get('custom_terminated')):
+            waits.drop_session(root_sid, {'permission', 'question', 'standby'})
+            event['board_stopped'] = True
+            return (antigravity_queue.allow_stop_output(), None, False, None)
+        if name == 'PreInvocation':
+            waits.drop_session(root_sid, {'standby', 'question', 'permission'})
+            if not cli_runner:
+                delta = cli_continuations.consume_unsynced_for_app(root_sid)
+                if delta:
+                    return (
+                        {
+                            'injectSteps': [
+                                {
+                                    'systemMessage': {
+                                        'systemMessage': delta['system_message'],
+                                        'metadata': {'user_markdown': delta['user_markdown']},
+                                    }
+                                }
+                            ]
+                        },
+                        None,
+                        False,
+                        None,
+                    )
+            return ({}, None, False, None)
+        if name in {'PostInvocation', 'PostToolUse'}:
+            return ({}, None, False, None)
+        if name == 'PreToolUse':
+            fstate = self.server.followups.get(root_sid) or {}
+            app_sidecar_active = (
+                fstate.get('transport') == 'app_sidecar'
+                and fstate.get('status') in {'starting', 'running', 'waiting_relay'}
+            )
+            board_driven = cli_runner or app_sidecar_active
+            if board_driven and fstate.get('confirmation_stage') == 'restating' and (pending_board_request(root_sid) or {}).get('phase') == 'restating':
+                return (antigravity_queue.deny_tool_output('这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'), None, False, None)
+            if antigravity_can_read_upload(root_sid, event.get('tool_name'), event.get('tool_input'), launch_id=effective_launch):
+                return (antigravity_queue.auto_approve_tool_output(), None, False, None)
+            if board_driven and event.get('tool_name') == 'ask_question' and isinstance(event.get('tool_input'), dict):
+                questions = event['tool_input'].get('questions')
+                if isinstance(questions, list) and questions:
+                    ticket = waits.open(root_sid, 'question', antigravity_queue.HEADLESS_DECISION_TIMEOUT,
+                                        {'questions': questions, 'tool_input': event['tool_input']})
+                    return (None, {'ticket': ticket['id'], 'kind': 'question'}, False, None)
+            return (antigravity_queue.allow_tool_output(), None, False, None)
+        if name == 'Stop':
+            if not event.get('fully_idle', True):
+                return (antigravity_queue.allow_stop_output(), None, True, None)
+            waits.drop_session(root_sid, {'permission', 'question', 'standby'})
+            return (antigravity_queue.allow_stop_output(), None, False, None)
+        return (default_out, None, False, None)
+
+    def handle_antigravity_wait(self):
+        """An Antigravity Hook process polls its question ticket while holding the CLI turn."""
+        try:
+            payload = self.read_plugin_json()
+            ticket_id = payload.get('ticket')
+            if not isinstance(ticket_id, str):
+                raise ValueError('ticket')
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        with self.server.lock:
+            waits = antigravity_waits(self.server)
+            ticket = waits.poll(ticket_id)
+            if ticket is None:
+                if payload.get('replay') is True and waits.renewable(ticket_id):
+                    self.send_json(200, {'done': True, 'output': None, 'lost': True})
+                else:
+                    self.send_json(200, {'done': True, 'output': None})
+                return
+            sid, kind, now = ticket['session_id'], ticket['kind'], time.time()
+            task = self.server.sessions.get(sid)
+            output, done = None, False
+            if sid in self.server.excluded_sessions or (now > ticket['deadline'] and ticket['result'] is None):
+                done = True
+                output = antigravity_queue.deny_tool_output('看板问题等待超时，请直接说明假设并继续') if kind == 'question' else antigravity_queue.allow_tool_output()
+            elif kind in {'permission', 'question'} and sid in antigravity_stops(self.server):
+                output, done = antigravity_queue.deny_tool_output(CLAUDE_STOP_REASON), True
+            elif ticket['result'] is not None:
+                result = ticket['result']
+                if kind == 'permission':
+                    output = (antigravity_queue.auto_approve_tool_output() if result == 'allow'
+                              else antigravity_queue.deny_tool_output('已在会话看板拒绝执行该命令'))
+                else:
+                    output = antigravity_queue.answer_question_output(ticket['detail'].get('questions'), result)
+                done = True
+            if done:
+                waits.close(ticket_id)
+                if task and kind in {'permission', 'question'}:
+                    task['needs_input'] = False
+        self.send_json(200, {'done': done, 'output': output})
+
+    def record_antigravity_activity(self, event, continuing=False, standby_until=None):
+        """Drive Antigravity session observation from official Hook events while keeping child CLI runs merged."""
+        if event.get('subagent'):
+            return
+        name, sid = event['hook_event_name'], event['session_id']
+        root_sid = event.get('root_board_sid') or sid
+        is_child = bool(event.get('is_child_continuation'))
+        cli_runner = bool(event.get('cli_runner')) or is_child
+        now = time.time()
+        changed = False
+        stats_path = None
+        sidecar_settle = None
+        sidecar_promoted_req = None
+        hook_prompt = (event.get('prompt') or '').strip()
+        if event.get('raw_last_user_input'):
+            bfollow, _ = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
+            if bfollow is not None:
+                cleaned_bt = antigravity_sessions._clean_board_title(bfollow)
+                if cleaned_bt:
+                    hook_prompt = cleaned_bt
+        with self.server.lock:
+            if sid in self.server.excluded_sessions or root_sid in self.server.excluded_sessions:
+                return
+            transcript_hint = event.get('transcript_path')
+            if transcript_hint:
+                transcripts = getattr(self.server, 'antigravity_transcripts', None)
+                if transcripts is None:
+                    transcripts = self.server.antigravity_transcripts = {}
+                transcripts[sid] = transcript_hint
+            if is_child:
+                self.server.sessions.pop(sid, None)
+                root_task = self.server.sessions.get(root_sid)
+                if root_task is not None:
+                    root_task['last_activity_at'] = now
+                    root_task['updated_at'] = now
+                    hook_model = observed_sessions.clean_model_name(event.get('model'))
+                    if hook_model:
+                        root_task['model'] = hook_model
+                    if name == 'PreToolUse' and event.get('tool_name') == 'ask_question':
+                        root_task['needs_input'] = True
+                    changed = True
+            else:
+                current = self.server.sessions.get(sid)
+                fstate = self.server.followups.get(sid) or {}
+                active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
+                if current is None:
+                    title = (antigravity_sessions.first_title(transcript_hint) if transcript_hint else None)
+                    if not title and hook_prompt:
+                        title = hook_prompt.splitlines()[0][:120]
+                    if not title and name == 'SessionStart' and not event.get('launch_id'):
+                        return
+                    current = {'session_id': sid, 'created_at': now, 'title': title or 'Antigravity 任务'}
+                    self.server.sessions[sid] = current
+                elif current.get('title') == 'Antigravity 任务':
+                    title = (antigravity_sessions.first_title(transcript_hint) if transcript_hint else None)
+                    if not title and hook_prompt:
+                        title = hook_prompt.splitlines()[0][:120]
+                    if title:
+                        current['title'] = title
+                launch_cwd = (antigravity_launches(self.server).get(event.get('launch_id')) or {}).get('cwd') if event.get('launch_id') else None
+                cwd = launch_cwd or event.get('cwd') or current.get('cwd')
+                current.update(provider='antigravity', native_session_id=event['native_session_id'], observed_by_board=True)
+                if event.get('launch_id'):
+                    current['launch_id'] = event['launch_id']
+                if cwd:
+                    current.update(cwd=cwd, project_name=Path(cwd).name)
+                hook_model = observed_sessions.clean_model_name(event.get('model'))
+                if hook_model:
+                    current['model'] = hook_model
+                if hook_prompt:
+                    current['last_user_input'] = hook_prompt
+                if active_cli:
+                    current['last_activity_at'] = now
+                    current['updated_at'] = now
+                    if name == 'PreToolUse' and event.get('tool_name') == 'ask_question':
+                        current['needs_input'] = True
+                    changed = True
+                else:
+                    turn_tag = f"exec-{event['execution_num']}" if event.get('execution_num') is not None else (
+                        f"inv-{event['invocation_num']}" if event.get('invocation_num') is not None else current.get('turn_id') or 'agy-turn')
+                    current['turn_id'] = turn_tag
+                    if name in {'SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'PostInvocation'}:
+                        if name == 'PreInvocation' and event.get('invocation_num') in {None, 1}:
+                            current['prompt_at'] = now
+                        if current.get('status') != 'running':
+                            current['turn_started_at'] = now
+                            current.setdefault('prompt_at', now)
+                        current.pop('standby_until', None)
+                        current.pop('standby_closed_at', None)
+                        if (name == 'PreToolUse' and event.get('tool_name') == 'ask_question'
+                                and not antigravity_waits(self.server).pending(sid, 'question')):
+                            current['desktop_awaiting_question'] = True
+                        else:
+                            current.pop('desktop_awaiting_question', None)
+                        current.update(status='running', status_pending=False, updated_at=now,
+                                       last_activity_at=now, last_event=name, app_unread=False)
+                        if (fstate.get('transport') == 'app_sidecar'
+                                and fstate.get('status') in {'starting', 'waiting_relay'}
+                                and antigravity_sidecar(self.server).is_job_claimed_or_done(fstate.get('sidecar_job_id'))):
+                            fstate.update(status='running', notice=None, error=None, updated_at=now)
+                            sidecar_promoted_req = fstate.get('client_request_id')
+                        if (event.get('board_stopped') and fstate.get('transport') == 'app_sidecar'
+                                and fstate.get('status') in {'starting', 'waiting_relay', 'running'}
+                                and antigravity_sidecar(self.server).is_job_claimed_or_done(fstate.get('sidecar_job_id'))):
+                            sidecar_settle = {
+                                'confirmation_stage': fstate.get('confirmation_stage'),
+                                'board_stopped': True,
+                                'user_canceled': False,
+                                'error': None,
+                                'native_id': event.get('native_session_id'),
+                                'transcript_path': None,
+                            }
+                        changed = True
+                    elif name == 'Stop' and continuing:
+                        current.pop('standby_closed_at', None)
+                        current.pop('desktop_awaiting_question', None)
+                        current.update(status='running', needs_input=False, last_activity_at=now,
+                                       last_event='background_wait')
+                        changed = True
+                    elif name == 'Stop':
+                        started = current.pop('turn_started_at', None)
+                        current.pop('desktop_awaiting_question', None)
+                        current.pop('standby_until', None)
+                        current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
+                                       last_activity_at=now, last_event=name, app_unread=not event.get('user_canceled'))
+                        if event.get('error'):
+                            current['last_error'] = event['error']
+                        else:
+                            current.pop('last_error', None)
+                        if isinstance(started, (int, float)):
+                            current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                        stats_path = (getattr(self.server, 'antigravity_transcripts', {}).get(sid)
+                                      or antigravity_sessions.find_transcript(event['native_session_id']))
+                        if (fstate.get('transport') == 'app_sidecar'
+                                and (fstate.get('status') == 'running'
+                                     or (fstate.get('status') in {'starting', 'waiting_relay'}
+                                         and antigravity_sidecar(self.server).is_job_claimed_or_done(fstate.get('sidecar_job_id'))))):
+                            sidecar_settle = {
+                                'confirmation_stage': fstate.get('confirmation_stage'),
+                                'board_stopped': bool(event.get('board_stopped')),
+                                'user_canceled': bool(event.get('user_canceled')),
+                                'error': event.get('error'),
+                                'native_id': event.get('native_session_id'),
+                                'transcript_path': stats_path,
+                            }
+                        changed = True
+        if sidecar_promoted_req and not sidecar_settle:
+            followup_outbox.sync_from_followup(sid, sidecar_promoted_req, status='running')
+        if stats_path:
+            stats = dict(antigravity_sessions.turn_stats(stats_path))
+            if 'model' in stats:
+                cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
+                if cleaned_stat_model:
+                    stats['model'] = cleaned_stat_model
+            if stats:
+                with self.server.lock:
+                    current = self.server.sessions.get(sid)
+                    if current is not None:
+                        current.update(stats)
+        if sidecar_settle:
+            if (sidecar_settle['confirmation_stage'] == 'restating'
+                    and (pending_board_request(sid) or {}).get('phase') == 'restating'
+                    and not sidecar_settle['board_stopped']
+                    and not sidecar_settle['user_canceled']
+                    and not sidecar_settle['error']):
+                restatement = _latest_antigravity_assistant_text(
+                    self.server,
+                    sid,
+                    native_id=sidecar_settle['native_id'],
+                    transcript_hint=sidecar_settle['transcript_path'],
+                )
+                awaiting = mark_awaiting_confirmation(sid, restatement)
+                self.server.update_followup(sid, status='completed', confirmation_pending=awaiting)
+            elif sidecar_settle['board_stopped']:
+                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
+            elif sidecar_settle['user_canceled']:
+                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在 Antigravity 中取消')
+            elif sidecar_settle['error']:
+                self.server.update_followup(sid, status='failed', error=sidecar_settle['error'])
+            else:
+                self.server.update_followup(sid, status='completed')
+        elif changed:
+            persist_observed(self.server)

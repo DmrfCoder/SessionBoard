@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import server
+from tatai.web import handler as web_handler
+import session_hosts
 from tatai.core import board as core_board
 from tatai.hosts.codex import watch as codex_watch
 from tatai import paths
@@ -40,7 +42,7 @@ class ObservedSessionsTest(unittest.TestCase):
                            ('GLOBAL_STATE',self.data/'app-state.json'),('SESSIONS_DIR',self.data/'rollouts')]:
             q=patch.object(paths,name,value);q.start();self.addCleanup(q.stop)
         for q in [patch.object(core_board,'observation_boundary',return_value=1),
-                  patch.object(server.session_hosts,'observed_sessions',return_value=[])]:
+                  patch.object(session_hosts,'observed_sessions',return_value=[])]:
             q.start();self.addCleanup(q.stop)
 
     def board(self):
@@ -62,7 +64,7 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertEqual(second.followups,{})
         handler.server=second;handler.path='/api/sessions';handler.headers={'Host':paths.HOST}
         handler.send_json=Mock()
-        with patch.object(server,'relay_connected',return_value=False),patch.object(server.session_hosts,'status',return_value={}):
+        with patch.object(web_handler,'relay_connected',return_value=False),patch.object(session_hosts,'status',return_value={}):
             handler.do_GET()
         self.assertEqual([row['session_id'] for row in handler.send_json.call_args.args[1]['sessions']],[SID])
 

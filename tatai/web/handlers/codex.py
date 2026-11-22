@@ -1,0 +1,239 @@
+"""HTTP handlers for Codex: creating tasks through the App Server and receiving the Codex plugin's hooks.
+
+_is_app_bridge lives here, beside handle_create_thread, because both look up AppServerBridge in the
+same module (as they did in server.py); tests replace it there (plan section 3.3)."""
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+
+from app_server_bridge import AppServerBridge, query_app_server
+import cli_continuations
+import folder_picker
+
+from tatai import paths
+from tatai.core.dispatch import dispatch_ready_cli_followups
+from tatai.core.followup_state import pending_cli_followups
+from tatai.core.ids import SESSION_ID_RE
+from tatai.core.observed import persist_observed
+from tatai.core.prompts import image_prompt
+from tatai.core.uploads import adopt_draft_images, draft_images
+from tatai.core.workspace import chat_folder
+from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
+from tatai.hosts.codex.projects import codex_project_for
+import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
+
+
+def _is_app_bridge(obj):
+    if obj is None:
+        return False
+    cls = AppServerBridge
+    return isinstance(obj, cls) if isinstance(cls, type) else callable(getattr(obj, 'pending_questions', None))
+
+
+class CodexHandlers:
+    """Codex: new tasks through the App Server, and the hooks of the Codex plugin."""
+
+    def handle_create_thread(self):
+        try:
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            if isinstance(payload, dict) and payload.get('host') == 'claude':
+                self.handle_create_claude_session(payload)
+                return
+            if isinstance(payload, dict) and payload.get('host') == 'antigravity':
+                self.handle_create_antigravity_session(payload)
+                return
+            if isinstance(payload, dict) and payload.get('folderPath') is not None:
+                try:
+                    folder = folder_picker.target_folder(payload.get('folderPath'), payload.get('newFolder'))
+                    payload['projectId'] = codex_project_for(folder)
+                except (ValueError, OSError) as exc:
+                    self.send_json(400, {'error': str(exc)[:200]})
+                    return
+                except RuntimeError as exc:
+                    self.send_json(503, {'error': f'创建 Codex 项目失败：{str(exc)[:300]}'})
+                    return
+            if isinstance(payload, dict) and payload.get('chat') is True:
+                # A Codex thread without a project writes its rollout only at its first turn, which the
+                # separate bridge process cannot resume; a "纯聊天" project on the board's folder can.
+                try:
+                    payload['projectId'] = codex_project_for(chat_folder())
+                except RuntimeError as exc:
+                    self.send_json(503, {'error': f'创建 Codex 项目失败：{str(exc)[:300]}'})
+                    return
+            project_id = payload.get('projectId')
+            prompt = payload.get('prompt') or ''
+            if not isinstance(project_id, str) or not re.fullmatch('[0-9a-f-]{36}', project_id):
+                raise ValueError('projectId')
+            if not isinstance(prompt, str) or len(prompt) > MAX_PROMPT_CHARS:
+                raise ValueError('prompt')
+            prompt = prompt.strip()
+            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '无效的项目或任务内容'})
+            return
+        try:
+            project_result = query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
+            if 'error' in project_result:
+                self.send_json(404, {'error': '项目不存在'})
+                return
+            project = project_result.get('project') or project_result
+            roots = project.get('roots') or []
+            root = next((x.get('path') for x in roots if isinstance(x, dict) and isinstance(x.get('path'), str)), None)
+            if not root or not os.path.isdir(root):
+                self.send_json(409, {'error': '项目目录当前不可用'})
+                return
+            bridge = None
+            if prompt or images:
+                # One app-server process creates the thread and runs its first turn.
+                bridge = AppServerBridge(None, '', self.server.update_followup, tatai.paths.DATA_DIR / 'companion.log',
+                                         start_params={'projectId': project_id, 'cwd': root})
+                bridge.start()
+                if not bridge.thread_ready.wait(timeout=40) or bridge.start_error:
+                    raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')
+                session_id = bridge.task_id
+            else:
+                result = query_app_server([('thread/start', {'projectId': project_id, 'cwd': root})], experimental=True)[0]
+                if 'error' in result:
+                    raise RuntimeError(result['error'])
+                session_id = (result.get('thread') or {}).get('id')
+            if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(f'{session_id}.jsonl'):
+                raise RuntimeError('Codex 未返回有效任务 ID')
+            now = time.time()
+            paths = adopt_draft_images(images, session_id)
+            question = image_prompt(prompt, paths)
+            with self.server.lock:
+                self.server.sessions[session_id] = {'session_id': session_id, 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'), 'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'running' if question else 'completed', 'prompt_at': now, 'project_name': project.get('name') or Path(root).name, 'cwd': root, 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True, 'status_pending': False}
+                try:
+                    self.server.save_created_threads()
+                except OSError:
+                    pass
+            if bridge is not None:
+                bridge.prompt = question
+                with self.server.lock:
+                    self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'bridge': bridge}
+                bridge.proceed.set()
+            self.send_json(201, {'threadId': session_id, 'hostId': 'local'})
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()  # lands in server.log for diagnosis
+            self.send_json(503, {'error': f'创建任务失败：{str(exc)[:300]}'})
+
+    def handle_board_hook(self):
+        try:
+            import board_hook_dispatch
+            event = self.read_plugin_json()
+            output = board_hook_dispatch.dispatch(event)
+            # Another host plugin may reject Stop. Only the host's actual
+            # task_complete/turn_aborted stream (or our bridge) ends Codex work.
+            if event['hook_event_name'] in {'UserPromptSubmit', 'Interrupt'}:
+                self.record_plugin_activity(event)
+            self.send_json(200, {'output': output})
+        except PermissionError:
+            self.send_error(403)
+        except (ValueError, TypeError, KeyError) as exc:
+            self.send_json(400, {'error': str(exc)[:500]})
+        except Exception as exc:
+            self.send_json(503, {'error': str(exc)[:500]})
+
+    def record_plugin_activity(self, payload):
+        import hashlib
+        (name, sid) = (payload['hook_event_name'], payload['session_id'])
+        prompt = payload.get('prompt')
+        if (name == 'UserPromptSubmit' and codex_task(payload) and isinstance(prompt, str)
+                and prompt.strip().split('\n', 1)[0].rstrip() == CODEX_SUGGESTION_HEADER):
+            return
+        child_root = cli_continuations.root_for_child(sid, 'codex') if payload.get('provider') != 'trae' else None
+        if child_root or payload.get('cli_runner'):
+            target = payload.get('root_session_id') or child_root or sid
+            now = time.time()
+            with self.server.lock:
+                if child_root:
+                    self.server.sessions.pop(sid, None)
+                root_task = self.server.sessions.get(target)
+                if root_task is not None:
+                    root_task['last_activity_at'] = now
+            return
+        key = hashlib.sha256(json.dumps({k: payload.get(k) for k in ('session_id', 'turn_id', 'hook_event_name', 'prompt', 'last_assistant_message')}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        now = time.time()
+        dispatch_pending = False
+        with self.server.lock:
+            seen = getattr(self.server, 'plugin_hook_seen', {})
+            self.server.plugin_hook_seen = {k: t for (k, t) in seen.items() if now - t < 15}
+            if key in self.server.plugin_hook_seen or sid in self.server.excluded_sessions:
+                return
+            self.server.plugin_hook_seen[key] = now
+            current = self.server.sessions.get(sid)
+            if payload.get('provider') == 'trae':
+                if current is None:
+                    prompt = payload.get('prompt')
+                    title = prompt.strip().splitlines()[0][:120] if isinstance(prompt, str) and prompt.strip() else 'TRAE 任务'
+                    current = {'session_id': sid, 'title': title, 'created_at': now}
+                    self.server.sessions[sid] = current
+                cwd = payload.get('cwd')
+                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop')
+            if name == 'UserPromptSubmit':
+                if current is None:
+                    title = payload.get('prompt')
+                    title = title.strip().splitlines()[0][:120] if isinstance(title, str) and title.strip() else 'Untitled task'
+                    current = {'session_id': sid, 'title': title, 'created_at': now}
+                    self.server.sessions[sid] = current
+                current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name, prompt_at=now)
+            elif name == 'PreToolUse' and payload.get('provider') == 'trae' and current:
+                current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
+            elif current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
+                current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
+                dispatch_pending = sid in pending_cli_followups(self.server)
+        persist_observed(self.server)
+        if dispatch_pending:
+            threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
+
+    def handle_hook(self):
+        if self.headers.get('Origin') not in {None, f'http://{paths.HOST}:{paths.PORT}'}:
+            self.send_error(403)
+            return
+        if self.headers.get('X-Board-Token') != self.server.token:
+            self.send_error(403)
+            return
+        if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+            self.send_error(415)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 4096:
+                raise ValueError('bad length')
+            payload = json.loads(self.rfile.read(length))
+            event = payload['event']
+            session_id = payload['session_id']
+            if event not in {'UserPromptSubmit', 'Stop', 'Interrupt'} or not isinstance(session_id, str) or (not session_id) or (len(session_id) > 128):
+                raise ValueError('bad event')
+            turn_id = payload.get('turn_id')
+            if turn_id is not None and (not isinstance(turn_id, str) or len(turn_id) > 128):
+                raise ValueError('bad turn')
+            now = time.time()
+            with self.server.lock:
+                if session_id in self.server.excluded_sessions:
+                    self.send_json(200, {'ok': True, 'ignored': 'subagent'})
+                    return
+                current = self.server.sessions.get(session_id)
+                if event == 'UserPromptSubmit':
+                    title = payload.get('title')
+                    if not isinstance(title, str):
+                        title = 'Untitled task'
+                    if current is None:
+                        current = {'session_id': session_id, 'title': title[:120], 'created_at': now}
+                        self.server.sessions[session_id] = current
+                    current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=now, last_activity_at=now, last_event=event, prompt_at=now)
+                elif current is not None and (not current.get('turn_id') or not turn_id or current['turn_id'] == turn_id):
+                    current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=event)
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': 'invalid event'})
+            return
+        persist_observed(self.server)
+        self.send_json(200, {'ok': True})
