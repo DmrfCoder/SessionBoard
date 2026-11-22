@@ -166,6 +166,9 @@ class Guard:
         self.temporary = _roots(temporary)
         self.root_pid = root_pid
         self.local = threading.local()
+        # Children this process started (see track_spawns). A child that is exiting but not yet
+        # reaped has no readable parent pid, so its ancestry cannot be walked any more.
+        self.spawned = set()
 
     # -- decisions -----------------------------------------------------
     def forbidden_path(self, path):
@@ -210,7 +213,11 @@ class Guard:
         return 'signal %s to foreign process %s' % (sig, pid)
 
     def descends(self, pid):
-        """True for processes of this run: below the harness or below this process."""
+        """True for processes of this run: below the harness or below this process.
+
+        A process whose parent cannot be read (on macOS: exiting, not yet reaped) counts only if
+        this process started it. The recorded pids are consulted only then, so a pid reused by a
+        foreign process after our child was reaped is still judged by its real ancestry."""
         seen, own = set(), os.getpid()
         while pid not in seen and pid > 1:
             if pid in (self.root_pid, own):
@@ -218,9 +225,41 @@ class Guard:
             seen.add(pid)
             info = process_info(pid)
             if info is None:
-                return False
+                return pid in self.spawned
             pid = info[0]
         return False
+
+    def note_spawn(self, pid):
+        if isinstance(pid, int) and pid > 0:
+            self.spawned.add(pid)
+
+    def track_spawns(self):
+        """Record the pid of every child this process starts, at the moment it starts it."""
+        import subprocess
+        guard = self
+
+        execute_child = subprocess.Popen._execute_child
+
+        def _execute_child(popen, *args, **kwargs):
+            try:
+                return execute_child(popen, *args, **kwargs)
+            finally:
+                guard.note_spawn(getattr(popen, 'pid', None))
+
+        subprocess.Popen._execute_child = _execute_child
+
+        def returning_pid(original, pick):
+            def spawn(*args, **kwargs):
+                result = original(*args, **kwargs)
+                guard.note_spawn(pick(result))
+                return result
+            return spawn
+
+        for name, pick in (('fork', lambda r: r), ('forkpty', lambda r: r[0]),
+                           ('posix_spawn', lambda r: r), ('posix_spawnp', lambda r: r)):
+            original = getattr(os, name, None)
+            if original is not None:
+                setattr(os, name, returning_pid(original, pick))
 
     # -- audit hook ----------------------------------------------------
     def __call__(self, event, args):
@@ -429,6 +468,7 @@ def install():
     guard = from_environment()
     if guard is not None:
         sys.addaudithook(guard)
+        guard.track_spawns()
     return guard
 
 
