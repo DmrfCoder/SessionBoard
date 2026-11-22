@@ -2,11 +2,14 @@
 
 > 依据：`docs/execution/decisions.md` D7、`docs/design/approval-feasibility.md`（下称「可行性文档」）6.2、6.3、4.1 节
 >
-> 代码：`tatai/core/approvals/`（票据核心）、`tatai/hosts/antigravity/acp.py`（ACP 运行器）、`tools/acp_real_check.py`（真机验证脚本）
+> 代码：`tatai/core/approvals/`（票据核心）、`tatai/core/permissions.py`（七端权限模型，M2-2）、`tatai/web/handlers/permissions.py`（权限与票据接口，M2-2）、`tatai/hosts/antigravity/acp.py`（ACP 运行器）、`tools/acp_real_check.py`（真机验证脚本）
 >
-> 测试：`tests/test_approvals.py`、`tests/test_antigravity_acp.py`
+> 测试：`tests/test_approvals.py`、`tests/test_antigravity_acp.py`、`tests/test_permission_tiers.py`
 
-本任务只交付两块独立的部件，**都还没有接入**启动路径（`tatai/hosts/*/turns.py`）和 HTTP 接口。第 8 节是给接入任务的清单。
+> [!NOTE]
+> M2-2 已完成第 11 节清单的全部后端接入（七端权限存储与 HTTP 接口、`Board` 挂载与票据 HTTP 接口、Claude `claude_stdio`、Codex `codex_app_server`、Antigravity `agy_acp`），接口契约与接入细节见 [`docs/design/permission-tiers.md`](permission-tiers.md)。
+
+本任务（M2-3a）交付了两块独立部件（票据核心与 ACP 运行器）；第 11 节记录给接入任务的原始清单。
 
 ## 1. 票据核心的结构
 
