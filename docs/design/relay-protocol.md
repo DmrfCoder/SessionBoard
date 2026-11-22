@@ -1075,6 +1075,7 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 | agent 多连接核心（注册表、撤销、事件） | `agent.py` | — |
 | 设备驱动（配对、连接、请求） | — | `client.js` |
 | 密钥存储接口 | — | `keystore.js`（内存实现、IndexedDB 实现） |
+| 连接器 I/O 层（M3-3a，见 19.4） | `storage.py`、`identity_store.py`、`device_store.py`、`routes.py`、`forward.py`、`link.py`、`service.py` | — |
 
 两边都实现了配对与握手的双方角色（JS 的 agent 角色只用于测试向量和单元测试）。所有状态机都是「喂入字节、吐出字节与事件」，不碰网络、线程和时钟（时间作为参数传入）。`import tatai.remote` 不需要 `cryptography`；缺失时 `crypto_available()` 为假，需要密码学的调用抛出带中文说明的 `CryptoUnavailable`。
 
@@ -1106,4 +1107,35 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 运行方式一律走统一入口：`make test`，或 `make test-py T=tests.test_relay_protocol`、`make test-js T=tests/test_relay_protocol.mjs`。
 
 - `tests/test_relay_protocol.py`（unittest；缺 `cryptography` 时整体跳过）：向量逐字节重生成、配对与握手的正反用例、配对确认（确认、拒绝、超时、等待期间配对记录过期、并发尝试中确认其一、更换二维码与设备离开、确认时设备数已满、等待期间的异常消息、关闭确认选项、校验码派生、agent link 保活）、记录层与多路复用、流量控制（含 8 MiB 上传）、中继链路（含设备主动关闭时不发 CONN_CLOSE、任何阶段都回中继的 PING）、缺依赖时可导入、中继复用的模块闭包；并调用 Node 运行下面的 JS 测试。
+- `tests/test_relay_connector.py`（unittest；缺 `cryptography` 或 `websockets` 时整体跳过）：19.4 的连接器 I/O 层，见 `docs/design/relay-connector.md` 第 8 节。
 - `tests/test_relay_protocol.mjs`（`node --test`）：JS 复现全部向量（含 PAIR_WAIT 与校验码）、JS 单元测试（含 client link 上回中继的 PING、ERROR(`replaced`)），以及互通测试：JS 设备经过只转发字节的假中继与 Python agent（`tests/relay_interop_agent.py`，标准输入输出管道）完成配对（两边校验码一致、等待期间发信封层保活、在电脑端确认）→ 握手 → 带请求体的请求/响应（含 8 MiB 上传）→ 事件流 → 取消 → 篡改与重放 → 撤销后握手失败 → 二维码不可重复使用 → 电脑端拒绝时手机得到经过认证的 `pairing_rejected`。
+
+### 19.4 连接器 I/O 层（M3-3a）
+
+协议核心之外、把 `AgentConnector` 接到网络、磁盘和本机服务的一层，全部在 `tatai/remote/` 下，设计说明见 `docs/design/relay-connector.md`。
+
+| 模块 | 内容 |
+|---|---|
+| `storage.py` | 数据目录下 `relay/` 子目录（0700）与 0600 文件的原子读写、权限与所有者检查 |
+| `identity_store.py` | 电脑端身份密钥 `relay/agent-identity.pem`（PKCS#8，0600）：首次启用时生成，加载时校验，重置 |
+| `device_store.py` | 已配对设备注册表 `relay/devices.json`（带格式版本号，原子写）；实现 `AgentConnector` 用的注册表接口 |
+| `routes.py` | 第 11.3 节白名单（数据表 `ROUTES`）与 11.5 节两个能力开关的判定 `check_request()` |
+| `forward.py` | 按第 11 节把请求流转成对本机服务的 HTTP 请求（`http.client`），含流式上传、事件流、背压、超时与错误映射 |
+| `link.py` | 到中继 `/v1/agent` 的 WSS 链路（`websockets`，延迟导入）、重连退避、链路状态 |
+| `service.py` | 入口对象 `RelayService` 与配置 `RelayConfig`，以及配对、设备管理的线程安全调用 |
+
+用法（接入任务在本机服务启动时执行）：
+
+```python
+from tatai.remote.service import RelayConfig, RelayService
+service = RelayService(RelayConfig(data_dir=DATA_DIR, enabled=True, relay_url='wss://relay.example.cn',
+                                   local_port=PORT, connector_token=TOKEN))
+service.start()      # 运行期问题不抛异常，看 service.status()
+service.create_pairing_link(); service.pending_pairings(); service.confirm_pairing(attempt_id)
+service.list_devices(); service.rename_device(device_id, name); service.revoke_device(device_id)
+service.stop()       # 关闭时调用
+```
+
+- 线程模型：`AgentConnector` 只在链路线程（一个 asyncio 事件循环）上被访问；`RelayService` 的公开方法可从任何线程调用，内部投递到链路线程执行并等待结果。每个被转发的请求由一个工作线程做阻塞的 HTTP 交换，结果再投递回链路线程。
+- 依赖：`cryptography` 或 `websockets` 缺失时 `start()` 返回 `False`、状态为 `unavailable` 并带中文提示，其他功能不受影响（D5）。
+- 本层没有改动任何线上字节格式，也没有修改协议核心模块。
