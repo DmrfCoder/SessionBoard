@@ -1,0 +1,819 @@
+// M4-6 UI polish tests: sidebar search & shortcuts, status/archived filters, session pinning,
+// unified tool_steps display, code block copy & long-output collapsing, in-conversation search,
+// and Tatai.i18n dictionary.
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const {test} = require('node:test');
+const {legacy, page} = require('./harness/frontend.cjs');
+
+const ROOT = path.resolve(__dirname, '..');
+const markedSrc = fs.readFileSync(path.join(ROOT, 'assets/vendor/marked.umd.js'), 'utf8');
+const builtHtml = fs.readFileSync(path.join(ROOT, 'assets/dashboard.html'), 'utf8');
+
+function loadMarked() {
+  const ctx = {};
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(markedSrc, ctx);
+  return ctx.marked;
+}
+
+const marked = loadMarked();
+
+function unescapeHtml(str) {
+  return String(str || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+const VOID_TAGS = new Set(['img', 'br', 'hr', 'input', 'meta', 'link']);
+
+function makeText(text) {
+  const node = {
+    nodeType: 3,
+    tagName: '#TEXT',
+    parentNode: null,
+    _text: String(text ?? ''),
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v ?? ''); },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    },
+  };
+  return node;
+}
+
+function matchesSimple(el, part) {
+  if (!el || el.nodeType === 3) return false;
+  let rest = part.trim();
+  if (!rest) return false;
+  const tagMatch = /^[a-z0-9-]+/i.exec(rest);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+  for (const m of rest.matchAll(/#([a-z0-9_-]+)/gi)) {
+    if (el.id !== m[1]) return false;
+  }
+  for (const m of rest.matchAll(/\.([a-z0-9_-]+)/gi)) {
+    if (!el.classList.contains(m[1])) return false;
+  }
+  for (const m of rest.matchAll(/\[([a-z0-9_-]+)(?:="([^"]*)")?\]/gi)) {
+    const val = el.getAttribute(m[1]);
+    if (val === null || val === undefined) return false;
+    if (m[2] !== undefined && val !== m[2]) return false;
+  }
+  return true;
+}
+
+function matchesSelector(el, selector) {
+  for (const branch of selector.split(',')) {
+    const parts = branch.trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) continue;
+    if (!matchesSimple(el, parts[parts.length - 1])) continue;
+    let cur = el.parentNode;
+    let i = parts.length - 2;
+    while (i >= 0 && cur) {
+      if (matchesSimple(cur, parts[i])) i--;
+      cur = cur.parentNode;
+    }
+    if (i < 0) return true;
+  }
+  return false;
+}
+
+function parseHtmlFragment(html) {
+  const root = makeEl('div');
+  const stack = [root];
+  const tokenRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+  let match;
+  while ((match = tokenRe.exec(html))) {
+    const parent = stack[stack.length - 1];
+    if (match[4] !== undefined) {
+      const txt = unescapeHtml(match[4]);
+      if (txt) parent.append(makeText(txt));
+      continue;
+    }
+    const closing = match[1] === '/';
+    const tag = match[2].toLowerCase();
+    const attrStr = match[3] || '';
+    if (closing) {
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === tag.toUpperCase()) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const el = makeEl(tag);
+    for (const am of attrStr.matchAll(/([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g)) {
+      const name = am[1];
+      const val = am[2] ?? am[3] ?? am[4] ?? '';
+      el.setAttribute(name, unescapeHtml(val));
+    }
+    parent.append(el);
+    if (!VOID_TAGS.has(tag) && !/\/\s*$/.test(attrStr)) {
+      stack.push(el);
+    }
+  }
+  const kids = [...root.children];
+  for (const k of kids) k.parentNode = null;
+  return kids;
+}
+
+function makeEl(tag, {id = ''} = {}) {
+  const classes = new Set();
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    id,
+    parentNode: null,
+    children: [],
+    get childNodes() { return this.children; },
+    dataset: {},
+    style: {},
+    value: '',
+    title: '',
+    href: '',
+    src: '',
+    alt: '',
+    type: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    open: false,
+    scrollTop: 0,
+    tabIndex: 0,
+    focused: false,
+    selectedText: false,
+    scrolledIntoView: 0,
+    listeners,
+    get firstChild() { return this.children[0] || null; },
+    get firstElementChild() { return this.children.find(c => c.nodeType === 1) || null; },
+    get childElementCount() { return this.children.filter(c => c.nodeType === 1).length; },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+    },
+    get className() { return [...classes].join(' '); },
+    set className(v) {
+      classes.clear();
+      for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      if (classes.size) attrs.set('class', [...classes].join(' '));
+      else attrs.delete('class');
+    },
+    classList: {
+      add(...cs) { for (const c of cs) classes.add(c); attrs.set('class', [...classes].join(' ')); },
+      remove(...cs) { for (const c of cs) classes.delete(c); attrs.set('class', [...classes].join(' ')); },
+      toggle(c, on) {
+        const next = on === undefined ? !classes.has(c) : !!on;
+        if (next) classes.add(c); else classes.delete(c);
+        attrs.set('class', [...classes].join(' '));
+        return next;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    get textContent() {
+      return this.children.map(c => c.textContent).join('');
+    },
+    set textContent(v) {
+      for (const old of this.children) old.parentNode = null;
+      this.children = [];
+      if (v !== '' && v !== null && v !== undefined) {
+        const t = makeText(String(v));
+        t.parentNode = this;
+        this.children.push(t);
+      }
+    },
+    set innerHTML(markup) {
+      for (const old of this.children) old.parentNode = null;
+      this.children = [];
+      for (const child of parseHtmlFragment(String(markup || ''))) this.append(child);
+    },
+    hasAttribute(name) { return attrs.has(name); },
+    setAttribute(name, value) {
+      const str = String(value);
+      attrs.set(name, str);
+      if (name === 'id') this.id = str;
+      if (name === 'class') this.className = str;
+      if (name === 'href') this.href = str;
+      if (name === 'src') this.src = str;
+      if (name.startsWith('data-')) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = str;
+      }
+    },
+    getAttribute(name) {
+      if (attrs.has(name)) return attrs.get(name);
+      if (name === 'href' && this.href) return this.href;
+      if (name === 'src' && this.src) return this.src;
+      return null;
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+      if (name === 'src') this.src = '';
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n === null || n === undefined) continue;
+        const item = typeof n === 'string' ? makeText(n) : n;
+        if (item.parentNode) item.remove();
+        item.parentNode = this;
+        this.children.push(item);
+      }
+    },
+    prepend(...nodes) {
+      for (const n of [...nodes].reverse()) {
+        if (n === null || n === undefined) continue;
+        const item = typeof n === 'string' ? makeText(n) : n;
+        if (item.parentNode) item.remove();
+        item.parentNode = this;
+        this.children.unshift(item);
+      }
+    },
+    insertBefore(node, ref) {
+      const item = typeof node === 'string' ? makeText(node) : node;
+      if (item.parentNode) item.remove();
+      item.parentNode = this;
+      if (!ref) {
+        this.children.push(item);
+        return item;
+      }
+      const idx = this.children.indexOf(ref);
+      if (idx < 0) this.children.push(item);
+      else this.children.splice(idx, 0, item);
+      return item;
+    },
+    removeChild(node) {
+      const idx = this.children.indexOf(node);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        node.parentNode = null;
+      }
+      return node;
+    },
+    replaceChildren(...nodes) {
+      for (const old of this.children) old.parentNode = null;
+      this.children = [];
+      this.append(...nodes);
+    },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchesSelector(cur, sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = node => {
+        for (const c of node.children || []) {
+          if (c.nodeType !== 1) continue;
+          if (matchesSelector(c, sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, event = {}) {
+      const ev = {
+        target: this,
+        currentTarget: this,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        ...event,
+      };
+      for (const fn of listeners.get(type) || []) fn(ev);
+      return ev;
+    },
+    focus() { this.focused = true; },
+    blur() { this.focused = false; },
+    select() { this.selectedText = true; },
+    scrollIntoView() { this.scrolledIntoView++; },
+  };
+  return el;
+}
+
+function loadBuiltI18n() {
+  const m = /<script>([\s\S]*?)<\/script>/.exec(builtHtml);
+  assert.ok(m, 'built dashboard.html must contain the bundled module script');
+  const ctx = {
+    document: {querySelector: () => null},
+    fetch: () => Promise.resolve({ok: true}),
+    EventSource: class {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(m[1], ctx);
+  return ctx.Tatai.i18n;
+}
+
+function createHarness({tasks = [], selected = null, withBindings = false} = {}) {
+  const elements = new Map();
+  const getEl = (id, tag = 'div') => {
+    if (!elements.has(id)) {
+      const el = makeEl(tag, {id});
+      if (['chat-search-bar', 'new-task-modal', 'file-preview-modal', 'lightbox', 'task-search-clear'].includes(id)) {
+        el.hidden = true;
+      }
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+  const listEl = getEl('list', 'nav');
+  const messagesEl = getEl('messages', 'div');
+  const shellEl = getEl('shell', 'main');
+  getEl('list-label', 'span');
+  getEl('task-search', 'input');
+  getEl('task-search-clear', 'button');
+  getEl('pin-task', 'button');
+  getEl('chat-search-toggle', 'button');
+  getEl('chat-search-bar', 'div');
+  getEl('chat-search-input', 'input');
+  getEl('chat-search-count', 'span');
+  getEl('chat-search-prev', 'button');
+  getEl('chat-search-next', 'button');
+  getEl('chat-search-close', 'button');
+  getEl('detail-head', 'header');
+  getEl('detail-title', 'h2');
+  getEl('detail-id', 'span');
+  getEl('detail-status', 'span');
+  getEl('detail-usage', 'span');
+  getEl('open-app', 'a');
+  getEl('composer-area', 'div');
+  getEl('prompt', 'textarea');
+
+  const windowListeners = new Map();
+  const requests = [];
+  const copiedTexts = [];
+  const i18n = loadBuiltI18n();
+  const storage = new Map();
+
+  const DOMPurify = {
+    hooks: {},
+    addHook(name, fn) { (this.hooks[name] ??= []).push(fn); },
+    removeHook(name) { this.hooks[name]?.pop(); },
+    sanitize(html) { return html; },
+  };
+
+  const scope = {
+    JSON, Map, Set, Date, Number, Math, Object, Array, String, RegExp, Error, Promise, Intl,
+    setTimeout, clearTimeout, requestAnimationFrame: fn => { fn(); return 1; }, cancelAnimationFrame() {},
+    matchMedia: () => ({matches: false}),
+    localStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: k => storage.delete(k),
+    },
+    Tatai: {
+      i18n,
+      net: {
+        request: async (url, init) => {
+          requests.push({url, init});
+          if (url.endsWith('/pin')) {
+            const body = JSON.parse(init.body);
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ok: true, pinned: body.pinned, pinned_at: body.pinned ? 9999 : undefined}),
+            };
+          }
+          if (url.endsWith('/archive')) {
+            const body = JSON.parse(init.body);
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ok: true, archived: body.archived}),
+            };
+          }
+          return {ok: true, status: 200, text: async () => '{"ok":true}'};
+        },
+        image: (p, apply) => { apply(p); return Promise.resolve(p); },
+      },
+    },
+    document: {
+      createElement: tag => makeEl(tag),
+      createTextNode: txt => makeText(txt),
+      getElementById: id => elements.get(id) || null,
+      querySelectorAll: () => [],
+    },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    dispatchWindow(type, event = {}) {
+      const ev = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        ...event,
+      };
+      for (const fn of windowListeners.get(type) || []) fn(ev);
+      return ev;
+    },
+    $: id => getEl(id),
+    list: listEl,
+    messages: messagesEl,
+    shell: shellEl,
+    boardBase: '',
+    dateTime: new Intl.DateTimeFormat('zh-CN', {hour: '2-digit', minute: '2-digit'}),
+    marked,
+    DOMPurify,
+    tasks: tasks.map(t => ({...t})),
+    selected,
+    draft: null,
+    finalOnly: false,
+    listSignature: '',
+    serverMessages: [],
+    messageNodes: new Map(),
+    optimisticBySession: new Map(),
+    conversationScroller: {beforeRender() {}, afterRender() {}},
+    empty: text => Object.assign(makeEl('div'), {className: 'detail-empty', textContent: text}),
+    usageText: () => '',
+    providerName: p => (p === 'claude' ? 'Claude' : p === 'antigravity' ? 'Antigravity' : p === 'trae' ? 'TRAE' : 'Codex'),
+    selectedProvider: () => scope.tasks.find(x => x.session_id === scope.selected)?.provider || 'codex',
+    hostIcon: p => Object.assign(makeEl('span'), {className: 'host-icon', textContent: p}),
+    assistantLabel: (label, _p, proc) => { label.textContent = proc ? '过程记录' : '最终回复'; },
+    renderComposer() {},
+    navigateToTask(id) { scope.selected = id; },
+    markRead: async id => { const t = scope.tasks.find(x => x.session_id === id); if (t) t.unread = false; },
+    copyText: async txt => { copiedTexts.push(txt); return true; },
+  };
+  vm.createContext(scope);
+  const files = ['board-path.js', 'fetch.js', 'i18n.js', 'api.js', 'task-row.js', 'task-list.js', 'task-view.js', 'messages.js', 'markdown.js', 'outbox.js', 'conversation.js', 'ui-polish.js'];
+  if (withBindings) files.push('ui-polish-bindings.js');
+  vm.runInContext(legacy(...files), scope);
+  return {scope, getEl, requests, copiedTexts, i18n};
+}
+
+test('Tatai.i18n exposes zh-CN dictionary, interpolation, and covers all legacy uiText keys', () => {
+  const i18n = loadBuiltI18n();
+  assert.equal(i18n.locale, 'zh-CN');
+  assert.equal(i18n.t('sidebar.pinnedGroup'), '已置顶');
+  assert.equal(i18n.t('codeBlock.expandLines', {count: 42}), '展开全部（共 42 行）');
+  assert.equal(i18n.t('conversation.searchCount', {current: 2, total: 7}), '当前第 2 / 7 处');
+  assert.equal(i18n.t('tools.kinds.command'), '命令');
+  assert.equal(i18n.has('filters.statusArchived'), true);
+  assert.equal(i18n.has('does.not.exist'), false);
+  assert.equal(i18n.t('does.not.exist', null, '兜底文案'), '兜底文案');
+  for (const kind of ['command', 'read', 'edit', 'search', 'web', 'agent', 'question', 'tool']) {
+    assert.equal(i18n.has(`tools.kinds.${kind}`), true, `missing tools.kinds.${kind}`);
+  }
+
+  // Every static uiText('key', ...) key in web/src/legacy/ must exist in zh-CN.js
+  const legacyDir = path.join(ROOT, 'web/src/legacy');
+  const missing = [];
+  for (const file of fs.readdirSync(legacyDir).filter(f => f.endsWith('.js'))) {
+    const src = fs.readFileSync(path.join(legacyDir, file), 'utf8');
+    for (const m of src.matchAll(/\buiText\(\s*'([a-zA-Z0-9_.]+)'\s*,/g)) {
+      if (!i18n.has(m[1])) missing.push(`${file}: ${m[1]}`);
+    }
+  }
+  assert.deepEqual(missing, [], `missing i18n keys: ${missing.join(', ')}`);
+});
+
+test('sidebar search matches title/project/cwd/id case-insensitively and keyboard shortcuts respect inputs', () => {
+  const tasks = [
+    {session_id: '11111111-aaaa-4aaa-8aaa-aaaaaaaaaaa1', provider: 'codex', project_name: 'Tatai', title: '修复登录鉴权', cwd: '/Users/dev/Tatai', status: 'completed', updated_at: 100, last_activity_at: 100},
+    {session_id: '22222222-bbbb-4bbb-8bbb-bbbbbbbbbbb2', provider: 'claude', project_name: 'Docs', title: '撰写发布说明', cwd: '/Users/dev/release-notes', status: 'running', updated_at: 200, last_activity_at: 200},
+    {session_id: '33333333-cccc-4ccc-8ccc-ccccccccccc3', provider: 'antigravity', project_name: 'Mobile', title: 'UI Polish', cwd: '/Users/dev/swift-menu', status: 'completed', updated_at: 150, last_activity_at: 150},
+  ];
+  const h = createHarness({tasks, selected: tasks[0].session_id, withBindings: true});
+  h.scope.renderList();
+  assert.equal(h.getEl('list').querySelectorAll('a.task').length, 3);
+
+  // Search by cwd directory name (case-insensitive)
+  const input = h.getEl('task-search');
+  input.value = 'RELEASE-NOTES';
+  input.dispatch('input');
+  assert.equal(h.getEl('task-search-clear').hidden, false);
+  let rows = h.getEl('list').querySelectorAll('a.task');
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].textContent, /撰写发布说明/);
+
+  // Search by session ID prefix
+  input.value = '33333333';
+  input.dispatch('input');
+  rows = h.getEl('list').querySelectorAll('a.task');
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].textContent, /UI Polish/);
+
+  // Clear button resets query
+  h.getEl('task-search-clear').dispatch('click');
+  assert.equal(input.value, '');
+  assert.equal(h.getEl('task-search-clear').hidden, true);
+  assert.equal(h.getEl('list').querySelectorAll('a.task').length, 3);
+
+  // `/` inside textarea does NOT steal focus to #task-search
+  input.focused = false;
+  const evInPrompt = h.scope.dispatchWindow('keydown', {key: '/', target: h.getEl('prompt')});
+  assert.equal(evInPrompt.defaultPrevented, false);
+  assert.equal(input.focused, false);
+
+  // `/` on body focuses #task-search
+  const evOnBody = h.scope.dispatchWindow('keydown', {key: '/', target: makeEl('body')});
+  assert.equal(evOnBody.defaultPrevented, true);
+  assert.equal(input.focused, true);
+
+  // Cmd+K focuses #task-search
+  input.focused = false;
+  const evCmdK = h.scope.dispatchWindow('keydown', {key: 'k', metaKey: true, target: h.getEl('prompt')});
+  assert.equal(evCmdK.defaultPrevented, true);
+  assert.equal(input.focused, true);
+});
+
+test('status filters (running, pending, unread) and explicit archived view with one-click restore', async () => {
+  const tasks = [
+    {session_id: 'aaaa0001-0000-4000-8000-000000000001', provider: 'codex', project_name: 'P', title: '运行任务', status: 'running', updated_at: 300, last_activity_at: 300},
+    {session_id: 'aaaa0002-0000-4000-8000-000000000002', provider: 'claude', project_name: 'P', title: '待回答任务', status: 'running', awaiting: 'question', updated_at: 290, last_activity_at: 290},
+    {session_id: 'aaaa0003-0000-4000-8000-000000000003', provider: 'codex', project_name: 'P', title: '待审批任务', status: 'running', needs_approval: true, updated_at: 280, last_activity_at: 280},
+    {session_id: 'aaaa0004-0000-4000-8000-000000000004', provider: 'antigravity', project_name: 'P', title: '未读已完成', status: 'completed', unread: true, updated_at: 270, last_activity_at: 270},
+    {session_id: 'aaaa0005-0000-4000-8000-000000000005', provider: 'claude', project_name: 'P', title: '已归档会话', status: 'completed', board_archived: true, updated_at: 100, last_activity_at: 100},
+  ];
+  const h = createHarness({tasks});
+  h.scope.renderList();
+
+  // Active default view hides archived
+  assert.equal(h.getEl('list').querySelectorAll('a.task').length, 4);
+  const archBtn = h.getEl('list').querySelector('.status-filter-archived');
+  assert.ok(archBtn, 'explicit archived filter button must exist');
+  assert.match(archBtn.textContent, /已归档1/);
+
+  // Pending filter shows both awaiting question and needs_approval
+  h.scope.setStatusFilter('pending');
+  let titles = h.getEl('list').querySelectorAll('.task-title').map(e => e.textContent);
+  assert.equal(titles.length, 2);
+  assert.ok(titles.some(t => t.includes('待回答任务')));
+  assert.ok(titles.some(t => t.includes('待审批任务')));
+
+  // Unread filter
+  h.scope.setStatusFilter('unread');
+  titles = h.getEl('list').querySelectorAll('.task-title').map(e => e.textContent);
+  assert.deepEqual(titles, ['P-未读已完成']);
+
+  // Enter explicit Archived view & restore with one click
+  h.scope.setStatusFilter('archived');
+  assert.equal(h.getEl('list-label').textContent, '已归档会话');
+  const archivedRows = h.getEl('list').querySelectorAll('a.task');
+  assert.equal(archivedRows.length, 1);
+  const restoreBtn = archivedRows[0].querySelector('.row-archive');
+  assert.equal(restoreBtn.textContent, '取消归档');
+  restoreBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(h.requests.at(-1).url, '/api/sessions/aaaa0005-0000-4000-8000-000000000005/archive');
+  assert.deepEqual(JSON.parse(h.requests.at(-1).init.body), {archived: false});
+  assert.equal(h.getEl('list').querySelectorAll('a.task').length, 0);
+  assert.match(h.getEl('list').textContent, /还没有已归档的会话/);
+});
+
+test('pinned sessions sort into top pinned-group in recent and project modes and sync via /pin API', async () => {
+  const tasks = [
+    {session_id: 'bbbb0001-0000-4000-8000-000000000001', provider: 'codex', project_name: 'Alpha', title: '最新普通', status: 'completed', updated_at: 500, last_activity_at: 500, pinned: false},
+    {session_id: 'bbbb0002-0000-4000-8000-000000000002', provider: 'claude', project_name: 'Beta', title: '较旧置顶', status: 'completed', updated_at: 100, last_activity_at: 100, pinned: true, pinned_at: 1000},
+    {session_id: 'bbbb0003-0000-4000-8000-000000000003', provider: 'antigravity', project_name: 'Gamma', title: '更新置顶', status: 'completed', updated_at: 120, last_activity_at: 120, pinned: true, pinned_at: 2000},
+  ];
+  const h = createHarness({tasks, selected: tasks[0].session_id, withBindings: true});
+  h.scope.renderList();
+  h.scope.showTask();
+
+  // Pinned group appears first with newer pinned_at on top
+  const pinnedGroup = h.getEl('list').querySelector('.pinned-group');
+  assert.ok(pinnedGroup, 'pinned-group section must render at top');
+  const pinnedTitles = pinnedGroup.querySelectorAll('.task-title').map(e => e.textContent);
+  assert.deepEqual(pinnedTitles, ['Gamma-更新置顶', 'Beta-较旧置顶']);
+  assert.equal(pinnedGroup.querySelectorAll('.pin-indicator').length, 2);
+
+  // Project mode also puts pinned-group at the very top
+  h.scope.setListMode('project');
+  assert.ok(h.getEl('list').querySelector('.pinned-group'));
+  assert.equal(h.getEl('list').querySelectorAll('.project-group').length, 1, 'unpinned Alpha in project group');
+
+  // Pinning selected task via detail header button calls POST /api/sessions/<id>/pin
+  const pinTaskBtn = h.getEl('pin-task');
+  assert.equal(pinTaskBtn.textContent, '置顶');
+  pinTaskBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(h.requests.at(-1).url, '/api/sessions/bbbb0001-0000-4000-8000-000000000001/pin');
+  assert.deepEqual(JSON.parse(h.requests.at(-1).init.body), {pinned: true});
+  assert.equal(pinTaskBtn.textContent, '已置顶');
+  assert.equal(pinTaskBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(h.getEl('list').querySelector('.pinned-group').querySelectorAll('a.task').length, 3);
+});
+
+test('code blocks render language + copy button, collapse > 28 lines, and keep user expand state across switches', async () => {
+  const longCode = Array.from({length: 35}, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n');
+  const md = '说明文字\n\n```javascript\n' + longCode + '\n```';
+  const h = createHarness({
+    tasks: [
+      {session_id: 'cccc0001-0000-4000-8000-000000000001', provider: 'codex', title: 'Code Session'},
+      {session_id: 'cccc0002-0000-4000-8000-000000000002', provider: 'claude', title: 'Other Session'},
+    ],
+    selected: 'cccc0001-0000-4000-8000-000000000001',
+  });
+  h.scope.serverMessages = [
+    {role: 'assistant', phase: 'final_answer', text: md, timestamp: '2026-11-22T10:00:00Z'},
+  ];
+  h.scope.renderConversation();
+
+  const wrap = h.getEl('messages').querySelector('.code-block-wrap');
+  assert.ok(wrap, 'code block must be wrapped in .code-block-wrap');
+  assert.equal(wrap.querySelector('.code-block-lang').textContent, 'javascript');
+  assert.ok(wrap.classList.contains('is-collapsed'), '35-line code block must start collapsed');
+
+  // Copy button copies exact raw code and updates label
+  const copyBtn = wrap.querySelector('.code-copy-btn');
+  assert.equal(copyBtn.textContent, '复制');
+  copyBtn.dispatch('click');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(h.copiedTexts[0].trim(), longCode);
+  assert.equal(copyBtn.textContent, '已复制');
+
+  // Expand long code block
+  const foldBtn = wrap.querySelector('.code-fold-toggle');
+  assert.equal(foldBtn.textContent, '展开全部（共 35 行）');
+  assert.equal(foldBtn.getAttribute('aria-expanded'), 'false');
+  foldBtn.dispatch('click');
+  assert.equal(wrap.classList.contains('is-collapsed'), false);
+  assert.equal(foldBtn.textContent, '收起');
+  assert.equal(foldBtn.getAttribute('aria-expanded'), 'true');
+
+  // Simulate switching away to another session and returning (clears messageNodes cache!)
+  h.scope.selected = 'cccc0002-0000-4000-8000-000000000002';
+  h.scope.messageNodes.clear();
+  h.scope.serverMessages = [{role: 'user', text: '另一条会话'}];
+  h.scope.renderConversation();
+
+  h.scope.selected = 'cccc0001-0000-4000-8000-000000000001';
+  h.scope.messageNodes.clear();
+  h.scope.serverMessages = [
+    {role: 'assistant', phase: 'final_answer', text: md, timestamp: '2026-11-22T10:00:00Z'},
+    {role: 'assistant', phase: 'final_answer', text: '新增流式消息', timestamp: '2026-11-22T10:00:05Z'},
+  ];
+  h.scope.renderConversation();
+
+  const restoredWrap = h.getEl('messages').querySelector('.code-block-wrap');
+  assert.equal(restoredWrap.classList.contains('is-collapsed'), false, 'manual expand state must survive session switch and streaming');
+  assert.equal(restoredWrap.querySelector('.code-fold-toggle').textContent, '收起');
+
+  // Long process log entry (> 28 lines) also auto-collapses and preserves expand state
+  const longProc = Array.from({length: 34}, (_, i) => `log line ${i + 1}`).join('\n');
+  h.scope.serverMessages = [
+    {role: 'assistant', phase: 'commentary', text: longProc, timestamp: '2026-11-22T10:01:00Z'},
+  ];
+  h.scope.messageNodes.clear();
+  h.scope.renderConversation();
+  const procText = h.getEl('messages').querySelector('.process-text.collapsible-output');
+  assert.ok(procText, 'long process entry must render inside .collapsible-output');
+  assert.equal(procText.classList.contains('is-collapsed'), true);
+  const procFoldBtn = h.getEl('messages').querySelector('.output-fold-toggle');
+  assert.equal(procFoldBtn.textContent, '展开全部（共 34 行）');
+  procFoldBtn.dispatch('click');
+  assert.equal(procText.classList.contains('is-collapsed'), false);
+  assert.equal(procFoldBtn.textContent, '收起');
+});
+
+test('unified tool_steps display renders consistently and collapses long step lists', () => {
+  const steps = [
+    {name: 'exec_command', kind: 'command', summary: 'make test', count: 2},
+    {name: 'Read', kind: 'read', summary: 'routes.py', count: 1},
+    {name: 'apply_patch', kind: 'edit', summary: 'sessions.py', count: 1},
+    {name: 'Grep', kind: 'search', summary: 'handle_pin', count: 1},
+    {name: 'search_web', kind: 'web', summary: 'CSP rules', count: 1},
+  ];
+  const h = createHarness({
+    tasks: [{session_id: 'dddd0001-0000-4000-8000-000000000001', provider: 'antigravity', title: 'Tool Steps'}],
+    selected: 'dddd0001-0000-4000-8000-000000000001',
+  });
+  h.scope.serverMessages = [
+    {role: 'assistant', phase: 'commentary', text: '调用 `exec_command`：make test ×2', tool_steps: steps, timestamp: '2026-11-22T10:00:01Z'},
+    {role: 'assistant', phase: 'final_answer', text: '全部完成', tool_steps: [{name: 'Bash', kind: 'command', summary: 'git status', count: 1}], timestamp: '2026-11-22T10:00:05Z'},
+  ];
+  h.scope.renderConversation();
+
+  const procSteps = h.getEl('messages').querySelector('.process-entry .tool-steps');
+  assert.ok(procSteps);
+  const visibleRows = procSteps.querySelectorAll('.tool-step');
+  assert.equal(visibleRows.length, 5);
+  assert.equal(visibleRows[0].querySelector('.tool-kind').textContent, '命令');
+  assert.equal(visibleRows[0].querySelector('.tool-name').textContent, 'exec_command');
+  assert.equal(visibleRows[0].querySelector('.tool-count').textContent, '×2');
+  // Legacy raw summary text should not be duplicated alongside structured tool_steps
+  assert.equal(h.getEl('messages').querySelector('.process-content').querySelectorAll('p').length, 0);
+
+  // Extra step (>4) starts hidden and expands on click
+  const extra = procSteps.querySelector('.tool-steps-extra');
+  const toggle = procSteps.querySelector('.tool-fold-toggle');
+  assert.equal(extra.hidden, true);
+  assert.equal(toggle.textContent, '展开其余 1 项工具调用');
+  toggle.dispatch('click');
+  assert.equal(extra.hidden, false);
+  assert.equal(toggle.textContent, '收起工具调用');
+
+  // Final answer tool_steps sits inside collapsible details
+  const finalFold = h.getEl('messages').querySelector('.tool-steps-fold');
+  assert.ok(finalFold);
+  assert.match(finalFold.querySelector('summary').textContent, /已调用 1 项工具/);
+});
+
+test('in-conversation keyword search highlights matches, jumps prev/next, auto-unfolds hidden hits, and cleans up', () => {
+  const longCode = Array.from({length: 32}, (_, i) => i === 30 ? 'const targetToken = "NeedleInCode";' : `const v${i} = ${i};`).join('\n');
+  const h = createHarness({
+    tasks: [{session_id: 'eeee0001-0000-4000-8000-000000000001', provider: 'codex', title: 'Search Chat'}],
+    selected: 'eeee0001-0000-4000-8000-000000000001',
+    withBindings: true,
+  });
+  h.scope.finalOnly = true; // Process details starts closed!
+  h.scope.serverMessages = [
+    {role: 'user', text: '请帮我找 Needle 关键字'},
+    {role: 'assistant', phase: 'commentary', text: '在过程里发现了 needle 线索', timestamp: '2026-11-22T10:00:01Z'},
+    {role: 'assistant', phase: 'final_answer', text: '```js\n' + longCode + '\n```', timestamp: '2026-11-22T10:00:05Z'},
+  ];
+  h.scope.renderConversation();
+
+  const procDetails = h.getEl('messages').querySelector('.process-details');
+  const codeWrap = h.getEl('messages').querySelector('.code-block-wrap');
+  assert.equal(procDetails.open, false);
+  assert.equal(codeWrap.classList.contains('is-collapsed'), true);
+
+  // Open chat search via Cmd+F
+  const evF = h.scope.dispatchWindow('keydown', {key: 'f', metaKey: true, target: makeEl('body')});
+  assert.equal(evF.defaultPrevented, true);
+  assert.equal(h.getEl('chat-search-bar').hidden, false);
+
+  // Type search query
+  const searchInput = h.getEl('chat-search-input');
+  searchInput.value = 'needle';
+  searchInput.dispatch('input');
+  const marks = h.getEl('messages').querySelectorAll('mark.chat-search-hit');
+  assert.equal(marks.length, 3);
+  assert.equal(h.getEl('chat-search-count').textContent, '当前第 1 / 3 处');
+  assert.ok(marks[0].classList.contains('is-active'));
+
+  // Next jumps to hit #2 inside closed <details> and auto-opens it
+  h.getEl('chat-search-next').dispatch('click');
+  assert.equal(h.getEl('chat-search-count').textContent, '当前第 2 / 3 处');
+  assert.ok(marks[1].classList.contains('is-active'));
+  assert.equal(procDetails.open, true, 'navigating to hit inside closed process details must auto-open it');
+
+  // Next jumps to hit #3 inside collapsed code block and auto-expands it
+  h.getEl('chat-search-next').dispatch('click');
+  assert.equal(h.getEl('chat-search-count').textContent, '当前第 3 / 3 处');
+  assert.ok(marks[2].classList.contains('is-active'));
+  assert.equal(codeWrap.classList.contains('is-collapsed'), false, 'navigating to hit inside collapsed code block must auto-expand it');
+
+  // Prev steps back to hit #2
+  h.getEl('chat-search-prev').dispatch('click');
+  assert.equal(h.getEl('chat-search-count').textContent, '当前第 2 / 3 处');
+
+  // Zero-match query
+  searchInput.value = 'absolutely_no_match_xyz';
+  searchInput.dispatch('input');
+  assert.equal(h.getEl('messages').querySelectorAll('mark.chat-search-hit').length, 0);
+  assert.equal(h.getEl('chat-search-count').textContent, '无匹配（0 / 0）');
+  assert.equal(h.getEl('chat-search-next').disabled, true);
+
+  // Close cleans up marks and hides bar
+  searchInput.value = 'needle';
+  searchInput.dispatch('input');
+  assert.equal(h.getEl('messages').querySelectorAll('mark.chat-search-hit').length, 3);
+  h.getEl('chat-search-close').dispatch('click');
+  assert.equal(h.getEl('chat-search-bar').hidden, true);
+  assert.equal(h.getEl('messages').querySelectorAll('mark.chat-search-hit').length, 0);
+});
+
+test('page HTML includes search box, pin toggle, and in-chat search bar without inline handlers', () => {
+  const html = page();
+  for (const id of ['task-search', 'task-search-clear', 'pin-task', 'chat-search-toggle', 'chat-search-bar', 'chat-search-input', 'chat-search-count', 'chat-search-prev', 'chat-search-next', 'chat-search-close']) {
+    assert.match(html, new RegExp(`id="${id}"`), `page must contain #${id}`);
+  }
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'must not contain inline event handlers');
+});
