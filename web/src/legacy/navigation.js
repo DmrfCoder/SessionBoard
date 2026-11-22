@@ -13,6 +13,7 @@ function select(id,markAsRead=false){
   listScrollFrame=0;
   if(draft)endDraft();
   if(selected!==id&&typeof closeFilePreview==='function')closeFilePreview(true);
+  if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
   syncFailed=false;

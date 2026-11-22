@@ -21,12 +21,14 @@
     "process-log.css",
     "badges.css",
     "file-preview.css",
-    "settings-chips.css"
+    "settings-chips.css",
+    "ui-polish.css"
   ],
   "legacy": [
     "base-path.js",
     "board-path.js",
     "fetch.js",
+    "i18n.js",
     "api.js",
     "dom.js",
     "conversation-scroll.js",
@@ -71,6 +73,8 @@
     "overlay-bindings.js",
     "file-preview-bindings.js",
     "navigation.js",
+    "ui-polish.js",
+    "ui-polish-bindings.js",
     "new-task-modal-bindings.js",
     "boot.js"
   ]

@@ -138,6 +138,78 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
       image.loading='lazy'
     }
   }
+  enhanceMarkdownCodeBlocks(element,{inPreview,sessionId:previewSid,foldPrefix:options.foldPrefix||''});
+}
+
+function enhanceMarkdownCodeBlocks(element,options={}){
+  if(typeof document==='undefined'||typeof element?.querySelectorAll!=='function')return;
+  const foldLimit=typeof CODE_FOLD_LINES==='number'?CODE_FOLD_LINES:28;
+  const pres=[...element.querySelectorAll('pre')];
+  for(const [index,pre] of pres.entries()){
+    if(!pre||pre.dataset?.codeEnhanced==='1')continue;
+    const parent=pre.parentNode;
+    if(!parent||typeof parent.insertBefore!=='function')continue;
+    const code=typeof pre.querySelector==='function'?pre.querySelector('code'):null;
+    const rawCode=String(code?code.textContent:pre.textContent||'');
+    const langMatch=/(?:^|\s)language-([a-z0-9_+#.-]+)/i.exec(code?.className||'');
+    const lang=langMatch?langMatch[1]:'';
+    const wrap=document.createElement('div');
+    wrap.className='code-block-wrap';
+    const bar=document.createElement('div');
+    bar.className='code-block-bar';
+    const langLabel=document.createElement('span');
+    langLabel.className='code-block-lang';
+    langLabel.textContent=lang||uiText('codeBlock.plainText','代码');
+    const copyBtn=document.createElement('button');
+    copyBtn.type='button';
+    copyBtn.className='code-copy-btn';
+    copyBtn.textContent=uiText('codeBlock.copy','复制');
+    copyBtn.setAttribute('aria-label',uiText('codeBlock.copyAria','复制代码块'));
+    copyBtn.addEventListener('click',async event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      const ok=typeof copyText==='function'?await copyText(rawCode):false;
+      copyBtn.textContent=ok?uiText('codeBlock.copied','已复制'):uiText('codeBlock.copyFailed','复制失败');
+      copyBtn.classList?.toggle('copied',!!ok);
+      clearTimeout(copyBtn.resetTimer);
+      copyBtn.resetTimer=setTimeout(()=>{
+        copyBtn.textContent=uiText('codeBlock.copy','复制');
+        copyBtn.classList?.remove('copied')
+      },1600)
+    });
+    bar.append(langLabel,copyBtn);
+    if(pre.dataset)pre.dataset.codeEnhanced='1';
+    parent.insertBefore(wrap,pre);
+    wrap.append(bar,pre);
+    const lineCount=rawCode?rawCode.replace(/\r?\n$/,'').split(/\r?\n/).length:0;
+    if(!options.inPreview&&lineCount>foldLimit){
+      const foldKey=(options.sessionId||'')+':code:'+(options.foldPrefix||'')+':'+index+':'+lineCount+':'+rawCode.slice(0,40);
+      const expanded=typeof readFoldExpanded==='function'&&readFoldExpanded(foldKey)===true;
+      wrap.classList?.add('is-foldable');
+      wrap.classList?.toggle('is-collapsed',!expanded);
+      const foldBtn=document.createElement('button');
+      foldBtn.type='button';
+      foldBtn.className='fold-toggle code-fold-toggle';
+      foldBtn.dataset.foldKey=foldKey;
+      foldBtn.dataset.lineCount=String(lineCount);
+      const syncLabel=open=>{
+        foldBtn.setAttribute('aria-expanded',String(open));
+        foldBtn.textContent=open
+          ?uiText('codeBlock.collapseLines','收起')
+          :uiText('codeBlock.expandLines','展开全部（共 {count} 行）',{count:lineCount});
+        wrap.classList?.toggle('is-collapsed',!open)
+      };
+      syncLabel(expanded);
+      foldBtn.addEventListener('click',event=>{
+        event.preventDefault();
+        event.stopPropagation();
+        const next=wrap.classList?.contains('is-collapsed');
+        if(typeof writeFoldExpanded==='function')writeFoldExpanded(foldKey,next);
+        syncLabel(next)
+      });
+      wrap.append(foldBtn)
+    }
+  }
 }
 
 const NON_FILE_CODE_NAMES=new Set(['node.js','next.js','vue.js','react.js','three.js','web.dev','nuxt.js','nest.js','express.js','ember.js','svelte.js','angular.js','backbone.js','chart.js','d3.js','p5.js','pixi.js','tone.js','alpine.js','solid.js','lit.dev','deno.land','bun.sh','socket.io','github.com']);

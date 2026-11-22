@@ -26,6 +26,12 @@ const NET_DOUBLE = `if(typeof Tatai==='undefined')globalThis.Tatai={net:{
   events:path=>new EventSource(boardPath(path)),
   image:(path,apply)=>{const url=typeof boardPath==='function'?boardPath(path):path;apply(url);return Promise.resolve(url)},
 }};
+if(typeof uiText!=='function')globalThis.uiText=(key,fallback,vars)=>{
+  if(typeof Tatai!=='undefined'&&Tatai.i18n&&typeof Tatai.i18n.t==='function')return Tatai.i18n.t(key,vars,fallback);
+  let text=typeof fallback==='string'?fallback:key;
+  if(vars&&typeof vars==='object')text=text.replace(/\\{(\\w+)\\}/g,(_,k)=>(vars[k]!==undefined&&vars[k]!==null?String(vars[k]):''));
+  return text;
+};
 `;
 
 let built = null;

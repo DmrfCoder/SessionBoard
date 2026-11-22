@@ -4,10 +4,13 @@
 //
 //   Tatai.net   the transport facade (web/src/net/transport.js): request, upload, canStream, events,
 //               image, plus use() to switch transports and the current `transport`.
+//   Tatai.i18n  UI copy dictionary and `t(key, vars)` helper (web/src/i18n/zh-CN.js).
 //
 // Modules added later hang their own namespace here, e.g. Tatai.settings.
+import {createI18n} from './i18n/index.js';
 import {createNet, createDirectTransport, pageBase} from './net/index.js';
 
 globalThis.Tatai = {
   net: createNet(createDirectTransport({base: pageBase()})),
+  i18n: createI18n(),
 };

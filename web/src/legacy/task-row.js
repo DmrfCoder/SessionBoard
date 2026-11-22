@@ -2,10 +2,11 @@
 
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
-  if(task?.needs_approval)return '待审批';
-  if(task?.awaiting==='question')return '待回答';
-  if(task?.status_pending)return '状态待核对';
-  if(task?.status==='running')return detail&&task.needs_input?'等待你处理':'正在执行';
+  if(task?.needs_approval)return uiText('status.needsApproval','待审批');
+  if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
+  if(task?.status_pending)return uiText('status.pendingCheck','状态待核对');
+  if(task?.status==='running')return detail&&task.needs_input?uiText('status.waitingInput','等待你处理'):uiText('status.running','正在执行');
+  if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
 }
 
@@ -27,7 +28,7 @@ function taskRow(task){
   top.className='task-top';
   const title=document.createElement('div');
   title.className='task-title';
-  title.textContent=(task.project_name||'本地任务')+'-'+(task.title||'未命名任务');
+  title.textContent=(task.project_name||uiText('sidebar.localTask','本地任务'))+'-'+(task.title||uiText('sidebar.untitledTask','未命名任务'));
   const time=document.createElement('span');
   time.className='task-time';
   time.textContent=dateTime.format(new Date((task.last_activity_at||task.updated_at)*1000));
@@ -41,7 +42,7 @@ function taskRow(task){
   if(task.unread){
     const badge=document.createElement('span');
     badge.className='unread-badge';
-    badge.textContent='未读';
+    badge.textContent=uiText('status.unread','未读');
     bottom.append(badge)
   }
   const id=document.createElement('span');

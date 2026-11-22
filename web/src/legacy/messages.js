@@ -1,4 +1,28 @@
-// Message bubbles, process entries, and their copy and quote buttons.
+// Message bubbles, unified tool-step lists, collapsible long outputs, and copy/quote buttons.
+
+const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,MESSAGE_FOLD_LINES=48,TOOL_STEPS_PREVIEW=4;
+const foldExpandedByKey=new Map();
+const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
+
+function readFoldExpanded(key){
+  return key&&foldExpandedByKey.has(key)?foldExpandedByKey.get(key):undefined
+}
+
+function writeFoldExpanded(key,expanded){
+  if(!key)return;
+  if(foldExpandedByKey.has(key))foldExpandedByKey.delete(key);
+  foldExpandedByKey.set(key,!!expanded);
+  while(foldExpandedByKey.size>500){
+    const oldest=foldExpandedByKey.keys().next().value;
+    foldExpandedByKey.delete(oldest)
+  }
+}
+
+function countTextLines(text){
+  const raw=String(text||'');
+  if(!raw)return 0;
+  return raw.replace(/\r?\n$/,'').split(/\r?\n/).length
+}
 
 function formatFileUri(uri){
   const m=/^file:\/\/(?:localhost)?(\/[^#?\s]*)(?:#L(\d+)(?:-L?(\d+))?)?$/i.exec(uri||'');
@@ -15,22 +39,27 @@ function setQuote(item){
   $('prompt').scrollIntoView({block:'nearest'})
 }
 
+function formatToolStepsCopy(steps){
+  return (steps||[]).map(s=>s.name+(s.summary?': '+s.summary:'')+(s.count>1?' ×'+s.count:'')).join('\n')
+}
+
 function copyButton(item){
   const button=document.createElement('button');
   button.className='quote-button copy-button';
   button.type='button';
-  button.textContent='复制';
-  button.title='复制这条消息的文字';
-  button.setAttribute('aria-label','复制这条消息');
+  button.textContent=uiText('conversation.copyMessage','复制');
+  button.title=uiText('conversation.copyMessageTitle','复制这条消息的文字');
+  button.setAttribute('aria-label',uiText('conversation.copyMessageAria','复制这条消息'));
+  const copyValue=item.text||formatToolStepsCopy(item.tool_steps);
   button.addEventListener('click',async event=>{
     event.preventDefault();
     event.stopPropagation();
-    const ok=await copyText(item.text||'');
-    button.textContent=ok?'已复制':'复制失败';
+    const ok=await copyText(copyValue||'');
+    button.textContent=ok?uiText('common.copied','已复制'):uiText('common.copyFailed','复制失败');
     clearTimeout(button.resetTimer);
-    button.resetTimer=setTimeout(()=>{button.textContent='复制'},1500)
+    button.resetTimer=setTimeout(()=>{button.textContent=uiText('conversation.copyMessage','复制')},1500)
   });
-  button.hidden=!item.text;
+  button.hidden=!copyValue;
   return button
 }
 
@@ -38,14 +67,117 @@ function quoteButton(item){
   const button=document.createElement('button');
   button.className='quote-button';
   button.type='button';
-  button.textContent='引用此条';
-  button.title='点击后才将此消息加入追问';
-  button.setAttribute('aria-label','点击引用此消息追问');
+  button.textContent=uiText('conversation.quoteButton','引用此条');
+  button.title=uiText('conversation.quoteButtonTitle','点击后才将此消息加入追问');
+  button.setAttribute('aria-label',uiText('conversation.quoteButtonAria','点击引用此消息追问'));
   button.addEventListener('click',()=>setQuote(item));
   return button
 }
 
-function processEntry(item){
+function isAutoToolSummaryText(item){
+  if(!Array.isArray(item?.tool_steps)||!item.tool_steps.length)return false;
+  const text=String(item.text||'').trim();
+  if(!text)return true;
+  return /^调用\s+`[^`]+`/.test(text)&&!text.includes('\n')
+}
+
+function toolStepRow(step){
+  const row=document.createElement('div');
+  row.className='tool-step';
+  const kind=TOOL_KIND_FALLBACKS[step?.kind]?step.kind:'tool';
+  const badge=document.createElement('span');
+  badge.className='tool-kind tool-kind-'+kind;
+  badge.textContent=uiText('tools.kinds.'+kind,TOOL_KIND_FALLBACKS[kind]);
+  const name=document.createElement('code');
+  name.className='tool-name';
+  name.textContent=String(step?.name||'tool');
+  row.append(badge,name);
+  if(step?.summary){
+    const summary=document.createElement('span');
+    summary.className='tool-summary';
+    summary.textContent=String(step.summary);
+    summary.title=String(step.summary);
+    row.append(summary)
+  }
+  const count=Number(step?.count||1);
+  if(count>1){
+    const times=document.createElement('span');
+    times.className='tool-count';
+    times.textContent='×'+count;
+    row.append(times)
+  }
+  return row
+}
+
+function toolStepsNode(steps,foldKey){
+  const wrap=document.createElement('div');
+  wrap.className='tool-steps';
+  const initial=steps.slice(0,TOOL_STEPS_PREVIEW);
+  for(const step of initial)wrap.append(toolStepRow(step));
+  if(steps.length>TOOL_STEPS_PREVIEW){
+    const rest=steps.slice(TOOL_STEPS_PREVIEW);
+    const expanded=readFoldExpanded(foldKey)===true;
+    const extra=document.createElement('div');
+    extra.className='tool-steps-extra';
+    extra.hidden=!expanded;
+    for(const step of rest)extra.append(toolStepRow(step));
+    const toggle=document.createElement('button');
+    toggle.type='button';
+    toggle.className='fold-toggle tool-fold-toggle';
+    toggle.dataset.foldKey=foldKey||'';
+    toggle.dataset.restCount=String(rest.length);
+    const syncLabel=open=>{
+      toggle.setAttribute('aria-expanded',String(open));
+      toggle.textContent=open
+        ?uiText('tools.collapseLess','收起工具调用')
+        :uiText('tools.expandMore','展开其余 {count} 项工具调用',{count:rest.length});
+      extra.hidden=!open;
+      wrap.classList.toggle('is-collapsed',!open)
+    };
+    syncLabel(expanded);
+    toggle.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      const next=extra.hidden;
+      writeFoldExpanded(foldKey,next);
+      syncLabel(next)
+    });
+    wrap.append(extra,toggle)
+  }
+  return wrap
+}
+
+function attachLongOutputFold(container,text,foldKey,lineThreshold,charThreshold){
+  const raw=String(text||'');
+  const lines=countTextLines(raw);
+  if(lines<=lineThreshold&&raw.length<=charThreshold)return null;
+  const expanded=readFoldExpanded(foldKey)===true;
+  container.classList?.add('collapsible-output');
+  container.classList?.toggle('is-collapsed',!expanded);
+  const toggle=document.createElement('button');
+  toggle.type='button';
+  toggle.className='fold-toggle output-fold-toggle';
+  toggle.dataset.foldKey=foldKey||'';
+  toggle.dataset.lineCount=String(lines);
+  const syncLabel=open=>{
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.textContent=open
+      ?uiText('longOutput.collapseLines','收起')
+      :uiText('longOutput.expandLines','展开全部（共 {count} 行）',{count:lines});
+    container.classList?.toggle('is-collapsed',!open)
+  };
+  syncLabel(expanded);
+  toggle.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    const next=container.classList?.contains('is-collapsed');
+    writeFoldExpanded(foldKey,next);
+    syncLabel(next)
+  });
+  return toggle
+}
+
+function processEntry(item,entryKey=''){
   const line=document.createElement('div');
   line.className='process-entry';
   const stamp=document.createElement('span');
@@ -54,7 +186,26 @@ function processEntry(item){
   stamp.textContent=Number.isNaN(d.getTime())?'[--:--]':'['+dateTime.format(d)+']';
   const content=document.createElement('div');
   content.className='process-content';
-  renderMarkdown(content,item.text,item.inline_images||[]);
+  const sid=typeof selected!=='undefined'&&selected?selected:'';
+  const foldPrefix=sid+':proc:'+entryKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
+  const hideAutoText=isAutoToolSummaryText(item);
+  if(!hideAutoText&&item.text){
+    const lines=countTextLines(item.text);
+    const isLong=lines>PROCESS_FOLD_LINES||item.text.length>2200;
+    if(isLong){
+      const textWrap=document.createElement('div');
+      textWrap.className='process-text';
+      renderMarkdown(textWrap,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
+      const foldBtn=attachLongOutputFold(textWrap,item.text,foldPrefix+':out',PROCESS_FOLD_LINES,2200);
+      content.append(textWrap);
+      if(foldBtn)content.append(foldBtn)
+    }else{
+      renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid})
+    }
+  }
+  if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
+    content.append(toolStepsNode(item.tool_steps,foldPrefix+':tools'))
+  }
   const action=document.createElement('div');
   action.className='process-actions';
   action.append(quoteButton(item),copyButton(item));
@@ -63,28 +214,28 @@ function processEntry(item){
   return line
 }
 
-function messageNode(item){
+function messageNode(item,msgKey=''){
   const process=item.role==='assistant'&&item.phase!=='final_answer';
   const section=document.createElement('section');
   section.className='message '+item.role+(process?' process':'');
   const head=document.createElement('div');
   head.className='message-head';
   const label=document.createElement('strong');
-  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?'使用者 · 待确认':'使用者';else assistantLabel(label,selectedProvider(),process);
+  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');else assistantLabel(label,selectedProvider(),process);
   head.append(label);
   if(item.role==='assistant'){
     const replySource=(item.reply_source==='cli'||item.via_cli)?'cli':'app';
     const badge=document.createElement('span');
     badge.className='message-context reply-badge '+(replySource==='cli'?'cli-badge':'app-badge');
-    badge.textContent=replySource==='cli'?'CLI':'App';
-    badge.title=replySource==='cli'?'由本机 CLI 回复':'由桌面端 App 回复';
+    badge.textContent=replySource==='cli'?uiText('conversation.replyCli','CLI'):uiText('conversation.replyApp','App');
+    badge.title=replySource==='cli'?uiText('conversation.replyCliTitle','由本机 CLI 回复'):uiText('conversation.replyAppTitle','由桌面端 App 回复');
     head.append(badge)
   }
   if(item.quote){
     const badge=document.createElement('span');
     badge.className='message-context';
-    badge.textContent='含引用';
-    badge.title='用户主动选择的引用消息';
+    badge.textContent=uiText('conversation.hasQuote','含引用');
+    badge.title=uiText('conversation.hasQuoteTitle','用户主动选择的引用消息');
     head.append(badge)
   }
   if(item.timestamp&&!process){
@@ -98,15 +249,20 @@ function messageNode(item){
   if(!process)head.append(quoteButton(item),copyButton(item));
   const body=document.createElement('div');
   body.className='bubble markdown';
+  const sid=typeof selected!=='undefined'&&selected?selected:'';
+  const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
   if(process){
     const details=document.createElement('details');
     details.className='process-details';
-    details.open=!finalOnly;
+    const procDetailsKey=sid?sid+':pdet:'+msgKey:'';
+    const savedOpen=readFoldExpanded(procDetailsKey);
+    details.open=savedOpen!==undefined?savedOpen:!finalOnly;
+    if(procDetailsKey)details.addEventListener('toggle',()=>writeFoldExpanded(procDetailsKey,details.open));
     const summary=document.createElement('summary');
-    summary.textContent='过程记录 · 点击展开或收起';
+    summary.textContent=uiText('conversation.processSummary','过程记录 · 点击展开或收起');
     const entries=document.createElement('div');
     entries.className='process-list';
-    entries.append(processEntry(item));
+    entries.append(processEntry(item,msgKey+'-0'));
     details.append(summary,entries);
     body.append(details)
   }else{
@@ -115,13 +271,30 @@ function messageNode(item){
       cited.className='quote-preview';
       const quoted=document.createElement('div');
       quoted.className='quote-preview-text';
-      quoted.textContent='引用 '+(item.quote.role==='user'?'使用者':providerName(selectedProvider()))+'：'+item.quote.text;
+      quoted.textContent='引用 '+(item.quote.role==='user'?uiText('conversation.userLabel','使用者'):providerName(selectedProvider()))+'：'+item.quote.text;
       cited.append(quoted);
       body.append(cited)
     }
+    if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
+      const totalCalls=item.tool_steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
+      const fold=document.createElement('details');
+      fold.className='tool-steps-fold';
+      const foldKey=foldPrefix+':toolsfold';
+      fold.open=readFoldExpanded(foldKey)===true;
+      fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
+      const summary=document.createElement('summary');
+      summary.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
+      fold.append(summary,toolStepsNode(item.tool_steps,foldPrefix+':tools'));
+      body.append(fold)
+    }
     const content=document.createElement('div');
-    renderMarkdown(content,item.text,item.inline_images||[]);
-    body.append(content)
+    renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
+    body.append(content);
+    const hasCollapsedCode=typeof content.querySelector==='function'&&!!content.querySelector('.code-block-wrap.is-collapsed');
+    if(!hasCollapsedCode&&item.text){
+      const foldBtn=attachLongOutputFold(content,item.text,foldPrefix+':out',MESSAGE_FOLD_LINES,4000);
+      if(foldBtn)body.append(foldBtn)
+    }
   }
   if(item.images?.length){
     const attachments=document.createElement('div');
