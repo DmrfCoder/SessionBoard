@@ -1,0 +1,158 @@
+"""Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
+
+SCHEMA_VERSION = 1
+DB_FILENAME = 'board-state.sqlite3'
+BACKUP_DIRNAME = 'json-backups'
+
+SCHEMA_V1_NAME = 'initial_board_state_consolidation'
+
+SCHEMA_V1_DDL = '''
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    applied_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS migrated_files (
+    filename        TEXT PRIMARY KEY,
+    status          TEXT NOT NULL,
+    source_sha256   TEXT,
+    source_mtime_ns INTEGER,
+    backup_path     TEXT,
+    row_count       INTEGER NOT NULL DEFAULT 0,
+    error           TEXT,
+    migrated_at     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS observed_sessions (
+    session_id            TEXT PRIMARY KEY,
+    provider              TEXT NOT NULL,
+    native_session_id     TEXT NOT NULL,
+    title                 TEXT,
+    cwd                   TEXT,
+    project_name          TEXT,
+    status                TEXT NOT NULL,
+    status_pending        INTEGER NOT NULL DEFAULT 0,
+    origin                TEXT,
+    endpoint              TEXT,
+    sub_origin            TEXT,
+    model                 TEXT,
+    effort                TEXT,
+    turn_id               TEXT,
+    last_event            TEXT,
+    desktop_local_id      TEXT,
+    launch_id             TEXT,
+    created_by_board      INTEGER NOT NULL DEFAULT 0,
+    app_unread            INTEGER NOT NULL DEFAULT 0,
+    needs_input           INTEGER NOT NULL DEFAULT 0,
+    idle_receive_capable  INTEGER,
+    created_at            REAL NOT NULL DEFAULT 0,
+    updated_at            REAL NOT NULL DEFAULT 0,
+    last_activity_at      REAL NOT NULL DEFAULT 0,
+    prompt_at             REAL,
+    last_turn_tokens      INTEGER,
+    last_turn_duration_ms INTEGER,
+    total_tokens          INTEGER,
+    metadata_json         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_observed_sessions_updated
+    ON observed_sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_observed_sessions_provider
+    ON observed_sessions(provider, status);
+
+CREATE TABLE IF NOT EXISTS created_threads (
+    session_id   TEXT PRIMARY KEY,
+    provider     TEXT NOT NULL DEFAULT 'codex',
+    title        TEXT,
+    cwd          TEXT,
+    updated_at   REAL NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS read_markers (
+    session_id TEXT PRIMARY KEY,
+    seen_at    REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS archived_sessions (
+    session_id  TEXT PRIMARY KEY,
+    archived_at REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS followup_requests (
+    request_key TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    request_id  TEXT NOT NULL,
+    accepted_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_followup_requests_accepted
+    ON followup_requests(accepted_at DESC);
+
+CREATE TABLE IF NOT EXISTS runtime_kv (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_prefs (
+    provider        TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    standby_minutes INTEGER NOT NULL DEFAULT 0,
+    away            INTEGER NOT NULL DEFAULT 0,
+    remote_allow    INTEGER NOT NULL DEFAULT 0,
+    extra_json      TEXT NOT NULL DEFAULT '{}',
+    updated_at      REAL NOT NULL,
+    PRIMARY KEY (provider, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage_snapshots (
+    provider     TEXT PRIMARY KEY,
+    sampled_at   REAL NOT NULL,
+    plan_tier    TEXT,
+    payload_json TEXT NOT NULL,
+    updated_at   REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS confirmation_settings (
+    session_id TEXT PRIMARY KEY,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS confirmation_pending (
+    session_id   TEXT PRIMARY KEY,
+    source       TEXT NOT NULL,
+    phase        TEXT NOT NULL,
+    prompt       TEXT,
+    turn_id      TEXT,
+    summary      TEXT,
+    payload_json TEXT NOT NULL,
+    updated_at   REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feishu_state (
+    state_key  TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+'''
+
+DATA_TABLES = (
+    'observed_sessions',
+    'created_threads',
+    'read_markers',
+    'archived_sessions',
+    'followup_requests',
+    'runtime_kv',
+    'session_prefs',
+    'usage_snapshots',
+    'confirmation_settings',
+    'confirmation_pending',
+    'feishu_state',
+)
+
+MIGRATIONS = (
+    (1, SCHEMA_V1_NAME, SCHEMA_V1_DDL),
+)
