@@ -47,6 +47,8 @@ from tatai.core.transcript_cache import _transcript_lock
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.events import content_stamp, watch_board_events
 from tatai.core.outbox import _synthetic_followup_id, build_session_outbox
+from tatai.core.followup_state import _is_cli_runner, _set_followup_state, pending_cli_followups
+from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup, set_antigravity_transport_mode
 from tatai.hosts.antigravity.transcript import _read_antigravity_file_items
@@ -285,20 +287,6 @@ def expire_stale_sidecar_jobs(board, now=None):
     return failed
 
 
-def pending_cli_followups(board):
-    pending = getattr(board, 'pending_cli_followups', None)
-    if pending is None:
-        pending = board.pending_cli_followups = {}
-    return pending
-
-
-def _is_cli_runner(obj):
-    if obj is None:
-        return False
-    cls = cli_turn_runner.CliTurnRunner
-    return isinstance(obj, cls) if isinstance(cls, type) else callable(getattr(obj, 'interrupt', None))
-
-
 def _is_app_bridge(obj):
     if obj is None:
         return False
@@ -357,15 +345,6 @@ def resolve_board_session(board, provider, sid, native_id=None, root_hint=None, 
                 board.sessions.pop(sid, None)
             return sid, False
     return sid, False
-
-
-def _set_followup_state(board, session_id, new_state):
-    existing = board.followups.get(session_id)
-    if isinstance(existing, dict):
-        existing.clear()
-        existing.update(new_state)
-    else:
-        board.followups[session_id] = new_state
 
 
 def sticky_model_effort(provider, task, model, effort):
@@ -1255,15 +1234,6 @@ def watch_rollouts(board):
             with (paths.DATA_DIR / 'watcher.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
         time.sleep(2)
-
-def persist_observed(board):
-    save = getattr(board, 'save_observed_sessions', None)
-    if save is not None:
-        try:
-            save()
-        except (OSError, ValueError, TypeError) as exc:
-            print('SessionBoard metadata save failed: ' + str(exc)[:200], file=__import__('sys').stderr)
-
 
 def reconcile_observed_status(board):
     """A restored running record remains running until its original host is read."""
