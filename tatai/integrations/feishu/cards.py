@@ -45,13 +45,20 @@ HOST_PREFIXES = (('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Anti
 MAX_OPTIONS = 6
 MAX_FILES = 8
 _ID = re.compile(r'^[A-Za-z0-9_.:\-]{1,64}$')
-_CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
+_ANSI_OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+_ANSI_CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_BIDI = re.compile(r'[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]')
+_CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
 # -- small pieces ------------------------------------------------------------------------------
 
 def clip(text, limit):
-    text = _CONTROL.sub('', str(text or '')).strip()
+    raw = str(text or '')
+    raw = _ANSI_OSC.sub('', raw)
+    raw = _ANSI_CSI.sub('', raw)
+    raw = _BIDI.sub('', raw)
+    text = _CONTROL.sub('', raw).strip()
     return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
 
 

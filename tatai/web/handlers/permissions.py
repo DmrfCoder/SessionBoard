@@ -90,10 +90,10 @@ class PermissionHandlers:
                 'message': '远程设备默认不能修改全局权限设置，请在本机浏览器中操作',
             })
             return
-        if not is_local and 'allow_remote_settings' in payload:
+        if not is_local and ('allow_remote_settings' in payload or 'remote_cap' in payload):
             self.send_json(403, {
                 'error': 'forbidden',
-                'message': '远程设备不能修改远程全局设置开关',
+                'message': '远程设备不能修改远程权限上限或远程全局设置开关',
             })
             return
 

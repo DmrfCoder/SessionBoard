@@ -322,12 +322,20 @@ class FileSecretStore(SecretStore):
                 self._save_map(data)
 
 
+def _security_quote(value):
+    """Double-quote a token for `/usr/bin/security -i` stdin without exposing secrets in argv."""
+    text = str(value)
+    if '\n' in text or '\r' in text or '\x00' in text:
+        raise ValueError('Keychain 参数包含不允许的控制字符')
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
 class KeychainSecretStore(SecretStore):
     """macOS Keychain secret store with automatic fallback to :class:`FileSecretStore`.
 
-    Uses ``/usr/bin/security add-generic-password -U -s tatai.feishu -a <app_id> -w ...`` and
-    ``find-generic-password`` with a short timeout. Never invokes ``security`` when ``app_id`` is
-    empty or on non-Darwin platforms.
+    Writes via ``/usr/bin/security -i`` on stdin so secrets never appear in process ``argv``,
+    and reads/deletes via ``find-generic-password`` / ``delete-generic-password`` with a short
+    timeout. Never invokes ``security`` when ``app_id`` is empty or on non-Darwin platforms.
     """
 
     backend_name = 'keychain'
@@ -347,13 +355,15 @@ class KeychainSecretStore(SecretStore):
     def _use_keychain(self):
         return self._platform == 'darwin'
 
-    def _run_security(self, args):
-        return self._runner(
-            [self._security_bin] + list(args),
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-        )
+    def _run_security(self, args, *, input_text=None):
+        kwargs = {
+            'capture_output': True,
+            'text': True,
+            'timeout': self.timeout,
+        }
+        if input_text is not None:
+            kwargs['input'] = input_text
+        return self._runner([self._security_bin] + list(args), **kwargs)
 
     def get(self, app_id):
         if not app_id:
@@ -385,10 +395,17 @@ class KeychainSecretStore(SecretStore):
         with self._lock:
             if self._use_keychain():
                 try:
-                    result = self._run_security([
-                        'add-generic-password', '-U', '-s', self.service, '-a', app_id, '-w', secret,
-                    ])
-                    if result.returncode == 0:
+                    stdin_cmd = 'add-generic-password -U -s %s -a %s -w %s\n' % (
+                        _security_quote(self.service),
+                        _security_quote(app_id),
+                        _security_quote(secret),
+                    )
+                    result = self._run_security(['-i'], input_text=stdin_cmd)
+                    err_lines = [
+                        ln.strip() for ln in (result.stderr or '').splitlines()
+                        if ln.strip() and not ln.strip().startswith('security>')
+                    ]
+                    if result.returncode == 0 and not err_lines:
                         # Remove any stale fallback file copy so secret stays only in Keychain.
                         try:
                             self.fallback.delete(app_id)
@@ -396,7 +413,7 @@ class KeychainSecretStore(SecretStore):
                             pass
                         self.last_backend = 'keychain'
                         return 'keychain'
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, ValueError, subprocess.SubprocessError):
                     pass
             backend = self.fallback.set(app_id, secret)
             self.last_backend = backend

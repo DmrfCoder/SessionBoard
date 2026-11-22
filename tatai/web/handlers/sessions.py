@@ -1,10 +1,12 @@
 """HTTP handlers for the session list: projects, image uploads, read and archive marks, outbox dismissal,
 and in-web file previews."""
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import threading
 import time
@@ -32,16 +34,26 @@ def load_pinned_sessions(board):
         loaded_path = getattr(board, '_pinned_sessions_path', None)
         if marks is None or loaded_path != pinned_path:
             marks = {}
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            fd = -1
             try:
-                raw = json.loads(pinned_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict):
-                    marks = {
-                        sid: float(ts)
-                        for sid, ts in raw.items()
-                        if isinstance(sid, str) and isinstance(ts, (int, float)) and not isinstance(ts, bool)
-                    }
+                fd = os.open(str(pinned_path), flags)
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 4 * 1024 * 1024:
+                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                        fd = -1
+                        raw = json.load(handle)
+                    if isinstance(raw, dict):
+                        marks = {
+                            sid: float(ts)
+                            for sid, ts in raw.items()
+                            if isinstance(sid, str) and isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                        }
             except (OSError, ValueError):
                 marks = {}
+            finally:
+                if fd >= 0:
+                    os.close(fd)
             board.pinned_sessions = marks
             board._pinned_sessions_path = pinned_path
         return dict(marks)
@@ -63,11 +75,37 @@ def set_pinned_session(board, session_id, pinned):
         else:
             marks.pop(session_id, None)
             ts = None
-        pinned_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = pinned_path.with_name(f'.{pinned_path.name}.{os.getpid()}.{threading.get_ident()}')
-        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-            json.dump(marks, output)
+        pinned_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            existing = os.lstat(str(pinned_path))
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+                raise PermissionError('refusing unsafe pinned-sessions target')
+        except FileNotFoundError:
+            pass
+        temporary = pinned_path.with_name(f'.{pinned_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
+        descriptor = os.open(str(temporary), flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                descriptor = -1
+                json.dump(marks, output)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
         os.replace(temporary, pinned_path)
     events = getattr(board, 'events', None)
     if events is not None:

@@ -80,6 +80,11 @@ class AntigravityHandlers:
             payload = self.read_browser_json(1024)
             if not isinstance(payload, dict):
                 raise ValueError('payload')
+            perms = board_permissions(self.server)
+            allow_remote = perms.allow_remote_settings or bool(getattr(self.server, 'allow_remote_settings', False))
+            if not self.from_local_browser() and not allow_remote:
+                self.send_json(403, {'error': 'forbidden', 'message': '远程设备默认不能修改全局通道设置'})
+                return
             mode = payload.get('mode')
             if mode not in ANTIGRAVITY_TRANSPORT_MODES:
                 raise ValueError('Antigravity 通道只能是 app 或 cli')
@@ -516,6 +521,9 @@ class AntigravityHandlers:
             headless = antigravity_is_headless(self.server, session_id) if known else False
         if not known:
             self.send_json(404, {'error': '任务未被看板收录'})
+            return
+        if 'remote_allow' in payload and not self.from_local_browser():
+            self.send_json(403, {'error': 'forbidden', 'message': '仅允许在本机浏览器中修改远端免确认设置'})
             return
         try:
             prefs = antigravity_prefs(self.server).update(

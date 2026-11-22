@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import shlex
+import stat
 import time
 import uuid
 
@@ -44,8 +45,37 @@ def canonical(provider, native_id):
     return str(uuid.uuid5(NAMESPACE, 'trae:'+native_id))
 
 
+def _check_safe_db_file(path):
+    """Refuse symlinks, non-regular files, or foreign-owned SQLite DB/WAL/SHM files."""
+    uid = os.getuid()
+    for suffix in ('', '-wal', '-shm'):
+        target = Path(str(path) + suffix)
+        try:
+            info = os.lstat(str(target))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+            raise PermissionError('拒绝使用不安全的会话宿主数据库文件：%s' % target)
+
+
+def _harden_db_permissions(path):
+    """Ensure SQLite DB and WAL/SHM sidecars are owner-only (0600)."""
+    for suffix in ('', '-wal', '-shm'):
+        target = Path(str(path) + suffix)
+        try:
+            info = os.lstat(str(target))
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+            try:
+                os.chmod(str(target), 0o600)
+            except OSError:
+                pass
+
+
 def database():
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_safe_db_file(DB)
     db = sqlite3.connect(DB, timeout=3, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')
@@ -86,12 +116,16 @@ def database():
     # A native send reservation must exclude both Hook fallback and another send.
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS trae_one_native_request ON trae_requests(session_id) "
                "WHERE state IN ('waking','uncertain','delivered','started')")
-    os.chmod(DB, 0o600)
+    _harden_db_permissions(DB)
     return db
 
 
 def owner(session_id):
     # Existing Codex IDs and v1 frozen requests need no migration.
+    try:
+        _check_safe_db_file(DB)
+    except PermissionError:
+        raise
     if DB.is_file():
         with closing(sqlite3.connect(DB, timeout=3)) as db:
             db.row_factory = sqlite3.Row
@@ -106,6 +140,7 @@ def owner(session_id):
 def observed_sessions():
     """Read registered hosts and their last Hook turn without creating state."""
     path = DB
+    _check_safe_db_file(path)
     if not path.is_file():
         return []
 

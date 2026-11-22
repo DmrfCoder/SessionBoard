@@ -1,8 +1,8 @@
 # 塔台（Tatai）v1.0 全链路安全审查报告
 
-- **审查范围**：塔台 v1.0 全链路四大攻击面（本机接口鉴权与访问控制、文件预览与静态资源路径穿越、托管中继端到端加密与白名单转发、钩子注入 / XSS / 凭据脱敏与本地存储权限），并含对外部中继仓库 `/Users/jingang/cdProjects/TataiRelay`（只读）的协议与部署配置审查。
-- **审计基线**：分支 `task/M5-2-4`（基于 `d3237b5`）
-- **对抗验证套件**：[`tests/test_security_audit.py`](../../tests/test_security_audit.py)（14 项可执行红队对抗用例，全部纳入 `make test` 自动回归）
+- **审查范围**：塔台 v1.0 全链路四大攻击面（本机接口鉴权与访问控制、本机管理接口 `/api/admin/*`、文件预览与静态资源路径穿越、托管中继端到端加密与白名单转发、钩子注入 / XSS / 凭据脱敏与本地存储权限），并含对外部中继仓库 `/Users/jingang/cdProjects/TataiRelay`（只读）的协议与部署配置审查。
+- **审计基线**：初审 `task/M5-2-4`（基线 `d3237b5`）；跨边界闭环加固 `task/M5-4b`（基线 `18e6dfb`）
+- **对抗验证套件**：[`tests/test_security_audit.py`](../../tests/test_security_audit.py)（19 项可执行红队对抗与回归用例，全部纳入 `make test` 自动回归）
 
 ---
 
@@ -10,11 +10,11 @@
 
 | 威胁主体 | 核心攻击目标 | v1.0 防御机制核查 | 复核结论 |
 | --- | --- | --- | --- |
-| **本机未授权进程**（同机恶意脚本/本地网页） | 读取会话正文、偷取凭据、静默批准高危操作或新建 Turbo 会话 | `auth.enforce=True` 强制校验 `HttpOnly; SameSite=Strict` 会话 Cookie 或 0600 `X-Board-Token`；`/internal/*` 与 `/api/hook` 仅允许 `local_tool`；引导票据单次有效且 300s 过期 | **通过**（上线需确保默认开启 `auth.enforce=True`） |
-| **公网恶意页面**（DNS Rebinding / CSRF / 点击劫持） | 借用户本机浏览器发起 `POST/PUT` 修改权限、批准票据、新建会话或窃取本机设置 | `Handler.valid_host()` 严格匹配 `127.0.0.1:<port>`；`valid_write_origin()` 强制同源 `Origin`；`/auth/bootstrap` 拒绝开放重定向与 CRLF | **基本通过**（建议补齐首页 `X-Frame-Options: DENY` 与本机 CSP，见 `SEC-06`） |
-| **恶意仓库 / 不可信宿主输出** | 通过文件路径、符号链接、命名管道、恶意 HTML/SVG、Bidi/ANSI 欺骗、Markdown XSS 或飞书 `@all` 注入实施 DoS/XSS/钓鱼 | `file_preview.py` 已在本轮补齐 `%2e%2e`/`%2f`、FIFO 非阻塞拒绝、完整看板密文黑名单；`/file-raw` 强制 HTML/JS `attachment` + 沙箱 CSP + `nosniff`；前端 `DOMPurify` HTML-only + 审批/远程模块零 `innerHTML`；飞书卡片全部走 `plain_text` | **已加固通过**（另有 `folder_picker.py` 与 `cards.py` 低/中危建议，见 `SEC-05` / `SEC-08`） |
-| **不可信托管中继 / 中间人** | 窃听或篡改端到端流量、重放/乱序/反射密文帧、伪造明文 `REVOKED` 诱删设备密钥、劫持配对 | P-256 ECDH + ECDSA + HKDF-SHA256 + AES-256-GCM；双向独立密钥（`a2d`/`d2a`）；单调 `u64` 序列号防重放乱序；配对密钥单次有效且 6 位 SAS 绑定完整握手转录；T18 校验 `authenticated === true` 后才删除设备密钥 | **通过**（部署须配置生产 `client_origins`，见第 6 节检查表） |
-| **已配对远端设备越权** | 绕过连接器白名单访问飞书/中继管理接口、修改全局权限、突破 `remote_cap` 批准高危操作 | 连接器 `tatai/remote/routes.py` 精确匹配路径且本轮已补齐重复头/CRLF 防御；默认 `allow_global_settings=False` 且 `allow_remote_settings=False`；会话级权限覆盖与票据审批均受 `remote_cap` 约束 | **默认安全；存在条件提权项**（若开启 `allow_remote_settings=True`，须先合入 `SEC-01`~`SEC-03` 补丁） |
+| **本机未授权进程**（同机恶意脚本/本地网页） | 读取会话正文、偷取凭据、静默批准高危操作或新建 Turbo 会话 | `auth.enforce=True` 强制校验 `HttpOnly; SameSite=Strict` 会话 Cookie 或 0600 `X-Board-Token`；`/internal/*` 与 `/api/hook` 仅允许 `local_tool`；`/api/admin/*` 严格本机主体 + `Origin` 校验；引导票据单次有效且 300s 过期；Keychain 写入已改用 `security -i` stdin 不暴露于进程 `argv` | **通过**（上线需确保默认开启 `auth.enforce=True`） |
+| **公网恶意页面**（DNS Rebinding / CSRF / 点击劫持） | 借用户本机浏览器发起 `POST/PUT` 修改权限、批准票据、新建会话或窃取本机设置 | `Handler.valid_host()` 严格匹配 `127.0.0.1:<port>`；`valid_write_origin()` 强制同源 `Origin`；`/auth/bootstrap` 拒绝开放重定向与 CRLF；本机首页已补齐 `X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer` | **已加固通过** |
+| **恶意仓库 / 不可信宿主输出** | 通过文件路径、符号链接、命名管道、恶意 HTML/SVG、Bidi/ANSI 欺骗、Markdown XSS 或飞书 `@all` 注入实施 DoS/XSS/钓鱼 | `file_preview.py` 阻断 `%2e%2e`/`%2f`、FIFO 非阻塞拒绝、封禁全部看板密文与状态库；`folder_picker.py` 禁止访问 `$HOME` 内隐藏/敏感目录；`/file-raw` 强制 HTML/JS `attachment` + 沙箱 CSP + `nosniff`；前端 `DOMPurify` HTML-only + 审批/远程模块零 `innerHTML`；飞书卡片全量走 `plain_text` 并已剥离 Bidi/ANSI | **已加固通过** |
+| **不可信托管中继 / 中间人** | 窃听或篡改端到端流量、重放/乱序/反射密文帧、伪造明文 `REVOKED` 诱删设备密钥、劫持配对 | P-256 ECDH + ECDSA + HKDF-SHA256 + AES-256-GCM；双向独立密钥（`a2d`/`d2a`）；单调 `u64` 序列号防重放乱序；配对密钥单次有效且 6 位 SAS 绑定完整握手转录；T18 校验 `authenticated === true` 后才删除设备密钥；中继外壳 PDF 预览已取消 `<iframe>` 改用受限卡片与新标签页打开 | **通过**（部署须配置生产 `client_origins`，见第 6 节检查表） |
+| **已配对远端设备越权** | 绕过连接器白名单访问飞书/中继/管理接口、修改全局权限、突破 `remote_cap` 批准高危操作 | 连接器 `tatai/remote/routes.py` 精确匹配路径并阻断重复头/CRLF；默认 `allow_global_settings=False` 且 `allow_remote_settings=False`；`remote_cap` 与 `remote_allow` 现已强制仅限本机修改，`POST /api/antigravity-transport` 增加服务端二次门控，`/api/admin/*` 与 `/api/feishu/*` 均在鉴权层与处理器层双阻断 | **已加固通过** |
 
 ---
 
@@ -29,18 +29,25 @@
 | **FIX-03** | **高危** | `scripts/file_preview.py:29-46,208-246` | `_is_hard_denied()` 仅封禁了 `DATA_DIR/token` 与 `tunnel-ed25519*`，漏封 `connector-token`、`relay/agent-identity.pem`、`relay/devices.json`、`feishu-secret.json`、`feishu-settings.json`、`remote-settings.json`、`auth-settings.json`、`permissions.json`、`approvals.json`、`*.sqlite3*` 等看板核心密文与状态库 | **已修复**（封禁看板数据目录及 `~/Library/Application Support/Tatai` 下全部密文、数据库与 `relay/**`，仅保留 `uploads/` 与 `chat/`；补充 `.p8`/`.jks`/`.keystore`/`.npmrc`/`.pypirc`/`.git-credentials`/`id_ecdsa.*`/`id_dsa.*`） |
 | **FIX-04** | **中危** | `tatai/remote/routes.py:47-69,209-255`<br>`tatai/remote/forward.py:308-330` | `check_request()` 使用 `dict(headers)` 隐式覆盖同名重复头（存在 `content-type` 走私面），且 `_absolute_path` / `_file_ref` 与转发请求头未在路由/转发层独立阻断 CR/LF 与非可打印 ASCII（虽然线协议 `mux.py` 已有校验，但直接调用层缺少纵深防御） | **已修复**（`routes.py` 拒绝解码后含 `\r`/`\n` 的路径参数，新增 `_parse_headers()` 拒绝重复头与控制字符；`forward.py:_request_headers()` 增加重复头与可打印 ASCII 二次校验） |
 
-### 2.2 跨并行边界待合并阶段落盘的发现（只读审查，严守并行零冲突边界）
+### 2.2 跨边界安全加固项（均已在 `task/M5-4b` 闭环落地）
 
-| 编号 | 级别 | 文件与行号 | 问题与触发条件 | 建议处理时机 |
+| 编号 | 级别 | 文件与行号 | 问题与触发条件 | 修复状态 |
 | --- | --- | --- | --- | --- |
-| **SEC-01** | **高危（条件触发）** | `tatai/web/handlers/permissions.py:93-98` | 当用户显式开启 `allow_remote_settings=True`（以及连接器 `allow_global_settings=True`）后，`PUT /api/permissions` 仅禁止远端修改 `allow_remote_settings`，**未禁止远端修改 `remote_cap`**；远端设备可发送 `{"remote_cap": null}` 或 `{"remote_cap": "turbo"}` 解除自身上限实现自提权 | **发版前必合** |
-| **SEC-02** | **中危** | `tatai/web/handlers/claude.py:241-262`<br>`tatai/web/handlers/antigravity.py:488-511` | `PUT /api/sessions/<uuid>/confirmation` 处于远端白名单内（`tatai/remote/routes.py:143`），代码注释写明 `remote allow is local-only`，但处理器未检查 `self.from_local_browser()` 即接受了 `remote_allow` 字段 | **发版前必合** |
-| **SEC-03** | **中危** | `tatai/web/handlers/antigravity.py:78-100` | `POST /api/antigravity-transport` 修改全局通道模式，目前仅在连接器白名单层受 `GLOBAL_SETTINGS` 门控，本机处理器自身未做 `from_local_browser()` / `allow_remote_settings` 二次纵深拦截 | **发版前建议合入** |
-| **SEC-04** | **中危** | `tatai/integrations/feishu/settings.py:388-390` | `KeychainSecretStore.set()` 通过 `/usr/bin/security add-generic-password ... -w <secret>` 命令行参数写入飞书 `app_secret`，执行瞬间可通过 `ps` 进程参数表被同机其他进程读取 | **发版前建议合入** |
-| **SEC-05** | **中危** | `scripts/folder_picker.py:16-59` | `inside_home()` 仅检查目标目录位于 `$HOME` 下，未过滤路径组件中以 `.` 开头的隐藏目录或敏感目录（如 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/Library/Keychains`）；远端默认开启 `allow_folder_browse=True` 时可列举这些目录的子目录名或将其设为新会话工作目录 | **发版前必合** |
-| **SEC-06** | **中危** | `tatai/web/routes.py:81-82`<br>`web/src/legacy/file-preview.js:136-151` | 本机首页 HTML 仅发送 `X-Content-Type-Options: nosniff`，未设置 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与基础 `Content-Security-Policy`（在 `auth.enforce=False` 过渡期可被跨站 iframe 嵌套）；另需关注中继端通过 `URL.createObjectURL` 预览 PDF/SVG 时的 `blob:` 同源边界（见第 4 节说明） | **发版前建议合入** |
-| **SEC-07** | **中危** | `tatai/core/approvals/store.py:416-420,479-485`<br>`tatai/core/permissions.py:186-190`<br>`scripts/session_hosts.py:47-90`<br>`tatai/web/handlers/sessions.py:67-71` | `approvals.json` 持久化未用 `O_EXCL\|O_NOFOLLOW` 和 `os.fchmod(fd, 0o600)` 且加载未禁符号链接；`permissions.json` 加载未禁符号链接与权限检查；`session-hosts.sqlite3` 打开前未检符号链接且未加固 `-wal`/`-shm` 为 `0600`；`pinned-sessions.json` 缺少 `O_NOFOLLOW` 与 `fchmod` | **发版前建议合入** |
-| **SEC-08** | **低危** | `tatai/integrations/feishu/cards.py:48-55` | `clip()` 仅过滤 C0 控制字符，未剥离 Unicode Bidi 视觉欺骗字符（如 U+202E RLO）与 ANSI 转义序列参数；虽然审批票据已在 `ApprovalStore` 层清洗且所有内容位于 `plain_text`，但完成卡/问题卡的标题与摘要仍可能携带视觉欺骗字符 | **v1.0.1 或合入阶段顺手修复** |
+| **SEC-01** | **高危（条件触发）** | `tatai/web/handlers/permissions.py:93-98` | 开启 `allow_remote_settings=True` 后，`PUT /api/permissions` 未禁止远端修改 `remote_cap`，远端可发送 `{"remote_cap": null}` 解除自身上限实现自提权 | **已修复**（`task/M5-4b` 强制拒绝非本机修改 `remote_cap`，回归用例 `test_sec01_sec02_sec03_sec06_and_admin_boundaries`） |
+| **SEC-02** | **中危** | `tatai/web/handlers/claude.py:257-263`<br>`tatai/web/handlers/antigravity.py:522-528` | `PUT /api/sessions/<uuid>/confirmation` 处于远端白名单内，但处理器未校验 `self.from_local_browser()` 即接受 `remote_allow` 字段 | **已修复**（`task/M5-4b` 拒绝非本机提交 `remote_allow`，返回 `403`） |
+| **SEC-03** | **中危** | `tatai/web/handlers/antigravity.py:78-92` | `POST /api/antigravity-transport` 此前仅在连接器白名单受 `GLOBAL_SETTINGS` 门控，服务端缺少本机/开关二次纵深拦截 | **已修复**（`task/M5-4b` 补齐 `from_local_browser() or allow_remote_settings` 服务端门控） |
+| **SEC-04** | **中危** | `tatai/integrations/feishu/settings.py:325-419` | `KeychainSecretStore.set()` 通过 `/usr/bin/security ... -w <secret>` 命令行参数写入飞书密钥，短时暴露在进程 `argv` 中 | **已修复**（`task/M5-4b` 改用 `/usr/bin/security -i` 通过 `stdin` 传参并安全转义引号/反斜杠，同时检测 stderr 错误以安全回退至 0600 文件） |
+| **SEC-05** | **中危** | `scripts/folder_picker.py:16-36` | `inside_home()` 未拦截 `$HOME` 下以 `.` 开头的隐藏目录及 `Keychains`/`Cookies` 等敏感目录 | **已修复**（`task/M5-4b` 禁止访问 `$HOME` 内任意点前缀目录及 `Keychains`/`Cookies`） |
+| **SEC-06** | **中危** | `tatai/web/routes.py:84-94` | 本机首页 HTML 仅发送 `X-Content-Type-Options: nosniff`，缺少防点击劫持与 Referrer 保护头 | **已修复**（`task/M5-4b` 补齐 `X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`；中继外壳 PDF 预览已在 `M4-1` 取消 `<iframe>`） |
+| **SEC-07** | **中危** | `tatai/core/approvals/store.py:418-545`<br>`tatai/core/permissions.py:91-235`<br>`scripts/session_hosts.py:48-140`<br>`tatai/web/handlers/sessions.py:33-115` | 非中继状态文件存在读写 `O_NOFOLLOW`、`O_EXCL`、`fchmod(0600)` 或 WAL/SHM 权限缺口 | **已修复**（`task/M5-4b` 统一补齐 `O_NOFOLLOW` / 拒绝符号链接 / `fchmod(0600)` 与 `session-hosts.sqlite3` 伴生 WAL/SHM `0600`） |
+| **SEC-08** | **低危** | `tatai/integrations/feishu/cards.py:47-62` | `clip()` 仅过滤 C0 控制字符，未剥离 Unicode Bidi 视觉欺骗字符与 ANSI CSI/OSC 转义残留 | **已修复**（`task/M5-4b` 剥离全部 ANSI CSI/OSC 与 Bidi 控制字符） |
+
+### 2.3 新合入本机管理接口 `/api/admin/*` 专项安全复核（`tatai/web/handlers/admin.py`）
+
+经逐行审计 `tatai/web/handlers/admin.py` 与 `tatai/web/auth.py:297-310`，确认全部 9 条 `/api/admin/*` 管理接口均满足高安全标准，无高/中危漏洞：
+- **双层本地主体门控**：`tatai/web/auth.py:303-304` 在鉴权层无条件拒绝 `remote_device` 访问 `/api/admin*`（`403`），且 `AdminHandlers._require_local_admin()` 在每个处理器入口再次校验 `self.from_local_browser()`；
+- **全量写操作 CSRF 防护**：所有 `POST`/`PUT` 管理接口均经 `_read_required_admin_json()` 或 `_read_optional_admin_json()` 强制执行 `valid_write_origin()`；
+- **防路径/参数注入与符号链接防护**：宿主名白名单限定为 `VALID_HOSTS = frozenset(PROVIDERS)`；全部目录统计、清理与日志读取（`_dir_usage`、`_safe_unlink_regular`、`_safe_clear_directory`、`read_service_control_failures`、`count_spool_pending`）均使用 `lstat` / `O_NOFOLLOW` 绝不跟随符号链接；`/api/admin/storage/clear` 强校验 `{"confirm": "CLEAR"}` 且保留本机连接令牌，所有报错经 `_scrub_error()` 脱敏。
 
 ---
 
@@ -74,9 +81,9 @@
 
 ---
 
-## 4. 跨边界安全修复补丁清单（供调度者合并阶段落盘）
+## 4. 已落地的跨边界安全修复记录（`task/M5-4b`）
 
-以下补丁均严格对应第 2.2 节中处于只读并行边界的文件，建议按优先级合入：
+以下修复均已直接落盘至源码，并在 `tests/test_security_audit.py`（`CrossBoundaryHardeningAndAdminAuditTests`）中完成自动化回归验证：
 
 ### 4.1 `SEC-01`（高危·条件触发）：禁止远端修改 `remote_cap`
 - **文件**：`tatai/web/handlers/permissions.py:93-98`
@@ -215,12 +222,12 @@
 
 ## 6. v1.0 上线前运维与发布安全检查表
 
-- [ ] **合并跨边界安全补丁**：落盘 `SEC-01`（禁止远端改 `remote_cap`）、`SEC-02`（禁止远端改 `remote_allow`）、`SEC-03`（`antigravity-transport` 服务端二次门控）、`SEC-05`（`folder_picker` 禁止敏感目录），并补充回归单测。
-- [ ] **本机鉴权默认强制开启**：确认 v1.0 发行版默认 `auth.enforce = True`（`auth-settings.json`），菜单栏「打开看板」走 `/internal/auth/bootstrap-ticket` 一次性链接，绝不在日志或剪贴板外泄 `X-Board-Token` 与 `connector-token`。
-- [ ] **文件与目录权限核验**：确认 `~/.codex/session-board-ui` 目录为 `0700`，其下 `token`、`connector-token`、`board-state.sqlite3`、`feishu-settings.json`、`feishu-secret.json`、`permissions.json`、`approvals.json`、`remote-settings.json`、`relay/agent-identity.pem`、`relay/devices.json` 均为 `0600`。
-- [ ] **中继生产配置核验**：
-  - [ ] `TataiRelay` 配置已设置 `client_origins = ["https://<relay-domain>"]` 且 `trust_proxy_headers` 仅信任本机反代回环地址；
+- [x] **合并跨边界安全补丁**：`SEC-01` ~ `SEC-08` 已全部落盘至 `task/M5-4b` 并补齐 `tests/test_security_audit.py` 自动化回归单测。
+- [x] **代码级文件权限与防符号链接加固**：`board-state.sqlite3`、`session-hosts.sqlite3`（含 WAL/SHM）、`feishu-settings.json`、`feishu-secret.json`、`permissions.json`、`approvals.json`、`pinned-sessions.json`、`remote-settings.json`、`relay/agent-identity.pem`、`relay/devices.json` 均已实现 `0600` + `O_NOFOLLOW` / 拒绝符号链接。
+- [x] **默认最小权限检查**：新安装引导预填推荐档位 `ask`（绝不预选 `turbo`）、远程默认关闭 `remote.allow_global_settings` 与 `allow_remote_settings`、飞书群聊默认关闭未列明操作者审批、Keychain 写入经 `security -i` stdin 不暴露于进程参数。
+- [x] **发布门禁验证**：全量隔离测试（含 `TATAI_RELAY_REPO` 真中继联调）、`make build-check`、`make build-shell`、`make macos-test` 与 `tools/weekly_host_smoke.py --check-contracts` 100% 通过且 `Guard log: empty`。
+- [ ] **本机鉴权生产默认开启核验**：确认正式打包 DMG 发行版默认启用 `auth.enforce = True`，菜单栏「打开看板」走 `/internal/auth/bootstrap-ticket` 一次性链接，绝不在日志或剪贴板外泄 `X-Board-Token` 与 `connector-token`。
+- [ ] **中继生产部署配置核验**：
+  - [ ] `TataiRelay` 生产配置已设置 `client_origins = ["https://<relay-domain>"]` 且 `trust_proxy_headers` 仅信任本机反代回环地址；
   - [ ] Nginx 已启用 TLS 1.2+/1.3、HSTS、禁止目录列举、剥离 `Cookie`/`Referer`/`User-Agent`；
-  - [ ] 托管前端 Web Shell 构建产物已完成 SHA-256 哈希核对与可复现验证；
-- [ ] **默认最小权限检查**：确认新安装默认权限档位为 `ask`（不预选 `turbo`）、远程默认关闭 `remote.allow_global_settings` 与 `allow_remote_settings`、飞书群聊默认关闭未列明操作者审批。
-- [ ] **发布门禁验证**：全量运行隔离测试（含 `TATAI_RELAY_REPO` 真中继联调）、`make build-check`、`make macos-test` 与 `tools/weekly_host_smoke.py --check-contracts`，确保 100% 通过且 `Guard log: empty`。
+  - [ ] 托管前端 Web Shell 构建产物（`build/shell`）已完成 `SHA256SUMS` 哈希核对与可复现验证。
