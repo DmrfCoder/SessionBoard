@@ -5,6 +5,7 @@ Each route is one branch of the if/elif chain the do_* method had before (backen
 moved verbatim: it takes the handler as `self`, the request path and the match of its test, and
 the tables list the branch conditions in the old order, so the first matching route wins as the
 first matching branch did."""
+import json
 import os
 import re
 import time
@@ -36,6 +37,7 @@ from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
+from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate_next_path
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import PAGE, VENDOR_SCRIPTS
@@ -468,6 +470,84 @@ def put_confirmation(self, path, match):
     self.handle_confirmation_setting(match.group(1))
 
 
+def get_auth_bootstrap(self, path, match):
+    auth = getattr(self.server, 'auth', None)
+    if auth is None:
+        self.send_json(503, {'error': 'auth_unavailable', 'message': '本机鉴权服务尚未就绪'})
+        return
+    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+    next_override = None
+    if 'next' in query:
+        next_values = query['next']
+        if len(next_values) != 1:
+            self.send_bytes(
+                400,
+                bootstrap_error_html('跳转地址参数重复或无效，仅允许站内相对路径。').encode('utf-8'),
+                'text/html; charset=utf-8',
+            )
+            return
+        try:
+            next_override = validate_next_path(next_values[0])
+        except ValueError:
+            self.send_bytes(
+                400,
+                bootstrap_error_html('跳转地址无效，仅允许站内相对路径。').encode('utf-8'),
+                'text/html; charset=utf-8',
+            )
+            return
+    ticket_values = query.get('ticket') or []
+    ticket = ticket_values[0] if len(ticket_values) == 1 else ''
+    ticket_next = auth.consume_bootstrap_ticket(ticket)
+    if ticket_next is None:
+        self.send_bytes(
+            403,
+            bootstrap_error_html('一次性引导链接无效、已过期或已使用，请从菜单栏点击「打开看板」，或在本机命令行重新获取链接。').encode('utf-8'),
+            'text/html; charset=utf-8',
+        )
+        return
+    destination = next_override if next_override is not None else ticket_next
+    self.send_response(302)
+    self.send_header('Location', destination)
+    self.send_header('Set-Cookie', auth.session_cookie_header())
+    self.send_header('Cache-Control', 'no-store')
+    self.send_header('Referrer-Policy', 'no-referrer')
+    self.send_header('X-Content-Type-Options', 'nosniff')
+    self.send_header('Content-Length', '0')
+    self.end_headers()
+
+
+def post_auth_bootstrap_ticket(self, path, match):
+    if not self.valid_local_tool():
+        self.send_json(403, {'error': 'forbidden', 'message': '仅允许本机受信任工具申请一次性引导链接'})
+        return
+    auth = getattr(self.server, 'auth', None)
+    if auth is None:
+        self.send_json(503, {'error': 'auth_unavailable', 'message': '本机鉴权服务尚未就绪'})
+        return
+    try:
+        raw_length = self.headers.get('Content-Length')
+        length = int(raw_length) if raw_length is not None and raw_length != '' else 0
+        if length < 0 or length > 4096:
+            raise ValueError('length')
+        if length == 0:
+            payload = {}
+        else:
+            if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
+                raise ValueError('content type')
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+        next_path = payload.get('next', payload.get('next_path', '/'))
+        ttl = payload.get('ttl', DEFAULT_BOOTSTRAP_TTL)
+        ticket = auth.issue_bootstrap_ticket(ttl=ttl, next_path=next_path)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
+        return
+    port = getattr(self.server, 'server_port', None) or paths.PORT
+    expires_in = int(ttl) if isinstance(ttl, int) or (isinstance(ttl, float) and ttl.is_integer()) else ttl
+    self.send_json(200, {'ok': True, 'url': auth.bootstrap_url(ticket, host=paths.HOST, port=port), 'expires_in': expires_in})
+
+
 def route(handler, routes, path):
     """Run the first route whose test accepts `path`, as the old if/elif chain did; 404 when none does.
 
@@ -503,6 +583,7 @@ GET_ROUTES = [
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), get_questions),
+    (lambda path: path == '/auth/bootstrap', get_auth_bootstrap),
 ]
 
 
@@ -527,6 +608,7 @@ POST_ROUTES = [
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
+    (lambda path: path == '/internal/auth/bootstrap-ticket', post_auth_bootstrap_ticket),
 ]
 
 

@@ -195,10 +195,7 @@ class CodexHandlers:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
 
     def handle_hook(self):
-        if self.headers.get('Origin') not in {None, f'http://{paths.HOST}:{paths.PORT}'}:
-            self.send_error(403)
-            return
-        if self.headers.get('X-Board-Token') != self.server.token:
+        if not self.valid_local_tool():
             self.send_error(403)
             return
         if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
