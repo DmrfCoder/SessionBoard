@@ -337,7 +337,7 @@ while IFS="$(printf '\t')" read -r kind target; do
 done < "$work/plan.tsv"
 
 if [ "$dry_run" = "1" ]; then
-    echo "sign-app: [dry-run] 完成计划生成（mode=$mode, libs=$lib_count, execs=$exec_count, nested_bundles=$bundle_count, app=1）"
+    echo "sign-app: [dry-run] 完成计划生成（mode=${mode}, libs=${lib_count}, execs=${exec_count}, nested_bundles=${bundle_count}, app=1）"
     exit 0
 fi
 
@@ -362,4 +362,4 @@ if [ "$mode" = "release" ]; then
     fi
 fi
 
-echo "sign-app: 签名与严格校验通过（mode=$mode, libs=$lib_count, execs=$exec_count, nested_bundles=$bundle_count, target=$app_path）"
+echo "sign-app: 签名与严格校验通过（mode=${mode}, libs=${lib_count}, execs=${exec_count}, nested_bundles=${bundle_count}, target=${app_path}）"
