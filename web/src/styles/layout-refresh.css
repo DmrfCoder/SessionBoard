@@ -11,12 +11,14 @@
 .quotas .quota{display:flex;align-items:center;gap:10px;margin:0;padding:8px 12px;border:0;border-radius:0;background:none}
 .quotas .quota+.quota{border-top:1px solid #edf1f5}
 #claude-quota,#antigravity-quota{margin-top:0}
-.quota-jump{border:0;background:none;padding:0;color:#184a75;font:inherit;font-weight:700;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.quota-jump{border:0;background:none;padding:0;color:#184a75;font:inherit;font-size:12px;font-weight:700;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
 .quota-jump:hover{color:#0c3c65}
 .quotas .quota-title{display:inline-flex;align-items:center;gap:6px;flex:none;width:72px;margin:0;font-size:12px;font-weight:650;color:#5b7186}
 .quotas .quota-windows{flex:1;min-width:0;align-items:baseline;gap:4px 14px}
 .quotas .quota-window strong{font-size:15px}
 .quota-age{margin-left:auto}
+.quota-age.quota-jump{font-size:11px;font-weight:500;color:#788898;text-decoration:none}
+.quota-age.quota-jump:hover{color:#184a75;text-decoration:underline}
 .listlabel{padding:14px 18px 6px}
 .composer-area{padding-top:12px;padding-bottom:12px}
 .composer-toolbar{margin-bottom:6px}

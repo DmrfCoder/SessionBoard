@@ -1,5 +1,8 @@
 // Usage figures: the last turn of a session and the account quota windows.
 
+// Pending follow-up polls while the board samples a host's quota in the background.
+let claudeUsageRetryTimer=0,agyUsageRetryTimer=0;
+
 function durationText(ms){
   if(!Number.isFinite(ms))return '';
   const seconds=Math.max(0,ms/1000);
@@ -35,10 +38,11 @@ function resetIn(seconds,now=Date.now()/1000){
 
 function quotaLines(windows){
   return windows.map(window=>{
+    const remaining=Math.round(window.remainingPercent);
     const line=document.createElement('span');
-    line.className='quota-window';
+    line.className='quota-window'+(remaining<=15?' alert':'');
     const value=document.createElement('strong');
-    value.textContent=numberFormat.format(Math.round(window.remainingPercent))+'%';
+    value.textContent=numberFormat.format(remaining)+'%';
     line.append(quotaWindowName(window.windowDurationMins)+' ',value);
     if(Number.isFinite(window.resetsAt)){
       line.title='重置时间：'+new Date(window.resetsAt*1000).toLocaleString('zh-CN');
@@ -56,18 +60,42 @@ function quotaAge(seconds){
   return minutes<1?'刚刚':minutes<60?minutes+' 分钟前':minutes<1440?Math.round(minutes/60)+' 小时前':Math.round(minutes/1440)+' 天前'
 }
 
-async function loadClaudeUsage(){
+async function loadClaudeUsage(force=false){
   const container=$('claude-quota-windows');
+  if(!container)return;
+  const forced=force===true;
+  if(claudeUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(claudeUsageRetryTimer);claudeUsageRetryTimer=0}
+  if(forced)container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
   try{
-    const response=await fetch('/api/claude-usage-limits',{cache:'no-store'});
+    const response=await fetch('/api/claude-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
     if(!response.ok)throw Error('claude usage');
     const data=await readJson(response);
-    if(!data.windows?.length){
-      container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'打开 Claude App 后显示'}));
+    if(data.sampling&&!forced){claudeUsageRetryTimer=setTimeout(()=>loadClaudeUsage(false),3200)}
+    const extra=Array.isArray(data.extraModels)&&data.extraModels.length?'（子模型周剩余：'+data.extraModels.map(m=>m.model+' '+numberFormat.format(Math.round(m.remainingPercent))+'%').join('、')+'）':'';
+    const row=$('claude-quota');
+    if(row)row.title='Claude 账号的用量窗口，通过 claude /usage 或状态栏同步'+extra;
+    if(data.windows?.length){
+      const age=document.createElement('button');
+      age.type='button';
+      age.className='quota-age quota-jump';
+      age.title='点击立即从 claude 刷新最新配额'+extra;
+      age.textContent='更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · App 未提供重置时间');
+      age.addEventListener('click',()=>loadClaudeUsage(true));
+      container.replaceChildren(...quotaLines(data.windows),age);
       return
     }
-    const age=Object.assign(document.createElement('span'),{className:'quota-age',textContent:'更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · App 未提供重置时间')});
-    container.replaceChildren(...quotaLines(data.windows),age)
+    if(data.cliMissing){
+      container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'未安装 claude 命令行'}));
+      return
+    }
+    const hint=Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:data.sampling&&!data.authRequired?'正在读取配额…':data.authRequired?'终端运行 claude 登录后显示':'打开 Claude App 后显示'});
+    const sync=document.createElement('button');
+    sync.type='button';
+    sync.className='quota-jump';
+    sync.textContent='点此同步';
+    sync.title='点击立即从 claude 读取最新配额';
+    sync.addEventListener('click',()=>loadClaudeUsage(true));
+    container.replaceChildren(hint,sync)
   }catch(e){
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}))
   }
@@ -89,23 +117,24 @@ async function loadUsageLimits(){
 async function loadAntigravityUsage(force=false){
   const container=$('antigravity-quota-windows');
   if(!container)return;
-  if(force)container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
+  const forced=force===true;
+  if(agyUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(agyUsageRetryTimer);agyUsageRetryTimer=0}
+  if(forced)container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
   try{
-    const response=await fetch('/api/antigravity-usage-limits'+(force?'?refresh=1':''),{cache:'no-store'});
+    const response=await fetch('/api/antigravity-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
     if(!response.ok)throw Error('antigravity usage');
     const data=await readJson(response);
+    if(data.sampling&&!forced){agyUsageRetryTimer=setTimeout(()=>loadAntigravityUsage(false),3500)}
     if(data.windows?.length){
       const age=document.createElement('button');
       age.type='button';
       age.className='quota-age quota-jump';
-      age.style.textDecoration='none';
       age.title='点击立即从 agy 刷新最新配额'+(data.planTier?'（当前套餐：'+data.planTier+'）':'');
       age.textContent='更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · 未提供重置时间');
       age.addEventListener('click',()=>loadAntigravityUsage(true));
       container.replaceChildren(...quotaLines(data.windows),age);
       return
     }
-    if(data.sampling&&!force){setTimeout(()=>loadAntigravityUsage(false),3500)}
     if(data.cliMissing){
       container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'未安装 agy 命令行'}));
       return

@@ -309,12 +309,14 @@ p{margin:0}
 .quotas .quota{display:flex;align-items:center;gap:10px;margin:0;padding:8px 12px;border:0;border-radius:0;background:none}
 .quotas .quota+.quota{border-top:1px solid #edf1f5}
 #claude-quota,#antigravity-quota{margin-top:0}
-.quota-jump{border:0;background:none;padding:0;color:#184a75;font:inherit;font-weight:700;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.quota-jump{border:0;background:none;padding:0;color:#184a75;font:inherit;font-size:12px;font-weight:700;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
 .quota-jump:hover{color:#0c3c65}
 .quotas .quota-title{display:inline-flex;align-items:center;gap:6px;flex:none;width:72px;margin:0;font-size:12px;font-weight:650;color:#5b7186}
 .quotas .quota-windows{flex:1;min-width:0;align-items:baseline;gap:4px 14px}
 .quotas .quota-window strong{font-size:15px}
 .quota-age{margin-left:auto}
+.quota-age.quota-jump{font-size:11px;font-weight:500;color:#788898;text-decoration:none}
+.quota-age.quota-jump:hover{color:#184a75;text-decoration:underline}
 .listlabel{padding:14px 18px 6px}
 .composer-area{padding-top:12px;padding-bottom:12px}
 .composer-toolbar{margin-bottom:6px}
@@ -484,6 +486,7 @@ p{margin:0}
 .cli-badge{background:#e8f1fa;color:#18558a;border:1px solid #c9def3}
 .app-badge{background:#eef3f7;color:#44596d;border:1px solid #d5e0ea}
 .quota-window.alert{color:#9a5b13;font-weight:700}
+.quotas .quota-window.alert strong,.quota-window.alert strong{color:#b3453b}
 .standby-release{border:1px solid #bcd5ec;background:#f0f7fe;color:#18558a;border-radius:5px;padding:1px 7px;font-size:11px;font-weight:650;cursor:pointer}
 .standby-release:hover:not(:disabled){background:#e1effc}
 .standby-release:disabled{opacity:.55;cursor:not-allowed}
@@ -540,7 +543,7 @@ p{margin:0}
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"></span><h1>AI SessionBoard</h1><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quotas"><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，取自 Claude App 或命令行状态栏记录"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><div class="counts"><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span><span id="connection" class="connection loading">看板服务连接中…</span></div></div><div class="listlabel"><span id="list-label">最近任务</span><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">项目</button></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
+  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"></span><h1>AI SessionBoard</h1><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quotas"><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><div class="counts"><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span><span id="connection" class="connection loading">看板服务连接中…</span></div></div><div class="listlabel"><span id="list-label">最近任务</span><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">项目</button></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
   <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹ 任务</button><div class="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><div class="detail-meta"><span class="status" id="detail-status"></span><span id="detail-id"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="subtle-button" id="copy-screen" type="button" hidden>复制终端命令</button><a class="open-app" id="open-app" href="#">在 Codex 中打开 ↗</a></div></header><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div></div>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="composer-toolbar"><div class="relay-state" id="relay-state" role="status" title="当前任务的追问执行通道">本机 CLI：就绪</div><div class="followup-state" id="followup-state" role="status"></div><button class="settings-toggle" id="settings-toggle" type="button" aria-expanded="false" aria-controls="settings-panel" aria-label="调整模型和思考深度"><span class="settings-icon" aria-hidden="true">✦</span><span id="settings-summary">任务默认设置</span><span class="chevron" aria-hidden="true">⌄</span></button></div>
@@ -910,6 +913,9 @@ function idbConversationStore(){
 }
 // Usage figures: the last turn of a session and the account quota windows.
 
+// Pending follow-up polls while the board samples a host's quota in the background.
+let claudeUsageRetryTimer=0,agyUsageRetryTimer=0;
+
 function durationText(ms){
   if(!Number.isFinite(ms))return '';
   const seconds=Math.max(0,ms/1000);
@@ -945,10 +951,11 @@ function resetIn(seconds,now=Date.now()/1000){
 
 function quotaLines(windows){
   return windows.map(window=>{
+    const remaining=Math.round(window.remainingPercent);
     const line=document.createElement('span');
-    line.className='quota-window';
+    line.className='quota-window'+(remaining<=15?' alert':'');
     const value=document.createElement('strong');
-    value.textContent=numberFormat.format(Math.round(window.remainingPercent))+'%';
+    value.textContent=numberFormat.format(remaining)+'%';
     line.append(quotaWindowName(window.windowDurationMins)+' ',value);
     if(Number.isFinite(window.resetsAt)){
       line.title='重置时间：'+new Date(window.resetsAt*1000).toLocaleString('zh-CN');
@@ -966,18 +973,42 @@ function quotaAge(seconds){
   return minutes<1?'刚刚':minutes<60?minutes+' 分钟前':minutes<1440?Math.round(minutes/60)+' 小时前':Math.round(minutes/1440)+' 天前'
 }
 
-async function loadClaudeUsage(){
+async function loadClaudeUsage(force=false){
   const container=$('claude-quota-windows');
+  if(!container)return;
+  const forced=force===true;
+  if(claudeUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(claudeUsageRetryTimer);claudeUsageRetryTimer=0}
+  if(forced)container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
   try{
-    const response=await fetch('/api/claude-usage-limits',{cache:'no-store'});
+    const response=await fetch('/api/claude-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
     if(!response.ok)throw Error('claude usage');
     const data=await readJson(response);
-    if(!data.windows?.length){
-      container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'打开 Claude App 后显示'}));
+    if(data.sampling&&!forced){claudeUsageRetryTimer=setTimeout(()=>loadClaudeUsage(false),3200)}
+    const extra=Array.isArray(data.extraModels)&&data.extraModels.length?'（子模型周剩余：'+data.extraModels.map(m=>m.model+' '+numberFormat.format(Math.round(m.remainingPercent))+'%').join('、')+'）':'';
+    const row=$('claude-quota');
+    if(row)row.title='Claude 账号的用量窗口，通过 claude /usage 或状态栏同步'+extra;
+    if(data.windows?.length){
+      const age=document.createElement('button');
+      age.type='button';
+      age.className='quota-age quota-jump';
+      age.title='点击立即从 claude 刷新最新配额'+extra;
+      age.textContent='更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · App 未提供重置时间');
+      age.addEventListener('click',()=>loadClaudeUsage(true));
+      container.replaceChildren(...quotaLines(data.windows),age);
       return
     }
-    const age=Object.assign(document.createElement('span'),{className:'quota-age',textContent:'更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · App 未提供重置时间')});
-    container.replaceChildren(...quotaLines(data.windows),age)
+    if(data.cliMissing){
+      container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'未安装 claude 命令行'}));
+      return
+    }
+    const hint=Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:data.sampling&&!data.authRequired?'正在读取配额…':data.authRequired?'终端运行 claude 登录后显示':'打开 Claude App 后显示'});
+    const sync=document.createElement('button');
+    sync.type='button';
+    sync.className='quota-jump';
+    sync.textContent='点此同步';
+    sync.title='点击立即从 claude 读取最新配额';
+    sync.addEventListener('click',()=>loadClaudeUsage(true));
+    container.replaceChildren(hint,sync)
   }catch(e){
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}))
   }
@@ -999,23 +1030,24 @@ async function loadUsageLimits(){
 async function loadAntigravityUsage(force=false){
   const container=$('antigravity-quota-windows');
   if(!container)return;
-  if(force)container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
+  const forced=force===true;
+  if(agyUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(agyUsageRetryTimer);agyUsageRetryTimer=0}
+  if(forced)container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
   try{
-    const response=await fetch('/api/antigravity-usage-limits'+(force?'?refresh=1':''),{cache:'no-store'});
+    const response=await fetch('/api/antigravity-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
     if(!response.ok)throw Error('antigravity usage');
     const data=await readJson(response);
+    if(data.sampling&&!forced){agyUsageRetryTimer=setTimeout(()=>loadAntigravityUsage(false),3500)}
     if(data.windows?.length){
       const age=document.createElement('button');
       age.type='button';
       age.className='quota-age quota-jump';
-      age.style.textDecoration='none';
       age.title='点击立即从 agy 刷新最新配额'+(data.planTier?'（当前套餐：'+data.planTier+'）':'');
       age.textContent='更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · 未提供重置时间');
       age.addEventListener('click',()=>loadAntigravityUsage(true));
       container.replaceChildren(...quotaLines(data.windows),age);
       return
     }
-    if(data.sampling&&!force){setTimeout(()=>loadAntigravityUsage(false),3500)}
     if(data.cliMissing){
       container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'未安装 agy 命令行'}));
       return
