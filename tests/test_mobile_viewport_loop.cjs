@@ -1,5 +1,5 @@
 const vm=require('node:vm'),assert=require('node:assert/strict');
-const {legacy}=require('./harness/frontend.cjs');
+const {legacy,page}=require('./harness/frontend.cjs');
 const resize=legacy('prompt-size.js');
 let heightWrites=0;
 const input={value:'',clientWidth:350,scrollTop:0,scrollHeight:72,clientHeight:72,style:{}};
@@ -43,3 +43,63 @@ console.log('Mobile viewport feedback-loop checks passed');
   focused=false;scope.syncMobileViewport();assert.equal(values.size,0,'blur must restore CSS geometry');
 }
 console.log('Reading and keyboard viewport policy checks passed');
+
+// Zoom while keyboard cutout is active (e.g. WebKit auto-zoom on input focus) must never trap .shell on blur.
+{
+  let focused=false,writes=0,resizes=0;
+  const values=new Map(),classes=new Set();
+  const root={clientHeight:700,style:{
+    getPropertyValue:key=>values.get(key)||'',
+    setProperty:(key,value)=>{writes++;values.set(key,value)},
+    removeProperty:key=>{values.delete(key)}
+  }};
+  const shell={classList:{
+    add:c=>classes.add(c),
+    remove:c=>classes.delete(c),
+    toggle:(c,on)=>{if(on===undefined?!classes.has(c):on)classes.add(c);else classes.delete(c)},
+    contains:c=>classes.has(c),
+  }};
+  const viewport={height:700,scale:1,offsetTop:0};
+  const scope={Number,Math,innerHeight:700,document:{documentElement:root,
+    activeElement:{matches:()=>focused}},window:{visualViewport:viewport},
+    $:()=>shell,matchMedia:()=>({matches:true}),resizePrompt:()=>{resizes++}};
+  vm.createContext(scope);
+  vm.runInContext(legacy('viewport-state.js','viewport.js'),scope);
+
+  // 1) Keyboard opens at scale 1 with offsetTop 130 -> sets cutout variables and keyboard-open
+  focused=true;viewport.height=380;viewport.offsetTop=130;viewport.scale=1;
+  scope.syncMobileViewport();
+  assert.equal(values.get('--board-viewport-height'),'380px');
+  assert.equal(values.get('--board-viewport-top'),'130px');
+  assert.equal(classes.has('keyboard-open'),true);
+
+  // 2) WebKit auto-zooms to scale 1.23 and user dismisses keyboard (blur while zoomed)
+  viewport.scale=1.23;
+  focused=false;
+  scope.syncMobileViewport();
+  assert.equal(values.has('--board-viewport-height'),false,'blur while zoomed must clear --board-viewport-height');
+  assert.equal(values.has('--board-viewport-top'),false,'blur while zoomed must clear --board-viewport-top');
+  assert.equal(classes.has('keyboard-open'),false,'blur while zoomed must clear keyboard-open');
+  assert.ok(resizes>=2,'syncMobileViewport must remeasure prompt after clearing zoomed cutout');
+}
+console.log('Zoomed keyboard cutout cleanup checks passed');
+
+// Mobile CSS zoom-prevention checks: viewport maximum-scale=1, touch-action:manipulation, and 16px controls.
+{
+  const html=page();
+  const metaMatch=html.match(/<meta\s+name="viewport"\s+content="([^"]+)"/i);
+  assert.ok(metaMatch,'viewport meta tag must exist');
+  assert.match(metaMatch[1],/\bmaximum-scale=1\b/,'viewport meta must include maximum-scale=1');
+  const styleBlock=html.slice(html.indexOf('<style>'),html.indexOf('</style>'));
+  assert.match(styleBlock,/:root\{[^}]*touch-action\s*:\s*manipulation/,':root must set touch-action:manipulation');
+
+  const mobile16Match=styleBlock.match(/@media\(max-width:760px\)\{([^{}]*\{[^}]*font-size\s*:\s*16px[^}]*\}[^{}]*)\}/g)||[];
+  const mobile16Css=mobile16Match.join('\n');
+  for(const selector of ['.question-panel textarea','.modal textarea','.folder-new input','.composer-options select','.draft-options select']){
+    assert.ok(mobile16Css.includes(selector),`mobile 16px rule must cover ${selector}`);
+  }
+  const lastMobile16Idx=styleBlock.lastIndexOf('.folder-new input');
+  const desktopFolderNewIdx=styleBlock.indexOf('.folder-new input{');
+  assert.ok(desktopFolderNewIdx>=0&&lastMobile16Idx>desktopFolderNewIdx,'mobile 16px rule must appear after desktop .folder-new input rule');
+}
+console.log('Mobile CSS zoom-prevention checks passed');

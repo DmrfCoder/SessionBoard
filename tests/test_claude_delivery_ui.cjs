@@ -238,6 +238,40 @@ test('the Claude picker names the effort level the session actually runs at inst
   assert.doesNotMatch(unknown.controls.get('settings-summary').textContent, /默认深度/);
 });
 
+test('synthetic model placeholders never leak into model pill or inherit option, and shorthand aliases format cleanly', () => {
+  const synth = fixture('claude', {model: '<synthetic>', effort: 'max'});
+  synth.scope.renderComposer(synth.task);
+  assert.equal(synth.controls.get('settings-summary').textContent, '默认模型 · 最大');
+  assert.equal(synth.controls.get('model-select').children[0].text, '沿用当前');
+
+  const fableAlias = fixture('claude', {model: 'fable', effort: 'max'});
+  fableAlias.scope.renderComposer(fableAlias.task);
+  assert.equal(fableAlias.controls.get('settings-summary').textContent, 'Fable · 最大');
+  assert.equal(fableAlias.controls.get('model-select').children[0].text, '沿用当前 · Fable');
+
+  const fableFull = fixture('claude', {model: 'claude-fable-5-2', effort: 'max'});
+  fableFull.scope.renderComposer(fableFull.task);
+  assert.equal(fableFull.controls.get('settings-summary').textContent, 'Fable 5.2 · 最大');
+  assert.equal(fableFull.controls.get('model-select').children[0].text, '沿用当前 · Fable 5.2');
+
+  assert.equal(synth.scope.claudeModelName('<synthetic>'), '');
+  assert.equal(synth.scope.claudeModelName('opus'), 'Opus');
+  assert.equal(synth.scope.claudeModelName('claude-sonnet-4-5-20250929'), 'Sonnet 4.5');
+  assert.equal(synth.scope.antigravityModelName('<synthetic>'), '');
+  assert.equal(synth.scope.antigravityModelName('unknown'), '');
+
+  const agySynth = fixture('antigravity', {model: '<synthetic>', effort: 'max'});
+  agySynth.scope.antigravityStatus = {transport_mode: 'cli', sidecar_connected: false};
+  agySynth.scope.renderComposer(agySynth.task);
+  assert.equal(agySynth.controls.get('settings-summary').textContent, '默认模型 · 最大');
+  assert.equal(agySynth.controls.get('model-select').children[0].text, '沿用当前');
+
+  const codexSynth = fixture('codex', {model: '<synthetic>', effort: 'high'});
+  codexSynth.scope.renderComposer(codexSynth.task);
+  assert.equal(codexSynth.controls.get('settings-summary').textContent, '任务模型 · high');
+  assert.equal(codexSynth.controls.get('model-select').children[0].text, '沿用当前');
+});
+
 test('a running Claude or Codex session offers a stop button until something is typed', () => {
   for (const provider of ['claude', 'codex']) {
     const f = fixture(provider, {status: 'running'});

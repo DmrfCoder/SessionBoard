@@ -35,7 +35,7 @@ class BackfillEffortTests(unittest.TestCase):
         board.lock = threading.RLock()
         board.sessions = {
             'a': {'provider': 'claude', 'native_session_id': 'n-a'},
-            'b': {'provider': 'claude', 'native_session_id': 'n-b', 'effort': 'high'},
+            'b': {'provider': 'claude', 'native_session_id': 'n-b', 'model': 'claude-opus-5-5', 'effort': 'high'},
             'c': {'provider': 'codex', 'native_session_id': 'n-c'},
         }
         with patch.object(server.claude_sessions, 'find_transcript', return_value=Path('/x.jsonl')) as find, \
@@ -47,6 +47,65 @@ class BackfillEffortTests(unittest.TestCase):
         self.assertEqual(board.sessions['b']['effort'], 'high')
         self.assertNotIn('effort', board.sessions['c'])
         self.assertEqual(find.call_count, 1)
+
+    def test_backfill_heals_synthetic_and_missing_model_with_root_fallback_and_persists(self):
+        import threading
+        from unittest.mock import Mock, patch
+
+        board = type('Board', (), {})()
+        board.lock = threading.RLock()
+        board.save_observed_sessions = Mock()
+        board.sessions = {
+            'poisoned': {'provider': 'claude', 'native_session_id': 'root-1', 'model': '<synthetic>', 'effort': 'max'},
+            'child-synth': {'provider': 'claude', 'native_session_id': 'root-2', 'effort': 'max'},
+            'only-synth': {'provider': 'claude', 'native_session_id': 'root-3', 'model': '<synthetic>', 'effort': 'high'},
+        }
+
+        def fake_active(sid, native):
+            return 'child-2' if sid == 'child-synth' else native
+
+        def fake_find(native, hint=None):
+            return Path(f'/{native}.jsonl')
+
+        def fake_stats(path):
+            return {
+                Path('/root-1.jsonl'): {'model': 'claude-fable-5-2', 'effort': 'max'},
+                Path('/child-2.jsonl'): {},
+                Path('/root-2.jsonl'): {'model': 'claude-opus-5-5'},
+                Path('/root-3.jsonl'): {},
+            }.get(path, {})
+
+        with patch.object(server.cli_continuations, 'active_native_id', side_effect=fake_active), \
+                patch.object(server.claude_sessions, 'find_transcript', side_effect=fake_find), \
+                patch.object(server.claude_sessions, 'turn_stats', side_effect=fake_stats):
+            server.backfill_claude_effort(board, limit=10)
+
+        self.assertEqual(board.sessions['poisoned']['model'], 'claude-fable-5-2')
+        self.assertEqual(board.sessions['child-synth']['model'], 'claude-opus-5-5')
+        self.assertNotIn('model', board.sessions['only-synth'])
+        board.save_observed_sessions.assert_called_once()
+
+    def test_update_followup_ignores_synthetic_model_and_preserves_existing_real_model(self):
+        import threading
+        from unittest.mock import Mock, patch
+
+        board = type('Board', (), {})()
+        board.lock = threading.RLock()
+        board.sessions = {
+            's1': {'session_id': 's1', 'provider': 'claude', 'native_session_id': 'n1', 'model': 'claude-fable-5-2'},
+        }
+        board.followups = {'s1': {'status': 'starting', 'provider': 'claude'}}
+        board.save_observed_sessions = Mock()
+
+        with patch.object(server.cli_continuations, 'active_native_id', return_value='n1'), \
+                patch.object(server.claude_sessions, 'find_transcript', return_value=Path('/n1.jsonl')), \
+                patch.object(server.claude_sessions, 'turn_stats', return_value={'last_turn_tokens': 42}):
+            server.Board.update_followup(board, 's1', status='running', model='<synthetic>')
+            self.assertEqual(board.sessions['s1']['model'], 'claude-fable-5-2')
+            self.assertNotEqual(board.followups['s1'].get('model'), '<synthetic>')
+            server.Board.update_followup(board, 's1', status='completed', model='<synthetic>')
+            self.assertEqual(board.sessions['s1']['model'], 'claude-fable-5-2')
+            self.assertEqual(board.sessions['s1']['last_turn_tokens'], 42)
 
 
 if __name__ == '__main__':

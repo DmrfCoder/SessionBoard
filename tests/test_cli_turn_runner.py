@@ -175,6 +175,57 @@ class CliTurnRunnerTests(unittest.TestCase):
         self.assertEqual([w['remainingPercent'] for w in saved['windows']], [60, 80])
         self.assertEqual(saved['windows'][0]['resetsAt'], 1795400000)
 
+    def test_extract_text_and_model_and_runner_ignore_synthetic_model(self):
+        text, model = runner_mod._extract_text_and_model({
+            'type': 'assistant',
+            'message': {
+                'model': '<synthetic>',
+                'content': [{'type': 'text', 'text': "You've hit your 5-hour limit"}],
+            },
+        })
+        self.assertEqual(text, "You've hit your 5-hour limit")
+        self.assertIsNone(model)
+
+        _, top_model = runner_mod._extract_text_and_model({'type': 'system', 'model': '<synthetic>'})
+        self.assertIsNone(top_model)
+
+        fake_claude = self.root / 'fake_claude_synth.py'
+        fake_claude.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json\n'
+            'print(json.dumps({"type": "system", "session_id": "dddd1111-2222-4333-8444-555555555555", "model": "<synthetic>"}), flush=True)\n'
+            'print(json.dumps({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "You\'ve hit your 5-hour limit"}]}}), flush=True)\n'
+            'print(json.dumps({"type": "result", "result": "You\'ve hit your 5-hour limit"}), flush=True)\n',
+            encoding='utf-8',
+        )
+        fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+        changes = []
+        done = threading.Event()
+
+        def on_change(sid, **vals):
+            changes.append((sid, vals))
+            if vals.get('status') in {'completed', 'failed'}:
+                done.set()
+
+        with patch.object(runner_mod.claude_statusline, 'trigger_background_sample', return_value=False):
+            r = runner_mod.CliTurnRunner(
+                'claude',
+                root_session_id='root-sid-synth',
+                cwd=str(self.root),
+                command=[sys.executable, str(fake_claude)],
+                env=dict(os.environ),
+                turn_id='turn-synth',
+                data_dir=self.root,
+                on_change=on_change,
+            )
+            r.start()
+            self.assertTrue(done.wait(timeout=5.0))
+
+        self.assertIsNone(r.detected_model)
+        for _, vals in changes:
+            self.assertNotEqual(vals.get('model'), '<synthetic>')
+
 
 class AppServerBridgeTurboTests(unittest.TestCase):
     def setUp(self):

@@ -125,6 +125,32 @@ class FileTests(unittest.TestCase):
         self.write(human('问题'), first, bogus)
         self.assertEqual(cs.turn_stats(self.path)['effort'], 'medium')
 
+    def test_turn_stats_ignores_synthetic_model_after_real_model(self):
+        usage = {'input_tokens': 10, 'output_tokens': 5}
+        self.write(
+            human('第一轮'),
+            assistant([{'type': 'text', 'text': '正常回复'}], 'm1', usage, model='claude-fable-5-2'),
+            human('第二轮'),
+            assistant([{'type': 'text', 'text': "You've hit your 5-hour limit · resets 4:40am"}], 'm2', None, model='<synthetic>'),
+        )
+        stats = cs.turn_stats(self.path)
+        self.assertEqual(stats.get('model'), 'claude-fable-5-2')
+
+    def test_turn_stats_omits_model_when_transcript_only_has_synthetic(self):
+        self.write(
+            human('第一轮'),
+            assistant([{'type': 'text', 'text': "You've hit your 5-hour limit"}], 'm1', None, model='<synthetic>'),
+        )
+        stats = cs.turn_stats(self.path)
+        self.assertNotIn('model', stats)
+
+    def test_clean_model_name_rejects_placeholders_and_keeps_real_models(self):
+        for bad in (None, 123, '', '   ', '<synthetic>', ' <synthetic> ', '<unknown>', '<none>',
+                    'synthetic', 'SYNTHETIC', 'unknown', 'None', 'null', 'N/A', 'undefined'):
+            self.assertIsNone(cs.clean_model_name(bad), repr(bad))
+        self.assertEqual(cs.clean_model_name(' claude-fable-5-2 '), 'claude-fable-5-2')
+        self.assertEqual(cs.clean_model_name('fable'), 'fable')
+
     def test_find_transcript_only_matches_the_exact_session(self):
         projects = self.root / 'projects' / '-Users-x-proj'
         projects.mkdir(parents=True)

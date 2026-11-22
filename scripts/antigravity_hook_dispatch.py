@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 import cli_continuations
+from observed_sessions import clean_model_name
 import session_hosts
 
 EVENTS = frozenset({'SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop'})
@@ -117,7 +118,7 @@ def normalize(raw, *, gemini_home=None):
         'session_id': sid,
         'native_session_id': native,
         'cwd': cwd,
-        'model': _text(raw.get('modelName'), 150),
+        'model': clean_model_name(_text(raw.get('modelName'), 150)),
         'prompt': prompt,
         'raw_last_user_input': _text(raw.get('lastUserInput'), 32000),
         'tool_name': tool_name,

@@ -15,6 +15,17 @@ TEXT_FIELDS = {'title': 1000, 'cwd': 4096, 'project_name': 500, 'native_session_
 NUMBER_FIELDS = {'created_at', 'updated_at', 'last_activity_at', 'last_turn_tokens',
                  'last_turn_duration_ms', 'total_tokens', 'prompt_at'}
 BOOL_FIELDS = {'created_by_board', 'app_unread', 'status_pending', 'needs_input', 'idle_receive_capable'}
+PLACEHOLDER_MODELS = frozenset({'synthetic', 'unknown', 'none', 'null', 'n/a', 'undefined'})
+
+
+def clean_model_name(value):
+    """Return a real model identifier, or None for empty / synthetic placeholders."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or '<' in cleaned or '>' in cleaned or cleaned.lower() in PLACEHOLDER_MODELS:
+        return None
+    return cleaned[:150]
 
 
 def metadata(row, *, restoring=False):
@@ -26,7 +37,11 @@ def metadata(row, *, restoring=False):
               'observed_by_board': True}
     for key, limit in TEXT_FIELDS.items():
         value = row.get(key)
-        if isinstance(value, str):
+        if key == 'model':
+            value = clean_model_name(value)
+            if value is not None:
+                result[key] = value[:limit]
+        elif isinstance(value, str):
             result[key] = value[:limit]
     for key in NUMBER_FIELDS:
         value = row.get(key)

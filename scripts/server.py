@@ -411,6 +411,11 @@ class Board(ThreadingHTTPServer):
     def update_followup(self, session_id, **values):
         stats_provider = None
         stats_path = None
+        cleaned_model = None
+        if 'model' in values:
+            cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
+            if cleaned_model:
+                values['model'] = cleaned_model
         with self.lock:
             state = self.followups.get(session_id)
             if state is None:
@@ -418,8 +423,8 @@ class Board(ThreadingHTTPServer):
             state.update(values)
             state['updated_at'] = time.time()
             task = self.sessions.get(session_id)
-            if task and values.get('model'):
-                task['model'] = values['model']
+            if task and cleaned_model:
+                task['model'] = cleaned_model
             if task and values.get('status') == 'running':
                 task.update(observed_by_board=True, status_pending=False, status='running', updated_at=time.time(), last_activity_at=time.time(), last_event='browser_followup', prompt_at=task.get('prompt_at') or time.time())
                 if values.get('turn_id'):
@@ -461,7 +466,11 @@ class Board(ThreadingHTTPServer):
                 error=outbox_error,
             )
         if stats_path:
-            stats = claude_sessions.turn_stats(stats_path) if stats_provider == 'claude' else antigravity_sessions.turn_stats(stats_path)
+            stats = dict(claude_sessions.turn_stats(stats_path) if stats_provider == 'claude' else antigravity_sessions.turn_stats(stats_path))
+            if 'model' in stats:
+                cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
+                if cleaned_stat_model:
+                    stats['model'] = cleaned_stat_model
             if stats:
                 with self.lock:
                     task = self.sessions.get(session_id)
@@ -3217,11 +3226,16 @@ class Handler(BaseHTTPRequestHandler):
                     stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
                     changed = True
         if stats_path:
-            stats = claude_sessions.turn_stats(stats_path)
-            with self.server.lock:
-                current = self.server.sessions.get(sid)
-                if current is not None:
-                    current.update(stats)
+            stats = dict(claude_sessions.turn_stats(stats_path))
+            if 'model' in stats:
+                cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
+                if cleaned_stat_model:
+                    stats['model'] = cleaned_stat_model
+            if stats:
+                with self.server.lock:
+                    current = self.server.sessions.get(sid)
+                    if current is not None:
+                        current.update(stats)
         if changed:
             persist_observed(self.server)
 
@@ -3453,8 +3467,9 @@ class Handler(BaseHTTPRequestHandler):
                 if root_task is not None:
                     root_task['last_activity_at'] = now
                     root_task['updated_at'] = now
-                    if event.get('model'):
-                        root_task['model'] = event['model']
+                    hook_model = observed_sessions.clean_model_name(event.get('model'))
+                    if hook_model:
+                        root_task['model'] = hook_model
                     if name == 'PreToolUse' and event.get('tool_name') == 'ask_question':
                         root_task['needs_input'] = True
                     changed = True
@@ -3483,8 +3498,9 @@ class Handler(BaseHTTPRequestHandler):
                     current['launch_id'] = event['launch_id']
                 if cwd:
                     current.update(cwd=cwd, project_name=Path(cwd).name)
-                if event.get('model'):
-                    current['model'] = event['model']
+                hook_model = observed_sessions.clean_model_name(event.get('model'))
+                if hook_model:
+                    current['model'] = hook_model
                 if hook_prompt:
                     current['last_user_input'] = hook_prompt
                 if active_cli:
@@ -3565,11 +3581,16 @@ class Handler(BaseHTTPRequestHandler):
         if sidecar_promoted_req and not sidecar_settle:
             followup_outbox.sync_from_followup(sid, sidecar_promoted_req, status='running')
         if stats_path:
-            stats = antigravity_sessions.turn_stats(stats_path)
-            with self.server.lock:
-                current = self.server.sessions.get(sid)
-                if current is not None:
-                    current.update(stats)
+            stats = dict(antigravity_sessions.turn_stats(stats_path))
+            if 'model' in stats:
+                cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
+                if cleaned_stat_model:
+                    stats['model'] = cleaned_stat_model
+            if stats:
+                with self.server.lock:
+                    current = self.server.sessions.get(sid)
+                    if current is not None:
+                        current.update(stats)
         if sidecar_settle:
             if (sidecar_settle['confirmation_stage'] == 'restating'
                     and (pending_board_request(sid) or {}).get('phase') == 'restating'

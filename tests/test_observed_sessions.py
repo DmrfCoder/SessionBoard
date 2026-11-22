@@ -140,6 +140,29 @@ class ObservedSessionsTest(unittest.TestCase):
         board.save_observed_sessions()
         self.assertEqual(set(observations.read(self.path)),{SID,OTHER})
 
+    def test_metadata_and_read_strip_synthetic_model_placeholders(self):
+        for bad in ('<synthetic>', '<unknown>', 'synthetic', 'null', '   '):
+            row = dict(item(SID), provider='claude', model=bad, effort='max')
+            cleaned = observations.metadata(row)
+            self.assertNotIn('model', cleaned, bad)
+            self.assertEqual(cleaned['effort'], 'max')
+
+        valid = observations.metadata(dict(item(SID), provider='claude', model='claude-fable-5-2'))
+        self.assertEqual(valid['model'], 'claude-fable-5-2')
+
+        poisoned = {
+            'version': 1,
+            'sessions': {
+                SID: dict(item(SID), provider='claude', model='<synthetic>', effort='max'),
+                OTHER: dict(item(OTHER), provider='claude', model='claude-opus-5-5', effort='high'),
+            },
+        }
+        self.path.write_text(json.dumps(poisoned), encoding='utf-8')
+        loaded = observations.read(self.path, restoring=True)
+        self.assertNotIn('model', loaded[SID])
+        self.assertEqual(loaded[SID]['effort'], 'max')
+        self.assertEqual(loaded[OTHER]['model'], 'claude-opus-5-5')
+
 
 class ImportObservedSessionsTest(unittest.TestCase):
     def setUp(self):
