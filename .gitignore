@@ -6,6 +6,8 @@ node_modules/
 .data/
 artifacts/
 *.log
+# Relay web shell output (make build-shell)
+/build/
 
 .claude/settings.local.json
 

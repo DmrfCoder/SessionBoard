@@ -1,0 +1,254 @@
+// The relay web shell build (web/build.mjs --shell, `make build-shell`): no inline script or style, the CSP
+// it ships with, content-hashed names, a stable file list with SHA-256, identical bytes on every build; the
+// shell bundle in a fake browser (the pairing fragment is erased at once, nothing connects before the user
+// asks, an unpaired browser gets the explanation page); and the local page staying direct-only.
+// Bundling needs esbuild from node_modules (`make web-deps`); those tests are skipped without it.
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import {createRequire} from 'node:module';
+import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {rawTextElements} from '../web/tools/lib/html.mjs';
+
+const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const {buildShell, writeShell, SHELL_CSP} = await import('../web/build.mjs');
+const {assemble} = require('../web/tools/assemble.cjs');
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+
+let skip = false;
+try { require.resolve('esbuild'); } catch { skip = 'esbuild is not installed (node_modules missing); run `make web-deps` to include this check'; }
+
+let shellOnce = null;
+const shell = () => (shellOnce ??= buildShell());
+
+test('the shell has no inline script, inline style, inline handler or javascript: URL', {skip}, async () => {
+  const {files} = await shell();
+  const html = files.get('index.html').toString('utf8');
+  for (const element of rawTextElements(html)) {
+    assert.notEqual(element.kind, 'inline', `an inline <${element.tag ?? 'script/style'}> at ${element.start}`);
+  }
+  assert.doesNotMatch(html, /<style[\s>]/i);
+  assert.doesNotMatch(html, /\sstyle\s*=/i, 'style attributes');
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'inline event handlers');
+  assert.doesNotMatch(html, /javascript:/i);
+  assert.doesNotMatch(html, /api\/host-icons/, 'no static icon pointing at the board API');
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)];
+  assert.equal(scripts.length, 4, 'marked, DOMPurify, the shell bundle, the legacy scripts');
+  const integrity = (name) => `sha256-${createHash('sha256').update(files.get(name)).digest('base64')}`;
+  for (const [, attrs, body] of scripts) {
+    assert.equal(body, '', 'an empty element: the code is in the file');
+    const src = /src="\/([^"]+)"/.exec(attrs)?.[1];
+    assert.ok(files.has(src), `${src} is part of the build`);
+    assert.equal(/integrity="([^"]+)"/.exec(attrs)?.[1], integrity(src), `${src}: Subresource Integrity pins the full hash`);
+  }
+  assert.deepEqual(scripts.map(([, attrs]) => /src="\/assets\/(?:vendor\/)?([a-z]+)-/.exec(attrs)[1]), ['marked', 'purify', 'shell', 'board']);
+  const sheets = [...html.matchAll(/<link rel="stylesheet" href="\/([^"]+)" integrity="([^"]+)">/g)];
+  assert.equal(sheets.length, 1);
+  assert.ok(files.has(sheets[0][1]));
+  assert.equal(sheets[0][2], integrity(sheets[0][1]));
+  assert.equal((html.match(/<link\b/g) ?? []).length, 1, 'no other links (the static icon is gone)');
+  // Nothing the CSP would block inside the scripts either (eval-like code, string timers).
+  for (const [name, data] of files) {
+    if (!name.endsWith('.js')) continue;
+    const code = data.toString('utf8');
+    assert.doesNotMatch(code, /\beval\s*\(|new\s+Function\s*\(|\bFunction\s*\(\s*['"]/, name);
+    assert.doesNotMatch(code, /set(?:Timeout|Interval)\s*\(\s*['"`]/, name);
+  }
+});
+
+test('the legacy code writes no markup the CSP would block', () => {
+  const legacy = assemble().legacy;
+  for (const [, markup] of legacy.matchAll(/innerHTML\s*=\s*'([^']*)'/g)) {
+    assert.doesNotMatch(markup, /\s(?:on[a-z]+|style)\s*=/i, markup.slice(0, 60));
+  }
+  assert.doesNotMatch(legacy, /setAttribute\('style'|\.setAttribute\("style"|insertAdjacentHTML|document\.write/);
+  assert.doesNotMatch(legacy, /\beval\s*\(|new\s+Function\s*\(/);
+});
+
+test('the CSP is strict and matches specification 16.10', () => {
+  const directives = Object.fromEntries(SHELL_CSP.split(';').map((d) => d.trim().split(/\s+/)).map(([name, ...values]) => [name, values]));
+  assert.deepEqual(directives['default-src'], ["'none'"]);
+  assert.deepEqual(directives['script-src'], ["'self'"]);
+  assert.deepEqual(directives['style-src'], ["'self'"]);
+  assert.deepEqual(directives['img-src'], ["'self'", 'blob:', 'data:']);
+  assert.deepEqual(directives['connect-src'], ["'self'", 'wss://<relay-host>']);
+  for (const name of ['frame-ancestors', 'object-src', 'base-uri', 'form-action']) assert.deepEqual(directives[name], ["'none'"], name);
+  assert.doesNotMatch(SHELL_CSP, /unsafe-|nonce-|sha256-|https?:|\*/);
+});
+
+test('hashed names match the content; the file list and hashes are stable', {skip}, async () => {
+  const {files} = await shell();
+  for (const [name, data] of files) {
+    const hashed = /-([0-9a-f]{16})\.(?:js|css)$/.exec(name);
+    if (name.startsWith('assets/')) assert.ok(hashed, `${name} carries its hash`);
+    if (hashed) assert.equal(hashed[1], sha256(data).slice(0, 16), name);
+  }
+  assert.deepEqual([...files.keys()], [...files.keys()].sort(), 'sorted');
+  const dirs = [fs.mkdtempSync(path.join(os.tmpdir(), 'tatai-shell-')), fs.mkdtempSync(path.join(os.tmpdir(), 'tatai-shell-'))];
+  try {
+    const lists = [];
+    for (const dir of dirs) lists.push(await writeShell(dir));
+    assert.deepEqual(lists[0], lists[1]);
+    const read = (dir, name) => fs.readFileSync(path.join(dir, name));
+    for (const name of ['SHA256SUMS', 'files.json', 'csp.txt']) assert.ok(read(dirs[0], name).equals(read(dirs[1], name)), name);
+    for (const {path: name, sha256: hash, bytes} of lists[0]) {
+      const data = read(dirs[0], name);
+      assert.ok(data.equals(read(dirs[1], name)), `${name}: identical bytes`);
+      assert.deepEqual([sha256(data), data.length], [hash, bytes]);
+    }
+    const sums = read(dirs[0], 'SHA256SUMS').toString('utf8').trim().split('\n');
+    assert.deepEqual(sums, lists[0].map((f) => `${f.sha256}  ${f.path}`));
+    assert.deepEqual(JSON.parse(read(dirs[0], 'files.json')), {csp: SHELL_CSP, files: lists[0]});
+    assert.equal(read(dirs[0], 'csp.txt').toString('utf8'), SHELL_CSP + '\n');
+  } finally {
+    for (const dir of dirs) fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('the shell runs the same board code and styles as the local page', {skip}, async () => {
+  const {files} = await shell();
+  const page = assemble();
+  const pick = (re) => [...files.entries()].find(([name]) => re.test(name))[1].toString('utf8');
+  assert.equal(pick(/^assets\/board-[0-9a-f]+\.js$/), page.legacy + '\n');
+  const css = pick(/^assets\/board-[0-9a-f]+\.css$/);
+  assert.ok(css.startsWith(page.styles + '\n'), 'the page styles, then the shell\'s own');
+  assert.ok(css.includes('.tatai-overlay'));
+  assert.ok(files.get('assets/vendor/' + [...files.keys()].find((n) => n.includes('marked-')).split('/').pop())
+    .equals(fs.readFileSync(path.join(ROOT, 'assets/vendor/marked.umd.js'))));
+  for (const id of ['question-panel', 'composer-area', 'new-task-modal']) assert.match(files.get('index.html').toString('utf8'), new RegExp(`id="${id}"`));
+});
+
+test('the local page carries the direct transport only', () => {
+  const page = fs.readFileSync(path.join(ROOT, 'assets/dashboard.html'), 'utf8');
+  const bundle = rawTextElements(page).filter((e) => e.kind === 'inline')[0].content;
+  for (const marker of ['RelayClient', 'RelayConnection', '/v1/client', 'tatai-relay', 'createRelayTransport', 'pairing']) {
+    assert.equal(bundle.includes(marker), false, `the local page's bundle contains ${marker}`);
+  }
+  assert.match(bundle, /name: "direct"/);
+  assert.equal(page.includes('wss:'), false);
+});
+
+// ----- the shell bundle in a fake browser -----------------------------------------------------------------
+
+class FakeElement {
+  constructor(doc, tag) {
+    this.ownerDocument = doc;
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.listeners = {};
+    this.dataset = {};
+    this.parent = null;
+    this.textValue = '';
+    this.value = '';
+    this.hidden = false;
+    const classes = new Set();
+    this.classList = {add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c)};
+  }
+  set className(v) { for (const c of String(v).split(/\s+/).filter(Boolean)) this.classList.add(c); this.cls = v; }
+  get className() { return this.cls ?? ''; }
+  set id(v) { this.attributes.set('id', v); }
+  get id() { return this.attributes.get('id'); }
+  setAttribute(n, v) { this.attributes.set(n, String(v)); }
+  getAttribute(n) { return this.attributes.get(n) ?? null; }
+  removeAttribute(n) { this.attributes.delete(n); }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  #adopt(nodes) { for (const n of nodes) { n.parent?.children.splice(n.parent.children.indexOf(n), 1); n.parent = this; } return nodes; }
+  append(...nodes) { this.children.push(...this.#adopt(nodes)); }
+  prepend(...nodes) { this.children.unshift(...this.#adopt(nodes)); }
+  replaceChildren(...nodes) { for (const c of this.children) c.parent = null; this.children = []; this.append(...nodes); }
+  after(node) { const p = this.parent; p.#adopt([node]); p.children.splice(p.children.indexOf(this) + 1, 0, node); node.parent = p; }
+  remove() { if (this.parent) { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; } }
+  set textContent(v) { this.children = []; this.textValue = String(v); }
+  get textContent() { return this.textValue + this.children.map((c) => c.textContent).join(''); }
+  *walk() { yield this; for (const c of this.children) yield* c.walk(); }
+}
+
+class FakeText { constructor(t) { this.textContent = t; this.parent = null; } *walk() { yield this; } }
+
+function fakeBrowser(url, {indexedDB} = {}) {
+  const {pathname, hash, protocol, host} = new URL(url);
+  const doc = {
+    visibilityState: 'visible',
+    listeners: {},
+    createElement: (tag) => new FakeElement(doc, tag),
+    createTextNode: (t) => new FakeText(t),
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    getElementById: (id) => [...doc.documentElement.walk()].find((e) => e.id === id) ?? null,
+    querySelector: (selector) => (selector === '.brand .counts' ? counts : null),
+    querySelectorAll: () => [],
+  };
+  doc.documentElement = new FakeElement(doc, 'html');
+  doc.head = new FakeElement(doc, 'head');
+  doc.body = new FakeElement(doc, 'body');
+  doc.documentElement.append(doc.head, doc.body);
+  const brand = new FakeElement(doc, 'div');
+  const counts = new FakeElement(doc, 'div');
+  brand.append(counts);
+  doc.body.append(brand);
+  const replaced = [];
+  const location = {pathname, hash, protocol, host, search: '', replace() {}, reload() {}};
+  const sockets = [];
+  const context = {
+    document: doc, location, navigator: {userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 MicroMessenger/8.0', maxTouchPoints: 5},
+    history: {state: null, replaceState(state, title, next) { replaced.push(next); location.hash = ''; location.pathname = next; }},
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    indexedDB,
+    WebSocket: class { constructor(u) { sockets.push(u); } },
+    addEventListener() {}, confirm: () => false,
+    setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {}, queueMicrotask,
+    crypto: globalThis.crypto, CryptoKey: globalThis.CryptoKey, TextEncoder, TextDecoder, URL, Blob, DOMException, Event, MessageEvent,
+    AbortController, Headers,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  return {context, doc, replaced, sockets};
+}
+
+const texts = (doc) => [...doc.documentElement.walk()].map((n) => (n instanceof FakeText ? n.textContent : n.textValue)).filter(Boolean);
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+test('the shell erases the pairing fragment at once and opens nothing before the user starts pairing', {skip}, async () => {
+  const {files} = await shell();
+  const code = [...files.entries()].find(([n]) => /^assets\/shell-/.test(n))[1].toString('utf8');
+  const agent = 'B'.repeat(43).replace(/B$/, 'A'), secret = 'C'.repeat(21) + 'A';
+  const {context, doc, replaced, sockets} = fakeBrowser(`https://relay.example.cn/pair#v=1&a=${agent}&s=${secret}`);
+  vm.runInContext(code, context);
+  assert.deepEqual(replaced, ['/pair'], 'replaceState ran while the bundle loaded, before the legacy scripts');
+  assert.equal(context.Tatai.net.transport.name, 'relay');
+  assert.equal(context.Tatai.relay.mode, 'relay');
+  assert.equal(context.Tatai.net.canStream(), true);
+  await settle();
+  const shown = texts(doc);
+  assert.ok(shown.includes('配对这个浏览器'), shown.join(' | '));
+  const input = [...doc.documentElement.walk()].find((e) => e.id === 'tatai-device-name');
+  assert.equal(input.value, 'iPhone · 微信');
+  assert.ok(doc.body.classList.contains('tatai-overlay-open'));
+  assert.deepEqual(sockets, [], 'the relay link opens only when the user starts pairing (specification 14)');
+  context.Tatai.relay.connection.stop();
+});
+
+test('an unpaired browser gets the explanation instead of the board, without connecting', {skip}, async () => {
+  const {files} = await shell();
+  const code = [...files.entries()].find(([n]) => /^assets\/shell-/.test(n))[1].toString('utf8');
+  for (const url of ['https://relay.example.cn/', 'https://relay.example.cn/tasks/x']) {
+    const {context, doc, replaced, sockets} = fakeBrowser(url);
+    vm.runInContext(code, context);
+    await settle();
+    assert.deepEqual(replaced, []);
+    assert.ok(texts(doc).includes('需要先在电脑上扫码配对'), texts(doc).join(' | '));
+    assert.deepEqual([context.Tatai.relay.connection.status.state, context.Tatai.relay.connection.status.reason], ['stopped', 'unpaired']);
+    assert.equal(context.Tatai.net.canStream(), false);
+    await assert.rejects(context.Tatai.net.request('/api/sessions'), (err) => err.message === 'Failed to fetch');
+    assert.deepEqual(sockets, []);
+  }
+  const {context, doc} = fakeBrowser('https://relay.example.cn/pair');
+  vm.runInContext(code, context);
+  await settle();
+  assert.ok(texts(doc).includes('没有找到配对信息'), 'a /pair visit without a fragment explains itself');
+});

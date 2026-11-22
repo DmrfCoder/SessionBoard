@@ -2121,9 +2121,14 @@ function renderMarkdown(element,source,inlineImages=[]){
       if(cm)node.setAttribute('data-conv-id',cm[1].toLowerCase())
     }
   });
+  // Images get their address from the transport below; parking src here keeps the browser from requesting
+  // the raw address the moment the HTML is inserted (over the relay it must never be requested directly).
+  DOMPurify.addHook('afterSanitizeAttributes',node=>{
+    if(node.tagName==='IMG'&&node.hasAttribute('src')){node.setAttribute('data-tatai-src',node.getAttribute('src'));node.removeAttribute('src')}
+  });
   try{
     element.innerHTML=DOMPurify.sanitize(html,{USE_PROFILES:{html:true},ADD_ATTR:['data-file-uri','data-conv-id']})
-  }finally{DOMPurify.removeHook('beforeSanitizeAttributes')}
+  }finally{DOMPurify.removeHook('beforeSanitizeAttributes');DOMPurify.removeHook('afterSanitizeAttributes')}
   for(const link of element.querySelectorAll('a[href]')){
     if(/^https?:$/.test(link.protocol)){link.target='_blank';link.rel='noopener noreferrer'}
   }
@@ -2172,7 +2177,8 @@ function renderMarkdown(element,source,inlineImages=[]){
   }
   for(const checkbox of element.querySelectorAll('input[type="checkbox"]'))checkbox.disabled=true;
   for(const image of element.querySelectorAll('img')){
-    const source=image.getAttribute('src');
+    const source=image.hasAttribute('data-tatai-src')?image.getAttribute('data-tatai-src'):image.getAttribute('src');
+    image.removeAttribute('data-tatai-src');
     const decode=value=>{try{return decodeURIComponent(value)}catch{return value}};
     const mapped=inlineImages.find(ref=>decode(ref.source)===decode(source));
     Tatai.net.image(mapped?.url||source,url=>image.setAttribute('src',url));

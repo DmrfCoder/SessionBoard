@@ -12,6 +12,8 @@
 #   make build                          rebuild assets/dashboard.html from web/src
 #   make build-check                    fail when assets/dashboard.html differs from a fresh build
 #   make verify-split                   check the page against the pre-split page (tatai-v1)
+#   make build-shell [SHELL_OUT=dir]    the relay web shell (strict CSP, hashed files) into build/shell,
+#                                       with csp.txt, SHA256SUMS and files.json (not committed)
 #
 # Menu bar app (docs/design/macos-app.md), Swift Package Manager in macos/. Not part of make test.
 #
@@ -35,7 +37,9 @@ T =
 TEST_PYTHON = `if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo $(PYTHON3); fi`
 ISOLATE = $(TEST_PYTHON) tests/harness/isolate.py
 
-.PHONY: test test-py test-js venv web-deps build build-check verify-split macos-build macos-test
+SHELL_OUT = build/shell
+
+.PHONY: test test-py test-js venv web-deps build build-check build-shell verify-split macos-build macos-test
 
 test:
 	@$(ISOLATE) all
@@ -67,6 +71,9 @@ build-check:
 	else \
 		rm -rf "$$tmp"; echo "build-check: assets/dashboard.html is out of date; run make build and commit it" >&2; exit 1; \
 	fi
+
+build-shell:
+	@$(NODE) web/build.mjs --shell --out "$(SHELL_OUT)"
 
 verify-split:
 	@$(NODE) web/tools/verify-split.mjs

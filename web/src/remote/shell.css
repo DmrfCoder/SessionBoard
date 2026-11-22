@@ -1,0 +1,41 @@
+/* Relay web shell only (not in assets/dashboard.html): pairing page, explanation pages, relay status. */
+.tatai-overlay{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:18px;background:#eef1f5;overflow:auto}
+body.tatai-overlay-open>.shell,body.tatai-overlay-open>.modal-backdrop,body.tatai-overlay-open>.lightbox,body.tatai-overlay-open>.tatai-relay-banner{display:none}
+.tatai-card{max-width:440px}
+.tatai-card p{font-size:13px;color:#485e72}
+.tatai-card .tatai-lead{color:#202a35;font-weight:650}
+.tatai-card .tatai-hint{font-size:12px;color:#6b7c8d}
+.tatai-card .tatai-warning{font-size:12px;color:#7a4b12;background:#fff7ea;border:1px solid #f0dcb5;border-radius:8px;padding:8px 10px}
+.tatai-input{display:block;width:100%;border:1px solid #cbd8e2;border-radius:8px;padding:10px;color:#253545;background:#fff;font:inherit;font-size:16px}
+.tatai-input:focus-visible,.tatai-card button:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
+.tatai-code-label{margin-top:14px;font-size:12px;font-weight:700;color:#485e72}
+.tatai-code{margin:4px 0 6px;font-size:40px;font-weight:750;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:#184a75;text-align:center}
+.tatai-remaining{text-align:center;font-size:12px;color:#6b7c8d;font-variant-numeric:tabular-nums}
+.tatai-spinner{width:28px;height:28px;margin:18px auto;border:3px solid #d5e0ea;border-top-color:#184a75;border-radius:50%;animation:tatai-spin 1s linear infinite}
+@keyframes tatai-spin{to{transform:rotate(360deg)}}
+.tatai-others{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+.tatai-others p{margin:0}
+.tatai-relay{margin-top:10px;font-size:12px;color:#485e72}
+.tatai-relay-line{cursor:pointer;list-style:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tatai-relay-line::-webkit-details-marker{display:none}
+.tatai-relay-line:before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;vertical-align:2px}
+.tatai-relay-line:after{content:" ⌄";color:#788594}
+.tatai-relay[data-tone="ok"] .tatai-relay-line{color:#27835d}
+.tatai-relay[data-tone="busy"] .tatai-relay-line{color:#788594}
+.tatai-relay[data-tone="warn"] .tatai-relay-line{color:#9a6512}
+.tatai-relay[data-tone="error"] .tatai-relay-line{color:#b3453b}
+.tatai-relay-menu{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+.tatai-relay-agent{flex:1 0 100%;color:#6b7c8d}
+.tatai-relay-menu-title{flex:1 0 100%;margin-top:4px;font-weight:700}
+.tatai-relay-menu .tatai-forget{color:#9c413a}
+.tatai-relay-banner{position:fixed;top:0;left:0;right:0;z-index:40;padding:7px 14px;font-size:12px;line-height:1.4;text-align:center;color:#5d4210;background:#fff4dc;border-bottom:1px solid #f0dcb5}
+.tatai-relay-banner[data-tone="error"]{color:#8a2f27;background:#fde9e6;border-bottom-color:#f1c4bd}
+.tatai-relay-banner[data-tone="busy"]{color:#31536d;background:#edf5fb;border-bottom-color:#ccd8e2}
+@media (max-width:760px){
+  .tatai-overlay{place-items:start center;padding:14px}
+  .tatai-card{margin-top:4vh}
+  .tatai-code{font-size:44px}
+  .tatai-card .modal-actions{flex-direction:column-reverse}
+  .tatai-card .modal-actions button{width:100%;padding:12px}
+  .tatai-relay-banner{padding-top:calc(7px + env(safe-area-inset-top))}
+}

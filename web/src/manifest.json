@@ -1,5 +1,9 @@
 {
   "modules": "bridge.js",
+  "shell": {
+    "modules": "shell.js",
+    "styles": ["remote/shell.css"]
+  },
   "styles": [
     "base.css",
     "sidebar.css",

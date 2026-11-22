@@ -15,11 +15,23 @@ import { SecureSession } from './session.js';
 
 const encoder = new TextEncoder();
 
-async function bodyBytes(body) {
+// A Blob body is read in slices and handed to the session only while the stream's queued bytes stay
+// below the high-water mark (specification 8.3: the I/O layer applies backpressure to its data source),
+// so an 8 MiB upload never sits in memory twice.
+const BLOB_SLICE = 256 * 1024;
+const BLOB_HIGH_WATER = 1024 * 1024;
+
+const isBlob = (body) => typeof Blob !== 'undefined' && body instanceof Blob;
+
+function bodyBytes(body) {
   if (body === null || body === undefined) return null;
   if (typeof body === 'string') return encoder.encode(body);
-  if (typeof Blob !== 'undefined' && body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
   return toBytes(body);
+}
+
+function abortReason(signal) {
+  if (signal.reason !== undefined) return signal.reason;
+  return typeof DOMException === 'function' ? new DOMException('The operation was aborted.', 'AbortError') : new Error('AbortError');
 }
 
 function headerList(headers) {
@@ -34,7 +46,7 @@ function closedError(code, authenticated) {
 }
 
 class ResponseStream {
-  #controls; #chunks = []; #done = false; #error = null; #wake = null; #resolve; #reject;
+  #controls; #chunks = []; #done = false; #error = null; #aborted = false; #wake = null; #resolve; #reject;
 
   constructor(controls) {
     this.#controls = controls;
@@ -69,8 +81,27 @@ class ResponseStream {
     this.#notify();
   }
 
+  // The response body has been received in full (nothing more will arrive).
+  get complete() { return this.#done && !this.#aborted; }
+
+  // AbortSignal: before the head the response promise rejects with `reason`; afterwards reading the body
+  // does. Either way the stream is cancelled. A body that already arrived in full is not affected (fetch).
+  abort(reason) {
+    if (this.#aborted || (this.#done && !this.#error)) return;
+    this.#aborted = true;
+    this.#error = reason;
+    this.#reject(reason);
+    this.#chunks = [];
+    if (!this.#done) {
+      this.#done = true;
+      this.#controls.cancel();
+    }
+    this.#notify();
+  }
+
   async read() {
     for (;;) {
+      if (this.#aborted) throw this.#error;
       if (this.#chunks.length) {
         const chunk = this.#chunks.shift();
         this.#controls.ack(chunk.length);
@@ -134,7 +165,7 @@ export class RelayClient {
   #link; #store; #randomness; #versions; #clock;
   #chain = Promise.resolve(); #out = Promise.resolve();
   #inbox = []; #waiters = []; #opened = null; #accept = null;
-  #session = null; #streams = new Map(); #linkClosed = false; #lastLinkSend = 0; #linkPings = 0n;
+  #session = null; #streams = new Map(); #linkClosed = false; #lastLinkSend = 0; #linkPings = 0n; #progress = [];
 
   constructor({ link, store, randomness = systemRandomness, versions = SUPPORTED_VERSIONS, clock = () => Date.now() / 1000 }) {
     this.#link = link;
@@ -206,6 +237,16 @@ export class RelayClient {
     const events = await this.#session.receive(payload, this.#clock());
     await this.#flush();
     this.#dispatch(events);
+    this.#wakeProgress();
+  }
+
+  // Uploads waiting for flow-control credit re-check after every incoming record and when the link ends.
+  #wakeProgress() {
+    for (const wake of this.#progress.splice(0)) wake();
+  }
+
+  #nextProgress() {
+    return new Promise((resolve) => this.#progress.push(resolve));
   }
 
   #fatal(err) {
@@ -223,6 +264,7 @@ export class RelayClient {
     this.#opened = this.#accept = null;
     for (const stream of this.#streams.values()) stream.fail(err);
     this.#streams.clear();
+    this.#wakeProgress();
     if (!this.#linkClosed) {
       this.#linkClosed = true;
       try { this.#link.close?.(4000 + code); } catch { /* already closed */ }
@@ -359,26 +401,61 @@ export class RelayClient {
     });
   }
 
-  // fetch-like request. `body` may be a string, bytes or a Blob (at most 8 MiB). Resolves at the response head.
-  async request({ method = 'GET', path, headers = [], body = null } = {}) {
+  // fetch-like request. `body` may be a string, bytes or a Blob (at most 8 MiB); a Blob is streamed in
+  // slices under flow control. `signal` (an AbortSignal) cancels the stream (CANCEL(cancelled)) and rejects
+  // with the signal's reason. Resolves at the response head.
+  async request({ method = 'GET', path, headers = [], body = null, signal = null } = {}) {
+    if (signal?.aborted) throw abortReason(signal);
     if (this.phase !== 'session' || !this.#session?.isOpen) throw new TypeError('not connected');
-    const bytes = await bodyBytes(body);
-    const streamId = this.#session.openRequest(method, path, headerList(headers), bytes ? bytes.length : 0);
+    const blob = isBlob(body) ? body : null;
+    const bytes = blob ? null : bodyBytes(body);
+    const streamId = this.#session.openRequest(method, path, headerList(headers), blob ? blob.size : bytes ? bytes.length : 0);
     const stream = new ResponseStream({
       ack: (size) => {
         try { this.#session.ack(streamId, size); } catch { return; }
         this.#flush().catch(() => {});
       },
       cancel: () => {
-        this.#session.cancel(streamId);
+        this.#session?.cancel(streamId);
         this.#streams.delete(streamId);
         this.#flush().catch(() => {});
+        this.#wakeProgress();
       },
     });
     this.#streams.set(streamId, stream);
+    if (signal) signal.addEventListener('abort', () => stream.abort(abortReason(signal)), { once: true });
     if (bytes?.length) this.#session.sendData(streamId, bytes);
     await this.#flush();
+    if (blob?.size) this.#sendBlob(streamId, stream, blob);
     return stream.response;
+  }
+
+  async #sendBlob(streamId, stream, blob) {
+    const live = () => this.#session?.isOpen && this.#streams.get(streamId) === stream;
+    try {
+      for (let offset = 0; offset < blob.size;) {
+        while (live() && this.#session.pendingBytes(streamId) >= BLOB_HIGH_WATER) await this.#nextProgress();
+        if (!live()) break;
+        const end = Math.min(blob.size, offset + BLOB_SLICE);
+        const chunk = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+        if (!live()) break;
+        this.#session.sendData(streamId, chunk);
+        offset = end;
+        await this.#flush();
+      }
+      // The response ended before the whole body went out (e.g. an early 413): stop the request direction.
+      if (stream.complete && this.#session?.isOpen) {
+        this.#session.cancel(streamId);
+        await this.#flush();
+      }
+    } catch (err) {
+      stream.fail(err instanceof RelayProtocolError ? err : new RelayProtocolError(ErrorCode.CANCELLED, 'upload failed'));
+      this.#streams.delete(streamId);
+      if (this.#session?.isOpen) {
+        this.#session.cancel(streamId);
+        this.#flush().catch(() => {});
+      }
+    }
   }
 
   // Drive timers; call about once a second. In a session the end-to-end heartbeat keeps the link alive; before

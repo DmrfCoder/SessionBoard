@@ -216,3 +216,45 @@ test('legacy code reaches the board through the real direct transport as before'
   assert.equal(typeof FakeEventSource.made[0].onmessage, 'function');
   vm.runInContext('clearTimeout(pollTimer);clearTimeout(kickTimer)', scope);
 });
+
+// Markdown images (web/src/legacy/markdown.js): the sanitized HTML is inserted with every <img> parked
+// without its src, so the browser never requests the raw address; the transport then supplies it. With
+// the direct transport the final src is the board address as before, assigned during renderMarkdown.
+test('Markdown images get their address from the transport, never from the raw HTML', async () => {
+  const hooks = {};
+  const img = source => {
+    const attrs = new Map([['src', source]]);
+    return {tagName: 'IMG', attrs, srcAtInsert: undefined, hasAttribute: n => attrs.has(n), getAttribute: n => attrs.get(n) ?? null,
+      setAttribute: (n, v) => attrs.set(n, String(v)), removeAttribute: n => attrs.delete(n)};
+  };
+  let images = [];
+  const DOMPurify = {
+    addHook(name, fn) { (hooks[name] ??= []).push(fn); },
+    removeHook(name) { hooks[name]?.pop(); },
+    sanitize() { for (const node of images) for (const fn of hooks.afterSanitizeAttributes ?? []) fn(node); return 'html'; },
+  };
+  const element = {
+    set innerHTML(value) { for (const node of images) node.srcAtInsert = node.attrs.get('src'); },
+    querySelectorAll: selector => (selector === 'img' ? images : []),
+  };
+  const render = (net, sources, inline = []) => {
+    images = sources.map(img);
+    const scope = {Tatai: {net}, marked: {parse: () => ''}, DOMPurify, tasks: [], hostFilter: 'all'};
+    vm.createContext(scope);
+    vm.runInContext(legacy('messages.js', 'markdown.js'), scope);
+    scope.renderMarkdown(element, 'text', inline);
+    return images;
+  };
+  const direct = render(createNet(createDirectTransport({base: '/board', fetch: () => {}})),
+    ['/api/sessions/s/images/1/0', 'https://example.com/a.png', 'x.png'], [{source: 'x.png', url: '/api/sessions/s/images/1/1'}]);
+  assert.deepEqual(direct.map(n => n.srcAtInsert), [undefined, undefined, undefined], 'no src when the HTML is inserted');
+  assert.deepEqual(direct.map(n => n.attrs.get('src')), ['/board/api/sessions/s/images/1/0', 'https://example.com/a.png', '/board/api/sessions/s/images/1/1']);
+  assert.ok(direct.every(n => !n.attrs.has('data-tatai-src')), 'the parked address is removed');
+  assert.deepEqual(hooks.afterSanitizeAttributes, [], 'the hook is removed again');
+  let release;
+  const slow = render(createNet({image: path => new Promise(resolve => { release = () => resolve('blob:' + path); })}), ['/api/sessions/s/images/2/0']);
+  assert.equal(slow[0].attrs.has('src'), false, 'nothing to request until the bytes arrived');
+  release();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(slow[0].attrs.get('src'), 'blob:/api/sessions/s/images/2/0');
+});

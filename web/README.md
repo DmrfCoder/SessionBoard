@@ -1,20 +1,39 @@
 # 看板前端（web/）
 
-看板页面 `assets/dashboard.html` 由本目录的源码构建而来，构建产物提交入库，服务端（`scripts/server.py`）和安装器照旧读取这一个文件。架构决定见 `docs/execution/decisions.md` 的 D4。
+看板页面 `assets/dashboard.html` 由本目录的源码构建而来，构建产物提交入库，服务端（`scripts/server.py`）和安装器照旧读取这一个文件。同一套源码还能构建出由中继域名下发的「网页外壳」（`make build-shell`，见下文和 `docs/design/relay-web-shell.md`）。架构决定见 `docs/execution/decisions.md` 的 D4、D6。
 
 ## 目录结构
 
 ```
 web/
-  build.mjs                构建脚本：web/src → assets/dashboard.html
+  build.mjs                构建脚本：web/src → assets/dashboard.html；--shell 时 → build/shell/（中继外壳）
   src/
-    index.html             页面骨架；样式、模块、旧脚本的位置用占位符标出
-    manifest.json          拼接清单：modules（模块入口）、styles、legacy 的文件顺序
+    index.html             页面骨架；样式、模块、旧脚本的位置用占位符标出（两种产物共用）
+    manifest.json          拼接清单：modules（本机页面的模块入口）、shell（外壳的模块入口与额外样式）、styles、legacy
     styles/*.css           样式表，按页面区域分成 16 个文件，按清单顺序拼接（层叠顺序即清单顺序）
     legacy/*.js            旧脚本，按功能分成 47 个文件，按清单顺序拼成一个经典脚本，共用一个作用域
-    bridge.js              模块打包入口：建立全局桥接对象 Tatai
-    net/                   传输层（ES 模块）：接口与外观 transport.js、直连实现 direct.js
-    relay/                 中继协议核心（ES 模块，M3-1）；目前不并入页面
+    bridge.js              本机页面的模块入口：Tatai.net 用直连传输
+    shell.js               外壳的模块入口：Tatai.net 用中继传输，加配对页、说明页、状态条
+    net/                   传输层（ES 模块）
+      transport.js           接口说明与外观 createNet
+      direct.js              直连实现
+      relay.js               中继实现（请求、上传、事件流、图片的入口）
+      response.js            与 fetch 的 Response / Headers 兼容的对象
+      events.js              与 EventSource 兼容的事件流（加密流上自己解析）
+      sse.js                 text/event-stream 解析器
+      streams.js             每个会话的并发流上限（ACCEPT.max_streams）
+      images.js              图片缓存：blob: 地址、去重、上限与释放
+    remote/                外壳的设备端（ES 模块，只进外壳）
+      link.js                一条 client link：WebSocket ↔ RelayClient
+      connection.js          RelayConnection：连接、重连与退避、状态
+      records.js             配对记录：可用性检查、选哪台电脑
+      store.js               密钥存储：IndexedDB，打不开时退回内存
+      pairing.js             配对页逻辑层：片段解析、设备名、状态机、结局文案选择
+      status.js              状态条逻辑层
+      copy.js                外壳的全部中文文案
+      dom.js、pages.js、status-bar.js  上面几项的 DOM 部分
+      shell.css              外壳自己的样式（不进本机页面）
+    relay/                 中继协议核心（ES 模块，M3-1）；只进外壳
   tools/
     assemble.cjs           拼装页面（构建、核对工具、测试辅助共用；不依赖 node_modules）
     verify-split.mjs       核对工具：证明构建出的页面与拆分前等价
@@ -22,7 +41,7 @@ web/
     lib/css.mjs            CSS 分词与规则比对
 ```
 
-相关的测试与辅助：`tests/harness/frontend.cjs`（测试按文件名加载源码）、`tests/test_net.mjs`（传输层）、`tests/test_verify_split.mjs`（核对工具）、`tests/test_web_build.mjs`（产物与源码一致）。
+相关的测试与辅助：`tests/harness/frontend.cjs`（测试按文件名加载源码）、`tests/test_net.mjs`（传输层与直连实现）、`tests/test_net_relay.mjs`（中继传输、连接管理与配对结局，对端是 Python agent 核心）、`tests/test_relay_shell.mjs`（外壳各逻辑层）、`tests/test_web_shell.mjs`（外壳构建与 CSP）、`tests/test_verify_split.mjs`（核对工具）、`tests/test_web_build.mjs`（产物与源码一致）。
 
 ## 构建与核对
 
@@ -30,11 +49,25 @@ web/
 make web-deps      # npm ci：安装锁定版本的开发依赖（esbuild、acorn）到 node_modules
 make build         # 重新构建 assets/dashboard.html
 make build-check   # 重新构建到临时位置，与入库的产物逐字节比较；不一致即失败
+make build-shell   # 构建中继网页外壳到 build/shell（不入库；可用 SHELL_OUT=目录 改位置）
 make verify-split  # 用核对工具比较 assets/dashboard.html 与 tatai-v1 上拆分前的页面
 ```
 
+### 两种产物与运行模式
+
+页面用哪种传输**在构建时决定**，不在运行时猜：
+
+| 产物 | 模块入口 | 传输 | 谁下发 |
+|---|---|---|---|
+| `assets/dashboard.html`（单文件，入库） | `bridge.js` | 直连 | 本机服务、远程网关 |
+| `build/shell/`（多文件，不入库） | `shell.js` | 中继（端到端加密） | 中继域名前面的 Web 服务器 |
+
+- 本机页面的模块包里没有中继协议核心、中继传输和配对页的任何代码（`tests/test_web_shell.mjs` 检查包里不出现 `RelayClient`、`/v1/client` 等），所以本机服务下发的页面**只能**直连，任何页面标记、域名或查询参数都改变不了这一点。不并入的理由：体积（中继部分约 170 KB 未压缩，本机页面用不到）和攻击面（本机页面里不存在能把请求转到别处的代码）。
+- 外壳总是中继模式；`Tatai.relay.mode === 'relay'`、`Tatai.net.transport.name === 'relay'`。中继端点就是下发外壳的同一个源：`wss://<当前主机>/v1/client`（规范 9.1、16.2 要求外壳独占该源）。
+- 外壳的构建要求见规范 16.10：没有内联脚本和内联样式，CSP 见 `make build-shell` 输出的 `csp.txt`。`index.html` 以带内容哈希的文件名和 `integrity="sha256-…"` 引用样式表、两个第三方脚本、模块包和旧脚本（旧脚本仍是**一个**经典脚本，与本机页面内联的那段逐字节相同）；`SHA256SUMS`、`files.json` 是供公布的文件清单。构建是确定性的。详细说明、哈希公布和真机检查清单见 `docs/design/relay-web-shell.md`。
+
 - 构建只依赖源码和锁定版本的 esbuild，没有时间戳和绝对路径，同样的输入得到逐字节相同的输出。
-- 不压缩。旧脚本共用一个作用域，不能改名；不压缩的页面在浏览器开发者工具里和 diff 里都可读。产物比拆分前大 7.5%（185,925 → 199,837 字节；模块包约 2.4 KB，其余是换行、缩进和文件头注释）。
+- 不压缩。旧脚本共用一个作用域，不能改名；不压缩的页面在浏览器开发者工具里和 diff 里都可读。产物比拆分前大 7.5%（185,925 → 199,837 字节；模块包约 2.4 KB，其余是换行、缩进和文件头注释）。外壳也不压缩，便于对照源码核对公布的哈希。
 - 模块由 esbuild 打成一个 IIFE（目标 `es2020`，不新于旧脚本已用到的语法），放在一个内联 `<script>` 里，位置在第三方脚本之后、旧脚本之前。旧脚本拼成**一个**经典 `<script>`：拆成多个 `<script>` 会改变函数提升和出错时的行为。
 - `make test` 不联网、不执行 npm。`node_modules` 不存在时，需要 esbuild 或 acorn 的用例跳过并在用例名后写明原因（直接运行 `node tests/test_x.mjs` 可以看到）；`tests/test_web_build.mjs` 里不需要 esbuild 的部分仍会检查「除模块包外，产物与源码一致」。
 - 合并时 `assets/dashboard.html` 冲突，一律以重新构建为准：解决源码冲突后 `make build`。
@@ -72,6 +105,7 @@ node web/tools/verify-split.mjs --before-ref <版本> --src <源码目录>
 | 名字 | 内容 |
 |---|---|
 | `Tatai.net` | 传输层外观（`src/net/transport.js` 的 `createNet`）：`request`、`upload`、`canStream`、`events`、`image`，以及 `use(transport)` 切换实现、`transport` 读取当前实现 |
+| `Tatai.relay` | 只在外壳里有：`{mode: 'relay', connection}`，`connection` 是 `src/remote/connection.js` 的 `RelayConnection`（`status`、`subscribe()`） |
 
 ### 传输层
 
@@ -89,7 +123,37 @@ node web/tools/verify-split.mjs --before-ref <版本> --src <源码目录>
 - **图片地址是异步形态**：调用方传回调、得到 Promise，不假设调用返回时地址已经就绪。直连实现能立即给出地址，回调在 `image()` 返回前就执行，所以赋值时机和以前完全一样；中继实现可以先取字节再给 `blob:` 地址。非看板路径（例如回复里的 https 图片）原样返回。
 - **事件流沿用 `EventSource` 语义**：`onopen`/`onmessage`/`onerror`、`readyState`、`close()`。断开时触发 `onerror`；`readyState` 为 0（CONNECTING）表示实现正在自己重连，连上后再次触发 `onopen`；为 2（CLOSED）表示放弃，需要重新调用 `events()`。
 - **基路径**：远程网关在子路径下提供页面时，会在 `<head>` 里插入 `<meta name="board-base-path">`。直连实现读它，给看板路径（`/api/`、`/assets/`、`/tasks/`、`/?…`）加前缀，规则与旧代码的 `boardPath()` 相同（`tests/test_net.mjs` 保证两者一致）。页面内导航（任务链接、`history` 地址）仍用旧代码的 `boardPath()`，它们不是对后端的访问。
-- 第二种实现（中继的端到端加密传输，M3-4）实现同样的方法，再用 `Tatai.net.use(...)` 切换。
+- 第二种实现是中继传输（`src/net/relay.js`，M3-4a），由外壳入口 `shell.js` 在旧脚本运行之前装好，见下一节。
+
+### 中继传输
+
+`createRelayTransport({connection})` 实现与直连相同的五个方法，全部走 `RelayConnection` 维护的端到端加密会话（`src/remote/connection.js`；协议见 `docs/design/relay-protocol.md`）。
+
+**旧代码实际用到的成员**（逐个查过 `src/legacy/` 的全部调用点）与对应测试：
+
+| 对象 | 旧代码用到的 | 另外实现的 | 测试 |
+|---|---|---|---|
+| `request()` 的参数 | `method`、`headers`（普通对象）、`body`（字符串）、`cache`、`signal` | `headers` 也可以是 `Headers`/`Map`/数组；`body` 也可以是 `Blob`/字节 | `test_net_relay.mjs`「requests carry only the whitelisted headers…」 |
+| `Response` | `ok`、`status`、`text()`、`json()` | `statusText`、`headers.get()/has()/forEach()/entries()`（不分大小写）、`blob()`、`arrayBuffer()`、`body`（ReadableStream）、`bodyUsed`、`url`、`redirected`、`type` | 「Response members the page uses, and the usual rest」 |
+| 取消 | `AbortController.abort()`（`fetchBoardJson` 的时限、`sync.js` 的取消） | 响应头之前、读响应体期间、调用前已取消三种情况；拒绝原因沿用 `signal.reason` | 「AbortSignal: before the head…」 |
+| `EventSource` | `onmessage`（`e.data`）、`onerror`、`readyState`（判断 `=== 2`）、`close()` | `onopen`、`addEventListener()`（具名事件）、`url`、`withCredentials`、`CONNECTING/OPEN/CLOSED` 常量、`lastEventId` | 「event stream: EventSource members…」「rekey…」「computer offline…」「revocation…」 |
+
+要点：
+
+- **请求头只发白名单**（`accept`、`content-type`、`last-event-id`，规范 8.1）。其他头（`Cookie`、`Authorization`、`X-Board-Token` 等）静默丢弃；`cache`、`credentials` 在加密通道里没有意义，忽略。字符串请求体没有 `content-type` 时补 `text/plain;charset=UTF-8`，`Blob` 补它自己的类型，与 `fetch` 一致。
+- **响应在响应头到达时返回**，响应体随即在后台读完：页面经常对失败的请求不读响应体，不读也必须释放流和流量控制额度，否则 32 个并发流很快耗尽。并发流超过电脑宣布的 `max_streams` 时排队等待（`src/net/streams.js`）。
+- **网络错误与 `fetch` 一致**：拒绝为 `TypeError('Failed to fetch')`（`cause` 里是原因）。连接正在建立时请求最多等 15 秒；最近一次失败是「电脑不在线」「中继不可达」「连接太多」「额度用完」「版本过旧」之一时立即失败，不让页面空等；设备被撤销、密钥丢失、未配对时永远立即失败。
+- **上传**：`Blob` 以 256 KiB 一片读出，只在该流待发字节低于 1 MiB 时继续读（协议核心 `client.js`，规范 8.3），8 MiB 的文件不会在内存里整份出现两次。
+- **事件流**：`GET` 加 `accept: text/event-stream`，在加密流上用 `src/net/sse.js` 解析（CRLF/CR/LF、注释、`id`、`retry`、具名事件，按 HTML 标准）。流结束（本机服务每 300 秒结束一次）、出错或会话重建（换钥、网络切换、电脑重连）时触发 `error`、`readyState` 回到 0，等 `retry` 指定的时间后在新会话上自动重开，并带上 `last-event-id`；响应不是 200 的 `text/event-stream`，或连接已终止（被撤销、密钥丢失、未配对）时 `readyState` 变 2 并触发一次 `error`，与浏览器的 `EventSource` 相同。
+- **图片**（`src/net/images.js`）：`/api/` 下的图片经加密通道取字节，生成 `blob:` 地址；同一路径只取一次，已取到的地址同步返回（重新渲染列表不闪烁）。`data:`、`blob:` 原样返回；其他地址（回复 Markdown 里的 `https://` 图片、相对路径）**不发请求**，与取图失败一样给一张空图片，`<img>` 照常触发 `error`（宿主图标据此回退到内置 SVG，与直连时 404 的表现一致）。文档里仍显示的地址不释放；不再显示的在缓存超过上限（160 张或 48 MiB）时按最近最少使用释放，或在 2 分钟没有被引用后释放；节点移除会触发检查，离开页面（`pagehide`）时全部 `revokeObjectURL`。
+- 传输层接口本身没有改动：图片的释放由中继实现自己观察文档完成，旧代码不需要调用任何释放方法。
+
+### 外壳的设备端（`src/remote/`、`src/shell.js`）
+
+- **运行流程**：`shell.js` 先同步装好 `Tatai.net`（中继传输）。地址是 `/pair` 时读出片段并立刻 `history.replaceState` 抹掉，进入配对页；否则读 IndexedDB 里的配对记录，选出要显示的电脑（`localStorage` 记住上次的选择，否则取最近配对的）连接，并在侧栏和顶部显示状态。没有配对记录时显示「需要先在电脑上扫码配对」说明页；设备被撤销或密钥丢失时删掉本地记录并引导重新扫码。
+- **配对页**：逻辑在 `pairing.js`（片段解析按规范 5.1、默认设备名「机型 · 浏览器」、状态机 `ready → connecting → confirm → success/failed`、每种结局的中文提示和「同一二维码是否还值得重试」），DOM 在 `pages.js`。用户点「开始配对」后才打开中继连接（规范 14 节：中继对未就绪连接只等 30 秒）。等待确认时显示 6 位校验码和剩余时间，并约每秒驱动一次 `tick()` 发信封层保活。成功后申请持久化存储（规范 17.1），浏览器拒绝时提示「添加到主屏幕」；随后原地进入看板，不刷新页面。
+- **多台电脑**：每台电脑一条记录（各自的设备密钥）。状态条的下拉里可以切换电脑、在本机移除某台电脑的配对（电脑上的设备记录要在电脑上移除）。
+- **文案**：外壳的全部中文文案在 `copy.js`，逻辑层只引用它，便于统一修改和测试。
 
 ## 新增一个模块
 
@@ -104,7 +168,8 @@ node web/tools/verify-split.mjs --before-ref <版本> --src <源码目录>
 - 有副作用的顶层语句（事件绑定、启动调用）放在 `*-bindings.js` 或 `boot.js`，不要和函数定义混在同一个文件里：测试要能只加载函数定义。新的顶层 `let`/`const` 放在用到它的功能的状态文件（`state.js` 或对应文件开头）里，注意它们执行的先后就是清单顺序。
 - 新文件：加进 `src/manifest.json` 的 `legacy` 列表，位置决定它的顶层语句在页面里的执行先后。
 - 不要用旧代码里已有的顶层名字声明新东西（共用一个作用域，`let`/`const` 重名是语法错误，函数重名会互相覆盖）。脚本里不能出现 `</script`、`<script`、`<!--`（构建会拒绝）。
-- 新的后端访问一律经过 `Tatai.net`，不要直接调用 `window.fetch`、`EventSource`，也不要直接把看板地址赋给 `src`/`href`。
+- 新的后端访问一律经过 `Tatai.net`，不要直接调用 `window.fetch`、`EventSource`，也不要直接把看板地址赋给 `src`/`href`；把含图片的 HTML 插入页面时，先去掉 `src` 再由 `Tatai.net.image()` 赋值（参考 `markdown.js`），否则浏览器会在插入的瞬间直接请求原地址。
+- 外壳有严格的 CSP：不要写内联事件属性（`onclick=`）、`style` 属性字符串（`setAttribute('style',…)`、`innerHTML` 里的 `style=`）、`eval`/`new Function`/字符串形式的 `setTimeout`。通过 CSSOM 设置样式（`el.style.height=…`、`style.setProperty()`）不受影响。`tests/test_web_shell.mjs` 会检查。
 - 现有代码是紧凑写法：每条语句一行、块按层缩进，语句内部不加空格。这是为了让拆分与原页面能机械比对，也因为一些测试直接匹配源码文本（例如 `indexedDB.open('session-board-conversations',5)`，`sync.js` 里有两处为此特意留在同一行）。新写的代码可以用正常的格式，改已有代码时注意别破坏这些被测试匹配的片段。
 - 改完 `make build`，把产物和源码一起提交；`make build-check` 是交付门槛之一。
 
