@@ -102,10 +102,22 @@ def wait_for(ticket, token, parent, mode=None, native_id=None, payload=None):
     return None
 
 
+def _spool_observation(payload):
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(1, str(ROOT))
+        from tatai.core.hook_spool import try_spool_event
+        return try_spool_event(DATA_DIR, '/internal/claude-hooks', payload)
+    except Exception:
+        return None
+
+
 def main():
     parent = os.getppid()
     rewake = '--rewake' in sys.argv[1:]
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    payload = None
+    posted = False
     try:
         if len(raw) > MAX_INPUT:
             raise ValueError('Hook input too large')
@@ -124,9 +136,12 @@ def main():
             payload['board_async_rewake'] = True
         from service_control import ensure_server
         if not ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
+            if not rewake:
+                _spool_observation(payload)
             return 0
         token = (DATA_DIR / 'token').read_text().strip()
         value = post('/internal/claude-hooks', payload, token)
+        posted = True
         output = value.get('output') if isinstance(value.get('output'), dict) else None
         wait = value.get('wait')
         if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
@@ -145,6 +160,13 @@ def main():
             sys.stdout.write(json.dumps(output, ensure_ascii=False))
             sys.stdout.flush()
     except Exception as exc:
+        if (
+            not rewake
+            and not posted
+            and isinstance(payload, dict)
+            and not str(exc).endswith(('HTTP 400', 'HTTP 403'))
+        ):
+            _spool_observation(payload)
         if not rewake:
             print(f'SessionBoard observation unavailable: {type(exc).__name__}', file=sys.stderr)
     return 0

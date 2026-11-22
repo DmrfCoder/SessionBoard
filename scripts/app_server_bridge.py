@@ -156,6 +156,9 @@ def _normalize_codex_file_changes(raw_changes):
 
 
 class AppServerBridge:
+    DEFAULT_QUESTION_TIMEOUT = 3600.0
+    INTERRUPT_COMPLETE_GRACE = 5.0
+
     def __init__(
         self,
         task_id,
@@ -208,6 +211,7 @@ class AppServerBridge:
         self.question_reply = queue.Queue(maxsize=1)
         self._question_lock = threading.Lock()
         self._pending_question = None
+        self._expired_question_ids = set()
         self.process = None
         self.buffer = b""
         self.next_id = 0
@@ -266,13 +270,33 @@ class AppServerBridge:
 
     def pending_questions(self):
         with self._question_lock:
-            return [dict(self._pending_question)] if self._pending_question else []
+            group = self._pending_question
+            if group is None:
+                return []
+            exp = group.get("expires_at")
+            if isinstance(exp, (int, float)) and time.time() >= exp:
+                self._expired_question_ids.add(group["id"])
+                self._pending_question = None
+                return []
+            return [dict(group)]
+
+    def was_question_expired(self, question_id):
+        if question_id is None:
+            return False
+        with self._question_lock:
+            return str(question_id) in self._expired_question_ids
 
     def answer_question(self, payload):
         if not isinstance(payload, dict) or not isinstance(payload.get("answers"), dict):
             raise ValueError("答案格式不正确")
         with self._question_lock:
             group = self._pending_question
+            if group is not None:
+                exp = group.get("expires_at")
+                if isinstance(exp, (int, float)) and time.time() >= exp:
+                    self._expired_question_ids.add(group["id"])
+                    self._pending_question = None
+                    group = None
             if group is None or payload.get("question_id") != group["id"]:
                 raise BridgeError("此问题已回答或已过期，请刷新看板")
             expected_ids = {q["id"] for q in group["questions"]}
@@ -281,9 +305,24 @@ class AppServerBridge:
                 raise ValueError("请回答本组所有问题")
             cleaned = {}
             for qid, val in answers.items():
-                if not isinstance(val, str) or not val.strip() or len(val) > 4000:
+                if isinstance(val, dict):
+                    val = next(
+                        (
+                            val[k]
+                            for k in ("other", "custom", "text", "value")
+                            if isinstance(val.get(k), str) and val[k].strip()
+                        ),
+                        None,
+                    )
+                if isinstance(val, list):
+                    items = [item.strip() for item in val if isinstance(item, str) and item.strip()]
+                    if not items or sum(len(item) for item in items) > 4000:
+                        raise ValueError("答案不能为空，且每项最多 4000 字")
+                    cleaned[qid] = items
+                elif isinstance(val, str) and val.strip() and len(val) <= 4000:
+                    cleaned[qid] = [val.strip()]
+                else:
                     raise ValueError("答案不能为空，且每项最多 4000 字")
-                cleaned[qid] = val.strip()
         try:
             self.question_reply.put_nowait(cleaned)
         except queue.Full as exc:
@@ -353,12 +392,19 @@ class AppServerBridge:
         for item in raw_questions:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
-            options = [
-                {"label": opt.get("label", ""), "description": opt.get("description", "")}
-                for opt in (item.get("options") or [])
-                if isinstance(opt, dict) and isinstance(opt.get("label"), str) and opt["label"].strip()
-            ]
+            options = []
+            for opt in (item.get("options") or []):
+                if isinstance(opt, dict) and isinstance(opt.get("label"), str) and opt["label"].strip():
+                    entry = {"label": opt.get("label", ""), "description": opt.get("description", "")}
+                    if opt.get("isOther") is True or opt.get("is_other") is True:
+                        entry["isOther"] = True
+                    options.append(entry)
             multi = bool(item.get("isMultiSelect") or item.get("multiSelect"))
+            is_other = bool(
+                item.get("isOther")
+                or item.get("is_other")
+                or any(opt.get("isOther") for opt in options)
+            )
             qtext = item.get("question") or item.get("header") or "请选择"
             if multi and "多选" not in qtext:
                 qtext += "（可多选）"
@@ -368,36 +414,64 @@ class AppServerBridge:
                 "options": options,
                 "secret": bool(item.get("isSecret")),
                 "multi": multi,
+                "isOther": is_other,
             })
         if not questions:
             self.send({"id": message["id"], "result": {"answers": {}}})
             return
+        raw_auto_ms = params.get("autoResolutionMs")
+        auto_resolution_ms = None
+        wait_seconds = float(self.DEFAULT_QUESTION_TIMEOUT)
+        if (
+            isinstance(raw_auto_ms, (int, float))
+            and not isinstance(raw_auto_ms, bool)
+            and raw_auto_ms > 0
+        ):
+            auto_resolution_ms = int(raw_auto_ms)
+            wait_seconds = min(wait_seconds, float(raw_auto_ms) / 1000.0)
+        expires_at = time.time() + wait_seconds
         group = {
             "kind": "blocking",
             "id": str(message["id"]),
             "request_id": message["id"],
             "turn_id": params.get("turnId") or self.active_turn_id or str(message["id"]),
             "questions": questions,
+            "expires_at": expires_at,
         }
+        if auto_resolution_ms is not None:
+            group["auto_resolution_ms"] = auto_resolution_ms
         with self._question_lock:
             self._pending_question = group
         self.changed(status="running", awaiting_question=True)
         answers = None
-        deadline = time.monotonic() + 3600
+        deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline and not self.interrupt_requested.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                answers = self.question_reply.get(timeout=0.5)
+                answers = self.question_reply.get(timeout=min(0.5, remaining))
                 break
             except queue.Empty:
-                if self.process.poll() is not None:
+                if self.process is not None and self.process.poll() is not None:
                     break
+        timed_out = answers is None and time.monotonic() >= deadline
         with self._question_lock:
+            if timed_out:
+                self._expired_question_ids.add(str(message["id"]))
             self._pending_question = None
         self.changed(status="running", awaiting_question=False)
         if answers is None:
-            self.send({"id": message["id"], "error": {"code": -32800, "message": "问题等待已取消或超时"}})
+            if self.process is None or self.process.poll() is None:
+                try:
+                    self.send({"id": message["id"], "error": {"code": -32800, "message": "问题等待已取消或超时"}})
+                except BridgeError:
+                    pass
             return
-        formatted = {qid: {"answers": [val]} for qid, val in answers.items()}
+        formatted = {
+            qid: {"answers": val if isinstance(val, list) else [val]}
+            for qid, val in answers.items()
+        }
         self.send({"id": message["id"], "result": {"answers": formatted}})
 
     # -- approvals ---------------------------------------------------------
@@ -831,6 +905,7 @@ class AppServerBridge:
                 self.active_turn_id = (started.get("turn") or {}).get("id")
                 if not self.completed:
                     self.changed(status="running", error=None, turn_id=self.active_turn_id, child_task_id=self.task_id)
+                interrupt_sent_at = None
                 while not self.completed:
                     if self.interrupt_requested.is_set():
                         self.interrupt_requested.clear()
@@ -842,6 +917,7 @@ class AppServerBridge:
                                     {"threadId": self.task_id, "turnId": self.active_turn_id},
                                     timeout=5,
                                 )
+                                interrupt_sent_at = time.monotonic()
                             except BridgeError:
                                 break
                         else:
@@ -850,6 +926,11 @@ class AppServerBridge:
                         message = self.receive(timeout=0.25)
                     except BridgeError as exc:
                         if "响应超时" in str(exc):
+                            if (
+                                interrupt_sent_at is not None
+                                and (time.monotonic() - interrupt_sent_at) >= self.INTERRUPT_COMPLETE_GRACE
+                            ):
+                                break
                             continue
                         raise
                     self.handle_message(message)

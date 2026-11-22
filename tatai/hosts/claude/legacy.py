@@ -22,14 +22,6 @@ from tatai import paths
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.claude.state import claude_prefs, claude_waits
 
-CLAUDE_UNSUPPORTED = {
-    'followup': 'Claude 会话暂不支持从看板追问，请在 Claude App 中继续',
-    'interrupt': '请在 Claude App 中点"停止"终止当前任务',
-    'questions': '请在 Claude App 中回答提问',
-    'approval': '请在 Claude App 中处理审批',
-    'upload': 'Claude 会话暂不支持从看板上传图片',
-}
-
 
 def claude_app_wakes(board):
     wakes = getattr(board, 'claude_app_wakes', None)

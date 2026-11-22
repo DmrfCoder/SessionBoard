@@ -420,7 +420,7 @@ def turn_stats(path):
         if record.get('type') != 'assistant' or record.get('isSidechain'):
             continue
         message = record.get('message') or {}
-        cleaned_model = clean_model_name(message.get('model'))
+        cleaned_model = clean_model_name(message.get('model')) or clean_model_name(record.get('model'))
         if cleaned_model:
             model = cleaned_model
         if record.get('effort') in EFFORTS:

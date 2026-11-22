@@ -95,12 +95,24 @@ def wait_for(ticket, token, parent, payload=None):
     return None
 
 
+def _spool_observation(payload):
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(1, str(ROOT))
+        from tatai.core.hook_spool import try_spool_event
+        return try_spool_event(DATA_DIR, '/internal/antigravity-hooks', payload)
+    except Exception:
+        return None
+
+
 def main():
     parent = os.getppid()
     explicit = arg_event(sys.argv[1:])
     event_name = explicit
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     output = None
+    payload = None
+    posted = False
     try:
         if len(raw) > MAX_INPUT:
             raise ValueError('Hook input too large')
@@ -122,11 +134,20 @@ def main():
         if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
             token = (DATA_DIR / 'token').read_text().strip()
             value = post('/internal/antigravity-hooks', payload, token)
+            posted = True
             output = value.get('output') if isinstance(value.get('output'), dict) else None
             wait = value.get('wait')
             if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
                 output = wait_for(wait['ticket'], token, parent, payload=payload)
+        else:
+            _spool_observation(payload)
     except Exception as exc:
+        if (
+            not posted
+            and isinstance(payload, dict)
+            and not str(exc).endswith(('HTTP 400', 'HTTP 403'))
+        ):
+            _spool_observation(payload)
         print(f'SessionBoard Antigravity observation unavailable: {type(exc).__name__}', file=sys.stderr)
     if os.getppid() == parent:
         final = output if isinstance(output, dict) else default_output(event_name)
