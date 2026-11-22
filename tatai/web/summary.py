@@ -260,6 +260,15 @@ def build_summary(board):
         'pending_pairings': 0,
         'online_since': None,
     }
+    feishu_fn = getattr(board, 'feishu_summary', None)
+    feishu_info = feishu_fn() if callable(feishu_fn) else {
+        'enabled': False,
+        'configured': False,
+        'state': 'disabled',
+        'available': False,
+        'actions': False,
+        'last_error': '',
+    }
 
     return {
         'running_count': running_count,
@@ -293,6 +302,7 @@ def build_summary(board):
             },
         },
         'remote': remote_info,
+        'feishu': feishu_info,
         'booted_at': booted_at,
         'event_seq': event_seq,
     }

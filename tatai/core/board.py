@@ -156,6 +156,10 @@ class Board(ThreadingHTTPServer):
         self._relay_settings = None
         self._relay_settings_error = None
         self._relay_runtime_options = {}
+        self._feishu_lock = threading.RLock()
+        self._feishu_service = None
+        self._feishu_runtime_options = {}
+        self._legacy_feishu_stoppers = []
         self.permissions = PermissionSettings(paths.DATA_DIR / PERMISSIONS_FILENAME, board=self)
         self.approvals = create_board_approvals(self, self.permissions)
         try:
@@ -261,6 +265,8 @@ class Board(ThreadingHTTPServer):
                     completed_root = session_id in pending_cli_followups(self)
 
         persist_observed(self)
+        if event in {'task_complete', 'turn_aborted'}:
+            _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
 
@@ -347,6 +353,8 @@ class Board(ThreadingHTTPServer):
             cancel_board_request(session_id)
 
         persist_observed(self)
+        if values.get('status') in {'completed', 'failed'}:
+            _notify_feishu(self)
 
     def available_models(self):
         with self.lock:
@@ -660,6 +668,108 @@ class Board(ThreadingHTTPServer):
             'online_since': snap.get('online_since'),
         }
 
+    # ----- Feishu direct channel lifecycle ------------------------------------------------------------------
+
+    def set_feishu_runtime_options(self, **options):
+        """Configure non-persisted runtime overrides (used by tests for fake transport/connector/secret store)."""
+        allowed = {
+            'transport', 'connector', 'connector_factory', 'longconn_factory', 'secret_store',
+            'clock', 'monotonic', 'sleep', 'rng', 'timeout', 'scan_interval', 'merge_seconds',
+            'handler_deadline', 'reconnect_base', 'pong_grace', 'poll',
+        }
+        unknown = set(options) - allowed
+        if unknown:
+            raise ValueError('unknown feishu runtime options: %s' % ', '.join(sorted(unknown)))
+        with self._feishu_lock:
+            self._feishu_runtime_options.update(options)
+            service = self._feishu_service
+        if service is not None:
+            service.set_runtime_options(**options)
+
+    def feishu_service(self):
+        with self._feishu_lock:
+            if self._feishu_service is None:
+                from tatai.integrations.feishu.service import FeishuService
+                self._feishu_service = FeishuService(self, runtime_options=self._feishu_runtime_options)
+            return self._feishu_service
+
+    def feishu_settings(self):
+        return self.feishu_service().public_settings()
+
+    def feishu_status(self):
+        return self.feishu_service().status()
+
+    def feishu_summary(self):
+        """Lightweight in-memory Feishu summary for GET /api/summary (no I/O, no keychain, no lazy import)."""
+        with self._feishu_lock:
+            service = self._feishu_service
+        if service is None:
+            return {
+                'enabled': False,
+                'configured': False,
+                'state': 'disabled',
+                'available': False,
+                'actions': False,
+                'last_error': '',
+            }
+        return service.summary()
+
+    def feishu_direct_enabled(self):
+        """True when direct Feishu channel is enabled and configured with an app_id (no keychain lookup)."""
+        with self._feishu_lock:
+            service = self._feishu_service
+        if service is not None:
+            return service.direct_enabled()
+        from tatai.integrations.feishu.settings import load_feishu_settings
+        try:
+            cfg = load_feishu_settings(paths.DATA_DIR)
+        except Exception:
+            return False
+        return bool(cfg.get('enabled') and cfg.get('app_id'))
+
+    def configure_feishu(self, payload):
+        return self.feishu_service().update_settings(payload)
+
+    def start_feishu(self):
+        return self.feishu_service().start()
+
+    def stop_feishu(self):
+        with self._feishu_lock:
+            service = self._feishu_service
+        if service is not None:
+            service.stop()
+
+    def register_legacy_feishu_stopper(self, stopper):
+        with self._feishu_lock:
+            self._legacy_feishu_stoppers.append(stopper)
+
+    def stop_legacy_feishu(self):
+        with self._feishu_lock:
+            stoppers = list(self._legacy_feishu_stoppers)
+        for stopper in stoppers:
+            try:
+                stopper()
+            except Exception:
+                pass
+
+    def notify_feishu_activity(self):
+        lock = getattr(self, '_feishu_lock', None)
+        if lock is None:
+            return
+        with lock:
+            service = getattr(self, '_feishu_service', None)
+        if service is not None:
+            service.trigger_scan()
+
+    def notify_feishu_question_answered(self, session_id):
+        lock = getattr(self, '_feishu_lock', None)
+        if lock is None:
+            return
+        with lock:
+            service = getattr(self, '_feishu_service', None)
+        if service is not None:
+            service.notify_question_answered(session_id)
+
     def server_close(self):
         approvals = getattr(self, 'approvals', None)
         if approvals is not None and hasattr(approvals, 'close'):
@@ -668,10 +778,20 @@ class Board(ThreadingHTTPServer):
             except Exception:
                 pass
         try:
+            self.stop_feishu()
+        except Exception:
+            pass
+        try:
             self.stop_relay()
         except Exception:
             pass
         super().server_close()
+
+
+def _notify_feishu(board):
+    fn = getattr(board, 'notify_feishu_activity', None)
+    if callable(fn):
+        fn()
 
 
 def board_archived(task, archived_at):

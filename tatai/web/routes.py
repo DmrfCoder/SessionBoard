@@ -564,7 +564,14 @@ def post_approval(self, path, match):
 
 
 def post_questions(self, path, match):
-    self.handle_question_answer(match.group(1))
+    sid = match.group(1)
+    self.handle_question_answer(sid)
+    notify = getattr(self.server, 'notify_feishu_question_answered', None)
+    if callable(notify):
+        try:
+            notify(sid)
+        except Exception:
+            pass
 
 
 def post_read(self, path, match):
@@ -741,6 +748,30 @@ def post_remote_reconnect(self, path, match):
     self.handle_remote_reconnect()
 
 
+def get_feishu_status(self, path, match):
+    self.handle_feishu_status()
+
+
+def get_feishu_settings(self, path, match):
+    self.handle_feishu_settings_get()
+
+
+def put_feishu_settings(self, path, match):
+    self.handle_feishu_settings_put()
+
+
+def post_feishu_test_token(self, path, match):
+    self.handle_feishu_test_token()
+
+
+def post_feishu_test_card(self, path, match):
+    self.handle_feishu_test_card()
+
+
+def post_feishu_reconnect(self, path, match):
+    self.handle_feishu_reconnect()
+
+
 def route(handler, routes, path):
     """Run the first route whose test accepts `path`, as the old if/elif chain did; 404 when none does.
 
@@ -789,6 +820,8 @@ GET_ROUTES = [
     (lambda path: path == '/api/remote/pairing', get_remote_pairing),
     (lambda path: path == '/api/remote/pairing/requests', get_remote_pairing_requests),
     (lambda path: path == '/api/remote/devices', get_remote_devices),
+    (lambda path: path == '/api/feishu/status', get_feishu_status),
+    (lambda path: path == '/api/feishu/settings', get_feishu_settings),
     (lambda path: path == '/auth/bootstrap', get_auth_bootstrap),
 ]
 
@@ -824,6 +857,9 @@ POST_ROUTES = [
     (lambda path: REMOTE_DEVICE_REVOKE_RE.fullmatch(path), post_remote_device_revoke),
     (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
     (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
+    (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
+    (lambda path: path == '/api/feishu/test-card', post_feishu_test_card),
+    (lambda path: path == '/api/feishu/reconnect', post_feishu_reconnect),
     (lambda path: path == '/internal/auth/bootstrap-ticket', post_auth_bootstrap_ticket),
 ]
 
@@ -833,4 +869,5 @@ PUT_ROUTES = [
     (lambda path: SESSION_PERMISSION_PATH_RE.fullmatch(path), put_session_permission),
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
     (lambda path: path == '/api/remote/settings', put_remote_settings),
+    (lambda path: path == '/api/feishu/settings', put_feishu_settings),
 ]

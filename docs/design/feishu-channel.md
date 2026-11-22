@@ -1,6 +1,6 @@
-# 飞书直连通道设计（M4-4a）
+# 飞书直连通道设计（M4-4）
 
-状态：模块与测试已完成（`tatai/integrations/feishu/`），**尚未接入**看板（`scripts/feishu_bridge.py`、`scripts/server.py` 未改动）。依据：`decisions.md` D5、D7、D9；`approval-feasibility.md` 6.2；`product-release-plan.md` 5.8。
+状态：已完成（`M4-4a` 底层协议与通道 + `M4-4` 看板运行时接入、配置/密钥存储、审批与问题双向同步及 `/api/feishu/*` 管理接口；前端设置页将在后续任务接入 `/api/feishu/*`）。依据：`decisions.md` D5、D7、D9；`approval-feasibility.md` 6.2；`permission-tiers.md`；`product-release-plan.md` 5.8。
 
 目标：普通用户不装 `lark-cli`，在飞书开放平台建一个企业自建应用（机器人），把 App ID 和 App Secret 填进设置页，看板就能直接发卡片、更新卡片，并通过飞书的**长连接**收到卡片按钮点击。长连接不需要公网地址，也不经过我们的中继。
 
@@ -100,6 +100,7 @@ tatai/integrations/
   feishu/
     __init__.py         对外导出
     config.py           FeishuConfig / Recipient / Secret：数据结构与校验
+    settings.py         0600 O_NOFOLLOW 配置持久化、SecretStore（钥匙串 + 0600 文件回退）、操作者鉴权与通知过滤
     errors.py           错误类型与 scrub()（去掉凭据）
     transport.py        HTTP 传输（urllib，可注入）
     api.py              FeishuApiClient：令牌缓存、发文本、发卡片、更新卡片
@@ -107,6 +108,9 @@ tatai/integrations/
     longconn.py         LongConnectionClient：连接地址、心跳、分片、分发与应答、重连
     cards.py            卡片 JSON 2.0 构造（纯函数）
     channel.py          FeishuChannel：NotificationChannel 的飞书实现
+    service.py          FeishuService：Board 生命周期接入、审批/问题双向同步、完成/出错通知与深链生成
+tatai/web/handlers/
+  feishu.py             /api/feishu/* 本机专用管理与引导接口
 ```
 
 依赖：除 `websockets`（只在 `longconn.WebsocketsConnector` 里延迟导入）外只用标准库。缺 `websockets` 时：导入、发送、更新都正常；`websockets_available()` 为假，`FeishuChannel.status().actions` 为假并给出中文原因，`listen()` / `LongConnectionClient.start()` 抛 `FeishuUnavailable`。
@@ -241,20 +245,51 @@ App Secret 的存放建议（留给接入任务决定）：
 
 ---
 
-## 8. 给接入与「卡片内审批」任务的交接
+## 8. 看板接入实现（M4-4）
 
-1. **只开一个长连接客户端**。长连接是集群模式：同一应用的多个客户端（例如开发实例和生产看板、或者迁移期间还在跑的 `lark-cli event consume`）会随机分走点击。接入时要保证每台机器、每个应用只在生产看板里 `listen()`；开发实例默认不启用飞书，或用单独的应用。迁移时先停掉旧的 `lark-cli` 监听。
-2. **配置迁移**：主人现有的机器人如果本身是企业自建应用，可以沿用——但要在后台把回调订阅方式改为长连接（第 1.5 节第 5、6 步），并在设置页重新填 App ID / Secret（本任务没有、也不应读取 `lark-cli` 配置档）。
-3. **授权检查在接入层做**：`Action.operator` 是点击者的 `open_id`，`Action.conversation` 是会话 ID。发到群时任何群成员都能点按钮，必须核对点击者是否在允许名单（默认只允许主人的 `open_id`；接收者是群时需要单独配置允许的人）。审批还要过 D7 的「远程上限」：飞书点击按远程主体处理，`decided_by = {via: "feishu", device_id: <open_id>, at}`。
-4. **票据处理**：`on_action` 收到 `kind="approval"` 时，用 `ref_id` 找票据，确认 `state == "pending"`、`choice in ticket.options`、未过期，然后在内存里决定并立即返回 `ActionReply(toast, "success", Notice("approval", {"ticket": 已处理的票据}))`；已被别处处理时返回 `warning` toast 和当前形态。别处（看板、手机）决定后，用保存的 `Delivery` 调 `update()` 把飞书卡片同步为已处理。需要为每张票据保存 `Delivery`。
-5. **问题卡**：为每个待答问题生成 `request_id`，选项 ID 用序号；点击后把答案交给原来的追问 / 答题通道。若写追问的接口可能超过 2 秒，先返回「已收到」，完成后 `update()`。
-6. **完成通知**：接入层沿用现在的扫描与 seed 逻辑，把 `task` 转成 `completion_card` 的 `data`（`url` 用中继域名的会话链接）；折叠旧卡继续用 10 分钟窗口。
-7. **App Secret 存放**按第 4 节建议落地；设置页的「测试连接」= `api.tenant_token(force=True)` + 长连接状态；「发送测试卡片」可直接复用 `tools/feishu_manual_check.py` 的流程。
-8. **健康面板**：`FeishuChannel.status()` 与 `longconn.status()`；`failed` 时显示 `last_error`（已清洗，含排查提示）。
-9. **获取接收者 open_id 的引导**：建议「先填邮箱发一张确认卡，用户点『这是我』后保存 `operator.open_id`，以后改用 open_id 发送」，避免让用户去 API 调试台复制 ID。需要先用真实应用确认 `email` 类型可用（第 9 节）。
-10. **安装包**必须带上 `websockets`（D5）；缺失时设置页显示 `FeishuUnavailable` 的提示，发送通知仍可用。
-11. `deny_with_message` 目前不在卡片里出按钮；若要支持，用 2.0 表单容器加输入框，回调里读 `action.form_value`。
-12. 2.0 卡片要求飞书客户端 7.20+；低版本只显示标题和升级提示。若主人的设备有老版本，接入层可考虑附带一条纯文本兜底。
+### 8.1 配置与凭据存储（`tatai/integrations/feishu/settings.py`）
+
+- 配置文件：`<DATA_DIR>/feishu-settings.json`（`O_NOFOLLOW` + 临时文件 `fsync` + `os.replace`，严格 `0600`，拒绝符号链接与过宽权限）。
+- 默认 `enabled: false`：未启用或未配置凭据时绝不建立长连接，避免开发实例抢走生产机器人的集群回调。
+- 关键配置字段：
+  - `enabled`、`domain`（`feishu` / `lark`）、可选 `open_base` / `accounts_base`（仅允许 `https://` 或回环 `http://`）、`token_api`、`app_id`；
+  - `recipient`：`{"type": "open_id" | "email" | "chat_id" | "user_id" | "union_id", "id": "..."}` 或 `null`；
+  - `allowed_operators`：`open_id`（`ou_` 开头）白名单；`recipient.type == "open_id"` 且白名单为空时默认自动允许该接收者本人；发往 `chat_id` 群聊且白名单为空时一律拒绝所有卡片审批/答题点击并提示在设置页配置成员 `open_id`；
+  - 通知分类与过滤：`categories`（`completion` / `approval` / `question` / `error`，默认全开）、`endpoints`（`null` 表示全部 7 端，或端标识子集）、`projects`（`null` 表示全部项目，或项目名/路径白名单）。
+- App Secret 只写不读（`SecretStore`）：
+  - 默认 `KeychainSecretStore` 优先调用 macOS `/usr/bin/security add-generic-password -U -s tatai.feishu -a <app_id> -w ...` / `find-generic-password`（3 秒超时），成功写入钥匙串后自动清理旧回退文件；钥匙串不可用、超时或非 macOS 环境自动回退到 `<DATA_DIR>/feishu-secret.json`（`0600`、`O_NOFOLLOW`）；单测通过 `board.set_feishu_runtime_options(secret_store=...)` 注入文件或内存实现，绝不触碰本机钥匙串。
+  - `GET /api/feishu/settings` 永不返回 `app_secret`，仅返回 `app_secret_set: bool`；`PUT /api/feishu/settings` 传非空 `app_secret` 时更新，不传 / `null` / 空串时保留，显式传 `clear_app_secret: true` 时删除；所有日志和错误响应均经过 `errors.scrub()` 脱敏。
+
+### 8.2 运行时服务与双向同步（`tatai/integrations/feishu/service.py`、`tatai/core/board.py`、`tatai/web/app.py`）
+
+- 生命周期：`Board` 挂载 `FeishuService`，`tatai/web/app.py:serve()` 启动 `board.start_feishu()` 并在退出与 `Board.server_close()` 停止。新飞书直连 `enabled == true` 且存在 `app_id` 时，`tatai/web/app.py` 中旧 `feishu_bridge.py` 轮询与 `CardReplies` 自动让位并停止；未启用新通道但存在旧 `feishu-config.json` 时保持原有桥接兼容。
+- 会话直达深链：若 `board.relay_settings()` 已启用且有合法 `relay_url`，生成 `https://<relay-host>/?task=<session_id>`；否则回退为 `http://127.0.0.1:<port>/?task=<session_id>`。
+- 审批票据双向同步：
+  - 订阅 `board.approvals.subscribe(...)`：`approval.created` 通过分类/端/项目过滤后经单工作线程串行投递 `Notice('approval', ...)`（幂等键 `apr:<ticket_id>`），将 `Delivery` 记录存入 `storage` 的 `feishu_state`（`direct_v1.approvals`）。
+  - 飞书长连接点击 `approval` 按钮：核对 `is_operator_allowed` → 调用 `board.approvals.decide(tid, choice, decided_by={'via': 'feishu', 'device_id': operator})`（自动应用 `remote_cap` 远程上限）→ 在 2.5 秒内返回 `ActionReply` 原地更新卡片；`forbidden` 返回「受远程权限上限限制，请在电脑端批准」`error` toast 且保留卡片待决状态；`already_decided` / `expired` / `closed` 返回 `warning` toast + 最新已处理形态消除旧按钮；同一操作由回调响应原地更新时跳过冗余 `PATCH`。
+  - 本机看板、远程设备、超时过期（`sweep`）或撤销/取消触发的 `approval.updated`，以及服务重启恢复时已终结的历史待决票据，由后台线程异步调用 `channel.update()`（`PATCH`）同步飞书卡片。
+- 待答问题卡与完成/出错通知：
+  - 首次启用时 `seed_existing()` 记录所有既有已完成会话，不重发历史旧通知；正常完成受 `categories.completion` 控制，带 `last_error` 的失败完成受 `categories.error` 控制；10 分钟内同会话再次完成时将上一张卡片 `PATCH` 折叠为 `superseded=True`。
+  - 自动发现 Claude（`claude_waits`）、Antigravity（`antigravity_waits`）与 Codex（`bridge.pending_questions()`）待答结构化问题并发送 `question_card`；飞书点选后校验操作者权限并直接回填对应宿主答题通道，原地更新卡片为「已回答」；若用户在看板先通过 `POST /api/sessions/<sid>/questions` 作答，立即唤醒扫描并通过 `PATCH` 将飞书卡片同步为已回答形态。
+- 「确认是我」邮箱绑定辅助：接收者类型为 `email`（或传入 `mode: "bind"`）时，`POST /api/feishu/test-card` 发送带「确认是我」按钮的卡片；点击回调捕获 `operator.open_id` 记入 `detected_open_id`，设置页可传 `adopt_detected_open_id: true` 一键切换接收者为 `open_id` 并加入 `allowed_operators`。
+
+### 8.3 给前端设置页与健康面板的 HTTP 契约（`tatai/web/handlers/feishu.py`）
+
+全部 `/api/feishu/*` 接口均要求本机主体（`from_local_browser() == True`，远程设备一律返回 `403`）；写接口额外校验 `Origin`。
+
+| 接口 | 用途 | 关键响应字段 |
+|---|---|---|
+| `GET /api/feishu/status` | 通道状态、长连接状态与分步引导 | `enabled`、`configured`、`credentials_set`、`recipient_set`、`available`、`actions`、`websockets_available`、`connection_state`（`idle`/`connecting`/`connected`/`reconnecting`/`stopped`/`failed`）、`last_error`、`reason`、`detected_open_id`、`last_test_card`、`setup_steps` |
+| `GET /api/feishu/settings` | 读取脱敏配置（不含 `app_secret`） | `enabled`、`domain`、`open_base`、`accounts_base`、`token_api`、`app_id`、`app_secret_set`、`recipient`、`allowed_operators`、`categories`、`endpoints`、`projects`、`available_endpoints` |
+| `PUT /api/feishu/settings` | 更新配置并热重载/重连，推进 `event_seq` | 支持部分更新；`app_secret` 只写不读，`clear_app_secret: true` 清除，`adopt_detected_open_id: true` 采纳捕获的 `open_id`；返回 `{ok, settings, status}` |
+| `POST /api/feishu/test-token` | 验证临时或已保存凭据有效性（`tenant_token(force=True)`），已保存启用时拉起长连接 | 返回 `{ok, expires_in, status}`（不含令牌或密钥） |
+| `POST /api/feishu/test-card` | 发送交互测试卡 / 邮箱绑定「确认是我」卡 | 可选 `{recipient, mode, auto_bind}`；返回 `{ok, request_id, message_id, mode, recipient, status}` |
+| `POST /api/feishu/reconnect` | 手动触发长连接重连 | 返回 `{ok, status}` |
+| `GET /api/summary`（新增 `feishu` 字段） | 菜单栏与健康面板轻量只读摘要（无 I/O、无钥匙串调用） | `feishu: {enabled, configured, state, available, actions, last_error}` |
+
+### 8.4 新增集成测试（`tests/test_feishu_integration_http.py`）
+
+18 个用例覆盖：配置文件 `0600` / `O_NOFOLLOW` / 拒绝符号链接与宽权限、`FileSecretStore` 与注入假执行器的 `KeychainSecretStore`（含超时回退）、操作者鉴权与通知分类/端/项目过滤、中继/本机深链生成、`/api/feishu/settings` 只写不读零泄露与远程 `403`、`/api/feishu/test-token` / `test-card` / 邮箱绑定捕获 `open_id` / 一键采纳 / `reconnect`、第 4–5 步未设接收者先建长连接、缺 `websockets` 降级仅保留发送、审批票据完整闭环（飞书批准、`remote_cap='deny_only'` 拦截批准允许拒绝、群聊无白名单与陌生人拦截、本机批准/取消/过期自动 `PATCH` 飞书卡片）、三家宿主问题卡双向同步、初始 seed 不重发旧会话与 10 分钟内二次完成折叠旧卡。
 
 ---
 
