@@ -9,14 +9,30 @@
 // whatever order they are named in, so statements keep the relative order they have in the page. An
 // unknown name throws. page() is the page the build writes, without the bundled modules: markup, all
 // style sheets and all legacy scripts.
+//
+// The legacy scripts reach the board through the bridge (Tatai.net, web/src/net), which the module
+// bundle sets up in the page. The bundle does not run in a test's vm context, so legacy() starts with
+// NET_DOUBLE: when the context has no Tatai of its own, it routes Tatai.net back to the names tests
+// stub -- fetch, EventSource and boardPath -- which are the names the legacy code called itself before
+// the transport existed. Tests keep their stubs and assertions; the real transport is tested in
+// tests/test_net.mjs.
 'use strict';
 const {assemble, legacySubset} = require('../../web/tools/assemble.cjs');
+
+const NET_DOUBLE = `if(typeof Tatai==='undefined')globalThis.Tatai={net:{
+  request:(path,init)=>fetch(path,init),
+  upload:(path,body,type)=>fetch(path,{method:'POST',headers:{'Content-Type':type},body}),
+  canStream:()=>typeof EventSource==='function',
+  events:path=>new EventSource(boardPath(path)),
+  image:(path,apply)=>{const url=typeof boardPath==='function'?boardPath(path):path;apply(url);return Promise.resolve(url)},
+}};
+`;
 
 let built = null;
 
 function legacy(...files) {
   if (!files.length) throw new Error('legacy() needs at least one file name');
-  return legacySubset(files);
+  return NET_DOUBLE + legacySubset(files);
 }
 
 function page() {
@@ -24,4 +40,4 @@ function page() {
   return built;
 }
 
-module.exports = {legacy, page};
+module.exports = {legacy, page, NET_DOUBLE};

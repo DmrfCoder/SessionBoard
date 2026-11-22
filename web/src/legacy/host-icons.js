@@ -14,13 +14,13 @@ function hostIcon(provider){
   icon.className='host-icon';
   if(key==='codex'&&codexAppIcon!==false){
     const image=document.createElement('img');
-    image.src=boardPath('/api/host-icons/codex.png');
+    Tatai.net.image('/api/host-icons/codex.png',url=>image.src=url);
     image.alt='';
     image.addEventListener('error',()=>{codexAppIcon=false;icon.innerHTML=HOST_ICONS.codex},{once:true});
     icon.append(image)
   }else if(key==='antigravity'&&agyAppIcon!==false){
     const image=document.createElement('img');
-    image.src=boardPath('/api/host-icons/antigravity.png');
+    Tatai.net.image('/api/host-icons/antigravity.png',url=>image.src=url);
     image.alt='';
     image.addEventListener('error',()=>{agyAppIcon=false;icon.innerHTML=HOST_ICONS.antigravity},{once:true});
     icon.append(image)

@@ -558,6 +558,71 @@ p{margin:0}
 <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><img id="lightbox-image" alt=""></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><label class="folder-trust" id="folder-trust-wrap" hidden><input type="checkbox" id="folder-trust"><span>我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件</span></label><div class="folder-hint" id="folder-hint"></div></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
 <script src="/assets/vendor/marked.umd.js"></script>
 <script src="/assets/vendor/purify.min.js"></script>
+<script>'use strict';
+(() => {
+  // web/src/net/transport.js
+  var isThenable = (value) => value !== null && typeof value === "object" && typeof value.then === "function";
+  function createNet(initial) {
+    let transport = initial;
+    return {
+      get transport() {
+        return transport;
+      },
+      use(next) {
+        transport = next;
+      },
+      request: (path, init) => transport.request(path, init),
+      upload: (path, body, type) => transport.upload(path, body, type),
+      canStream: () => transport.canStream(),
+      events: (path) => transport.events(path),
+      // Resolve the address of an image and hand it to `apply` (for example url => img.src = url).
+      // Asynchronous in shape: callers never assume the address exists when the call returns. When the
+      // transport knows it at once, `apply` runs before image() returns, so the direct transport assigns
+      // addresses exactly when the page always did. Resolves with the address, or null when the transport
+      // could not get the image (then `apply` is not called).
+      image(path, apply) {
+        const address = transport.image(path);
+        if (!isThenable(address)) {
+          apply(address);
+          return Promise.resolve(address);
+        }
+        return Promise.resolve(address).then((url) => {
+          apply(url);
+          return url;
+        }, () => null);
+      }
+    };
+  }
+
+  // web/src/net/direct.js
+  function boardPath(base, path) {
+    return typeof path === "string" && /^\/(?:api\/|assets\/|tasks\/|\?|$)/.test(path) ? base + path : path;
+  }
+  function pageBase(document = globalThis.document) {
+    return document?.querySelector('meta[name="board-base-path"]')?.content || "";
+  }
+  function createDirectTransport({
+    base = "",
+    fetch = globalThis.fetch.bind(globalThis),
+    eventSource = () => globalThis.EventSource
+  } = {}) {
+    const at = (path) => boardPath(base, path);
+    return {
+      name: "direct",
+      request: (path, init) => fetch(at(path), init),
+      upload: (path, body, type) => fetch(at(path), { method: "POST", headers: { "Content-Type": type }, body }),
+      canStream: () => typeof eventSource() === "function",
+      events: (path) => new (eventSource())(at(path)),
+      image: (path) => at(path)
+    };
+  }
+
+  // web/src/bridge.js
+  globalThis.Tatai = {
+    net: createNet(createDirectTransport({ base: pageBase() }))
+  };
+})();
+</script>
 <script>
 // Base path the page is served under: set by the remote gateway, empty when the board serves the page itself.
 
@@ -567,8 +632,8 @@ const boardBase=document.querySelector('meta[name="board-base-path"]')?.content|
 const boardPath=path=>typeof path==='string'&&(/^\/(?:api\/|assets\/|tasks\/|\?|$)/).test(path)?boardBase+path:path;
 // fetch() for board paths, and the request IDs that make a retried send idempotent.
 
-const originalFetch=window.fetch.bind(window);
-const fetch=(path,options)=>originalFetch(boardPath(path),options);
+// Every board request goes through the transport layer (Tatai.net, web/src/net).
+const fetch=(path,options)=>Tatai.net.request(path,options);
 
 function newRequestId(){
   const bytes=new Uint8Array(16);
@@ -1186,13 +1251,13 @@ function hostIcon(provider){
   icon.className='host-icon';
   if(key==='codex'&&codexAppIcon!==false){
     const image=document.createElement('img');
-    image.src=boardPath('/api/host-icons/codex.png');
+    Tatai.net.image('/api/host-icons/codex.png',url=>image.src=url);
     image.alt='';
     image.addEventListener('error',()=>{codexAppIcon=false;icon.innerHTML=HOST_ICONS.codex},{once:true});
     icon.append(image)
   }else if(key==='antigravity'&&agyAppIcon!==false){
     const image=document.createElement('img');
-    image.src=boardPath('/api/host-icons/antigravity.png');
+    Tatai.net.image('/api/host-icons/antigravity.png',url=>image.src=url);
     image.alt='';
     image.addEventListener('error',()=>{agyAppIcon=false;icon.innerHTML=HOST_ICONS.antigravity},{once:true});
     icon.append(image)
@@ -1993,11 +2058,11 @@ function messageNode(item){
     for(const image of item.images){
       const link=document.createElement('a');
       link.className='attachment';
-      link.href=boardPath(image.url);
+      Tatai.net.image(image.url,url=>link.href=url);
       link.target='_blank';
       link.rel='noopener noreferrer';
       const preview=document.createElement('img');
-      preview.src=boardPath(image.url);
+      Tatai.net.image(image.url,url=>preview.src=url);
       preview.alt=image.alt;
       preview.loading='lazy';
       const caption=document.createElement('span');
@@ -2078,7 +2143,7 @@ function renderMarkdown(element,source,inlineImages=[]){
     const source=image.getAttribute('src');
     const decode=value=>{try{return decodeURIComponent(value)}catch{return value}};
     const mapped=inlineImages.find(ref=>decode(ref.source)===decode(source));
-    image.setAttribute('src',boardPath(mapped?.url||source));
+    Tatai.net.image(mapped?.url||source,url=>image.setAttribute('src',url));
     image.loading='lazy'
   }
 }
@@ -2275,15 +2340,14 @@ function optimisticNode(item){
   }else if(item.images?.length){
     const attachments=document.createElement('div');
     attachments.className='attachments';
-    const toPath=typeof boardPath==='function'?boardPath:p=>p;
     for(const img of item.images){
       const link=document.createElement('a');
       link.className='attachment';
-      link.href=toPath(img.url);
+      Tatai.net.image(img.url,url=>link.href=url);
       link.target='_blank';
       link.rel='noopener noreferrer';
       const preview=document.createElement('img');
-      preview.src=toPath(img.url);
+      Tatai.net.image(img.url,url=>preview.src=url);
       preview.alt=img.alt||'图片';
       preview.loading='lazy';
       const caption=document.createElement('span');
@@ -2502,11 +2566,11 @@ function kick(){
 }
 
 function connectEvents(){
-  if(typeof EventSource!=='function')return;
+  if(!Tatai.net.canStream())return;
   try{
     eventSource?.close();
     let last=null,missed=false;
-    const source=eventSource=new EventSource(boardPath('/api/events'));
+    const source=eventSource=Tatai.net.events('/api/events');
     source.onmessage=e=>{
       const wasLive=liveEvents;
       liveEvents=true;
@@ -2739,7 +2803,7 @@ async function sendFollowup(item){
     if(!item.imageIds)item.imageIds=[];
     for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){
       const photo=item.photos[i];
-      const uploaded=await fetch('/api/sessions/'+id+'/uploads',{method:'POST',headers:{'Content-Type':photo.type},body:photo.file});
+      const uploaded=await Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type);
       const result=await readJson(uploaded);
       if(!uploaded.ok)throw Error(result.error||'图片上传失败');
       item.imageIds.push(result.image_id)
@@ -3392,7 +3456,7 @@ async function sendDraft(){
   try{
     const imageIds=[];
     for(const photo of pendingPhotos){
-      const uploaded=await fetch('/api/drafts/'+d.id+'/uploads',{method:'POST',headers:{'Content-Type':photo.type},body:photo.file});
+      const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);
       const result=await readJson(uploaded);
       if(!uploaded.ok)throw Error(result.error||'图片上传失败');
       imageIds.push(result.image_id)

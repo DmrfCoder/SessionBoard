@@ -129,11 +129,11 @@ function messageNode(item){
     for(const image of item.images){
       const link=document.createElement('a');
       link.className='attachment';
-      link.href=boardPath(image.url);
+      Tatai.net.image(image.url,url=>link.href=url);
       link.target='_blank';
       link.rel='noopener noreferrer';
       const preview=document.createElement('img');
-      preview.src=boardPath(image.url);
+      Tatai.net.image(image.url,url=>preview.src=url);
       preview.alt=image.alt;
       preview.loading='lazy';
       const caption=document.createElement('span');

@@ -1,7 +1,7 @@
 // fetch() for board paths, and the request IDs that make a retried send idempotent.
 
-const originalFetch=window.fetch.bind(window);
-const fetch=(path,options)=>originalFetch(boardPath(path),options);
+// Every board request goes through the transport layer (Tatai.net, web/src/net).
+const fetch=(path,options)=>Tatai.net.request(path,options);
 
 function newRequestId(){
   const bytes=new Uint8Array(16);

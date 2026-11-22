@@ -18,6 +18,9 @@ function readManifest(src = SRC) {
     if (!Array.isArray(list) || !list.length) throw new Error(`manifest.json: "${key}" must list files`);
     if (new Set(list).size !== list.length) throw new Error(`manifest.json: "${key}" lists a file twice`);
   }
+  if (manifest.modules !== undefined && (typeof manifest.modules !== 'string' || !manifest.modules)) {
+    throw new Error('manifest.json: "modules" must name the entry module (relative to web/src)');
+  }
   return manifest;
 }
 
@@ -94,6 +97,9 @@ function assemble({src = SRC, modules = null} = {}) {
   checkRawText('legacy scripts', legacy.text, 'script');
   if (modules !== null) checkRawText('bundled modules', modules, 'script');
   const {html, hasModules} = fill(skeleton, {styles: styles.text, legacy: legacy.text, modules});
+  if (hasModules !== Boolean(manifest.modules)) {
+    throw new Error(`manifest.json ${manifest.modules ? 'names an entry module' : 'names no entry module'} but index.html ${hasModules ? 'has' : 'lacks'} the ${PLACEHOLDERS.modules} placeholder`);
+  }
   return {
     html,
     manifest,

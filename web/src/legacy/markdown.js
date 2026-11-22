@@ -65,7 +65,7 @@ function renderMarkdown(element,source,inlineImages=[]){
     const source=image.getAttribute('src');
     const decode=value=>{try{return decodeURIComponent(value)}catch{return value}};
     const mapped=inlineImages.find(ref=>decode(ref.source)===decode(source));
-    image.setAttribute('src',boardPath(mapped?.url||source));
+    Tatai.net.image(mapped?.url||source,url=>image.setAttribute('src',url));
     image.loading='lazy'
   }
 }

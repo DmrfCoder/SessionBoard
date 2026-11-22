@@ -113,7 +113,7 @@ async function sendDraft(){
   try{
     const imageIds=[];
     for(const photo of pendingPhotos){
-      const uploaded=await fetch('/api/drafts/'+d.id+'/uploads',{method:'POST',headers:{'Content-Type':photo.type},body:photo.file});
+      const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);
       const result=await readJson(uploaded);
       if(!uploaded.ok)throw Error(result.error||'图片上传失败');
       imageIds.push(result.image_id)

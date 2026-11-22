@@ -97,7 +97,7 @@ async function sendFollowup(item){
     if(!item.imageIds)item.imageIds=[];
     for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){
       const photo=item.photos[i];
-      const uploaded=await fetch('/api/sessions/'+id+'/uploads',{method:'POST',headers:{'Content-Type':photo.type},body:photo.file});
+      const uploaded=await Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type);
       const result=await readJson(uploaded);
       if(!uploaded.ok)throw Error(result.error||'图片上传失败');
       item.imageIds.push(result.image_id)

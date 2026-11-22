@@ -1,0 +1,70 @@
+// The transport: how the page reaches the board's backend. Every request, event stream, image address
+// and upload of the page goes through one (web/README.md, "传输层").
+//
+// Two implementations are planned: direct.js talks to the board the page came from (the only one
+// today); the relay transport (M3-4) will carry the same calls end-to-end encrypted through the relay.
+// Paths are board paths such as '/api/sessions' or '/api/sessions/<id>/uploads'; an implementation
+// maps them to wherever the board is.
+//
+// A transport is an object with these methods:
+//
+//   request(path, init) -> Promise<Response>
+//     fetch() semantics: `init` as for fetch (method, headers, body, cache, signal ...); resolves with a
+//     Response-like object (ok, status, headers, text(), json()) once the response head has arrived and
+//     rejects on network failure or abort, as fetch does.
+//
+//   upload(path, body, type) -> Promise<Response>
+//     POST of raw bytes (a Blob or File) with Content-Type `type`; resolves like request().
+//
+//   canStream() -> boolean
+//     Whether events() can open a stream here.
+//
+//   events(path) -> EventStream
+//     EventSource semantics. The stream has onopen, onmessage and onerror handler properties, a
+//     readyState and close(). Disconnects and reconnects are expressed as EventSource does:
+//     - onerror fires when the stream breaks;
+//     - readyState 0 (CONNECTING) after that means the transport is reconnecting by itself, and onopen
+//       fires again once it is back; messages then continue on the same object;
+//     - readyState 2 (CLOSED) means it gave up (or close() was called): no further events; open a new
+//       stream with events() to try again.
+//     message events carry the server's `data` string.
+//
+//   image(path) -> string | Promise<string>
+//     An address for <img src> or <a href> that shows the image at `path`: the address itself when it
+//     is known at once (the direct transport, or an image already fetched), otherwise a promise of it
+//     (the relay transport fetches the bytes and makes a blob: URL). A path that is not a board path,
+//     such as an https:// address in a Markdown reply, is returned unchanged.
+//
+// Callers do not use a transport directly but the facade made by createNet(), which is what the global
+// bridge exposes to the legacy scripts as Tatai.net.
+
+export const CONNECTING = 0, OPEN = 1, CLOSED = 2;
+
+const isThenable = value => value !== null && typeof value === 'object' && typeof value.then === 'function';
+
+// The facade over the current transport. `use()` swaps the transport; calls made afterwards go to the
+// new one, streams and requests already opened stay with the old one.
+export function createNet(initial) {
+  let transport = initial;
+  return {
+    get transport() { return transport; },
+    use(next) { transport = next; },
+    request: (path, init) => transport.request(path, init),
+    upload: (path, body, type) => transport.upload(path, body, type),
+    canStream: () => transport.canStream(),
+    events: path => transport.events(path),
+    // Resolve the address of an image and hand it to `apply` (for example url => img.src = url).
+    // Asynchronous in shape: callers never assume the address exists when the call returns. When the
+    // transport knows it at once, `apply` runs before image() returns, so the direct transport assigns
+    // addresses exactly when the page always did. Resolves with the address, or null when the transport
+    // could not get the image (then `apply` is not called).
+    image(path, apply) {
+      const address = transport.image(path);
+      if (!isThenable(address)) {
+        apply(address);
+        return Promise.resolve(address);
+      }
+      return Promise.resolve(address).then(url => { apply(url); return url; }, () => null);
+    },
+  };
+}

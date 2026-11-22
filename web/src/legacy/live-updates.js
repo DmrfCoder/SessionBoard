@@ -12,11 +12,11 @@ function kick(){
 }
 
 function connectEvents(){
-  if(typeof EventSource!=='function')return;
+  if(!Tatai.net.canStream())return;
   try{
     eventSource?.close();
     let last=null,missed=false;
-    const source=eventSource=new EventSource(boardPath('/api/events'));
+    const source=eventSource=Tatai.net.events('/api/events');
     source.onmessage=e=>{
       const wasLive=liveEvents;
       liveEvents=true;

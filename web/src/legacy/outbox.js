@@ -191,15 +191,14 @@ function optimisticNode(item){
   }else if(item.images?.length){
     const attachments=document.createElement('div');
     attachments.className='attachments';
-    const toPath=typeof boardPath==='function'?boardPath:p=>p;
     for(const img of item.images){
       const link=document.createElement('a');
       link.className='attachment';
-      link.href=toPath(img.url);
+      Tatai.net.image(img.url,url=>link.href=url);
       link.target='_blank';
       link.rel='noopener noreferrer';
       const preview=document.createElement('img');
-      preview.src=toPath(img.url);
+      Tatai.net.image(img.url,url=>preview.src=url);
       preview.alt=img.alt||'图片';
       preview.loading='lazy';
       const caption=document.createElement('span');
