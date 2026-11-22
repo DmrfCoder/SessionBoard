@@ -12,3 +12,7 @@ artifacts/
 # Local development environments and agent worktrees
 .venv/
 .claude/worktrees/
+
+# Swift Package Manager (macos/)
+macos/.build/
+macos/.swiftpm/

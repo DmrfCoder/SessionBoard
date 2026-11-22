@@ -41,3 +41,17 @@ jobs:
         run: make build-check
       - name: Run all tests in the isolated environment
         run: make test
+
+  macos-app:
+    name: make macos-test (menu bar app)
+    # Swift Package Manager only; independent of the Python and frontend suites.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Show the Swift toolchain
+        run: swift --version
+      - name: Test the menu bar app library
+        run: make macos-test
+      - name: Assemble the unsigned app bundle
+        run: make macos-build
