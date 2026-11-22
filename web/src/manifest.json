@@ -23,7 +23,8 @@
     "file-preview.css",
     "settings-chips.css",
     "ui-polish.css",
-    "approvals.css"
+    "approvals.css",
+    "console.css"
   ],
   "legacy": [
     "base-path.js",
@@ -78,6 +79,7 @@
     "ui-polish-bindings.js",
     "approvals-bindings.js",
     "new-task-modal-bindings.js",
+    "console-bindings.js",
     "boot.js"
   ]
 }

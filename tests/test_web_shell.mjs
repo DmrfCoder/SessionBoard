@@ -126,11 +126,21 @@ test('the shell runs the same board code and styles as the local page', {skip}, 
 test('the local page carries the direct transport only', () => {
   const page = fs.readFileSync(path.join(ROOT, 'assets/dashboard.html'), 'utf8');
   const bundle = rawTextElements(page).filter((e) => e.kind === 'inline')[0].content;
-  for (const marker of ['RelayClient', 'RelayConnection', '/v1/client', 'tatai-relay', 'createRelayTransport', 'pairing']) {
+  for (const marker of [
+    'RelayClient',
+    'RelayConnection',
+    '/v1/client',
+    'tatai-relay',
+    'createRelayTransport',
+    'PairingFlow',
+    'parsePairingFragment',
+    'pairingPage',
+    'relayEndpoint',
+  ]) {
     assert.equal(bundle.includes(marker), false, `the local page's bundle contains ${marker}`);
   }
   assert.match(bundle, /name: "direct"/);
-  assert.equal(page.includes('wss:'), false);
+  assert.equal(bundle.includes('new WebSocket'), false, 'the local bundle must not open WebSockets');
 });
 
 // ----- the shell bundle in a fake browser -----------------------------------------------------------------

@@ -148,7 +148,8 @@ test('Switching Antigravity transport mode toggles between App and Turbo CLI and
   assert.equal(f.controls.get('model-select').disabled, true);
   assert.equal(f.controls.get('effort-select').disabled, true);
 
-  // Draft composer disables model/effort in Antigravity app mode and unlocks in cli mode
+  // Draft composer unlocks initial model selection in Antigravity app mode (G12) while keeping effort disabled,
+  // and unlocks both model and effort in cli mode.
   const fDraft = makeFixture({
     antigravityStatus: {transport_mode: 'app', sidecar_connected: true},
     draft: {host: 'antigravity', name: 'Demo', root: '/work/demo', sending: false, error: '', model: '', effort: ''},
@@ -156,7 +157,7 @@ test('Switching Antigravity transport mode toggles between App and Turbo CLI and
   fDraft.scope.renderDraft();
   assert.equal(fDraft.controls.get('agy-transport-row').hidden, false);
   assert.equal(fDraft.controls.get('settings-toggle').hidden, false);
-  assert.equal(fDraft.controls.get('model-select').disabled, true);
+  assert.equal(fDraft.controls.get('model-select').disabled, false);
   assert.equal(fDraft.controls.get('effort-select').disabled, true);
 
   await fDraft.scope.switchAntigravityTransport('cli');

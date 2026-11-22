@@ -283,4 +283,15 @@ export const ZH_CN = {
       trae: 'TRAE IDE',
     },
   },
+  console: {
+    settings: '设置',
+    health: '健康状态',
+    remoteDegradedBanner: '当前为远程连接，宿主插件、飞书密钥与数据清理请在电脑端设置；以下为当前会话与权限信息。',
+    firstSessionCta: '＋ 新建第一个会话',
+  },
+  hosts: {
+    claudeNewSessionNote: '看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续；结构化提问与审批均会在看板展示。',
+    traeCapabilityNote: '在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作。',
+    antigravityEffortUnknown: '深度未知',
+  },
 };

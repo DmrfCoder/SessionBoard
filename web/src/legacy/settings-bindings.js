@@ -3,6 +3,7 @@
 $('model-select').addEventListener('change',event=>{
   if(draft&&!selected){
     draft.model=event.target.value;
+    if(draft.host==='codex')draft.effort='';
     renderDraftComposer();
     return
   }

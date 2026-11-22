@@ -1,0 +1,877 @@
+// Comprehensive UI tests for M4-1 (6-tab Settings + Pure-SVG QR + SAS pairing),
+// M4-2 (Health Panel & one-click repair), M4-3 (6-step Onboarding Wizard),
+// relay-shell graceful degradation, strict-CSP PDF preview, and host-matrix G5/G7/G12/G15/G16.
+
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {test} = require('node:test');
+const {pathToFileURL} = require('node:url');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..');
+const LEGACY_DIR = path.join(ROOT, 'web', 'src', 'legacy');
+const legacy = (...names) => names.map((n) => fs.readFileSync(path.join(LEGACY_DIR, n), 'utf8')).join('\n');
+
+async function importWebModule(relPath) {
+  return import(pathToFileURL(path.join(ROOT, 'web', 'src', relPath)).href);
+}
+
+// ----- Minimal strict-CSP DOM harness ----------------------------------------------------------------------
+
+class MockText {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = String(text);
+    this.parentNode = null;
+  }
+  *walk() { yield this; }
+}
+
+class MockElement {
+  constructor(doc, tag, ns = null) {
+    this.ownerDocument = doc;
+    this.tagName = String(tag).toUpperCase();
+    this.namespaceURI = ns;
+    this.children = [];
+    this.childNodes = [];
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.dataset = {};
+    this.parentNode = null;
+    this.hidden = false;
+    this.disabled = false;
+    this.readOnly = false;
+    this.checked = false;
+    this.selected = false;
+    this.focused = false;
+    this._value = '';
+    this._text = '';
+    this._classes = new Set();
+    this.classList = {
+      add: (...cs) => { for (const c of cs) if (c) this._classes.add(c); },
+      remove: (...cs) => { for (const c of cs) this._classes.delete(c); },
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (this._classes.has(c)) { this._classes.delete(c); return false; }
+          this._classes.add(c); return true;
+        }
+        if (force) this._classes.add(c); else this._classes.delete(c);
+        return Boolean(force);
+      },
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  get className() { return [...this._classes].join(' '); }
+  set className(v) {
+    this._classes.clear();
+    for (const part of String(v || '').split(/\s+/).filter(Boolean)) this._classes.add(part);
+  }
+  get id() { return this.attributes.get('id') || ''; }
+  set id(v) { this.attributes.set('id', String(v)); }
+  get value() { return this._value; }
+  set value(v) { this._value = String(v ?? ''); }
+  get options() { return this.children.filter((c) => c.tagName === 'OPTION'); }
+  get textContent() {
+    if (this.childNodes.length) return this.childNodes.map((c) => c.textContent).join('');
+    return this._text;
+  }
+  set textContent(v) {
+    this.children = [];
+    this.childNodes = [];
+    this._text = String(v ?? '');
+  }
+  setAttribute(name, val) {
+    this.attributes.set(String(name), String(val));
+    if (name === 'class') this.className = val;
+    if (name.startsWith('data-')) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = String(val);
+    }
+  }
+  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  removeAttribute(name) { this.attributes.delete(name); }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+  dispatchEvent(evt) {
+    const e = typeof evt === 'string' ? {type: evt} : evt;
+    if (!e.target) e.target = this;
+    if (!e.preventDefault) e.preventDefault = () => {};
+    if (!e.stopPropagation) e.stopPropagation = () => {};
+    for (const fn of [...(this.listeners.get(e.type) || [])]) fn(e);
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({type: 'click', target: this});
+  }
+  focus() { this.focused = true; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n === null || n === undefined) continue;
+      const item = typeof n === 'string' || typeof n === 'number' ? new MockText(n) : n;
+      item.parentNode = this;
+      this.childNodes.push(item);
+      if (item.nodeType !== 3) this.children.push(item);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.childNodes = [];
+    this._text = '';
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const p = this.parentNode;
+    p.children = p.children.filter((c) => c !== this);
+    p.childNodes = p.childNodes.filter((c) => c !== this);
+    this.parentNode = null;
+  }
+  *walk() {
+    yield this;
+    for (const c of this.children) yield* c.walk();
+  }
+  querySelectorAll(selector) {
+    const matches = [];
+    for (const el of this.walk()) {
+      if (el === this) continue;
+      if (matchesSimpleSelector(el, selector)) matches.push(el);
+    }
+    return matches;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function matchesSimpleSelector(el, selector) {
+  const s = selector.trim();
+  if (s.startsWith('#')) return el.id === s.slice(1);
+  if (s.startsWith('.')) return el.classList.contains(s.slice(1));
+  if (s.includes('[')) {
+    const tagMatch = /^([a-zA-Z0-9]+)/.exec(s);
+    if (tagMatch && el.tagName !== tagMatch[1].toUpperCase()) return false;
+    const attrs = [...s.matchAll(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g)];
+    if (!attrs.length) return false;
+    for (const [, attr, expected] of attrs) {
+      const actual = el.getAttribute(attr);
+      if (expected === undefined ? actual === null : actual !== expected) return false;
+    }
+    return true;
+  }
+  return el.tagName === s.toUpperCase();
+}
+
+function createMockDocument() {
+  const docListeners = new Map();
+  const doc = {
+    body: null,
+    documentElement: null,
+    createElement: (tag) => new MockElement(doc, tag),
+    createElementNS: (ns, tag) => new MockElement(doc, tag, ns),
+    createTextNode: (t) => new MockText(t),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = docListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    getElementById(id) {
+      for (const el of doc.documentElement.walk()) {
+        if (el.id === id) return el;
+      }
+      return null;
+    },
+    querySelector: (s) => doc.documentElement.querySelector(s),
+    querySelectorAll: (s) => doc.documentElement.querySelectorAll(s),
+  };
+  doc.documentElement = new MockElement(doc, 'html');
+  doc.body = new MockElement(doc, 'body');
+  const modalRoot = new MockElement(doc, 'div');
+  modalRoot.id = 'console-modal-root';
+  doc.body.append(modalRoot);
+  doc.documentElement.append(doc.body);
+  return {doc, modalRoot};
+}
+
+function makeFakeNet(routes) {
+  const calls = [];
+  return {
+    calls,
+    async request(rawPath, init = {}) {
+      const method = (init.method || 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      calls.push({method, path: rawPath, body});
+      const basePath = rawPath.split('?')[0];
+      const key = `${method} ${basePath}`;
+      const handler = routes[key] || routes[`${method} ${rawPath}`];
+      if (!handler) {
+        return {ok: false, status: 404, text: async () => JSON.stringify({error: 'not_found', path: rawPath})};
+      }
+      const res = typeof handler === 'function' ? await handler({path: rawPath, method, body}) : handler;
+      const status = res.status ?? (res.ok === false ? 400 : 200);
+      const data = res.data !== undefined ? res.data : res;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => JSON.stringify(data),
+        json: async () => data,
+      };
+    },
+  };
+}
+
+function sampleHealth({translocated = false, unverified = false} = {}) {
+  return {
+    schema: 1,
+    checked_at: 1700000000,
+    probed: true,
+    overall_status: translocated ? 'error' : 'warn',
+    issue_count: translocated ? 3 : 2,
+    allow_hook_registration: !translocated,
+    app_location: {
+      allow_hook_registration: !translocated,
+      translocated,
+      warning: translocated ? '请先将应用移入“应用程序”文件夹后再安装宿主插件' : null,
+    },
+    hosts: {
+      codex: {
+        host: 'codex', display_name: 'Codex', installed: true,
+        version_status: 'supported', health_level: 'ok',
+        detection: {installed: true, cli_version: '0.114.0', verified_range: '>=0.110.0'},
+        hooks: {configured: true}, issues: [], can_repair: true,
+      },
+      claude: {
+        host: 'claude', display_name: 'Claude', installed: true,
+        version_status: unverified ? 'unverified' : 'supported',
+        status_message: unverified ? '未验证的版本，可能不稳定（已验证 <=2.0.0）' : null,
+        health_level: unverified ? 'warn' : 'ok',
+        detection: {installed: true, cli_version: unverified ? '9.9.9' : '1.0.40', verified_range: '>=1.0.0 <2.0.0'},
+        hooks: {configured: false},
+        issues: unverified ? [{severity: 'warn', code: 'unverified_version', message: '未验证的版本，可能不稳定'}] : [],
+        can_repair: true,
+      },
+      antigravity: {
+        host: 'antigravity', display_name: 'Antigravity', installed: true,
+        version_status: 'supported', health_level: 'warn',
+        detection: {installed: true, app_version: '2.1.0'},
+        hooks: {configured: true, transport_mode: 'app', sidecar_connected: false},
+        issues: [{severity: 'warn', code: 'sidecar_disconnected', message: 'Sidecar 尚未连接'}],
+        can_repair: true,
+      },
+      trae: {
+        host: 'trae', display_name: 'TRAE', installed: false,
+        version_status: 'missing', health_level: 'missing',
+        detection: {installed: false}, hooks: {configured: false}, issues: [], can_repair: false,
+      },
+    },
+    hook_failures: {
+      total: 2,
+      recent_24h: 1,
+      categories: {lsof_timeout: 1, launchd: 1},
+      recent: [{time: 1700000000, action: 'ensure_server', category: 'lsof_timeout', error: 'lsof timed out'}],
+    },
+    spool_pending: 3,
+    remote: {enabled: true, state: 'online', message: '已连接'},
+    feishu: {enabled: true, connection_state: 'failed', available: false, last_error: '长连接握手失败'},
+    runtime: {version: '1.0.0', content_hash: 'abcdef1234567890', license: 'Apache-2.0', data_dir: '/tmp/tatai-test'},
+  };
+}
+
+function samplePermissions({configured = false, allowRemote = false, local = true} = {}) {
+  return {
+    configured,
+    local,
+    allow_remote_settings: allowRemote,
+    remote_cap: 'auto_edit',
+    default_ttl: 600,
+    ttl_by_endpoint: {codex_cli: 900},
+    tiers: {
+      codex_app: 'turbo', codex_cli: 'turbo',
+      claude_app: 'turbo', claude_cli: 'turbo',
+      antigravity_app: 'host', antigravity_cli: 'turbo', trae: 'host',
+    },
+    recommended_tiers: {
+      codex_app: 'ask', codex_cli: 'ask',
+      claude_app: 'ask', claude_cli: 'ask',
+      antigravity_app: 'host', antigravity_cli: 'ask', trae: 'host',
+    },
+    endpoints: {
+      codex_app: {endpoint: 'codex_app', display_name: 'Codex 桌面端', tier: 'turbo', allowed_tiers: ['ask', 'auto_edit', 'turbo'], default_tier: 'ask', readonly: false},
+      codex_cli: {endpoint: 'codex_cli', display_name: 'Codex CLI', tier: 'turbo', allowed_tiers: ['ask', 'auto_edit', 'turbo'], default_tier: 'ask', readonly: false},
+      claude_app: {endpoint: 'claude_app', display_name: 'Claude 桌面端', tier: 'turbo', allowed_tiers: ['ask', 'auto_edit', 'turbo'], default_tier: 'ask', readonly: false},
+      claude_cli: {endpoint: 'claude_cli', display_name: 'Claude CLI', tier: 'turbo', allowed_tiers: ['ask', 'auto_edit', 'turbo'], default_tier: 'ask', readonly: false},
+      antigravity_app: {endpoint: 'antigravity_app', display_name: 'Antigravity 桌面端', tier: 'host', allowed_tiers: ['host'], default_tier: 'host', readonly: true},
+      antigravity_cli: {endpoint: 'antigravity_cli', display_name: 'Antigravity CLI', tier: 'turbo', allowed_tiers: ['ask', 'auto_edit', 'turbo'], default_tier: 'ask', readonly: false},
+      trae: {endpoint: 'trae', display_name: 'TRAE IDE', tier: 'host', allowed_tiers: ['host'], default_tier: 'host', readonly: true},
+    },
+    remote_cap_options: [
+      {id: null, label: '不限制'},
+      {id: 'deny_only', label: '仅允许拒绝'},
+      {id: 'ask', label: '最高「每次询问」'},
+      {id: 'auto_edit', label: '最高「自动放行编辑」'},
+      {id: 'turbo', label: '最高「完全免授权」'},
+    ],
+  };
+}
+
+// ----- 1. Pure-SVG QR Code Encoder -------------------------------------------------------------------------
+
+test('Pure-SVG QR encoder builds valid ISO 18004 matrix and zero-inline-style SVG', async () => {
+  const {encodeQrMatrix, createQrSvgElement} = await importWebModule('settings/qr.js');
+  const sampleUrl = 'https://relay.example.com/pair#v=1&a=AAAAAAAAAAAAAAAAAAAAAA&s=BBBBBBBBBBBBBBBBBBBBBB';
+  const qr = encodeQrMatrix(sampleUrl);
+  assert.ok(qr.version >= 4 && qr.version <= 12, `unexpected QR version ${qr.version}`);
+  assert.equal(qr.size, qr.version * 4 + 17);
+
+  // Verify 7x7 finder patterns at top-left, top-right, bottom-left.
+  for (const [or, oc] of [[0, 0], [0, qr.size - 7], [qr.size - 7, 0]]) {
+    assert.equal(qr.isDark(or, oc), true);
+    assert.equal(qr.isDark(or + 3, oc + 3), true);
+    assert.equal(qr.isDark(or + 1, oc + 1), false);
+    assert.equal(qr.isDark(or + 6, oc + 6), true);
+  }
+
+  const {doc} = createMockDocument();
+  const svg = createQrSvgElement(doc, sampleUrl, {className: 'cn-qr-svg'});
+  assert.equal(svg.tagName, 'SVG');
+  assert.equal(svg.getAttribute('role'), 'img');
+  assert.equal(svg.getAttribute('style'), null, 'SVG must have zero inline style attribute');
+  assert.match(svg.getAttribute('viewBox'), /^0 0 \d+ \d+$/);
+  const pathEl = svg.querySelector('path');
+  assert.ok(pathEl && pathEl.getAttribute('d').length > 200);
+  assert.equal(pathEl.getAttribute('style'), null);
+});
+
+// ----- 2. Settings 6-Tab Console (Local Mode) --------------------------------------------------------------
+
+test('Settings 6 tabs cover hosts, permissions (never preselect turbo), QR+SAS remote, Feishu, storage, about', async () => {
+  const {createSettings, buildEditablePermissionsState} = await importWebModule('settings/index.js');
+
+  // Verify buildEditablePermissionsState never preselects turbo when unconfigured
+  const unconf = buildEditablePermissionsState(samplePermissions({configured: false}));
+  assert.equal(unconf.tiers.codex_cli, 'ask');
+  assert.equal(unconf.tiers.claude_cli, 'ask');
+  assert.equal(unconf.tiers.antigravity_cli, 'ask');
+  assert.equal(unconf.tiers.antigravity_app, 'host');
+  assert.equal(unconf.tiers.trae, 'host');
+  assert.equal(Object.values(unconf.tiers).includes('turbo'), false);
+
+  const {doc} = createMockDocument();
+  let pairingReqs = [{attempt_id: 'a1b2c3d4e5f60708', device_name: 'iPhone 16 Pro', verification_code: '482 913', expires_in: 110}];
+  let devices = [{device_id: 'dev-1', name: 'Old Phone', paired_at: 1700000000, last_seen: 1700000100, online: true}];
+  let onboardingReopened = false;
+
+  const net = makeFakeNet({
+    'GET /api/admin/health': () => sampleHealth({translocated: false, unverified: true}),
+    'GET /api/antigravity-transport': () => ({mode: 'app', sidecar_connected: false, cli_available: true}),
+    'POST /api/antigravity-transport': ({body}) => ({ok: true, mode: body.mode, cli_available: true}),
+    'POST /api/admin/hosts/claude/install': () => ({ok: true, host: 'claude', action: 'install'}),
+    'GET /api/permissions': () => samplePermissions({configured: false}),
+    'PUT /api/permissions': ({body}) => ({ok: true, ...samplePermissions({configured: true}), ...body}),
+    'GET /api/remote/status': () => ({enabled: true, state: 'online', message: '已连接'}),
+    'GET /api/remote/settings': () => ({enabled: true, relay_url: 'wss://relay.example.com', agent_name: 'MacBook', allow_folder_browse: true, allow_global_settings: false, confirmation_timeout: 120}),
+    'PUT /api/remote/settings': ({body}) => ({ok: true, settings: body, status: {enabled: body.enabled, state: 'online'}}),
+    'POST /api/remote/pairing': () => ({ok: true, pairing_url: 'https://relay.example.com/pair#v=1&a=AAA&s=BBB', expires_in: 300}),
+    'GET /api/remote/pairing/requests': () => ({requests: pairingReqs}),
+    'POST /api/remote/pairing/requests/a1b2c3d4e5f60708/confirm': () => { pairingReqs = []; return {ok: true, confirmed: true}; },
+    'GET /api/remote/devices': () => ({devices}),
+    'POST /api/remote/devices/dev-1/revoke': () => { devices = []; return {ok: true, revoked: true}; },
+    'POST /api/remote/identity/reset': () => ({ok: true, agent_id: 'new-agent'}),
+    'GET /api/feishu/settings': () => ({enabled: false, domain: 'feishu', app_id: 'cli_abc', app_secret_set: true, recipient: null, allowed_operators: [], categories: {completion: true, approval: true, question: true, error: true}, endpoints: null, projects: null}),
+    'GET /api/feishu/status': () => ({enabled: false, connection_state: 'idle', detected_open_id: 'ou_captured_123', setup_steps: []}),
+    'POST /api/feishu/test-token': () => ({ok: true, expires_in: 7200}),
+    'PUT /api/feishu/settings': ({body}) => ({ok: true, settings: {...body, app_secret_set: true}, status: {enabled: true, connection_state: 'connected', detected_open_id: 'ou_captured_123'}}),
+    'POST /api/feishu/test-card': () => ({ok: true, message_id: 'om_123'}),
+    'GET /api/admin/storage': () => ({db_path: '/tmp/tatai/board-state.sqlite3', db_size_bytes: 65536, schema_version: 2, total_data_bytes: 131072, ephemeral_total_bytes: 4096, table_counts: {observed_sessions: 5}, directories: {uploads: {files: 2, bytes: 4096}}}),
+    'POST /api/admin/storage/prune': ({body}) => ({ok: true, prune: {dry_run: body.dry_run, removed_files: 2, removed_bytes: 4096}}),
+    'POST /api/admin/storage/clear': ({body}) => ({ok: true, cleared: body}),
+    'GET /api/admin/app-prefs': () => ({app_prefs: {onboarding_completed: true, onboarding_dismissed: false, auto_open_at_login: true}}),
+    'PUT /api/admin/app-prefs': ({body}) => ({ok: true, app_prefs: {onboarding_completed: true, onboarding_dismissed: false, ...body}}),
+  });
+
+  const settings = createSettings({
+    net,
+    isRelay: false,
+    document: doc,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    onOpenOnboarding: () => { onboardingReopened = true; },
+  });
+
+  // Tab 1: Hosts
+  await settings.open('hosts');
+  assert.equal(settings.isOpen(), true);
+  assert.ok(doc.querySelector('[data-host-card="codex"]'));
+  assert.ok(doc.querySelector('[data-host-card="claude"]'));
+  doc.querySelector('[data-host-action="install"][data-host="claude"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/hosts/claude/install'));
+  doc.querySelector('[data-agy-mode="cli"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/antigravity-transport' && c.body.mode === 'cli'));
+
+  // Tab 2: Permissions
+  await settings.switchTab('permissions');
+  assert.equal(doc.querySelector('[data-endpoint-tier="codex_cli"]').value, 'ask');
+  assert.equal(doc.querySelector('[data-endpoint-tier="claude_cli"]').value, 'ask');
+  // Batch set auto_edit
+  doc.querySelector('[data-batch-tier="auto_edit"]').click();
+  assert.equal(doc.querySelector('[data-endpoint-tier="codex_cli"]').value, 'auto_edit');
+  // Selecting turbo shows risk warning
+  const claudeSel = doc.querySelector('[data-endpoint-tier="claude_cli"]');
+  claudeSel.value = 'turbo';
+  claudeSel.dispatchEvent({type: 'change', target: claudeSel});
+  assert.match(doc.body.textContent, /风险提示.*完全免授权/);
+  doc.querySelector('[data-action="save-permissions"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  const permPut = net.calls.find((c) => c.method === 'PUT' && c.path === '/api/permissions');
+  assert.ok(permPut && permPut.body.configured === true && permPut.body.tiers.codex_cli === 'auto_edit');
+
+  // Tab 3: Remote + Pure SVG QR + 6-digit SAS confirmation + Reset identity
+  await settings.switchTab('remote');
+  assert.equal(doc.querySelector('[data-sas-code="482 913"]').textContent, '482 913');
+  doc.querySelector('[data-action="generate-qr"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(doc.querySelector('.cn-qr-svg'), 'QR SVG should be rendered locally');
+  doc.querySelector('[data-pairing-action="confirm"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/remote/pairing/requests/a1b2c3d4e5f60708/confirm'));
+  // Reset identity double-confirmation
+  doc.querySelector('[data-action="ask-reset-identity"]').click();
+  doc.querySelector('[data-action="confirm-reset-identity"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/remote/identity/reset' && c.body.confirm === true));
+
+  // Tab 4: Feishu verify & connect + adopt detected_open_id + test card
+  await settings.switchTab('feishu');
+  assert.match(doc.body.textContent, /Secret 已设置/);
+  doc.querySelector('[data-action="feishu-test-token"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/feishu/test-token'));
+  assert.match(doc.body.textContent, /使用长连接接收回调.*card\.action\.trigger/);
+  doc.querySelector('[data-action="adopt-detected-open-id"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/feishu/settings' && c.body.adopt_detected_open_id === true));
+  doc.querySelector('[data-action="feishu-test-card"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/feishu/test-card'));
+
+  // Tab 5: Storage dry-run preview & CLEAR confirmation gate
+  await settings.switchTab('storage');
+  doc.querySelector('[data-action="storage-prune-preview"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/storage/prune' && c.body.dry_run === true));
+  assert.equal(doc.querySelector('[data-action="storage-clear-all"]').disabled, true);
+  const clearInput = doc.querySelector('[data-field="clear-confirm-input"]');
+  clearInput.value = 'CLEAR';
+  clearInput.dispatchEvent({type: 'input', target: clearInput});
+  assert.equal(doc.querySelector('[data-action="storage-clear-all"]').disabled, false);
+  doc.querySelector('[data-action="storage-clear-all"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/storage/clear' && c.body.confirm === 'CLEAR'));
+
+  // Tab 6: About & auto-open toggle & reopen onboarding
+  await settings.switchTab('about');
+  assert.match(doc.body.textContent, /Apache-2\.0/);
+  assert.match(doc.body.textContent, /端到端加密/);
+  const autoOpen = doc.querySelector('[data-field="auto-open-at-login"]');
+  autoOpen.checked = false;
+  autoOpen.dispatchEvent({type: 'change', target: autoOpen});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/admin/app-prefs' && c.body.auto_open_at_login === false));
+  doc.querySelector('[data-action="reopen-onboarding"]').click();
+  assert.equal(onboardingReopened, true);
+  assert.equal(settings.isOpen(), false);
+});
+
+// ----- 3. Relay Shell Graceful Degradation -----------------------------------------------------------------
+
+test('Settings and Health degrade gracefully in relay shell mode without calling local-only admin endpoints', async () => {
+  const {createSettings} = await importWebModule('settings/index.js');
+  const {createHealth} = await importWebModule('health/index.js');
+  const {doc} = createMockDocument();
+  const net = makeFakeNet({
+    'GET /api/permissions': () => samplePermissions({configured: true, allowRemote: false, local: false}),
+    'GET /api/remote/pairing/requests': () => ({requests: [{attempt_id: '1122334455667788', device_name: 'iPad', verification_code: '654 321', expires_in: 90}]}),
+    'POST /api/remote/pairing/requests/1122334455667788/reject': () => ({ok: true, rejected: true}),
+    'GET /api/antigravity-transport': () => ({mode: 'app', sidecar_connected: true, cli_available: true}),
+  });
+
+  const settings = createSettings({net, isRelay: true, document: doc, setIntervalFn: () => 1, clearIntervalFn: () => {}});
+  await settings.open();
+  assert.match(doc.body.textContent, /当前为远程连接，宿主插件、飞书密钥与数据清理请在电脑端设置/);
+  assert.equal(doc.querySelector('[data-endpoint-tier="codex_cli"]').disabled, true);
+  await settings.switchTab('remote');
+  assert.equal(doc.querySelector('[data-sas-code="654 321"]').textContent, '654 321');
+  doc.querySelector('[data-pairing-action="reject"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.path === '/api/remote/pairing/requests/1122334455667788/reject'));
+  await settings.switchTab('feishu');
+  await settings.switchTab('storage');
+  settings.close();
+
+  const health = createHealth({net, isRelay: true, document: doc});
+  await health.open();
+  assert.match(doc.body.textContent, /当前为远程连接模式/);
+  health.close();
+
+  assert.equal(net.calls.some((c) => c.path.startsWith('/api/admin/') || c.path.startsWith('/api/feishu/')), false);
+});
+
+// ----- 4. Health Panel (M4-2) ------------------------------------------------------------------------------
+
+test('Health panel highlights unverified versions, log failures, spool count, and runs one-click repair/reconnect', async () => {
+  const {createHealth} = await importWebModule('health/index.js');
+  const {doc} = createMockDocument();
+  let summarySeen = null;
+  const net = makeFakeNet({
+    'GET /api/admin/health': () => sampleHealth({translocated: false, unverified: true}),
+    'POST /api/admin/hosts/antigravity/repair': () => ({ok: true, host: 'antigravity', action: 'repair'}),
+    'POST /api/remote/reconnect': () => ({ok: true, status: {enabled: true, state: 'online'}}),
+    'POST /api/feishu/reconnect': () => ({ok: true, status: {enabled: true, connection_state: 'connected'}}),
+  });
+
+  const health = createHealth({
+    net,
+    isRelay: false,
+    document: doc,
+    onSummaryChange: (s) => { summarySeen = s; },
+  });
+  await health.open({probe: true, refresh: true});
+  assert.equal(summarySeen.overall_status, 'warn');
+  assert.equal(summarySeen.spool_pending, 3);
+  assert.match(doc.body.textContent, /未验证的版本，可能不稳定/);
+  assert.match(doc.body.textContent, /待重放事件 3 条/);
+  assert.match(doc.body.textContent, /lsof 端口检查超时/);
+
+  doc.querySelector('[data-health-repair-host="antigravity"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/hosts/antigravity/repair'));
+
+  doc.querySelector('[data-health-reconnect="feishu"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/feishu/reconnect'));
+  health.close();
+});
+
+// ----- 5. First-Run 6-Step Onboarding Wizard (M4-3) --------------------------------------------------------
+
+test('Onboarding auto-open guard, dismiss-later, and 6-step completion without preselecting turbo', async () => {
+  const {createOnboarding} = await importWebModule('onboarding/index.js');
+
+  // Guard: already configured -> never auto-opens
+  {
+    const {doc} = createMockDocument();
+    const net = makeFakeNet({
+      'GET /api/admin/app-prefs': () => ({app_prefs: {onboarding_completed: false, onboarding_dismissed: false, auto_open_at_login: true}}),
+      'GET /api/permissions': () => samplePermissions({configured: true}),
+    });
+    const ob = createOnboarding({net, isRelay: false, document: doc});
+    assert.equal(await ob.maybeAutoOpen(), false);
+    assert.equal(ob.isOpen(), false);
+  }
+
+  // Full 6-step flow when unconfigured & not dismissed
+  const {doc} = createMockDocument();
+  let completed = false;
+  const net = makeFakeNet({
+    'GET /api/admin/app-prefs': () => ({app_prefs: {onboarding_completed: false, onboarding_dismissed: false, auto_open_at_login: true}}),
+    'PUT /api/admin/app-prefs': ({body}) => ({ok: true, app_prefs: body}),
+    'GET /api/permissions': () => samplePermissions({configured: false}),
+    'PUT /api/permissions': ({body}) => ({ok: true, ...samplePermissions({configured: true}), ...body}),
+    'GET /api/admin/health': () => sampleHealth({translocated: false, unverified: true}),
+    'POST /api/admin/hosts/claude/install': () => ({ok: true, host: 'claude'}),
+    'GET /api/remote/settings': () => ({enabled: false, relay_url: ''}),
+    'GET /api/remote/status': () => ({enabled: false, state: 'disabled'}),
+    'GET /api/remote/pairing/requests': () => ({requests: []}),
+  });
+
+  const ob = createOnboarding({
+    net,
+    isRelay: false,
+    document: doc,
+    onComplete: () => { completed = true; },
+  });
+  assert.equal(await ob.maybeAutoOpen(), true);
+  assert.equal(ob.currentStep(), 1);
+  assert.match(doc.body.textContent, /文稿 \/ 桌面 \/ 下载/);
+
+  // Step 2: Detect
+  await ob.goToStep(2);
+  assert.match(doc.body.textContent, /未验证版本/);
+
+  // Step 3: Install selected (claude is detected & not configured)
+  await ob.goToStep(3);
+  doc.querySelector('[data-onboard-action="install-selected"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/admin/hosts/claude/install'));
+
+  // Step 4: Permissions — NEVER preselects turbo
+  await ob.goToStep(4);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-tier="codex_cli"]').value, 'ask');
+  assert.equal(doc.querySelector('[data-onboard-endpoint-tier="claude_cli"]').value, 'ask');
+  doc.querySelector('[data-onboard-action="save-permissions"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ob.currentStep(), 5);
+  const putPerm = net.calls.find((c) => c.method === 'PUT' && c.path === '/api/permissions');
+  assert.equal(putPerm.body.tiers.codex_cli, 'ask');
+  assert.equal(putPerm.body.configured, true);
+
+  // Step 5 -> Step 6 (skippable)
+  await ob.goToStep(6);
+  assert.equal(doc.querySelector('[data-field="onboard-auto-open"]').checked, true);
+  doc.querySelector('[data-onboard-action="finish"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(completed, true);
+  assert.equal(ob.isOpen(), false);
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/admin/app-prefs' && c.body.onboarding_completed === true && c.body.auto_open_at_login === true));
+
+  // Dismiss later test
+  await ob.open({startStep: 1});
+  doc.querySelector('[data-onboard-action="dismiss-later"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ob.isOpen(), false);
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/admin/app-prefs' && c.body.onboarding_dismissed === true));
+});
+
+// ----- 6. Part D: Strict-CSP PDF Relay Preview & Host-Matrix G5/G7/G12/G15/G16 -----------------------------
+
+test('Relay shell PDF preview renders file card with ZERO <iframe> and blob open/download actions', async () => {
+  const {doc} = createMockDocument();
+  const ids = ['file-preview-modal', 'file-preview-title', 'file-preview-path', 'file-preview-download', 'file-preview-body', 'file-preview-back'];
+  const map = new Map();
+  for (const id of ids) {
+    const node = doc.createElement(id === 'file-preview-download' ? 'a' : 'div');
+    node.id = id;
+    map.set(id, node);
+  }
+  const scope = {
+    $: (id) => map.get(id) || null,
+    document: doc,
+    selected: 's1',
+    draft: null,
+    history: {state: {}, pushState() {}, back() {}},
+    location: {pathname: '/', search: ''},
+    AbortController,
+    URL: {createObjectURL: () => 'blob:strict-csp-pdf', revokeObjectURL() {}},
+    boardPath: (p) => p,
+    readJson: async (r) => JSON.parse(await r.text()),
+    Tatai: {
+      shell: {mode: 'relay', strictCsp: true},
+      relay: {mode: 'relay'},
+      net: {
+        isRelay: true,
+        transport: {name: 'relay'},
+        request: async (url) => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({kind: 'pdf', name: 'spec.pdf', path: '/work/spec.pdf', size: 20480, raw_url: '/api/sessions/s1/file-raw?x=1', download_url: '/api/sessions/s1/file-raw?x=1&download=1'}),
+          blob: async () => new Blob(['%PDF-1.7']),
+        }),
+      },
+    },
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('file-preview.js'), scope);
+
+  await scope.openFilePreview('/work/spec.pdf', {sessionId: 's1'});
+  await new Promise((r) => setTimeout(r, 10));
+  const body = map.get('file-preview-body');
+  assert.equal(body.querySelectorAll('iframe').length, 0, 'relay shell must NEVER insert an <iframe> for PDF');
+  const card = body.querySelector('.preview-pdf-card');
+  assert.ok(card, 'PDF info card must render in relay shell');
+  const openLink = card.querySelector('a');
+  assert.equal(openLink.href, 'blob:strict-csp-pdf');
+  assert.equal(openLink.hidden, false);
+});
+
+test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknown & App draft model, G15 TRAE boundary, G16 isOther question', async () => {
+  const {doc} = createMockDocument();
+  const controls = new Map();
+  const makeCtrl = (id, tag = 'div') => {
+    const el = doc.createElement(tag);
+    el.id = id;
+    controls.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'detail-head', 'composer-area', 'detail-title', 'detail-status', 'detail-id', 'detail-usage',
+    'open-app', 'copy-screen', 'send', 'settings-toggle', 'settings-summary', 'settings-panel',
+    'settings-hint', 'agy-transport-row', 'agy-transport-current', 'agy-transport-switch',
+    'prompt', 'photo-picker', 'followup-state', 'relay-state', 'confirmation-review',
+    'confirmation-review-text', 'approval', 'approval-detail', 'approve', 'decline',
+    'approval-error', 'question-title', 'confirm-before', 'quote-preview', 'quote-preview-text',
+    'model-chips', 'effort-chips', 'new-task-note', 'shell', 'messages', 'question-panel',
+    'question-forms', 'question-notice',
+  ]) makeCtrl(id, id === 'prompt' ? 'textarea' : id === 'confirm-before' ? 'input' : 'div');
+  makeCtrl('model-select', 'select');
+  makeCtrl('effort-select', 'select');
+
+  const postedThreads = [];
+  const postedQuestions = [];
+  const scope = {
+    $: (id) => controls.get(id) || null,
+    document: doc,
+    Option: function Option(text, value) {
+      const o = doc.createElement('option');
+      o.text = text;
+      o.textContent = text;
+      o.value = value;
+      return o;
+    },
+    Event: class Event { constructor(type) { this.type = type; } },
+    messages: controls.get('messages'),
+    tasks: [],
+    selected: null,
+    draft: null,
+    pendingPhotos: [],
+    modelCatalog: [
+      {id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high'], default_effort: 'medium'},
+    ],
+    antigravityStatus: {transport_mode: 'app', sidecar_connected: true},
+    settingsSignature: '',
+    chosenModel: '',
+    chosenEffort: '',
+    busy: false,
+    interruptBusy: false,
+    interruptNotice: '',
+    followup: null,
+    questionGroups: [],
+    questionSignature: '',
+    questionConnected: true,
+    questionDrafts: new Map(),
+    questionSends: new Map(),
+    confirmationBySession: new Map(),
+    quote: null,
+    newTaskHost: 'claude',
+    idPattern: /^[a-f0-9-]{8,}$/i,
+    promptDrafts: {load: () => '', save() {}},
+    hostIcon: () => doc.createElement('span'),
+    localBoard: () => true,
+    claudeAppLink: () => '',
+    providerName: (p) => ({codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity', trae: 'TRAE'}[p] || p),
+    hookQueuedProvider: (p) => p === 'claude' || p === 'antigravity',
+    currentApprovalAttempt: () => null,
+    selectedProvider: () => null,
+    uiText: (_k, fb) => fb,
+    newRequestId: () => 'req-g16',
+    saveListScroll() {},
+    select() {},
+    showTask() {},
+    schedulePromptResize() {},
+    clearPendingPhotos() {},
+    navigateToTask() {},
+    navigateBackToList() {},
+    async refresh() {},
+    async refreshQuestions() {},
+    async refreshMessages() {},
+    async awaitNewSession() {},
+    readJson: async (r) => JSON.parse(await r.text()),
+    async fetch(url, opts = {}) {
+      if (url === '/api/threads') {
+        postedThreads.push(JSON.parse(opts.body));
+        return {ok: true, text: async () => JSON.stringify({ok: true, threadId: '11111111-2222-3333-4444-555555555555'})};
+      }
+      if (url.includes('/questions')) {
+        postedQuestions.push(JSON.parse(opts.body));
+        return {ok: true, text: async () => JSON.stringify({ok: true, notice: '已提交'})};
+      }
+      if (url.startsWith('/api/projects')) return {ok: true, text: async () => '{"projects":[]}'};
+      if (url.startsWith('/api/folders')) return {ok: true, text: async () => '{"claudeTrusted":true}'};
+      return {ok: true, text: async () => '{}'};
+    },
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('settings.js', 'composer.js', 'new-task.js', 'draft.js', 'draft-composer.js', 'questions.js'), scope);
+
+  // G5: Codex draft unlocks model & effort picker and sends them in POST /api/threads
+  scope.draft = {host: 'codex', name: 'Repo', root: '/work/repo', id: 'd1', sending: false, error: '', model: 'gpt-5.3-codex', effort: 'high'};
+  scope.renderDraft();
+  assert.equal(controls.get('settings-toggle').hidden, false);
+  assert.equal(controls.get('model-select').disabled, false);
+  assert.equal(controls.get('effort-select').disabled, false);
+  controls.get('prompt').value = 'Start codex task';
+  await scope.sendDraft();
+  assert.equal(postedThreads[0].model, 'gpt-5.3-codex');
+  assert.equal(postedThreads[0].effort, 'high');
+
+  // G7: Claude new-task & draft note
+  scope.newTaskHost = 'claude';
+  scope.renderHostChoice();
+  assert.match(controls.get('new-task-note').textContent, /Claude Code 命令行端，可在看板或终端继续/);
+  scope.draft = {host: 'claude', name: 'Repo', root: '/work/repo', id: 'd2', sending: false, error: '', trusted: true, model: '', effort: ''};
+  scope.renderDraftIntro();
+  assert.match(controls.get('messages').textContent, /Claude Code 命令行端，可在看板或终端继续/);
+
+  // G12: Antigravity missing effort displays 「深度未知」 & App draft unlocks model-select and sends model only
+  scope.antigravityStatus = {transport_mode: 'cli', sidecar_connected: true};
+  scope.renderSettings({provider: 'antigravity', model: 'gemini-4-neon-high', effort: ''});
+  assert.match(controls.get('settings-summary').textContent, /深度未知/);
+  scope.antigravityStatus = {transport_mode: 'app', sidecar_connected: true};
+  scope.draft = {host: 'antigravity', name: 'Repo', root: '/work/repo', id: 'd3', sending: false, error: '', model: 'gemini-4-neon-high', effort: 'high'};
+  scope.renderDraft();
+  assert.equal(controls.get('model-select').disabled, false);
+  assert.equal(controls.get('effort-select').disabled, true);
+  controls.get('prompt').value = 'Start agy app task';
+  await scope.sendDraft();
+  assert.equal(postedThreads[1].model, 'gemini-4-neon-high');
+  assert.equal(postedThreads[1].effort, undefined);
+
+  // G15: TRAE composer capability boundary
+  scope.draft = null;
+  scope.selected = 'trae-1';
+  scope.renderComposer({session_id: 'trae-1', provider: 'trae', status: 'completed'});
+  assert.match(controls.get('followup-state').textContent, /在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作/);
+
+  // G16: Question card isOther validation, custom focus, submission, and autoResolutionMs deadline hint
+  scope.questionGroups = [{
+    kind: 'antigravity',
+    id: 'q-g16',
+    turn_id: 't-1',
+    autoResolutionMs: 120000,
+    questions: [{
+      id: 'q0',
+      question: '请选择数据库',
+      options: [{label: 'SQLite'}, {label: '其他方案', isOther: true}],
+    }],
+  }];
+  scope.questionSignature = '';
+  scope.renderQuestions();
+  const form = controls.get('question-forms').children[0];
+  assert.match(form.textContent, /自动超时处理.*2 分钟/);
+  const field = form.children[0];
+  const otherRadio = field.children[2].children[0];
+  const customInput = field.children[3];
+  assert.equal(otherRadio.dataset.isOther, 'true');
+  otherRadio.checked = true;
+  otherRadio.dispatchEvent({type: 'change', target: otherRadio});
+  assert.equal(customInput.focused, true);
+
+  // Submitting with isOther selected but empty custom text must be blocked!
+  await form.dispatchEvent({type: 'submit', preventDefault() {}});
+  assert.equal(postedQuestions.length, 0);
+  assert.match(form.textContent, /请填写自定义回答/);
+
+  // Fill custom text and submit -> submits custom text instead of literal "其他方案"
+  customInput.value = 'DuckDB';
+  customInput.dispatchEvent({type: 'input', target: customInput});
+  await form.dispatchEvent({type: 'submit', preventDefault() {}});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(postedQuestions.length, 1);
+  assert.equal(postedQuestions[0].answers.q0, 'DuckDB');
+});

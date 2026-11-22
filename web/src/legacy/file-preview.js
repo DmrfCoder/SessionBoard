@@ -13,6 +13,10 @@ function previewUsesBlobTransport(){
   return typeof Tatai!=='undefined'&&!!Tatai?.net?.transport&&Tatai.net.transport.name!=='direct';
 }
 
+function previewIsRelayShell(){
+  return typeof Tatai!=='undefined'&&(Boolean(Tatai?.shell)||Tatai?.relay?.mode==='relay'||Tatai?.net?.isRelay===true);
+}
+
 function revokePreviewBlobs(){
   while(previewBlobUrls.length){
     const url=previewBlobUrls.pop();
@@ -128,6 +132,47 @@ function renderFilePreview(data,sid){
     return;
   }
   if(data.kind==='pdf'){
+    const signal=previewAbort?.signal;
+    if(previewIsRelayShell()){
+      // Strict-CSP relay shell has `default-src 'none'` (no `frame-src`), so never insert an <iframe>.
+      const card=document.createElement('div');card.className='preview-pdf-card';
+      const head=document.createElement('div');head.className='preview-pdf-card-head';
+      const icon=document.createElement('span');icon.className='preview-pdf-icon';icon.textContent='📄';
+      const info=document.createElement('div');
+      const nameEl=document.createElement('h3');nameEl.className='preview-pdf-card-title';nameEl.textContent=data.name||'PDF 文档';
+      const metaEl=document.createElement('div');metaEl.className='preview-pdf-card-meta';metaEl.textContent='PDF 文档'+(Number.isFinite(data.size)?' · '+formatByteSize(data.size):'');
+      info.append(nameEl,metaEl);
+      head.append(icon,info);
+      const noteEl=document.createElement('p');noteEl.className='preview-pdf-card-note';noteEl.textContent='端到端加密远程模式下不内嵌 PDF 框，点击下方按钮在新标签页安全查看或下载到本地。';
+      const actions=document.createElement('div');actions.className='preview-pdf-card-actions';
+      const openLink=document.createElement('a');openLink.className='preview-pdf-primary';openLink.target='_blank';openLink.rel='noopener noreferrer';openLink.textContent='在新标签页打开 PDF ↗';openLink.hidden=true;
+      const statusEl=document.createElement('span');statusEl.className='preview-pdf-card-meta';statusEl.textContent='正在通过加密通道加载 PDF…';
+      actions.append(openLink);
+      if(data.download_url){
+        const dlBtn=document.createElement('button');dlBtn.type='button';dlBtn.className='subtle-button';dlBtn.textContent='下载 PDF';
+        dlBtn.addEventListener('click',event=>{
+          event.preventDefault();
+          triggerPreviewDownload(data.download_url,data.name||'document.pdf');
+        });
+        actions.append(dlBtn);
+      }
+      actions.append(statusEl);
+      card.append(head,noteEl,actions);
+      body.append(card);
+      fetchPreviewBlobUrl(data.raw_url,signal).then(blobUrl=>{
+        if(!filePreviewOpen||previewCurrent?.data!==data||signal?.aborted){
+          try{URL.revokeObjectURL(blobUrl)}catch{}
+          return;
+        }
+        previewBlobUrls.push(blobUrl);
+        openLink.href=blobUrl;openLink.hidden=false;
+        statusEl.remove?.();
+      }).catch(err=>{
+        if(err?.name==='AbortError'||!filePreviewOpen||previewCurrent?.data!==data)return;
+        statusEl.textContent=err?.message||'无法加载 PDF 文件';
+      });
+      return;
+    }
     const wrap=document.createElement('div');wrap.className='preview-pdf-wrap';
     const bar=document.createElement('div');bar.className='preview-pdf-bar';
     const openLink=document.createElement('a');openLink.className='subtle-button';openLink.target='_blank';openLink.rel='noopener noreferrer';openLink.textContent='在新标签页打开 PDF ↗';
@@ -135,7 +180,6 @@ function renderFilePreview(data,sid){
     bar.append(openLink,hint);
     const frame=document.createElement('iframe');frame.className='preview-pdf-frame';frame.title=data.name||'PDF 预览';
     wrap.append(bar,frame);body.append(wrap);
-    const signal=previewAbort?.signal;
     if(previewUsesBlobTransport()||typeof URL?.createObjectURL==='function'){
       openLink.hidden=true;
       const statusEl=document.createElement('span');statusEl.textContent='正在加载 PDF…';

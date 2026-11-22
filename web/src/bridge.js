@@ -6,18 +6,28 @@
 //                    image, plus use() to switch transports and the current `transport`.
 //   Tatai.i18n       UI copy dictionary and `t(key, vars)` helper (web/src/i18n/zh-CN.js).
 //   Tatai.approvals  unified approval ticket cards & composer permission tier UI (web/src/approvals/).
-//
-// Modules added later hang their own namespace here, e.g. Tatai.settings.
+//   Tatai.settings   six-tab local console settings modal (web/src/settings/).
+//   Tatai.health     four-host & channel health panel + one-click repair (web/src/health/).
+//   Tatai.onboarding first-run six-step onboarding wizard (web/src/onboarding/).
 import {createApprovals} from './approvals/index.js';
+import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
 import {createNet, createDirectTransport, pageBase} from './net/index.js';
+import {createOnboarding} from './onboarding/index.js';
+import {createSettings} from './settings/index.js';
 
 const net = createNet(createDirectTransport({base: pageBase()}));
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n});
+const settings = createSettings({net, i18n, isRelay: false});
+const health = createHealth({net, i18n, isRelay: false});
+const onboarding = createOnboarding({net, i18n, isRelay: false});
 
 globalThis.Tatai = {
   net,
   i18n,
   approvals,
+  settings,
+  health,
+  onboarding,
 };

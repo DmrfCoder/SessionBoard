@@ -8,6 +8,7 @@ function schedulePoll(){
 
 function kick(){
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
+  if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
   kickTimer=setTimeout(()=>{refresh()},120)
 }
