@@ -1,0 +1,14 @@
+/* Process log: one compact line per step, appended like a terminal log. */
+.process-list{font-size:13px;line-height:1.55}
+.process-entry,.process-entry+.process-entry{position:relative;display:grid;grid-template-columns:44px minmax(0,1fr);gap:8px;margin:0;padding:3px 6px;border:0;border-radius:5px}
+.process-entry:hover,.process-entry:focus-within{background:#edf2f6;outline:0}
+.process-time{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:#8a9aab;padding-top:1px;white-space:nowrap}
+.process-content p{margin:0 0 .35em}
+.process-content ul,.process-content ol{margin:.2em 0 .35em}
+.process-content pre{margin:.3em 0 .4em;padding:8px 10px}
+.process-content h1,.process-content h2,.process-content h3{margin:.4em 0 .2em;font-size:1em}
+.process-content>*:last-child{margin-bottom:0}
+.process-actions{position:absolute;top:1px;right:4px;display:none;gap:8px;padding:0 6px;border-radius:5px;background:#edf2f6}
+.process-entry:hover .process-actions,.process-entry:focus-within .process-actions{display:flex}
+.process-actions .quote-button{opacity:1;margin:0;padding:2px 0}
+.process-details[open] summary{margin-bottom:6px}

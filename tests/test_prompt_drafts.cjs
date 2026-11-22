@@ -1,6 +1,6 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const code=html.slice(html.indexOf('  function createDraftStore('),html.indexOf('  let draftStorage='));
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const {legacy}=require('./harness/frontend.cjs');
+const code=legacy('prompt-drafts.js');
 const env={};vm.createContext(env);vm.runInContext(code,env);
 function storage(){const data=new Map();return{data,getItem:k=>data.has(k)?data.get(k):null,setItem:(k,v)=>data.set(k,String(v)),removeItem:k=>data.delete(k)}}
 {

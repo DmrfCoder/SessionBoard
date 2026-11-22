@@ -1,0 +1,213 @@
+// Sent follow-ups shown until the board's conversation contains them (the outbox).
+
+// How many server messages already read as this sent item. The list can shrink and reorder while a
+// turn settles (a next-step box merging into its final answer), so position alone is unreliable.
+function landedCount(item){
+  return serverMessages.filter(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))).length
+}
+
+function optimisticItems(id){
+  if(!optimisticBySession.has(id))optimisticBySession.set(id,[]);
+  return optimisticBySession.get(id)
+}
+
+function updateClaudeDelivery(item,state,provider='claude'){
+  if(state?.status==='moved'){
+    item.state='moved';
+    item.movedTo=state.moved_to||'';
+    item.error='';
+    return
+  }
+  if(['starting','running','completed','needs_approval'].includes(state?.status)){item.state='delivered';item.error='';return}
+  if(state?.status==='canceled'||(state?.status==='failed'&&state?.stopped)){
+    item.state='canceled';
+    item.stopped=!!state?.stopped;
+    item.error='';
+    return
+  }
+  if(state?.status==='failed'){
+    if(state?.delivery_uncertain){
+      item.state='uncertain';
+      item.error=state.error||'请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'
+    }else{
+      item.state='failed';
+      item.retryFreshId=true;
+      item.error=state.error||'CLI 执行失败，请重试'
+    }
+    return
+  }
+  item.state='queued';
+  item.error=''
+}
+
+function nextStepNode(step){
+  const box=document.createElement('div');
+  box.className='next-step';
+  if(step.recap){
+    const recap=document.createElement('div');
+    recap.className='next-step-recap';
+    recap.textContent=step.recap;
+    box.append(recap)
+  }
+  const ask=document.createElement('div');
+  ask.className='next-step-ask';
+  ask.textContent=step.ask;
+  box.append(ask);
+  const row=document.createElement('div');
+  row.className='next-step-actions';
+  const pending=optimisticItems(selected).some(x=>!['failed','canceled'].includes(x.state));
+  let appOnly=false;
+  for(const [index,action] of step.actions.entries()){
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=action.label;
+    if(index===0)button.className='primary';
+    if(action.app_action){
+      appOnly=true;
+      button.disabled=true;
+      button.title='这一项要在 Claude App 里点'
+    }else{
+      button.disabled=pending;
+      button.addEventListener('click',()=>{
+        for(const other of row.querySelectorAll('button'))other.disabled=true;
+        sendChoice(action.label)
+      })
+    }
+    row.append(button)
+  }
+  box.append(row);
+  if(appOnly){
+    const note=document.createElement('div');
+    note.className='next-step-note';
+    note.textContent='灰色按钮是 Claude App 自身的操作，只能在 App 里点。';
+    box.append(note)
+  }
+  return box
+}
+
+function sendChoice(text){
+  const id=selected;
+  if(!id||busy)return;
+  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  item.baselineMatches=landedCount(item);
+  optimisticItems(id).push(item);
+  renderConversation();
+  conversationScroller.latest();
+  showTask();
+  sendFollowup(item)
+}
+
+async function dismissOutbox(item){
+  const id=item.sessionId||selected;
+  if(!id||item.dismissing)return;
+  item.dismissing=true;
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dismiss:item.requestId})});
+    if(!response.ok&&response.status!==404){
+      const data=await readJson(response).catch(()=>({}));
+      throw Error(data.error||'移除失败')
+    }
+    const list=optimisticItems(id),idx=list.findIndex(x=>x.requestId===item.requestId);
+    if(idx>=0){
+      for(const photo of list[idx].photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
+      list.splice(idx,1)
+    }
+    if(selected===id){renderConversation();await refreshFollowup()}
+  }catch(e){
+    item.dismissing=false;
+    if(selected===id){
+      followup={...(followup||{}),notice:e.message||'移除失败'};
+      showTask()
+    }
+  }
+}
+
+function optimisticNode(item){
+  const section=document.createElement('section');
+  section.className='message user optimistic';
+  const head=document.createElement('div');
+  head.className='message-head';
+  const label=document.createElement('strong');
+  label.textContent='使用者';
+  const state=document.createElement('span');
+  state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
+  state.textContent=item.state==='sending'?'发送中…':item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  head.append(label,state);
+  if(item.state==='moved'&&item.movedTo){
+    const target=item.movedTo;
+    state.classList.add('moved-link');
+    state.setAttribute('role','link');
+    state.title='打开接手这条追问的新会话';
+    state.addEventListener('click',()=>{navigateToTask(target,true);refresh()})
+  }
+  if(item.state==='failed'){
+    const retry=document.createElement('button');
+    retry.className='retry-button';
+    retry.type='button';
+    retry.textContent='重试';
+    retry.addEventListener('click',()=>{
+      item.retryOf=item.requestId;
+      item.retryFreshId=true;
+      return sendFollowup(item)
+    });
+    head.append(retry)
+  }
+  if(item.state==='failed'||item.state==='canceled'){
+    const dismiss=document.createElement('button');
+    dismiss.className='dismiss-button';
+    dismiss.type='button';
+    dismiss.textContent='移除';
+    dismiss.title='从所有设备移除这条未执行的追问记录';
+    dismiss.addEventListener('click',()=>dismissOutbox(item));
+    head.append(dismiss)
+  }
+  const bubble=document.createElement('div');
+  bubble.className='bubble';
+  if(item.quote){
+    const cited=document.createElement('div');
+    cited.className='quote-preview';
+    const text=document.createElement('div');
+    text.className='quote-preview-text';
+    text.textContent='引用 '+(item.quote.role==='user'?'使用者':providerName(selectedProvider()))+'：'+item.quote.text;
+    cited.append(text);
+    bubble.append(cited)
+  }
+  const content=document.createElement('div');
+  content.textContent=item.text;
+  bubble.append(content);
+  if(item.photos?.length){
+    const attachments=document.createElement('div');
+    attachments.className='attachments';
+    for(const photo of item.photos){
+      const image=document.createElement('img');
+      image.src=photo.url;
+      image.alt=photo.file.name;
+      const wrap=document.createElement('div');
+      wrap.className='attachment';
+      wrap.append(image);
+      attachments.append(wrap)
+    }
+    bubble.append(attachments)
+  }else if(item.images?.length){
+    const attachments=document.createElement('div');
+    attachments.className='attachments';
+    for(const img of item.images){
+      const link=document.createElement('a');
+      link.className='attachment';
+      Tatai.net.image(img.url,url=>link.href=url);
+      link.target='_blank';
+      link.rel='noopener noreferrer';
+      const preview=document.createElement('img');
+      Tatai.net.image(img.url,url=>preview.src=url);
+      preview.alt=img.alt||'图片';
+      preview.loading='lazy';
+      const caption=document.createElement('span');
+      caption.textContent=img.alt||'图片';
+      link.append(preview,caption);
+      attachments.append(link)
+    }
+    bubble.append(attachments)
+  }
+  section.append(head,bubble);
+  return section
+}

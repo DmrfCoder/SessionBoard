@@ -1,13 +1,9 @@
 // The open conversation keeps up with the board: no stale-cache lockout, no out-of-order replies,
 // no hung request, an immediate refresh on return, a visible sync state, pushed changes.
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const assert=require('node:assert/strict'),vm=require('node:vm');
 const {getEventListeners}=require('node:events');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const slice=(from,to)=>{const a=html.indexOf(from),b=html.indexOf(to,a);assert.ok(a>=0&&b>a,from);return html.slice(a,b)};
-const code=[slice('  async function fetchBoardJson(','  const $=id=>'),slice('  async function readJson(','  function newDraftId('),
-  slice('  // Splice a /messages reply','  function idbConversationStore('),
-  slice('  // One conversation request at a time','  // Unread sessions that changed'),
-  slice('  async function refreshQuestions(','  async function refreshFollowup(')].join('\n');
+const {legacy}=require('./harness/frontend.cjs');
+const code=legacy('api.js','message-cache.js','sync.js','live-updates.js','live-updates-bindings.js');
 const tick=()=>new Promise(r=>setTimeout(r,0));
 
 function fixture(responses){

@@ -1,9 +1,8 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const html=fs.readFileSync(process.env.DASHBOARD_HTML||'assets/dashboard.html','utf8');
-const slice=(from,to)=>html.slice(html.indexOf(from),html.indexOf(to));
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const {legacy}=require('./harness/frontend.cjs');
 const env={setTimeout};vm.createContext(env);
-vm.runInContext(slice('  function createMessageCache(','  function idbConversationStore('),env);
-vm.runInContext(slice('  function resetIn(','  function quotaLines('),env);
+vm.runInContext(legacy('message-cache.js'),env);
+vm.runInContext(legacy('usage.js'),env);
 (async()=>{
   const saved=new Map(),store={get:async id=>saved.get(id)||null,put:async(id,entry)=>{saved.set(id,entry)}};
   const cache=env.createMessageCache(store,2);
@@ -26,7 +25,7 @@ vm.runInContext(slice('  function resetIn(','  function quotaLines('),env);
 })().catch(e=>{console.error(e);process.exit(1)});
 {
   const env2={};vm.createContext(env2);
-  vm.runInContext(html.slice(html.indexOf('  function activityTime('),html.indexOf('  function promptTime(')+html.slice(html.indexOf('  function promptTime(')).indexOf('\n')+1),env2);
+  vm.runInContext(legacy('task-row.js'),env2);
   const running={session_id:'a',status:'running',prompt_at:100,last_activity_at:900};
   const done={session_id:'b',status:'completed',prompt_at:200,last_activity_at:300};
   const order=()=>[running,done].sort((x,y)=>env2.promptTime(y)-env2.promptTime(x)).map(t=>t.session_id).join('');

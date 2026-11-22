@@ -1,14 +1,9 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
 const {test} = require('node:test');
+const {legacy, page} = require('./harness/frontend.cjs');
 
-const html = fs.readFileSync(process.env.DASHBOARD_HTML || 'assets/dashboard.html', 'utf8');
-function section(start, end) {
-  const a = html.indexOf(start), b = html.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `Missing slice: ${start} -> ${end}`);
-  return html.slice(a, b);
-}
+const html = page();
 
 function makeEl(tag) {
   const listeners = new Map();
@@ -110,18 +105,7 @@ function createFollowupFixture({provider = 'antigravity', serverResponses = [], 
     },
   };
 
-  const code = [
-    section('  async function fetchBoardJson(', '  const $=id=>'),
-    section('  async function readJson(', '  function newDraftId('),
-    section('  // Splice a /messages reply', '  function idbConversationStore('),
-    section('  function providerName(', '  // Running:'),
-    section('  function claudeSettings(', '  function antigravityModelName('),
-    section('  function landedCount(', '  function renderConversation('),
-    section('  // One conversation request at a time', '  // Changes are pushed'),
-    section('  function syncText(', '  // Unread sessions that changed'),
-    section('  async function refreshFollowup(', '  function refresh(){'),
-    section('  async function sendFollowup(', '  function newRequestId('),
-  ].join('\n');
+  const code = legacy('api.js', 'message-cache.js', 'hosts.js', 'outbox.js', 'sync.js', 'followups.js');
 
   vm.createContext(scope);
   vm.runInContext(

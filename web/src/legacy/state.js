@@ -1,0 +1,24 @@
+// Shared page state. The legacy files read and write these bindings directly.
+
+const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map();
+let selectionGeneration=0;
+const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,listSignature='',followup=null,busy=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
+let serverMessages=[],quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[];
+const finalOnlyKey='codex-session-board-final-only:';
+let finalOnly=false;
+let draftStorage=null;
+try{draftStorage=window.localStorage}catch(e){}
+const promptDrafts=createDraftStore(draftStorage,'codex-session-board-draft:');
+let conversationStore=null;
+try{conversationStore=idbConversationStore()}catch(e){}
+const messageCache=createMessageCache(conversationStore,30);
+
+// Freshness of the open conversation: the list's content_stamp says what the board has, shownStamp what is on screen.
+let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0;
+
+let refreshBusy=null,refreshAgain=false,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null,prefetching=false;
+let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
+let questionGroups=[],questionSignature="",questionConnected=false,questionLoading=false;
+const questionDrafts=new Map(),questionSends=new Map();
+const numberFormat=new Intl.NumberFormat('zh-CN');

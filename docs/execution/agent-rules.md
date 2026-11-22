@@ -64,6 +64,7 @@ make test-js T=tests/test_xxx.cjs
 - 沿用所在文件已有的风格；标识符和代码注释用英文；用户可见文案用中文；`docs/` 下的文档用中文。
 - 只做任务说明要求的事。发现任务范围之外的问题，记在交付报告里，不要顺手改。
 - 不把会话内容、个人路径里的隐私信息、令牌写进仓库文件，也不发给任何外部服务。
+- 页面 `assets/dashboard.html` 是 `web/src/` 的构建产物（见 `web/README.md`）。改了前端源码必须 `make build`，把产物和源码一起提交；`make build-check`（产物与源码逐字节一致）是交付门槛之一。不要直接改 `assets/dashboard.html`。
 
 ## 6. 拿不准的时候
 

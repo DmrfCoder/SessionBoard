@@ -1,0 +1,7 @@
+/* Page frame. */
+:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#202a35;background:#eef1f5}
+*{box-sizing:border-box}
+body{margin:0}
+[hidden]{display:none!important}
+button,textarea{font:inherit}
+.shell{width:min(1500px,100%);height:100dvh;min-height:580px;margin:auto;display:grid;grid-template-columns:minmax(290px,360px) minmax(0,1fr);background:#fff;box-shadow:0 0 45px #2634430c}
