@@ -150,3 +150,90 @@ public struct SessionsSnapshot: Equatable, Sendable {
             claude: host("claude"), antigravity: host("antigravity"), trae: host("trae"))
     }
 }
+
+/// `GET /internal/service/activity`: whether stopping or updating the service would interrupt work.
+public struct ServiceActivity: Equatable, Sendable {
+    public var activeCliTurns: Int
+    public var pendingFollowups: Int
+    public var activeCount: Int
+    public var idle: Bool
+
+    public init(activeCliTurns: Int = 0, pendingFollowups: Int = 0, activeCount: Int = 0, idle: Bool = true) {
+        self.activeCliTurns = activeCliTurns
+        self.pendingFollowups = pendingFollowups
+        self.activeCount = activeCount
+        self.idle = idle
+    }
+
+    public static func decode(_ body: Data) -> ServiceActivity? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let activeCount = object["active_count"] as? Int,
+              let idle = object["idle"] as? Bool else { return nil }
+        return ServiceActivity(
+            activeCliTurns: object["active_cli_turns"] as? Int ?? 0,
+            pendingFollowups: object["pending_followups"] as? Int ?? 0,
+            activeCount: activeCount,
+            idle: idle)
+    }
+}
+
+/// `GET /api/summary`: lightweight in-memory session counts and host statuses for the menu bar.
+public struct ServiceSummary: Equatable, Sendable {
+    public var runningCount: Int
+    public var needsActionCount: Int
+    public var unreadCount: Int
+    public var totalCount: Int
+    public var codexAppConnected: Bool?
+    public var codexSessions: Int?
+    public var claude: SessionsSnapshot.HostBlock?
+    public var antigravity: SessionsSnapshot.HostBlock?
+    public var trae: SessionsSnapshot.HostBlock?
+    public var bootedAt: Double?
+    public var eventSeq: Int?
+
+    public init(runningCount: Int = 0, needsActionCount: Int = 0, unreadCount: Int = 0, totalCount: Int = 0,
+                codexAppConnected: Bool? = nil, codexSessions: Int? = nil,
+                claude: SessionsSnapshot.HostBlock? = nil, antigravity: SessionsSnapshot.HostBlock? = nil,
+                trae: SessionsSnapshot.HostBlock? = nil, bootedAt: Double? = nil, eventSeq: Int? = nil) {
+        self.runningCount = runningCount
+        self.needsActionCount = needsActionCount
+        self.unreadCount = unreadCount
+        self.totalCount = totalCount
+        self.codexAppConnected = codexAppConnected
+        self.codexSessions = codexSessions
+        self.claude = claude
+        self.antigravity = antigravity
+        self.trae = trae
+        self.bootedAt = bootedAt
+        self.eventSeq = eventSeq
+    }
+
+    public static func decode(_ body: Data) -> ServiceSummary? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let totalCount = object["total_count"] as? Int,
+              let hosts = object["hosts"] as? [String: Any] else { return nil }
+        func hostBlock(_ key: String) -> SessionsSnapshot.HostBlock? {
+            guard let block = hosts[key] as? [String: Any] else { return nil }
+            return SessionsSnapshot.HostBlock(
+                status: block["status"] as? String,
+                sessions: block["sessions"] as? Int,
+                pluginEnabled: block["plugin_enabled"] as? Bool,
+                transportMode: block["transport_mode"] as? String,
+                sidecarConnected: block["sidecar_connected"] as? Bool)
+        }
+        let codex = hosts["codex"] as? [String: Any]
+        let bootedAt = (object["booted_at"] as? Double) ?? (object["booted_at"] as? Int).map(Double.init)
+        return ServiceSummary(
+            runningCount: object["running_count"] as? Int ?? 0,
+            needsActionCount: object["needs_action_count"] as? Int ?? 0,
+            unreadCount: object["unread_count"] as? Int ?? 0,
+            totalCount: totalCount,
+            codexAppConnected: codex?["relay_connected"] as? Bool,
+            codexSessions: codex?["sessions"] as? Int,
+            claude: hostBlock("claude"),
+            antigravity: hostBlock("antigravity"),
+            trae: hostBlock("trae"),
+            bootedAt: bootedAt,
+            eventSeq: object["event_seq"] as? Int)
+    }
+}

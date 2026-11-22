@@ -23,17 +23,35 @@ def atomic_json(path, value):
 
 def owned_command(command, data):
     try:
-        args=shlex.split(command)
-        if not args or not re.fullmatch(r'python(?:3(?:\.\d+)?)?',Path(args[0]).name):return False
-        index=1
-        while index<len(args) and args[index] in {'-B','-I'}:index+=1
-        script=Path(args[index])
-        if not script.is_absolute():return False
-        root=Path(data).resolve()
-        target=script.resolve()
-        return (target == root/'trae-hook-client.py' or
-                target.name=='trae_hook.py' and root/'runtime/releases' in target.parents)
-    except (ValueError,TypeError,IndexError):return False
+        args = shlex.split(command)
+        if not args:
+            return False
+        root = Path(data).resolve()
+        first = Path(args[0]).name
+        if first == 'sh':
+            if len(args) < 3:
+                return False
+            wrapper = Path(args[1])
+            if not wrapper.is_absolute():
+                return False
+            wrapper_target = wrapper.resolve()
+            if wrapper_target not in {root / 'trae' / 'run-python.sh', root / 'run-python.sh'}:
+                return False
+            index = 2
+        elif re.fullmatch(r'python(?:3(?:\.\d+)?)?', first):
+            index = 1
+        else:
+            return False
+        while index < len(args) and args[index] in {'-B', '-I'}:
+            index += 1
+        script = Path(args[index])
+        if not script.is_absolute():
+            return False
+        target = script.resolve()
+        return (target == root / 'trae-hook-client.py' or
+                target.name == 'trae_hook.py' and root / 'runtime/releases' in target.parents)
+    except (ValueError, TypeError, IndexError):
+        return False
 
 
 def merge_hooks(existing, command=None, data=None, workspace=None):
@@ -159,7 +177,8 @@ def hook_plan(workspace, data, *, scope='user', native_channel=False):
     if (data/'service-disabled.json').is_file():raise ValueError('This project is uninstalled; install it before enabling TRAE')
     home=data.parent.parent
     global_path=home/('.trae-cn' if (home/'.trae-cn').is_dir() else '.trae')/'hooks.json'
-    command=shlex.join(['python3','-B',str(data/'trae-hook-client.py')])
+    runner=data/'trae'/'run-python.sh'
+    command=shlex.join(['/bin/sh',str(runner),'-B',str(data/'trae-hook-client.py')])
     files=[]
     if scope in {'project','both'}:
         files.append({'path':str(workspace/'.trae/hooks.json'),'command':command,'workspace_filter':None})
@@ -190,6 +209,14 @@ def install_hooks(plan):
     body=source.read_bytes()
     temporary=client.with_name('.trae-hook-client-'+str(time.time_ns()))
     temporary.write_bytes(body);os.chmod(temporary,0o600);os.replace(temporary,client)
+    runner_source=Path(__file__).with_name('run-python.sh')
+    runner_dir=data/'trae'
+    if runner_dir.is_symlink():
+        raise ValueError('TRAE hook helper directory must not be a symlink')
+    runner_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
+    runner=runner_dir/'run-python.sh'
+    runner_tmp=runner.with_name('.run-python-'+str(time.time_ns()))
+    runner_tmp.write_bytes(runner_source.read_bytes());os.chmod(runner_tmp,0o755);os.replace(runner_tmp,runner)
     changed=[]
     for item in plan['files']:
         path=Path(item['path']);existing=json.loads(path.read_text()) if path.is_file() else {}

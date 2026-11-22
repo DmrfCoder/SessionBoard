@@ -41,6 +41,7 @@ from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import PAGE, VENDOR_SCRIPTS
+from tatai.web.summary import get_service_activity, get_summary
 
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -565,6 +566,8 @@ GET_ROUTES = [
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
     (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
     (lambda path: path == '/health', get_health),
+    (lambda path: path == '/internal/service/activity', get_service_activity),
+    (lambda path: path == '/api/summary', get_summary),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),

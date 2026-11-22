@@ -16,17 +16,24 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from urllib import error, request
 
 SERVICE='session-board'
 LABEL='com.codex.session-board-ui'
 PORT=50544
+SERVICE_OWNER_FILE='service-owner.json'
+DEFAULT_APP_BUNDLE_ID='net.jofun.tatai'
 ACTIVE_EVENTS=('queued','dispatching','running','writing','recovering',
                'waiting_relay','waiting_task','write_retry')
 
 
 class ServiceControlError(RuntimeError):
+    pass
+
+
+class _PausedByApp(ServiceControlError):
     pass
 
 
@@ -43,6 +50,44 @@ def _data_dir(value=None):
 
 def _default_data_dir():
     return (Path.home()/'.codex/session-board-ui').resolve()
+
+
+def read_service_owner(data_dir=None):
+    """Read `<data_dir>/service-owner.json` when present and valid; otherwise None."""
+    path=_data_dir(data_dir)/SERVICE_OWNER_FILE
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        value=json.loads(path.read_text(encoding='utf-8'))
+    except (OSError,ValueError):
+        return None
+    return value if isinstance(value,dict) else None
+
+
+def write_service_owner(data_dir=None,owner='app',bundle_id=DEFAULT_APP_BUNDLE_ID,paused=False):
+    """Atomically persist `<data_dir>/service-owner.json` with mode 0600."""
+    if not isinstance(owner,str) or not owner.strip():
+        raise ValueError('owner must be a non-empty string')
+    if not isinstance(paused,bool):
+        raise ValueError('paused must be a boolean')
+    data=_data_dir(data_dir)
+    data.mkdir(mode=0o700,parents=True,exist_ok=True)
+    payload={'schema':1,'owner':owner.strip(),'paused':paused,'updated_at':time.time()}
+    if bundle_id is not None:
+        payload['bundle_id']=str(bundle_id)
+    target=data/SERVICE_OWNER_FILE
+    fd,temporary=tempfile.mkstemp(prefix='.'+SERVICE_OWNER_FILE+'.',dir=str(data))
+    try:
+        os.fchmod(fd,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as output:
+            output.write(json.dumps(payload,ensure_ascii=False,indent=2)+'\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary,target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return payload
 
 
 def _diagnostic(data_dir,action,message):
@@ -228,12 +273,21 @@ def _launch(command,deadline):
 
 
 def ensure_server(root=None,data_dir=None,timeout=2):
-    """Hooks never create a detached competitor to an installed LaunchAgent."""
+    """Hooks never create a detached competitor to an installed LaunchAgent or app supervisor."""
     deadline=time.monotonic()+timeout
     try:
-        root=_root(root);data=_data_dir(data_dir);version=_expected_version(root)
+        data=_data_dir(data_dir)
         if (data/'service-disabled.json').is_file():
             raise ServiceControlError('This project was uninstalled; explicit installation is required')
+        owner_info=read_service_owner(data)
+        if isinstance(owner_info,dict) and owner_info.get('owner')=='app':
+            if owner_info.get('paused') is True:
+                raise _PausedByApp('Service is paused by app')
+            root=_root(root);version=_expected_version(root)
+            if _ready(root,version,deadline,False,data):
+                return True
+            raise ServiceControlError('Board service is managed by the app and is not ready')
+        root=_root(root);version=_expected_version(root)
         with startup_lock(data,_remaining(deadline)):
             plist=_plist_path();managed=plist.is_file()
             if managed:_validate_plist(plist,root)
@@ -259,6 +313,8 @@ def ensure_server(root=None,data_dir=None,timeout=2):
                         env={**os.environ,'PLUGIN_DATA':str(data),'BOARD_DATA_DIR':str(data)})
                 _wait_ready(root,version,deadline,False,process,data)
         return True
+    except _PausedByApp:
+        return False
     except (ServiceControlError,OSError,ValueError) as exc:
         _diagnostic(data_dir,'ensure_server',exc)
         return False

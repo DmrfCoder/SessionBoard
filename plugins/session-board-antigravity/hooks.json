@@ -3,21 +3,21 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event SessionStart",
+        "command": "/bin/sh \"${PLUGIN_ROOT:-.}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event SessionStart",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PreInvocation",
+        "command": "/bin/sh \"${PLUGIN_ROOT:-.}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PreInvocation",
         "timeout": 10
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PostInvocation",
+        "command": "/bin/sh \"${PLUGIN_ROOT:-.}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PostInvocation",
         "timeout": 10
       }
     ],
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PostToolUse",
+            "command": "/bin/sh \"${PLUGIN_ROOT:-.}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PostToolUse",
             "timeout": 10
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PreToolUse",
+            "command": "/bin/sh \"${PLUGIN_ROOT:-.}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event PreToolUse",
             "timeout": 3780
           }
         ]
@@ -48,7 +48,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event Stop",
+        "command": "/bin/sh \"${PLUGIN_ROOT:-.}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT:-.}/scripts/antigravity_hook_client.py\" --event Stop",
         "timeout": 10
       }
     ]

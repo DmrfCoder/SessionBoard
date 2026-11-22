@@ -34,6 +34,7 @@ OLD_PLUGIN = "session-board@personal"
 PAYLOAD_DIRS = ("scripts", "assets", "tatai")
 EXCLUDED = {"__pycache__", "cache", ".cache", "tests", "artifacts", "plugins", "node_modules", ".git"}
 HASH_RE = re.compile(r"sha256:[0-9a-f]{64}(?:/sha256:[0-9a-f]{64})?$")
+RUNTIME_LOCATOR_SCHEMA = 2
 
 
 class InstallError(RuntimeError):
@@ -116,7 +117,62 @@ def package_info(project, name):
             "source": str(source), "files": files, "content_hash": manifest_hash(files)}
 
 
-def make_plan(project, data, home, codex=True):
+def interpreter_path(data_dir):
+    return Path(data_dir) / "runtime" / "interpreter"
+
+
+def validate_runtime_python(python_path, data_dir=None, *, app_mode=False):
+    if not isinstance(python_path, str) or not python_path or "\n" in python_path or "\r" in python_path:
+        raise InstallError("Runtime python path must be a single-line absolute path")
+    path = Path(python_path)
+    if not path.is_absolute():
+        raise InstallError("Runtime python path must be absolute: " + python_path)
+    if app_mode:
+        if data_dir is None:
+            raise InstallError("App mode python validation requires data_dir")
+        python_root = (Path(data_dir) / "runtime" / "python").resolve()
+        resolved = path.resolve()
+        if python_root not in resolved.parents:
+            raise InstallError("App mode python must live under runtime/python: " + python_path)
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise InstallError("App mode python is not an executable file: " + python_path)
+    return str(path)
+
+
+def build_runtime_locator(release_root, version, content_hash, *, python=None, installed_by=None,
+                          data_dir=None, app_mode=False):
+    py = validate_runtime_python(python or sys.executable, data_dir=data_dir, app_mode=app_mode)
+    value = {
+        "schema": RUNTIME_LOCATOR_SCHEMA,
+        "root": str(release_root),
+        "version": str(version),
+        "content_hash": str(content_hash),
+        "python": py,
+    }
+    if installed_by is not None:
+        value["installed_by"] = str(installed_by)
+    return value
+
+
+def write_runtime_locator(data_dir, release_root, version, content_hash, *, python=None,
+                          installed_by=None, app_mode=False, locator=None, report_dir=None):
+    """Atomically write schema-2 runtime-location.json and runtime/interpreter."""
+    data = Path(data_dir)
+    loc_path = Path(locator) if locator is not None else data / "runtime-location.json"
+    interp_path = interpreter_path(data)
+    value = build_runtime_locator(
+        release_root, version, content_hash,
+        python=python, installed_by=installed_by, data_dir=data, app_mode=app_mode,
+    )
+    if report_dir is not None:
+        _backup(loc_path, report_dir, "runtime-location-before.json")
+        _backup(interp_path, report_dir, "interpreter-before")
+    atomic_bytes(interp_path, (value["python"] + "\n").encode("utf-8"), 0o600)
+    atomic_json(loc_path, value)
+    return value
+
+
+def make_plan(project, data, home, codex=True, *, python=None, installed_by=None, app_mode=False):
     """codex=False installs the shared runtime and service without the Codex plugin."""
     project, data, home = Path(project).resolve(), Path(data).resolve(), Path(home).resolve()
     files = backend_manifest(project)
@@ -126,13 +182,20 @@ def make_plan(project, data, home, codex=True):
         item["snapshot"] = str(data / "runtime/plugin-packages" / item["name"] / item["content_hash"])
         item["registration"] = str(home / "plugins" / item["name"])
         item["installed_root"] = str(home / ".codex/plugins/cache/personal" / item["name"] / item["version"])
-    return {"schema": 1, "action": "split-plugin-install", "project_root": str(project),
+    plan = {"schema": 1, "action": "split-plugin-install", "project_root": str(project),
             "data_dir": str(data), "home": str(home), "service_label": control.LABEL,
             "port": control.PORT, "release_root": str(data / "runtime/releases" / content_hash),
             "release_hash": content_hash, "runtime_version": build_version(project), "files": files,
             "locator": str(data / "runtime-location.json"),
+            "interpreter": str(interpreter_path(data)),
+            "python": str(python or sys.executable),
             "marketplace": str(home / ".agents/plugins/marketplace.json"), "packages": packages,
             "app_restart_required": bool(packages), "codex_plugin": bool(packages)}
+    if installed_by is not None:
+        plan["installed_by"] = str(installed_by)
+    if app_mode:
+        plan["app_mode"] = True
+    return plan
 
 
 def atomic_bytes(path, body, mode=0o600):
@@ -639,9 +702,17 @@ def _apply_locked(plan, report_dir, report, timeout):
         import tunnel_control
         report["tunnel"] = {"attempted": True}  # roll back a part-way tunnel change too
         report["tunnel"] = tunnel_control.install(plan["release_root"], plan["data_dir"], report_dir)
-        _backup(Path(plan["locator"]), report_dir, "runtime-location-before.json")
-        atomic_json(Path(plan["locator"]), {"schema": 1, "root": plan["release_root"],
-                    "version": plan["runtime_version"], "content_hash": plan["release_hash"]})
+        write_runtime_locator(
+            data,
+            plan["release_root"],
+            plan["runtime_version"],
+            plan["release_hash"],
+            python=plan.get("python") or sys.executable,
+            installed_by=plan.get("installed_by"),
+            app_mode=bool(plan.get("app_mode")),
+            locator=plan["locator"],
+            report_dir=report_dir,
+        )
         (data/'service-disabled.json').unlink(missing_ok=True)
         report["ok"] = True
         return
@@ -665,9 +736,17 @@ def _apply_locked(plan, report_dir, report, timeout):
     import tunnel_control
     report["tunnel"] = {"attempted": True}  # roll back a part-way tunnel change too
     report["tunnel"] = tunnel_control.install(plan["release_root"], plan["data_dir"], report_dir)
-    _backup(Path(plan["locator"]), report_dir, "runtime-location-before.json")
-    atomic_json(Path(plan["locator"]), {"schema": 1, "root": plan["release_root"],
-                "version": plan["runtime_version"], "content_hash": plan["release_hash"]})
+    write_runtime_locator(
+        data,
+        plan["release_root"],
+        plan["runtime_version"],
+        plan["release_hash"],
+        python=plan.get("python") or sys.executable,
+        installed_by=plan.get("installed_by"),
+        app_mode=bool(plan.get("app_mode")),
+        locator=plan["locator"],
+        report_dir=report_dir,
+    )
     config_write(plan["home"], enable_edits({OLD_PLUGIN: False, **{item["plugin_id"]: True for item in plan["packages"]}}))
     report["hooks"] = trust_reviewed_hooks(plan)
     final = config_state(plan["home"])["plugins"]
@@ -677,17 +756,39 @@ def _apply_locked(plan, report_dir, report, timeout):
     report["ok"] = True
 
 
+def _restore_interpreter(interp_path, saved_interp, saved_locator=None, *, unlink_when_absent=False):
+    if saved_interp.is_file():
+        atomic_bytes(interp_path, saved_interp.read_bytes())
+        return
+    if saved_locator is not None and saved_locator.is_file():
+        try:
+            prev_py = json.loads(saved_locator.read_text()).get("python")
+        except (OSError, ValueError):
+            prev_py = None
+        if isinstance(prev_py, str) and prev_py and "\n" not in prev_py and "\r" not in prev_py:
+            atomic_bytes(interp_path, (prev_py + "\n").encode("utf-8"))
+            return
+    if unlink_when_absent:
+        interp_path.unlink(missing_ok=True)
+
+
 def rollback_runtime(plan, report_dir, report, timeout):
     """Undo a completed retarget if a later install/trust gate fails."""
     service = report.get("service")
     if not service or not service.get("changed"):
         return
     locator=Path(plan['locator'])
+    interp=interpreter_path(plan['data_dir'])
     saved_locator=report_dir/'runtime-location-before.json'
+    saved_interp=report_dir/'interpreter-before'
     if saved_locator.is_file():
         atomic_bytes(locator,saved_locator.read_bytes())
+        _restore_interpreter(interp, saved_interp, saved_locator, unlink_when_absent=True)
     elif service.get('fresh_install'):
         locator.unlink(missing_ok=True)
+        _restore_interpreter(interp, saved_interp, unlink_when_absent=True)
+    elif saved_interp.is_file():
+        atomic_bytes(interp, saved_interp.read_bytes())
     if report.get('tunnel'):
         import tunnel_control
         tunnel_control.restore(report_dir,plan['data_dir'])
@@ -715,9 +816,11 @@ def rollback_runtime(plan, report_dir, report, timeout):
         if previous.get("root") != str(previous_root):
             raise InstallError("Saved runtime locator does not match the previous service root")
         atomic_bytes(locator, backup.read_bytes())
+        _restore_interpreter(interp, saved_interp, backup, unlink_when_absent=True)
     elif locator.exists():
         # The legacy plugin did not use a runtime locator.
         locator.unlink()
+        _restore_interpreter(interp, saved_interp, unlink_when_absent=True)
     report["runtime_rollback"] = {"ok": True, "root": str(previous_root)}
 
 

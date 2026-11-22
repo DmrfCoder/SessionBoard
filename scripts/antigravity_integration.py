@@ -58,6 +58,34 @@ def plugins(cli, home=None):
     return value if isinstance(value, list) else []
 
 
+def _validate_sidecar_command(root, bridge_dir, command, args):
+    if (not isinstance(command, str) or not command.strip()
+            or not isinstance(args, list) or not args
+            or not all(isinstance(arg, str) for arg in args)
+            or any(arg in {'-c', '-m'} for arg in args)):
+        return False
+    cmd = command.strip()
+    base = os.path.basename(cmd)
+    if base in {'python3', 'python'}:
+        return any(arg == 'bridge_client.py' or arg.endswith('/bridge_client.py') for arg in args)
+    if cmd == '/bin/sh':
+        if len(args) < 2:
+            return False
+        wrapper_path = Path(root) / 'scripts' / 'run-python.sh'
+        if wrapper_path.is_symlink() or not wrapper_path.is_file():
+            return False
+        wrapper_arg = Path(args[0])
+        resolved_wrapper = (wrapper_arg if wrapper_arg.is_absolute() else (bridge_dir / wrapper_arg)).resolve()
+        if resolved_wrapper != wrapper_path.resolve():
+            return False
+        rest = args[1:]
+        index = 0
+        while index < len(rest) and rest[index] in {'--wait', '-B', '-I'}:
+            index += 1
+        return index == len(rest) - 1 and (rest[index] == 'bridge_client.py' or rest[index].endswith('/bridge_client.py'))
+    return False
+
+
 def _validate_sidecars(root, *, required=False):
     """Validate optional (1.0.0) or required (1.1.0+) sidecars/app_bridge layout and command."""
     sidecars_dir = Path(root) / 'sidecars'
@@ -83,12 +111,7 @@ def _validate_sidecars(root, *, required=False):
         raise AntigravityIntegrationError('Antigravity Sidecar manifest must be an object')
     command = spec.get('command')
     args = spec.get('args')
-    if (not isinstance(command, str) or not command.strip()
-            or os.path.basename(command.strip()) not in {'python3', 'python'}
-            or not isinstance(args, list) or not args
-            or not all(isinstance(arg, str) for arg in args)
-            or any(arg in {'-c', '-m'} for arg in args)
-            or not any(arg == 'bridge_client.py' or arg.endswith('/bridge_client.py') for arg in args)):
+    if not _validate_sidecar_command(root, bridge_dir, command, args):
         raise AntigravityIntegrationError('Antigravity plugin Sidecar contains an unreviewed command')
     return True
 
