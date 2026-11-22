@@ -658,7 +658,7 @@ sequenceDiagram
 7. **每日额度**（口径见 15.3）：转发某条消息会超出该 agent 当天的额度时，这条消息不转发；该 agent 的所有客户端连接收到 ERROR(`quota_exceeded`) 并关闭，agent 对每一条收到 CONN_CLOSED(`quota_exceeded`)；当天之后的 CLIENT_OPEN 一律回 ERROR(`quota_exceeded`)。**agent link 保持连接**，不因额度断开，避免它反复重连。
 8. 客户端断开时向 agent 发 CONN_CLOSED，码取自客户端的关闭码：1000 → `ok`，4000–4999 → 减去 4000，其他（含异常断开）→ `shutdown`。agent link 断开时关闭其所有客户端连接（ERROR(`agent_offline`)；被顶替时为 `replaced`，中继停机时为 `shutdown`）。
 9. **空闲**：中继对每条链路分别计时，从某一端（agent 或设备）90 秒没有收到任何消息（含 PING、PONG），即以 `timeout` 关闭那一端的链路；关闭的是 client link 时向 agent 发 CONN_CLOSED(`timeout`)，关闭的是 agent link 时其客户端收到 `agent_offline`。
-10. **PING / PONG**：中继在两种链路上收到信封层 PING 都必须回 PONG（payload 原样）；agent 与设备收到中继发来的信封层 PING 也必须回 PONG。信封层 PING / PONG 不转发给另一侧。
+10. **PING / PONG**：中继在两种链路上收到信封层 PING 都必须回 PONG（payload 原样）；agent 与设备收到中继发来的信封层 PING 也必须回 PONG。信封层 PING / PONG 不转发给另一侧。唯一的例外是每条链路的第一条消息：它必须是 AGENT_AUTH / CLIENT_OPEN（「对 agent」第 2 条、本节第 1 条），所以端点在认证或打开之前不发 PING（核心实现在 AGENT_READY 之前、CLIENT_OPEN 之前都不会发）。
 
 **所有链路的其他规则：**
 
@@ -983,7 +983,7 @@ Python 的 `bytes` 不可变，无法可靠清零；会话结束后密钥依赖�
 1. **脚本外置**：把脚本（以及样式）构建成与页面同源的独立文件，CSP 用 `script-src 'self'`、`style-src 'self'`；页面里不留内联脚本、内联事件处理属性（`onclick=` 等）和 `javascript:` 链接。
 2. **基于哈希的 CSP**：保留内联，但 CSP 逐一列出每段内联脚本（与样式）的 `'sha256-…'` 哈希；哈希由构建过程生成，与公布的产物哈希一同发布（16.1 的可复现构建）。内联事件处理属性同样不允许（它们需要 `'unsafe-hashes'`，本规范不采用）。
 
-两种做法共同的要求：`default-src 'none'` 起步按需放开；`connect-src` 只到本源的 `wss://` 端点；`frame-ancestors 'none'`；`object-src 'none'`、`base-uri 'none'`；不加载任何第三方源。静态外壳没有逐次生成 nonce 的服务端，所以不采用基于 nonce 的 CSP。
+两种做法共同的要求：`default-src 'none'` 起步按需放开；`connect-src` 只到本源（`'self'` 与本源的 `wss://` 端点）；`frame-ancestors 'none'`；`object-src 'none'`、`base-uri 'none'`；不加载任何第三方源。静态外壳没有逐次生成 nonce 的服务端，所以不采用基于 nonce 的 CSP。
 
 具体选哪种、构建产物如何拆分、CSP 头由谁下发（中继前置的 Web 服务器），留给后续任务 M3-4 / M3-5 决定；本节只规定要求。本机看板继续使用单文件产物，不受本节约束。
 
