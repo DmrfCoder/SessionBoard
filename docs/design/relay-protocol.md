@@ -125,7 +125,7 @@
 | 认证加密 | AES-256-GCM，96 位 nonce，128 位标签 |
 | 哈希 / MAC | SHA-256 / HMAC-SHA256 |
 
-不使用 X25519 / Ed25519 / ChaCha20-Poly1305：国内不少应用内置浏览器的 WebCrypto 不支持（17.3 节）。协议版本号决定套件，v1 只有 suite 1；将来换套件即升版本（第 13 节）。
+不使用 X25519 / Ed25519 / ChaCha20-Poly1305：WebCrypto 直到近几年才支持 X25519（Chrome 133、Safari 17）和 Ed25519（Chrome 137、Safari 17），ChaCha20-Poly1305 不在 WebCrypto 正式规范里；内核较旧的应用内置浏览器普遍没有（17.2 节）。协议版本号决定套件，v1 只有 suite 1；将来换套件即升版本（第 13 节）。
 
 ### 4.2 公钥编码与校验
 
