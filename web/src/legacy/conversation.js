@@ -44,13 +44,13 @@ function renderConversation(){
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){nodes.push(cached.node);continue}
     if(cached&&group.process&&cached.signatures.length<=signatures.length&&cached.signatures.every((sig,index)=>sig===signatures[index])){
       const entries=cached.node.querySelector('.process-list');
-      for(const item of group.items.slice(cached.signatures.length))entries.append(processEntry(item));
+      for(const [offset,item] of group.items.slice(cached.signatures.length).entries())entries.append(processEntry(item,group.key+'-'+(cached.signatures.length+offset)));
       cached.signatures=signatures;
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
-      const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0]);
+      const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0],group.key);
       if(group.process){
-        for(const item of group.items.slice(1))node.querySelector('.process-list').append(processEntry(item));
+        for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open
       }
       node.dataset.scrollKey=group.key;
@@ -59,7 +59,7 @@ function renderConversation(){
     }
     nodes.push(cached.node);
   }
-  if(!nodes.length)nodes.push(empty('还没有可显示的文字消息。'));
+  if(!nodes.length)nodes.push(empty(uiText('conversation.empty','还没有可显示的文字消息。')));
   // Retain existing nodes and loaded images; only insert/remove changed groups.
   let cursor=messages.firstChild;
   for(const node of nodes){
@@ -68,6 +68,7 @@ function renderConversation(){
   while(cursor){const next=cursor.nextSibling;cursor.remove();cursor=next}
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   conversationScroller.afterRender();
+  if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
 }
 
 async function markRead(id){

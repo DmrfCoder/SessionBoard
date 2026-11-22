@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,6 +20,61 @@ from tatai import paths
 from tatai.core.outbox import _synthetic_followup_id
 from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, prune_drafts
 from tatai.core.workspace import chat_folder
+
+PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
+
+
+def load_pinned_sessions(board):
+    """Return the in-memory {session_id: pinned_at} map on `board`, lazily loaded from disk."""
+    pinned_path = paths.DATA_DIR / PINNED_SESSIONS_FILENAME
+    with board.lock:
+        marks = getattr(board, 'pinned_sessions', None)
+        loaded_path = getattr(board, '_pinned_sessions_path', None)
+        if marks is None or loaded_path != pinned_path:
+            marks = {}
+            try:
+                raw = json.loads(pinned_path.read_text(encoding='utf-8'))
+                if isinstance(raw, dict):
+                    marks = {
+                        sid: float(ts)
+                        for sid, ts in raw.items()
+                        if isinstance(sid, str) and isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                    }
+            except (OSError, ValueError):
+                marks = {}
+            board.pinned_sessions = marks
+            board._pinned_sessions_path = pinned_path
+        return dict(marks)
+
+
+def set_pinned_session(board, session_id, pinned):
+    """Persist pin state for an observed session and advance `event_seq` for live cross-device sync."""
+    pinned_path = paths.DATA_DIR / PINNED_SESSIONS_FILENAME
+    with board.lock:
+        if session_id not in board.sessions:
+            return False, None
+        load_pinned_sessions(board)
+        marks = board.pinned_sessions
+        if pinned:
+            ts = marks.get(session_id)
+            if not isinstance(ts, (int, float)):
+                ts = time.time()
+            marks[session_id] = float(ts)
+        else:
+            marks.pop(session_id, None)
+            ts = None
+        pinned_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = pinned_path.with_name(f'.{pinned_path.name}.{os.getpid()}.{threading.get_ident()}')
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+            json.dump(marks, output)
+        os.replace(temporary, pinned_path)
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+    return True, ts
 
 
 class SessionHandlers:
@@ -132,6 +188,27 @@ class SessionHandlers:
             self.send_json(400, {'error': 'invalid request'})
             return
         self.send_json(200 if known else 404, {'ok': True, 'archived': archived} if known else {'error': 'task not observed'})
+
+    def handle_pin_session(self, session_id):
+        try:
+            payload = self.read_browser_json(1024)
+            pinned = payload.get('pinned') if isinstance(payload, dict) else None
+            if not isinstance(pinned, bool):
+                raise ValueError('pinned')
+            known, pinned_at = set_pinned_session(self.server, session_id, pinned)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': 'invalid request'})
+            return
+        if not known:
+            self.send_json(404, {'error': 'task not observed'})
+            return
+        body = {'ok': True, 'pinned': pinned}
+        if pinned and pinned_at is not None:
+            body['pinned_at'] = pinned_at
+        self.send_json(200, body)
 
     def _handle_dismiss_outbox(self, session_id, dismiss_id):
         if not isinstance(dismiss_id, str) or not re.fullmatch('[A-Za-z0-9_.:-]{1,120}', dismiss_id):

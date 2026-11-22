@@ -1,4 +1,5 @@
 """Antigravity transcripts: the root conversation spliced with the board's CLI continuations."""
+import json
 from pathlib import Path
 
 import antigravity_sessions
@@ -10,9 +11,127 @@ from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import _transcript_lock, transcript_revision
 
+_MAX_TOOL_SUMMARY = 160
+_MAX_TOOL_STEPS = 30
+_TOOL_KIND_MAP = {
+    'command': {'bash', 'exec_command', 'shell', 'shell_command', 'run_command', 'command_status', 'send_command_input', 'write_stdin', 'terminal'},
+    'read': {'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'ls', 'read_terminal', 'read_resource', 'list_resources'},
+    'edit': {'edit', 'edit_file', 'write', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch'},
+    'search': {'grep', 'glob', 'grep_search', 'find_by_name', 'find_files'},
+    'web': {'search_web', 'web_search', 'read_url_content', 'open_browser_url', 'browser_subagent', 'fetch_url'},
+    'agent': {'invoke_subagent', 'send_message', 'manage_task', 'manage_subagents', 'swarm', 'schedule', 'agent', 'task'},
+    'question': {'ask_question', 'askuserquestion', 'request_user_input'},
+}
+
+
+def _clean_one_line(value, limit=_MAX_TOOL_SUMMARY):
+    if not isinstance(value, str):
+        return ''
+    first = next((line.strip() for line in value.splitlines() if line.strip()), '')
+    compact = ' '.join(first.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit - 1].rstrip() + '…'
+
+
+def _antigravity_tool_kind(name):
+    low = (name or '').strip().lower()
+    for kind, names in _TOOL_KIND_MAP.items():
+        if low in names:
+            return kind
+    return 'tool'
+
+
+def _summarize_antigravity_tool_args(name, args):
+    if not isinstance(args, dict):
+        return ''
+    decode = antigravity_sessions._decode_arg
+    detail = ''
+    if name == 'ask_question':
+        questions = decode(args.get('questions'))
+        if isinstance(questions, list) and questions:
+            first = questions[0].get('question') if isinstance(questions[0], dict) else ''
+            if isinstance(first, str) and first.strip():
+                suffix = f'（共 {len(questions)} 题）' if len(questions) > 1 else ''
+                detail = first.strip()[:120] + suffix
+    elif name == 'invoke_subagent':
+        sub_type = decode(args.get('TypeName'))
+        role = decode(args.get('Role'))
+        bits = [x.strip() for x in (sub_type, role) if isinstance(x, str) and x.strip()]
+        detail = ' · '.join(bits)
+    elif name == 'send_message':
+        msg = decode(args.get('Message'))
+        if isinstance(msg, str) and msg.strip():
+            detail = msg.strip().splitlines()[0]
+    elif name in {'manage_task', 'manage_subagents'}:
+        action = decode(args.get('Action'))
+        if isinstance(action, str) and action.strip():
+            detail = action.strip()
+    elif name == 'swarm':
+        action = decode(args.get('action'))
+        target = decode(args.get('name') or args.get('title'))
+        bits = [x.strip() for x in (action, target) if isinstance(x, str) and x.strip()]
+        detail = ' '.join(bits)
+    elif name == 'schedule':
+        prompt = decode(args.get('Prompt'))
+        if isinstance(prompt, str) and prompt.strip():
+            detail = prompt.strip().splitlines()[0]
+    elif name == 'search_marketplace':
+        queries = decode(args.get('queries'))
+        if isinstance(queries, list):
+            detail = ', '.join(str(q).strip() for q in queries[:3] if str(q).strip())
+    if not detail:
+        for key in ('toolSummary', 'Path', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'SearchPath', 'query', 'Url'):
+            val = decode(args.get(key))
+            if isinstance(val, str) and val.strip():
+                detail = Path(val).name if key in {'Path', 'AbsolutePath', 'TargetFile'} and '/' in val else val.strip()
+                break
+    if not detail:
+        cmd = decode(args.get('CommandLine') or args.get('command'))
+        if isinstance(cmd, str) and cmd.strip():
+            detail = cmd.strip().splitlines()[0]
+    return _clean_one_line(detail)
+
+
+def _extract_antigravity_tool_steps(tool_calls):
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return []
+    steps = []
+    for call in tool_calls:
+        if not isinstance(call, dict) or not isinstance(call.get('name'), str) or not call['name'].strip():
+            continue
+        name = call['name'].strip()[:64]
+        args = call.get('args') if isinstance(call.get('args'), dict) else {}
+        step = {
+            'name': name,
+            'kind': _antigravity_tool_kind(name),
+            'summary': _summarize_antigravity_tool_args(name, args),
+            'count': 1,
+        }
+        key = (step['name'], step['kind'], step['summary'])
+        matched = False
+        for existing in steps:
+            if (existing['name'], existing['kind'], existing['summary']) == key:
+                existing['count'] = int(existing.get('count') or 1) + 1
+                matched = True
+                break
+        if not matched and len(steps) < _MAX_TOOL_STEPS:
+            steps.append(step)
+    return steps
+
+
+def _copy_antigravity_items(items, path):
+    out = []
+    for item in items:
+        copied = dict(item, _path=path)
+        if item.get('tool_steps'):
+            copied['tool_steps'] = [dict(step) for step in item['tool_steps']]
+        out.append(copied)
+    return out
+
 
 def _read_antigravity_file_items(board, cache_key, path):
-    """Incrementally parse raw Antigravity message items from a single JSONL file."""
+    """Incrementally parse raw Antigravity message items (with structured tool_steps) from a single JSONL file."""
     if path is None:
         return []
     file_caches = getattr(board, '_agy_file_caches', None)
@@ -26,10 +145,33 @@ def _read_antigravity_file_items(board, cache_key, path):
         if path.stat().st_size < entry['offset']:
             entry.update(offset=0, items=[])
     except OSError:
-        return [dict(item, _path=path) for item in entry['items']]
+        return _copy_antigravity_items(entry['items'], path)
     new_items, entry['offset'] = antigravity_sessions.read_messages(path, entry['offset'])
+    if new_items:
+        assistant_with_line = [
+            item for item in new_items
+            if item.get('role') == 'assistant' and isinstance(item.get('line'), tuple)
+        ]
+        if assistant_with_line:
+            try:
+                with Path(path).open('rb') as stream:
+                    for item in assistant_with_line:
+                        start, length = item['line']
+                        if length <= 0 or length > 8 * 1024 * 1024:
+                            continue
+                        stream.seek(start)
+                        try:
+                            record = json.loads(stream.read(length))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(record, dict) and record.get('type') == 'PLANNER_RESPONSE':
+                            steps = _extract_antigravity_tool_steps(record.get('tool_calls'))
+                            if steps:
+                                item['tool_steps'] = steps
+            except OSError:
+                pass
     entry['items'].extend(new_items)
-    return [dict(item, _path=path) for item in entry['items']]
+    return _copy_antigravity_items(entry['items'], path)
 
 
 def read_antigravity_transcript(board, session_id):
@@ -96,6 +238,8 @@ def read_antigravity_transcript(board, session_id):
                 'via_cli': bool(item.get('via_cli')),
                 'tool_only': item.get('tool_only', False),
             }
+            if item.get('tool_steps'):
+                msg['tool_steps'] = [dict(step) for step in item['tool_steps']]
             if item['role'] == 'assistant':
                 is_cli = (
                     bool(item.get('via_cli'))

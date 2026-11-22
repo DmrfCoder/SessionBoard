@@ -105,6 +105,7 @@ node web/tools/verify-split.mjs --before-ref <版本> --src <源码目录>
 | 名字 | 内容 |
 |---|---|
 | `Tatai.net` | 传输层外观（`src/net/transport.js` 的 `createNet`）：`request`、`upload`、`canStream`、`events`、`image`，以及 `use(transport)` 切换实现、`transport` 读取当前实现 |
+| `Tatai.i18n` | 前端文案资源化（`src/i18n/index.js`、`src/i18n/zh-CN.js`）：`locale`、`messages`、`locales`、`t(key, vars, fallback)`、`has(key)`、`setLocale(locale)` |
 | `Tatai.relay` | 只在外壳里有：`{mode: 'relay', connection}`，`connection` 是 `src/remote/connection.js` 的 `RelayConnection`（`status`、`subscribe()`） |
 
 ### 传输层

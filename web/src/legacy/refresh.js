@@ -18,7 +18,7 @@ async function refreshOnce(){
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running').length;
-    $('connection').textContent='看板服务已连接';
+    $('connection').textContent=uiText('sidebar.connected','看板服务已连接');
     $('connection').className='connection';
     if(!selected&&!draft&&tasks.length&&matchMedia('(min-width:761px)').matches){
       const wanted=pathSelection();
@@ -32,9 +32,9 @@ async function refreshOnce(){
       prefetchConversations()
     }
   }catch(e){
-    $('connection').textContent='看板服务连接中断';
+    $('connection').textContent=uiText('sidebar.disconnected','看板服务连接中断');
     $('connection').className='connection error';
-    $('relay-state').textContent='看板服务连接中断';
+    $('relay-state').textContent=uiText('sidebar.disconnected','看板服务连接中断');
     $('relay-state').className='relay-state disconnected'
   }
 }

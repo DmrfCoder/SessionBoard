@@ -13,6 +13,7 @@
 // Whether a page uses this bundle or bridge.js is decided at build time: the local service's page
 // (assets/dashboard.html) never contains this code, so it can only ever talk to its own server directly.
 
+import { createI18n } from './i18n/index.js';
 import { createNet } from './net/transport.js';
 import { createRelayTransport } from './net/relay.js';
 import { cryptoAvailable } from './relay/crypto.js';
@@ -38,6 +39,7 @@ const transport = createRelayTransport({connection, document: doc});
 win.Tatai = {
   net: createNet(transport),
   relay: {mode: 'relay', connection},
+  i18n: createI18n(),
 };
 
 // The pairing secret must not stay in the address bar, history or synced bookmarks (specification 5.1).
