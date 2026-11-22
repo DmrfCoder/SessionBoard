@@ -6,12 +6,13 @@ from unittest.mock import patch
 import test_claude_followups
 import claude_launch
 import server
+from tatai.core import workspace
 import session_hosts as hosts
 
 
 class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
     def chat_root(self):
-        return claude_launch.real_path(str(self.root / server.CHAT_NAME))
+        return claude_launch.real_path(str(self.root / workspace.CHAT_NAME))
 
     def test_claude_chat_uses_the_board_folder_and_ensures_trust(self):
         with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '你好']) as build_cmd, \
@@ -22,7 +23,7 @@ class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
                                       local=False)
         self.assertEqual((status, value['threadId']), (201, hosts.canonical('claude', value['launchId'])))
         self.assertEqual(build_cmd.call_args.args[0], self.chat_root())
-        self.assertTrue((self.root / server.CHAT_NAME).is_dir())
+        self.assertTrue((self.root / workspace.CHAT_NAME).is_dir())
         ensure_trust.assert_called_once_with(self.chat_root())
         runner.return_value.start.assert_called_once()
 
@@ -47,7 +48,7 @@ class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
                 return [{'data': []}]
             if method == 'project/create':
                 return [{'project': {'id': project}}]
-            return [{'project': {'id': project, 'name': server.CHAT_NAME, 'roots': [{'path': self.chat_root()}]}}]
+            return [{'project': {'id': project, 'name': workspace.CHAT_NAME, 'roots': [{'path': self.chat_root()}]}}]
 
         self.board.save_created_threads = lambda: None
         with patch.object(server, 'query_app_server', side_effect=fake), patch.object(server, 'AppServerBridge') as bridge:
@@ -56,9 +57,9 @@ class ChatTaskTests(test_claude_followups.ClaudeFollowupTests):
         self.assertEqual((status, value['threadId']), (201, thread))
         self.assertEqual([m for m, _ in requests], ['project/list', 'project/create', 'project/read'])
         self.assertEqual({k: v for k, v in requests[1][1].items() if k != 'idempotencyKey'},
-                         {'name': server.CHAT_NAME, 'roots': [{'path': self.chat_root()}]})
+                         {'name': workspace.CHAT_NAME, 'roots': [{'path': self.chat_root()}]})
         self.assertEqual(bridge.call_args.kwargs['start_params'], {'projectId': project, 'cwd': self.chat_root()})
-        self.assertEqual(self.board.sessions[thread]['project_name'], server.CHAT_NAME)
+        self.assertEqual(self.board.sessions[thread]['project_name'], workspace.CHAT_NAME)
 
     def test_codex_without_chat_still_requires_a_project(self):
         self.assertEqual(self.call('POST', '/api/threads', {'prompt': '你好'})[0], 400)
