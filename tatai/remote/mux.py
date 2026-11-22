@@ -1,4 +1,4 @@
-"""Codec for the multiplexing frames carried inside encrypted records (section 9 of the specification)."""
+"""Codec for the multiplexing frames carried inside encrypted records (section 8 of the specification)."""
 
 import re
 

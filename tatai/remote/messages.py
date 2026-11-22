@@ -1,4 +1,4 @@
-"""Encoding of the end-to-end pairing and handshake messages (section 6-7 of the specification)."""
+"""Encoding of the end-to-end pairing and handshake messages (sections 5 and 6 of the specification)."""
 
 from .constants import (ErrorCode, FINISHED_SIZE, ID_SIZE, InnerType, MAX_INNER_MESSAGE_SIZE, NONCE_SIZE,
                         PAIRING_ID_SIZE, PROTOCOL_VERSION, PUBLIC_KEY_SIZE, SIGNATURE_SIZE, TAG_SIZE)
