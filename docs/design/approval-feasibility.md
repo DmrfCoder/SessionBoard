@@ -17,7 +17,7 @@
 | Claude App | 可行：`--permission-mode default` + 流式控制协议（`--permission-prompt-tool stdio`），`can_use_tool` 挂起 15 分钟后答复仍有效，可附拒绝说明（实测） | 可行：`--permission-mode acceptEdits` 的原生语义正好对应（实测） | 可行：`bypassPermissions`（现状） |
 | Claude Code 命令行 | 可行：同 Claude App（续写方式不同，但都是看板拉起 `claude -p`，实测分叉续写下协议照常工作） | 可行：同上 | 可行：同上 |
 | Antigravity App（原会话直连） | 可行但有限制：回合在桌面 App 的原会话里执行，App 自己的审批弹窗外部无法观测和答复；唯一的外接点是 `PreToolUse` 钩子在 App 里挂起等看板决定，本任务未在 App 上实测 | 可行但有限制：同左，由钩子按工具类型决定放行编辑、命令挂起等人 | 可行但有限制：要么沿用 App 自身权限设置（现状），要么由钩子对所有调用返回 `auto_approve`（未实测） |
-| Antigravity 命令行（`agy`） | 可行：改用 `agy acp`，权限请求以 ACP 标准的 `session/request_permission` 发给看板，挂起、拒绝、取消均实测通过；现用的 `agy -p` 无法外接（需要确认的操作被软拒绝） | 可行但有限制：ACP 的 `accept-edits` 会话模式；cwd 必须传真实路径（实测符号链接路径下写文件仍会询问），正常目录下自动放行未实测 | 可行：`--dangerously-skip-permissions`（现状 `agy -p` 在用；ACP 下见附录） |
+| Antigravity 命令行（`agy`） | 可行：改用 `agy acp`，权限请求以 ACP 标准的 `session/request_permission` 发给看板，挂起 15 分钟、拒绝、取消均实测通过；现用的 `agy -p` 无法外接（需要确认的操作被软拒绝）。拒绝时不能附说明，也没有「本会话不再询问」选项 | 可行：ACP 的 `accept-edits` 会话模式，工作区内写文件不再询问（实测）；cwd 必须传真实路径，符号链接路径下写文件仍会询问（实测） | 可行：`agy acp --dangerously-skip-permissions`（实测不再询问），或保留现在的 `agy -p --dangerously-skip-permissions` |
 | TRAE | 不可行：TRAE 没有官方命令行，看板不发起执行，追问在 IDE 原对话里跑，审批由 IDE 自己的界面处理，看板没有截获和答复的接口 | 不可行：同左 | 不可行：同左（档位由 TRAE 自己的设置决定） |
 
 三家共有的限制：看板进程重启时，正在挂起的审批都会失效（宿主把它当作拒绝或中断，操作不会执行），只能在原会话上重新发起一轮；只有 Claude 的 `PreToolUse` `defer` 能真正跨重启保留。
@@ -254,7 +254,7 @@ X5 实测：审批请求挂起 900 秒后答 `accept`，命令照常执行（输
 
 本机当前网络下 `agy -p` 一律被资格检查拦下（「Your current account is not eligible for Antigravity, because it is not currently available in your location」），所以上面几条无法实测，标为未验证。
 
-**外接途径一：`agy acp`（推荐）。** 1.5.0 起 `agy acp` 以 stdio 上的 JSON-RPC 提供 Agent Client Protocol 服务：支持 `default`、`accept-edits`、`auto`、`plan` 四种会话模式，`session/resume` 恢复已有会话，每个会话单独的模型和思考深度。需要确认的操作以 ACP 标准的 `session/request_permission`（agent 发给客户端的请求）交给看板。资格检查不影响 ACP，本机实测可跑真实回合（A1–A4）。`initialize` 返回的能力：`loadSession`、`sessionCapabilities: {resume, close, load, list, additionalDirectories}`；`session/new` 返回的模式说明：
+**外接途径一：`agy acp`（推荐）。** 1.5.0 起 `agy acp` 以 stdio 上的 JSON-RPC 提供 Agent Client Protocol 服务：支持 `default`、`accept-edits`、`auto`、`plan` 四种会话模式，`session/resume` 恢复已有会话，每个会话单独的模型和思考深度。需要确认的操作以 ACP 标准的 `session/request_permission`（agent 发给客户端的请求）交给看板。资格检查不影响 ACP，本机实测可跑真实回合（A1–A8）。`initialize` 返回的能力：`loadSession`、`sessionCapabilities: {resume, close, load, list, additionalDirectories}`；`session/new` 返回的模式说明：
 
 - `default`：「Ask before edits and commands, per your permission settings.」
 - `accept-edits`：「Approve file edits in the workspace without asking.」
@@ -266,7 +266,7 @@ X5 实测：审批请求挂起 900 秒后答 `accept`，命令照常执行（输
 **信息量（A1，去掉无关字段）：**
 
 ```json
-{"jsonrpc": "2.0", "id": 0, "method": "session/request_permission",
+{"jsonrpc": "2.0", "id": "1", "method": "session/request_permission",
  "params": {"sessionId": "0df07c27-7f23-4619-b00b-992f15de560d",
    "toolCall": {"toolCallId": "call_4261558333168914059", "name": "run_command", "kind": "execute",
      "title": "python3 -c \"print(42)\"", "status": "pending",
@@ -278,9 +278,9 @@ X5 实测：审批请求挂起 900 秒后答 `accept`，命令照常执行（输
 
 写文件（A2）：`name: "write_file"`、`kind: "edit"`、`locations: [{path}]`、`content: [{"type": "diff", "path": "…/a.txt", "newText": "hi"}]`（新文件没有 `oldText`）。命令全文、模型写的摘要、文件路径和新内容都有，够做判断；没有单独的风险说明字段。
 
-**等待。** A3 挂起 900 秒后答复：见附录 A 的 A3 一行。ACP 规范没有规定超时。
+**等待。** A3 实测：权限请求挂起 900 秒后选择允许，命令照常执行（输出 45），回合以 `end_turn` 结束，没有超时。ACP 规范没有规定超时。等待期间 `agy acp` 进程存活，工具调用处于 `status: "pending"`。
 
-**答复。** `{"jsonrpc": "2.0", "id": <请求 id>, "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}`；取消时 `{"outcome": {"outcome": "cancelled"}}`。
+**答复。** `{"jsonrpc": "2.0", "id": "1", "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}`（`id` 原样带回，agent 发的是字符串）；取消时 `{"outcome": {"outcome": "cancelled"}}`。
 
 | 用户的决定 | 答复 | 实测 |
 |---|---|---|
@@ -290,11 +290,11 @@ X5 实测：审批请求挂起 900 秒后答 `accept`，命令照常执行（输
 | 拒绝并停止 | `session/cancel` 通知（A4） | A4 |
 | 本会话内同类不再询问 | 实测的请求只给了 `allow_once` 和 `reject_once`，没有 `allow_always`；需要看板自己记住并代答。更新日志说交互界面里批准过的模式会在会话内记住，ACP 下是否同样记住未验证 | — |
 
-**三档映射（ACP）。** `ask` = 会话模式 `default`；`auto_edit` = `accept-edits`；`turbo` = `agy acp --dangerously-skip-permissions`（ACP 子命令的帮助里有这个参数），或保留现在的 `agy -p --dangerously-skip-permissions`。`accept-edits` 的语义边界：工作区内的文件编辑自动通过，命令询问。A2 里 cwd 传的是 `$TMPDIR` 的未解析路径 `/var/folders/…`，Antigravity 把它规范化成 `/private/var/…` 后认为文件在工作区外，于是写文件仍然询问。看板传给 ACP 的 cwd 和 `--add-dir` 必须先 `realpath`。正常目录下 `accept-edits` 自动放行编辑的结论见附录 A 的 A7 一行。
+**三档映射（ACP）。** `ask` = 会话模式 `default`；`auto_edit` = `accept-edits`；`turbo` = `agy acp --dangerously-skip-permissions`（ACP 子命令的帮助里有这个参数），或保留现在的 `agy -p --dangerously-skip-permissions`。`accept-edits` 的语义边界：工作区内的文件编辑自动通过，命令询问。A2 里 cwd 传的是 `$TMPDIR` 的未解析路径 `/var/folders/…`，Antigravity 把它规范化成 `/private/var/…` 后认为文件在工作区外，于是写文件仍然询问。看板传给 ACP 的 cwd 和 `--add-dir` 必须先 `realpath`。A7 用真实路径（`pwd -P`）作 cwd 恢复同一会话后，`accept-edits` 下 `write_file` 不再请求权限、直接完成。命令在 `accept-edits` 下仍询问是按模式说明推断的，本任务没有单独测。A8：`agy acp --dangerously-skip-permissions` 下 `run_command` 不请求权限、直接执行。
 
-**中断与恢复。** 「停止」发 `session/cancel`（A4）：挂起的工具调用立即变为 `failed`，`session/prompt` 以 `stopReason: "cancelled"` 返回，客户端不必再答那个权限请求。看板进程重启：见附录 A 的 A5、A6 两行。
+**中断与恢复。** 「停止」发 `session/cancel`（A4）：挂起的工具调用立即变为 `failed`，`session/prompt` 以 `stopReason: "cancelled"` 返回，客户端不必再答那个权限请求。看板进程重启：A5 实测，看板一侧退出后 `agy acp` 进程成为孤儿进程，几秒内自行退出；A6 再 `session/resume` 同一会话（不发提示词，不调用模型），agent 只发了命令列表和标题更新，没有补发权限请求；会话记录停在模型发出的 `run_command` 调用上，没有工具结果，命令从未执行。挂起的审批不能恢复，只能发起新一轮。
 
-**来源差异。** 命令行来源（含看板新建的）会话现在用 `agy -p --conversation <id>` 续写；换成 ACP 后用 `session/resume`（或 `session/load`）恢复同一会话。A1–A4 都是对同一个会话反复 `session/resume`，工作正常。对一个由 `agy -p` 或交互式 CLI 创建的会话做 `session/resume`，本任务没有测试（不想碰主人的真实会话），这是换 ACP 之前必须补的一项。App 来源的会话在 CLI 通道下走「交接」（新开一个 CLI 会话、带上原会话摘要），换 ACP 不影响这一点。
+**来源差异。** 命令行来源（含看板新建的）会话现在用 `agy -p --conversation <id>` 续写；换成 ACP 后用 `session/resume`（或 `session/load`）恢复同一会话。A1–A8 都是对同一个会话反复 `session/resume`，工作正常。对一个由 `agy -p` 或交互式 CLI 创建的会话做 `session/resume`，本任务没有测试（不想碰主人的真实会话），这是换 ACP 之前必须补的一项。App 来源的会话在 CLI 通道下走「交接」（新开一个 CLI 会话、带上原会话摘要），换 ACP 不影响这一点。
 
 ### 4.2 App 原会话直连通道
 
@@ -311,7 +311,7 @@ X5 实测：审批请求挂起 900 秒后答 `accept`，命令照常执行（输
 
 **等待、答复、中断。** 等待上限是钩子超时（3780 秒），客户端超时或看板不在线时客户端输出 `{"decision":"allow"}` 放行给 App 自己处理（见 `antigravity_hook_client.py`）。答复只有放行、拒绝（可带 `reason`）、交还 App 三种；没有「本会话不再询问」（可用 `permissionOverrides` 做本次临时授权，未实测）。「停止」现有做法是让下一个 `PreToolUse` 返回拒绝、`PreInvocation` / `PostInvocation` 返回 `terminationBehavior: terminate`。看板重启时钩子客户端轮询失败，宽限期后放行给 App。
 
-**结论。** 能做但验证不足，标为「可行但有限制」。建议 v1.0 对 Antigravity App 端：默认沿用 App 自己的权限设置并在设置页如实说明；`ask` / `auto_edit` 用钩子实现作为可选项，前提是先在真实 App 上补做第 7 节列出的实验。
+**结论。** 能做但验证不足，标为「可行但有限制」。建议 v1.0 对 Antigravity App 端：设置页这一行显示「沿用 App 设置」并说明原因（看板回合在 App 里执行，审批弹在 App 上）；三档用钩子实现作为后续选项，前提是先在真实 App 上补做第 7 节列出的实验。这与 D7「做不到的档位不提供」一致；`capabilities()` 可以多一个「沿用宿主设置」的取值，TRAE 也用它。
 
 ## 5. TRAE
 
@@ -328,7 +328,7 @@ TRAE 没有官方命令行。看板对 TRAE 的追问由 `trae_native_bridge` �
 | Claude App / 命令行 | `CliTurnRunner` 改为 `--input-format stream-json` + `--permission-prompt-tool stdio`，stdin 用管道；`can_use_tool` → 票据；停止改发 `interrupt` 控制请求；`AskUserQuestion` 也走 `can_use_tool`，现有钩子拦截可退役 | `ask`、`auto_edit`、`turbo` | 3–4 天；`defer` 跨重启另 2 天 |
 | Codex App / 命令行 | `AppServerBridge` 按档位传 `approvalPolicy` / `sandbox`；审批请求 → 票据；看板侧实现 `auto_edit` 与只读命令自动放行；版本探测 `untrusted` 是否可用 | `ask`、`auto_edit`、`turbo` | 约 3 天 |
 | Antigravity 命令行 | 新增 ACP 运行器替代 `agy -p`：`session/new` / `session/resume`、`session/set_mode`、`session/set_model`、`session/prompt`，解析 `session/update` 得到正文与用量，`session/request_permission` → 票据，停止发 `session/cancel` | `ask`、`auto_edit`、`turbo` | 4–5 天（含 `agy -p` 会话能否 `session/resume` 的验证和回退） |
-| Antigravity App | 默认沿用 App 设置；可选用 `PreToolUse` 钩子挂起实现 `ask` / `auto_edit` | v1.0 建议只开 `turbo`（= 沿用 App 设置），钩子方案验证后再开 | 钩子方案 2–3 天 + 真机验证 |
+| Antigravity App | 默认沿用 App 自己的权限设置；可选用 `PreToolUse` 钩子挂起实现三档 | v1.0 建议显示为「沿用 App 设置」（三档之外的状态，如实说明看板管不了），钩子方案在真机验证后再开放三档 | 钩子方案 2–3 天 + 真机验证 |
 | TRAE | 不接 | 无 | 0 |
 
 统一部分（票据存储、看板审批卡、飞书卡片、远程上限）属于 M2-3 / M4-4，不计在上表。
@@ -348,7 +348,7 @@ TRAE 没有官方命令行。看板对 TRAE 的追问由 `trae_native_bridge` �
 | `tool` | 宿主的工具名 | `tool_name` | `commandExecution` / `fileChange` | `toolCall.name` |
 | `title` | 卡片标题一行：命令行或文件路径 | `input.command` / `input.file_path` | `command` / 第一个改动路径 | `toolCall.title` |
 | `summary` | 模型写的说明 | `description` | `reason` | `rawInput.toolSummary` |
-| `detail.command` / `detail.cwd` / `detail.actions` | 命令详情 | `input.command` | `command`、`cwd`、`commandActions` | `rawInput.CommandLine`、`Cwd` |
+| `detail.command` / `detail.cwd` / `detail.actions` | 命令详情 | `input.command` | `command`、`cwd`、`commandActions` | `rawInput.CommandLine`（`Cwd` 若有；实测没有，默认是会话 cwd） |
 | `detail.files` | `[{path, change: add/update/delete, diff 或 new_text}]` | Write 的 `content`、Edit 的 `old_string`/`new_string` | 同 `itemId` 的 `item/started.changes` | `toolCall.content[type=diff]` |
 | `detail.raw` | 截断后的原始输入，供「查看详情」 | `input` | `params` | `toolCall.rawInput` |
 | `risk` | `{reason, reason_type, flags}`，展示前清洗 | `decision_reason`、`decision_reason_type`、`blocked_path` | `networkApprovalContext`、`additionalPermissions` | 无 |
@@ -356,7 +356,7 @@ TRAE 没有官方命令行。看板对 TRAE 的追问由 `trae_native_bridge` �
 | `remember` | 「本会话不再询问」要保存的规则 | `permission_suggestions`（改为 session） | `acceptForSession` 的命令或路径 | 看板自定义 |
 | `created_at` / `expires_at` | `expires_at` 由看板策略决定；三家宿主都没有观测到超时 | | | |
 | `resumable` | 看板重启后能否继续等 | 仅 `defer` 通道为真 | 否 | 否 |
-| `state` | `pending` / `approved` / `denied` / `cancelled` / `expired` / `superseded`（宿主撤销，如 `control_cancel_request`、`serverRequest/resolved`） | | | |
+| `state` | `pending` / `approved` / `denied` / `cancelled` / `expired` / `superseded`（宿主在看板答复前撤销了请求） | 收到 `control_cancel_request` | 未答复就收到 `serverRequest/resolved` | 未答复就收到该工具调用的 `tool_call_update`（`failed`）或 `session/prompt` 返回 |
 | `decided_by` | `{via: local/remote/feishu, device_id, at}`，配合远程上限和审计 | | | |
 
 统一的决定集合及各宿主的表达：
@@ -382,8 +382,8 @@ TRAE 没有官方命令行。看板对 TRAE 的追问由 `trae_native_bridge` �
 ## 7. 未能验证的点
 
 - Claude：`--permission-prompt-tool <MCP 工具>`（途径 b）；`deny` + `interrupt: true`；`auto`、`dontAsk`、`plan`、`--permission-prompts none` 在 `-p` 下的行为（只有文档依据）；`defer` 在子代理和并行工具调用下的表现。
-- Codex：`decline` 以外的 `cancel`；`item/permissions/requestApproval` 与联网审批（`networkApprovalContext`）；`turn/steer` 能否在拒绝后补充说明；项目级 `trust_level = "untrusted"` 通过 `thread/start` 的 `config` 参数传入能否替代退役的 `untrusted`；`untrusted` 在后续版本是否会被拒绝。
-- Antigravity 命令行：`agy -p` 不带跳过参数时的软拒绝行为、`-p` 下 `--mode` 的效果（本机网络下 `-p` 被资格检查拦下）；ACP 对 `agy -p` / 交互式 CLI 创建的会话做 `session/resume`；ACP 下是否会提供 `allow_always`。
+- Codex：`cancel` 决定的效果；`--disable hooks` 只用零调用的 `hooks/list` 验证过，没有在真实回合里确认钩子不再上报；`item/permissions/requestApproval` 与联网审批（`networkApprovalContext`）；`turn/steer` 能否在拒绝后补充说明；项目级 `trust_level = "untrusted"` 通过 `thread/start` 的 `config` 参数传入能否替代退役的 `untrusted`；`untrusted` 在后续版本是否会被拒绝。
+- Antigravity 命令行：`agy -p` 不带跳过参数时的软拒绝行为、`-p` 下 `--mode` 的效果（本机网络下 `-p` 被资格检查拦下）；ACP 对 `agy -p` / 交互式 CLI 创建的会话做 `session/resume`；ACP 下是否会提供 `allow_always`；`accept-edits` 下命令是否仍询问（只有模式说明）；`auto`、`plan` 模式在 ACP 下的行为。A1–A8 都在同一个会话里进行，上下文在累积，没有在全新会话上重复验证。
 - Antigravity App：钩子挂起、`auto_approve` / `allow` / `ask` 在桌面 App 里的实际效果，全部未实测。`allow` 的语义与内嵌文档不一致，需要单独确认。
 - TRAE：未做实验（按任务要求）。
 
@@ -440,21 +440,27 @@ TRAE 没有官方命令行。看板对 TRAE 的追问由 `trae_native_bridge` �
 | X7 | `--approval on-request --sandbox workspace-write --decide accept --ephemeral`，提示「用补丁工具创建 a.txt，运行 python3」 | `auto_edit` 候选组合 | 0 个审批请求，补丁与命令都自动 |
 | X8 | `--approval untrusted --sandbox workspace-write --decide decline --ephemeral`，提示「ls 列目录、cat 看文件」 | 只读命令是否问 | 问；`commandActions` 为 `listFiles`、`read` |
 
-### Antigravity（ACP，模型调用次数见各行）
+### Antigravity（ACP，7 次模型调用）
+
+`agy -p` 因资格检查失败无法使用（P6），以下全部通过 `agy acp`，并且都 `session/resume` 同一个会话 `0df07c27-…`（P7 创建），以免在生产看板上新增条目。
 
 | 编号 | 命令（摘要） | 目的 | 关键输出 |
 |---|---|---|---|
-| A1 | `agy_acp_permission.py --resume 0df07c27-… --mode default --decide allow_once`，提示运行 python3 | 外接审批是否可行 | `session/request_permission`，选项 `allow`(allow_once) / `deny`(reject_once)；允许后执行，`end_turn` |
+| A1 | `agy_acp_permission.py --resume 0df07c27-… --mode default --decide allow_once`，提示运行 python3 | 外接审批是否可行 | `session/request_permission`，选项 `allow`(allow_once) / `deny`(reject_once)；允许后执行，`end_turn`；看板插件钩子同时在运行，默认的 `allow` 没有绕过审批 |
 | A2 | `--mode accept-edits --decide reject_once`，提示「创建 a.txt，运行 python3」 | `accept-edits` 边界、拒绝 | 因符号链接路径写文件仍被询问；拒绝后写文件和同批命令都 `failed`，无文字回复，`end_turn` |
-| A3 | `--mode default --decide allow_once --delay 900` | 长时间挂起 | 待补 |
+| A3 | `--mode default --decide allow_once --delay 900` | 长时间挂起 | 900 秒后允许仍生效，输出 45，`end_turn` |
 | A4 | `--mode default --decide never --cancel-after 20` | 挂起时停止 | `session/cancel` 后工具调用 `failed`，`stopReason: cancelled` |
+| A5 | `--mode default --decide never --crash-after 15` | 看板进程崩溃 | `agy acp` 成为孤儿进程，几秒内自行退出 |
+| A6 | `--resume 0df07c27-… --inspect`（不调用模型） | 崩溃后能否恢复挂起的审批 | 恢复后只收到命令列表和标题更新，没有补发权限请求；会话记录停在未执行的 `run_command` 调用 |
+| A7 | `--cwd "$(pwd -P)" --mode accept-edits --decide reject_once`，提示「创建 b.txt，不要运行命令」 | 真实路径下的 `accept-edits` | 0 个权限请求，`write_file` 直接完成 |
+| A8 | `--skip-permissions --cwd "$(pwd -P)" --mode default`，提示运行 python3 | ACP 下的 turbo | 0 个权限请求，命令直接执行，输出 47 |
 
 ## 附录 B：实验产生的会话 ID
 
 被生产看板收录的（插件钩子上报，无法在本任务内删除；看板上的会话 ID 在括号里）：
 
-- Antigravity：`0df07c27-7f23-4619-b00b-992f15de560d`（看板 `206f7138-3ed4-53e2-92b8-023d1a36b992`，标题「Run Python Command Print」，A1–A4 都在这个会话里）
-- Codex：`01a201c0-798a-7942-8ac8-bf91f40164b9`（X1、X3）、`01a201c0-cfcc-74b2-bbc4-b530dcfd64c0`（X2）、`01a201c1-bdbe-72b0-9418-d7d08b90baa0`（X4）、`01a201c3-2ced-7363-aacc-ac67d97e4347`（X6）、`01a201c4-04d3-7e81-af2e-b5bb632a2680`（X7）、`01a201c4-7205-7ad2-9770-805175efea3c`（X8）；X5 `01a201c2-51c3-7b53-ae0a-26ef620d50bc` 待核对
+- Antigravity：`0df07c27-7f23-4619-b00b-992f15de560d`（看板 `206f7138-3ed4-53e2-92b8-023d1a36b992`，标题「Run Python Command Print」，P7 和 A1–A8 都在这个会话里）
+- Codex：`01a201c0-798a-7942-8ac8-bf91f40164b9`（X1、X3）、`01a201c0-cfcc-74b2-bbc4-b530dcfd64c0`（X2）、`01a201c1-bdbe-72b0-9418-d7d08b90baa0`（X4）、`01a201c2-51c3-7b53-ae0a-26ef620d50bc`（X5）、`01a201c3-2ced-7363-aacc-ac67d97e4347`（X6）、`01a201c4-04d3-7e81-af2e-b5bb632a2680`（X7）、`01a201c4-7205-7ad2-9770-805175efea3c`（X8）。看板上的会话 ID 与线程 ID 相同。原因：这些实验用的 `-c 'plugins."session-board@personal".enabled=false'` 不能阻止插件钩子（P5），连 `ephemeral` 线程也被钩子上报了
 - Claude：P1 的 `SessionStart` 事件报给了看板（`--no-session-persistence`，没有会话记录文件，看板列表里没有出现），会话 ID 未记录
 
 未被看板收录的（Claude 实验用 `--settings` 禁用了插件）：
