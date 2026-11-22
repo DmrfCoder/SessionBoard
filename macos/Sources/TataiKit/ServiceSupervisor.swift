@@ -36,6 +36,8 @@ public struct SupervisorPolicy: Equatable, Sendable {
     public var crashWindow: TimeInterval = 300
     /// A process healthy for this long resets the backoff.
     public var stableUptime: TimeInterval = 60
+    /// Consecutive startup failures of a freshly upgraded runtime before automatic rollback.
+    public var upgradeFailureThreshold = 2
 
     public init() {}
 }
@@ -80,14 +82,18 @@ public final class ServiceSupervisor {
         didSet { if phase != oldValue { onPhaseChange?(phase) } }
     }
     public var onPhaseChange: ((ServicePhase) -> Void)?
+    public var onUpgradeRollback: ((RollbackResult) -> Void)?
 
-    public let configuration: RuntimeConfiguration
+    public private(set) var configuration: RuntimeConfiguration
+    public private(set) var rolledBackFromUpgrade = false
+    public private(set) var pendingUpgradeVerification = false
     public let policy: SupervisorPolicy
     private let launcher: ProcessLauncher
     private let http: BoardHTTPClient
     private let clock: SupervisorClock
     private let legacyInstallPresent: () -> Bool
-    private let makeCommand: () -> ServiceCommand
+    private let makeCommand: (RuntimeConfiguration) -> ServiceCommand
+    private let upgradeRollbackHandler: ((URL?) -> RollbackResult?)?
     private let log: (String) -> Void
 
     private var process: ManagedProcess?
@@ -100,6 +106,8 @@ public final class ServiceSupervisor {
     private var stopDeadline: TimeInterval = 0
     private var killSent = false
     private var ticking = false
+    private var upgradeReportDirectory: URL?
+    private var upgradeFailures = 0
 
     public init(
         configuration: RuntimeConfiguration,
@@ -108,7 +116,8 @@ public final class ServiceSupervisor {
         clock: SupervisorClock,
         policy: SupervisorPolicy = SupervisorPolicy(),
         legacyInstallPresent: @escaping () -> Bool = { false },
-        makeCommand: @escaping () -> ServiceCommand,
+        makeCommand: @escaping (RuntimeConfiguration) -> ServiceCommand,
+        upgradeRollbackHandler: ((URL?) -> RollbackResult?)? = nil,
         log: @escaping (String) -> Void = { _ in }
     ) {
         self.configuration = configuration
@@ -118,7 +127,31 @@ public final class ServiceSupervisor {
         self.policy = policy
         self.legacyInstallPresent = legacyInstallPresent
         self.makeCommand = makeCommand
+        self.upgradeRollbackHandler = upgradeRollbackHandler
         self.log = log
+    }
+
+    public convenience init(
+        configuration: RuntimeConfiguration,
+        launcher: ProcessLauncher,
+        http: BoardHTTPClient,
+        clock: SupervisorClock,
+        policy: SupervisorPolicy = SupervisorPolicy(),
+        legacyInstallPresent: @escaping () -> Bool = { false },
+        makeCommand: @escaping () -> ServiceCommand,
+        log: @escaping (String) -> Void = { _ in }
+    ) {
+        self.init(
+            configuration: configuration,
+            launcher: launcher,
+            http: http,
+            clock: clock,
+            policy: policy,
+            legacyInstallPresent: legacyInstallPresent,
+            makeCommand: { _ in makeCommand() },
+            upgradeRollbackHandler: nil,
+            log: log
+        )
     }
 
     // MARK: Commands
@@ -128,6 +161,22 @@ public final class ServiceSupervisor {
         case .idle, .stopped: phase = .probing
         default: break
         }
+    }
+
+    /// Enter paused state directly on startup (when `service-owner.json` persisted `paused: true`).
+    public func startPaused() {
+        switch phase {
+        case .idle, .stopped: phase = .paused
+        default: break
+        }
+    }
+
+    /// Arm automatic rollback until the newly upgraded runtime reaches `.running` cleanly.
+    public func armUpgradeRollback(reportDirectory: URL?) {
+        pendingUpgradeVerification = true
+        upgradeReportDirectory = reportDirectory
+        upgradeFailures = 0
+        rolledBackFromUpgrade = false
     }
 
     /// Stop the service and stay stopped until `resume()`.
@@ -248,6 +297,12 @@ public final class ServiceSupervisor {
             log("service pid \(pid) is healthy")
             healthySince = clock.now
             failedProbes = 0
+            if pendingUpgradeVerification {
+                pendingUpgradeVerification = false
+                upgradeFailures = 0
+                upgradeReportDirectory = nil
+                log("upgraded service verified healthy")
+            }
             phase = .running(pid: pid, adopted: false)
         case .ours(let other):
             // Another copy (started outside the app) won the port; ours cannot bind.
@@ -308,7 +363,7 @@ public final class ServiceSupervisor {
     // MARK: Transitions
 
     private func launch() {
-        let command = makeCommand()
+        let command = makeCommand(configuration)
         do {
             let launched = try launcher.launch(command)
             log("launched service pid \(launched.pid): " + ([command.executable.path] + command.arguments).joined(separator: " "))
@@ -320,6 +375,9 @@ public final class ServiceSupervisor {
         } catch {
             log("launch failed: \(error)")
             process = nil
+            if pendingUpgradeVerification && attemptUpgradeRollback() {
+                return
+            }
             phase = .failed(.launchFailed(String(describing: error)))
         }
     }
@@ -356,12 +414,23 @@ public final class ServiceSupervisor {
 
     private func recordExitAndBackOff() {
         let now = clock.now
+        let wasNeverHealthy = healthySince == nil
         if let since = healthySince, now - since >= policy.stableUptime { attempt = 0 }
         healthySince = nil
         failedProbes = 0
+        if pendingUpgradeVerification && wasNeverHealthy {
+            upgradeFailures += 1
+            let threshold = max(1, min(policy.upgradeFailureThreshold, policy.maxExitsInWindow))
+            if upgradeFailures >= threshold && attemptUpgradeRollback() {
+                return
+            }
+        }
         exitTimes.append(now)
         exitTimes.removeAll { now - $0 > policy.crashWindow }
         if exitTimes.count >= policy.maxExitsInWindow {
+            if pendingUpgradeVerification && attemptUpgradeRollback() {
+                return
+            }
             log("\(exitTimes.count) exits within \(Int(policy.crashWindow))s; giving up until retry")
             phase = .failed(.crashLoop(exits: exitTimes.count))
             return
@@ -370,6 +439,24 @@ public final class ServiceSupervisor {
         let delay = policy.backoff.delay(forAttempt: attempt)
         log("restarting in \(delay)s (attempt \(attempt))")
         phase = .backingOff(until: now + delay, attempt: attempt)
+    }
+
+    private func attemptUpgradeRollback() -> Bool {
+        pendingUpgradeVerification = false
+        let reportDir = upgradeReportDirectory
+        upgradeReportDirectory = nil
+        upgradeFailures = 0
+        guard let handler = upgradeRollbackHandler, let restored = handler(reportDir) else {
+            log("automatic upgrade rollback unavailable or failed")
+            return false
+        }
+        configuration = configuration.withRolledBackRuntime(restored)
+        rolledBackFromUpgrade = true
+        resetFailures()
+        log("rolled back upgraded runtime to \(restored.runtimeRoot.path)")
+        onUpgradeRollback?(restored)
+        phase = .probing
+        return true
     }
 
     private func resetFailures() {

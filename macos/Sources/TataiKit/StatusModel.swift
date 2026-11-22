@@ -83,24 +83,35 @@ public struct MenuEnvironment: Equatable, Sendable {
     public var launchAtLoginEnabled: Bool
     public var updatesAvailable: Bool
     public var now: TimeInterval
+    public var rolledBackFromUpgrade: Bool
+    public var locationAssessment: AppLocationAssessment?
 
     public init(appName: String, mode: RunMode, launchAtLoginSupported: Bool = false,
-                launchAtLoginEnabled: Bool = false, updatesAvailable: Bool = false, now: TimeInterval = 0) {
+                launchAtLoginEnabled: Bool = false, updatesAvailable: Bool = false, now: TimeInterval = 0,
+                rolledBackFromUpgrade: Bool = false, locationAssessment: AppLocationAssessment? = nil) {
         self.appName = appName
         self.mode = mode
         self.launchAtLoginSupported = launchAtLoginSupported
         self.launchAtLoginEnabled = launchAtLoginEnabled
         self.updatesAvailable = updatesAvailable
         self.now = now
+        self.rolledBackFromUpgrade = rolledBackFromUpgrade
+        self.locationAssessment = locationAssessment
     }
 }
 
-/// Folds the supervisor phase and the latest `/api/sessions` answer into what the menu shows.
+/// Folds the supervisor phase and the latest `/api/summary` (or legacy `/api/sessions`) answer into what the menu shows.
 public enum StatusReducer {
     public struct Counts: Equatable, Sendable {
         public var attention = 0
         public var unread = 0
         public var running = 0
+
+        public init(attention: Int = 0, unread: Int = 0, running: Int = 0) {
+            self.attention = attention
+            self.unread = unread
+            self.running = running
+        }
     }
 
     public static func counts(_ snapshot: SessionsSnapshot) -> Counts {
@@ -113,25 +124,44 @@ public enum StatusReducer {
         return counts
     }
 
+    public static func counts(_ summary: ServiceSummary) -> Counts {
+        Counts(attention: summary.needsActionCount, unread: summary.unreadCount, running: summary.runningCount)
+    }
+
     public static func hosts(_ snapshot: SessionsSnapshot?) -> [HostConnection] {
         guard let snapshot else {
             return HostKind.allCases.map { HostConnection(host: $0, level: .unknown, detail: L10n.hostStateUnknown) }
         }
+        return buildHosts(codexAppConnected: snapshot.codexAppConnected,
+                          claude: snapshot.claude, antigravity: snapshot.antigravity, trae: snapshot.trae)
+    }
+
+    public static func hosts(summary: ServiceSummary?) -> [HostConnection] {
+        guard let summary else {
+            return HostKind.allCases.map { HostConnection(host: $0, level: .unknown, detail: L10n.hostStateUnknown) }
+        }
+        return buildHosts(codexAppConnected: summary.codexAppConnected,
+                          claude: summary.claude, antigravity: summary.antigravity, trae: summary.trae)
+    }
+
+    private static func buildHosts(codexAppConnected: Bool?, claude: SessionsSnapshot.HostBlock?,
+                                   antigravity: SessionsSnapshot.HostBlock?,
+                                   trae: SessionsSnapshot.HostBlock?) -> [HostConnection] {
         var rows: [HostConnection] = []
-        switch snapshot.codexAppConnected {
+        switch codexAppConnected {
         case .some(true): rows.append(HostConnection(host: .codex, level: .connected, detail: L10n.hostCodexAppConnected))
         case .some(false): rows.append(HostConnection(host: .codex, level: .notConnected, detail: L10n.hostCodexAppDisconnected))
         case .none: rows.append(HostConnection(host: .codex, level: .unknown, detail: L10n.hostStateUnknown))
         }
-        rows.append(observedHost(.claude, snapshot.claude))
-        var antigravity = observedHost(.antigravity, snapshot.antigravity)
-        if let block = snapshot.antigravity, block.transportMode == "app", antigravity.level == .connected,
+        rows.append(observedHost(.claude, claude))
+        var agyRow = observedHost(.antigravity, antigravity)
+        if let block = antigravity, block.transportMode == "app", agyRow.level == .connected,
            let sidecar = block.sidecarConnected {
-            antigravity.detail += "，" + (sidecar ? L10n.hostAppBridgeConnected : L10n.hostAppBridgeDisconnected)
-            if !sidecar { antigravity.level = .partial }
+            agyRow.detail += "，" + (sidecar ? L10n.hostAppBridgeConnected : L10n.hostAppBridgeDisconnected)
+            if !sidecar { agyRow.level = .partial }
         }
-        rows.append(antigravity)
-        rows.append(observedHost(.trae, snapshot.trae))
+        rows.append(agyRow)
+        rows.append(observedHost(.trae, trae))
         return rows
     }
 
@@ -160,61 +190,92 @@ public enum StatusReducer {
         }
     }
 
+    public static func reduce(phase: ServicePhase, summary: ServiceSummary?, environment: MenuEnvironment) -> MenuContent {
+        let parsedCounts = summary.map(counts)
+        let hostRows = hosts(summary: summary)
+        return reduceCore(phase: phase, counts: parsedCounts, hostRows: hostRows, environment: environment)
+    }
+
     public static func reduce(phase: ServicePhase, snapshot: SessionsSnapshot?, environment: MenuEnvironment) -> MenuContent {
+        let parsedCounts = snapshot.map(counts)
+        let hostRows = hosts(snapshot)
+        return reduceCore(phase: phase, counts: parsedCounts, hostRows: hostRows, environment: environment)
+    }
+
+    private static func reduceCore(phase: ServicePhase, counts: Counts?, hostRows: [HostConnection],
+                                   environment: MenuEnvironment) -> MenuContent {
         let indicator: StatusIndicator
-        let statusLine: String
+        var statusLine: String
         var serviceUp = false
+        var rolledBackBannerNeeded = false
+
         switch phase {
         case .failed(let failure):
             indicator = .error
             statusLine = failureText(failure)
+            rolledBackBannerNeeded = environment.rolledBackFromUpgrade
         case .paused:
             indicator = .paused
             statusLine = L10n.statusPaused
+            rolledBackBannerNeeded = environment.rolledBackFromUpgrade
         case .idle, .stopped:
             indicator = .paused
             statusLine = L10n.statusNotStarted
+            rolledBackBannerNeeded = environment.rolledBackFromUpgrade
         case .probing, .starting:
             indicator = .starting
             statusLine = L10n.statusStarting
+            rolledBackBannerNeeded = environment.rolledBackFromUpgrade
         case .stopping:
             indicator = .starting
             statusLine = L10n.statusStopping
+            rolledBackBannerNeeded = environment.rolledBackFromUpgrade
         case .backingOff(let until, _):
             indicator = .error
             statusLine = L10n.statusRestarting(inSeconds: max(1, Int((until - environment.now).rounded(.up))))
+            rolledBackBannerNeeded = environment.rolledBackFromUpgrade
         case .running:
             serviceUp = true
-            if let snapshot {
-                let counts = counts(snapshot)
+            if let counts {
                 if counts.attention > 0 {
                     indicator = .attention(counts.attention)
                     statusLine = L10n.statusAttention(counts.attention)
+                    rolledBackBannerNeeded = environment.rolledBackFromUpgrade
                 } else if counts.unread > 0 {
                     indicator = .unread(counts.unread)
                     statusLine = L10n.statusUnread(counts.unread)
+                    rolledBackBannerNeeded = environment.rolledBackFromUpgrade
+                } else if environment.rolledBackFromUpgrade {
+                    indicator = .running
+                    statusLine = L10n.statusRolledBackFromUpgrade
                 } else {
                     indicator = .running
                     statusLine = counts.running > 0 ? L10n.statusRunningSessions(counts.running) : L10n.statusRunning
                 }
             } else {
                 indicator = .running
-                statusLine = L10n.statusSnapshotUnavailable
+                statusLine = environment.rolledBackFromUpgrade ? L10n.statusRolledBackFromUpgrade : L10n.statusSnapshotUnavailable
             }
         }
 
-        let hosts = serviceUp ? hosts(snapshot) : []
+        let displayedHosts = serviceUp ? hostRows : []
         var entries: [MenuEntry] = []
         if environment.mode == .development {
             entries.append(.info(L10n.menuDevelopmentBadge))
         }
         entries.append(.info(statusLine))
+        if rolledBackBannerNeeded {
+            entries.append(.info(L10n.statusRolledBackFromUpgrade))
+        }
+        if let locationWarning = environment.locationAssessment?.warningMessage {
+            entries.append(.info(locationWarning))
+        }
         entries.append(.separator)
         entries.append(.action(.openBoard, L10n.menuOpenBoard, enabled: serviceUp))
-        if !hosts.isEmpty {
+        if !displayedHosts.isEmpty {
             entries.append(.separator)
             entries.append(.info(L10n.menuHostsHeader))
-            entries.append(contentsOf: hosts.map { .info($0.menuTitle) })
+            entries.append(contentsOf: displayedHosts.map { .info($0.menuTitle) })
         }
         entries.append(.separator)
         switch phase {
@@ -233,6 +294,6 @@ public enum StatusReducer {
         entries.append(.action(.checkForUpdates, L10n.menuCheckForUpdates, enabled: environment.updatesAvailable))
         entries.append(.separator)
         entries.append(.action(.quit, L10n.menuQuit(environment.appName), enabled: true))
-        return MenuContent(indicator: indicator, statusLine: statusLine, hosts: hosts, entries: entries)
+        return MenuContent(indicator: indicator, statusLine: statusLine, hosts: displayedHosts, entries: entries)
     }
 }

@@ -32,10 +32,17 @@ public enum BoardHTTPError: Error, Equatable {
     case unreachable(String)
 }
 
-/// GET requests to the board on 127.0.0.1. Tests inject a fake; the app uses `URLSessionBoardClient`.
+/// HTTP requests to the board on 127.0.0.1. Tests inject a fake; the app uses `URLSessionBoardClient`.
 @MainActor
 public protocol BoardHTTPClient: AnyObject {
     func get(_ pathAndQuery: String) async throws -> HTTPResponse
+    func post(_ pathAndQuery: String, body: Data?) async throws -> HTTPResponse
+}
+
+public extension BoardHTTPClient {
+    func post(_ pathAndQuery: String, body: Data?) async throws -> HTTPResponse {
+        throw BoardHTTPError.unreachable("POST not implemented")
+    }
 }
 
 /// Monotonic seconds. Tests move a fake clock by hand.

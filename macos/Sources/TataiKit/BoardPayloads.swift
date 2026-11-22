@@ -91,14 +91,16 @@ public struct SessionsSnapshot: Equatable, Sendable {
     public struct HostBlock: Equatable, Sendable {
         public var status: String?
         public var sessions: Int?
+        public var running: Int?
         public var pluginEnabled: Bool?
         public var transportMode: String?
         public var sidecarConnected: Bool?
 
-        public init(status: String? = nil, sessions: Int? = nil, pluginEnabled: Bool? = nil,
+        public init(status: String? = nil, sessions: Int? = nil, running: Int? = nil, pluginEnabled: Bool? = nil,
                     transportMode: String? = nil, sidecarConnected: Bool? = nil) {
             self.status = status
             self.sessions = sessions
+            self.running = running
             self.pluginEnabled = pluginEnabled
             self.transportMode = transportMode
             self.sidecarConnected = sidecarConnected
@@ -158,6 +160,14 @@ public struct ServiceActivity: Equatable, Sendable {
     public var activeCount: Int
     public var idle: Bool
 
+    public var isBusy: Bool {
+        !idle || activeCount > 0 || activeCliTurns > 0 || pendingFollowups > 0
+    }
+
+    public var busyCount: Int {
+        max(activeCount, activeCliTurns + pendingFollowups)
+    }
+
     public init(activeCliTurns: Int = 0, pendingFollowups: Int = 0, activeCount: Int = 0, idle: Bool = true) {
         self.activeCliTurns = activeCliTurns
         self.pendingFollowups = pendingFollowups
@@ -166,44 +176,112 @@ public struct ServiceActivity: Equatable, Sendable {
     }
 
     public static func decode(_ body: Data) -> ServiceActivity? {
-        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let activeCount = object["active_count"] as? Int,
-              let idle = object["idle"] as? Bool else { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        let cliTurns = (object["active_cli_turns"] as? Int) ?? (object["active_turns"] as? Int)
+        let followups = (object["pending_followups"] as? Int) ?? (object["in_flight_followups"] as? Int)
+        let explicitActive = object["active_count"] as? Int
+        let explicitIdle = object["idle"] as? Bool
+        let explicitBusy = object["busy"] as? Bool
+
+        guard explicitIdle != nil || explicitBusy != nil || explicitActive != nil else { return nil }
+
+        let resolvedTurns = cliTurns ?? 0
+        let resolvedFollowups = followups ?? 0
+        let resolvedActive = explicitActive ?? (resolvedTurns + resolvedFollowups)
+        let resolvedIdle: Bool
+        if let explicitIdle {
+            resolvedIdle = explicitIdle
+        } else if let explicitBusy {
+            resolvedIdle = !explicitBusy
+        } else {
+            resolvedIdle = resolvedActive == 0
+        }
         return ServiceActivity(
-            activeCliTurns: object["active_cli_turns"] as? Int ?? 0,
-            pendingFollowups: object["pending_followups"] as? Int ?? 0,
-            activeCount: activeCount,
-            idle: idle)
+            activeCliTurns: resolvedTurns,
+            pendingFollowups: resolvedFollowups,
+            activeCount: resolvedActive,
+            idle: resolvedIdle)
     }
 }
 
-/// `GET /api/summary`: lightweight in-memory session counts and host statuses for the menu bar.
+/// `POST /internal/auth/bootstrap-ticket`: single-use local browser login link.
+public struct BootstrapTicketResponse: Equatable, Sendable {
+    public var url: URL
+    public var expiresIn: Double?
+
+    public init(url: URL, expiresIn: Double? = nil) {
+        self.url = url
+        self.expiresIn = expiresIn
+    }
+
+    public static func decode(_ body: Data) -> BootstrapTicketResponse? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rawURL = object["url"] as? String,
+              let url = URL(string: rawURL),
+              url.scheme == "http",
+              url.host == "127.0.0.1" else { return nil }
+        if let ok = object["ok"] as? Bool, !ok { return nil }
+        let expiresIn = (object["expires_in"] as? Double) ?? (object["expires_in"] as? Int).map(Double.init)
+        return BootstrapTicketResponse(url: url, expiresIn: expiresIn)
+    }
+}
+
+/// `GET /api/summary`: lightweight in-memory session counts, host statuses, and remote relay state.
 public struct ServiceSummary: Equatable, Sendable {
+    public struct RemoteSummary: Equatable, Sendable {
+        public var enabled: Bool
+        public var state: String
+        public var reason: String?
+        public var message: String?
+        public var devices: Int
+        public var sessions: Int
+        public var pendingPairings: Int
+        public var onlineSince: Double?
+
+        public init(enabled: Bool = false, state: String = "disabled", reason: String? = nil,
+                    message: String? = nil, devices: Int = 0, sessions: Int = 0,
+                    pendingPairings: Int = 0, onlineSince: Double? = nil) {
+            self.enabled = enabled
+            self.state = state
+            self.reason = reason
+            self.message = message
+            self.devices = devices
+            self.sessions = sessions
+            self.pendingPairings = pendingPairings
+            self.onlineSince = onlineSince
+        }
+    }
+
     public var runningCount: Int
     public var needsActionCount: Int
     public var unreadCount: Int
     public var totalCount: Int
     public var codexAppConnected: Bool?
     public var codexSessions: Int?
+    public var codexRunning: Int?
     public var claude: SessionsSnapshot.HostBlock?
     public var antigravity: SessionsSnapshot.HostBlock?
     public var trae: SessionsSnapshot.HostBlock?
+    public var remote: RemoteSummary?
     public var bootedAt: Double?
     public var eventSeq: Int?
 
     public init(runningCount: Int = 0, needsActionCount: Int = 0, unreadCount: Int = 0, totalCount: Int = 0,
-                codexAppConnected: Bool? = nil, codexSessions: Int? = nil,
+                codexAppConnected: Bool? = nil, codexSessions: Int? = nil, codexRunning: Int? = nil,
                 claude: SessionsSnapshot.HostBlock? = nil, antigravity: SessionsSnapshot.HostBlock? = nil,
-                trae: SessionsSnapshot.HostBlock? = nil, bootedAt: Double? = nil, eventSeq: Int? = nil) {
+                trae: SessionsSnapshot.HostBlock? = nil, remote: RemoteSummary? = nil,
+                bootedAt: Double? = nil, eventSeq: Int? = nil) {
         self.runningCount = runningCount
         self.needsActionCount = needsActionCount
         self.unreadCount = unreadCount
         self.totalCount = totalCount
         self.codexAppConnected = codexAppConnected
         self.codexSessions = codexSessions
+        self.codexRunning = codexRunning
         self.claude = claude
         self.antigravity = antigravity
         self.trae = trae
+        self.remote = remote
         self.bootedAt = bootedAt
         self.eventSeq = eventSeq
     }
@@ -217,9 +295,26 @@ public struct ServiceSummary: Equatable, Sendable {
             return SessionsSnapshot.HostBlock(
                 status: block["status"] as? String,
                 sessions: block["sessions"] as? Int,
+                running: block["running"] as? Int,
                 pluginEnabled: block["plugin_enabled"] as? Bool,
                 transportMode: block["transport_mode"] as? String,
                 sidecarConnected: block["sidecar_connected"] as? Bool)
+        }
+        let remoteBlock: RemoteSummary?
+        if let rawRemote = object["remote"] as? [String: Any] {
+            let onlineSince = (rawRemote["online_since"] as? Double)
+                ?? (rawRemote["online_since"] as? Int).map(Double.init)
+            remoteBlock = RemoteSummary(
+                enabled: rawRemote["enabled"] as? Bool ?? false,
+                state: rawRemote["state"] as? String ?? "disabled",
+                reason: rawRemote["reason"] as? String,
+                message: rawRemote["message"] as? String,
+                devices: rawRemote["devices"] as? Int ?? 0,
+                sessions: rawRemote["sessions"] as? Int ?? 0,
+                pendingPairings: rawRemote["pending_pairings"] as? Int ?? 0,
+                onlineSince: onlineSince)
+        } else {
+            remoteBlock = nil
         }
         let codex = hosts["codex"] as? [String: Any]
         let bootedAt = (object["booted_at"] as? Double) ?? (object["booted_at"] as? Int).map(Double.init)
@@ -230,9 +325,11 @@ public struct ServiceSummary: Equatable, Sendable {
             totalCount: totalCount,
             codexAppConnected: codex?["relay_connected"] as? Bool,
             codexSessions: codex?["sessions"] as? Int,
+            codexRunning: codex?["running"] as? Int,
             claude: hostBlock("claude"),
             antigravity: hostBlock("antigravity"),
             trae: hostBlock("trae"),
+            remote: remoteBlock,
             bootedAt: bootedAt,
             eventSeq: object["event_seq"] as? Int)
     }

@@ -17,6 +17,21 @@ public enum L10n {
     public static func statusAttention(_ count: Int) -> String { "\(count) 个会话需要你处理" }
     public static func statusRunningSessions(_ count: Int) -> String { "\(count) 个会话正在执行" }
     public static let statusSnapshotUnavailable = "暂时读不到会话状态"
+    public static let statusRolledBackFromUpgrade = "更新后的服务未能启动，已回到上一版本"
+
+    // App location / Gatekeeper App Translocation warnings.
+    public static let locationTranslocatedWarning = "请将应用移到“应用程序”文件夹（当前位于临时路径，已禁止登记宿主钩子）"
+    public static let locationOutsideApplicationsWarning = "建议将应用移到“应用程序”文件夹"
+
+    // Active-turn confirmation prompts (pause / quit).
+    public static func activityInterruptTitle(action: ServiceInterruptAction, count: Int) -> String {
+        let verb = action == .quit ? "退出" : "暂停"
+        return "有 \(count) 个回合正在执行，现在\(verb)会中断它们"
+    }
+    public static let activityInterruptDetail = "继续操作会中止正在执行的看板回合和待发送追问。"
+    public static let activityWaitButton = "等待结束"
+    public static let activityStillQuitButton = "仍然退出"
+    public static let activityStillPauseButton = "仍然暂停"
 
     // Failures.
     public static func failureCrashLoop(_ exits: Int) -> String {
