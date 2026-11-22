@@ -77,7 +77,8 @@ class ApprovalStore:
                  policy=None, retention_seconds=DEFAULT_RETENTION, max_records=DEFAULT_MAX_RECORDS,
                  session_rules=None, recover=True):
         """`path`: where metadata is saved (None: memory only). `policy(ticket_dict, decided_by)`
-        returns the decisions that source may take (see policy.make_store_policy); None allows all."""
+        returns the decisions that source may take (see policy.make_store_policy); None allows all.
+        The policy runs under the store lock and must not call back into the store."""
         self.path = Path(path) if path else None
         self.clock = clock
         self.default_ttl = float(default_ttl)
@@ -249,7 +250,7 @@ class ApprovalStore:
         """Apply a user's decision. Exactly one of several concurrent calls wins (`decided`);
         the others get `already_decided` (or `expired` / `closed`) and the winner's snapshot."""
         now = self.clock()
-        events, expired = [], None
+        expired = None
         with self._lock:
             ticket = self._tickets.get(ticket_id)
             if ticket is None:
@@ -258,8 +259,6 @@ class ApprovalStore:
                 return DecideResult(False, _final_code(ticket.state), ticket.to_dict())
             if ticket.expires_at is not None and now >= ticket.expires_at:
                 expired = self._expire_locked(ticket, now)
-                events.append(self._event(EVENT_UPDATED, ticket))
-                result_snapshot = None
             elif decision not in model.DECISIONS:
                 return DecideResult(False, INVALID, ticket.to_dict())
             elif decision not in ticket.options:
@@ -287,11 +286,11 @@ class ApprovalStore:
         if expired is not None:
             self._deliver(*expired)
             with self._lock:
-                events = [self._event(EVENT_UPDATED, self._tickets[ticket_id])]
-                result_snapshot = self._tickets[ticket_id].to_dict()
+                event = self._event(EVENT_UPDATED, self._tickets[ticket_id])
+                snapshot = self._tickets[ticket_id].to_dict()
             self._persist()
-            self._emit(events)
-            return DecideResult(False, EXPIRED_CODE, result_snapshot)
+            self._emit([event])
+            return DecideResult(False, EXPIRED_CODE, snapshot)
         delivered = self._deliver(ticket_id, callback, resolution)
         with self._lock:
             event = self._event(EVENT_UPDATED, self._tickets[ticket_id])
