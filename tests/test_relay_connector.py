@@ -823,13 +823,25 @@ class WhitelistTest(unittest.TestCase):
         self.assertOnly('GET', '/api/permissions')
         self.assertNoQuery('GET', '/api/permissions')
 
+    def test_row_put_permissions_needs_global_settings_switch(self):
+        target = '/api/permissions'
+        self.assertEqual(decide('PUT', target, 'application/json', 20), 403)                  # default off
+        self.assertEqual(decide('PUT', target, 'application/json', 16 * 1024, settings=True), 200)
+        self.assertEqual(decide('PUT', target, 'application/json', 16 * 1024 + 1, settings=True), 413)
+        self.assertEqual(decide('PUT', target, 'text/plain', 20, settings=True), 415)
+        self.assertEqual(decide('POST', target, 'application/json', 20, settings=True), 403)
+        self.assertEqual(decide('PUT', target + '?x=1', 'application/json', 20, settings=True), 400)
+
     def test_row_approvals_routes(self):
         ticket_id = 'apr_' + '0123456789abcdef' * 2
         self.assertOnly('GET', '/api/approvals')
         self.assertEqual(decide('GET', '/api/approvals?session_id=' + SID), 200)
         self.assertEqual(decide('GET', '/api/approvals?state=pending'), 200)
         self.assertEqual(decide('GET', '/api/approvals?session_id=%s&state=pending,approved' % SID), 200)
-        for bad in ('?session_id=bad', '?state=unknown', '?state=pending,', '?state=pending&state=denied', '?limit=5'):
+        self.assertEqual(decide('GET', '/api/approvals?session_id=%s&state=pending%%2Capproved' % SID), 200)
+        self.assertEqual(decide('GET', '/api/approvals?state=pending%2cdenied%2Cexpired'), 200)
+        for bad in ('?session_id=bad', '?state=unknown', '?state=pending,', '?state=pending%2C',
+                    '?state=%2Cpending', '?state=pending%2Cunknown', '?state=pending&state=denied', '?limit=5'):
             self.assertEqual(decide('GET', '/api/approvals' + bad), 400, bad)
         self.assertOnly('GET', '/api/approvals/' + ticket_id)
         self.assertNoQuery('GET', '/api/approvals/' + ticket_id)
@@ -934,7 +946,7 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('POST', S + '/approval', 'application/json', 1025), 413)
 
     def test_row_post_small_session_actions(self):
-        for suffix in ('/interrupt', '/confirmation/resolve', '/read', '/archive'):
+        for suffix in ('/interrupt', '/confirmation/resolve', '/read', '/archive', '/pin'):
             self.assertOnly('POST', S + suffix, 'application/json', 1024)
             self.assertEqual(decide('POST', S + suffix, 'application/json', 1025), 413, suffix)
             self.assertEqual(decide('POST', S + suffix, 'text/json', 2), 415, suffix)
@@ -961,11 +973,14 @@ class WhitelistTest(unittest.TestCase):
         self.assertNoQuery('PUT', S + '/permission', 'application/json', 10)
 
     def test_explicitly_not_forwarded(self):
-        """11.3: /, /tasks/*, /assets/*, /health, /api/hook, /internal/*, /api/claude-launch/*, admin /api/remote/*, every HEAD."""
+        """11.3: /, /tasks/*, /assets/*, /health, /auth/*, /api/hosts, /api/hook, /internal/*, /api/claude-launch/*, /api/feishu/*, admin /api/remote/*, every HEAD."""
         dev_id = 'A' * 43
         for target in ('/', '/tasks/' + SID, '/tasks/x/y', '/assets/vendor/app.js', '/assets/dashboard.html',
-                       '/health', '/health?scope=runtime', '/api/hook', '/internal/feishu', '/internal/x/y',
-                       '/api/claude-launch/' + SID, '/api/remote/status', '/api/remote/settings',
+                       '/health', '/health?scope=runtime', '/auth/bootstrap', '/auth/bootstrap?ticket=abc',
+                       '/api/hosts', '/api/hosts?probe=0', '/api/hook', '/internal/feishu', '/internal/x/y',
+                       '/internal/service/activity', '/internal/auth/bootstrap-ticket',
+                       '/api/claude-launch/' + SID, '/api/feishu/status', '/api/feishu/settings',
+                       '/api/remote/status', '/api/remote/settings',
                        '/api/remote/pairing', '/api/remote/pairing/cancel', '/api/remote/devices',
                        '/api/remote/devices/%s/rename' % dev_id, '/api/remote/devices/%s/revoke' % dev_id,
                        '/api/remote/identity/reset', '/api/remote/reconnect'):
@@ -1030,8 +1045,10 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/followup', (), j, 256 * k, None), ('POST', s + '/questions', (), j, 32 * k, None),
             ('POST', s + '/approval', (), j, k, None), ('POST', s + '/interrupt', (), j, k, None),
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
-            ('POST', s + '/archive', (), j, k, None), ('POST', s + '/uploads', (), 'image', 8 * m, None),
+            ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
+            ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
+            ('PUT', '/api/permissions', (), j, 16 * k, routes.GLOBAL_SETTINGS),
             ('PUT', s + '/confirmation', (), j, k, None),
             ('PUT', s + '/permission', (), j, k, None),
         ])

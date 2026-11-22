@@ -25,7 +25,7 @@ NUMBER = '[0-9]+'
 ATTEMPT_ID = '[0-9a-f]{16}'
 TICKET_ID = 'apr_[0-9a-f]{32}'
 _APPROVAL_STATE_NAME = '(?:pending|approved|denied|expired|cancelled|superseded)'
-APPROVAL_STATE = _APPROVAL_STATE_NAME + '(?:,' + _APPROVAL_STATE_NAME + ')*'
+APPROVAL_STATE = _APPROVAL_STATE_NAME + '(?:(?:,|%2[Cc])' + _APPROVAL_STATE_NAME + ')*'
 _SAFE_PATH = re.compile('/[A-Za-z0-9._~/-]*')
 _DOT_SEGMENT = re.compile('(^|/)\\.{1,2}(/|$)')
 
@@ -134,9 +134,12 @@ ROUTES = (
     Route('POST', S + '/confirmation/resolve', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/read', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/archive', body=JSON, max_body=1 * KIB),
+    Route('POST', S + '/pin', body=JSON, max_body=1 * KIB, note='置顶或取消置顶会话'),
     Route('POST', S + '/uploads', body=IMAGE, max_body=8 * MIB),
     Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
     # ---- PUT ----
+    Route('PUT', '/api/permissions', body=JSON, max_body=16 * KIB, capability=GLOBAL_SETTINGS,
+          note='修改全局权限档位与远程上限（受 remote.allow_global_settings 门控）'),
     Route('PUT', S + '/confirmation', body=JSON, max_body=1 * KIB),
     Route('PUT', S + '/permission', body=JSON, max_body=1 * KIB, note='会话级权限档位覆盖'),
 )
