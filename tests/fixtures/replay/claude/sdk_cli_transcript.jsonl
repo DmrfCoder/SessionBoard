@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-04-01T11:15:00.000Z","entrypoint":"sdk-cli","cwd":"/workspace/demo-repo","message":{"role":"user","content":"通过 SDK 执行单轮语法检查。"}}
+{"type":"assistant","timestamp":"2026-04-01T11:15:02.000Z","entrypoint":"sdk-cli","effort":"low","message":{"id":"msg_sdk_1","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":600,"output_tokens":120},"content":[{"type":"text","text":"语法检查通过，无错误。"}]}}

@@ -308,9 +308,16 @@ class LocalForwarder:
     def _request_headers(self, exchange):
         authority = '%s:%d' % (self.local_host, self.local_port)
         headers = [('Host', authority)]
+        seen = set()
         for name, value in exchange.headers:
-            if name in REQUEST_HEADERS:
-                headers.append((REQUEST_HEADERS[name], value))
+            lname = name.lower() if isinstance(name, str) else ''
+            if lname in REQUEST_HEADERS:
+                if lname in seen:
+                    raise ValueError('duplicate request header')
+                if not isinstance(value, str) or len(value) > 512 or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
+                    raise ValueError('invalid request header')
+                seen.add(lname)
+                headers.append((REQUEST_HEADERS[lname], value))
         if exchange.body_length:
             headers.append(('Content-Length', str(exchange.body_length)))
         if self.legacy_headers and exchange.method in WRITE_METHODS:

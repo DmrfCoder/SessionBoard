@@ -1,0 +1,7 @@
+{"hook_event_name":"SessionStart","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"solo_agent"}
+{"hook_event_name":"UserPromptSubmit","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"solo_agent","prompt":"请排查 demo 模块的配置文件读取逻辑。"}
+{"hook_event_name":"PreToolUse","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"solo_agent","tool_name":"RunCommand","tool_input":{"command":"python3 -m unittest tests.test_config"}}
+{"hook_event_name":"Stop","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"solo_agent","last_assistant_message":"已定位配置加载顺序问题并完成修复。"}
+{"hook_event_name":"UserPromptSubmit","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"builder","prompt":"补充一条默认值回退用例。"}
+{"hook_event_name":"Stop","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"builder","last_assistant_message":"已补充默认值回退测试并通过验证。"}
+{"hook_event_name":"UserPromptSubmit","session_id":"444444444444444444444401","cwd":"/workspace/demo-repo","agent_type":"explore_subagent","prompt":"子智能体不应被主看板接管","expect_error":true}

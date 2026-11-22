@@ -1,0 +1,34 @@
+{
+  "native_session_id": "444444444444444444444401",
+  "provider": "trae",
+  "endpoint": "trae",
+  "origin": "app",
+  "cwd": "/workspace/demo-repo",
+  "normalized_pretool_name": "exec_command",
+  "expected_source": "trae_hooks",
+  "expected_history_scope": "since_hook_install",
+  "expected_messages": [
+    {
+      "role": "user",
+      "text": "请排查 demo 模块的配置文件读取逻辑。",
+      "phase": null
+    },
+    {
+      "role": "assistant",
+      "text": "已定位配置加载顺序问题并完成修复。",
+      "phase": "final_answer",
+      "reply_source": "app"
+    },
+    {
+      "role": "user",
+      "text": "补充一条默认值回退用例。",
+      "phase": null
+    },
+    {
+      "role": "assistant",
+      "text": "已补充默认值回退测试并通过验证。",
+      "phase": "final_answer",
+      "reply_source": "app"
+    }
+  ]
+}
