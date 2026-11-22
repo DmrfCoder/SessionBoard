@@ -5,6 +5,7 @@ from unittest.mock import patch
 import test_claude_followups
 import claude_launch
 import server
+from tatai import paths
 
 
 class PromptLimitTests(test_claude_followups.ClaudeFollowupTests):
@@ -32,7 +33,7 @@ class PromptLimitTests(test_claude_followups.ClaudeFollowupTests):
     def test_page_and_gateway_allow_the_same_length(self):
         self.assertIn('id="prompt" maxlength="20000"', server.PAGE)
         self.assertGreaterEqual(server.MAX_PROMPT_BODY, len(('{"prompt":"' + '字' * 34000 + '"}').encode()))
-        gateway = (server.ASSETS_DIR.parent / 'scripts' / 'remote_gateway.py').read_text()
+        gateway = (paths.ASSETS_DIR.parent / 'scripts' / 'remote_gateway.py').read_text()
         self.assertIn('8 * 1024 * 1024 if uploading else 256 * 1024', gateway)
 
 

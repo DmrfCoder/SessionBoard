@@ -15,6 +15,8 @@ import claude_hook_dispatch
 import claude_sessions
 import observed_sessions
 import server
+from tatai.core import events
+from tatai import paths
 import session_hosts as hosts
 
 NATIVE = '1a2b3c4d-0000-4000-8000-0000000000aa'
@@ -32,7 +34,7 @@ class ClaudeHTTPTests(unittest.TestCase):
         for target, name, value in [(hosts, 'DATA_DIR', self.root), (hosts, 'DB', self.root / 'hosts.sqlite3'),
                                     (claude_hook_dispatch, 'PROJECTS_DIR', self.projects),
                                     (claude_sessions, 'PROJECTS_DIR', self.projects),
-                                    (server, 'DATA_DIR', self.root)]:
+                                    (paths, 'DATA_DIR', self.root)]:
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -212,12 +214,12 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertEqual(self.board.event_seq, 1)
         server.watch_board_events(self.board, interval=0, rounds=1)
         self.assertEqual(self.board.event_seq, 2, 'a fresh watcher always announces once')
-        before = server.board_signature(self.board)
+        before = events.board_signature(self.board)
         self.hook('UserPromptSubmit', prompt='做事')
-        self.assertNotEqual(server.board_signature(self.board), before)
-        before = server.board_signature(self.board)
+        self.assertNotEqual(events.board_signature(self.board), before)
+        before = events.board_signature(self.board)
         server.claude_waits(self.board).open(self.sid, 'permission', 60, {'text': 'x'})
-        self.assertNotEqual(server.board_signature(self.board), before, 'a new approval wakes the board at once')
+        self.assertNotEqual(events.board_signature(self.board), before, 'a new approval wakes the board at once')
 
         with patch.object(server, 'EVENT_STREAM_SECONDS', 1.0), patch.object(server, 'EVENT_PING', 0.3):
             def bump():
@@ -237,7 +239,7 @@ class ClaudeHTTPTests(unittest.TestCase):
     def test_interrupt_requests_a_hook_stop_for_claude_sessions(self):
         self.hook('UserPromptSubmit', prompt='x')
         status, value = self.call('POST', f'/api/sessions/{self.sid}/interrupt', {'turn_id': 'p'},
-                                  origin=f'http://127.0.0.1:{server.PORT}')
+                                  origin=f'http://127.0.0.1:{paths.PORT}')
         self.assertEqual((status, value['status']), (202, 'stopping'))
         self.assertIn(self.sid, server.claude_stops(self.board))
 

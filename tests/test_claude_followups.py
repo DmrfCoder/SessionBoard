@@ -22,10 +22,11 @@ import claude_sessions
 import cli_continuations
 import confirmation_gate
 import server
+from tatai import paths
 import session_hosts as hosts
 
 NATIVE = '2b3c4d5e-0000-4000-8000-0000000000bb'
-LOCAL = f'http://127.0.0.1:{server.PORT}'
+LOCAL = f'http://127.0.0.1:{paths.PORT}'
 
 
 class ClaudeFollowupTests(unittest.TestCase):
@@ -38,7 +39,7 @@ class ClaudeFollowupTests(unittest.TestCase):
         for target, name, value in [
                 (hosts, 'DATA_DIR', self.root), (hosts, 'DB', self.root / 'hosts.sqlite3'),
                 (claude_hook_dispatch, 'PROJECTS_DIR', projects), (claude_sessions, 'PROJECTS_DIR', projects),
-                (server, 'DATA_DIR', self.root), (server, 'FOLLOWUP_REQUESTS_FILE', self.root / 'followup-requests.json'),
+                (paths, 'DATA_DIR', self.root), (paths, 'FOLLOWUP_REQUESTS_FILE', self.root / 'followup-requests.json'),
                 (confirmation_gate, 'DATA_DIR', self.root),
                 (confirmation_gate, 'SETTINGS_FILE', self.root / 'confirmation-settings.json'),
                 (confirmation_gate, 'PENDING_FILE', self.root / 'confirmation-pending.json'),
@@ -124,7 +125,7 @@ class ClaudeFollowupTests(unittest.TestCase):
         hardlink = attached.with_name('C' * 24 + '.png')
         os.link(foreign, hardlink)
         missing = attached.with_name('D' * 24 + '.png')
-        with patch.object(server, 'UPLOADS_DIR', uploads):
+        with patch.object(paths, 'UPLOADS_DIR', uploads):
             for tool, path, decision in [
                 ('Read', attached, {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}),
                 ('Write', attached, None),

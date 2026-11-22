@@ -159,6 +159,7 @@ class CliContinuationsTests(unittest.TestCase):
         import confirmation_gate
         import json
         import server
+        from tatai import paths
         import threading
         import time
         from unittest.mock import patch
@@ -174,13 +175,13 @@ class CliContinuationsTests(unittest.TestCase):
                 'unreadByIdentity': {'u1': {'local:default': []}},
             }
         }), encoding='utf-8')
-        with patch.object(server, 'DATA_DIR', self.data), \
-                patch.object(server, 'GLOBAL_STATE', global_state), \
-                patch.object(server, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
-                patch.object(server, 'ARCHIVED_FILE', self.data / 'archived.json'), \
-                patch.object(server, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
-                patch.object(server, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
-                patch.object(server, 'UPLOADS_DIR', self.data / 'uploads'), \
+        with patch.object(paths, 'DATA_DIR', self.data), \
+                patch.object(paths, 'GLOBAL_STATE', global_state), \
+                patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
+                patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'), \
+                patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
+                patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
+                patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'), \
                 patch.object(confirmation_gate, 'DATA_DIR', self.data), \
                 patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
                 patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai import paths
 
 
 def conversation():
@@ -50,7 +51,7 @@ class ArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'archived-sessions.json'
             board = SimpleNamespace(lock=threading.RLock(), sessions={'s1': {}})
-            with patch.object(server, 'ARCHIVED_FILE', path):
+            with patch.object(paths, 'ARCHIVED_FILE', path):
                 self.assertTrue(server.Board.set_archived(board, 's1', True))
                 self.assertIn('s1', json.loads(path.read_text()))
                 self.assertFalse(server.Board.set_archived(board, 'unknown', True))

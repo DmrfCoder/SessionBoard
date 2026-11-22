@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import inline_images as images
 import server
+from tatai import paths
 
 SID = "01a13466-d540-77d1-aa45-31a91ffb6766"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=")
@@ -78,7 +79,7 @@ class InlineImageTest(unittest.TestCase):
             payload=dict(type="message", role="assistant", phase="final_answer", content=[dict(type="output_text", text=text)]))) + "\n")
         board = SimpleNamespace(lock=threading.Lock(), transcript_lock=threading.Lock(),
                                 rollout_paths={SID: path}, transcripts={})
-        with patch.object(server, "DATA_DIR", self.cache):
+        with patch.object(paths, "DATA_DIR", self.cache):
             message = server.read_transcript(board, SID)["messages"][0]
             self.assertEqual(message["text"], text)
             self.assertEqual(message["images"], [])

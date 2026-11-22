@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import test_claude_followups
 import server
+from tatai import paths
 import claude_launch
 import session_hosts as hosts
 
@@ -217,7 +218,7 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
     def test_new_session_draft_carries_pasted_images_into_the_first_message(self):
         uploads = self.root / 'uploads'
         for name, value in [('UPLOADS_DIR', uploads), ('DRAFTS_DIR', uploads / '.drafts')]:
-            patcher = patch.object(server, name, value)
+            patcher = patch.object(paths, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         draft = '5d5d5d5d-0000-4000-8000-000000000002'

@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import server
+from tatai import paths
+from tatai.web import icons
 
 PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 8
 
@@ -18,7 +20,7 @@ class HostIconTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         for name, value in (('DATA_DIR', self.root / 'data'), ('HOST_ICON_DIRS', (self.root / 'Applications',))):
-            patcher = patch.object(server, name, value)
+            patcher = patch.object({'DATA_DIR': paths, 'HOST_ICON_DIRS': icons}[name], name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.calls = []

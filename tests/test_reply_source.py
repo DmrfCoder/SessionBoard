@@ -14,6 +14,8 @@ import antigravity_sessions
 import claude_sessions
 import cli_continuations
 import server
+from tatai.core import prompts
+from tatai import paths
 import session_hosts
 
 
@@ -38,8 +40,8 @@ class ReplySourceTests(unittest.TestCase):
         for target, attr, val in [
             (session_hosts, 'DATA_DIR', self.data),
             (session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
-            (server, 'DATA_DIR', self.data),
-            (server, 'SESSIONS_DIR', self.codex_sessions),
+            (paths, 'DATA_DIR', self.data),
+            (paths, 'SESSIONS_DIR', self.codex_sessions),
             (claude_sessions, 'PROJECTS_DIR', self.claude_projects),
             (antigravity_sessions, 'GEMINI_HOME', self.gemini),
         ]:
@@ -308,7 +310,7 @@ class ReplySourceTests(unittest.TestCase):
             # In-place AppServerBridge thread/resume turn (with REPLY_LANGUAGE_NOTE)
             {'type': 'response_item', 'timestamp': '2026-11-20T10:01:00Z',
              'payload': {'type': 'message', 'role': 'user',
-                         'content': [{'type': 'input_text', 'text': '看板追问 1' + server.REPLY_LANGUAGE_NOTE}]}},
+                         'content': [{'type': 'input_text', 'text': '看板追问 1' + prompts.REPLY_LANGUAGE_NOTE}]}},
             # Hidden plumbing record after CLI user prompt must NOT overwrite turn_source back to 'app'
             {'type': 'response_item', 'timestamp': '2026-11-20T10:01:01Z',
              'payload': {'type': 'message', 'role': 'user',
@@ -358,7 +360,7 @@ class ReplySourceTests(unittest.TestCase):
             # In-place turn carrying BOARD_IMAGES_MARKER
             {'type': 'response_item', 'timestamp': '2026-11-20T10:04:40Z',
              'payload': {'type': 'message', 'role': 'user',
-                         'content': [{'type': 'input_text', 'text': '看图提问' + server.BOARD_IMAGES_MARKER + '以下是本轮用户上传的图片：\n{"images":[]}\n</codex-board-images>'}]}},
+                         'content': [{'type': 'input_text', 'text': '看图提问' + prompts.BOARD_IMAGES_MARKER + '以下是本轮用户上传的图片：\n{"images":[]}\n</codex-board-images>'}]}},
             {'type': 'response_item', 'timestamp': '2026-11-20T10:04:45Z',
              'payload': {'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
                          'content': [{'type': 'output_text', 'text': '看图回复'}]}},

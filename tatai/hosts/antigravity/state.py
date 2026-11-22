@@ -1,0 +1,180 @@
+"""Antigravity state the board keeps: hook waits, stop requests, preferences, launches, the
+transport mode (desktop app or CLI), the sidecar queue, restored follow-ups and the /health status."""
+import json
+import os
+from pathlib import Path
+import secrets
+import time
+
+import antigravity_followups as antigravity_queue
+import antigravity_launch
+import antigravity_sessions
+import cli_continuations
+from confirmation_gate import pending_board_request
+
+from tatai import identity, paths
+from tatai.core.prompts import editable_prompt
+from tatai.hosts.antigravity.sidecar import AntigravitySidecarQueue
+
+
+def antigravity_waits(board):
+    waits = getattr(board, 'antigravity_waits', None)
+    if waits is None:
+        waits = board.antigravity_waits = antigravity_queue.Waits()
+    return waits
+
+
+def antigravity_stops(board):
+    stops = getattr(board, 'antigravity_stop_requests', None)
+    if stops is None:
+        stops = board.antigravity_stop_requests = {}
+    return stops
+
+
+def antigravity_prefs(board):
+    prefs = getattr(board, 'antigravity_prefs', None)
+    if prefs is None:
+        prefs = board.antigravity_prefs = antigravity_queue.Preferences(paths.DATA_DIR / 'antigravity-prefs.json')
+    return prefs
+
+
+def antigravity_launches(board):
+    launches = getattr(board, 'antigravity_launches', None)
+    if launches is None:
+        launches = board.antigravity_launches = {}
+    return launches
+
+
+ANTIGRAVITY_TRANSPORT_MODES = frozenset({'app', 'cli'})
+
+
+def get_antigravity_transport_mode(data_dir=None):
+    """Read Antigravity transport mode ('app' default, or 'cli'); never writes on read."""
+    path = (Path(data_dir) if data_dir is not None else paths.DATA_DIR) / 'antigravity-transport.json'
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        mode = raw.get('mode') if isinstance(raw, dict) else None
+        if mode in ANTIGRAVITY_TRANSPORT_MODES:
+            return mode
+    except (OSError, ValueError):
+        pass
+    return 'app'
+
+
+def set_antigravity_transport_mode(mode, data_dir=None):
+    """Validate and atomically persist Antigravity transport mode ('app' or 'cli')."""
+    if mode not in ANTIGRAVITY_TRANSPORT_MODES:
+        raise ValueError('Antigravity 通道只能是 app 或 cli')
+    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = base / 'antigravity-transport.json'
+    temporary = target.with_name(f'.{target.name}.{os.getpid()}.{secrets.token_hex(4)}')
+    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as out:
+            json.dump({'mode': mode, 'updated_at': time.time()}, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return mode
+
+
+def _antigravity_sidecar_configured(gemini_home=None):
+    """Read-only check of ~/.gemini/config/config.json for session-board-antigravity/app_bridge."""
+    try:
+        base = Path(gemini_home) if gemini_home is not None else (Path.home() / '.gemini')
+        cfg = json.loads((base / 'config' / 'config.json').read_text(encoding='utf-8'))
+        sidecars = cfg.get('sidecars') if isinstance(cfg, dict) else None
+        if not isinstance(sidecars, dict):
+            return False
+        entry = sidecars.get(identity.ANTIGRAVITY_SIDECAR_ID)
+        if isinstance(entry, dict):
+            return entry.get('enabled') is not False
+        return bool(entry)
+    except (OSError, ValueError):
+        return False
+
+
+def antigravity_sidecar(board):
+    queue = getattr(board, 'antigravity_sidecar', None)
+    if queue is None:
+        queue = board.antigravity_sidecar = AntigravitySidecarQueue()
+    return queue
+
+
+def _latest_antigravity_assistant_text(board, session_id, native_id=None, transcript_hint=None):
+    path = transcript_hint
+    if not path:
+        with board.lock:
+            path = getattr(board, 'antigravity_transcripts', {}).get(session_id)
+            if not native_id:
+                native_id = (board.sessions.get(session_id) or {}).get('native_session_id')
+    chosen = antigravity_sessions.find_transcript(native_id, path) if native_id else antigravity_sessions.preferred_transcript(path)
+    if chosen is None:
+        return ''
+    items, _ = antigravity_sessions.read_messages(chosen, 0)
+    for item in reversed(items):
+        if item.get('role') == 'assistant' and not item.get('tool_only') and isinstance(item.get('text'), str) and item['text'].strip():
+            return item['text'].strip()
+    return ''
+
+
+def antigravity_is_headless(board, session_id, launch_id=None):
+    """Whether this Antigravity session was launched in background CLI (`agy`) by this board.
+
+    Caller must hold `board.lock`.
+    """
+    task = board.sessions.get(session_id) or {}
+    effective_launch = launch_id or task.get('launch_id')
+    return antigravity_launch.board_launched(effective_launch, paths.DATA_DIR / 'antigravity-launch')
+
+
+def restore_antigravity_followup(board, session_id):
+    """Rebuild Antigravity request tracking from our durable queue while holding board.lock."""
+    state = board.followups.get(session_id)
+    if state is not None:
+        return state
+    item = antigravity_queue.latest_request(session_id)
+    if item is None:
+        return None
+    pending = pending_board_request(session_id) or {}
+    phase = pending.get('phase')
+    status = {'queued': 'waiting_session', 'delivered': 'running', 'completed': 'completed',
+              'canceled': 'canceled', 'uncertain': 'failed'}[item['state']]
+    state = {'provider': 'antigravity', 'status': status, 'client_request_id': item['request_id'],
+             'submitted_at': item['created_at'], 'updated_at': item['updated_at'],
+             'original_prompt': editable_prompt(pending.get('prompt', item['prompt'])), 'approval': None,
+             'confirmation_stage': 'restating' if phase in {'restating', 'awaiting'} else
+                                   'executing' if phase == 'approved' else None,
+             'confirmation_pending': phase == 'awaiting',
+             'error': ('投递结果不确定：请在 Antigravity 中核对，系统已停止重发'
+                       if item['state'] == 'uncertain' else item.get('error'))}
+    board.followups[session_id] = state
+    return state
+
+
+def antigravity_status(board):
+    try:
+        state = json.loads((paths.DATA_DIR / 'antigravity-integration.json').read_text(encoding='utf-8'))
+        plugin_enabled = bool(isinstance(state, dict) and (state.get('enabled') or state.get('desired_enabled')))
+    except (OSError, ValueError):
+        plugin_enabled = False
+    mode = get_antigravity_transport_mode()
+    sidecar_connected = antigravity_sidecar(board).is_connected()
+    sidecar_configured = _antigravity_sidecar_configured()
+    child_ids = cli_continuations.all_child_ids()
+    with board.lock:
+        tasks = [task for task in board.sessions.values()
+                 if task.get('provider') == 'antigravity' and task.get('session_id') not in child_ids]
+        count = len(tasks)
+        running = sum(1 for task in tasks if task.get('status') == 'running')
+    return {'provider': 'antigravity',
+            'transport_mode': mode,
+            'transport': 'app+hooks' if mode == 'app' else 'cli+hooks',
+            'sidecar_connected': sidecar_connected,
+            'sidecar_configured': sidecar_configured,
+            'plugin_enabled': plugin_enabled,
+            'status': 'hooks_observed' if count else ('plugin_enabled' if plugin_enabled else 'not_connected'),
+            'sessions': count, 'running': running, 'standby': 0, 'followup': True}

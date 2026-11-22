@@ -27,6 +27,9 @@ import confirmation_gate
 import followup_outbox
 import project_install
 import server
+from tatai.hosts.antigravity import state as antigravity_state
+from tatai.core import prompts
+from tatai import paths
 import session_hosts
 
 PLUGIN_SOURCE = REPO_ROOT / 'plugins' / 'session-board-antigravity'
@@ -244,17 +247,17 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         self.native = 'a1b2c3d4-e5f6-4789-89ab-cdef01234567'
 
         patches = [
-            patch.object(server, 'DATA_DIR', self.data),
+            patch.object(paths, 'DATA_DIR', self.data),
             patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
-            patch.object(server, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
-            patch.object(server, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
+            patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
             patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
-            patch.object(server, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
-            patch.object(server, 'ARCHIVED_FILE', self.data / 'archived.json'),
-            patch.object(server, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
-            patch.object(server, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
-            patch.object(server, 'UPLOADS_DIR', self.data / 'uploads'),
-            patch.object(server, 'DRAFTS_DIR', self.data / 'uploads/.drafts'),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(paths, 'DRAFTS_DIR', self.data / 'uploads/.drafts'),
             patch.object(session_hosts, 'DATA_DIR', self.data),
             patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
             patch.object(confirmation_gate, 'DATA_DIR', self.data),
@@ -275,7 +278,7 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
         (self.data / 'token').write_text(self.board.token, encoding='utf-8')
-        p_port = patch.object(server, 'PORT', self.port)
+        p_port = patch.object(paths, 'PORT', self.port)
         p_port.start()
         self.addCleanup(p_port.stop)
         self.thread = threading.Thread(target=self.board.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
@@ -371,9 +374,9 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         cfg_dir.mkdir(parents=True)
         cfg_path = cfg_dir / 'config.json'
         cfg_path.write_text(json.dumps({'sidecars': {'session-board-antigravity/app_bridge': {'schemaVersion': 1}}}), encoding='utf-8')
-        self.assertTrue(server._antigravity_sidecar_configured(gemini_home=self.gemini))
+        self.assertTrue(antigravity_state._antigravity_sidecar_configured(gemini_home=self.gemini))
         cfg_path.write_text(json.dumps({'sidecars': {}}), encoding='utf-8')
-        self.assertFalse(server._antigravity_sidecar_configured(gemini_home=self.gemini))
+        self.assertFalse(antigravity_state._antigravity_sidecar_configured(gemini_home=self.gemini))
 
         # Invalid mode rejected with 400
         bad_status, _ = self.browser('POST', '/api/antigravity-transport', {'mode': 'bogus'})
@@ -848,7 +851,7 @@ sys.exit(1)
 
         # 1) presented_prompt strips workspace prefix & launch upload stays accessible after restart
         raw_new = f'请在工作目录 {self.workspace} 下处理以下任务：\n\n分析核心模块'
-        self.assertEqual(server.presented_prompt(raw_new)[0], '分析核心模块')
+        self.assertEqual(prompts.presented_prompt(raw_new)[0], '分析核心模块')
 
         draft_id = '88888888-7777-4666-8555-444444444444'
         up_st, up = self.browser('POST', f'/api/drafts/{draft_id}/uploads', PNG_BYTES, content_type='image/png')

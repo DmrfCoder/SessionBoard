@@ -14,6 +14,9 @@ import cli_continuations
 import confirmation_gate
 import followup_outbox
 import server
+from tatai.core import events
+from tatai.core import transcripts
+from tatai import paths
 import session_hosts
 
 PNG_BYTES = (
@@ -31,7 +34,7 @@ class _BoardHarness:
         self.board = server.Board(('127.0.0.1', 0), server.Handler)
         self.port = self.board.server_address[1]
         self.origin = f'http://127.0.0.1:{self.port}'
-        self.port_patch = patch.object(server, 'PORT', self.port)
+        self.port_patch = patch.object(paths, 'PORT', self.port)
         self.port_patch.start()
         self.thread = threading.Thread(
             target=self.board.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True
@@ -85,18 +88,18 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.claude_projects.mkdir()
 
         patches = [
-            patch.object(server, 'DATA_DIR', self.data),
+            patch.object(paths, 'DATA_DIR', self.data),
             patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
-            patch.object(server, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
-            patch.object(server, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
+            patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
             patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
-            patch.object(server, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
-            patch.object(server, 'ARCHIVED_FILE', self.data / 'archived.json'),
-            patch.object(server, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
-            patch.object(server, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
-            patch.object(server, 'UPLOADS_DIR', self.data / 'uploads'),
-            patch.object(server, 'DRAFTS_DIR', self.data / 'uploads/.drafts'),
-            patch.object(server, 'SESSIONS_DIR', self.root / 'codex_sessions'),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(paths, 'DRAFTS_DIR', self.data / 'uploads/.drafts'),
+            patch.object(paths, 'SESSIONS_DIR', self.root / 'codex_sessions'),
             patch.object(session_hosts, 'DATA_DIR', self.data),
             patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
             patch.object(confirmation_gate, 'DATA_DIR', self.data),
@@ -179,7 +182,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         image_id = up_body['image_id']
 
         stamp_before = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
-        sig_before = server.board_signature(self.harness.board)
+        sig_before = events.board_signature(self.harness.board)
 
         # 2. Mobile sends follow-up; agy CLI fails immediately with Eligibility check failed
         started_runners = []
@@ -211,14 +214,14 @@ class CrossDeviceSyncTests(unittest.TestCase):
             })
         self.assertEqual(st, 202, res)
         stamp_delivered = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
-        sig_delivered = server.board_signature(self.harness.board)
+        sig_delivered = events.board_signature(self.harness.board)
         self.assertNotEqual(stamp_delivered, stamp_before)
         self.assertNotEqual(sig_delivered, sig_before)
 
         # Simulate agy CLI failing immediately before writing USER_INPUT to transcript
         self.harness.board.update_followup(sid, status='failed', error='Eligibility check failed')
         stamp_failed = server.content_stamp(self.harness.board, self.harness.board.sessions[sid])
-        sig_failed = server.board_signature(self.harness.board)
+        sig_failed = events.board_signature(self.harness.board)
         self.assertNotEqual(stamp_failed, stamp_delivered)
         self.assertNotEqual(sig_failed, sig_delivered)
 
@@ -544,7 +547,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         ]
         # Verify UTF-16 code unit length for emoji 🚀 (2 UTF-16 units, so '你好🚀' -> 4)
         self.assertEqual(
-            server.transcript_prefix_sig(cached_messages[:2]),
+            transcripts.transcript_prefix_sig(cached_messages[:2]),
             '2:6:u,aaf',
         )
 
@@ -555,7 +558,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         ]
         normal_slice = server.transcript_since({'messages': appended, 'revision': 8}, '6')
         self.assertEqual(normal_slice['start'], 4)
-        self.assertEqual(normal_slice['prefix_sig'], server.transcript_prefix_sig(cached_messages[:4]))
+        self.assertEqual(normal_slice['prefix_sig'], transcripts.transcript_prefix_sig(cached_messages[:4]))
 
         # CLI continuation spliced at anchor=2 (BEFORE start=4!): prefix_sig MUST mismatch!
         spliced = cached_messages[:2] + [
@@ -566,7 +569,7 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(spliced_slice['start'], 4)
         self.assertNotEqual(
             spliced_slice['prefix_sig'],
-            server.transcript_prefix_sig(cached_messages[:4]),
+            transcripts.transcript_prefix_sig(cached_messages[:4]),
             'splicing earlier than `start` must change prefix_sig to force full reload',
         )
 

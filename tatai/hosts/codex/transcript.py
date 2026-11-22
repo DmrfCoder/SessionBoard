@@ -1,0 +1,265 @@
+"""Codex rollouts: reading the JSONL session files and turning them into the board's transcript."""
+from datetime import datetime
+import json
+import re
+
+from app_native_bridge import delegated_prompt
+import cli_continuations
+from inline_images import capture_images
+
+from tatai import paths
+from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
+from tatai.core.transcript_cache import _transcript_lock
+
+
+def is_subagent_meta(payload):
+    source = payload.get('source')
+    return payload.get('thread_source') == 'subagent' or (isinstance(source, dict) and 'subagent' in source)
+
+
+def rollout_time(value):
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def rollout_title(payload):
+    for part in payload.get('content', []):
+        if isinstance(part, dict) and part.get('type') == 'input_text':
+            value = part.get('text', '').strip()
+            if value.startswith(('<recommended_plugins>', '# AGENTS.md instructions', '<environment_context>')):
+                continue
+            if '## My request:' in value:
+                value = value.split('## My request:', 1)[1]
+            first = next((line.strip() for line in value.splitlines() if line.strip()), '')
+            if first:
+                return first[:120]
+    return None
+
+
+def message_text(payload):
+    """Keep the visible user text, not injected app or project context."""
+    role = payload.get('role')
+    parts = []
+    for part in payload.get('content', []):
+        if not isinstance(part, dict):
+            continue
+        kind = part.get('type')
+        if role == 'user' and kind != 'input_text' or (role == 'assistant' and kind != 'output_text'):
+            continue
+        value = part.get('text')
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if role == 'user':
+            if value.startswith(('<recommended_plugins>', '# AGENTS.md instructions', '<environment_context>', '<in-app-browser-context', '<session-board-app-sync>')):
+                continue
+            if value == '</image>' or re.fullmatch('<image name=.* path="[^"]+">', value):
+                continue
+            if '## My request:' in value:
+                value = value.split('## My request:', 1)[1].strip()
+            value = cli_continuations.strip_handoff(value).strip()
+        if value:
+            parts.append(value)
+    return '\n\n'.join(parts)
+
+
+_CODEX_CLI_USER_MARKERS = (
+    REPLY_LANGUAGE_NOTE,
+    BOARD_IMAGES_MARKER,
+    '<待确认的用户需求>',
+    '<session-board-context-handoff>',
+)
+
+
+def _read_codex_file_items(board, cache_key, path):
+    """Incrementally parse raw Codex rollout items from a single JSONL file."""
+    if path is None:
+        return []
+    file_caches = getattr(board, '_codex_file_caches', None)
+    if file_caches is None:
+        file_caches = board._codex_file_caches = {}
+    entry = file_caches.get(cache_key)
+    if entry is None or entry['path'] != path:
+        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None}
+        file_caches[cache_key] = entry
+    try:
+        size = path.stat().st_size
+        if size < entry['offset']:
+            entry.update(offset=0, items=[], file_source=None, turn_source=None)
+        if size > entry['offset']:
+            with path.open('rb') as stream:
+                stream.seek(entry['offset'])
+                data = stream.read()
+            last_newline = data.rfind(b'\n')
+            if last_newline >= 0:
+                line_offset = entry['offset']
+                for raw in data[:last_newline + 1].splitlines(keepends=True):
+                    current_offset = line_offset
+                    line_offset += len(raw)
+                    try:
+                        record = json.loads(raw)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    payload = record.get('payload') or {}
+                    if not isinstance(payload, dict):
+                        continue
+                    kind = record.get('type')
+                    if kind == 'session_meta':
+                        if not is_subagent_meta(payload) and entry.get('file_source') is None:
+                            originator = payload.get('originator')
+                            source = payload.get('source')
+                            if isinstance(originator, str) and originator.strip():
+                                entry['file_source'] = 'app' if originator.strip() == 'Codex Desktop' else 'cli'
+                            elif source == 'vscode':
+                                entry['file_source'] = 'app'
+                        continue
+                    if kind != 'response_item':
+                        continue
+                    delegation = delegated_prompt(payload)
+                    if delegation is not None:
+                        entry['turn_source'] = 'app'
+                        entry['items'].append({
+                            'kind': 'delegation',
+                            'text': delegation,
+                            'timestamp': record.get('timestamp'),
+                            '_path': path,
+                        })
+                        continue
+                    if payload.get('type') != 'message':
+                        continue
+                    role = payload.get('role')
+                    if role not in {'user', 'assistant'}:
+                        continue
+                    content = message_text(payload)
+                    raw_images = []
+                    if role == 'user':
+                        raw_texts = []
+                        for (part_index, part) in enumerate(payload.get('content', [])):
+                            if not isinstance(part, dict):
+                                continue
+                            if part.get('type') == 'input_text' and isinstance(part.get('text'), str):
+                                raw_texts.append(part['text'])
+                            elif part.get('type') == 'input_image':
+                                image_url = part.get('image_url')
+                                if not isinstance(image_url, str) or not re.match('^data:image/(?:png|jpeg|webp|gif);base64,', image_url):
+                                    continue
+                                raw_images.append((path, current_offset, len(raw), part_index))
+                        if any(marker in raw_text for raw_text in raw_texts for marker in _CODEX_CLI_USER_MARKERS):
+                            entry['turn_source'] = 'cli'
+                        elif content or raw_images:
+                            entry['turn_source'] = entry.get('file_source') or 'app'
+                    if content or raw_images:
+                        item_dict = {
+                            'kind': 'message',
+                            'role': role,
+                            'phase': payload.get('phase') if role == 'assistant' else None,
+                            'text': content,
+                            'timestamp': record.get('timestamp'),
+                            'raw_images': raw_images,
+                            '_path': path,
+                        }
+                        if role == 'assistant':
+                            item_dict['reply_source'] = (
+                                'cli'
+                                if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
+                                else 'app'
+                            )
+                        entry['items'].append(item_dict)
+                entry['offset'] += last_newline + 1
+    except OSError:
+        pass
+    file_source = entry.get('file_source')
+    return [dict(item, _file_source=file_source) for item in entry['items']]
+
+
+def _find_codex_rollout(board, thread_id):
+    with board.lock:
+        path = board.rollout_paths.get(thread_id)
+    if path is None:
+        path = next(paths.SESSIONS_DIR.rglob(f'*{thread_id}.jsonl'), None)
+        if path is not None:
+            with board.lock:
+                board.rollout_paths[thread_id] = path
+    return path
+
+
+def _read_codex_transcript(board, session_id):
+    with board.lock:
+        task = dict((getattr(board, 'sessions', None) or {}).get(session_id) or {})
+    root_path = _find_codex_rollout(board, session_id)
+    cont = cli_continuations.get(session_id)
+    chain = (cont or {}).get('cli_chain') or []
+    if root_path is None and not chain:
+        return {'messages': [], 'revision': 0}
+    with _transcript_lock(board):
+        root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
+        segment_pairs = []
+        for seg in chain:
+            cli_id = seg.get('cli_id')
+            if not cli_id:
+                continue
+            child_path = _find_codex_rollout(board, cli_id)
+            if child_path is None:
+                continue
+            child_items = _read_codex_file_items(board, f'codex:{cli_id}', child_path)
+            start = max(0, int(seg.get('fork_msg_count') or 0))
+            end = seg.get('child_end_msg')
+            sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
+            segment_pairs.append((seg, sliced))
+        merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
+        formatted = []
+        images_map = {}
+        for item in merged_items:
+            message_index = len(formatted)
+            if item.get('kind') == 'delegation':
+                (delegation, quote, stage, board_images) = presented_prompt(item['text'])
+                formatted.append({
+                    'role': 'user',
+                    'phase': None,
+                    'text': delegation,
+                    'timestamp': item.get('timestamp'),
+                    'images': board_images,
+                    'quote': quote,
+                    'confirmation_stage': stage,
+                    'from_board': True,
+                    'via_cli': bool(item.get('via_cli')),
+                })
+                continue
+            role = item['role']
+            content = item['text']
+            images = []
+            for (img_path, offset, length, part_index) in item.get('raw_images') or []:
+                image_index = len(images)
+                images_map[message_index, image_index] = ('codex', img_path, offset, length, part_index)
+                images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
+            (quote, stage) = (None, None)
+            if role == 'user':
+                (content, quote, stage, board_images) = presented_prompt(content)
+                images.extend(board_images)
+            if not content and not images:
+                continue
+            (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), paths.DATA_DIR)
+            images_map.update(locations)
+            msg = {
+                'role': role,
+                'phase': item.get('phase') if role == 'assistant' else None,
+                'text': content,
+                'timestamp': item.get('timestamp'),
+                'images': images,
+                'inline_images': inline_images,
+                'quote': quote,
+                'confirmation_stage': stage,
+                'from_board': bool(item.get('from_board')),
+                'via_cli': bool(item.get('via_cli')),
+            }
+            if role == 'assistant':
+                entry_file_source = item.get('_file_source')
+                reply_source = item.get('reply_source') or ('cli' if entry_file_source == 'cli' else 'app')
+                if item.get('via_cli') or (task.get('created_by_board') and entry_file_source != 'app'):
+                    reply_source = 'cli'
+                msg['reply_source'] = reply_source
+            formatted.append(msg)
+        board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
+        return {'messages': formatted.copy(), 'revision': len(formatted)}
