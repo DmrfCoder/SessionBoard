@@ -1,13 +1,10 @@
-// Settings Tab 3: 远程访问与设备 (M4-1)
-// Manages relay toggle & URL, live connection status & reconnect, pure-SVG QR pairing code with
-// countdown & cancel, prominent 6-digit SAS pending pairing confirmation cards (also usable in
-// relay mode by an already-paired device!), paired devices list with rename & revoke, and
-// double-confirmed identity reset.
+// Settings Tab 3: 远程访问与设备
+// Manages relay toggle & URL, custom access URL slug (`https://jofun.net/tower/<slug>`),
+// 6-digit access PIN (SPAKE2 one-time browser unlock with persistent device-key caching),
+// permanent local SVG QR code, authorized devices list (rename & revoke), and identity reset.
 
 import {
-  cancelRemotePairing,
   confirmPairingRequest,
-  createRemotePairing,
   fetchPairingRequests,
   fetchRemoteDevices,
   fetchRemoteSettings,
@@ -25,21 +22,63 @@ import {
   copyToClipboard,
   el,
   errorMessage,
-  formatCountdown,
   formatTimestamp,
   noticeBox,
 } from './dom.js';
 import {createQrSvgElement} from './qr.js';
 
+const DEFAULT_OFFICIAL_RELAY_URL = 'https://jofun.net/tower';
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+const PIN_RE = /^[0-9]{6}$/;
+const RESERVED_SLUGS = new Set([
+  'assets', 'licenses', 'v1', 'pair', 'tasks', 'api', 'healthz',
+  'index.html', 'sha256sums', 'files.json', 'static', 'favicon.ico',
+]);
+
 const RELAY_STATE_META = {
   online: {label: '已连接中继', tone: 'ok'},
   connecting: {label: '正在连接…', tone: 'info'},
   reconnecting: {label: '断线重连中…', tone: 'warn'},
+  offline: {label: '连接断开', tone: 'warn'},
   disabled: {label: '未启用', tone: 'muted'},
   stopped: {label: '已停止', tone: 'muted'},
   unavailable: {label: '依赖不可用', tone: 'error'},
   error: {label: '连接异常', tone: 'error'},
 };
+
+function randomDigits(count) {
+  const arr = new Uint32Array(count);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(arr);
+    return Array.from(arr, (n) => String(n % 10)).join('');
+  }
+  return Array.from({length: count}, () => String(Math.floor(Math.random() * 10))).join('');
+}
+
+function randomSlugSuffix() {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const arr = new Uint32Array(5);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(arr);
+    return 'my-' + Array.from(arr, (n) => alphabet[n % alphabet.length]).join('');
+  }
+  return 'my-' + Array.from({length: 5}, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+}
+
+function relayWebOrigin(relayUrl) {
+  const raw = String(relayUrl || DEFAULT_OFFICIAL_RELAY_URL).trim() || DEFAULT_OFFICIAL_RELAY_URL;
+  return raw
+    .replace(/^wss:\/\//i, 'https://')
+    .replace(/^ws:\/\//i, 'http://')
+    .replace(/\/v1\/agent\/?$/i, '')
+    .replace(/\/+$/, '');
+}
+
+function buildAccessUrl(relayUrl, slug) {
+  const cleanSlug = String(slug || '').trim().toLowerCase();
+  if (!cleanSlug) return '';
+  return `${relayWebOrigin(relayUrl)}/${cleanSlug}`;
+}
 
 export function createRemoteTab({
   net,
@@ -57,44 +96,55 @@ export function createRemoteTab({
   let form = null;
   let devices = [];
   let pairingRequests = [];
-  let activeOffer = null; // {url, expiresAtMs}
   let renamingDeviceId = null;
   let renameValue = '';
   let resetConfirmStep = false;
+  let showPin = false;
+  let showCustomRelay = false;
   let loading = false;
   let busy = false;
   let feedback = null;
   let pollTimer = null;
-  let tickTimer = null;
 
   function stopTimers() {
     if (pollTimer !== null) {
       clearIntervalFn(pollTimer);
       pollTimer = null;
     }
-    if (tickTimer !== null) {
-      clearIntervalFn(tickTimer);
-      tickTimer = null;
-    }
   }
 
   function startTimers() {
     stopTimers();
     pollTimer = setIntervalFn(() => {
-      refreshPairingRequests().catch(() => {});
-    }, 3000);
-    tickTimer = setIntervalFn(() => {
-      if (activeOffer) {
-        const left = Math.ceil((activeOffer.expiresAtMs - Date.now()) / 1000);
-        if (left <= 0) {
-          activeOffer = null;
-          render();
-        } else {
-          const timerEl = root?.querySelector?.('[data-qr-countdown]');
-          if (timerEl) timerEl.textContent = `有效期剩余 ${formatCountdown(left)}`;
-        }
+      if (isRelay) {
+        refreshPairingRequests().catch(() => {});
+      } else {
+        refreshLiveStatus().catch(() => {});
       }
-    }, 1000);
+    }, 4000);
+  }
+
+  async function refreshLiveStatus() {
+    if (isRelay || busy) return;
+    const [sRes, devRes] = await Promise.all([
+      fetchRemoteStatus(net),
+      fetchRemoteDevices(net),
+    ]);
+    let changed = false;
+    if (sRes.ok) {
+      const prevKey = `${status?.state}:${status?.slug_status}:${status?.sessions}:${status?.devices}`;
+      const nextKey = `${sRes.data?.state}:${sRes.data?.slug_status}:${sRes.data?.sessions}:${sRes.data?.devices}`;
+      status = sRes.data;
+      if (prevKey !== nextKey) changed = true;
+    }
+    if (devRes.ok) {
+      const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+      if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
+        devices = nextDevs;
+        changed = true;
+      }
+    }
+    if (changed) render();
   }
 
   async function refreshPairingRequests() {
@@ -127,9 +177,13 @@ export function createRemoteTab({
       if (sRes.ok) status = sRes.data;
       if (cfgRes.ok) {
         settings = cfgRes.data;
+        const relayUrl = settings.relay_url || DEFAULT_OFFICIAL_RELAY_URL;
+        if (relayUrl !== DEFAULT_OFFICIAL_RELAY_URL) showCustomRelay = true;
         form = {
           enabled: Boolean(settings.enabled),
-          relay_url: settings.relay_url || '',
+          relay_url: relayUrl,
+          custom_slug: settings.custom_slug || '',
+          access_pin: settings.access_pin || '',
           agent_name: settings.agent_name || '',
           allow_folder_browse: settings.allow_folder_browse !== false,
           allow_global_settings: Boolean(settings.allow_global_settings),
@@ -151,13 +205,46 @@ export function createRemoteTab({
 
   async function saveSettings() {
     if (isRelay || !form || busy) return;
+    const cleanSlug = String(form.custom_slug || '').trim().toLowerCase();
+    const cleanPin = String(form.access_pin || '').trim();
+    if (form.enabled) {
+      if (!cleanSlug || !SLUG_RE.test(cleanSlug)) {
+        feedback = {text: '请填写有效的专属路径后缀（2–32 位小写字母、数字、连字符或下划线，以字母或数字开头）', tone: 'warn'};
+        render();
+        return;
+      }
+      if (RESERVED_SLUGS.has(cleanSlug)) {
+        feedback = {text: `「${cleanSlug}」为系统保留词，请换一个专属后缀`, tone: 'warn'};
+        render();
+        return;
+      }
+      if (!PIN_RE.test(cleanPin)) {
+        feedback = {text: '请设置完整的 6 位纯数字访问密码', tone: 'warn'};
+        render();
+        return;
+      }
+    } else {
+      if (cleanSlug && (!SLUG_RE.test(cleanSlug) || RESERVED_SLUGS.has(cleanSlug))) {
+        feedback = {text: '专属路径后缀格式无效或使用了系统保留词', tone: 'warn'};
+        render();
+        return;
+      }
+      if (cleanPin && !PIN_RE.test(cleanPin)) {
+        feedback = {text: '访问密码必须是 6 位纯数字', tone: 'warn'};
+        render();
+        return;
+      }
+    }
+
     busy = true;
     feedback = null;
     render();
     try {
       const payload = {
         enabled: Boolean(form.enabled),
-        relay_url: String(form.relay_url || '').trim(),
+        relay_url: String(form.relay_url || '').trim() || DEFAULT_OFFICIAL_RELAY_URL,
+        custom_slug: cleanSlug,
+        access_pin: cleanPin,
         agent_name: String(form.agent_name || '').trim() || '我的电脑',
         allow_folder_browse: Boolean(form.allow_folder_browse),
         allow_global_settings: Boolean(form.allow_global_settings),
@@ -166,9 +253,18 @@ export function createRemoteTab({
       const res = await saveRemoteSettings(net, payload);
       if (res.ok) {
         settings = res.data.settings || payload;
+        form.custom_slug = settings.custom_slug || cleanSlug;
+        form.access_pin = settings.access_pin || cleanPin;
         status = res.data.status || status;
-        feedback = {text: '远程访问配置已保存', tone: 'ok'};
-        if (typeof onNotify === 'function') onNotify(feedback.text, 'ok');
+        const devRes = await fetchRemoteDevices(net);
+        if (devRes.ok) devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+        feedback = {
+          text: settings.enabled && form.custom_slug
+            ? `配置已保存！专属链接已就绪：${buildAccessUrl(settings.relay_url, form.custom_slug)}`
+            : '远程访问配置已保存',
+          tone: 'ok',
+        };
+        if (typeof onNotify === 'function') onNotify('远程访问配置已保存', 'ok');
       } else {
         feedback = {text: errorMessage(res, '保存远程访问配置失败'), tone: 'error'};
       }
@@ -201,45 +297,6 @@ export function createRemoteTab({
     }
   }
 
-  async function generatePairingQr() {
-    if (isRelay || busy) return;
-    busy = true;
-    feedback = null;
-    render();
-    try {
-      const res = await createRemotePairing(net);
-      if (res.ok && res.data?.pairing_url) {
-        const ttl = Math.max(10, Number(res.data.expires_in) || 300);
-        activeOffer = {
-          url: res.data.pairing_url,
-          expiresAtMs: Date.now() + ttl * 1000,
-        };
-        feedback = {text: '已生成一次性配对二维码，请用手机扫码并核对下方 6 位校验码', tone: 'ok'};
-      } else {
-        feedback = {text: errorMessage(res, '生成配对二维码失败，请先确认已连接中继'), tone: 'error'};
-      }
-    } catch {
-      feedback = {text: '生成配对二维码失败', tone: 'error'};
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
-  async function cancelPairingQr() {
-    if (isRelay || busy) return;
-    busy = true;
-    render();
-    try {
-      await cancelRemotePairing(net);
-      activeOffer = null;
-      feedback = {text: '已取消当前配对二维码', tone: 'info'};
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
   async function handlePairingDecision(attemptId, accept) {
     if (busy) return;
     busy = true;
@@ -250,14 +307,13 @@ export function createRemoteTab({
         ? await confirmPairingRequest(net, attemptId)
         : await rejectPairingRequest(net, attemptId);
       if (res.ok) {
-        feedback = {text: accept ? '已确认配对，该设备现可端到端加密访问塔台' : '已拒绝该配对请求', tone: accept ? 'ok' : 'info'};
-        if (accept) activeOffer = null;
+        feedback = {text: accept ? '已允许该设备访问' : '已拒绝该请求', tone: accept ? 'ok' : 'info'};
         await load();
         return;
       }
-      feedback = {text: errorMessage(res, '处理配对请求失败'), tone: 'error'};
+      feedback = {text: errorMessage(res, '处理请求失败'), tone: 'error'};
     } catch {
-      feedback = {text: '处理配对请求失败', tone: 'error'};
+      feedback = {text: '处理请求失败', tone: 'error'};
     } finally {
       busy = false;
       render();
@@ -298,11 +354,11 @@ export function createRemoteTab({
     try {
       const res = await revokeRemoteDevice(net, deviceId);
       if (res.ok) {
-        feedback = {text: `已撤销设备「${name || deviceId}」的访问权限`, tone: 'ok'};
+        feedback = {text: `已移除设备「${name || deviceId}」的免密缓存权限`, tone: 'ok'};
         await load();
         return;
       }
-      feedback = {text: errorMessage(res, '撤销设备失败'), tone: 'error'};
+      feedback = {text: errorMessage(res, '移除设备失败'), tone: 'error'};
     } finally {
       busy = false;
       render();
@@ -318,12 +374,13 @@ export function createRemoteTab({
       const res = await resetRemoteIdentity(net);
       if (res.ok) {
         resetConfirmStep = false;
-        activeOffer = null;
-        feedback = {text: '已重置本机加密身份密钥，所有旧配对设备均已失效，请重新扫码配对', tone: 'warn'};
+        feedback = {text: '已重置本机加密身份密钥，所有旧授权设备的免密缓存均已失效', tone: 'warn'};
         await load();
         return;
       }
-      feedback = {text: errorMessage(res, '重置本机身份密钥失败'), tone: 'error'};
+      feedback = {text: errorMessage(res, '重置身份密钥失败'), tone: 'error'};
+    } catch {
+      feedback = {text: '重置身份密钥失败', tone: 'error'};
     } finally {
       busy = false;
       render();
@@ -343,71 +400,69 @@ export function createRemoteTab({
           doc,
           'div',
           {className: 'cn-card-title-group'},
-          el(doc, 'h4', {className: 'cn-card-title', text: '待确认配对请求'}),
+          el(doc, 'h4', {className: 'cn-card-title', text: '待确认访问请求'}),
           badge(doc, `${pairingRequests.length} 个待处理`, pairingRequests.length ? 'warn' : 'muted'),
         ),
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-secondary',
-          disabled: busy,
-          text: '刷新请求',
-          on: {click: () => refreshPairingRequests()},
-        }),
       ),
     );
-
-    if (!pairingRequests.length) {
-      section.append(el(doc, 'p', {className: 'cn-muted', text: '当前没有等待确认的新设备。手机扫描二维码后，此处将弹出 6 位安全校验码。'}));
-      return section;
-    }
-
     for (const req of pairingRequests) {
       const code = String(req.verification_code || '------');
-      const card = el(
-        doc,
-        'div',
-        {className: 'cn-sas-card', dataset: {attemptId: req.attempt_id}},
+      section.append(
         el(
           doc,
           'div',
-          {className: 'cn-sas-meta'},
-          el(doc, 'strong', {className: 'cn-sas-device', text: req.device_name || '新手机设备'}),
-          el(doc, 'span', {className: 'cn-muted', text: `请核对手机屏幕显示的 6 位校验码完全一致后再点击允许（剩余 ${req.expires_in ?? '--'} 秒）`}),
-        ),
-        el(doc, 'div', {className: 'cn-sas-code', dataset: {sasCode: code}, text: code}),
-        el(
-          doc,
-          'div',
-          {className: 'cn-btn-row'},
-          el(doc, 'button', {
-            type: 'button',
-            className: 'cn-btn cn-btn-primary',
-            disabled: busy,
-            text: '允许配对',
-            dataset: {pairingAction: 'confirm', attemptId: req.attempt_id},
-            on: {click: () => handlePairingDecision(req.attempt_id, true)},
-          }),
-          el(doc, 'button', {
-            type: 'button',
-            className: 'cn-btn cn-btn-danger-ghost',
-            disabled: busy,
-            text: '拒绝',
-            dataset: {pairingAction: 'reject', attemptId: req.attempt_id},
-            on: {click: () => handlePairingDecision(req.attempt_id, false)},
-          }),
+          {className: 'cn-sas-card', dataset: {attemptId: req.attempt_id}},
+          el(
+            doc,
+            'div',
+            {className: 'cn-sas-meta'},
+            el(doc, 'strong', {className: 'cn-sas-device', text: req.device_name || '新设备'}),
+          ),
+          el(doc, 'div', {className: 'cn-sas-code', dataset: {sasCode: code}, text: code}),
+          el(
+            doc,
+            'div',
+            {className: 'cn-btn-row'},
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-primary',
+              disabled: busy,
+              text: '允许',
+              dataset: {pairingAction: 'confirm', attemptId: req.attempt_id},
+              on: {click: () => handlePairingDecision(req.attempt_id, true)},
+            }),
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-danger-ghost',
+              disabled: busy,
+              text: '拒绝',
+              dataset: {pairingAction: 'reject', attemptId: req.attempt_id},
+              on: {click: () => handlePairingDecision(req.attempt_id, false)},
+            }),
+          ),
         ),
       );
-      section.append(card);
     }
     return section;
   }
 
-  function renderQrSection() {
+  function renderAccessEntrySection() {
+    const savedSlug = settings?.custom_slug || '';
+    const activeUrl = status?.access_url || buildAccessUrl(settings?.relay_url || form?.relay_url, savedSlug);
     const online = status?.state === 'online';
+    const slugTaken = status?.slug_status === 'taken';
+    const ready = Boolean(settings?.enabled && savedSlug && settings?.access_pin && online && !slugTaken);
+
+    let badgeEl;
+    if (slugTaken) badgeEl = badge(doc, '后缀已被占用', 'error');
+    else if (ready) badgeEl = badge(doc, '专属链接已生效', 'ok');
+    else if (settings?.enabled && savedSlug && settings?.access_pin) badgeEl = badge(doc, '等待连上中继…', 'info');
+    else badgeEl = badge(doc, '保存上方专属后缀与 6 位密码后生效', 'muted');
+
     const card = el(
       doc,
       'div',
-      {className: 'cn-card cn-qr-section', dataset: {section: 'pairing-qr'}},
+      {className: 'cn-card cn-qr-section', dataset: {section: 'remote-access-link'}},
       el(
         doc,
         'div',
@@ -416,46 +471,23 @@ export function createRemoteTab({
           doc,
           'div',
           {className: 'cn-card-title-group'},
-          el(doc, 'h4', {className: 'cn-card-title', text: '扫码配对手机'}),
-          badge(doc, online ? '可生成二维码' : '需先连上中继', online ? 'ok' : 'muted'),
-        ),
-        el(
-          doc,
-          'div',
-          {className: 'cn-btn-row'},
-          el(doc, 'button', {
-            type: 'button',
-            className: 'cn-btn cn-btn-primary',
-            disabled: busy || !online,
-            text: activeOffer ? '重新生成配对二维码' : '生成手机配对二维码',
-            dataset: {action: 'generate-qr'},
-            on: {click: () => generatePairingQr()},
-          }),
-          activeOffer
-            ? el(doc, 'button', {
-                type: 'button',
-                className: 'cn-btn cn-btn-secondary',
-                disabled: busy,
-                text: '取消配对',
-                dataset: {action: 'cancel-qr'},
-                on: {click: () => cancelPairingQr()},
-              })
-            : null,
+          el(doc, 'h4', {className: 'cn-card-title', text: '专属远程控制入口（任意设备通用）'}),
+          badgeEl,
         ),
       ),
+      slugTaken && status?.slug_error ? noticeBox(doc, status.slug_error, 'error') : null,
       el(doc, 'p', {
         className: 'cn-muted',
-        text: '二维码完全在本地浏览器离线绘制，一次性密钥不会经过任何第三方服务；手机扫码后需在本页核对 6 位校验码。',
+        text: '手机、平板或其他电脑打开此固定链接（或直接扫码），首次输入你设置的 6 位数字密码即可进入，无需回到这台电脑点确认；验证一次后远端浏览器会自动持久缓存，后续打开直接免密秒进。',
       }),
     );
 
-    if (activeOffer) {
-      const remaining = Math.max(0, Math.ceil((activeOffer.expiresAtMs - Date.now()) / 1000));
+    if (activeUrl && savedSlug) {
       let qrBox;
       try {
-        qrBox = el(doc, 'div', {className: 'cn-qr-frame'}, createQrSvgElement(doc, activeOffer.url, {className: 'cn-qr-svg'}));
+        qrBox = el(doc, 'div', {className: 'cn-qr-frame'}, createQrSvgElement(doc, activeUrl, {className: 'cn-qr-svg'}));
       } catch {
-        qrBox = noticeBox(doc, '配对链接较长，请使用下方「复制配对链接」发送到手机打开。', 'warn');
+        qrBox = null;
       }
       card.append(
         el(
@@ -468,16 +500,15 @@ export function createRemoteTab({
             'div',
             {className: 'cn-qr-info'},
             el(doc, 'div', {
-              className: 'cn-qr-countdown',
-              dataset: {qrCountdown: '1'},
-              text: `有效期剩余 ${formatCountdown(remaining)}`,
+              className: 'cn-muted',
+              text: '固定专属控制链接（长期有效，可收藏书签或发到任意设备）',
             }),
             el(doc, 'input', {
               type: 'text',
               className: 'cn-input cn-mono',
-              value: activeOffer.url,
+              value: activeUrl,
               readOnly: true,
-              dataset: {field: 'pairing-url'},
+              dataset: {field: 'access-url'},
             }),
             el(
               doc,
@@ -485,13 +516,13 @@ export function createRemoteTab({
               {className: 'cn-btn-row'},
               el(doc, 'button', {
                 type: 'button',
-                className: 'cn-btn cn-btn-secondary',
-                text: '复制配对链接',
-                dataset: {action: 'copy-pairing-url'},
+                className: 'cn-btn cn-btn-primary',
+                text: '复制专属链接',
+                dataset: {action: 'copy-access-url'},
                 on: {
                   click: async () => {
-                    const ok = await copyToClipboard(activeOffer.url, copyText);
-                    feedback = {text: ok ? '配对链接已复制到剪贴板' : '复制失败，请手动选中复制', tone: ok ? 'ok' : 'warn'};
+                    const ok = await copyToClipboard(activeUrl, copyText);
+                    feedback = {text: ok ? '专属访问链接已复制到剪贴板' : '复制失败，请手动选中复制', tone: ok ? 'ok' : 'warn'};
                     render();
                   },
                 },
@@ -518,14 +549,14 @@ export function createRemoteTab({
           doc,
           'div',
           {className: 'cn-card-title-group'},
-          el(doc, 'h4', {className: 'cn-card-title', text: '已配对设备'}),
+          el(doc, 'h4', {className: 'cn-card-title', text: '已授权免密设备'}),
           badge(doc, `${devices.length} 台`, 'neutral'),
         ),
       ),
     );
 
     if (!devices.length) {
-      card.append(el(doc, 'p', {className: 'cn-muted', text: '暂无已配对的远程设备。'}));
+      card.append(el(doc, 'p', {className: 'cn-muted', text: '暂无已缓存的远程浏览器。远端设备首次输入 6 位密码通过验证后将显示在此处。'}));
       return card;
     }
 
@@ -576,7 +607,7 @@ export function createRemoteTab({
               ),
           el(doc, 'div', {
             className: 'cn-muted cn-meta-line',
-            text: `配对时间：${formatTimestamp(dev.paired_at)} · 最近活跃：${formatTimestamp(dev.last_seen)}`,
+            text: `首次验证：${formatTimestamp(dev.paired_at)} · 最近活跃：${formatTimestamp(dev.last_seen)}`,
           }),
         ),
         !isRenaming
@@ -602,7 +633,7 @@ export function createRemoteTab({
                 type: 'button',
                 className: 'cn-btn cn-btn-danger-ghost',
                 disabled: busy,
-                text: '撤销',
+                text: '移除授权',
                 dataset: {deviceAction: 'revoke', deviceId: dev.device_id},
                 on: {click: () => handleRevoke(dev.device_id, dev.name)},
               }),
@@ -622,9 +653,9 @@ export function createRemoteTab({
 
     if (isRelay) {
       root.append(
-        noticeBox(doc, '中继开关、生成二维码、设备列表与身份重置仅限电脑端操作；您可作为已配对设备协助确认下方待处理的配对请求。', 'info'),
-        renderPendingRequestsSection(),
+        noticeBox(doc, '当前为远程连接模式；专属链接、6 位访问密码、已授权设备管理与身份重置仅限电脑本机操作。', 'info'),
       );
+      if (pairingRequests.length > 0) root.append(renderPendingRequestsSection());
       return;
     }
 
@@ -634,13 +665,12 @@ export function createRemoteTab({
     }
 
     const stMeta = RELAY_STATE_META[status?.state] || {label: status?.state || '未知', tone: 'neutral'};
+    const originPrefix = `${relayWebOrigin(form?.relay_url)}/`;
 
-    // Pending requests come FIRST when non-empty so users immediately spot the 6-digit SAS code.
     if (pairingRequests.length > 0) {
       root.append(renderPendingRequestsSection());
     }
 
-    // Status & settings card
     const cfgCard = el(
       doc,
       'div',
@@ -653,7 +683,7 @@ export function createRemoteTab({
           doc,
           'div',
           {className: 'cn-card-title-group'},
-          el(doc, 'h4', {className: 'cn-card-title', text: '远程中继连接'}),
+          el(doc, 'h4', {className: 'cn-card-title', text: '远程访问与专属密码设置'}),
           badge(doc, stMeta.label, stMeta.tone),
         ),
         el(
@@ -685,23 +715,107 @@ export function createRemoteTab({
                 checked: form.enabled,
                 disabled: busy,
                 dataset: {field: 'remote-enabled'},
-                on: {change: (e) => { form.enabled = Boolean(e.target.checked); render(); }},
+                on: {
+                  change: (e) => {
+                    form.enabled = Boolean(e.target.checked);
+                    if (form.enabled && !form.custom_slug) form.custom_slug = randomSlugSuffix();
+                    render();
+                  },
+                },
               }),
-              el(doc, 'span', {text: '启用端到端加密远程访问'}),
+              el(doc, 'span', {text: '启用远程控制访问（端到端加密传输）'}),
             ),
             el(
               doc,
               'div',
               {className: 'cn-field'},
-              el(doc, 'label', {className: 'cn-field-label', text: '中继服务地址（Relay URL）'}),
+              el(
+                doc,
+                'div',
+                {className: 'cn-card-head'},
+                el(doc, 'label', {className: 'cn-field-label', text: `自定义专属链接后缀（完整地址：${originPrefix}${form.custom_slug || '<你的后缀>'}）`}),
+                el(doc, 'button', {
+                  type: 'button',
+                  className: 'cn-btn cn-btn-secondary',
+                  disabled: busy,
+                  text: '随机生成后缀',
+                  dataset: {action: 'random-slug'},
+                  on: {
+                    click: () => {
+                      form.custom_slug = randomSlugSuffix();
+                      render();
+                    },
+                  },
+                }),
+              ),
               el(doc, 'input', {
                 type: 'text',
-                className: 'cn-input',
-                value: form.relay_url,
-                placeholder: '填写您的中继服务地址（支持 TLS 加密 WebSocket）',
+                className: 'cn-input cn-mono',
+                value: form.custom_slug,
+                placeholder: '例如：xue 或 my-mac（2–32 位字母/数字/连字符）',
                 disabled: busy,
-                dataset: {field: 'relay-url'},
-                on: {input: (e) => { form.relay_url = e.target.value; }},
+                dataset: {field: 'custom-slug'},
+                on: {
+                  input: (e) => {
+                    form.custom_slug = String(e.target.value || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+                    if (e.target.value !== form.custom_slug) e.target.value = form.custom_slug;
+                  },
+                },
+              }),
+            ),
+            el(
+              doc,
+              'div',
+              {className: 'cn-field'},
+              el(
+                doc,
+                'div',
+                {className: 'cn-card-head'},
+                el(doc, 'label', {className: 'cn-field-label', text: '6 位数字访问密码（修改密码后旧浏览器的免密缓存会自动失效）'}),
+                el(
+                  doc,
+                  'div',
+                  {className: 'cn-btn-row'},
+                  el(doc, 'button', {
+                    type: 'button',
+                    className: 'cn-btn cn-btn-secondary',
+                    disabled: busy,
+                    text: showPin ? '隐藏密码' : '显示密码',
+                    dataset: {action: 'toggle-pin-visibility'},
+                    on: {click: () => { showPin = !showPin; render(); }},
+                  }),
+                  el(doc, 'button', {
+                    type: 'button',
+                    className: 'cn-btn cn-btn-secondary',
+                    disabled: busy,
+                    text: '随机 6 位密码',
+                    dataset: {action: 'random-pin'},
+                    on: {
+                      click: () => {
+                        form.access_pin = randomDigits(6);
+                        showPin = true;
+                        render();
+                      },
+                    },
+                  }),
+                ),
+              ),
+              el(doc, 'input', {
+                type: showPin ? 'text' : 'password',
+                inputMode: 'numeric',
+                maxLength: 6,
+                className: 'cn-input cn-mono',
+                value: form.access_pin,
+                placeholder: '输入 6 位纯数字密码（如 168888）',
+                disabled: busy,
+                dataset: {field: 'access-pin'},
+                on: {
+                  input: (e) => {
+                    const clean = String(e.target.value || '').replace(/\D+/g, '').slice(0, 6);
+                    form.access_pin = clean;
+                    if (e.target.value !== clean) e.target.value = clean;
+                  },
+                },
               }),
             ),
             el(
@@ -718,6 +832,60 @@ export function createRemoteTab({
                 dataset: {field: 'agent-name'},
                 on: {input: (e) => { form.agent_name = e.target.value; }},
               }),
+            ),
+            el(
+              doc,
+              'div',
+              {className: 'cn-field'},
+              el(
+                doc,
+                'div',
+                {className: 'cn-card-head'},
+                el(doc, 'label', {className: 'cn-field-label', text: '中继服务地址'}),
+                el(
+                  doc,
+                  'div',
+                  {className: 'cn-btn-row'},
+                  form.relay_url === DEFAULT_OFFICIAL_RELAY_URL ? badge(doc, '官方默认', 'info') : null,
+                  el(doc, 'button', {
+                    type: 'button',
+                    className: 'cn-btn cn-btn-secondary',
+                    disabled: busy,
+                    text: showCustomRelay ? '收起中继地址' : '自定义自建中继',
+                    on: {click: () => { showCustomRelay = !showCustomRelay; render(); }},
+                  }),
+                ),
+              ),
+              showCustomRelay
+                ? el(
+                    doc,
+                    'div',
+                    {className: 'cn-btn-row'},
+                    el(doc, 'input', {
+                      type: 'text',
+                      className: 'cn-input cn-mono cn-field-grow',
+                      value: form.relay_url,
+                      placeholder: DEFAULT_OFFICIAL_RELAY_URL,
+                      disabled: busy,
+                      dataset: {field: 'relay-url'},
+                      on: {input: (e) => { form.relay_url = e.target.value; }},
+                    }),
+                    form.relay_url !== DEFAULT_OFFICIAL_RELAY_URL
+                      ? el(doc, 'button', {
+                          type: 'button',
+                          className: 'cn-btn cn-btn-secondary',
+                          disabled: busy,
+                          text: '恢复官方默认',
+                          on: {
+                            click: () => {
+                              form.relay_url = DEFAULT_OFFICIAL_RELAY_URL;
+                              render();
+                            },
+                          },
+                        })
+                      : null,
+                  )
+                : null,
             ),
             el(
               doc,
@@ -758,7 +926,7 @@ export function createRemoteTab({
                 type: 'button',
                 className: 'cn-btn cn-btn-primary',
                 disabled: busy,
-                text: busy ? '保存中…' : '保存远程设置',
+                text: busy ? '保存中…' : '保存并启用专属链接',
                 dataset: {action: 'save-remote-settings'},
                 on: {click: () => saveSettings()},
               }),
@@ -768,13 +936,9 @@ export function createRemoteTab({
     );
     root.append(cfgCard);
 
-    root.append(renderQrSection());
-    if (pairingRequests.length === 0) {
-      root.append(renderPendingRequestsSection());
-    }
+    root.append(renderAccessEntrySection());
     root.append(renderDevicesSection());
 
-    // Danger zone: reset computer identity key
     const dangerCard = el(
       doc,
       'div',
@@ -782,7 +946,7 @@ export function createRemoteTab({
       el(doc, 'h4', {className: 'cn-card-title', text: '重置本机加密身份密钥'}),
       el(doc, 'p', {
         className: 'cn-muted',
-        text: '重置后本机将生成全新的 Ed25519 身份密钥，所有已配对手机与浏览器的会话将立即作废并需要重新扫码配对。',
+        text: '重置后本机将生成全新的身份密钥，所有已缓存免密访问的远程浏览器将立即失效，需重新输入 6 位密码。',
       }),
       resetConfirmStep
         ? el(
@@ -793,7 +957,7 @@ export function createRemoteTab({
               type: 'button',
               className: 'cn-btn cn-btn-danger',
               disabled: busy,
-              text: '确认重置并作废全部已配对设备',
+              text: '确认重置并清空全部设备授权',
               dataset: {action: 'confirm-reset-identity'},
               on: {click: () => handleResetIdentity()},
             }),

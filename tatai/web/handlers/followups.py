@@ -23,7 +23,12 @@ from tatai.core.followup_state import _clear_settled_followup, pending_cli_follo
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.transcripts import read_transcript
 from tatai.core.uploads import uploaded_image_path
-from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, wake_antigravity_app
+from tatai.hosts.antigravity.app import (
+    direct_bridge_available,
+    dispatch_antigravity_sidecar_followup,
+    start_direct_antigravity_send,
+    wake_antigravity_app,
+)
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, effective_antigravity_transport
 from tatai.hosts.claude.state import claude_stops
 from tatai.hosts.origins import resolve_session_origin
@@ -321,10 +326,12 @@ class FollowupHandlers:
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         launch_now = False
-        sidecar = antigravity_sidecar(self.server) if use_app_sidecar else None
-        sidecar_connected = sidecar.is_connected() if sidecar is not None else False
+        direct_app = direct_bridge_available() if use_app_sidecar else False
+        sidecar = antigravity_sidecar(self.server) if (use_app_sidecar and not direct_app) else None
+        sidecar_connected = True if direct_app else (sidecar.is_connected() if sidecar is not None else False)
         sidecar_job_id = None
         sidecar_native_id = None
+        sidecar_cwd = None
         sidecar_envelope = None
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
@@ -390,6 +397,7 @@ class FollowupHandlers:
                         task.pop('last_event', None)
                     sidecar_job_id = 'sc_' + secrets.token_hex(8)
                     sidecar_native_id = task.get('native_session_id') or session_id
+                    sidecar_cwd = task.get('cwd')
                     self.server.followups[session_id] = {
                         'status': 'starting' if sidecar_connected else 'waiting_relay',
                         'notice': None if sidecar_connected else '正在连接 Antigravity 桌面端桥接…',
@@ -482,17 +490,29 @@ class FollowupHandlers:
             )
         if launch_now:
             if use_app_sidecar:
-                sidecar.enqueue(
-                    'send_message',
-                    job_id=sidecar_job_id,
-                    session_id=session_id,
-                    native_session_id=sidecar_native_id,
-                    prompt=sidecar_envelope,
-                    request_id=request_id,
-                    now=now,
-                )
-                if not sidecar_connected:
-                    wake_antigravity_app()
+                if direct_app:
+                    start_direct_antigravity_send(
+                        self.server,
+                        job_id=sidecar_job_id,
+                        session_id=session_id,
+                        native_session_id=sidecar_native_id,
+                        prompt=sidecar_envelope,
+                        cwd=sidecar_cwd,
+                        request_id=request_id,
+                        now=now,
+                    )
+                else:
+                    sidecar.enqueue(
+                        'send_message',
+                        job_id=sidecar_job_id,
+                        session_id=session_id,
+                        native_session_id=sidecar_native_id,
+                        prompt=sidecar_envelope,
+                        request_id=request_id,
+                        now=now,
+                    )
+                    if not sidecar_connected:
+                        wake_antigravity_app()
             else:
                 try:
                     launch_cli_followup_spec(self.server, session_id, spec)

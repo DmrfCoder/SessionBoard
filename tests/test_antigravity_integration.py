@@ -154,6 +154,21 @@ class AntigravityIntegrationTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(json.loads(proc.stdout.decode()), expected)
 
+    def test_desktop_only_install_and_uninstall_without_agy_cli(self):
+        # Simulate a Mac with Antigravity Desktop (~/.gemini exists) and NO `agy` CLI installed.
+        (self.home / '.gemini').mkdir(parents=True)
+        with patch.object(agy_int, 'try_cli_path', return_value=None):
+            report = agy_int.apply(self.data, source=PLUGIN_SOURCE, cli=None, home=self.home)
+            self.assertTrue(report['ok'])
+            self.assertEqual(report['mode'], 'desktop_dir')
+            self.assertTrue((self.home / '.gemini/config/plugins' / agy_int.PLUGIN / 'plugin.json').is_file())
+            self.assertTrue(agy_int.ownership(None, home=self.home))
+
+            res = agy_int.uninstall(self.data, cli=None, forget=True, home=self.home)
+            self.assertIn(agy_int.PLUGIN, res['removed'])
+            self.assertFalse((self.home / '.gemini/config/plugins' / agy_int.PLUGIN).exists())
+            self.assertFalse(agy_int.ownership(None, home=self.home))
+
     def test_project_lifecycle_antigravity_commands(self):
         with patch.object(agy_int, 'apply', return_value={'plugin_id': agy_int.PLUGIN, 'version': '1.0.0'}), \
              patch.object(sys, 'argv', ['project_lifecycle.py', 'antigravity-enable', '--data-dir', str(self.data)]):

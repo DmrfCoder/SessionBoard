@@ -137,7 +137,53 @@ LEGACY_IDENTITY = {
     'LOGO_BUNDLE_ID': 'session-board.antigravity.logo',
 }
 
+# Canonical Tower release target identity constants.
+TOWER_TARGET_IDENTITY = {
+    'BUNDLE_NAME': 'Tower',
+    'PRODUCT_NAME': 'Tower',
+    'ENGLISH_NAME': 'Tower',
+    'PAGE_TITLE': 'Tower',
+    'ANTIGRAVITY_SIDECAR_TITLE': 'Tower App Bridge',
+    'SERVICE': 'tower',
+    'BUNDLE_IDENTIFIER': 'net.jofun.tower',
+    'LAUNCHD_LABEL': 'net.jofun.tower',
+    'TUNNEL_LAUNCHD_LABEL': 'net.jofun.tower.tunnel',
+    'DEFAULT_PORT': 50544,
+    'GATEWAY_PORT': 50543,
+    'TUNNEL_PORT': 50542,
+    'DATA_DIR': '~/Library/Application Support/Tower',
+    'DATA_DIR_PARENT': 'Library/Application Support',
+    'DATA_DIR_NAME': 'Tower',
+    'ENV_DATA_DIR': 'TOWER_DATA_DIR',
+    'ENV_PORT': 'TOWER_PORT',
+    'ENV_OBSERVED_SINCE': 'TOWER_OBSERVED_SINCE',
+    'ENV_STATUSLINE_DATA_DIR': 'TOWER_STATUSLINE_DATA_DIR',
+    'ENV_CLI_RUNNER': 'TOWER_CLI_RUNNER',
+    'ENV_ROOT_SESSION': 'TOWER_ROOT_SESSION',
+    'ENV_AGY_LAUNCH_ID': 'TOWER_AGY_LAUNCH_ID',
+    'ENV_GATEWAY_HOST': 'TOWER_GATEWAY_HOST',
+    'ENV_GATEWAY_PORT': 'TOWER_GATEWAY_PORT',
+    'ENV_TUNNEL_PORT': 'TOWER_TUNNEL_PORT',
+    'ENV_LOCAL_ORIGIN': 'TOWER_LOCAL_ORIGIN',
+    'ENV_PUBLIC_ORIGINS': 'TOWER_PUBLIC_ORIGINS',
+    'ENV_BASE_PATH': 'TOWER_BASE_PATH',
+    'ENV_TOKEN_HASH_FILE': 'TOWER_TOKEN_HASH_FILE',
+    'ENV_AUTH_ENFORCE': 'TOWER_AUTH_ENFORCE',
+    'COOKIE_SESSION': 'tower_auth',
+    'CODEX_PLUGIN': 'tower',
+    'CODEX_MARKETPLACE': 'personal',
+    'CLAUDE_PLUGIN': 'tower-claude',
+    'CLAUDE_MARKETPLACE': 'tower-local',
+    'CLAUDE_PLUGIN_ID': 'tower-claude@tower-local',
+    'ANTIGRAVITY_PLUGIN': 'tower-antigravity',
+    'ANTIGRAVITY_SIDECAR': 'app_bridge',
+    'ANTIGRAVITY_SIDECAR_ID': 'tower-antigravity/app_bridge',
+    'TRAE_SOCKET_PREFIX': 'tower-trae-',
+    'LOGO_BUNDLE_ID': 'net.jofun.tower.antigravity.logo',
+}
+
 IDENTITY_PROFILES = {
+    'tower': TOWER_TARGET_IDENTITY,
     'tatai': TATAI_TARGET_IDENTITY,
     'legacy': LEGACY_IDENTITY,
 }
@@ -202,73 +248,80 @@ _PLUGIN_HOOK_CLIENT_PATHS = (
     'plugins/session-board-antigravity/sidecars/app_bridge/bridge_client.py',
 )
 
-# Full reversible plugin directory & manifest switch specs (legacy <-> tatai).
-_PLUGIN_DIR_SPECS = (
-    {
-        'legacy_dir': LEGACY_IDENTITY['CODEX_PLUGIN'],
-        'tatai_dir': TATAI_TARGET_IDENTITY['CODEX_PLUGIN'],
-        'client_files': (
-            'scripts/hook_client.py',
-            'scripts/relay_launcher.py',
-            'scripts/run-python.sh',
-            '.mcp.json',
-        ),
-        'manifest_rewrites': (
-            (
-                '.codex-plugin/plugin.json',
+def _plugin_dir_specs_for_target(target_spec):
+    return (
+        {
+            'legacy_dir': LEGACY_IDENTITY['CODEX_PLUGIN'],
+            'target_dir': target_spec['CODEX_PLUGIN'],
+            'client_files': (
+                'scripts/hook_client.py',
+                'scripts/relay_launcher.py',
+                'scripts/run-python.sh',
+                '.mcp.json',
+            ),
+            'manifest_rewrites': (
                 (
-                    ('"name": "session-board"', '"name": "tatai"'),
-                    ('"displayName": "独立会话看板"', '"displayName": "塔台"'),
+                    '.codex-plugin/plugin.json',
+                    (
+                        ('"name": "session-board"', f'"name": "{target_spec["CODEX_PLUGIN"]}"'),
+                        ('"displayName": "独立会话看板"', f'"displayName": "{target_spec["PRODUCT_NAME"]}"'),
+                    ),
                 ),
             ),
-        ),
-    },
-    {
-        'legacy_dir': LEGACY_IDENTITY['CLAUDE_PLUGIN'],
-        'tatai_dir': TATAI_TARGET_IDENTITY['CLAUDE_PLUGIN'],
-        'client_files': (
-            'scripts/claude_hook_client.py',
-            'scripts/run-python.sh',
-        ),
-        'manifest_rewrites': (
-            (
-                '.claude-plugin/plugin.json',
+        },
+        {
+            'legacy_dir': LEGACY_IDENTITY['CLAUDE_PLUGIN'],
+            'target_dir': target_spec['CLAUDE_PLUGIN'],
+            'client_files': (
+                'scripts/claude_hook_client.py',
+                'scripts/run-python.sh',
+            ),
+            'manifest_rewrites': (
                 (
-                    ('"name": "session-board-claude"', '"name": "tatai-claude"'),
+                    '.claude-plugin/plugin.json',
+                    (
+                        ('"name": "session-board-claude"', f'"name": "{target_spec["CLAUDE_PLUGIN"]}"'),
+                    ),
                 ),
             ),
-        ),
-    },
-    {
-        'legacy_dir': LEGACY_IDENTITY['ANTIGRAVITY_PLUGIN'],
-        'tatai_dir': TATAI_TARGET_IDENTITY['ANTIGRAVITY_PLUGIN'],
-        'client_files': (
-            'scripts/antigravity_hook_client.py',
-            'scripts/run-python.sh',
-            'sidecars/app_bridge/bridge_client.py',
-        ),
-        'manifest_rewrites': (
-            (
-                'plugin.json',
+        },
+        {
+            'legacy_dir': LEGACY_IDENTITY['ANTIGRAVITY_PLUGIN'],
+            'target_dir': target_spec['ANTIGRAVITY_PLUGIN'],
+            'client_files': (
+                'scripts/antigravity_hook_client.py',
+                'scripts/run-python.sh',
+                'sidecars/app_bridge/bridge_client.py',
+            ),
+            'manifest_rewrites': (
                 (
-                    ('"name": "session-board-antigravity"', '"name": "tatai-antigravity"'),
-                    ('"displayName": "SessionBoard Antigravity"', '"displayName": "塔台 Antigravity"'),
+                    'plugin.json',
+                    (
+                        ('"name": "session-board-antigravity"', f'"name": "{target_spec["ANTIGRAVITY_PLUGIN"]}"'),
+                        ('"displayName": "SessionBoard Antigravity"', f'"displayName": "{target_spec["PRODUCT_NAME"]} Antigravity"'),
+                    ),
+                ),
+                (
+                    'hooks.json',
+                    (
+                        ('__HOOKS_TOP_KEY__', None),
+                    ),
+                ),
+                (
+                    'sidecars/app_bridge/sidecar.json',
+                    (
+                        ('"display_name": "SessionBoard App Bridge"', f'"display_name": "{target_spec["ANTIGRAVITY_SIDECAR_TITLE"]}"'),
+                    ),
                 ),
             ),
-            (
-                'hooks.json',
-                (
-                    ('__HOOKS_TOP_KEY__', None),
-                ),
-            ),
-            (
-                'sidecars/app_bridge/sidecar.json',
-                (
-                    ('"display_name": "SessionBoard App Bridge"', '"display_name": "塔台 App Bridge"'),
-                ),
-            ),
-        ),
-    },
+        },
+    )
+
+
+# Backwards-compatible default spec tuple for 'tatai' callers.
+_PLUGIN_DIR_SPECS = tuple(
+    {**item, 'tatai_dir': item['target_dir']}
+    for item in _plugin_dir_specs_for_target(TATAI_TARGET_IDENTITY)
 )
 
 # SQLite databases migrated via WAL checkpoint + integrity check.
@@ -485,44 +538,48 @@ def _rewrite_swift_identity_text(source, spec):
     return source[:start] + ''.join(out_lines) + source[end + 6:]
 
 
-def _rewrite_plugin_client_text(source, profile):
+def _rewrite_plugin_client_text(source, profile, *, from_spec=None):
     """Switch hardcoded default data directory & env var in plugin hook clients (reversible)."""
     old_rel = f"{LEGACY_IDENTITY['DATA_DIR_PARENT']}/{LEGACY_IDENTITY['DATA_DIR_NAME']}"
-    new_rel = f"{TATAI_TARGET_IDENTITY['DATA_DIR_PARENT']}/{TATAI_TARGET_IDENTITY['DATA_DIR_NAME']}"
     old_env = LEGACY_IDENTITY['ENV_DATA_DIR']
-    new_env = TATAI_TARGET_IDENTITY['ENV_DATA_DIR']
 
-    if profile == 'tatai':
-        updated = source.replace(old_rel, new_rel).replace(old_env, new_env)
-    else:
-        updated = source.replace(new_rel, old_rel).replace(new_env, old_env)
-    return updated
+    if profile != 'legacy':
+        target = IDENTITY_PROFILES[profile]
+        new_rel = f"{target['DATA_DIR_PARENT']}/{target['DATA_DIR_NAME']}"
+        new_env = target['ENV_DATA_DIR']
+        return source.replace(old_rel, new_rel).replace(old_env, new_env)
+
+    active_from = from_spec or TATAI_TARGET_IDENTITY
+    new_rel = f"{active_from['DATA_DIR_PARENT']}/{active_from['DATA_DIR_NAME']}"
+    new_env = active_from['ENV_DATA_DIR']
+    return source.replace(new_rel, old_rel).replace(new_env, old_env)
 
 
-def _rewrite_manifest_text(source, pairs, profile, *, label='manifest'):
+def _rewrite_manifest_text(source, pairs, profile, *, from_spec=None, label='manifest'):
     """Apply exact reversible string/regex substitutions to a JSON plugin manifest and verify JSON."""
     updated = source
+    target = IDENTITY_PROFILES[profile] if profile != 'legacy' else (from_spec or TATAI_TARGET_IDENTITY)
     for old_token, new_token in pairs:
         if old_token == '__HOOKS_TOP_KEY__':
             legacy_key = LEGACY_IDENTITY['SERVICE']
-            tatai_key = TATAI_TARGET_IDENTITY['SERVICE']
-            if profile == 'tatai':
+            target_key = target['SERVICE']
+            if profile != 'legacy':
                 updated = re.sub(
                     r'^(\s*)"' + re.escape(legacy_key) + r'"(\s*:\s*\{)',
-                    r'\1"' + tatai_key + r'"\2',
+                    r'\1"' + target_key + r'"\2',
                     updated,
                     count=1,
                     flags=re.MULTILINE,
                 )
             else:
                 updated = re.sub(
-                    r'^(\s*)"' + re.escape(tatai_key) + r'"(\s*:\s*\{)',
+                    r'^(\s*)"' + re.escape(target_key) + r'"(\s*:\s*\{)',
                     r'\1"' + legacy_key + r'"\2',
                     updated,
                     count=1,
                     flags=re.MULTILINE,
                 )
-        elif profile == 'tatai':
+        elif profile != 'legacy':
             updated = updated.replace(old_token, new_token)
         else:
             updated = updated.replace(new_token, old_token)
@@ -542,12 +599,12 @@ def _atomic_write_preserving_mode(path, content_bytes):
 def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include_plugins=True):
     """Atomically switch `tatai/identity.py`, `Identity.swift`, top-level scripts, and plugins to `profile`.
 
-    Supported profiles: `'tatai'` (formal release) and `'legacy'` (pre-switch SessionBoard).
-    Re-verifies 100% Python <-> Swift alignment after writing, and guarantees `'tatai' <-> 'legacy'`
+    Supported profiles: `'tower'`, `'tatai'`, and `'legacy'` (pre-switch SessionBoard).
+    Re-verifies 100% Python <-> Swift alignment after writing, and guarantees `<target> <-> 'legacy'`
     is 100% byte-for-byte reversible across all switched files and plugin directory names.
     """
     if profile not in IDENTITY_PROFILES:
-        raise RenameSwitchError('Unsupported identity profile (expected tatai or legacy): ' + repr(profile))
+        raise RenameSwitchError('Unsupported identity profile (expected tower, tatai, or legacy): ' + repr(profile))
     root = Path(repo_root).resolve()
     spec = IDENTITY_PROFILES[profile]
 
@@ -557,6 +614,13 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
         raise RenameSwitchError('Missing regular file: ' + str(py_path))
     if not swift_path.is_file() or swift_path.is_symlink():
         raise RenameSwitchError('Missing regular file: ' + str(swift_path))
+
+    current_py = parse_python_identity(py_path)
+    current_profile_spec = TATAI_TARGET_IDENTITY
+    for p_name, p_spec in IDENTITY_PROFILES.items():
+        if p_name != 'legacy' and current_py.get('SERVICE') == p_spec['SERVICE']:
+            current_profile_spec = p_spec
+            break
 
     planned = []
     planned_renames = []
@@ -573,14 +637,15 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
         p = root / rel
         if p.is_file() and not p.is_symlink():
             before = p.read_text(encoding='utf-8')
-            after = _rewrite_plugin_client_text(before, profile)
+            after = _rewrite_plugin_client_text(before, profile, from_spec=current_profile_spec)
             planned.append((p, before != after, after.encode('utf-8')))
 
     if include_plugins:
         plugins_root = root / 'plugins'
-        for pspec in _PLUGIN_DIR_SPECS:
-            src_name = pspec['legacy_dir'] if profile == 'tatai' else pspec['tatai_dir']
-            dst_name = pspec['tatai_dir'] if profile == 'tatai' else pspec['legacy_dir']
+        active_target_spec = spec if profile != 'legacy' else current_profile_spec
+        for pspec in _plugin_dir_specs_for_target(active_target_spec):
+            src_name = pspec['legacy_dir'] if profile != 'legacy' else pspec['target_dir']
+            dst_name = pspec['target_dir'] if profile != 'legacy' else pspec['legacy_dir']
             src_dir = plugins_root / src_name
             dst_dir = plugins_root / dst_name
             if src_dir.is_symlink() or dst_dir.is_symlink():
@@ -604,7 +669,7 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
                 src_file = read_dir / rel
                 if src_file.is_file() and not src_file.is_symlink():
                     before = src_file.read_text(encoding='utf-8')
-                    after = _rewrite_plugin_client_text(before, profile)
+                    after = _rewrite_plugin_client_text(before, profile, from_spec=current_profile_spec)
                     if rel.endswith('.json'):
                         try:
                             json.loads(after)
@@ -616,7 +681,9 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
                 src_file = read_dir / rel
                 if src_file.is_file() and not src_file.is_symlink():
                     before = src_file.read_text(encoding='utf-8')
-                    after = _rewrite_manifest_text(before, pairs, profile, label=f'{dst_name}/{rel}')
+                    after = _rewrite_manifest_text(
+                        before, pairs, profile, from_spec=current_profile_spec, label=f'{dst_name}/{rel}'
+                    )
                     planned.append((write_dir / rel, before != after, after.encode('utf-8')))
 
     if not dry_run:

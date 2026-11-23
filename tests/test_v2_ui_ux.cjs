@@ -160,7 +160,7 @@ function makeEl(tag, id = '') {
 }
 
 test('1. Compact 1-row quota summary bar updates from all 3 hosts, marks <=15% low, and toggles breakdown detail', async () => {
-  assert.match(html, /class="mark brand-icon"[^>]*><svg viewBox="0 0 16 16"/);
+  assert.match(html, /class="mark brand-icon"[^>]*><svg viewBox="0 0 (?:16 16|24 24)"/);
   assert.ok(!html.includes("document.querySelector('.brand-icon').replaceChildren(hostIcon('claude'))"));
   assert.match(html, /id="quota-summary-bar"[^>]*aria-expanded="false"[^>]*aria-controls="quotas-detail"/);
   assert.match(html, /id="quotas-detail"\s+hidden/);

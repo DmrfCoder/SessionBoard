@@ -14,7 +14,7 @@ import struct
 from . import crypto, envelope
 from .constants import (AGENT_LINK_PING_SECONDS, CONFIRMATION_TIMEOUT_SECONDS, DEFAULT_MAX_DEVICES, EnvelopeType,
                         ErrorCode, HANDSHAKE_TIMEOUT_SECONDS, InnerType, MAX_CONFIRMATION_TIMEOUT_SECONDS,
-                        MAX_PAIRING_ATTEMPTS, SUPPORTED_VERSIONS)
+                        MAX_PAIRING_ATTEMPTS, MAX_PIN_FAILURES, PIN_LOCKOUT_SECONDS, SUPPORTED_VERSIONS)
 from .errors import RelayProtocolError
 from .handshake import AgentHandshake
 from .keys import SystemRandomness
@@ -22,6 +22,7 @@ from .messages import encode_alert, parse_alert, parse_hello, peek_type
 from .pairing import AgentPairing, PairingOffer
 from .schedule import agent_id_for, format_verification_code
 from .session import DataReceived, RequestReceived, SecureSession, SessionClosed, StreamCancelled
+from .spake2 import AgentPinUnlock
 
 
 class DeviceRecord:
@@ -67,6 +68,14 @@ class RelayReady:
         self.max_devices = max_devices
         self.max_envelope = max_envelope
         self.daily_quota_mib = daily_quota_mib
+
+
+class SlugRegistered:
+    __slots__ = ('code', 'slug')
+
+    def __init__(self, code, slug):
+        self.code = code
+        self.slug = slug
 
 
 class LinkFailed:
@@ -165,14 +174,16 @@ class ConnectionEnded:
 
 
 class _Conn:
-    __slots__ = ('id', 'phase', 'phase_started', 'pairing', 'handshake', 'session', 'device_id', 'version',
-                 'ready_sent', 'attempt', 'paired_device')
+    __slots__ = ('id', 'phase', 'phase_started', 'pairing', 'pin_unlock', 'pin_attempt_active', 'handshake',
+                 'session', 'device_id', 'version', 'ready_sent', 'attempt', 'paired_device')
 
     def __init__(self, conn_id, now):
         self.id = conn_id
         self.phase = 'new'
         self.phase_started = now
         self.pairing = None
+        self.pin_unlock = None
+        self.pin_attempt_active = False
         self.handshake = None
         self.session = None
         self.device_id = None
@@ -185,7 +196,7 @@ class _Conn:
 class AgentConnector:
     def __init__(self, identity, registry, relay_host, agent_name, randomness=None, versions=SUPPORTED_VERSIONS,
                  max_devices=DEFAULT_MAX_DEVICES, session_options=None, require_confirmation=True,
-                 confirmation_timeout=CONFIRMATION_TIMEOUT_SECONDS):
+                 confirmation_timeout=CONFIRMATION_TIMEOUT_SECONDS, custom_slug='', access_pin=''):
         """``require_confirmation=False`` pairs anyone holding the QR code without asking the user. It exists only
         for tests and future headless setups; the specification (5.8) explains why it must stay on otherwise."""
         if not 1 <= confirmation_timeout <= MAX_CONFIRMATION_TIMEOUT_SECONDS:
@@ -195,6 +206,8 @@ class AgentConnector:
         self.registry = registry
         self.relay_host = envelope.normalize_relay_host(relay_host)
         self.agent_name = agent_name
+        self.custom_slug = envelope.normalize_slug(custom_slug) if custom_slug else ''
+        self.access_pin = access_pin or ''
         self._randomness = randomness or SystemRandomness()
         self._versions = versions
         self.max_devices = max_devices
@@ -209,6 +222,8 @@ class AgentConnector:
         self._link_last_sent = None
         self._link_sent_since_tick = False
         self._link_pings = 0
+        self._pin_failures = 0
+        self._pin_locked_until = 0.0
 
     # ----- relay link -----------------------------------------------------------------------------------------
 
@@ -230,14 +245,25 @@ class AgentConnector:
             self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
         self._conns = {}
 
-    def _forget_pairing(self, conn, code):
+    def _forget_pairing(self, conn, code, now=None):
         """However a connection ends: give back its attempt slot and retire its pending confirmation request."""
+        if conn.pin_attempt_active:
+            conn.pin_attempt_active = False
+            conn.pin_unlock = None
+            if now is not None and code != ErrorCode.SHUTDOWN:
+                self._record_pin_failure(now)
         if conn.pairing is not None:
             conn.pairing.offer.attempts -= 1
             conn.pairing = None
         if conn.attempt is not None:
             self._events.append(PairingConfirmationEnded(conn.attempt.attempt_id, conn.id, code))
             conn.attempt = None
+
+    def _record_pin_failure(self, now):
+        self._pin_failures += 1
+        if self._pin_failures >= MAX_PIN_FAILURES:
+            self._pin_failures = 0
+            self._pin_locked_until = now + PIN_LOCKOUT_SECONDS
 
     def _link_failure(self, code):
         self.link_state = 'failed'
@@ -264,8 +290,12 @@ class AgentConnector:
                 self._link_sent_since_tick = False
                 if message.max_devices:   # 0: the relay announces no device limit
                     self.max_devices = min(self.max_devices, message.max_devices)
+                if self.custom_slug:
+                    self._out.append(envelope.encode_agent_slug(self.custom_slug))
                 self._events.append(RelayReady(message.max_clients, message.max_devices, message.max_envelope,
                                                message.daily_quota_mib))
+        elif kind == EnvelopeType.AGENT_SLUG_ACK and self.link_state == 'ready':
+            self._events.append(SlugRegistered(message.code, message.slug))
         elif kind == EnvelopeType.ERROR:
             self._link_failure(message.code)
         elif kind == EnvelopeType.PING:
@@ -282,7 +312,7 @@ class AgentConnector:
         elif kind == EnvelopeType.CONN_CLOSED:
             conn = self._conns.pop(message.conn_id, None)
             if conn is not None:
-                self._forget_pairing(conn, message.code)
+                self._forget_pairing(conn, message.code, now=now)
                 self._events.append(ConnectionEnded(conn.id, conn.device_id, message.code, True))
         elif kind == EnvelopeType.DATA:
             conn = self._conns.get(message.conn_id)
@@ -322,11 +352,11 @@ class AgentConnector:
             conn.ready_sent = True
             self._out.append(envelope.encode_conn(EnvelopeType.CONN_READY, conn.id))
 
-    def _end(self, conn, code, by_peer):
+    def _end(self, conn, code, by_peer, now=None):
         """Forget a connection and, unless the peer already left, ask the relay to drop it."""
         if self._conns.pop(conn.id, None) is None:
             return
-        self._forget_pairing(conn, code)
+        self._forget_pairing(conn, code, now=now)
         if conn.session is not None:
             conn.session.close(code)
             for record in conn.session.data_to_send():
@@ -335,15 +365,17 @@ class AgentConnector:
             self._out.append(envelope.encode_conn(EnvelopeType.CONN_CLOSE, conn.id, code))
         self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
 
-    def _abort(self, conn, code):
+    def _abort(self, conn, code, now=None):
         """End a connection with ``code``: an encrypted CLOSE in a session, an encrypted PAIR_DONE once a pairing is
         authenticated, otherwise a plaintext ALERT."""
         if conn.session is None:
             if conn.pairing is not None and conn.pairing.authenticated:
                 self._send_inner(conn, conn.pairing.done(code, self.agent_name))
+            elif conn.pin_unlock is not None and conn.pin_unlock.authenticated:
+                self._send_inner(conn, conn.pin_unlock.done(code))
             else:
                 self._send_inner(conn, encode_alert(code, conn.version or 1))
-        self._end(conn, code, by_peer=False)
+        self._end(conn, code, by_peer=False, now=now)
 
     # ----- end-to-end messages --------------------------------------------------------------------------------
 
@@ -358,6 +390,8 @@ class AgentConnector:
                 self._on_session_events(conn, conn.session.receive(payload, now))
             elif conn.phase == 'new' and kind == InnerType.PAIR_HELLO:
                 self._start_pairing(conn, payload, now)
+            elif conn.phase == 'new' and kind == InnerType.PIN_HELLO:
+                self._start_pin_unlock(conn, payload, now)
             elif conn.phase in ('new', 'paired') and kind == InnerType.HELLO:
                 conn.handshake = AgentHandshake(self.identity, self._randomness, self._versions)
                 reply = conn.handshake.receive_hello(payload)
@@ -366,6 +400,8 @@ class AgentConnector:
                 self._send_inner(conn, reply)
             elif conn.phase == 'pairing' and kind == InnerType.PAIR_AUTH:
                 self._finish_pairing(conn, payload, now)
+            elif conn.phase == 'pin_unlock' and kind == InnerType.PIN_AUTH:
+                self._finish_pin_unlock(conn, payload, now)
             elif conn.phase == 'handshake' and kind == InnerType.AUTH:
                 self._finish_handshake(conn, payload, now)
             else:
@@ -374,7 +410,49 @@ class AgentConnector:
             if conn.phase == 'pairing' and conn.pairing is not None and not conn.pairing.authenticated \
                     and exc.code != ErrorCode.PAIRING_INVALID:
                 conn.pairing.offer.failures += 1
-            self._abort(conn, exc.code)
+            self._abort(conn, exc.code, now=now)
+
+    def _evict_inactive_device_if_needed(self):
+        if self.registry.count() < self.max_devices:
+            return
+        active_ids = {c.device_id for c in self._conns.values() if c.device_id is not None}
+        candidates = [
+            rec for rec in self.registry.list()
+            if bytes(rec.device_id) not in active_ids
+        ]
+        if not candidates:
+            raise RelayProtocolError(ErrorCode.DEVICE_LIMIT, 'too many active devices')
+        candidates.sort(key=lambda r: (r.last_seen if r.last_seen is not None else r.paired_at, r.paired_at))
+        self.registry.remove(candidates[0].device_id)
+
+    def _start_pin_unlock(self, conn, payload, now):
+        if not self.custom_slug or not self.access_pin:
+            raise RelayProtocolError(ErrorCode.PIN_INVALID, 'PIN access not configured')
+        if now < self._pin_locked_until:
+            raise RelayProtocolError(ErrorCode.PIN_LOCKED, 'too many failed PIN attempts')
+        flow = AgentPinUnlock(self.identity, self.custom_slug, self.access_pin, self.agent_name, self._randomness)
+        conn.pin_attempt_active = True
+        reply = flow.receive_hello(payload)
+        conn.pin_unlock = flow
+        conn.version = 1
+        conn.phase, conn.phase_started = 'pin_unlock', now
+        self._send_inner(conn, reply)
+
+    def _finish_pin_unlock(self, conn, payload, now):
+        if now < self._pin_locked_until:
+            raise RelayProtocolError(ErrorCode.PIN_LOCKED, 'too many failed PIN attempts')
+        device = conn.pin_unlock.receive_auth(payload)
+        self._evict_inactive_device_if_needed()
+        conn.pin_attempt_active = False
+        self._pin_failures = 0
+        self._pin_locked_until = 0.0
+        record = DeviceRecord(device.device_id, device.public_raw, device.name, now)
+        self.registry.add(record)
+        self._send_inner(conn, conn.pin_unlock.done(ErrorCode.OK))
+        conn.pin_unlock = None
+        self._mark_ready(conn)
+        conn.phase, conn.phase_started = 'paired', now
+        self._events.append(PairingCompleted(conn.id, record))
 
     def _start_pairing(self, conn, payload, now):
         offer = self._offer
@@ -569,9 +647,9 @@ class AgentConnector:
                 self._on_session_events(conn, conn.session.tick(now))
             elif conn.phase == 'awaiting_confirmation':
                 if now >= conn.attempt.expires_at:
-                    self._abort(conn, ErrorCode.PAIRING_UNCONFIRMED)
+                    self._abort(conn, ErrorCode.PAIRING_UNCONFIRMED, now=now)
             elif now - conn.phase_started >= HANDSHAKE_TIMEOUT_SECONDS:
-                self._abort(conn, ErrorCode.TIMEOUT)
+                self._abort(conn, ErrorCode.TIMEOUT, now=now)
         # An expired offer accepts no new attempts; attempts already awaiting confirmation keep their own deadline.
         if self._offer is not None and not self._offer.usable(now):
             self._offer = None

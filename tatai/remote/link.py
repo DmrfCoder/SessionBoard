@@ -34,6 +34,7 @@ import concurrent.futures
 import ipaddress
 import logging
 import random
+import re
 import ssl
 import threading
 import time
@@ -84,12 +85,16 @@ def _is_loopback(host):
         return False
 
 
-class RelayEndpoint:
-    """The relay as configured: ``wss://relay.example.cn`` (or ``.../v1/agent``).
+_BASE_PATH_RE = re.compile(r'^(?:/[A-Za-z0-9._-]+)*$')
 
-    - ``agent_url``: where the link dials; ``relay_host``: the authority bound into the challenge signature
-      (lower-case host plus ``:port`` when the URL names one; it must match the relay's ``relay_hosts``);
-    - ``pair_origin``: the web shell's origin for QR links (same host, ``https``).
+
+class RelayEndpoint:
+    """The relay as configured: ``https://jofun.net/tower`` or ``wss://relay.example.cn`` (with optional subpath).
+
+    - ``agent_url``: where the link dials (``wss://<host><base_path>/v1/agent``);
+    - ``relay_host``: the authority bound into the challenge signature (lower-case host plus ``:port`` when the URL
+      names one; it must match the relay's ``relay_hosts``);
+    - ``pair_origin``: the web shell's base URL for QR links (``https://<host><base_path>``).
     """
 
     def __init__(self, url, allow_insecure_loopback=False):
@@ -100,14 +105,24 @@ class RelayEndpoint:
         host = (parts.hostname or '').lower()
         if parts.username or parts.password or parts.query or parts.fragment or not host:
             raise ValueError('中继地址格式无效')
-        if parts.path not in ('', '/', '/v1/agent'):
+        raw_path = parts.path or ''
+        if '//' in raw_path or '\\' in raw_path:
             raise ValueError('中继地址格式无效')
-        if scheme == 'wss':
+        trimmed_path = raw_path.rstrip('/')
+        if trimmed_path.endswith('/v1/agent'):
+            trimmed_path = trimmed_path[:-len('/v1/agent')]
+        if trimmed_path:
+            segments = trimmed_path.split('/')[1:]
+            if any(seg in ('', '.', '..') for seg in segments) or not _BASE_PATH_RE.fullmatch(trimmed_path):
+                raise ValueError('中继地址格式无效')
+        if scheme in ('wss', 'https'):
             secure = True
-        elif scheme == 'ws' and allow_insecure_loopback and _is_loopback(host):
+            ws_scheme = 'wss'
+        elif scheme in ('ws', 'http') and allow_insecure_loopback and _is_loopback(host):
             secure = False
+            ws_scheme = 'ws'
         else:
-            raise ValueError('中继地址必须以 wss:// 开头')
+            raise ValueError('中继地址必须以 https:// 或 wss:// 开头')
         try:
             port = parts.port
         except ValueError:
@@ -115,8 +130,14 @@ class RelayEndpoint:
         authority = host if port is None else '%s:%d' % (host, port)
         self.relay_host = normalize_relay_host(authority)
         self.secure = secure
-        self.agent_url = '%s://%s/v1/agent' % (scheme, authority)
-        self.pair_origin = '%s://%s' % ('https' if secure else 'http', authority)
+        self.base_path = trimmed_path
+        self.agent_url = '%s://%s%s/v1/agent' % (ws_scheme, authority, trimmed_path)
+        self.pair_origin = '%s://%s%s' % ('https' if secure else 'http', authority, trimmed_path)
+
+    def access_url(self, slug):
+        if not slug:
+            return None
+        return '%s/%s' % (self.pair_origin, slug)
 
     def __repr__(self):
         return 'RelayEndpoint(%r)' % self.agent_url
@@ -144,7 +165,7 @@ MESSAGES = {
     RATE_LIMITED: '中继限制了本机的连接频率，稍后自动重试。',
     TLS: '中继证书校验失败，已拒绝连接（可能处于需要登录的公共网络，或网络被劫持）。',
     'agent_auth_failed': '中继拒绝了本机身份认证，请确认中继地址填写正确。',
-    'unsupported_version': '中继协议版本不兼容，请升级塔台。',
+    'unsupported_version': '中继协议版本不兼容，请升级 Tower。',
     FATAL: '中继返回了无法处理的响应，稍后自动重试。',
     'shutdown': '中继正在维护，稍后自动重试。',
     NETWORK: '无法连接中继，稍后自动重试。',

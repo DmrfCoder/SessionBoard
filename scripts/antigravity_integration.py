@@ -37,13 +37,41 @@ class AntigravityIntegrationError(RuntimeError):
     pass
 
 
-def cli_path():
+def try_cli_path():
     found = shutil.which('agy')
-    candidates = ([Path(found)] if found else []) + [Path.home() / '.local/bin/agy', Path('/usr/local/bin/agy')]
+    candidates = ([Path(found)] if found else []) + [
+        Path('/opt/homebrew/bin/agy'),
+        Path('/usr/local/bin/agy'),
+        Path.home() / '.local/bin/agy',
+        Path('/Applications/Antigravity.app/Contents/Resources/app/bin/agy'),
+        Path('/Applications/Antigravity.app/Contents/Resources/bin/agy'),
+    ]
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
+    return None
+
+
+def cli_path():
+    found = try_cli_path()
+    if found is not None:
+        return found
     raise AntigravityIntegrationError('Antigravity CLI (agy) was not found')
+
+
+def _desktop_available(home=None):
+    resolved_home = Path(home) if home is not None else Path.home()
+    if (resolved_home / '.gemini').is_dir():
+        return True
+    for app_dir in (Path('/Applications'), resolved_home / 'Applications'):
+        if (app_dir / 'Gemini.app').is_dir() or (app_dir / 'Antigravity.app').is_dir():
+            return True
+    return False
+
+
+def _plugins_dir(home=None):
+    base = Path(home) if home is not None else Path.home()
+    return base / '.gemini' / 'config' / 'plugins'
 
 
 def run(cli, *args, timeout=90, home=None):
@@ -157,18 +185,23 @@ def _is_our_installed_dir(path):
     return True
 
 
-def ownership(cli, home=None):
+def ownership(cli=None, home=None):
     """Return True if our plugin is currently installed, False if absent; raise if foreign."""
-    for item in plugins(cli, home=home):
-        if item.get('name') != PLUGIN:
-            continue
-        path = item.get('path')
-        if not isinstance(path, str) or not _is_our_installed_dir(path):
-            raise AntigravityIntegrationError('Another plugin named ' + PLUGIN + ' is installed; refusing to replace it')
+    if cli is not None:
+        for item in plugins(cli, home=home):
+            if item.get('name') != PLUGIN:
+                continue
+            path = item.get('path')
+            if not isinstance(path, str) or not _is_our_installed_dir(path):
+                raise AntigravityIntegrationError('Another plugin named ' + PLUGIN + ' is installed; refusing to replace it')
+            return True
+    target = _plugins_dir(home) / PLUGIN
+    if target.is_symlink():
+        raise AntigravityIntegrationError('Refusing symlinked plugin directory at ' + str(target))
+    if target.exists():
+        if not _is_our_installed_dir(target):
+            raise AntigravityIntegrationError('Foreign plugin directory exists at ' + str(target) + '; refusing to replace it')
         return True
-    target = (Path(home) if home else Path.home()) / '.gemini/config/plugins' / PLUGIN
-    if target.exists() and not _is_our_installed_dir(target):
-        raise AntigravityIntegrationError('Foreign plugin directory exists at ' + str(target) + '; refusing to replace it')
     return False
 
 
@@ -255,48 +288,111 @@ def _verify_installed(cli, item, home=None):
     raise AntigravityIntegrationError('Antigravity plugin was not found after installation')
 
 
+def _install_direct_dir(snapshot_dir, files, home=None):
+    """Atomically install validated plugin files into `~/.gemini/config/plugins/<PLUGIN>` without touching `config.json`."""
+    plugins_root = _plugins_dir(home)
+    if plugins_root.is_symlink():
+        raise AntigravityIntegrationError('Refusing symlinked Antigravity plugins directory: ' + str(plugins_root))
+    plugins_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    target = plugins_root / PLUGIN
+    if target.is_symlink():
+        raise AntigravityIntegrationError('Refusing symlinked Antigravity plugin directory: ' + str(target))
+    if target.exists() and not _is_our_installed_dir(target):
+        raise AntigravityIntegrationError('Foreign plugin directory exists at ' + str(target) + '; refusing to replace it')
+    staging = plugins_root / f'.{PLUGIN}.tmp-{time.time_ns()}'
+    try:
+        install.stage_tree(Path(snapshot_dir), staging, files)
+        if target.exists():
+            backup = plugins_root / f'.{PLUGIN}.old-{time.time_ns()}'
+            os.rename(target, backup)
+            try:
+                os.rename(staging, target)
+            except Exception:
+                if not target.exists() and backup.exists():
+                    os.rename(backup, target)
+                raise
+            finally:
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.rename(staging, target)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    if not _is_our_installed_dir(target):
+        raise AntigravityIntegrationError('Direct Antigravity plugin directory verification failed after install')
+    manifest = json.loads((target / 'plugin.json').read_text(encoding='utf-8'))
+    return {'name': manifest.get('name', PLUGIN), 'enabled': True, 'version': manifest.get('version'), 'path': str(target)}
+
+
+def _remove_direct_dir(home=None):
+    target = _plugins_dir(home) / PLUGIN
+    if target.is_symlink():
+        raise AntigravityIntegrationError('Refusing symlinked Antigravity plugin directory: ' + str(target))
+    if not target.exists():
+        return False
+    if not _is_our_installed_dir(target):
+        raise AntigravityIntegrationError('Foreign plugin directory exists at ' + str(target) + '; refusing to remove it')
+    shutil.rmtree(target)
+    return True
+
+
 def apply(data, source=None, cli=None, home=None):
-    """Install or upgrade the own Antigravity plugin; roll back own changes on failure."""
+    """Install or upgrade the own Antigravity plugin; roll back own changes on failure.
+
+    Uses official `agy plugin` CLI when `agy` is installed; falls back cleanly to atomic directory
+    staging under `~/.gemini/config/plugins/<PLUGIN>` (never touching `config.json`) when only
+    Antigravity Desktop (`Antigravity.app`) is installed without the standalone CLI.
+    """
     item = plan(data, source)
     data = Path(item['data_dir'])
-    cli = cli or cli_path()
+    resolved_cli = cli or try_cli_path()
+    if resolved_cli is None and not _desktop_available(home=home):
+        raise AntigravityIntegrationError('Antigravity Desktop or CLI (agy) was not found')
     report_dir = data / 'antigravity-install-reports' / str(time.time_ns())
     report_dir.mkdir(mode=0o700, parents=True)
     report = {'ok': False, 'plugin_id': PLUGIN, 'version': item['version'],
-              'content_hash': item['content_hash'], 'steps': []}
-    plugin_before = ownership(cli, home=home)
+              'content_hash': item['content_hash'], 'mode': 'cli' if resolved_cli else 'desktop_dir', 'steps': []}
+    plugin_before = ownership(resolved_cli, home=home)
     report['plugin_before'] = plugin_before
     previous = read_registration(data)
     try:
         install.stage_tree(Path(item['source']), Path(item['snapshot']), item['files'])
-        val = run(cli, 'plugin', 'validate', item['snapshot'], '--json', home=home)
-        report['steps'].append(val)
-        if val['returncode']:
-            raise AntigravityIntegrationError('Antigravity plugin validation failed: ' + (val['stderr'] or val['stdout'])[:300])
-        if plugin_before:
-            step = run(cli, 'plugin', 'uninstall', PLUGIN, home=home)
+        if resolved_cli is not None:
+            val = run(resolved_cli, 'plugin', 'validate', item['snapshot'], '--json', home=home)
+            report['steps'].append(val)
+            if val['returncode']:
+                raise AntigravityIntegrationError('Antigravity plugin validation failed: ' + (val['stderr'] or val['stdout'])[:300])
+            if plugin_before:
+                step = run(resolved_cli, 'plugin', 'uninstall', PLUGIN, home=home)
+                report['steps'].append(step)
+                if step['returncode']:
+                    raise AntigravityIntegrationError('Replacing the previous own Antigravity plugin failed')
+            step = run(resolved_cli, 'plugin', 'install', item['snapshot'], home=home)
             report['steps'].append(step)
             if step['returncode']:
-                raise AntigravityIntegrationError('Replacing the previous own Antigravity plugin failed')
-        step = run(cli, 'plugin', 'install', item['snapshot'], home=home)
-        report['steps'].append(step)
-        if step['returncode']:
-            raise AntigravityIntegrationError('Official Antigravity plugin install failed: ' + (step['stderr'] or step['stdout'])[:300])
-        report['installed'] = _verify_installed(cli, item, home=home)
+                raise AntigravityIntegrationError('Official Antigravity plugin install failed: ' + (step['stderr'] or step['stdout'])[:300])
+            report['installed'] = _verify_installed(resolved_cli, item, home=home)
+        else:
+            report['installed'] = _install_direct_dir(Path(item['snapshot']), item['files'], home=home)
         install.atomic_json(data / REGISTRATION, {
             'schema': 1, 'enabled': True, 'plugin_id': PLUGIN, 'version': item['version'],
             'content_hash': item['content_hash'], 'snapshot': item['snapshot'],
+            'mode': 'cli' if resolved_cli else 'desktop_dir',
             'installed_at': time.time()})
         report['ok'] = True
-        try:
-            import antigravity_statusline
-            report['status_line'] = antigravity_statusline.install_user_status_line(data, home=home)
-        except Exception as exc:
-            report['status_line'] = {'installed': False, 'error': str(exc)[:300]}
+        if resolved_cli is not None:
+            try:
+                import antigravity_statusline
+                report['status_line'] = antigravity_statusline.install_user_status_line(data, home=home)
+            except Exception as exc:
+                report['status_line'] = {'installed': False, 'error': str(exc)[:300]}
+        else:
+            report['status_line'] = {'installed': False, 'skipped': 'desktop_only_no_agy_cli'}
         return report
     except Exception as exc:
         report['error'] = str(exc)[:1000]
-        report['rollback'] = _rollback(cli, plugin_before, previous, home=home)
+        report['rollback'] = _rollback(resolved_cli, plugin_before, previous, home=home)
         raise
     finally:
         install.atomic_json(report_dir / 'report.json', report)
@@ -305,12 +401,21 @@ def apply(data, source=None, cli=None, home=None):
 def _rollback(cli, plugin_before, previous, home=None):
     steps = []
     try:
-        if ownership(cli, home=home):
-            steps.append(run(cli, 'plugin', 'uninstall', PLUGIN, home=home))
-        if plugin_before and previous and isinstance(previous.get('snapshot'), str) and Path(previous['snapshot']).is_dir():
-            steps.append(run(cli, 'plugin', 'install', previous['snapshot'], home=home))
-        return {'ok': all(step['returncode'] == 0 for step in steps), 'steps': steps,
-                'registration_kept': previous is not None}
+        if cli is not None:
+            if ownership(cli, home=home):
+                steps.append(run(cli, 'plugin', 'uninstall', PLUGIN, home=home))
+            if plugin_before and previous and isinstance(previous.get('snapshot'), str) and Path(previous['snapshot']).is_dir():
+                steps.append(run(cli, 'plugin', 'install', previous['snapshot'], home=home))
+            return {'ok': all(step['returncode'] == 0 for step in steps), 'steps': steps,
+                    'registration_kept': previous is not None}
+        if ownership(None, home=home):
+            _remove_direct_dir(home=home)
+        if plugin_before and previous and isinstance(previous.get('snapshot'), str):
+            prev_snap = Path(previous['snapshot'])
+            if prev_snap.is_dir():
+                prev_pkg = package(prev_snap)
+                _install_direct_dir(prev_snap, prev_pkg['files'], home=home)
+        return {'ok': True, 'steps': steps, 'registration_kept': previous is not None}
     except Exception as exc:
         return {'ok': False, 'error': str(exc)[:500], 'steps': steps}
 
@@ -320,17 +425,16 @@ def uninstall(data, cli=None, *, forget=False, home=None):
     data = Path(data).resolve()
     registration = read_registration(data)
     removed = []
-    try:
-        cli = cli or cli_path()
-    except AntigravityIntegrationError:
-        if registration and registration.get('enabled'):
-            raise
-        return {'removed': removed, 'skipped': 'agy CLI not found and no Antigravity integration registered'}
-    if ownership(cli, home=home):
-        step = run(cli, 'plugin', 'uninstall', PLUGIN, home=home)
-        if step['returncode']:
-            raise AntigravityIntegrationError('Official Antigravity plugin uninstall failed: ' + (step['stderr'] or step['stdout'])[:200])
-        removed.append(PLUGIN)
+    resolved_cli = cli or try_cli_path()
+    if resolved_cli is not None:
+        if ownership(resolved_cli, home=home):
+            step = run(resolved_cli, 'plugin', 'uninstall', PLUGIN, home=home)
+            if step['returncode']:
+                raise AntigravityIntegrationError('Official Antigravity plugin uninstall failed: ' + (step['stderr'] or step['stdout'])[:200])
+            removed.append(PLUGIN)
+    else:
+        if _remove_direct_dir(home=home):
+            removed.append(PLUGIN)
     import antigravity_statusline
     if antigravity_statusline.remove_user_status_line(data, home=home)['removed']:
         removed.append('statusLine')
@@ -359,7 +463,7 @@ def status(data, home=None):
     registration = read_registration(data)
     result = {'registered': bool(registration and registration.get('enabled')), 'registration': registration}
     try:
-        cli = cli_path()
+        cli = try_cli_path()
         result['plugin'] = ownership(cli, home=home)
     except Exception as exc:
         result['error'] = str(exc)[:500]

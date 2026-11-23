@@ -782,12 +782,13 @@ def known_projects(config_dir=None):
         for res in resources if isinstance(resources, list) else []:
             if not isinstance(res, dict):
                 continue
-            uri = None
-            for kind in ('gitFolder', 'localFolder', 'folder'):
-                block = res.get(kind)
-                if isinstance(block, dict) and isinstance(block.get('folderUri'), str):
-                    uri = block['folderUri']
-                    break
+            uri = res.get('folderUri') if isinstance(res.get('folderUri'), str) else None
+            if not uri:
+                for kind in ('gitFolder', 'localFolder', 'folder'):
+                    block = res.get(kind)
+                    if isinstance(block, dict) and isinstance(block.get('folderUri'), str):
+                        uri = block['folderUri']
+                        break
             if not uri:
                 continue
             folder = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri

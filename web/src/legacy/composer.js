@@ -108,7 +108,7 @@ function antigravityStateText(task){
   if(task?.status==='running')return appMode?'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时自动在原会话继续。':'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
   if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   if(activeFollowup?.notice)return activeFollowup.notice;
-  if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「SessionBoard App Bridge」。';
+  if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「'+antigravitySidecarTitle()+'」。';
   return '';
 }
 
@@ -240,7 +240,7 @@ function renderComposer(task){
       $('effort-select').disabled=true;
       $('model-select').title=$('effort-select').title='App 原会话直连模式沿用桌面端当前模型；切换为 Turbo CLI 后可按轮选择模型';
       $('relay-state').textContent=connected?'Antigravity · App 原会话直连就绪':'Antigravity · 需在 App 启用桥接';
-      $('relay-state').title=connected?'追问与新建任务通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端原会话执行，沿用桌面端账号与订阅额度':'请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」';
+      $('relay-state').title=connected?'追问与新建任务直接在 Antigravity 桌面端原会话执行，沿用桌面端账号与订阅额度':'请打开 Antigravity 桌面端，在左侧 Automations 面板启用「'+antigravitySidecarTitle()+'」';
       $('relay-state').className='relay-state '+(connected?'connected':'disconnected');
       $('channel-dot')?.classList?.toggle?.('disconnected',!connected);
     }else{

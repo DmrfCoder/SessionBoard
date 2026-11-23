@@ -565,8 +565,8 @@ def authorize_request(method, path, principal, enforce):
     if method == 'GET' and path == '/auth/bootstrap':
         return None
 
-    # Vendored static JS libraries contain no user data; remote_device was already blocked above.
-    if method == 'GET' and path.startswith('/assets/'):
+    # Vendored static JS libraries and brand favicons contain no user data; remote_device was already blocked above.
+    if method == 'GET' and (path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png'}):
         return None
 
     # Internal routes are strictly local_tool only.

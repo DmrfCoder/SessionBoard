@@ -85,7 +85,7 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
             doc,
             'div',
             {className: 'cn-card-title-group'},
-            el(doc, 'h4', {className: 'cn-card-title', text: '塔台（Tatai）'}),
+            el(doc, 'h4', {className: 'cn-card-title', text: 'Tower'}),
             badge(doc, `v${version}`, 'info'),
             badge(doc, license, 'neutral'),
           ),
@@ -123,7 +123,7 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
               dataset: {field: 'auto-open-at-login'},
               on: {change: (e) => toggleAutoOpen(e.target.checked)},
             }),
-            el(doc, 'span', {text: '登录 macOS 时自动打开塔台（菜单栏常驻并拉起本地服务）'}),
+            el(doc, 'span', {text: '登录 macOS 时自动打开 Tower（菜单栏常驻并拉起本地服务）'}),
           ),
           el(doc, 'p', {className: 'cn-muted', text: '开启后可在系统登录时自动恢复宿主观测与飞书/远程连接；也可随时在菜单栏或此处关闭。'}),
           typeof onOpenOnboarding === 'function'

@@ -27,11 +27,27 @@ from tatai.hosts.origins import PROVIDERS
 from tatai.integrations.feishu.errors import scrub as scrub_text
 
 VALID_HOSTS = frozenset(PROVIDERS)
+VALID_ENDPOINTS = frozenset({
+    'codex_app',
+    'codex_cli',
+    'claude_app',
+    'claude_cli',
+    'antigravity_app',
+    'antigravity_cli',
+    'trae',
+})
+HOST_TO_ENDPOINTS = {
+    'codex': ('codex_app', 'codex_cli'),
+    'claude': ('claude_app', 'claude_cli'),
+    'antigravity': ('antigravity_app', 'antigravity_cli'),
+    'trae': ('trae',),
+}
 APP_PREFS_KEY = 'app_prefs'
 DEFAULT_APP_PREFS = {
     'onboarding_completed': False,
     'onboarding_dismissed': False,
     'auto_open_at_login': True,
+    'enabled_endpoints': None,
 }
 APP_PREFS_KEYS = frozenset(DEFAULT_APP_PREFS.keys())
 
@@ -300,12 +316,26 @@ def count_spool_pending(data_dir=None):
     return count
 
 
+def _normalize_enabled_endpoints(value):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        return None
+    seen = []
+    for item in value:
+        if isinstance(item, str) and item in VALID_ENDPOINTS and item not in seen:
+            seen.append(item)
+    return seen
+
+
 def _normalize_app_prefs(raw):
     prefs = dict(DEFAULT_APP_PREFS)
     if isinstance(raw, dict):
-        for key in APP_PREFS_KEYS:
+        for key in ('onboarding_completed', 'onboarding_dismissed', 'auto_open_at_login'):
             if isinstance(raw.get(key), bool):
                 prefs[key] = raw[key]
+        if 'enabled_endpoints' in raw:
+            prefs['enabled_endpoints'] = _normalize_enabled_endpoints(raw.get('enabled_endpoints'))
     return prefs
 
 
@@ -331,12 +361,22 @@ def write_app_prefs(updates, data_dir=None):
     unknown = sorted(set(updates.keys()) - APP_PREFS_KEYS)
     if unknown:
         raise ValueError(f'不支持的应用偏好字段：{", ".join(unknown)}')
+    normalized_updates = {}
     for key, value in updates.items():
-        if not isinstance(value, bool):
-            raise ValueError(f'字段 {key} 必须为布尔值')
+        if key == 'enabled_endpoints':
+            if value is not None:
+                if not isinstance(value, list) or any(not isinstance(ep, str) or ep not in VALID_ENDPOINTS for ep in value):
+                    raise ValueError('字段 enabled_endpoints 必须为合法子端列表或 null')
+                normalized_updates[key] = _normalize_enabled_endpoints(value)
+            else:
+                normalized_updates[key] = None
+        else:
+            if not isinstance(value, bool):
+                raise ValueError(f'字段 {key} 必须为布尔值')
+            normalized_updates[key] = value
     current = read_app_prefs_readonly(data_dir)
     merged = dict(current)
-    merged.update(updates)
+    merged.update(normalized_updates)
     storage.set_kv(data_dir, APP_PREFS_KEY, merged)
     return merged
 
@@ -349,7 +389,7 @@ def _version_status_label(supported_status):
     return 'missing'
 
 
-def _build_host_health_item(host_id, host_entry):
+def _build_host_health_item(host_id, host_entry, *, enabled_endpoints=None):
     detection = host_entry.get('detection') or {}
     hooks = host_entry.get('hooks') or {}
     caps = host_entry.get('capabilities') or {}
@@ -358,15 +398,52 @@ def _build_host_health_item(host_id, host_entry):
     installed = bool(detection.get('installed'))
     configured = bool(hooks.get('configured'))
     install_status = hooks.get('install_status') or ('installed' if configured else 'not_installed')
-    issues = []
 
-    if installed and version_status == 'unverified':
+    endpoints_out = {}
+    for ep_name, ep_det in (detection.get('endpoints') or {}).items():
+        if isinstance(ep_det, dict):
+            ep_raw = ep_det.get('supported_status') or STATUS_NOT_INSTALLED
+            endpoints_out[ep_name] = {
+                **ep_det,
+                'version_status': _version_status_label(ep_raw),
+            }
+
+    host_eps = list(host_entry.get('endpoints') or HOST_TO_ENDPOINTS.get(host_id, ()))
+    enabled_set = set(enabled_endpoints) if isinstance(enabled_endpoints, list) else None
+    host_selected_eps = [ep for ep in host_eps if ep in enabled_set] if enabled_set is not None else list(host_eps)
+
+    # When a subset of sub-endpoints is enabled for a configured host, evaluate version status only on those.
+    status_message = detection.get('status_message')
+    if configured and host_selected_eps and endpoints_out:
+        selected_statuses = [
+            endpoints_out[ep]['version_status']
+            for ep in host_selected_eps
+            if ep in endpoints_out and endpoints_out[ep].get('installed')
+        ]
+        if selected_statuses:
+            if 'unverified' in selected_statuses:
+                version_status = 'unverified'
+                unv_msgs = [
+                    endpoints_out[ep].get('status_message')
+                    for ep in host_selected_eps
+                    if ep in endpoints_out and endpoints_out[ep].get('version_status') == 'unverified'
+                ]
+                status_message = next((m for m in unv_msgs if m), status_message)
+            else:
+                version_status = 'supported'
+                raw_status = STATUS_SUPPORTED
+                status_message = None
+
+    issues = []
+    host_wanted = configured or (enabled_set is None and install_status == 'error') or bool(host_selected_eps)
+
+    if configured and installed and version_status == 'unverified':
         issues.append({
-            'severity': 'warn',
+            'severity': 'info',
             'code': 'unverified_version',
-            'message': detection.get('status_message') or '当前版本未经验证，可能不稳定',
+            'message': status_message or '当前版本未经验证，如遇异常可关注更新',
         })
-    if install_status == 'error':
+    if install_status == 'error' and host_wanted and not configured:
         last_err = (hooks.get('last_install') or {}).get('error') or '最近一次插件安装失败'
         issues.append({
             'severity': 'error',
@@ -377,15 +454,15 @@ def _build_host_health_item(host_id, host_entry):
         issues.append({
             'severity': 'info',
             'code': 'hooks_not_installed',
-            'message': '已发现本机宿主，但尚未安装看板插件/钩子',
+            'message': '本机已检测到该宿主，未启用接入（按需一键安装）',
         })
     if host_id == 'antigravity' and configured:
         mode = hooks.get('transport_mode') or 'app'
         if mode == 'app' and not hooks.get('sidecar_connected'):
             issues.append({
-                'severity': 'warn',
+                'severity': 'info',
                 'code': 'sidecar_disconnected',
-                'message': 'Antigravity 桌面端桥接（Sidecar）尚未连接，请打开桌面端并在 Automations 启用「'
+                'message': '观测钩子已就绪；如需桌面端原会话直连，请在 Antigravity 的 Automations 中启用「'
                            + identity.ANTIGRAVITY_SIDECAR_TITLE + '」',
             })
 
@@ -398,25 +475,17 @@ def _build_host_health_item(host_id, host_entry):
     else:
         health_level = 'ok'
 
-    endpoints_out = {}
-    for ep_name, ep_det in (detection.get('endpoints') or {}).items():
-        if isinstance(ep_det, dict):
-            ep_raw = ep_det.get('supported_status') or STATUS_NOT_INSTALLED
-            endpoints_out[ep_name] = {
-                **ep_det,
-                'version_status': _version_status_label(ep_raw),
-            }
-
     return {
         'host': host_id,
         'display_name': host_entry.get('display_name') or host_id,
-        'endpoints': list(host_entry.get('endpoints') or ()),
+        'endpoints': host_eps,
+        'enabled_endpoints': host_selected_eps if configured else [],
         'installed': installed,
         'supported_status': raw_status,
         'version_status': version_status,
-        'status_message': detection.get('status_message'),
+        'status_message': status_message,
         'health_level': health_level,
-        'detection': {**detection, 'endpoints': endpoints_out},
+        'detection': {**detection, 'status_message': status_message, 'endpoints': endpoints_out},
         'hooks': hooks,
         'capabilities': caps,
         'issues': issues,
@@ -480,12 +549,13 @@ def _default_install_host(host, data_dir, payload, board=None):
             native_channel = bool(payload.get('native_channel', False))
             plan = trae_integration.hook_plan(workspace.strip(), data, scope=scope, native_channel=native_channel)
             return trae_integration.install_hooks(plan)
-        if trae_integration.registrations(data):
+        if trae_integration.registrations(data) or trae_integration.global_registered(data):
             result = trae_integration.reinstall_registered(data)
             if not result.get('ok'):
                 raise RuntimeError('TRAE 集成重装未全部成功')
             return result
-        raise ValueError('接入 TRAE 需要先指定项目工作区目录（workspace）')
+        plan = trae_integration.hook_plan(None, data, scope='user', native_channel=False)
+        return trae_integration.install_hooks(plan)
     if host == 'codex':
         import project_install as install
         from app_server_bridge import resolve_codex_cli
@@ -703,12 +773,14 @@ class AdminHandlers:
         registry = self._host_registry()
         probe = False if probe_param == '0' else True if probe_param == '1' else host_registry.default_probe_enabled(registry)
 
+        app_prefs = read_app_prefs_readonly(paths.DATA_DIR)
+        enabled_endpoints = app_prefs.get('enabled_endpoints')
         hosts_snap = registry.snapshot(board=self.server, data_dir=paths.DATA_DIR, refresh=refresh, detect=probe)
         hosts_health = {}
         for host_id in PROVIDERS:
             entry = (hosts_snap.get('hosts') or {}).get(host_id)
             if isinstance(entry, dict):
-                hosts_health[host_id] = _build_host_health_item(host_id, entry)
+                hosts_health[host_id] = _build_host_health_item(host_id, entry, enabled_endpoints=enabled_endpoints)
 
         endpoints_out = {}
         for ep, ep_entry in (hosts_snap.get('endpoints') or {}).items():
@@ -890,6 +962,28 @@ class AdminHandlers:
             return
 
         adapter.clear_cache()
+        try:
+            current_prefs = read_app_prefs_readonly(paths.DATA_DIR)
+            current_eps = current_prefs.get('enabled_endpoints')
+            if isinstance(current_eps, list):
+                host_eps = list(HOST_TO_ENDPOINTS.get(host, ()))
+                if action == 'uninstall':
+                    next_eps = [ep for ep in current_eps if ep not in host_eps]
+                    if next_eps != current_eps:
+                        write_app_prefs({'enabled_endpoints': next_eps}, paths.DATA_DIR)
+                elif action == 'install':
+                    det = adapter.cached_detection() or adapter.detect()
+                    ep_map = (det.get('endpoints') or {}) if isinstance(det, dict) else {}
+                    installed_eps = [ep for ep in host_eps if isinstance(ep_map.get(ep), dict) and ep_map[ep].get('installed')]
+                    to_add = installed_eps or host_eps
+                    next_eps = list(current_eps)
+                    for ep in to_add:
+                        if ep not in next_eps:
+                            next_eps.append(ep)
+                    if next_eps != current_eps:
+                        write_app_prefs({'enabled_endpoints': next_eps}, paths.DATA_DIR)
+        except Exception:
+            pass
         bump = getattr(self.server, 'bump_event_seq', None)
         if callable(bump):
             bump()

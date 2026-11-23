@@ -172,9 +172,12 @@ def _expected_version(root):
     return build_version(root)
 
 
+_LOOPBACK_OPENER = request.build_opener(request.ProxyHandler({}))
+
+
 def _health(deadline):
     try:
-        with request.urlopen('http://127.0.0.1:'+str(PORT)+'/health?scope=runtime',timeout=min(0.5,_remaining(deadline))) as response:
+        with _LOOPBACK_OPENER.open('http://127.0.0.1:'+str(PORT)+'/health?scope=runtime',timeout=min(0.5,_remaining(deadline))) as response:
             value=json.loads(response.read(65537))
         return value if isinstance(value,dict) else None
     except (OSError,ValueError,error.URLError):return None
@@ -228,11 +231,28 @@ def _process_identity(pid,deadline):
     return {'pid':pid,'uid':uid,'started_at':values[1],'command':values[2]}
 
 
+def _is_python_exe_name(path_str):
+    return bool(re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', Path(path_str).name, re.I))
+
+
 def _python_server_command(command,root):
-    try:arguments=shlex.split(command)
-    except ValueError:return False
-    return (len(arguments)==2 and re.fullmatch(r'python(?:\d+(?:\.\d+)*)?',Path(arguments[0]).name,re.I)
-            and Path(arguments[1]).is_absolute() and Path(arguments[1]).resolve()==root/'scripts/server.py')
+    if not isinstance(command, str) or not command.strip():
+        return False
+    expected_resolved = (root / 'scripts/server.py').resolve()
+    # `ps -o command=` joins argv with unquoted spaces, including spaces inside
+    # `~/Library/Application Support/Tower/...`. Check exact script suffix first.
+    for candidate_script in {str(root / 'scripts/server.py'), str(expected_resolved)}:
+        suffix = ' ' + candidate_script
+        if command.endswith(suffix):
+            exe = command[:-len(suffix)].strip()
+            if exe and Path(exe).is_absolute() and _is_python_exe_name(exe):
+                return True
+    try:
+        arguments = shlex.split(command)
+    except ValueError:
+        return False
+    return (len(arguments) == 2 and _is_python_exe_name(arguments[0])
+            and Path(arguments[1]).is_absolute() and Path(arguments[1]).resolve() == expected_resolved)
 
 
 def _verified_listener(root,deadline):

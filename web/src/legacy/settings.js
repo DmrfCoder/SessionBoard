@@ -21,6 +21,10 @@ function antigravitySidecarConnected(){
   return typeof antigravityStatus!=='undefined'&&!!antigravityStatus?.sidecar_connected
 }
 
+function antigravitySidecarTitle(){
+  return (typeof antigravityStatus!=='undefined'&&antigravityStatus?.sidecar_title)||'SessionBoard App Bridge'
+}
+
 function renderAntigravityTransportControl(isAntigravity){
   const row=$('agy-transport-row');
   if(!row)return;

@@ -95,7 +95,7 @@ async function awaitNewSession(data){
     }
     await refresh()
   }
-  if(!data.threadId||!tasks.some(task=>task.session_id===data.threadId))throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「SessionBoard App Bridge」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
+  if(!data.threadId||!tasks.some(task=>task.session_id===data.threadId))throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「'+antigravitySidecarTitle()+'」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
 }
 
 function openNewTask(preset={}){

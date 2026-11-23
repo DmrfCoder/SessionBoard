@@ -383,9 +383,9 @@ test('Settings 6 tabs cover hosts, permissions (never preselect turbo), QR+SAS r
     'POST /api/admin/hosts/claude/install': () => ({ok: true, host: 'claude', action: 'install'}),
     'GET /api/permissions': () => samplePermissions({configured: false}),
     'PUT /api/permissions': ({body}) => ({ok: true, ...samplePermissions({configured: true}), ...body}),
-    'GET /api/remote/status': () => ({enabled: true, state: 'online', message: '已连接'}),
-    'GET /api/remote/settings': () => ({enabled: true, relay_url: 'wss://relay.example.com', agent_name: 'MacBook', allow_folder_browse: true, allow_global_settings: false, confirmation_timeout: 120}),
-    'PUT /api/remote/settings': ({body}) => ({ok: true, settings: body, status: {enabled: body.enabled, state: 'online'}}),
+    'GET /api/remote/status': () => ({enabled: true, state: 'online', message: '已连接', slug_status: 'ok'}),
+    'GET /api/remote/settings': () => ({enabled: true, relay_url: 'https://jofun.net/tower', custom_slug: 'xue', access_pin: '654321', agent_name: 'MacBook', allow_folder_browse: true, allow_global_settings: false, confirmation_timeout: 120}),
+    'PUT /api/remote/settings': ({body}) => ({ok: true, settings: body, status: {enabled: body.enabled, state: 'online', slug_status: 'ok', access_url: `https://jofun.net/tower/${body.custom_slug}`}}),
     'POST /api/remote/pairing': () => ({ok: true, pairing_url: 'https://relay.example.com/pair#v=1&a=AAA&s=BBB', expires_in: 300}),
     'GET /api/remote/pairing/requests': () => ({requests: pairingReqs}),
     'POST /api/remote/pairing/requests/a1b2c3d4e5f60708/confirm': () => { pairingReqs = []; return {ok: true, confirmed: true}; },
@@ -442,15 +442,18 @@ test('Settings 6 tabs cover hosts, permissions (never preselect turbo), QR+SAS r
   const permPut = net.calls.find((c) => c.method === 'PUT' && c.path === '/api/permissions');
   assert.ok(permPut && permPut.body.configured === true && permPut.body.tiers.codex_cli === 'auto_edit');
 
-  // Tab 3: Remote + Pure SVG QR + 6-digit SAS confirmation + Reset identity
+  // Tab 3: Remote custom slug + 6-digit PIN + permanent SVG QR + Reset identity
   await settings.switchTab('remote');
-  assert.equal(doc.querySelector('[data-sas-code="482 913"]').textContent, '482 913');
-  doc.querySelector('[data-action="generate-qr"]').click();
+  assert.equal(doc.querySelector('[data-field="custom-slug"]').value, 'xue');
+  assert.equal(doc.querySelector('[data-field="access-pin"]').value, '654321');
+  assert.equal(doc.querySelector('[data-field="access-url"]').value, 'https://jofun.net/tower/xue');
+  assert.ok(doc.querySelector('.cn-qr-svg'), 'Permanent QR SVG for custom URL should be rendered locally');
+  const slugField = doc.querySelector('[data-field="custom-slug"]');
+  slugField.value = 'my-tower';
+  slugField.dispatchEvent({type: 'input', target: slugField});
+  doc.querySelector('[data-action="save-remote-settings"]').click();
   await new Promise((r) => setTimeout(r, 10));
-  assert.ok(doc.querySelector('.cn-qr-svg'), 'QR SVG should be rendered locally');
-  doc.querySelector('[data-pairing-action="confirm"]').click();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.ok(net.calls.some((c) => c.method === 'POST' && c.path === '/api/remote/pairing/requests/a1b2c3d4e5f60708/confirm'));
+  assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/remote/settings' && c.body.custom_slug === 'my-tower' && c.body.access_pin === '654321'));
   // Reset identity double-confirmation
   doc.querySelector('[data-action="ask-reset-identity"]').click();
   doc.querySelector('[data-action="confirm-reset-identity"]').click();
@@ -555,7 +558,7 @@ test('Health panel highlights unverified versions, log failures, spool count, an
   await health.open({probe: true, refresh: true});
   assert.equal(summarySeen.overall_status, 'warn');
   assert.equal(summarySeen.spool_pending, 3);
-  assert.match(doc.body.textContent, /未验证的版本，可能不稳定/);
+  assert.match(doc.body.textContent, /未启用（按需安装）/);
   assert.match(doc.body.textContent, /待重放事件 3 条/);
   assert.match(doc.body.textContent, /lsof 端口检查超时/);
 
@@ -701,15 +704,17 @@ test('Onboarding Step 3 splits App/CLI endpoints, auto-installs on advance, requ
     },
   });
 
+  let savedPrefs = {onboarding_completed: false, onboarding_dismissed: false, auto_open_at_login: true, enabled_endpoints: null};
   const net = makeFakeNet({
-    'GET /api/admin/app-prefs': () => ({app_prefs: {onboarding_completed: false, onboarding_dismissed: false, auto_open_at_login: true}}),
+    'GET /api/admin/app-prefs': () => ({app_prefs: savedPrefs}),
+    'PUT /api/admin/app-prefs': ({body}) => { savedPrefs = {...savedPrefs, ...body}; return {ok: true, prefs: savedPrefs, ...savedPrefs}; },
     'GET /api/permissions': () => samplePermissions({configured: false}),
     'PUT /api/permissions': ({body}) => ({ok: true, ...samplePermissions({configured: true}), ...body}),
     'GET /api/admin/health': () => detailedHealth(),
     'POST /api/admin/hosts/codex/install': () => { configuredHosts.add('codex'); return {ok: true, host: 'codex'}; },
     'POST /api/admin/hosts/antigravity/install': () => { configuredHosts.add('antigravity'); return {ok: true, host: 'antigravity'}; },
     'POST /api/admin/hosts/trae/install': ({body}) => {
-      assert.equal(body.workspace, '/tmp/trae-proj');
+      assert.deepEqual(body, {});
       configuredHosts.add('trae');
       return {ok: true, host: 'trae'};
     },
@@ -718,7 +723,7 @@ test('Onboarding Step 3 splits App/CLI endpoints, auto-installs on advance, requ
   const ob = createOnboarding({net, isRelay: false, document: doc});
   await ob.open({startStep: 3});
 
-  // 1. Sub-endpoint preselection matches local detection; TRAE without workspace is NOT prechecked
+  // 1. Sub-endpoint preselection matches local detection; installed TRAE is prechecked for one-click global install (no path input!)
   assert.equal(doc.querySelector('[data-onboard-host-check="codex"]').checked, true);
   assert.equal(doc.querySelector('[data-onboard-endpoint-check="codex_app"]').checked, true);
   assert.equal(doc.querySelector('[data-onboard-endpoint-check="codex_cli"]').checked, true);
@@ -726,9 +731,10 @@ test('Onboarding Step 3 splits App/CLI endpoints, auto-installs on advance, requ
   assert.equal(doc.querySelector('[data-onboard-endpoint-check="claude_cli"]').checked, true);
   assert.equal(doc.querySelector('[data-onboard-endpoint-check="antigravity_app"]').checked, true);
   assert.equal(doc.querySelector('[data-onboard-endpoint-check="antigravity_cli"]').checked, false);
-  assert.equal(doc.querySelector('[data-onboard-host-check="trae"]').checked, false);
+  assert.equal(doc.querySelector('[data-onboard-host-check="trae"]').checked, true);
+  assert.equal(doc.querySelector('[data-field="onboard-trae-workspace"]'), null);
 
-  // 2. Uncheck Claude completely and uncheck Codex CLI; check TRAE without workspace warns cleanly
+  // 2. Uncheck Claude completely and uncheck Codex CLI; click primary button -> installs Codex, Antigravity, TRAE in one click and auto-advances to Step 4
   const claudeChk = doc.querySelector('[data-onboard-host-check="claude"]');
   claudeChk.checked = false;
   claudeChk.dispatchEvent({type: 'change', target: claudeChk});
@@ -739,18 +745,6 @@ test('Onboarding Step 3 splits App/CLI endpoints, auto-installs on advance, requ
   codexCliChk.dispatchEvent({type: 'change', target: codexCliChk});
   assert.equal(doc.querySelector('[data-onboard-host-check="codex"]').checked, true);
 
-  const traeChk = doc.querySelector('[data-onboard-host-check="trae"]');
-  traeChk.checked = true;
-  traeChk.dispatchEvent({type: 'change', target: traeChk});
-  doc.querySelector('[data-onboard-action="install-selected"]').click();
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(ob.currentStep(), 3);
-  assert.match(doc.body.textContent, /请先在 TRAE 卡片中填写项目工作区目录路径/);
-
-  // 3. Fill TRAE workspace and click primary button -> installs Codex, Antigravity, TRAE (NOT Claude) and auto-advances to Step 4
-  const traeInput = doc.querySelector('[data-field="onboard-trae-workspace"]');
-  traeInput.value = '/tmp/trae-proj';
-  traeInput.dispatchEvent({type: 'input', target: traeInput});
   doc.querySelector('[data-onboard-action="install-selected"]').click();
   await new Promise((r) => setTimeout(r, 30));
 
@@ -759,6 +753,7 @@ test('Onboarding Step 3 splits App/CLI endpoints, auto-installs on advance, requ
   assert.ok(net.calls.some((c) => c.path === '/api/admin/hosts/antigravity/install'));
   assert.ok(net.calls.some((c) => c.path === '/api/admin/hosts/trae/install'));
   assert.equal(net.calls.some((c) => c.path === '/api/admin/hosts/claude/install'), false);
+  assert.deepEqual(savedPrefs.enabled_endpoints, ['codex_app', 'antigravity_app', 'trae']);
 
   // 4. Step 4 shows ONLY codex_app, antigravity_app, and trae — NO claude_app, NO claude_cli, NO codex_cli
   assert.ok(doc.querySelector('[data-onboard-endpoint-tier="codex_app"]'));

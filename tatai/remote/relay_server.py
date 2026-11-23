@@ -1,0 +1,753 @@
+"""Production Tower Relay Server implementing Relay Protocol v1 (section 9).
+
+Zero-plaintext forwarding daemon: inspects only outer binary envelopes, verifies self-certifying
+agent challenge signatures bound to ``relay_hosts``, routes opaque encrypted frames between one
+agent link and up to ``max_clients`` browser/device links, and enforces timeouts, backpressure,
+and replacement cooldowns.
+"""
+
+import argparse
+import asyncio
+from collections import defaultdict, deque
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+from urllib.parse import urlsplit
+
+from . import envelope
+from .constants import (
+    DEFAULT_MAX_CLIENTS,
+    EnvelopeType,
+    ErrorCode,
+    MAX_ENVELOPE_SIZE,
+    MAX_INNER_MESSAGE_SIZE,
+    PING_SIZE,
+)
+from .errors import RelayProtocolError
+
+LOG = logging.getLogger('tower.relay')
+
+AGENT_AUTH_TIMEOUT = 10.0
+CLIENT_OPEN_TIMEOUT = 5.0
+CLIENT_READY_TIMEOUT = 30.0
+IDLE_PING_SECONDS = 30.0
+IDLE_TIMEOUT_SECONDS = 90.0
+FLUSH_CLOSE_TIMEOUT = 2.0
+
+MAX_AGENT_DIALS_PER_IP_MIN = 10
+MAX_CLIENT_OPENS_PER_IP_MIN = 30
+MAX_UNREADY_PER_AGENT = 4
+MAX_UNREADY_PER_IP = 8
+MAX_REPLACEMENTS_PER_MIN = 6
+REPLACEMENT_COOLDOWN_SECONDS = 60.0
+CLIENT_SEND_QUEUE_MAX = 256
+
+
+def _load_websockets():
+    from websockets.asyncio.server import serve
+    from websockets.datastructures import Headers
+    from websockets.exceptions import ConnectionClosed
+    from websockets.http11 import Response
+    return serve, Headers, ConnectionClosed, Response
+
+
+class _SlidingCounter:
+    """Bounded per-key sliding-window event counter."""
+
+    def __init__(self, window_seconds=60.0):
+        self.window = float(window_seconds)
+        self._events = defaultdict(deque)
+
+    def allow(self, key, limit, now=None):
+        now = time.monotonic() if now is None else now
+        cutoff = now - self.window
+        q = self._events[key]
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            return False
+        q.append(now)
+        if len(self._events) > 4096:
+            stale = [k for k, dq in self._events.items() if not dq or dq[-1] <= cutoff]
+            for k in stale:
+                self._events.pop(k, None)
+        return True
+
+
+class _ClientConn:
+    def __init__(self, conn_id, ws, ip, release_ip_unready):
+        self.conn_id = conn_id
+        self.ws = ws
+        self.ip = ip
+        self.ready = False
+        self._unready_released = False
+        self._release_ip_unready = release_ip_unready
+        self.last_recv = time.monotonic()
+        self.last_ping = 0.0
+        self.queue = asyncio.Queue(maxsize=CLIENT_SEND_QUEUE_MAX)
+        self.closed = False
+        self.flushing = False
+        self.unready_task = None
+        self.writer_task = None
+
+    def mark_ready_or_closed(self):
+        if not self._unready_released:
+            self._unready_released = True
+            self._release_ip_unready(self.ip)
+        self.ready = True
+        if self.unready_task is not None:
+            self.unready_task.cancel()
+            self.unready_task = None
+
+
+class _AgentSlot:
+    def __init__(self, agent_id, ws):
+        self.agent_id = agent_id
+        self.ws = ws
+        self.slug = None
+        self.conns = {}
+        self.next_conn = 1
+        self.last_recv = time.monotonic()
+        self.last_ping = 0.0
+        self.send_lock = asyncio.Lock()
+
+    def unready_count(self):
+        return sum(1 for c in self.conns.values() if not c.ready)
+
+    async def send(self, frame):
+        async with self.send_lock:
+            await self.ws.send(frame)
+
+
+SLUG_STALE_SECONDS = 90 * 86400.0
+
+
+class RelayServer:
+    """Asyncio Relay Protocol v1 server."""
+
+    def __init__(
+        self,
+        *,
+        listen_host='127.0.0.1',
+        listen_port=50560,
+        relay_hosts=('jofun.net',),
+        max_clients=DEFAULT_MAX_CLIENTS,
+        max_devices=10,
+        daily_quota_mib=0,
+        state_file='',
+    ):
+        if not relay_hosts:
+            raise ValueError('at least one relay_host is required')
+        self.listen_host = listen_host
+        self.listen_port = int(listen_port)
+        self.relay_hosts = tuple(envelope.normalize_relay_host(h) for h in relay_hosts)
+        self.max_clients = int(max_clients)
+        self.max_devices = int(max_devices)
+        self.daily_quota_mib = int(daily_quota_mib)
+        self.state_file = Path(state_file) if state_file else None
+
+        self.agents = {}
+        self._slug_owners = {}
+        self._load_state()
+        self._agent_ip_rate = _SlidingCounter(60.0)
+        self._client_ip_rate = _SlidingCounter(60.0)
+        self._ip_unready = defaultdict(int)
+        self._replace_times = defaultdict(deque)
+        self._replace_cooldown_until = {}
+        self._ws_server = None
+        self._stopping = False
+        self._serve, self._Headers, self._ConnectionClosed, self._Response = _load_websockets()
+
+    @property
+    def bound_port(self):
+        if self._ws_server and self._ws_server.sockets:
+            return self._ws_server.sockets[0].getsockname()[1]
+        return self.listen_port
+
+    async def start(self):
+        self._stopping = False
+        self._ws_server = await self._serve(
+            self._ws_handler,
+            self.listen_host,
+            self.listen_port,
+            process_request=self._http_request,
+            compression=None,
+            max_size=MAX_ENVELOPE_SIZE * 2,
+            ping_interval=None,
+        )
+        LOG.info(
+            'Tower relay listening on %s:%d for hosts=%s',
+            self.listen_host,
+            self.bound_port,
+            ','.join(self.relay_hosts),
+        )
+        return self
+
+    async def stop(self):
+        if self._stopping:
+            return
+        self._stopping = True
+        if self._ws_server is not None:
+            self._ws_server.close()
+        slots = list(self.agents.values())
+        self.agents.clear()
+        tasks = []
+        for slot in slots:
+            for conn in list(slot.conns.values()):
+                conn.mark_ready_or_closed()
+                tasks.append(self._send_error_and_close(conn.ws, ErrorCode.SHUTDOWN))
+            slot.conns.clear()
+            tasks.append(self._send_error_and_close(slot.ws, ErrorCode.SHUTDOWN))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._ws_server is not None:
+            await self._ws_server.wait_closed()
+
+    def _load_state(self):
+        if not self.state_file or not self.state_file.is_file():
+            return
+        try:
+            doc = json.loads(self.state_file.read_text(encoding='utf-8'))
+            slugs = doc.get('slugs', {}) if isinstance(doc, dict) else {}
+            for raw_slug, item in slugs.items():
+                slug = envelope.normalize_slug(raw_slug)
+                aid = bytes.fromhex(item['agent_id'])
+                if len(aid) == 32:
+                    self._slug_owners[slug] = {
+                        'agent_id': aid,
+                        'updated_at': float(item.get('updated_at') or 0.0),
+                    }
+        except Exception:
+            LOG.warning('failed to read slug state file; starting fresh')
+
+    def _save_state(self):
+        if not self.state_file:
+            return
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix('.tmp')
+            payload = {
+                'slugs': {
+                    slug: {
+                        'agent_id': info['agent_id'].hex(),
+                        'updated_at': info['updated_at'],
+                    }
+                    for slug, info in self._slug_owners.items()
+                }
+            }
+            tmp.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+            os.replace(tmp, self.state_file)
+        except Exception:
+            LOG.warning('failed to persist slug state file')
+
+    def _register_agent_slug(self, slot, slug):
+        now_wall = time.time()
+        existing = self._slug_owners.get(slug)
+        if existing is not None and existing['agent_id'] != slot.agent_id:
+            owner_online = existing['agent_id'] in self.agents
+            fresh = (now_wall - existing['updated_at']) < SLUG_STALE_SECONDS
+            if owner_online or fresh:
+                return ErrorCode.SLUG_TAKEN
+        changed = False
+        for old_slug, info in list(self._slug_owners.items()):
+            if info['agent_id'] == slot.agent_id and old_slug != slug:
+                self._slug_owners.pop(old_slug, None)
+                changed = True
+        if existing is None or existing['agent_id'] != slot.agent_id:
+            changed = True
+        self._slug_owners[slug] = {'agent_id': slot.agent_id, 'updated_at': now_wall}
+        slot.slug = slug
+        if changed:
+            self._save_state()
+        return ErrorCode.OK
+
+    def _http_request(self, connection, request):
+        path = urlsplit(request.path).path
+        if path in ('/healthz', '/tower/healthz'):
+            payload = json.dumps({
+                'ok': True,
+                'agents_online': len(self.agents),
+            }).encode('utf-8')
+            headers = self._Headers([
+                ('Content-Type', 'application/json; charset=utf-8'),
+                ('Cache-Control', 'no-store'),
+            ])
+            return self._Response(200, 'OK', headers, payload)
+        if path in ('/v1/agent', '/v1/client', '/tower/v1/agent', '/tower/v1/client'):
+            return None
+        headers = self._Headers([
+            ('Content-Type', 'text/plain; charset=utf-8'),
+            ('Cache-Control', 'no-store'),
+        ])
+        return self._Response(404, 'Not Found', headers, b'not found\n')
+
+    def _peer_ip(self, ws):
+        addr = getattr(ws, 'remote_address', None)
+        ip = addr[0] if isinstance(addr, tuple) and addr else 'unknown'
+        if ip in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
+            forwarded = ws.request.headers.get('X-Real-IP', '').strip()
+            if forwarded:
+                return forwarded
+        return ip
+
+    def _inc_ip_unready(self, ip):
+        self._ip_unready[ip] += 1
+
+    def _dec_ip_unready(self, ip):
+        cur = self._ip_unready.get(ip, 0)
+        if cur <= 1:
+            self._ip_unready.pop(ip, None)
+        else:
+            self._ip_unready[ip] = cur - 1
+
+    async def _send_error_and_close(self, ws, code):
+        try:
+            await ws.send(envelope.encode_error(code))
+        except Exception:
+            pass
+        try:
+            await ws.close(4000 + int(code))
+        except Exception:
+            pass
+
+    def _verify_agent_auth(self, nonce, agent_public, signature):
+        for host in self.relay_hosts:
+            try:
+                return envelope.verify_relay_auth(host, nonce, agent_public, signature)
+            except RelayProtocolError:
+                continue
+        raise RelayProtocolError(ErrorCode.AGENT_AUTH_FAILED, 'relay challenge signature invalid')
+
+    def _check_replacement_allowed(self, agent_id, now):
+        until = self._replace_cooldown_until.get(agent_id, 0.0)
+        if now < until:
+            return False
+        dq = self._replace_times[agent_id]
+        cutoff = now - 60.0
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= MAX_REPLACEMENTS_PER_MIN:
+            self._replace_cooldown_until[agent_id] = now + REPLACEMENT_COOLDOWN_SECONDS
+            return False
+        dq.append(now)
+        return True
+
+    async def _ws_handler(self, ws):
+        path = urlsplit(ws.request.path).path
+        if path in ('/v1/agent', '/tower/v1/agent'):
+            await self._handle_agent(ws)
+        elif path in ('/v1/client', '/tower/v1/client'):
+            await self._handle_client(ws)
+        else:
+            await self._send_error_and_close(ws, ErrorCode.PROTOCOL_ERROR)
+
+    async def _recv_binary_envelope(self, ws, timeout=None):
+        try:
+            if timeout is not None:
+                raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+            else:
+                raw = await ws.recv()
+        except asyncio.TimeoutError:
+            raise RelayProtocolError(ErrorCode.TIMEOUT, 'timed out') from None
+        if isinstance(raw, str):
+            raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'text frame not allowed')
+        return envelope.parse_envelope(raw)
+
+    async def _handle_agent(self, ws):
+        ip = self._peer_ip(ws)
+        if not self._agent_ip_rate.allow(ip, MAX_AGENT_DIALS_PER_IP_MIN):
+            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            return
+
+        nonce = os.urandom(32)
+        try:
+            await ws.send(envelope.encode_challenge(nonce))
+            msg = await self._recv_binary_envelope(ws, timeout=AGENT_AUTH_TIMEOUT)
+            if msg.type != EnvelopeType.AGENT_AUTH:
+                raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'expected AGENT_AUTH')
+            agent_id = self._verify_agent_auth(nonce, msg.agent_public, msg.signature)
+        except self._ConnectionClosed:
+            return
+        except RelayProtocolError as exc:
+            await self._send_error_and_close(ws, exc.code)
+            return
+
+        now = time.monotonic()
+        old = self.agents.get(agent_id)
+        if old is not None:
+            if not self._check_replacement_allowed(agent_id, now):
+                await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+                return
+        elif now < self._replace_cooldown_until.get(agent_id, 0.0):
+            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            return
+
+        slot = _AgentSlot(agent_id, ws)
+        self.agents[agent_id] = slot
+        short_id = agent_id.hex()[:8]
+
+        if old is not None:
+            LOG.info('agent %s replaced previous connection', short_id)
+            asyncio.create_task(self._drop_replaced_slot(old))
+        else:
+            LOG.info('agent %s online', short_id)
+
+        try:
+            await slot.send(
+                envelope.encode_agent_ready(
+                    agent_id,
+                    self.max_clients,
+                    self.max_devices,
+                    MAX_ENVELOPE_SIZE,
+                    self.daily_quota_mib,
+                )
+            )
+        except self._ConnectionClosed:
+            if self.agents.get(agent_id) is slot:
+                self.agents.pop(agent_id, None)
+            return
+
+        watchdog = asyncio.create_task(self._agent_watchdog(slot))
+        try:
+            while True:
+                msg = await self._recv_binary_envelope(ws)
+                slot.last_recv = time.monotonic()
+                if msg.type == EnvelopeType.PING:
+                    await slot.send(envelope.encode_ping(EnvelopeType.PONG, msg.payload))
+                elif msg.type == EnvelopeType.PONG:
+                    continue
+                elif msg.type == EnvelopeType.AGENT_SLUG:
+                    ack_code = self._register_agent_slug(slot, msg.slug)
+                    await slot.send(envelope.encode_agent_slug_ack(ack_code, msg.slug))
+                elif msg.type == EnvelopeType.CONN_READY:
+                    conn = slot.conns.get(msg.conn_id)
+                    if conn is not None:
+                        conn.mark_ready_or_closed()
+                elif msg.type == EnvelopeType.DATA:
+                    conn = slot.conns.get(msg.conn_id)
+                    if conn is None or conn.closed:
+                        continue
+                    if len(msg.payload) > MAX_INNER_MESSAGE_SIZE:
+                        await self._fail_client_from_relay(slot, conn, ErrorCode.MESSAGE_TOO_LARGE)
+                        continue
+                    try:
+                        conn.queue.put_nowait(('DATA', envelope.encode_client_data(msg.payload)))
+                    except asyncio.QueueFull:
+                        await self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR)
+                elif msg.type == EnvelopeType.CONN_CLOSE:
+                    conn = slot.conns.pop(msg.conn_id, None)
+                    if conn is not None and not conn.closed:
+                        conn.closed = True
+                        conn.flushing = True
+                        conn.mark_ready_or_closed()
+                        asyncio.create_task(self._flush_and_close_client(conn, 4000 + int(msg.code)))
+                else:
+                    raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected agent envelope')
+        except self._ConnectionClosed:
+            pass
+        except RelayProtocolError as exc:
+            await self._send_error_and_close(ws, exc.code)
+        finally:
+            watchdog.cancel()
+            if self.agents.get(agent_id) is slot:
+                self.agents.pop(agent_id, None)
+                LOG.info('agent %s offline', short_id)
+                for conn in list(slot.conns.values()):
+                    conn.closed = True
+                    conn.mark_ready_or_closed()
+                    asyncio.create_task(self._send_error_and_close(conn.ws, ErrorCode.AGENT_OFFLINE))
+                slot.conns.clear()
+
+    async def _drop_replaced_slot(self, old):
+        conns = list(old.conns.values())
+        old.conns.clear()
+        tasks = [self._send_error_and_close(old.ws, ErrorCode.REPLACED)]
+        for conn in conns:
+            conn.closed = True
+            conn.mark_ready_or_closed()
+            tasks.append(self._send_error_and_close(conn.ws, ErrorCode.REPLACED))
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _flush_and_close_client(self, conn, ws_close_code):
+        try:
+            await asyncio.wait_for(conn.queue.put(('CLOSE', ws_close_code)), timeout=FLUSH_CLOSE_TIMEOUT)
+            if conn.writer_task is not None:
+                await asyncio.wait_for(conn.writer_task, timeout=FLUSH_CLOSE_TIMEOUT)
+        except Exception:
+            if conn.writer_task is not None:
+                conn.writer_task.cancel()
+            try:
+                await conn.ws.close(ws_close_code)
+            except Exception:
+                pass
+
+    async def _fail_client_from_relay(self, slot, conn, error_code):
+        if slot.conns.pop(conn.conn_id, None) is not conn and conn.closed:
+            return
+        conn.closed = True
+        conn.mark_ready_or_closed()
+        asyncio.create_task(self._send_error_and_close(conn.ws, error_code))
+        try:
+            await slot.send(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn.conn_id, error_code))
+        except Exception:
+            pass
+
+    async def _agent_watchdog(self, slot):
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                now = time.monotonic()
+                idle = now - slot.last_recv
+                if idle >= IDLE_TIMEOUT_SECONDS:
+                    await self._send_error_and_close(slot.ws, ErrorCode.TIMEOUT)
+                    return
+                if idle >= IDLE_PING_SECONDS and (now - slot.last_ping) >= IDLE_PING_SECONDS:
+                    slot.last_ping = now
+                    try:
+                        await slot.send(envelope.encode_ping(EnvelopeType.PING, os.urandom(PING_SIZE)))
+                    except Exception:
+                        return
+        except asyncio.CancelledError:
+            return
+
+    async def _handle_client(self, ws):
+        ip = self._peer_ip(ws)
+        if not self._client_ip_rate.allow(ip, MAX_CLIENT_OPENS_PER_IP_MIN):
+            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            return
+
+        try:
+            opened = await self._recv_binary_envelope(ws, timeout=CLIENT_OPEN_TIMEOUT)
+            if opened.type not in (EnvelopeType.CLIENT_OPEN, EnvelopeType.CLIENT_OPEN_SLUG):
+                raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'expected CLIENT_OPEN')
+        except self._ConnectionClosed:
+            return
+        except RelayProtocolError as exc:
+            await self._send_error_and_close(ws, exc.code)
+            return
+
+        if opened.type == EnvelopeType.CLIENT_OPEN_SLUG:
+            entry = self._slug_owners.get(opened.slug)
+            if entry is None:
+                await self._send_error_and_close(ws, ErrorCode.SLUG_NOT_FOUND)
+                return
+            target_agent_id = entry['agent_id']
+            opened_by_slug = True
+        else:
+            target_agent_id = opened.agent_id
+            opened_by_slug = False
+
+        slot = self.agents.get(target_agent_id)
+        if slot is None:
+            await self._send_error_and_close(ws, ErrorCode.AGENT_OFFLINE)
+            return
+        if self._ip_unready.get(ip, 0) >= MAX_UNREADY_PER_IP:
+            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            return
+        if len(slot.conns) >= self.max_clients or slot.unready_count() >= MAX_UNREADY_PER_AGENT:
+            await self._send_error_and_close(ws, ErrorCode.TOO_MANY_CLIENTS)
+            return
+        if slot.next_conn > 0xFFFFFFFF:
+            await self._send_error_and_close(ws, ErrorCode.TOO_MANY_CLIENTS)
+            return
+
+        conn_id = slot.next_conn
+        slot.next_conn += 1
+        self._inc_ip_unready(ip)
+        conn = _ClientConn(conn_id, ws, ip, self._dec_ip_unready)
+        slot.conns[conn_id] = conn
+
+        try:
+            await slot.send(envelope.encode_conn(EnvelopeType.CONN_OPEN, conn_id))
+            if opened_by_slug:
+                await ws.send(envelope.encode_client_slug_opened(slot.agent_id))
+            else:
+                await ws.send(envelope.encode_client_opened())
+        except Exception:
+            slot.conns.pop(conn_id, None)
+            conn.closed = True
+            conn.mark_ready_or_closed()
+            return
+
+        conn.writer_task = asyncio.create_task(self._client_writer(conn))
+        conn.unready_task = asyncio.create_task(self._client_unready_timer(slot, conn))
+        watchdog = asyncio.create_task(self._client_watchdog(slot, conn))
+
+        try:
+            while True:
+                msg = await self._recv_binary_envelope(ws)
+                conn.last_recv = time.monotonic()
+                if msg.type == EnvelopeType.PING:
+                    try:
+                        conn.queue.put_nowait(('DATA', envelope.encode_ping(EnvelopeType.PONG, msg.payload)))
+                    except asyncio.QueueFull:
+                        await self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR)
+                        return
+                elif msg.type == EnvelopeType.PONG:
+                    continue
+                elif msg.type == EnvelopeType.CLIENT_DATA:
+                    if len(msg.payload) > MAX_INNER_MESSAGE_SIZE:
+                        await self._fail_client_from_relay(slot, conn, ErrorCode.MESSAGE_TOO_LARGE)
+                        return
+                    if slot.conns.get(conn_id) is conn and not conn.closed:
+                        try:
+                            await slot.send(envelope.encode_data(conn_id, msg.payload))
+                        except self._ConnectionClosed:
+                            return
+                else:
+                    raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected client envelope')
+        except self._ConnectionClosed:
+            pass
+        except RelayProtocolError as exc:
+            await self._fail_client_from_relay(slot, conn, exc.code)
+        finally:
+            watchdog.cancel()
+            was_active = slot.conns.pop(conn_id, None) is conn and not conn.closed
+            conn.closed = True
+            conn.mark_ready_or_closed()
+            if conn.writer_task is not None and not conn.flushing:
+                conn.writer_task.cancel()
+            if was_active and self.agents.get(slot.agent_id) is slot:
+                raw_code = ws.close_code or 1006
+                code = (
+                    ErrorCode.OK
+                    if raw_code == 1000
+                    else (raw_code - 4000 if 4000 <= raw_code <= 4999 else ErrorCode.SHUTDOWN)
+                )
+                try:
+                    await slot.send(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id, code))
+                except Exception:
+                    pass
+
+    async def _client_writer(self, conn):
+        try:
+            while True:
+                kind, payload = await conn.queue.get()
+                if kind == 'DATA':
+                    await conn.ws.send(payload)
+                elif kind == 'CLOSE':
+                    await conn.ws.close(payload)
+                    return
+        except (asyncio.CancelledError, Exception):
+            return
+
+    async def _client_unready_timer(self, slot, conn):
+        try:
+            await asyncio.sleep(CLIENT_READY_TIMEOUT)
+            if not conn.ready and not conn.closed and slot.conns.get(conn.conn_id) is conn:
+                await self._fail_client_from_relay(slot, conn, ErrorCode.TIMEOUT)
+        except asyncio.CancelledError:
+            return
+
+    async def _client_watchdog(self, slot, conn):
+        try:
+            while True:
+                await asyncio.sleep(5.0)
+                if conn.closed:
+                    return
+                now = time.monotonic()
+                idle = now - conn.last_recv
+                if idle >= IDLE_TIMEOUT_SECONDS:
+                    await self._fail_client_from_relay(slot, conn, ErrorCode.TIMEOUT)
+                    return
+                if idle >= IDLE_PING_SECONDS and (now - conn.last_ping) >= IDLE_PING_SECONDS:
+                    conn.last_ping = now
+                    try:
+                        conn.queue.put_nowait(('DATA', envelope.encode_ping(EnvelopeType.PING, os.urandom(PING_SIZE))))
+                    except asyncio.QueueFull:
+                        await self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR)
+                        return
+        except asyncio.CancelledError:
+            return
+
+
+def _parse_listen(spec):
+    if ':' not in spec:
+        raise ValueError(f'listen must be HOST:PORT, got {spec!r}')
+    host, port_s = spec.rsplit(':', 1)
+    host = host.strip('[]') or '127.0.0.1'
+    return host, int(port_s)
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(description='Tower E2EE Relay Server (v1)')
+    parser.add_argument(
+        '--listen',
+        default=os.environ.get('TOWER_RELAY_LISTEN') or os.environ.get('TATAI_RELAY_LISTEN') or '127.0.0.1:50560',
+        help='Loopback address:port to bind (default: 127.0.0.1:50560)',
+    )
+    parser.add_argument(
+        '--hosts',
+        default=os.environ.get('TOWER_RELAY_HOSTS') or os.environ.get('TATAI_RELAY_HOSTS') or 'jofun.net',
+        help='Comma-separated relay hostnames accepted in AGENT_AUTH signatures',
+    )
+    parser.add_argument(
+        '--max-clients',
+        type=int,
+        default=int(os.environ.get('TOWER_RELAY_MAX_CLIENTS') or DEFAULT_MAX_CLIENTS),
+    )
+    parser.add_argument(
+        '--max-devices',
+        type=int,
+        default=int(os.environ.get('TOWER_RELAY_MAX_DEVICES') or os.environ.get('TATAI_RELAY_MAX_DEVICES') or 10),
+    )
+    parser.add_argument(
+        '--state-file',
+        default=os.environ.get('TOWER_RELAY_STATE_FILE', ''),
+        help='Optional JSON path persisting slug -> agent_id ownership across restarts',
+    )
+    parser.add_argument('--ready-file', default='', help='Optional path written with JSON once listening')
+    parser.add_argument('--log-level', default=os.environ.get('TOWER_RELAY_LOG_LEVEL', 'INFO'))
+    return parser
+
+
+async def _async_main(args):
+    listen_host, listen_port = _parse_listen(args.listen)
+    hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
+    server = RelayServer(
+        listen_host=listen_host,
+        listen_port=listen_port,
+        relay_hosts=hosts,
+        max_clients=args.max_clients,
+        max_devices=args.max_devices,
+        state_file=args.state_file,
+    )
+    await server.start()
+    if args.ready_file:
+        Path(args.ready_file).write_text(
+            json.dumps({'host': listen_host, 'port': server.bound_port, 'relay_hosts': list(server.relay_hosts)}),
+            encoding='utf-8',
+        )
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    await stop_event.wait()
+    LOG.info('Shutting down Tower relay...')
+    await server.stop()
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format='%(asctime)s %(levelname)s %(name)s: %(message)s',
+    )
+    try:
+        asyncio.run(_async_main(args))
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

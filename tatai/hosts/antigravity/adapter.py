@@ -36,12 +36,12 @@ BUILTIN_ANTIGRAVITY_MODELS = (
 )
 
 ANTIGRAVITY_CLI_VERSION_RANGE = VersionRange(
-    min_version='1.5.0',
+    min_version='1.0.0',
     max_exclusive='2.0.0',
     verified_version='1.5.14',
 )
 ANTIGRAVITY_APP_VERSION_RANGE = VersionRange(
-    min_version='2.34.0',
+    min_version='2.0.0',
     max_exclusive='3.0.0',
     verified_version='2.34.0',
 )
@@ -77,11 +77,13 @@ class AntigravityAdapter(HostAdapter):
                 registration = raw
         except (OSError, ValueError):
             registration = None
+        from tatai.hosts.antigravity import app as _agy_app
         plugin_enabled = bool(registration and (registration.get('enabled') or registration.get('desired_enabled')))
         plugin_dir = gemini_home / 'config' / 'plugins' / identity.ANTIGRAVITY_PLUGIN
         plugin_present = plugin_dir.is_dir()
-        sidecar_configured = _antigravity_sidecar_configured(gemini_home=gemini_home)
-        sidecar_connected = antigravity_sidecar(board).is_connected() if board is not None else False
+        direct_ready = _agy_app.direct_bridge_available(gemini_home=gemini_home, home=resolved_home)
+        sidecar_configured = bool(direct_ready or _antigravity_sidecar_configured(gemini_home=gemini_home))
+        sidecar_connected = bool(direct_ready or (antigravity_sidecar(board).is_connected() if board is not None else False))
         transport_mode = get_antigravity_transport_mode(data_dir=data)
         last_report = latest_install_report(data / 'antigravity-install-reports')
         session_count = 0

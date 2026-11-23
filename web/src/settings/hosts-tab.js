@@ -226,34 +226,26 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     }
 
     const extraRows = [];
-    if (item.version_status === 'unverified') {
+    if (configured && item.version_status === 'unverified') {
       extraRows.push(noticeBox(
         doc,
-        item.status_message || '未验证的版本，可能不稳定（已验证范围之外仍可继续使用，建议关注健康状态）',
-        'warn',
+        item.status_message || '当前版本未经验证（已验证范围之外仍可继续使用）',
+        'info',
       ));
     }
     for (const issue of item.issues || []) {
       if (issue.code === 'unverified_version' || issue.code === 'hooks_not_installed') continue;
-      extraRows.push(noticeBox(doc, issue.message || issue.code, issue.severity === 'error' ? 'error' : 'warn'));
+      extraRows.push(noticeBox(
+        doc,
+        issue.message || issue.code,
+        issue.severity === 'error' ? 'error' : issue.severity === 'warn' ? 'warn' : 'info',
+      ));
     }
-    if (hostId === 'trae') {
-      extraRows.push(
-        el(
-          doc,
-          'div',
-          {className: 'cn-inline-field'},
-          el(doc, 'label', {className: 'cn-field-label', text: 'TRAE 桥接项目目录（可选）'}),
-          el(doc, 'input', {
-            type: 'text',
-            className: 'cn-input',
-            value: traeWorkspace,
-            placeholder: '留空使用已登记目录或安装全局扩展',
-            dataset: {field: 'trae-workspace'},
-            on: {input: (e) => { traeWorkspace = e.target.value; }},
-          }),
-        ),
-      );
+    if (hostId === 'trae' && item.installed) {
+      extraRows.push(el(doc, 'div', {
+        className: 'cn-field-hint',
+        text: '一键安装全局用户级观测钩子，自动覆盖本机所有 TRAE 项目。',
+      }));
     }
 
     return el(

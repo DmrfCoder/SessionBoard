@@ -703,7 +703,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
           className: 'cn-textarea cn-mono',
           rows: 2,
           value: form.projects_text,
-          placeholder: '例如：Tatai 或 /Users/you/Projects/my-app',
+          placeholder: '例如：Tower 或 /Users/you/Projects/my-app',
           disabled: busy,
           dataset: {field: 'feishu-projects'},
           on: {input: (e) => { form.projects_text = e.target.value; }},

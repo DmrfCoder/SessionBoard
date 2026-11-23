@@ -1062,9 +1062,12 @@ class ConfigTest(unittest.TestCase):
         endpoint = RelayEndpoint('wss://Relay.Example.cn')
         self.assertEqual((endpoint.agent_url, endpoint.relay_host, endpoint.pair_origin),
                          ('wss://relay.example.cn/v1/agent', 'relay.example.cn', 'https://relay.example.cn'))
+        subpath = RelayEndpoint('https://jofun.net/tower')
+        self.assertEqual((subpath.agent_url, subpath.relay_host, subpath.pair_origin),
+                         ('wss://jofun.net/tower/v1/agent', 'jofun.net', 'https://jofun.net/tower'))
         self.assertEqual(RelayEndpoint('wss://relay.example.cn:8443/v1/agent').relay_host, 'relay.example.cn:8443')
         for bad in ('http://relay.example.cn', 'ws://relay.example.cn', 'wss://u:p@relay.example.cn',
-                    'wss://relay.example.cn/other', 'wss://relay.example.cn?x=1', '', 'relay.example.cn'):
+                    'wss://relay.example.cn/../bad', 'wss://relay.example.cn?x=1', '', 'relay.example.cn'):
             with self.assertRaises(ValueError, msg=bad):
                 RelayEndpoint(bad)
         with self.assertRaises(ValueError):                     # ws:// needs the explicit test switch
@@ -1089,7 +1092,7 @@ class ConfigTest(unittest.TestCase):
         self.assertNotIn(TOKEN, repr(config))
         self.assertIn('<set>', repr(config))
         for change in ({'local_port': 0}, {'connector_token': 'short'}, {'confirmation_timeout': 0},
-                       {'confirmation_timeout': 3601}, {'relay_url': 'https://relay.example.cn'}, {'data_dir': ''},
+                       {'confirmation_timeout': 3601}, {'relay_url': 'http://relay.example.cn'}, {'data_dir': ''},
                        {'agent_name': ''}):
             bad = RelayConfig(**dict(dict(data_dir='/tmp/x', enabled=True, relay_url='wss://relay.example.cn',
                                           local_port=8000, connector_token=TOKEN), **change))

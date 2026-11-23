@@ -1,8 +1,8 @@
 // The relay-visible outer envelope and the agent's signed relay challenge (mirrors tatai/remote/envelope.py).
 
 import {
-  ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_ENVELOPE_SIZE, NONCE_SIZE, PING_SIZE, PUBLIC_KEY_SIZE,
-  RELAY_AUTH_LABEL, SIGNATURE_SIZE,
+  ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_ENVELOPE_SIZE, MAX_SLUG_BYTES, MIN_SLUG_BYTES,
+  NONCE_SIZE, PING_SIZE, PUBLIC_KEY_SIZE, RELAY_AUTH_LABEL, RESERVED_SLUGS, SIGNATURE_SIZE,
 } from './constants.js';
 import { Reader, asciiBytes, concat, toBytes, u8, u16, u32 } from './bytes.js';
 import { ecdsaVerify } from './crypto.js';
@@ -10,19 +10,57 @@ import { RelayProtocolError } from './errors.js';
 import { agentIdFor } from './schedule.js';
 
 const HOST = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?$/;
+const SLUG = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+const RESERVED_SET = new Set(RESERVED_SLUGS);
+const decoder = new TextDecoder('utf-8', { fatal: true });
 const head = (type) => Uint8Array.of(ENVELOPE_VERSION, type);
+
+export function normalizeSlug(slug) {
+  if (typeof slug !== 'string') throw new TypeError('invalid slug');
+  const cleaned = slug.trim().toLowerCase();
+  if (cleaned.length < MIN_SLUG_BYTES || cleaned.length > MAX_SLUG_BYTES || !SLUG.test(cleaned) || RESERVED_SET.has(cleaned)) {
+    throw new TypeError('invalid slug');
+  }
+  return cleaned;
+}
+
+function readSlug(reader) {
+  const len = reader.u8();
+  const raw = reader.take(len);
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] < 0x20 || raw[i] > 0x7e) throw new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'invalid slug');
+  }
+  try {
+    return normalizeSlug(decoder.decode(raw));
+  } catch {
+    throw new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'invalid slug');
+  }
+}
 
 export const encodeChallenge = (nonce) => concat(head(EnvelopeType.CHALLENGE), nonce);
 export const encodeAgentAuth = (agentPublic, signature) => concat(head(EnvelopeType.AGENT_AUTH), agentPublic, signature);
 export const encodeAgentReady = (agentId, maxClients, maxDevices, maxEnvelope, dailyQuotaMib) =>
   concat(head(EnvelopeType.AGENT_READY), agentId, u16(maxClients), u16(maxDevices), u32(maxEnvelope), u32(dailyQuotaMib));
+export function encodeAgentSlug(slug) {
+  const raw = asciiBytes(normalizeSlug(slug));
+  return concat(head(EnvelopeType.AGENT_SLUG), u8(raw.length), raw);
+}
+export function encodeAgentSlugAck(code, slug) {
+  const raw = asciiBytes(normalizeSlug(slug));
+  return concat(head(EnvelopeType.AGENT_SLUG_ACK), u16(code), u8(raw.length), raw);
+}
 export function encodeConn(type, connId, code = null) {
   const withCode = type === EnvelopeType.CONN_CLOSE || type === EnvelopeType.CONN_CLOSED;
   return concat(head(type), u32(connId), withCode ? u16(code) : new Uint8Array(0));
 }
 export const encodeData = (connId, payload) => concat(head(EnvelopeType.DATA), u32(connId), payload);
 export const encodeClientOpen = (agentId) => concat(head(EnvelopeType.CLIENT_OPEN), agentId);
+export function encodeClientOpenSlug(slug) {
+  const raw = asciiBytes(normalizeSlug(slug));
+  return concat(head(EnvelopeType.CLIENT_OPEN_SLUG), u8(raw.length), raw);
+}
 export const encodeClientOpened = () => head(EnvelopeType.CLIENT_OPENED);
+export const encodeClientSlugOpened = (agentId) => concat(head(EnvelopeType.CLIENT_SLUG_OPENED), agentId);
 export const encodeClientData = (payload) => concat(head(EnvelopeType.CLIENT_DATA), payload);
 export function encodePing(type, payload) {
   if (toBytes(payload).length !== PING_SIZE) throw new TypeError('ping payload size');
@@ -43,6 +81,8 @@ export function parseEnvelope(data) {
     case EnvelopeType.AGENT_READY:
       envelope = { type, agentId: reader.take(ID_SIZE), maxClients: reader.u16(), maxDevices: reader.u16(), maxEnvelope: reader.u32(), dailyQuotaMib: reader.u32() };
       break;
+    case EnvelopeType.AGENT_SLUG: envelope = { type, slug: readSlug(reader) }; break;
+    case EnvelopeType.AGENT_SLUG_ACK: envelope = { type, code: reader.u16(), slug: readSlug(reader) }; break;
     case EnvelopeType.CONN_OPEN:
     case EnvelopeType.CONN_READY: envelope = { type, connId: reader.u32() }; break;
     case EnvelopeType.CONN_CLOSE:
@@ -54,7 +94,9 @@ export function parseEnvelope(data) {
     case EnvelopeType.PONG: envelope = { type, payload: reader.take(PING_SIZE) }; break;
     case EnvelopeType.ERROR: envelope = { type, code: reader.u16() }; break;
     case EnvelopeType.CLIENT_OPEN: envelope = { type, agentId: reader.take(ID_SIZE) }; break;
+    case EnvelopeType.CLIENT_OPEN_SLUG: envelope = { type, slug: readSlug(reader) }; break;
     case EnvelopeType.CLIENT_OPENED: envelope = { type }; break;
+    case EnvelopeType.CLIENT_SLUG_OPENED: envelope = { type, agentId: reader.take(ID_SIZE) }; break;
     default: throw new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'unknown envelope type');
   }
   reader.end();

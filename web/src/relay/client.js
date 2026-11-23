@@ -4,14 +4,15 @@
 
 import { CLIENT_LINK_PING_SECONDS, EnvelopeType, ErrorCode, InnerType, SUPPORTED_VERSIONS } from './constants.js';
 import { b64urlDecode, b64urlEncode, concat, toBytes } from './bytes.js';
-import { generateIdentity, identityFromKeys, systemRandomness } from './crypto.js';
-import { encodeClientData, encodeClientOpen, encodePing, parseEnvelope } from './envelope.js';
+import { constantTimeEqual, generateIdentity, identityFromKeys, systemRandomness } from './crypto.js';
+import { encodeClientData, encodeClientOpen, encodeClientOpenSlug, encodePing, parseEnvelope } from './envelope.js';
 import { RelayProtocolError } from './errors.js';
 import { DeviceHandshake } from './handshake.js';
 import { parseAlert, peekType } from './messages.js';
 import { DevicePairing, parsePairingLink } from './pairing.js';
 import { deviceIdFor, formatVerificationCode } from './schedule.js';
 import { SecureSession } from './session.js';
+import { DevicePinUnlock } from './spake2.js';
 
 const encoder = new TextEncoder();
 
@@ -203,7 +204,11 @@ export class RelayClient {
     const envelope = parseEnvelope(bytes);
     switch (envelope.type) {
       case EnvelopeType.CLIENT_OPENED:
-        this.#opened?.resolve();
+        this.#opened?.resolve(null);
+        this.#opened = null;
+        return;
+      case EnvelopeType.CLIENT_SLUG_OPENED:
+        this.#opened?.resolve(envelope.agentId);
         this.#opened = null;
         return;
       case EnvelopeType.ERROR:
@@ -339,6 +344,48 @@ export class RelayClient {
     this.#send(encodeClientOpen(id));
     await opened;
     this.phase = 'open';
+  }
+
+  async openBySlug(slug) {
+    if (this.phase !== 'idle') throw new TypeError('link already opened');
+    this.phase = 'opening';
+    const opened = new Promise((resolve, reject) => { this.#opened = { resolve, reject }; });
+    this.#send(encodeClientOpenSlug(slug));
+    const agentId = await opened;
+    this.phase = 'open';
+    return agentId;
+  }
+
+  // Unlock and register this browser via custom URL slug + 6-digit PIN (SPAKE2); stores persistent device key.
+  async unlockWithPin(slug, pin, deviceName) {
+    let relayAgentId = null;
+    if (this.phase === 'idle') relayAgentId = await this.openBySlug(slug);
+    if (this.phase !== 'open') throw new TypeError('link not ready for PIN unlock');
+    this.phase = 'pairing';
+    return this.#guard(async () => {
+      const identity = await generateIdentity();
+      const flow = new DevicePinUnlock(slug, pin, identity, deviceName, this.#randomness);
+      this.#sendInner(await flow.start());
+      this.#sendInner(await flow.receiveReply(await this.#expect(InnerType.PIN_REPLY)));
+      const result = await flow.receiveDone(await this.#expect(InnerType.PIN_DONE));
+      if (result.status !== ErrorCode.OK) throw closedError(result.status, true);
+      if (relayAgentId && !constantTimeEqual(relayAgentId, result.agentId)) {
+        throw new RelayProtocolError(ErrorCode.HANDSHAKE_FAILED, 'relay agent id mismatch');
+      }
+      const record = {
+        agentId: b64urlEncode(result.agentId),
+        slug: result.slug,
+        agentPublic: result.agentPublic,
+        agentName: result.agentName,
+        deviceId: b64urlEncode(await deviceIdFor(identity.publicRaw)),
+        devicePublic: identity.publicRaw,
+        devicePrivateKey: identity.privateKey,
+        pairedAt: Date.now(),
+      };
+      await this.#store.put(record);
+      this.phase = 'open';
+      return record;
+    });
   }
 
   // Pair from the QR link; stores and returns the pairing record. The link may then go on to connect().

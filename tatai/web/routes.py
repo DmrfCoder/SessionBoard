@@ -45,7 +45,7 @@ from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.sessions import load_pinned_sessions
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
-from tatai.web.static import PAGE, VENDOR_SCRIPTS
+from tatai.web.static import APPLE_TOUCH_ICON_PNG, FAVICON_ICO, PAGE, VENDOR_SCRIPTS
 from tatai.web.summary import get_service_activity, get_summary
 
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -95,6 +95,14 @@ def get_page(self, path, match):
 
 def get_vendor_script(self, path, match):
     self.send_bytes(200, VENDOR_SCRIPTS[path], 'text/javascript; charset=utf-8')
+
+
+def get_favicon_ico(self, path, match):
+    self.send_bytes(200, FAVICON_ICO, 'image/x-icon', cache='public, max-age=86400')
+
+
+def get_apple_touch_icon(self, path, match):
+    self.send_bytes(200, APPLE_TOUCH_ICON_PNG, 'image/png', cache='public, max-age=86400')
 
 
 def get_health(self, path, match):
@@ -834,6 +842,8 @@ def route(handler, routes, path):
 
 GET_ROUTES = [
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
+    (lambda path: path == '/favicon.ico', get_favicon_ico),
+    (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
     (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
     (lambda path: path == '/health', get_health),
     (lambda path: path == '/internal/service/activity', get_service_activity),

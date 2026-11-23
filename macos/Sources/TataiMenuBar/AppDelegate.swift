@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quitConfirmed = false
     private var shuttingDown = false
     private var readyToTerminate = false
+    private var shouldAutoOpenOnFirstHealthyStart = false
 
     init(configuration: RuntimeConfiguration, options: RuntimeConfiguration.Options,
          environment: [String: String], home: URL) {
@@ -109,11 +110,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let installer = SubprocessBundleRuntimeInstaller(inheritedEnvironment: environment, home: home)
         var installedRuntime: InstalledRuntime?
         if configuration.mode == .bundled && !legacyInstallPresent() {
+            let hadExistingRuntime = FileManager.default.fileExists(
+                atPath: configuration.dataDirectory.appendingPathComponent("runtime-location.json").path
+            )
             let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
             do {
                 let installed = try installer.syncFromBundle(configuration: configuration, appVersion: appVersion)
                 installedRuntime = installed
                 activeConfiguration = configuration.withInstalledRuntime(installed)
+                if !hadExistingRuntime && !options.headless {
+                    shouldAutoOpenOnFirstHealthyStart = true
+                }
                 log("synced bundle runtime -> release \(installed.contentHash.prefix(12)), python \(installed.pythonHash.prefix(12)), upgraded=\(installed.upgraded)")
             } catch {
                 startupInstallError = String(describing: error)
@@ -172,7 +179,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         supervisor.onPhaseChange = { [weak self] phase in
             self?.log("phase \(phase)")
             if case .running = phase {
-                Task { @MainActor [weak self] in await self?.pollSummary() }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.pollSummary()
+                    if self.shouldAutoOpenOnFirstHealthyStart {
+                        self.shouldAutoOpenOnFirstHealthyStart = false
+                        let url = await BoardURLResolver.resolveOpenURL(
+                            http: self.http,
+                            fallbackURL: self.activeConfiguration.boardURL
+                        )
+                        NSWorkspace.shared.open(url)
+                    }
+                }
             } else {
                 self?.summary = nil
             }

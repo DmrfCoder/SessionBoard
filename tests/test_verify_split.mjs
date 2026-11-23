@@ -100,7 +100,7 @@ test('deleting, changing or reordering a style rule is reported', {skip}, () => 
 });
 
 test('markup, external scripts and comments are checked', {skip}, () => {
-  assertReported(replaceOnce(page, '<title>AI SessionBoard</title>', '<title>Tatai</title>'), 'page', /page line \d+ .*is new: "<title>Tatai<\/title>"/);
+  assertReported(replaceOnce(page, '<title>Tower</title>', '<title>OtherTitle</title>'), 'page', /page line \d+ .*is new: "<title>OtherTitle<\/title>"/);
   assertReported(replaceOnce(page, '<script src="/assets/vendor/purify.min.js"></script>', '<script src="/assets/vendor/purify.js"></script>'), 'page', /purify\.js/);
   assertReported(replaceOnce(page, '// Keep the deadline active until the JSON has arrived.', '// Keep the deadline.'), 'script', /comment "Keep the deadline active until the JSON has arrived\..*" is missing .*before: page \d+:\d+/);
   assertReported(replaceOnce(page, '/* ================= SHELL & SIDEBAR ================= */', ''), 'styles', /style comment .*SHELL & SIDEBAR.* is missing/);

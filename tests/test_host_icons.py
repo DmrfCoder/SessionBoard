@@ -63,8 +63,8 @@ class HostIconTests(unittest.TestCase):
         self.assertEqual(icons.HOST_ICON_APPS['/api/host-icons/claude.png'], (('Claude.app',), 'claude'))
         self.assertEqual(icons.HOST_ICON_APPS['/api/host-icons/codex.png'][0][0], 'ChatGPT.app')
         self.assertIn('Gemini.app', icons.HOST_ICON_APPS['/api/host-icons/antigravity.png'][0])
-        self.assertIn('<link rel="icon" type="image/png" href="api/host-icons/claude.png">', static.PAGE)
-        self.assertIn('<title>AI SessionBoard</title>', static.PAGE)
+        self.assertIn('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,', static.PAGE)
+        self.assertIn('<title>Tower</title>', static.PAGE)
 
     def test_gemini_app_uses_antigravity_logo_bundle_not_gemini_star(self):
         self.app('Gemini.app', icon='AppIcon')

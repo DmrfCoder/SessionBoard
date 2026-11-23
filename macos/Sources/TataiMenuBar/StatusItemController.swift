@@ -21,14 +21,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func render(_ content: MenuContent, appName: String) {
         if let button = item.button {
-            let image = NSImage(systemSymbolName: content.indicator.symbolName, accessibilityDescription: content.statusLine)
-                ?? NSImage(systemSymbolName: "circle", accessibilityDescription: content.statusLine)
-            image?.isTemplate = true
+            let image = PlaceholderIcon.menuBarImage(for: content.indicator, accessibilityDescription: content.statusLine)
             button.image = image
             button.imagePosition = .imageLeading
             button.title = content.indicator.badge.map { " " + $0 } ?? ""
             button.toolTip = appName + " · " + content.statusLine
-            button.appearsDisabled = content.indicator == .paused
+            button.appearsDisabled = content.indicator == .paused || content.indicator == .starting
         }
         menu.removeAllItems()
         for entry in content.entries {

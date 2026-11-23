@@ -41,6 +41,8 @@ import {
 import {buildEditablePermissionsState} from '../settings/permissions-tab.js';
 import {createQrSvgElement} from '../settings/qr.js';
 
+export const DEFAULT_OFFICIAL_RELAY_URL = 'https://jofun.net/tower';
+
 export const ONBOARDING_STEPS = [
   {id: 1, title: '欢迎与隐私说明'},
   {id: 2, title: '自动探测本机宿主'},
@@ -74,13 +76,16 @@ export function createOnboarding({
   let health = null;
   let selectedHosts = new Set();
   let selectedEndpoints = new Set();
-  let traeWorkspace = '';
+  let savedEnabledEndpoints = null;
   let hostResults = {};
   let permsSnapshot = null;
   let permsDraft = null;
-  let remoteUrl = '';
+  let remoteUrl = DEFAULT_OFFICIAL_RELAY_URL;
+  let showCustomRelayInput = false;
+  let remoteSlug = '';
+  let remotePin = '';
+  let remoteAccessUrl = '';
   let remoteStatus = null;
-  let pairingUrl = '';
   let pairingRequests = [];
   let feishuDomain = 'feishu';
   let feishuAppId = '';
@@ -149,27 +154,34 @@ export function createOnboarding({
     return detected.length ? detected : eps;
   }
 
-  function hostHasRegisteredTraeWorkspace(hostInfo) {
-    return Boolean(
-      (Number(hostInfo?.hooks?.workspaces) || 0) > 0
-      || (Number(hostInfo?.hooks?.native_workspaces) || 0) > 0
-      || traeWorkspace.trim(),
-    );
-  }
-
   function initSelectionsFromHealth(healthData) {
     selectedHosts = new Set();
     selectedEndpoints = new Set();
+    const savedSet = Array.isArray(savedEnabledEndpoints) ? new Set(savedEnabledEndpoints) : null;
     for (const h of HOST_ORDER) {
       const info = healthData?.hosts?.[h];
       const configured = Boolean(info?.hooks?.configured);
-      const shouldSelect = !configured && Boolean(info?.installed) && (h !== 'trae' || hostHasRegisteredTraeWorkspace(info));
+      const shouldSelect = !configured && Boolean(info?.installed);
       if (shouldSelect) selectedHosts.add(h);
       if (configured || shouldSelect) {
-        for (const ep of defaultEndpointsForHost(h, info)) {
+        const hostEps = HOST_ENDPOINTS[h] || [];
+        const chosen = savedSet
+          ? hostEps.filter((ep) => savedSet.has(ep))
+          : defaultEndpointsForHost(h, info);
+        for (const ep of (chosen.length ? chosen : defaultEndpointsForHost(h, info))) {
           selectedEndpoints.add(ep);
         }
       }
+    }
+  }
+
+  async function persistSelectedEndpoints() {
+    try {
+      const list = ENDPOINT_ORDER.filter((ep) => selectedEndpoints.has(ep));
+      savedEnabledEndpoints = list;
+      await saveAppPrefs(net, {enabled_endpoints: list});
+    } catch {
+      // non-fatal
     }
   }
 
@@ -185,7 +197,16 @@ export function createOnboarding({
         busy = true;
         render();
         try {
-          const res = await fetchAdminHealth(net, {probe: true, refresh: true});
+          const [res, prefRes] = await Promise.all([
+            fetchAdminHealth(net, {probe: true, refresh: true}),
+            fetchAppPrefs(net).catch(() => ({ok: false})),
+          ]);
+          if (prefRes?.ok) {
+            const prefs = prefRes.data?.app_prefs || prefRes.data || {};
+            if (Array.isArray(prefs.enabled_endpoints)) {
+              savedEnabledEndpoints = prefs.enabled_endpoints;
+            }
+          }
           if (res.ok) {
             health = res.data;
             initSelectionsFromHealth(health);
@@ -219,7 +240,16 @@ export function createOnboarding({
           fetchRemoteStatus(net),
           fetchPairingRequests(net),
         ]);
-        if (cfgRes.ok && cfgRes.data?.relay_url) remoteUrl = cfgRes.data.relay_url;
+        if (cfgRes.ok) {
+          remoteUrl = cfgRes.data?.relay_url || DEFAULT_OFFICIAL_RELAY_URL;
+          remoteSlug = cfgRes.data?.custom_slug || remoteSlug;
+          remotePin = cfgRes.data?.access_pin || remotePin;
+          if (remoteUrl && remoteUrl !== DEFAULT_OFFICIAL_RELAY_URL) showCustomRelayInput = true;
+          if (cfgRes.data?.enabled && remoteSlug) {
+            const base = remoteUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '');
+            remoteAccessUrl = `${base}/${remoteSlug}`;
+          }
+        }
         if (stRes.ok) remoteStatus = stRes.data;
         if (reqRes.ok) pairingRequests = Array.isArray(reqRes.data?.requests) ? reqRes.data.requests : [];
       } catch {
@@ -262,15 +292,8 @@ export function createOnboarding({
     if (busy) return;
     const targets = HOST_ORDER.filter((h) => selectedHosts.has(h) && !health?.hosts?.[h]?.hooks?.configured);
     if (!targets.length) {
+      await persistSelectedEndpoints();
       await goToStep(4);
-      return;
-    }
-    if (targets.includes('trae') && !hostHasRegisteredTraeWorkspace(health?.hosts?.trae)) {
-      feedback = {
-        text: '已勾选 TRAE：请先在 TRAE 卡片中填写项目工作区目录路径，或取消勾选 TRAE。',
-        tone: 'warn',
-      };
-      render();
       return;
     }
     busy = true;
@@ -280,8 +303,7 @@ export function createOnboarding({
     try {
       let okCount = 0;
       for (const h of targets) {
-        const payload = h === 'trae' && traeWorkspace.trim() ? {workspace: traeWorkspace.trim()} : {};
-        const res = await installHostHooks(net, h, payload);
+        const res = await installHostHooks(net, h, {});
         if (res.ok) {
           okCount += 1;
           hostResults[h] = {ok: true, message: '安装成功'};
@@ -289,6 +311,7 @@ export function createOnboarding({
           hostResults[h] = {ok: false, message: errorMessage(res, '安装失败')};
         }
       }
+      await persistSelectedEndpoints();
       const hRes = await fetchAdminHealth(net, {probe: true, refresh: true});
       if (hRes.ok) health = hRes.data;
       if (okCount === targets.length) {
@@ -361,26 +384,38 @@ export function createOnboarding({
 
   async function setupRemoteQuickQr() {
     if (busy) return;
+    const cleanSlug = String(remoteSlug || '').trim().toLowerCase();
+    const cleanPin = String(remotePin || '').trim();
+    if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(cleanSlug)) {
+      feedback = {text: '请填写有效的专属链接后缀（2–32 位字母、数字、连字符或下划线）', tone: 'warn'};
+      render();
+      return;
+    }
+    if (!/^[0-9]{6}$/.test(cleanPin)) {
+      feedback = {text: '请填写 6 位纯数字访问密码', tone: 'warn'};
+      render();
+      return;
+    }
     busy = true;
     feedback = null;
     render();
     try {
-      const trimmed = remoteUrl.trim();
-      if (trimmed) {
-        const cfgRes = await saveRemoteSettings(net, {enabled: true, relay_url: trimmed});
-        if (!cfgRes.ok) {
-          feedback = {text: errorMessage(cfgRes, '启用远程中继失败'), tone: 'error'};
-          return;
-        }
-        remoteStatus = cfgRes.data.status || remoteStatus;
+      const targetUrl = (remoteUrl || '').trim() || DEFAULT_OFFICIAL_RELAY_URL;
+      remoteUrl = targetUrl;
+      const cfgRes = await saveRemoteSettings(net, {
+        enabled: true,
+        relay_url: targetUrl,
+        custom_slug: cleanSlug,
+        access_pin: cleanPin,
+      });
+      if (!cfgRes.ok) {
+        feedback = {text: errorMessage(cfgRes, '保存远程访问配置失败'), tone: 'error'};
+        return;
       }
-      const pairRes = await createRemotePairing(net);
-      if (pairRes.ok && pairRes.data?.pairing_url) {
-        pairingUrl = pairRes.data.pairing_url;
-        feedback = {text: '已生成手机配对二维码，扫码后点击下方「刷新配对请求」核对 6 位校验码', tone: 'ok'};
-      } else {
-        feedback = {text: errorMessage(pairRes, '中继尚未就绪，可先跳过此步稍后在「设置 → 远程访问与设备」完成配对'), tone: 'warn'};
-      }
+      remoteStatus = cfgRes.data.status || remoteStatus;
+      const base = targetUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '');
+      remoteAccessUrl = cfgRes.data?.status?.access_url || `${base}/${cleanSlug}`;
+      feedback = {text: `远程访问已启用！在任意设备打开 ${remoteAccessUrl} 首次输入 6 位密码即可访问`, tone: 'ok'};
     } finally {
       busy = false;
       render();
@@ -425,16 +460,18 @@ export function createOnboarding({
     feedback = null;
     render();
     try {
+      const enabledList = ENDPOINT_ORDER.filter((ep) => selectedEndpoints.has(ep));
       const res = await saveAppPrefs(net, {
         auto_open_at_login: Boolean(autoOpenAtLogin),
         onboarding_completed: true,
         onboarding_dismissed: false,
+        enabled_endpoints: enabledList,
       });
       if (!res.ok) {
         feedback = {text: errorMessage(res, '保存引导完成状态失败'), tone: 'error'};
         return;
       }
-      hooks.onNotify?.('首次配置已完成，欢迎使用塔台！', 'ok');
+      hooks.onNotify?.('首次配置已完成，欢迎使用 Tower！', 'ok');
       close();
       hooks.onComplete?.(res.data);
       if (openNewTaskAfter) hooks.onOpenNewTask?.();
@@ -449,7 +486,7 @@ export function createOnboarding({
       doc,
       'div',
       {className: 'cn-onboard-step', dataset: {step: '1'}},
-      el(doc, 'h3', {className: 'cn-section-title', text: '欢迎使用塔台（Tatai）'}),
+      el(doc, 'h3', {className: 'cn-section-title', text: '欢迎使用 Tower'}),
       el(doc, 'p', {
         className: 'cn-muted',
         text: '在一个本机看板内统一观测与续写 Codex、Claude、Antigravity 与 TRAE 四家 AI 编码助手的会话，并支持按端分级审批、端到端加密手机远程访问与飞书卡片通知。',
@@ -463,7 +500,7 @@ export function createOnboarding({
           doc,
           'ul',
           {className: 'cn-bullet-list'},
-          el(doc, 'li', {text: '读取范围透明：仅读取本机已安装宿主的会话目录（~/.codex、~/.claude、~/.gemini、TRAE 工作区记录），以及塔台自有数据目录 ~/.codex/session-board-ui。'}),
+          el(doc, 'li', {text: '读取范围透明：仅读取本机已安装宿主的会话目录（~/.codex、~/.claude、~/.gemini、TRAE 会话记录），以及 Tower 自有应用数据目录。'}),
           el(doc, 'li', {text: '零明文上传：默认纯本机运行，不上传任何代码、对话或提示词；即使启用远程中继，所有流量也经端到端加密，中继无法读取明文。'}),
           el(doc, 'li', {text: '关于 macOS 文件夹权限弹窗：当您选择在「文稿 / 桌面 / 下载」目录中浏览文件或新建会话时，macOS 会按系统隐私策略请求授权，这是正常现象，您也可以随时在系统设置中收回。'}),
         ),
@@ -594,25 +631,8 @@ export function createOnboarding({
           )
         : null;
 
-      const traeWorkspaceBox = h === 'trae' && !configured && checked
-        ? el(
-            doc,
-            'div',
-            {className: 'cn-endpoint-subrow'},
-            el(doc, 'input', {
-              type: 'text',
-              className: 'cn-input cn-mono cn-field-grow',
-              value: traeWorkspace,
-              placeholder: '填写要接入 TRAE 的项目工作区路径（如 /Users/.../my-repo）',
-              disabled: busy,
-              dataset: {field: 'onboard-trae-workspace'},
-              on: {input: (e) => { traeWorkspace = e.target.value; }},
-            }),
-          )
-        : null;
-
-      const traeHint = h === 'trae' && !configured && !checked && info.installed && !hostHasRegisteredTraeWorkspace(info)
-        ? el(doc, 'div', {className: 'cn-field-hint', text: 'TRAE 需指定工作区目录接入，若使用请勾选并填写项目路径。'})
+      const traeHint = h === 'trae' && info.installed
+        ? el(doc, 'div', {className: 'cn-field-hint', text: '一键配置全局用户级观测钩子，对所有 TRAE 项目生效（无需填写路径）。'})
         : null;
 
       rows.append(
@@ -661,7 +681,6 @@ export function createOnboarding({
               : null,
           ),
           subRow,
-          traeWorkspaceBox,
           traeHint,
           resNote ? el(doc, 'div', {className: resNote.ok ? 'cn-ok-text' : 'cn-error-text', text: resNote.message}) : null,
         ),
@@ -700,7 +719,7 @@ export function createOnboarding({
                 disabled: busy,
                 text: '跳过安装，先配权限 →',
                 dataset: {onboardAction: 'skip-install'},
-                on: {click: () => goToStep(4)},
+                on: {click: async () => { await persistSelectedEndpoints(); await goToStep(4); }},
               })
             : null,
           el(doc, 'button', {
@@ -854,26 +873,26 @@ export function createOnboarding({
 
   function renderStep5() {
     let qrNode = null;
-    if (pairingUrl) {
+    if (remoteAccessUrl) {
       try {
         qrNode = el(
           doc,
           'div',
           {className: 'cn-qr-body'},
-          el(doc, 'div', {className: 'cn-qr-frame'}, createQrSvgElement(doc, pairingUrl, {className: 'cn-qr-svg'})),
+          el(doc, 'div', {className: 'cn-qr-frame'}, createQrSvgElement(doc, remoteAccessUrl, {className: 'cn-qr-svg'})),
           el(
             doc,
             'div',
             {className: 'cn-qr-info'},
-            el(doc, 'input', {type: 'text', className: 'cn-input cn-mono', value: pairingUrl, readOnly: true}),
+            el(doc, 'input', {type: 'text', className: 'cn-input cn-mono', value: remoteAccessUrl, readOnly: true}),
             el(doc, 'button', {
               type: 'button',
               className: 'cn-btn cn-btn-secondary',
-              text: '复制配对链接',
+              text: '复制专属链接',
               on: {
                 click: async () => {
-                  const ok = await copyToClipboard(pairingUrl, copyText);
-                  feedback = {text: ok ? '已复制配对链接' : '复制失败', tone: ok ? 'ok' : 'warn'};
+                  const ok = await copyToClipboard(remoteAccessUrl, copyText);
+                  feedback = {text: ok ? '已复制专属访问链接' : '复制失败', tone: ok ? 'ok' : 'warn'};
                   render();
                 },
               },
@@ -885,81 +904,127 @@ export function createOnboarding({
       }
     }
 
-    const reqNodes = pairingRequests.map((req) => el(
-      doc,
-      'div',
-      {className: 'cn-sas-card'},
-      el(doc, 'strong', {text: `${req.device_name || '新设备'} · 校验码 ${req.verification_code || '------'}`}),
-      el(
-        doc,
-        'div',
-        {className: 'cn-btn-row'},
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-primary',
-          disabled: busy,
-          text: '允许配对',
-          on: {
-            click: async () => {
-              await confirmPairingRequest(net, req.attempt_id);
-              const r = await fetchPairingRequests(net);
-              if (r.ok) pairingRequests = r.data?.requests || [];
-              render();
-            },
-          },
-        }),
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-danger-ghost',
-          disabled: busy,
-          text: '拒绝',
-          on: {
-            click: async () => {
-              await rejectPairingRequest(net, req.attempt_id);
-              const r = await fetchPairingRequests(net);
-              if (r.ok) pairingRequests = r.data?.requests || [];
-              render();
-            },
-          },
-        }),
-      ),
-    ));
+    const basePreview = `${(remoteUrl || DEFAULT_OFFICIAL_RELAY_URL).replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '')}/`;
 
     return el(
       doc,
       'div',
       {className: 'cn-onboard-step', dataset: {step: '5'}},
-      el(doc, 'h3', {className: 'cn-section-title', text: '第 5 步：手机扫码配对与飞书通知（可选）'}),
-      el(doc, 'p', {className: 'cn-muted', text: '这两项均可跳过，之后随时可在「设置」面板中开启。'}),
+      el(doc, 'h3', {className: 'cn-section-title', text: '第 5 步：远程专属链接与飞书通知（可选）'}),
+      el(doc, 'p', {className: 'cn-muted', text: '这两项均可跳过，之后随时可在「设置」面板中配置。'}),
       el(
         doc,
         'div',
         {className: 'cn-card'},
-        el(doc, 'h4', {className: 'cn-card-title', text: '手机远程配对（端到端加密）'}),
         el(
           doc,
           'div',
-          {className: 'cn-inline-field'},
-          el(doc, 'input', {
-            type: 'text',
-            className: 'cn-input',
-            value: remoteUrl,
-            placeholder: '填写中继服务地址（留空跳过）',
-            disabled: busy,
-            dataset: {field: 'onboard-relay-url'},
-            on: {input: (e) => { remoteUrl = e.target.value; }},
-          }),
+          {className: 'cn-card-head'},
+          el(
+            doc,
+            'div',
+            {className: 'cn-card-title-group'},
+            el(doc, 'h4', {className: 'cn-card-title', text: '专属远程链接 + 6 位密码（端到端加密）'}),
+            badge(doc, (!showCustomRelayInput && remoteUrl === DEFAULT_OFFICIAL_RELAY_URL) ? '官方托管中继' : '自定义中继', 'info'),
+          ),
           el(doc, 'button', {
             type: 'button',
             className: 'cn-btn cn-btn-secondary',
             disabled: busy,
-            text: '连接并生成二维码',
+            text: showCustomRelayInput ? '收起自建地址' : '自定义自建地址',
+            dataset: {onboardAction: 'toggle-custom-relay'},
+            on: {
+              click: () => {
+                showCustomRelayInput = !showCustomRelayInput;
+                if (!showCustomRelayInput && !remoteUrl.trim()) remoteUrl = DEFAULT_OFFICIAL_RELAY_URL;
+                render();
+              },
+            },
+          }),
+        ),
+        el(doc, 'p', {
+          className: 'cn-muted',
+          text: '自定义一个好记的专属后缀与 6 位数字密码；任何手机或电脑打开该链接首次输一次密码即可进入，之后自动持久记住免密直连。',
+        }),
+        showCustomRelayInput
+          ? el(
+              doc,
+              'div',
+              {className: 'cn-inline-field'},
+              el(doc, 'input', {
+                type: 'text',
+                className: 'cn-input cn-mono cn-field-grow',
+                value: remoteUrl,
+                placeholder: DEFAULT_OFFICIAL_RELAY_URL,
+                disabled: busy,
+                dataset: {field: 'onboard-relay-url'},
+                on: {input: (e) => { remoteUrl = e.target.value; }},
+              }),
+              remoteUrl !== DEFAULT_OFFICIAL_RELAY_URL
+                ? el(doc, 'button', {
+                    type: 'button',
+                    className: 'cn-btn cn-btn-secondary',
+                    disabled: busy,
+                    text: '恢复官方默认',
+                    on: {
+                      click: () => {
+                        remoteUrl = DEFAULT_OFFICIAL_RELAY_URL;
+                        render();
+                      },
+                    },
+                  })
+                : null,
+            )
+          : null,
+        el(
+          doc,
+          'div',
+          {className: 'cn-field-row'},
+          el(doc, 'input', {
+            type: 'text',
+            className: 'cn-input cn-mono',
+            value: remoteSlug,
+            placeholder: `专属后缀（如 xue，即 ${basePreview}xue）`,
+            disabled: busy,
+            dataset: {field: 'onboard-custom-slug'},
+            on: {
+              input: (e) => {
+                remoteSlug = String(e.target.value || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+                if (e.target.value !== remoteSlug) e.target.value = remoteSlug;
+              },
+            },
+          }),
+          el(doc, 'input', {
+            type: 'text',
+            inputMode: 'numeric',
+            maxLength: 6,
+            className: 'cn-input cn-mono',
+            value: remotePin,
+            placeholder: '6 位数字密码（如 168888）',
+            disabled: busy,
+            dataset: {field: 'onboard-access-pin'},
+            on: {
+              input: (e) => {
+                remotePin = String(e.target.value || '').replace(/\D+/g, '').slice(0, 6);
+                if (e.target.value !== remotePin) e.target.value = remotePin;
+              },
+            },
+          }),
+        ),
+        el(
+          doc,
+          'div',
+          {className: 'cn-btn-row'},
+          el(doc, 'button', {
+            type: 'button',
+            className: 'cn-btn cn-btn-primary',
+            disabled: busy,
+            text: busy ? '启用中…' : '一键启用专属远程链接',
             dataset: {onboardAction: 'generate-qr'},
             on: {click: () => setupRemoteQuickQr()},
           }),
         ),
         qrNode,
-        ...reqNodes,
       ),
       el(
         doc,
@@ -1048,21 +1113,21 @@ export function createOnboarding({
               return badge(
                 doc,
                 `${name}: ${ok ? '已接入' : info?.installed ? '未安装' : '未检测到'}`,
-                ok ? 'ok' : info?.installed ? 'warn' : 'muted',
+                ok ? 'ok' : 'muted',
               );
             }),
           ),
           installedMissing.length
             ? noticeBox(
                 doc,
-                `仍有已探测到的宿主尚未安装插件：${installedMissing.map((h) => HOST_DISPLAY_NAMES[h] || h).join('、')}。若暂不安装，后续可随时在顶部「健康状态」面板一键安装。`,
-                'warn',
+                `本次未安装的本机宿主：${installedMissing.map((h) => HOST_DISPLAY_NAMES[h] || h).join('、')}。后续如需使用，可随时在设置中一键开启。`,
+                'info',
                 [
                   el(doc, 'button', {
                     type: 'button',
                     className: 'cn-btn cn-btn-secondary',
                     disabled: busy,
-                    text: '返回第 3 步安装',
+                    text: '返回第 3 步调整',
                     dataset: {onboardAction: 'back-to-install'},
                     on: {click: () => goToStep(3)},
                   }),
@@ -1093,7 +1158,7 @@ export function createOnboarding({
             dataset: {field: 'onboard-auto-open'},
             on: {change: (e) => { autoOpenAtLogin = Boolean(e.target.checked); }},
           }),
-          el(doc, 'strong', {text: '登录 macOS 时自动打开塔台（推荐）'}),
+          el(doc, 'strong', {text: '登录 macOS 时自动打开 Tower（推荐）'}),
         ),
         el(doc, 'p', {
           className: 'cn-muted',
@@ -1186,7 +1251,7 @@ export function createOnboarding({
           doc,
           'div',
           {className: 'cn-modal-title-row'},
-          el(doc, 'h2', {className: 'cn-modal-title', text: '塔台初次配置引导'}),
+          el(doc, 'h2', {className: 'cn-modal-title', text: 'Tower 初次配置引导'}),
           stepCounterEl,
         ),
         el(doc, 'button', {

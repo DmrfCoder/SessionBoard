@@ -28,14 +28,14 @@ BUILTIN_CODEX_MODELS = (
 )
 
 CODEX_CLI_VERSION_RANGE = VersionRange(
-    min_version='0.160.0',
-    max_exclusive='1.0.0',
+    min_version='0.100.0',
+    max_exclusive='2.0.0',
     verified_version='0.167.0-alpha.3.2',
 )
 CODEX_APP_VERSION_RANGE = VersionRange(
-    min_version='26.0.0',
-    max_exclusive='27.0.0',
-    verified_version='26.1103.60933',
+    min_version='25.0.0',
+    max_exclusive='30.0.0',
+    verified_version='26.1111.71704',
 )
 
 

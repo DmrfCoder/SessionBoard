@@ -11,11 +11,14 @@ import platform
 import stat
 
 from tatai import paths
+from .constants import PIN_DIGITS
+from .envelope import normalize_slug
 from .link import RelayEndpoint
 from .storage import StorageError, read_private_file, write_private_file
 from .wire import encode_name
 
 SETTINGS_FILE = 'remote-settings.json'
+DEFAULT_RELAY_URL = 'https://jofun.net/tower'
 DEFAULT_AGENT_NAME = '我的电脑'
 DEFAULT_AGENT_NAME_MAX_BYTES = 64
 MIN_CONFIRMATION_TIMEOUT = 15
@@ -30,12 +33,16 @@ SETTINGS_KEYS = frozenset({
     'allow_global_settings',
     'confirmation_timeout',
     'agent_name',
+    'custom_slug',
+    'access_pin',
 })
 RESTART_KEYS = frozenset({
     'enabled',
     'relay_url',
     'confirmation_timeout',
     'agent_name',
+    'custom_slug',
+    'access_pin',
 })
 CAPABILITY_KEYS = frozenset({
     'allow_folder_browse',
@@ -76,11 +83,13 @@ def default_agent_name(raw=None):
 def default_remote_settings():
     return {
         'enabled': False,
-        'relay_url': '',
+        'relay_url': DEFAULT_RELAY_URL,
         'allow_folder_browse': True,
         'allow_global_settings': False,
         'confirmation_timeout': DEFAULT_CONFIRMATION_TIMEOUT,
         'agent_name': default_agent_name(),
+        'custom_slug': '',
+        'access_pin': '',
     }
 
 
@@ -118,7 +127,7 @@ def validate_remote_settings(raw, *, allow_insecure_loopback=False, base=None):
     relay_url = relay_url.strip()
     if enabled:
         if not relay_url:
-            raise ValueError('启用远程访问前必须填写有效的 wss:// 中继地址')
+            raise ValueError('启用远程访问前必须填写有效的 https:// 或 wss:// 中继地址')
         RelayEndpoint(relay_url, allow_insecure_loopback=allow_insecure_loopback)
     elif relay_url:
         RelayEndpoint(relay_url, allow_insecure_loopback=allow_insecure_loopback)
@@ -139,6 +148,18 @@ def validate_remote_settings(raw, *, allow_insecure_loopback=False, base=None):
 
     agent_name = validate_agent_name(merged.get('agent_name'))
 
+    raw_slug = merged.get('custom_slug', '')
+    if not isinstance(raw_slug, str):
+        raise ValueError('专属路径后缀必须是字符串')
+    custom_slug = normalize_slug(raw_slug) if raw_slug.strip() else ''
+
+    raw_pin = merged.get('access_pin', '')
+    if not isinstance(raw_pin, str):
+        raise ValueError('访问密码必须是 6 位数字')
+    access_pin = raw_pin.strip()
+    if access_pin and (len(access_pin) != PIN_DIGITS or not access_pin.isascii() or not access_pin.isdigit()):
+        raise ValueError(f'访问密码必须是 {PIN_DIGITS} 位纯数字')
+
     return {
         'enabled': enabled,
         'relay_url': relay_url,
@@ -146,6 +167,8 @@ def validate_remote_settings(raw, *, allow_insecure_loopback=False, base=None):
         'allow_global_settings': allow_global_settings,
         'confirmation_timeout': timeout,
         'agent_name': agent_name,
+        'custom_slug': custom_slug,
+        'access_pin': access_pin,
     }
 
 

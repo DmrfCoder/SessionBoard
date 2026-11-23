@@ -39,11 +39,11 @@ def build_parser():
 
     p_inspect = sub.add_parser('inspect-identity', help='检查指定仓库中 Python 与 Swift 标识是否一致')
     p_inspect.add_argument('--repo', type=Path, default=REPO, help='目标仓库路径（默认当前仓库）')
-    p_inspect.add_argument('--expect', choices=('tatai', 'legacy'), default=None, help='可选：断言处于指定配置')
+    p_inspect.add_argument('--expect', choices=('tower', 'tatai', 'legacy'), default=None, help='可选：断言处于指定配置')
 
     p_switch = sub.add_parser('switch-identity', help='在目标仓库副本上切换 tatai/identity.py 与 Identity.swift 标识')
     p_switch.add_argument('--repo', type=Path, required=True, help='目标仓库路径（推荐先在临时副本上演练）')
-    p_switch.add_argument('--profile', choices=('tatai', 'legacy'), required=True, help='目标标识集')
+    p_switch.add_argument('--profile', choices=('tower', 'tatai', 'legacy'), required=True, help='目标标识集')
     p_switch.add_argument('--no-plugins', action='store_true', help='仅切换 Python/Swift，不改写 plugins/ 钩子默认路径')
     p_switch.add_argument('--dry-run', action='store_true', help='仅预览改动文件，不写磁盘')
     p_switch.add_argument(

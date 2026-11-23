@@ -9,11 +9,12 @@ from app_server_bridge import AppServerBridge
 import cli_continuations
 import cli_turn_runner
 
-from tatai import paths
+from tatai import identity, paths
 from tatai.core.approvals.store import ApprovalStore
 from tatai.core.board import board_archived
 from tatai.hosts.antigravity.acp import AcpTurnRunner
-from tatai.hosts.antigravity.state import get_antigravity_transport_mode
+from tatai.hosts.antigravity.app import direct_bridge_available
+from tatai.hosts.antigravity.state import _antigravity_sidecar_configured, get_antigravity_transport_mode
 from tatai.hosts.codex import app as codex_app
 from tatai.web.handlers.admin import read_app_prefs_readonly
 from tatai.web.handlers.codex import _is_app_bridge
@@ -249,7 +250,9 @@ def build_summary(board):
     codex_relay = bool(codex_app.relay_connected())
     agy_mode = get_antigravity_transport_mode()
     agy_plugin_enabled = _antigravity_plugin_enabled()
-    agy_sidecar_connected = bool(sidecar.is_connected()) if sidecar is not None else False
+    agy_direct_ready = direct_bridge_available()
+    agy_sidecar_connected = bool(agy_direct_ready or (sidecar.is_connected() if sidecar is not None else False))
+    agy_sidecar_configured = bool(agy_direct_ready or _antigravity_sidecar_configured())
     remote_fn = getattr(board, 'remote_summary', None)
     remote_info = remote_fn() if callable(remote_fn) else {
         'enabled': False,
@@ -293,6 +296,8 @@ def build_summary(board):
                 'transport_mode': agy_mode,
                 'plugin_enabled': agy_plugin_enabled,
                 'sidecar_connected': agy_sidecar_connected,
+                'sidecar_configured': agy_sidecar_configured,
+                'sidecar_title': identity.ANTIGRAVITY_SIDECAR_TITLE,
                 'sessions': host_sessions['antigravity'],
                 'running': host_running['antigravity'],
             },

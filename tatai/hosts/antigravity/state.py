@@ -164,14 +164,16 @@ def restore_antigravity_followup(board, session_id):
 
 
 def antigravity_status(board):
+    from tatai.hosts.antigravity import app as _agy_app
     try:
         state = json.loads((paths.DATA_DIR / 'antigravity-integration.json').read_text(encoding='utf-8'))
         plugin_enabled = bool(isinstance(state, dict) and (state.get('enabled') or state.get('desired_enabled')))
     except (OSError, ValueError):
         plugin_enabled = False
     mode = get_antigravity_transport_mode()
-    sidecar_connected = antigravity_sidecar(board).is_connected()
-    sidecar_configured = _antigravity_sidecar_configured()
+    direct_ready = _agy_app.direct_bridge_available()
+    sidecar_connected = bool(direct_ready or antigravity_sidecar(board).is_connected())
+    sidecar_configured = bool(direct_ready or _antigravity_sidecar_configured())
     child_ids = cli_continuations.all_child_ids()
     with board.lock:
         tasks = [task for task in board.sessions.values()
@@ -183,6 +185,7 @@ def antigravity_status(board):
             'transport': 'app+hooks' if mode == 'app' else 'cli+hooks',
             'sidecar_connected': sidecar_connected,
             'sidecar_configured': sidecar_configured,
+            'sidecar_title': identity.ANTIGRAVITY_SIDECAR_TITLE,
             'plugin_enabled': plugin_enabled,
             'status': 'hooks_observed' if count else ('plugin_enabled' if plugin_enabled else 'not_connected'),
             'sessions': count, 'running': running, 'standby': 0, 'followup': True}

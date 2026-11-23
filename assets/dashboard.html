@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-  <title>AI SessionBoard</title>
-  <link rel="icon" type="image/png" href="api/host-icons/claude.png">
+  <title>Tower</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%231c2945'/%3E%3Cstop offset='100%25' stop-color='%230a1224'/%3E%3C/linearGradient%3E%3CradialGradient id='glow' cx='50%25' cy='38%25' r='52%25'%3E%3Cstop offset='0%25' stop-color='%2329adfa' stop-opacity='.26'/%3E%3Cstop offset='100%25' stop-color='%231a4d99' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(%23bg)' stroke='%23ffffff' stroke-opacity='.14' stroke-width='.6'/%3E%3Crect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(%23glow)'/%3E%3Cg transform='translate(2.64 2.64) scale(.78)'%3E%3Cpolygon points='5.5,6.6 18.5,6.6 16.3,11 7.7,11' fill='%2338bdf8' fill-opacity='.38' stroke='%23f8fafc' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpath d='M10 6.6L10.5 11M14 6.6L13.5 11' stroke='%23f8fafc' stroke-width='1.3' stroke-linecap='round'/%3E%3Cpath d='M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8' stroke='%23f8fafc' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='2.2' r='1.35' fill='%2356dcff'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="alternate icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <style>
 :root{--bg-canvas:#F6F7F9;--bg-surface:#FFFFFF;--bg-muted:#F2F4F7;--bg-hover:#ECEFF3;--bg-selected:#FFFFFF;--border-subtle:#EAECEF;--border-default:#DFE3EA;--border-strong:#CBD2DC;--text-primary:#111827;--text-secondary:#4B5563;--text-tertiary:#868E9C;--accent-ink:#18181B;--status-run:#2563EB;--status-ask:#D97706;--status-err:#DC2626;--blue-50:#EFF6FF;--green-600:#16A34A;--amber-50:#FFFBEB;--red-50:#FEF2F2;--shadow-float:0 16px 40px rgba(15,23,42,.13),0 2px 6px rgba(15,23,42,.05);--shadow-composer:0 4px 20px rgba(15,23,42,.05);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;color:var(--text-primary);background:var(--bg-surface);touch-action:manipulation;-webkit-font-smoothing:antialiased}
 *{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}[hidden]{display:none!important}button,input,textarea,select{font:inherit}p{margin:0}
@@ -1066,7 +1068,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="5" height="11" rx="1.4"/><path d="M9.5 4.5h4.5M9.5 8h4.5M9.5 11.5h2.8"/></svg></span><div class="brand-title-wrap"><h1>AI SessionBoard</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quota-bar-wrap"><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot" id="health-status-dot" aria-hidden="true"></span><span>健康状态</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开塔台设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
+  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quota-bar-wrap"><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
   <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
@@ -2956,12 +2958,6 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   function saveRemoteSettings(net2, payload) {
     return requestJson2(net2, "/api/remote/settings", { method: "PUT", body: payload });
   }
-  function createRemotePairing(net2) {
-    return requestJson2(net2, "/api/remote/pairing", { method: "POST", body: {} });
-  }
-  function cancelRemotePairing(net2) {
-    return requestJson2(net2, "/api/remote/pairing/cancel", { method: "POST", body: {} });
-  }
   function fetchPairingRequests(net2) {
     return requestJson2(net2, "/api/remote/pairing/requests", { method: "GET" });
   }
@@ -3140,12 +3136,6 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       return "—";
     }
   }
-  function formatCountdown2(seconds) {
-    const s = Math.max(0, Math.floor(Number(seconds) || 0));
-    const mins = Math.floor(s / 60);
-    const rem = s % 60;
-    return `${mins}:${String(rem).padStart(2, "0")}`;
-  }
   function errorMessage(res, fallback = "操作失败，请稍后重试") {
     if (!res) return fallback;
     const d = res.data;
@@ -3221,7 +3211,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     other: "其他钩子错误"
   };
   var OVERALL_META = {
-    ok: { label: "全部正常", tone: "ok" },
+    ok: { label: "已就绪", tone: "ok" },
     warn: { label: "存在警告", tone: "warn" },
     error: { label: "需要处理", tone: "error" }
   };
@@ -3383,21 +3373,23 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         }));
       }
       const alerts = [];
-      if (item.version_status === "unverified") {
+      if (configured && item.version_status === "unverified") {
         alerts.push(noticeBox(
           doc,
-          item.status_message || "未验证的版本，可能不稳定（建议留意异常日志或升级至已验证区间）",
-          "warn"
+          item.status_message || "当前版本未经验证，如遇异常可关注更新",
+          "info"
         ));
       }
       for (const issue of item.issues || []) {
         if (issue.code === "unverified_version") continue;
+        if (!configured && issue.code === "hooks_not_installed") continue;
         alerts.push(noticeBox(
           doc,
           issue.message || issue.code,
           issue.severity === "error" ? "error" : issue.severity === "warn" ? "warn" : "info"
         ));
       }
+      const vBadge = configured ? badge(doc, vMeta.label, vMeta.tone) : null;
       return el(
         doc,
         "div",
@@ -3411,8 +3403,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             "div",
             { className: "cn-card-title-group" },
             el(doc, "h4", { className: "cn-card-title", text: item.display_name || HOST_DISPLAY_NAMES[hostId] || hostId }),
-            badge(doc, vMeta.label, vMeta.tone),
-            badge(doc, configured ? "钩子已安装" : "未安装钩子", configured ? "ok" : "muted"),
+            vBadge,
+            badge(doc, configured ? "已启用" : item.installed ? "未启用（按需安装）" : "未检测到", configured ? "ok" : "muted"),
             ...extraBadges
           ),
           el(doc, "div", { className: "cn-btn-row" }, ...actions)
@@ -4922,6 +4914,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   }
 
   // web/src/onboarding/index.js
+  var DEFAULT_OFFICIAL_RELAY_URL = "https://jofun.net/tower";
   var ONBOARDING_STEPS = [
     { id: 1, title: "欢迎与隐私说明" },
     { id: 2, title: "自动探测本机宿主" },
@@ -4952,13 +4945,16 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     let health2 = null;
     let selectedHosts = /* @__PURE__ */ new Set();
     let selectedEndpoints = /* @__PURE__ */ new Set();
-    let traeWorkspace = "";
+    let savedEnabledEndpoints = null;
     let hostResults = {};
     let permsSnapshot = null;
     let permsDraft = null;
-    let remoteUrl = "";
+    let remoteUrl = DEFAULT_OFFICIAL_RELAY_URL;
+    let showCustomRelayInput = false;
+    let remoteSlug = "";
+    let remotePin = "";
+    let remoteAccessUrl = "";
     let remoteStatus = null;
-    let pairingUrl = "";
     let pairingRequests = [];
     let feishuDomain = "feishu";
     let feishuAppId = "";
@@ -5019,24 +5015,30 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       const detected = eps.filter((ep) => endpointDetectionInfo(hostInfo, ep).installed);
       return detected.length ? detected : eps;
     }
-    function hostHasRegisteredTraeWorkspace(hostInfo) {
-      return Boolean(
-        (Number(hostInfo?.hooks?.workspaces) || 0) > 0 || (Number(hostInfo?.hooks?.native_workspaces) || 0) > 0 || traeWorkspace.trim()
-      );
-    }
     function initSelectionsFromHealth(healthData) {
       selectedHosts = /* @__PURE__ */ new Set();
       selectedEndpoints = /* @__PURE__ */ new Set();
+      const savedSet = Array.isArray(savedEnabledEndpoints) ? new Set(savedEnabledEndpoints) : null;
       for (const h of HOST_ORDER) {
         const info = healthData?.hosts?.[h];
         const configured = Boolean(info?.hooks?.configured);
-        const shouldSelect = !configured && Boolean(info?.installed) && (h !== "trae" || hostHasRegisteredTraeWorkspace(info));
+        const shouldSelect = !configured && Boolean(info?.installed);
         if (shouldSelect) selectedHosts.add(h);
         if (configured || shouldSelect) {
-          for (const ep of defaultEndpointsForHost(h, info)) {
+          const hostEps = HOST_ENDPOINTS[h] || [];
+          const chosen = savedSet ? hostEps.filter((ep) => savedSet.has(ep)) : defaultEndpointsForHost(h, info);
+          for (const ep of chosen.length ? chosen : defaultEndpointsForHost(h, info)) {
             selectedEndpoints.add(ep);
           }
         }
+      }
+    }
+    async function persistSelectedEndpoints() {
+      try {
+        const list = ENDPOINT_ORDER.filter((ep) => selectedEndpoints.has(ep));
+        savedEnabledEndpoints = list;
+        await saveAppPrefs(net2, { enabled_endpoints: list });
+      } catch {
       }
     }
     function visibleEndpointsForStep4() {
@@ -5050,7 +5052,16 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
           busy = true;
           render();
           try {
-            const res = await fetchAdminHealth(net2, { probe: true, refresh: true });
+            const [res, prefRes] = await Promise.all([
+              fetchAdminHealth(net2, { probe: true, refresh: true }),
+              fetchAppPrefs(net2).catch(() => ({ ok: false }))
+            ]);
+            if (prefRes?.ok) {
+              const prefs = prefRes.data?.app_prefs || prefRes.data || {};
+              if (Array.isArray(prefs.enabled_endpoints)) {
+                savedEnabledEndpoints = prefs.enabled_endpoints;
+              }
+            }
             if (res.ok) {
               health2 = res.data;
               initSelectionsFromHealth(health2);
@@ -5084,7 +5095,16 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             fetchRemoteStatus(net2),
             fetchPairingRequests(net2)
           ]);
-          if (cfgRes.ok && cfgRes.data?.relay_url) remoteUrl = cfgRes.data.relay_url;
+          if (cfgRes.ok) {
+            remoteUrl = cfgRes.data?.relay_url || DEFAULT_OFFICIAL_RELAY_URL;
+            remoteSlug = cfgRes.data?.custom_slug || remoteSlug;
+            remotePin = cfgRes.data?.access_pin || remotePin;
+            if (remoteUrl && remoteUrl !== DEFAULT_OFFICIAL_RELAY_URL) showCustomRelayInput = true;
+            if (cfgRes.data?.enabled && remoteSlug) {
+              const base = remoteUrl.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://").replace(/\/+$/, "");
+              remoteAccessUrl = `${base}/${remoteSlug}`;
+            }
+          }
           if (stRes.ok) remoteStatus = stRes.data;
           if (reqRes.ok) pairingRequests = Array.isArray(reqRes.data?.requests) ? reqRes.data.requests : [];
         } catch {
@@ -5121,15 +5141,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       if (busy) return;
       const targets = HOST_ORDER.filter((h) => selectedHosts.has(h) && !health2?.hosts?.[h]?.hooks?.configured);
       if (!targets.length) {
+        await persistSelectedEndpoints();
         await goToStep(4);
-        return;
-      }
-      if (targets.includes("trae") && !hostHasRegisteredTraeWorkspace(health2?.hosts?.trae)) {
-        feedback = {
-          text: "已勾选 TRAE：请先在 TRAE 卡片中填写项目工作区目录路径，或取消勾选 TRAE。",
-          tone: "warn"
-        };
-        render();
         return;
       }
       busy = true;
@@ -5139,8 +5152,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       try {
         let okCount = 0;
         for (const h of targets) {
-          const payload = h === "trae" && traeWorkspace.trim() ? { workspace: traeWorkspace.trim() } : {};
-          const res = await installHostHooks(net2, h, payload);
+          const res = await installHostHooks(net2, h, {});
           if (res.ok) {
             okCount += 1;
             hostResults[h] = { ok: true, message: "安装成功" };
@@ -5148,6 +5160,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             hostResults[h] = { ok: false, message: errorMessage(res, "安装失败") };
           }
         }
+        await persistSelectedEndpoints();
         const hRes = await fetchAdminHealth(net2, { probe: true, refresh: true });
         if (hRes.ok) health2 = hRes.data;
         if (okCount === targets.length) {
@@ -5217,26 +5230,38 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     }
     async function setupRemoteQuickQr() {
       if (busy) return;
+      const cleanSlug = String(remoteSlug || "").trim().toLowerCase();
+      const cleanPin = String(remotePin || "").trim();
+      if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(cleanSlug)) {
+        feedback = { text: "请填写有效的专属链接后缀（2–32 位字母、数字、连字符或下划线）", tone: "warn" };
+        render();
+        return;
+      }
+      if (!/^[0-9]{6}$/.test(cleanPin)) {
+        feedback = { text: "请填写 6 位纯数字访问密码", tone: "warn" };
+        render();
+        return;
+      }
       busy = true;
       feedback = null;
       render();
       try {
-        const trimmed = remoteUrl.trim();
-        if (trimmed) {
-          const cfgRes = await saveRemoteSettings(net2, { enabled: true, relay_url: trimmed });
-          if (!cfgRes.ok) {
-            feedback = { text: errorMessage(cfgRes, "启用远程中继失败"), tone: "error" };
-            return;
-          }
-          remoteStatus = cfgRes.data.status || remoteStatus;
+        const targetUrl = (remoteUrl || "").trim() || DEFAULT_OFFICIAL_RELAY_URL;
+        remoteUrl = targetUrl;
+        const cfgRes = await saveRemoteSettings(net2, {
+          enabled: true,
+          relay_url: targetUrl,
+          custom_slug: cleanSlug,
+          access_pin: cleanPin
+        });
+        if (!cfgRes.ok) {
+          feedback = { text: errorMessage(cfgRes, "保存远程访问配置失败"), tone: "error" };
+          return;
         }
-        const pairRes = await createRemotePairing(net2);
-        if (pairRes.ok && pairRes.data?.pairing_url) {
-          pairingUrl = pairRes.data.pairing_url;
-          feedback = { text: "已生成手机配对二维码，扫码后点击下方「刷新配对请求」核对 6 位校验码", tone: "ok" };
-        } else {
-          feedback = { text: errorMessage(pairRes, "中继尚未就绪，可先跳过此步稍后在「设置 → 远程访问与设备」完成配对"), tone: "warn" };
-        }
+        remoteStatus = cfgRes.data.status || remoteStatus;
+        const base = targetUrl.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://").replace(/\/+$/, "");
+        remoteAccessUrl = cfgRes.data?.status?.access_url || `${base}/${cleanSlug}`;
+        feedback = { text: `远程访问已启用！在任意设备打开 ${remoteAccessUrl} 首次输入 6 位密码即可访问`, tone: "ok" };
       } finally {
         busy = false;
         render();
@@ -5279,16 +5304,18 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       feedback = null;
       render();
       try {
+        const enabledList = ENDPOINT_ORDER.filter((ep) => selectedEndpoints.has(ep));
         const res = await saveAppPrefs(net2, {
           auto_open_at_login: Boolean(autoOpenAtLogin),
           onboarding_completed: true,
-          onboarding_dismissed: false
+          onboarding_dismissed: false,
+          enabled_endpoints: enabledList
         });
         if (!res.ok) {
           feedback = { text: errorMessage(res, "保存引导完成状态失败"), tone: "error" };
           return;
         }
-        hooks.onNotify?.("首次配置已完成，欢迎使用塔台！", "ok");
+        hooks.onNotify?.("首次配置已完成，欢迎使用 Tower！", "ok");
         close();
         hooks.onComplete?.(res.data);
         if (openNewTaskAfter) hooks.onOpenNewTask?.();
@@ -5302,7 +5329,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         doc,
         "div",
         { className: "cn-onboard-step", dataset: { step: "1" } },
-        el(doc, "h3", { className: "cn-section-title", text: "欢迎使用塔台（Tatai）" }),
+        el(doc, "h3", { className: "cn-section-title", text: "欢迎使用 Tower" }),
         el(doc, "p", {
           className: "cn-muted",
           text: "在一个本机看板内统一观测与续写 Codex、Claude、Antigravity 与 TRAE 四家 AI 编码助手的会话，并支持按端分级审批、端到端加密手机远程访问与飞书卡片通知。"
@@ -5316,7 +5343,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "ul",
             { className: "cn-bullet-list" },
-            el(doc, "li", { text: "读取范围透明：仅读取本机已安装宿主的会话目录（~/.codex、~/.claude、~/.gemini、TRAE 工作区记录），以及塔台自有数据目录 ~/.codex/session-board-ui。" }),
+            el(doc, "li", { text: "读取范围透明：仅读取本机已安装宿主的会话目录（~/.codex、~/.claude、~/.gemini、TRAE 会话记录），以及 Tower 自有应用数据目录。" }),
             el(doc, "li", { text: "零明文上传：默认纯本机运行，不上传任何代码、对话或提示词；即使启用远程中继，所有流量也经端到端加密，中继无法读取明文。" }),
             el(doc, "li", { text: "关于 macOS 文件夹权限弹窗：当您选择在「文稿 / 桌面 / 下载」目录中浏览文件或新建会话时，macOS 会按系统隐私策略请求授权，这是正常现象，您也可以随时在系统设置中收回。" })
           )
@@ -5438,23 +5465,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             );
           })
         ) : null;
-        const traeWorkspaceBox = h === "trae" && !configured && checked ? el(
-          doc,
-          "div",
-          { className: "cn-endpoint-subrow" },
-          el(doc, "input", {
-            type: "text",
-            className: "cn-input cn-mono cn-field-grow",
-            value: traeWorkspace,
-            placeholder: "填写要接入 TRAE 的项目工作区路径（如 /Users/.../my-repo）",
-            disabled: busy,
-            dataset: { field: "onboard-trae-workspace" },
-            on: { input: (e) => {
-              traeWorkspace = e.target.value;
-            } }
-          })
-        ) : null;
-        const traeHint = h === "trae" && !configured && !checked && info.installed && !hostHasRegisteredTraeWorkspace(info) ? el(doc, "div", { className: "cn-field-hint", text: "TRAE 需指定工作区目录接入，若使用请勾选并填写项目路径。" }) : null;
+        const traeHint = h === "trae" && info.installed ? el(doc, "div", { className: "cn-field-hint", text: "一键配置全局用户级观测钩子，对所有 TRAE 项目生效（无需填写路径）。" }) : null;
         rows.append(
           el(
             doc,
@@ -5499,7 +5510,6 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               }) : null
             ),
             subRow,
-            traeWorkspaceBox,
             traeHint,
             resNote ? el(doc, "div", { className: resNote.ok ? "cn-ok-text" : "cn-error-text", text: resNote.message }) : null
           )
@@ -5534,7 +5544,10 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               disabled: busy,
               text: "跳过安装，先配权限 →",
               dataset: { onboardAction: "skip-install" },
-              on: { click: () => goToStep(4) }
+              on: { click: async () => {
+                await persistSelectedEndpoints();
+                await goToStep(4);
+              } }
             }) : null,
             el(doc, "button", {
               type: "button",
@@ -5677,26 +5690,26 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     }
     function renderStep5() {
       let qrNode = null;
-      if (pairingUrl) {
+      if (remoteAccessUrl) {
         try {
           qrNode = el(
             doc,
             "div",
             { className: "cn-qr-body" },
-            el(doc, "div", { className: "cn-qr-frame" }, createQrSvgElement(doc, pairingUrl, { className: "cn-qr-svg" })),
+            el(doc, "div", { className: "cn-qr-frame" }, createQrSvgElement(doc, remoteAccessUrl, { className: "cn-qr-svg" })),
             el(
               doc,
               "div",
               { className: "cn-qr-info" },
-              el(doc, "input", { type: "text", className: "cn-input cn-mono", value: pairingUrl, readOnly: true }),
+              el(doc, "input", { type: "text", className: "cn-input cn-mono", value: remoteAccessUrl, readOnly: true }),
               el(doc, "button", {
                 type: "button",
                 className: "cn-btn cn-btn-secondary",
-                text: "复制配对链接",
+                text: "复制专属链接",
                 on: {
                   click: async () => {
-                    const ok = await copyToClipboard(pairingUrl, copyText);
-                    feedback = { text: ok ? "已复制配对链接" : "复制失败", tone: ok ? "ok" : "warn" };
+                    const ok = await copyToClipboard(remoteAccessUrl, copyText);
+                    feedback = { text: ok ? "已复制专属访问链接" : "复制失败", tone: ok ? "ok" : "warn" };
                     render();
                   }
                 }
@@ -5707,82 +5720,124 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
           qrNode = null;
         }
       }
-      const reqNodes = pairingRequests.map((req) => el(
-        doc,
-        "div",
-        { className: "cn-sas-card" },
-        el(doc, "strong", { text: `${req.device_name || "新设备"} · 校验码 ${req.verification_code || "------"}` }),
-        el(
-          doc,
-          "div",
-          { className: "cn-btn-row" },
-          el(doc, "button", {
-            type: "button",
-            className: "cn-btn cn-btn-primary",
-            disabled: busy,
-            text: "允许配对",
-            on: {
-              click: async () => {
-                await confirmPairingRequest(net2, req.attempt_id);
-                const r = await fetchPairingRequests(net2);
-                if (r.ok) pairingRequests = r.data?.requests || [];
-                render();
-              }
-            }
-          }),
-          el(doc, "button", {
-            type: "button",
-            className: "cn-btn cn-btn-danger-ghost",
-            disabled: busy,
-            text: "拒绝",
-            on: {
-              click: async () => {
-                await rejectPairingRequest(net2, req.attempt_id);
-                const r = await fetchPairingRequests(net2);
-                if (r.ok) pairingRequests = r.data?.requests || [];
-                render();
-              }
-            }
-          })
-        )
-      ));
+      const basePreview = `${(remoteUrl || DEFAULT_OFFICIAL_RELAY_URL).replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://").replace(/\/+$/, "")}/`;
       return el(
         doc,
         "div",
         { className: "cn-onboard-step", dataset: { step: "5" } },
-        el(doc, "h3", { className: "cn-section-title", text: "第 5 步：手机扫码配对与飞书通知（可选）" }),
-        el(doc, "p", { className: "cn-muted", text: "这两项均可跳过，之后随时可在「设置」面板中开启。" }),
+        el(doc, "h3", { className: "cn-section-title", text: "第 5 步：远程专属链接与飞书通知（可选）" }),
+        el(doc, "p", { className: "cn-muted", text: "这两项均可跳过，之后随时可在「设置」面板中配置。" }),
         el(
           doc,
           "div",
           { className: "cn-card" },
-          el(doc, "h4", { className: "cn-card-title", text: "手机远程配对（端到端加密）" }),
           el(
+            doc,
+            "div",
+            { className: "cn-card-head" },
+            el(
+              doc,
+              "div",
+              { className: "cn-card-title-group" },
+              el(doc, "h4", { className: "cn-card-title", text: "专属远程链接 + 6 位密码（端到端加密）" }),
+              badge(doc, !showCustomRelayInput && remoteUrl === DEFAULT_OFFICIAL_RELAY_URL ? "官方托管中继" : "自定义中继", "info")
+            ),
+            el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-secondary",
+              disabled: busy,
+              text: showCustomRelayInput ? "收起自建地址" : "自定义自建地址",
+              dataset: { onboardAction: "toggle-custom-relay" },
+              on: {
+                click: () => {
+                  showCustomRelayInput = !showCustomRelayInput;
+                  if (!showCustomRelayInput && !remoteUrl.trim()) remoteUrl = DEFAULT_OFFICIAL_RELAY_URL;
+                  render();
+                }
+              }
+            })
+          ),
+          el(doc, "p", {
+            className: "cn-muted",
+            text: "自定义一个好记的专属后缀与 6 位数字密码；任何手机或电脑打开该链接首次输一次密码即可进入，之后自动持久记住免密直连。"
+          }),
+          showCustomRelayInput ? el(
             doc,
             "div",
             { className: "cn-inline-field" },
             el(doc, "input", {
               type: "text",
-              className: "cn-input",
+              className: "cn-input cn-mono cn-field-grow",
               value: remoteUrl,
-              placeholder: "填写中继服务地址（留空跳过）",
+              placeholder: DEFAULT_OFFICIAL_RELAY_URL,
               disabled: busy,
               dataset: { field: "onboard-relay-url" },
               on: { input: (e) => {
                 remoteUrl = e.target.value;
               } }
             }),
-            el(doc, "button", {
+            remoteUrl !== DEFAULT_OFFICIAL_RELAY_URL ? el(doc, "button", {
               type: "button",
               className: "cn-btn cn-btn-secondary",
               disabled: busy,
-              text: "连接并生成二维码",
+              text: "恢复官方默认",
+              on: {
+                click: () => {
+                  remoteUrl = DEFAULT_OFFICIAL_RELAY_URL;
+                  render();
+                }
+              }
+            }) : null
+          ) : null,
+          el(
+            doc,
+            "div",
+            { className: "cn-field-row" },
+            el(doc, "input", {
+              type: "text",
+              className: "cn-input cn-mono",
+              value: remoteSlug,
+              placeholder: `专属后缀（如 xue，即 ${basePreview}xue）`,
+              disabled: busy,
+              dataset: { field: "onboard-custom-slug" },
+              on: {
+                input: (e) => {
+                  remoteSlug = String(e.target.value || "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+                  if (e.target.value !== remoteSlug) e.target.value = remoteSlug;
+                }
+              }
+            }),
+            el(doc, "input", {
+              type: "text",
+              inputMode: "numeric",
+              maxLength: 6,
+              className: "cn-input cn-mono",
+              value: remotePin,
+              placeholder: "6 位数字密码（如 168888）",
+              disabled: busy,
+              dataset: { field: "onboard-access-pin" },
+              on: {
+                input: (e) => {
+                  remotePin = String(e.target.value || "").replace(/\D+/g, "").slice(0, 6);
+                  if (e.target.value !== remotePin) e.target.value = remotePin;
+                }
+              }
+            })
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-btn-row" },
+            el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-primary",
+              disabled: busy,
+              text: busy ? "启用中…" : "一键启用专属远程链接",
               dataset: { onboardAction: "generate-qr" },
               on: { click: () => setupRemoteQuickQr() }
             })
           ),
-          qrNode,
-          ...reqNodes
+          qrNode
         ),
         el(
           doc,
@@ -5871,20 +5926,20 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             return badge(
               doc,
               `${name}: ${ok ? "已接入" : info?.installed ? "未安装" : "未检测到"}`,
-              ok ? "ok" : info?.installed ? "warn" : "muted"
+              ok ? "ok" : "muted"
             );
           })
         ),
         installedMissing.length ? noticeBox(
           doc,
-          `仍有已探测到的宿主尚未安装插件：${installedMissing.map((h) => HOST_DISPLAY_NAMES[h] || h).join("、")}。若暂不安装，后续可随时在顶部「健康状态」面板一键安装。`,
-          "warn",
+          `本次未安装的本机宿主：${installedMissing.map((h) => HOST_DISPLAY_NAMES[h] || h).join("、")}。后续如需使用，可随时在设置中一键开启。`,
+          "info",
           [
             el(doc, "button", {
               type: "button",
               className: "cn-btn cn-btn-secondary",
               disabled: busy,
-              text: "返回第 3 步安装",
+              text: "返回第 3 步调整",
               dataset: { onboardAction: "back-to-install" },
               on: { click: () => goToStep(3) }
             })
@@ -5914,7 +5969,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
                 autoOpenAtLogin = Boolean(e.target.checked);
               } }
             }),
-            el(doc, "strong", { text: "登录 macOS 时自动打开塔台（推荐）" })
+            el(doc, "strong", { text: "登录 macOS 时自动打开 Tower（推荐）" })
           ),
           el(doc, "p", {
             className: "cn-muted",
@@ -6003,7 +6058,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "div",
             { className: "cn-modal-title-row" },
-            el(doc, "h2", { className: "cn-modal-title", text: "塔台初次配置引导" }),
+            el(doc, "h2", { className: "cn-modal-title", text: "Tower 初次配置引导" }),
             stepCounterEl
           ),
           el(doc, "button", {
@@ -6136,7 +6191,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               doc,
               "div",
               { className: "cn-card-title-group" },
-              el(doc, "h4", { className: "cn-card-title", text: "塔台（Tatai）" }),
+              el(doc, "h4", { className: "cn-card-title", text: "Tower" }),
               badge(doc, `v${version}`, "info"),
               badge(doc, license, "neutral")
             )
@@ -6169,7 +6224,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
                 dataset: { field: "auto-open-at-login" },
                 on: { change: (e) => toggleAutoOpen(e.target.checked) }
               }),
-              el(doc, "span", { text: "登录 macOS 时自动打开塔台（菜单栏常驻并拉起本地服务）" })
+              el(doc, "span", { text: "登录 macOS 时自动打开 Tower（菜单栏常驻并拉起本地服务）" })
             ),
             el(doc, "p", { className: "cn-muted", text: "开启后可在系统登录时自动恢复宿主观测与飞书/远程连接；也可随时在菜单栏或此处关闭。" }),
             typeof onOpenOnboarding === "function" ? el(
@@ -6871,7 +6926,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             className: "cn-textarea cn-mono",
             rows: 2,
             value: form.projects_text,
-            placeholder: "例如：Tatai 或 /Users/you/Projects/my-app",
+            placeholder: "例如：Tower 或 /Users/you/Projects/my-app",
             disabled: busy,
             dataset: { field: "feishu-projects" },
             on: { input: (e) => {
@@ -7100,36 +7155,26 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         }));
       }
       const extraRows = [];
-      if (item.version_status === "unverified") {
+      if (configured && item.version_status === "unverified") {
         extraRows.push(noticeBox(
           doc,
-          item.status_message || "未验证的版本，可能不稳定（已验证范围之外仍可继续使用，建议关注健康状态）",
-          "warn"
+          item.status_message || "当前版本未经验证（已验证范围之外仍可继续使用）",
+          "info"
         ));
       }
       for (const issue of item.issues || []) {
         if (issue.code === "unverified_version" || issue.code === "hooks_not_installed") continue;
-        extraRows.push(noticeBox(doc, issue.message || issue.code, issue.severity === "error" ? "error" : "warn"));
+        extraRows.push(noticeBox(
+          doc,
+          issue.message || issue.code,
+          issue.severity === "error" ? "error" : issue.severity === "warn" ? "warn" : "info"
+        ));
       }
-      if (hostId === "trae") {
-        extraRows.push(
-          el(
-            doc,
-            "div",
-            { className: "cn-inline-field" },
-            el(doc, "label", { className: "cn-field-label", text: "TRAE 桥接项目目录（可选）" }),
-            el(doc, "input", {
-              type: "text",
-              className: "cn-input",
-              value: traeWorkspace,
-              placeholder: "留空使用已登记目录或安装全局扩展",
-              dataset: { field: "trae-workspace" },
-              on: { input: (e) => {
-                traeWorkspace = e.target.value;
-              } }
-            })
-          )
-        );
+      if (hostId === "trae" && item.installed) {
+        extraRows.push(el(doc, "div", {
+          className: "cn-field-hint",
+          text: "一键安装全局用户级观测钩子，自动覆盖本机所有 TRAE 项目。"
+        }));
       }
       return el(
         doc,
@@ -7226,15 +7271,59 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   }
 
   // web/src/settings/remote-tab.js
+  var DEFAULT_OFFICIAL_RELAY_URL2 = "https://jofun.net/tower";
+  var SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+  var PIN_RE = /^[0-9]{6}$/;
+  var RESERVED_SLUGS = /* @__PURE__ */ new Set([
+    "assets",
+    "licenses",
+    "v1",
+    "pair",
+    "tasks",
+    "api",
+    "healthz",
+    "index.html",
+    "sha256sums",
+    "files.json",
+    "static",
+    "favicon.ico"
+  ]);
   var RELAY_STATE_META = {
     online: { label: "已连接中继", tone: "ok" },
     connecting: { label: "正在连接…", tone: "info" },
     reconnecting: { label: "断线重连中…", tone: "warn" },
+    offline: { label: "连接断开", tone: "warn" },
     disabled: { label: "未启用", tone: "muted" },
     stopped: { label: "已停止", tone: "muted" },
     unavailable: { label: "依赖不可用", tone: "error" },
     error: { label: "连接异常", tone: "error" }
   };
+  function randomDigits(count) {
+    const arr = new Uint32Array(count);
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(arr);
+      return Array.from(arr, (n) => String(n % 10)).join("");
+    }
+    return Array.from({ length: count }, () => String(Math.floor(Math.random() * 10))).join("");
+  }
+  function randomSlugSuffix() {
+    const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+    const arr = new Uint32Array(5);
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(arr);
+      return "my-" + Array.from(arr, (n) => alphabet[n % alphabet.length]).join("");
+    }
+    return "my-" + Array.from({ length: 5 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+  }
+  function relayWebOrigin(relayUrl) {
+    const raw = String(relayUrl || DEFAULT_OFFICIAL_RELAY_URL2).trim() || DEFAULT_OFFICIAL_RELAY_URL2;
+    return raw.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://").replace(/\/v1\/agent\/?$/i, "").replace(/\/+$/, "");
+  }
+  function buildAccessUrl(relayUrl, slug) {
+    const cleanSlug = String(slug || "").trim().toLowerCase();
+    if (!cleanSlug) return "";
+    return `${relayWebOrigin(relayUrl)}/${cleanSlug}`;
+  }
   function createRemoteTab({
     net: net2,
     doc,
@@ -7251,43 +7340,54 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     let form = null;
     let devices = [];
     let pairingRequests = [];
-    let activeOffer = null;
     let renamingDeviceId = null;
     let renameValue = "";
     let resetConfirmStep = false;
+    let showPin = false;
+    let showCustomRelay = false;
     let loading = false;
     let busy = false;
     let feedback = null;
     let pollTimer = null;
-    let tickTimer = null;
     function stopTimers() {
       if (pollTimer !== null) {
         clearIntervalFn(pollTimer);
         pollTimer = null;
       }
-      if (tickTimer !== null) {
-        clearIntervalFn(tickTimer);
-        tickTimer = null;
-      }
     }
     function startTimers() {
       stopTimers();
       pollTimer = setIntervalFn(() => {
-        refreshPairingRequests().catch(() => {
-        });
-      }, 3e3);
-      tickTimer = setIntervalFn(() => {
-        if (activeOffer) {
-          const left = Math.ceil((activeOffer.expiresAtMs - Date.now()) / 1e3);
-          if (left <= 0) {
-            activeOffer = null;
-            render();
-          } else {
-            const timerEl = root?.querySelector?.("[data-qr-countdown]");
-            if (timerEl) timerEl.textContent = `有效期剩余 ${formatCountdown2(left)}`;
-          }
+        if (isRelay) {
+          refreshPairingRequests().catch(() => {
+          });
+        } else {
+          refreshLiveStatus().catch(() => {
+          });
         }
-      }, 1e3);
+      }, 4e3);
+    }
+    async function refreshLiveStatus() {
+      if (isRelay || busy) return;
+      const [sRes, devRes] = await Promise.all([
+        fetchRemoteStatus(net2),
+        fetchRemoteDevices(net2)
+      ]);
+      let changed = false;
+      if (sRes.ok) {
+        const prevKey = `${status?.state}:${status?.slug_status}:${status?.sessions}:${status?.devices}`;
+        const nextKey = `${sRes.data?.state}:${sRes.data?.slug_status}:${sRes.data?.sessions}:${sRes.data?.devices}`;
+        status = sRes.data;
+        if (prevKey !== nextKey) changed = true;
+      }
+      if (devRes.ok) {
+        const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+        if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
+          devices = nextDevs;
+          changed = true;
+        }
+      }
+      if (changed) render();
     }
     async function refreshPairingRequests() {
       const res = await fetchPairingRequests(net2);
@@ -7318,9 +7418,13 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         if (sRes.ok) status = sRes.data;
         if (cfgRes.ok) {
           settings2 = cfgRes.data;
+          const relayUrl = settings2.relay_url || DEFAULT_OFFICIAL_RELAY_URL2;
+          if (relayUrl !== DEFAULT_OFFICIAL_RELAY_URL2) showCustomRelay = true;
           form = {
             enabled: Boolean(settings2.enabled),
-            relay_url: settings2.relay_url || "",
+            relay_url: relayUrl,
+            custom_slug: settings2.custom_slug || "",
+            access_pin: settings2.access_pin || "",
             agent_name: settings2.agent_name || "",
             allow_folder_browse: settings2.allow_folder_browse !== false,
             allow_global_settings: Boolean(settings2.allow_global_settings),
@@ -7341,13 +7445,45 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     }
     async function saveSettings() {
       if (isRelay || !form || busy) return;
+      const cleanSlug = String(form.custom_slug || "").trim().toLowerCase();
+      const cleanPin = String(form.access_pin || "").trim();
+      if (form.enabled) {
+        if (!cleanSlug || !SLUG_RE.test(cleanSlug)) {
+          feedback = { text: "请填写有效的专属路径后缀（2–32 位小写字母、数字、连字符或下划线，以字母或数字开头）", tone: "warn" };
+          render();
+          return;
+        }
+        if (RESERVED_SLUGS.has(cleanSlug)) {
+          feedback = { text: `「${cleanSlug}」为系统保留词，请换一个专属后缀`, tone: "warn" };
+          render();
+          return;
+        }
+        if (!PIN_RE.test(cleanPin)) {
+          feedback = { text: "请设置完整的 6 位纯数字访问密码", tone: "warn" };
+          render();
+          return;
+        }
+      } else {
+        if (cleanSlug && (!SLUG_RE.test(cleanSlug) || RESERVED_SLUGS.has(cleanSlug))) {
+          feedback = { text: "专属路径后缀格式无效或使用了系统保留词", tone: "warn" };
+          render();
+          return;
+        }
+        if (cleanPin && !PIN_RE.test(cleanPin)) {
+          feedback = { text: "访问密码必须是 6 位纯数字", tone: "warn" };
+          render();
+          return;
+        }
+      }
       busy = true;
       feedback = null;
       render();
       try {
         const payload = {
           enabled: Boolean(form.enabled),
-          relay_url: String(form.relay_url || "").trim(),
+          relay_url: String(form.relay_url || "").trim() || DEFAULT_OFFICIAL_RELAY_URL2,
+          custom_slug: cleanSlug,
+          access_pin: cleanPin,
           agent_name: String(form.agent_name || "").trim() || "我的电脑",
           allow_folder_browse: Boolean(form.allow_folder_browse),
           allow_global_settings: Boolean(form.allow_global_settings),
@@ -7356,9 +7492,16 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         const res = await saveRemoteSettings(net2, payload);
         if (res.ok) {
           settings2 = res.data.settings || payload;
+          form.custom_slug = settings2.custom_slug || cleanSlug;
+          form.access_pin = settings2.access_pin || cleanPin;
           status = res.data.status || status;
-          feedback = { text: "远程访问配置已保存", tone: "ok" };
-          if (typeof onNotify === "function") onNotify(feedback.text, "ok");
+          const devRes = await fetchRemoteDevices(net2);
+          if (devRes.ok) devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+          feedback = {
+            text: settings2.enabled && form.custom_slug ? `配置已保存！专属链接已就绪：${buildAccessUrl(settings2.relay_url, form.custom_slug)}` : "远程访问配置已保存",
+            tone: "ok"
+          };
+          if (typeof onNotify === "function") onNotify("远程访问配置已保存", "ok");
         } else {
           feedback = { text: errorMessage(res, "保存远程访问配置失败"), tone: "error" };
         }
@@ -7389,43 +7532,6 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         render();
       }
     }
-    async function generatePairingQr() {
-      if (isRelay || busy) return;
-      busy = true;
-      feedback = null;
-      render();
-      try {
-        const res = await createRemotePairing(net2);
-        if (res.ok && res.data?.pairing_url) {
-          const ttl = Math.max(10, Number(res.data.expires_in) || 300);
-          activeOffer = {
-            url: res.data.pairing_url,
-            expiresAtMs: Date.now() + ttl * 1e3
-          };
-          feedback = { text: "已生成一次性配对二维码，请用手机扫码并核对下方 6 位校验码", tone: "ok" };
-        } else {
-          feedback = { text: errorMessage(res, "生成配对二维码失败，请先确认已连接中继"), tone: "error" };
-        }
-      } catch {
-        feedback = { text: "生成配对二维码失败", tone: "error" };
-      } finally {
-        busy = false;
-        render();
-      }
-    }
-    async function cancelPairingQr() {
-      if (isRelay || busy) return;
-      busy = true;
-      render();
-      try {
-        await cancelRemotePairing(net2);
-        activeOffer = null;
-        feedback = { text: "已取消当前配对二维码", tone: "info" };
-      } finally {
-        busy = false;
-        render();
-      }
-    }
     async function handlePairingDecision(attemptId, accept) {
       if (busy) return;
       busy = true;
@@ -7434,14 +7540,13 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       try {
         const res = accept ? await confirmPairingRequest(net2, attemptId) : await rejectPairingRequest(net2, attemptId);
         if (res.ok) {
-          feedback = { text: accept ? "已确认配对，该设备现可端到端加密访问塔台" : "已拒绝该配对请求", tone: accept ? "ok" : "info" };
-          if (accept) activeOffer = null;
+          feedback = { text: accept ? "已允许该设备访问" : "已拒绝该请求", tone: accept ? "ok" : "info" };
           await load();
           return;
         }
-        feedback = { text: errorMessage(res, "处理配对请求失败"), tone: "error" };
+        feedback = { text: errorMessage(res, "处理请求失败"), tone: "error" };
       } catch {
-        feedback = { text: "处理配对请求失败", tone: "error" };
+        feedback = { text: "处理请求失败", tone: "error" };
       } finally {
         busy = false;
         render();
@@ -7480,11 +7585,11 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       try {
         const res = await revokeRemoteDevice(net2, deviceId);
         if (res.ok) {
-          feedback = { text: `已撤销设备「${name || deviceId}」的访问权限`, tone: "ok" };
+          feedback = { text: `已移除设备「${name || deviceId}」的免密缓存权限`, tone: "ok" };
           await load();
           return;
         }
-        feedback = { text: errorMessage(res, "撤销设备失败"), tone: "error" };
+        feedback = { text: errorMessage(res, "移除设备失败"), tone: "error" };
       } finally {
         busy = false;
         render();
@@ -7499,12 +7604,13 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         const res = await resetRemoteIdentity(net2);
         if (res.ok) {
           resetConfirmStep = false;
-          activeOffer = null;
-          feedback = { text: "已重置本机加密身份密钥，所有旧配对设备均已失效，请重新扫码配对", tone: "warn" };
+          feedback = { text: "已重置本机加密身份密钥，所有旧授权设备的免密缓存均已失效", tone: "warn" };
           await load();
           return;
         }
-        feedback = { text: errorMessage(res, "重置本机身份密钥失败"), tone: "error" };
+        feedback = { text: errorMessage(res, "重置身份密钥失败"), tone: "error" };
+      } catch {
+        feedback = { text: "重置身份密钥失败", tone: "error" };
       } finally {
         busy = false;
         render();
@@ -7523,68 +7629,66 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "div",
             { className: "cn-card-title-group" },
-            el(doc, "h4", { className: "cn-card-title", text: "待确认配对请求" }),
+            el(doc, "h4", { className: "cn-card-title", text: "待确认访问请求" }),
             badge(doc, `${pairingRequests.length} 个待处理`, pairingRequests.length ? "warn" : "muted")
-          ),
-          el(doc, "button", {
-            type: "button",
-            className: "cn-btn cn-btn-secondary",
-            disabled: busy,
-            text: "刷新请求",
-            on: { click: () => refreshPairingRequests() }
-          })
+          )
         )
       );
-      if (!pairingRequests.length) {
-        section.append(el(doc, "p", { className: "cn-muted", text: "当前没有等待确认的新设备。手机扫描二维码后，此处将弹出 6 位安全校验码。" }));
-        return section;
-      }
       for (const req of pairingRequests) {
         const code = String(req.verification_code || "------");
-        const card = el(
-          doc,
-          "div",
-          { className: "cn-sas-card", dataset: { attemptId: req.attempt_id } },
+        section.append(
           el(
             doc,
             "div",
-            { className: "cn-sas-meta" },
-            el(doc, "strong", { className: "cn-sas-device", text: req.device_name || "新手机设备" }),
-            el(doc, "span", { className: "cn-muted", text: `请核对手机屏幕显示的 6 位校验码完全一致后再点击允许（剩余 ${req.expires_in ?? "--"} 秒）` })
-          ),
-          el(doc, "div", { className: "cn-sas-code", dataset: { sasCode: code }, text: code }),
-          el(
-            doc,
-            "div",
-            { className: "cn-btn-row" },
-            el(doc, "button", {
-              type: "button",
-              className: "cn-btn cn-btn-primary",
-              disabled: busy,
-              text: "允许配对",
-              dataset: { pairingAction: "confirm", attemptId: req.attempt_id },
-              on: { click: () => handlePairingDecision(req.attempt_id, true) }
-            }),
-            el(doc, "button", {
-              type: "button",
-              className: "cn-btn cn-btn-danger-ghost",
-              disabled: busy,
-              text: "拒绝",
-              dataset: { pairingAction: "reject", attemptId: req.attempt_id },
-              on: { click: () => handlePairingDecision(req.attempt_id, false) }
-            })
+            { className: "cn-sas-card", dataset: { attemptId: req.attempt_id } },
+            el(
+              doc,
+              "div",
+              { className: "cn-sas-meta" },
+              el(doc, "strong", { className: "cn-sas-device", text: req.device_name || "新设备" })
+            ),
+            el(doc, "div", { className: "cn-sas-code", dataset: { sasCode: code }, text: code }),
+            el(
+              doc,
+              "div",
+              { className: "cn-btn-row" },
+              el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-primary",
+                disabled: busy,
+                text: "允许",
+                dataset: { pairingAction: "confirm", attemptId: req.attempt_id },
+                on: { click: () => handlePairingDecision(req.attempt_id, true) }
+              }),
+              el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-danger-ghost",
+                disabled: busy,
+                text: "拒绝",
+                dataset: { pairingAction: "reject", attemptId: req.attempt_id },
+                on: { click: () => handlePairingDecision(req.attempt_id, false) }
+              })
+            )
           )
         );
-        section.append(card);
       }
       return section;
     }
-    function renderQrSection() {
+    function renderAccessEntrySection() {
+      const savedSlug = settings2?.custom_slug || "";
+      const activeUrl = status?.access_url || buildAccessUrl(settings2?.relay_url || form?.relay_url, savedSlug);
       const online = status?.state === "online";
+      const slugTaken = status?.slug_status === "taken";
+      const ready = Boolean(settings2?.enabled && savedSlug && settings2?.access_pin && online && !slugTaken);
+      let badgeEl;
+      if (slugTaken) badgeEl = badge(doc, "后缀已被占用", "error");
+      else if (ready) badgeEl = badge(doc, "专属链接已生效", "ok");
+      else if (settings2?.enabled && savedSlug && settings2?.access_pin) badgeEl = badge(doc, "等待连上中继…", "info");
+      else badgeEl = badge(doc, "保存上方专属后缀与 6 位密码后生效", "muted");
       const card = el(
         doc,
         "div",
-        { className: "cn-card cn-qr-section", dataset: { section: "pairing-qr" } },
+        { className: "cn-card cn-qr-section", dataset: { section: "remote-access-link" } },
         el(
           doc,
           "div",
@@ -7593,43 +7697,22 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "div",
             { className: "cn-card-title-group" },
-            el(doc, "h4", { className: "cn-card-title", text: "扫码配对手机" }),
-            badge(doc, online ? "可生成二维码" : "需先连上中继", online ? "ok" : "muted")
-          ),
-          el(
-            doc,
-            "div",
-            { className: "cn-btn-row" },
-            el(doc, "button", {
-              type: "button",
-              className: "cn-btn cn-btn-primary",
-              disabled: busy || !online,
-              text: activeOffer ? "重新生成配对二维码" : "生成手机配对二维码",
-              dataset: { action: "generate-qr" },
-              on: { click: () => generatePairingQr() }
-            }),
-            activeOffer ? el(doc, "button", {
-              type: "button",
-              className: "cn-btn cn-btn-secondary",
-              disabled: busy,
-              text: "取消配对",
-              dataset: { action: "cancel-qr" },
-              on: { click: () => cancelPairingQr() }
-            }) : null
+            el(doc, "h4", { className: "cn-card-title", text: "专属远程控制入口（任意设备通用）" }),
+            badgeEl
           )
         ),
+        slugTaken && status?.slug_error ? noticeBox(doc, status.slug_error, "error") : null,
         el(doc, "p", {
           className: "cn-muted",
-          text: "二维码完全在本地浏览器离线绘制，一次性密钥不会经过任何第三方服务；手机扫码后需在本页核对 6 位校验码。"
+          text: "手机、平板或其他电脑打开此固定链接（或直接扫码），首次输入你设置的 6 位数字密码即可进入，无需回到这台电脑点确认；验证一次后远端浏览器会自动持久缓存，后续打开直接免密秒进。"
         })
       );
-      if (activeOffer) {
-        const remaining = Math.max(0, Math.ceil((activeOffer.expiresAtMs - Date.now()) / 1e3));
+      if (activeUrl && savedSlug) {
         let qrBox;
         try {
-          qrBox = el(doc, "div", { className: "cn-qr-frame" }, createQrSvgElement(doc, activeOffer.url, { className: "cn-qr-svg" }));
+          qrBox = el(doc, "div", { className: "cn-qr-frame" }, createQrSvgElement(doc, activeUrl, { className: "cn-qr-svg" }));
         } catch {
-          qrBox = noticeBox(doc, "配对链接较长，请使用下方「复制配对链接」发送到手机打开。", "warn");
+          qrBox = null;
         }
         card.append(
           el(
@@ -7642,16 +7725,15 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               "div",
               { className: "cn-qr-info" },
               el(doc, "div", {
-                className: "cn-qr-countdown",
-                dataset: { qrCountdown: "1" },
-                text: `有效期剩余 ${formatCountdown2(remaining)}`
+                className: "cn-muted",
+                text: "固定专属控制链接（长期有效，可收藏书签或发到任意设备）"
               }),
               el(doc, "input", {
                 type: "text",
                 className: "cn-input cn-mono",
-                value: activeOffer.url,
+                value: activeUrl,
                 readOnly: true,
-                dataset: { field: "pairing-url" }
+                dataset: { field: "access-url" }
               }),
               el(
                 doc,
@@ -7659,13 +7741,13 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
                 { className: "cn-btn-row" },
                 el(doc, "button", {
                   type: "button",
-                  className: "cn-btn cn-btn-secondary",
-                  text: "复制配对链接",
-                  dataset: { action: "copy-pairing-url" },
+                  className: "cn-btn cn-btn-primary",
+                  text: "复制专属链接",
+                  dataset: { action: "copy-access-url" },
                   on: {
                     click: async () => {
-                      const ok = await copyToClipboard(activeOffer.url, copyText);
-                      feedback = { text: ok ? "配对链接已复制到剪贴板" : "复制失败，请手动选中复制", tone: ok ? "ok" : "warn" };
+                      const ok = await copyToClipboard(activeUrl, copyText);
+                      feedback = { text: ok ? "专属访问链接已复制到剪贴板" : "复制失败，请手动选中复制", tone: ok ? "ok" : "warn" };
                       render();
                     }
                   }
@@ -7690,13 +7772,13 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "div",
             { className: "cn-card-title-group" },
-            el(doc, "h4", { className: "cn-card-title", text: "已配对设备" }),
+            el(doc, "h4", { className: "cn-card-title", text: "已授权免密设备" }),
             badge(doc, `${devices.length} 台`, "neutral")
           )
         )
       );
       if (!devices.length) {
-        card.append(el(doc, "p", { className: "cn-muted", text: "暂无已配对的远程设备。" }));
+        card.append(el(doc, "p", { className: "cn-muted", text: "暂无已缓存的远程浏览器。远端设备首次输入 6 位密码通过验证后将显示在此处。" }));
         return card;
       }
       const list = el(doc, "div", { className: "cn-list" });
@@ -7749,7 +7831,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             ),
             el(doc, "div", {
               className: "cn-muted cn-meta-line",
-              text: `配对时间：${formatTimestamp(dev.paired_at)} · 最近活跃：${formatTimestamp(dev.last_seen)}`
+              text: `首次验证：${formatTimestamp(dev.paired_at)} · 最近活跃：${formatTimestamp(dev.last_seen)}`
             })
           ),
           !isRenaming ? el(
@@ -7774,7 +7856,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               type: "button",
               className: "cn-btn cn-btn-danger-ghost",
               disabled: busy,
-              text: "撤销",
+              text: "移除授权",
               dataset: { deviceAction: "revoke", deviceId: dev.device_id },
               on: { click: () => handleRevoke(dev.device_id, dev.name) }
             })
@@ -7791,9 +7873,9 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
       if (isRelay) {
         root.append(
-          noticeBox(doc, "中继开关、生成二维码、设备列表与身份重置仅限电脑端操作；您可作为已配对设备协助确认下方待处理的配对请求。", "info"),
-          renderPendingRequestsSection()
+          noticeBox(doc, "当前为远程连接模式；专属链接、6 位访问密码、已授权设备管理与身份重置仅限电脑本机操作。", "info")
         );
+        if (pairingRequests.length > 0) root.append(renderPendingRequestsSection());
         return;
       }
       if (loading && !form) {
@@ -7801,6 +7883,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         return;
       }
       const stMeta = RELAY_STATE_META[status?.state] || { label: status?.state || "未知", tone: "neutral" };
+      const originPrefix = `${relayWebOrigin(form?.relay_url)}/`;
       if (pairingRequests.length > 0) {
         root.append(renderPendingRequestsSection());
       }
@@ -7816,7 +7899,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "div",
             { className: "cn-card-title-group" },
-            el(doc, "h4", { className: "cn-card-title", text: "远程中继连接" }),
+            el(doc, "h4", { className: "cn-card-title", text: "远程访问与专属密码设置" }),
             badge(doc, stMeta.label, stMeta.tone)
           ),
           el(
@@ -7847,28 +7930,110 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               checked: form.enabled,
               disabled: busy,
               dataset: { field: "remote-enabled" },
-              on: { change: (e) => {
-                form.enabled = Boolean(e.target.checked);
-                render();
-              } }
+              on: {
+                change: (e) => {
+                  form.enabled = Boolean(e.target.checked);
+                  if (form.enabled && !form.custom_slug) form.custom_slug = randomSlugSuffix();
+                  render();
+                }
+              }
             }),
-            el(doc, "span", { text: "启用端到端加密远程访问" })
+            el(doc, "span", { text: "启用远程控制访问（端到端加密传输）" })
           ),
           el(
             doc,
             "div",
             { className: "cn-field" },
-            el(doc, "label", { className: "cn-field-label", text: "中继服务地址（Relay URL）" }),
+            el(
+              doc,
+              "div",
+              { className: "cn-card-head" },
+              el(doc, "label", { className: "cn-field-label", text: `自定义专属链接后缀（完整地址：${originPrefix}${form.custom_slug || "<你的后缀>"}）` }),
+              el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-secondary",
+                disabled: busy,
+                text: "随机生成后缀",
+                dataset: { action: "random-slug" },
+                on: {
+                  click: () => {
+                    form.custom_slug = randomSlugSuffix();
+                    render();
+                  }
+                }
+              })
+            ),
             el(doc, "input", {
               type: "text",
-              className: "cn-input",
-              value: form.relay_url,
-              placeholder: "填写您的中继服务地址（支持 TLS 加密 WebSocket）",
+              className: "cn-input cn-mono",
+              value: form.custom_slug,
+              placeholder: "例如：xue 或 my-mac（2–32 位字母/数字/连字符）",
               disabled: busy,
-              dataset: { field: "relay-url" },
-              on: { input: (e) => {
-                form.relay_url = e.target.value;
-              } }
+              dataset: { field: "custom-slug" },
+              on: {
+                input: (e) => {
+                  form.custom_slug = String(e.target.value || "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+                  if (e.target.value !== form.custom_slug) e.target.value = form.custom_slug;
+                }
+              }
+            })
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-field" },
+            el(
+              doc,
+              "div",
+              { className: "cn-card-head" },
+              el(doc, "label", { className: "cn-field-label", text: "6 位数字访问密码（修改密码后旧浏览器的免密缓存会自动失效）" }),
+              el(
+                doc,
+                "div",
+                { className: "cn-btn-row" },
+                el(doc, "button", {
+                  type: "button",
+                  className: "cn-btn cn-btn-secondary",
+                  disabled: busy,
+                  text: showPin ? "隐藏密码" : "显示密码",
+                  dataset: { action: "toggle-pin-visibility" },
+                  on: { click: () => {
+                    showPin = !showPin;
+                    render();
+                  } }
+                }),
+                el(doc, "button", {
+                  type: "button",
+                  className: "cn-btn cn-btn-secondary",
+                  disabled: busy,
+                  text: "随机 6 位密码",
+                  dataset: { action: "random-pin" },
+                  on: {
+                    click: () => {
+                      form.access_pin = randomDigits(6);
+                      showPin = true;
+                      render();
+                    }
+                  }
+                })
+              )
+            ),
+            el(doc, "input", {
+              type: showPin ? "text" : "password",
+              inputMode: "numeric",
+              maxLength: 6,
+              className: "cn-input cn-mono",
+              value: form.access_pin,
+              placeholder: "输入 6 位纯数字密码（如 168888）",
+              disabled: busy,
+              dataset: { field: "access-pin" },
+              on: {
+                input: (e) => {
+                  const clean = String(e.target.value || "").replace(/\D+/g, "").slice(0, 6);
+                  form.access_pin = clean;
+                  if (e.target.value !== clean) e.target.value = clean;
+                }
+              }
             })
           ),
           el(
@@ -7887,6 +8052,61 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
                 form.agent_name = e.target.value;
               } }
             })
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-field" },
+            el(
+              doc,
+              "div",
+              { className: "cn-card-head" },
+              el(doc, "label", { className: "cn-field-label", text: "中继服务地址" }),
+              el(
+                doc,
+                "div",
+                { className: "cn-btn-row" },
+                form.relay_url === DEFAULT_OFFICIAL_RELAY_URL2 ? badge(doc, "官方默认", "info") : null,
+                el(doc, "button", {
+                  type: "button",
+                  className: "cn-btn cn-btn-secondary",
+                  disabled: busy,
+                  text: showCustomRelay ? "收起中继地址" : "自定义自建中继",
+                  on: { click: () => {
+                    showCustomRelay = !showCustomRelay;
+                    render();
+                  } }
+                })
+              )
+            ),
+            showCustomRelay ? el(
+              doc,
+              "div",
+              { className: "cn-btn-row" },
+              el(doc, "input", {
+                type: "text",
+                className: "cn-input cn-mono cn-field-grow",
+                value: form.relay_url,
+                placeholder: DEFAULT_OFFICIAL_RELAY_URL2,
+                disabled: busy,
+                dataset: { field: "relay-url" },
+                on: { input: (e) => {
+                  form.relay_url = e.target.value;
+                } }
+              }),
+              form.relay_url !== DEFAULT_OFFICIAL_RELAY_URL2 ? el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-secondary",
+                disabled: busy,
+                text: "恢复官方默认",
+                on: {
+                  click: () => {
+                    form.relay_url = DEFAULT_OFFICIAL_RELAY_URL2;
+                    render();
+                  }
+                }
+              }) : null
+            ) : null
           ),
           el(
             doc,
@@ -7931,7 +8151,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
               type: "button",
               className: "cn-btn cn-btn-primary",
               disabled: busy,
-              text: busy ? "保存中…" : "保存远程设置",
+              text: busy ? "保存中…" : "保存并启用专属链接",
               dataset: { action: "save-remote-settings" },
               on: { click: () => saveSettings() }
             })
@@ -7939,10 +8159,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         ) : null
       );
       root.append(cfgCard);
-      root.append(renderQrSection());
-      if (pairingRequests.length === 0) {
-        root.append(renderPendingRequestsSection());
-      }
+      root.append(renderAccessEntrySection());
       root.append(renderDevicesSection());
       const dangerCard = el(
         doc,
@@ -7951,7 +8168,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         el(doc, "h4", { className: "cn-card-title", text: "重置本机加密身份密钥" }),
         el(doc, "p", {
           className: "cn-muted",
-          text: "重置后本机将生成全新的 Ed25519 身份密钥，所有已配对手机与浏览器的会话将立即作废并需要重新扫码配对。"
+          text: "重置后本机将生成全新的身份密钥，所有已缓存免密访问的远程浏览器将立即失效，需重新输入 6 位密码。"
         }),
         resetConfirmStep ? el(
           doc,
@@ -7961,7 +8178,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             type: "button",
             className: "cn-btn cn-btn-danger",
             disabled: busy,
-            text: "确认重置并作废全部已配对设备",
+            text: "确认重置并清空全部设备授权",
             dataset: { action: "confirm-reset-identity" },
             on: { click: () => handleResetIdentity() }
           }),
@@ -9090,6 +9307,10 @@ function antigravityUsesCli(){
 
 function antigravitySidecarConnected(){
   return typeof antigravityStatus!=='undefined'&&!!antigravityStatus?.sidecar_connected
+}
+
+function antigravitySidecarTitle(){
+  return (typeof antigravityStatus!=='undefined'&&antigravityStatus?.sidecar_title)||'SessionBoard App Bridge'
 }
 
 function renderAntigravityTransportControl(isAntigravity){
@@ -10333,7 +10554,7 @@ function antigravityStateText(task){
   if(task?.status==='running')return appMode?'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时自动在原会话继续。':'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
   if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   if(activeFollowup?.notice)return activeFollowup.notice;
-  if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「SessionBoard App Bridge」。';
+  if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「'+antigravitySidecarTitle()+'」。';
   return '';
 }
 
@@ -10465,7 +10686,7 @@ function renderComposer(task){
       $('effort-select').disabled=true;
       $('model-select').title=$('effort-select').title='App 原会话直连模式沿用桌面端当前模型；切换为 Turbo CLI 后可按轮选择模型';
       $('relay-state').textContent=connected?'Antigravity · App 原会话直连就绪':'Antigravity · 需在 App 启用桥接';
-      $('relay-state').title=connected?'追问与新建任务通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端原会话执行，沿用桌面端账号与订阅额度':'请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」';
+      $('relay-state').title=connected?'追问与新建任务直接在 Antigravity 桌面端原会话执行，沿用桌面端账号与订阅额度':'请打开 Antigravity 桌面端，在左侧 Automations 面板启用「'+antigravitySidecarTitle()+'」';
       $('relay-state').className='relay-state '+(connected?'connected':'disconnected');
       $('channel-dot')?.classList?.toggle?.('disconnected',!connected);
     }else{
@@ -12609,7 +12830,7 @@ async function awaitNewSession(data){
     }
     await refresh()
   }
-  if(!data.threadId||!tasks.some(task=>task.session_id===data.threadId))throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「SessionBoard App Bridge」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
+  if(!data.threadId||!tasks.some(task=>task.session_id===data.threadId))throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「'+antigravitySidecarTitle()+'」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
 }
 
 function openNewTask(preset={}){
@@ -13875,14 +14096,19 @@ $('create-new-task').addEventListener('click',()=>{
 
   function updateHealthIndicator(summary){
     const dot=typeof $==='function'?$('health-status-dot'):null;
+    const labelEl=typeof $==='function'?$('health-status-label'):null;
     const badge=typeof $==='function'?$('health-issue-badge'):null;
     const btn=typeof $==='function'?$('open-health'):null;
     if(!summary)return;
     const status=summary.overall_status||'ok';
     const issues=Number(summary.issue_count)||0;
+    const isReady=status==='ok'&&issues<=0;
     if(dot){
       dot.classList.remove('is-ok','is-warn','is-error');
       dot.classList.add(status==='error'?'is-error':status==='warn'?'is-warn':'is-ok');
+    }
+    if(labelEl){
+      labelEl.textContent=isReady?'就绪':'健康状态';
     }
     if(badge){
       badge.hidden=issues<=0;
@@ -13890,7 +14116,7 @@ $('create-new-task').addEventListener('click',()=>{
       badge.classList.toggle('is-warn',status==='warn');
     }
     if(btn){
-      btn.title=issues>0?'健康状态：发现 '+issues+' 项待处理问题，点击查看并一键修复':'健康状态：全部正常';
+      btn.title=issues>0?'健康状态：发现 '+issues+' 项待处理问题，点击查看并一键修复':'系统已就绪（点击查看各端状态）';
     }
   }
 

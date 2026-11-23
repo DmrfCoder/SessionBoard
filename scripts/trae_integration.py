@@ -64,7 +64,7 @@ def owned_command(command, data):
         return False
 
 
-def merge_hooks(existing, command=None, data=None, workspace=None):
+def merge_hooks(existing, command=None, data=None, workspace=None, *, global_only=False):
     data=Path(data or Path.home()/'.codex'/DATA_NAME)
     value=json.loads(json.dumps(existing))
     if not isinstance(value,dict) or not isinstance(value.get('hooks',{}),dict):
@@ -81,6 +81,9 @@ def merge_hooks(existing, command=None, data=None, workspace=None):
                 if own and workspace is not None:
                     args=shlex.split(hook.get('command',''))
                     own=args[-2:]==['--workspace',str(workspace)]
+                elif own and global_only:
+                    args=shlex.split(hook.get('command',''))
+                    own='--workspace' not in args
                 if not own:entries.append(hook)
             if entries:retained.append({**group,'hooks':entries})
         hooks[event]=retained
@@ -90,6 +93,17 @@ def merge_hooks(existing, command=None, data=None, workspace=None):
             if event=='PreToolUse':entry['matcher']='*'
             hooks.setdefault(event,[]).append(entry)
     return value
+
+
+def global_registered(data):
+    path = Path(data) / 'trae-installations.json'
+    if not path.is_file():
+        return False
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return bool(isinstance(value, dict) and value.get('global'))
 
 
 def registrations(data):
@@ -174,21 +188,43 @@ def uninstall(data):
     extension=None
     if records or (data/'trae-native-workspaces.json').is_file():
         extension=trae_native_install.uninstall(data)
+    registry=data/'trae-installations.json'
+    if registry.is_file():
+        try:
+            reg_val=json.loads(registry.read_text())
+            if isinstance(reg_val,dict) and (reg_val.get('global') or reg_val.get('workspaces')):
+                reg_val['global']=False
+                reg_val['workspaces']=[]
+                atomic_json(registry,reg_val)
+        except (OSError,ValueError):
+            pass
     return {'hooks_removed':changed,'extension':extension,'data_preserved':str(data)}
 
 
-def hook_plan(workspace, data, *, scope='user', native_channel=False):
-    workspace=Path(workspace).resolve();data=Path(data).resolve()
-    if not workspace.is_dir():raise ValueError('TRAE workspace does not exist')
+def hook_plan(workspace=None, data=None, *, scope='user', native_channel=False):
+    if data is None:
+        raise ValueError('TRAE data directory is required')
+    data=Path(data).resolve()
+    is_global = workspace is None or (isinstance(workspace, str) and not workspace.strip())
     location=json.loads((data/'runtime-location.json').read_text())
     runtime=Path(location['root']).resolve()
     if data/'runtime/releases' not in runtime.parents or not (runtime/'scripts/trae_hook.py').is_file():
         raise ValueError('Install this project runtime before its TRAE integration')
     if (data/'service-disabled.json').is_file():raise ValueError('This project is uninstalled; install it before enabling TRAE')
-    home=data.parent.parent
+    home=Path.home() if data.parent.name == 'Application Support' else data.parent.parent
     global_path=home/('.trae-cn' if (home/'.trae-cn').is_dir() else '.trae')/'hooks.json'
     runner=data/'trae'/'run-python.sh'
     command=shlex.join(['/bin/sh',str(runner),'-B',str(data/'trae-hook-client.py')])
+    if is_global:
+        files=[{'path':str(global_path),'command':command,'workspace_filter':None,'global_only':True}]
+        result={'workspace':None,'global':True,'data_dir':str(data),'runtime_root':str(runtime),
+                'scope':'user','files':files,'native_channel':False,'original_session_only':True}
+        for item in files:
+            path=Path(item['path']);existing=json.loads(path.read_text()) if path.is_file() else {}
+            item['hooks']=merge_hooks(existing,item['command'],data,None,global_only=True)
+        return result
+    workspace=Path(workspace).resolve()
+    if not workspace.is_dir():raise ValueError('TRAE workspace does not exist')
     files=[]
     if scope in {'project','both'}:
         files.append({'path':str(workspace/'.trae/hooks.json'),'command':command,'workspace_filter':None})
@@ -196,7 +232,7 @@ def hook_plan(workspace, data, *, scope='user', native_channel=False):
         files.append({'path':str(global_path),'command':command+' --workspace '+shlex.quote(str(workspace)),
                       'workspace_filter':str(workspace)})
     if not files:raise ValueError('Invalid TRAE Hook scope')
-    result={'workspace':str(workspace),'data_dir':str(data),'runtime_root':str(runtime),
+    result={'workspace':str(workspace),'global':False,'data_dir':str(data),'runtime_root':str(runtime),
             'scope':scope,'files':files,'native_channel':native_channel,'original_session_only':True}
     for item in files:
         path=Path(item['path']);existing=json.loads(path.read_text()) if path.is_file() else {}
@@ -230,12 +266,23 @@ def install_hooks(plan):
     changed=[]
     for item in plan['files']:
         path=Path(item['path']);existing=json.loads(path.read_text()) if path.is_file() else {}
-        updated=merge_hooks(existing,item['command'],data,item['workspace_filter'])
+        is_global_item = bool(item.get('global_only'))
+        updated=merge_hooks(existing,item['command'],data,item['workspace_filter'],global_only=is_global_item)
         if updated!=existing:
-            atomic_json(report/(('user-' if item['workspace_filter'] else 'project-')+'hooks-before.json'),existing)
+            prefix = 'user-global-' if is_global_item else ('user-' if item['workspace_filter'] else 'project-')
+            atomic_json(report/(prefix+'hooks-before.json'),existing)
             atomic_json(path,updated);changed.append(str(path))
     registry=data/'trae-installations.json'
     value=json.loads(registry.read_text()) if registry.is_file() else {'workspaces':[]}
+    if plan.get('global'):
+        value['global'] = True
+        value['global_hooks_path'] = plan['files'][0]['path']
+        value.setdefault('workspaces', [])
+        atomic_json(registry, value)
+        result={'ok':True,'workspace':None,'global':True,'hooks_changed':changed,'scope':'user',
+                'runtime_root':plan['runtime_root'],'report_dir':str(report),'window_reloaded':False}
+        atomic_json(report/'report.json',result)
+        return result
     entries=value.setdefault('workspaces',[])
     entries[:]=[entry for entry in entries if entry.get('workspace')!=plan['workspace']]
     record={'workspace':plan['workspace'],'scope':plan['scope']}
@@ -264,8 +311,20 @@ def reinstall_registered(data):
             raise ValueError('Invalid retained native workspace authorization')
         native_enabled={str(Path(item).resolve()) for item in native_raw}
         records=registrations(data)
+        has_global=global_registered(data)
     except (OSError,ValueError,TypeError,KeyError) as exc:
         return {'ok':False,'restored':[],'failed':[{'phase':'registration','error':str(exc)[:1000]}]}
+    if has_global:
+        try:
+            gplan=hook_plan(None,data,scope='user',native_channel=False)
+            greceipt=install_hooks(gplan)
+            if greceipt.get('ok') is not True:
+                raise RuntimeError('Formal global TRAE integration restoration was not confirmed')
+            result['restored'].append({'workspace':None,'global':True,'scope':'user',
+                                       'native_channel':False,'hooks_changed':greceipt.get('hooks_changed',[])})
+        except Exception as exc:
+            result['ok']=False
+            result['failed'].append({'workspace':None,'phase':'restore','restored':False,'error':str(exc)[:1000]})
     seen=set()
     for record in records:
         raw=record.get('workspace') if isinstance(record,dict) else None

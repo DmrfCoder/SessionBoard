@@ -99,26 +99,44 @@ function replaceOnce(text, find, replacement, what) {
 }
 
 // The shell's files as {path: Buffer}, plus the CSP. Pure: reads web/src and assets/vendor, writes nothing.
-export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets/vendor')} = {}) {
+export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets/vendor'), basePath = ''} = {}) {
   const manifest = readManifest(src);
   const shell = manifest.shell;
   if (!shell?.modules || !Array.isArray(shell.styles)) throw new Error('manifest.json: "shell" must name modules and styles');
+  const cleanBase = basePath ? '/' + String(basePath).replace(/^\/+|\/+$/g, '') : '';
   const page = assemble({src, modules: null});
   const files = new Map();
   // The address plus a Subresource Integrity attribute: index.html then pins every file by its full SHA-256.
   const add = (name, data) => {
     const bytes = Buffer.from(data);
     files.set(name, bytes);
-    return `/${name}" integrity="sha256-${createHash('sha256').update(bytes).digest('base64')}`;
+    return `${cleanBase}/${name}" integrity="sha256-${createHash('sha256').update(bytes).digest('base64')}`;
   };
 
   const css = [page.styles, ...shell.styles.map((file) => fs.readFileSync(path.join(src, file), 'utf8').replace(/\n$/, ''))].join('\n') + '\n';
   const js = await bundleModules({src, entry: shell.modules});
   const legacy = page.legacy + '\n';
   let html = fs.readFileSync(path.join(src, 'index.html'), 'utf8');
-  // The local page's static icon points at the board's API; over the relay the shell sets it after
-  // connecting, from the encrypted channel (web/src/shell.js).
-  html = replaceOnce(html, '  <link rel="icon" type="image/png" href="api/host-icons/claude.png">\n', '', 'the static <link rel="icon">');
+  if (cleanBase) {
+    html = replaceOnce(
+      html,
+      '  <title>Tower</title>\n',
+      `  <meta name="board-base-path" content="${cleanBase}">\n  <title>Tower</title>\n`,
+      'the <title> tag',
+    );
+  }
+  // The local page carries static favicon links; strip them in index.html for the strict-CSP relay shell, which
+  // mounts its Tower SVG + static /favicon.ico + /apple-touch-icon.png immediately on boot (web/src/shell.js).
+  html = replaceOnce(
+    html,
+    "  <link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%231c2945'/%3E%3Cstop offset='100%25' stop-color='%230a1224'/%3E%3C/linearGradient%3E%3CradialGradient id='glow' cx='50%25' cy='38%25' r='52%25'%3E%3Cstop offset='0%25' stop-color='%2329adfa' stop-opacity='.26'/%3E%3Cstop offset='100%25' stop-color='%231a4d99' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(%23bg)' stroke='%23ffffff' stroke-opacity='.14' stroke-width='.6'/%3E%3Crect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(%23glow)'/%3E%3Cg transform='translate(2.64 2.64) scale(.78)'%3E%3Cpolygon points='5.5,6.6 18.5,6.6 16.3,11 7.7,11' fill='%2338bdf8' fill-opacity='.38' stroke='%23f8fafc' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpath d='M10 6.6L10.5 11M14 6.6L13.5 11' stroke='%23f8fafc' stroke-width='1.3' stroke-linecap='round'/%3E%3Cpath d='M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8' stroke='%23f8fafc' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='2.2' r='1.35' fill='%2356dcff'/%3E%3C/g%3E%3C/svg%3E\">\n"
+    + '  <link rel="alternate icon" type="image/x-icon" href="/favicon.ico">\n'
+    + '  <link rel="apple-touch-icon" href="/apple-touch-icon.png">\n',
+    '',
+    'the static <link rel="icon"> group',
+  );
+  files.set('favicon.ico', fs.readFileSync(path.join(ROOT, 'assets/favicon.ico')));
+  files.set('apple-touch-icon.png', fs.readFileSync(path.join(ROOT, 'assets/apple-touch-icon.png')));
   html = replaceOnce(html, `<style>\n${PLACEHOLDERS.styles}\n</style>`, `<link rel="stylesheet" href="${add('assets/' + hashedName('board', '.css', css), css)}">`, 'the <style> placeholder');
   for (const [file, stem] of VENDOR) {
     const data = fs.readFileSync(path.join(vendorDir, file));
@@ -132,8 +150,8 @@ export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets
 }
 
 // Write the shell into `out` (emptied first), with csp.txt, SHA256SUMS and files.json.
-export async function writeShell(out) {
-  const {files, csp} = await buildShell();
+export async function writeShell(out, {basePath = ''} = {}) {
+  const {files, csp} = await buildShell({basePath});
   fs.rmSync(out, {recursive: true, force: true});
   const list = [];
   for (const [name, data] of files) {
@@ -148,18 +166,19 @@ export async function writeShell(out) {
 }
 
 async function main(argv) {
-  let out = null, shell = false;
+  let out = null, shell = false, basePath = '';
   const also = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--out' && i + 1 < argv.length) out = path.resolve(argv[++i]);
     else if (argv[i] === '--also' && i + 1 < argv.length) also.push(path.resolve(argv[++i]));
+    else if (argv[i] === '--base-path' && i + 1 < argv.length) basePath = argv[++i];
     else if (argv[i] === '--shell') shell = true;
-    else throw new Error(`unknown argument ${argv[i]}; usage: node web/build.mjs [--out FILE] [--also FILE]... | --shell [--out DIR]`);
+    else throw new Error(`unknown argument ${argv[i]}; usage: node web/build.mjs [--out FILE] [--also FILE]... | --shell [--base-path /tower] [--out DIR]`);
   }
   if (shell) {
     if (also.length) throw new Error('--also cannot be used with --shell');
     out ??= path.join(ROOT, 'build/shell');
-    const list = await writeShell(out);
+    const list = await writeShell(out, {basePath});
     const shown = path.relative(ROOT, out);
     console.log(`built the relay shell in ${shown.startsWith('..') ? out : shown} (${list.length} files, ${list.reduce((s, f) => s + f.bytes, 0)} bytes)`);
     return;

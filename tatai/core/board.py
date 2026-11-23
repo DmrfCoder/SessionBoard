@@ -445,6 +445,8 @@ class Board(ThreadingHTTPServer):
             allow_global_settings=bool(settings['allow_global_settings']),
             confirmation_timeout=int(settings['confirmation_timeout']),
             agent_name=settings['agent_name'],
+            custom_slug=settings.get('custom_slug', ''),
+            access_pin=settings.get('access_pin', ''),
             legacy_forwarding_headers=False,
             allow_insecure_loopback=bool(opts.get('allow_insecure_loopback', False)),
             use_system_proxy=bool(opts.get('use_system_proxy', False)),
@@ -495,6 +497,16 @@ class Board(ThreadingHTTPServer):
             if service is not None:
                 service.stop()
                 self._relay_service = None
+            old_pin = old_settings.get('access_pin') or ''
+            old_slug = old_settings.get('custom_slug') or ''
+            pin_changed = bool(old_pin) and new_settings.get('access_pin', '') != old_pin
+            slug_changed = bool(old_slug) and new_settings.get('custom_slug', '') != old_slug
+            if pin_changed or slug_changed:
+                try:
+                    from tatai.remote.device_store import PersistentDeviceRegistry
+                    PersistentDeviceRegistry(paths.DATA_DIR).load().clear()
+                except Exception:
+                    pass
             self._relay_settings = dict(new_settings)
             new_service = self._build_relay_service(new_settings)
             self._relay_service = new_service
@@ -621,6 +633,19 @@ class Board(ThreadingHTTPServer):
         snap['crypto_available'] = has_crypto
         snap['websockets_available'] = has_ws
         snap.setdefault('retry_in', None)
+        slug = settings.get('custom_slug') or ''
+        snap.setdefault('custom_slug', slug or None)
+        snap['has_pin'] = bool(settings.get('access_pin'))
+        snap.setdefault('slug_status', None)
+        snap.setdefault('slug_error', None)
+        if not snap.get('access_url') and slug and settings.get('relay_url'):
+            try:
+                from tatai.remote.link import RelayEndpoint
+                snap['access_url'] = RelayEndpoint(settings['relay_url'], allow_insecure).access_url(slug)
+            except ValueError:
+                snap['access_url'] = None
+        else:
+            snap.setdefault('access_url', None)
         snap.setdefault('pending_pairings', 0)
         snap['capabilities'] = {
             remote_routes.FOLDER_BROWSE: bool(settings['allow_folder_browse']),

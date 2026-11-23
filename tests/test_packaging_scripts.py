@@ -471,22 +471,22 @@ class PackagingScriptsTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f'build-release-dmg.sh failed:\n{proc.stdout}\n{proc.stderr}')
 
-        dmg = dist_dir / 'Tatai-1.0.0-universal.dmg'
-        sha = dist_dir / 'Tatai-1.0.0-universal.dmg.sha256'
-        app = dist_dir / 'Tatai.app'
+        dmg = dist_dir / 'Tower-1.0.0-universal.dmg'
+        sha = dist_dir / 'Tower-1.0.0-universal.dmg.sha256'
+        app = dist_dir / 'Tower.app'
         self.assertTrue(dmg.is_file())
         self.assertTrue(sha.is_file())
         self.assertTrue(app.is_dir())
 
         plist = plistlib.loads((app / 'Contents' / 'Info.plist').read_bytes())
-        self.assertEqual(plist['CFBundleName'], 'Tatai')
-        self.assertEqual(plist['CFBundleExecutable'], 'Tatai')
-        self.assertEqual(plist['CFBundleDisplayName'], '塔台')
-        self.assertEqual(plist['CFBundleIdentifier'], 'net.jofun.tatai')
+        self.assertEqual(plist['CFBundleName'], 'Tower')
+        self.assertEqual(plist['CFBundleExecutable'], 'Tower')
+        self.assertEqual(plist['CFBundleDisplayName'], 'Tower')
+        self.assertEqual(plist['CFBundleIdentifier'], 'net.jofun.tower')
         self.assertEqual(plist['CFBundleShortVersionString'], '1.0.0')
 
-        # Bundled plugins inside Tatai.app must use formal tatai* names.
-        for plugin_name in ('tatai', 'tatai-claude', 'tatai-antigravity'):
+        # Bundled plugins inside Tower.app must use formal tower* names.
+        for plugin_name in ('tower', 'tower-claude', 'tower-antigravity'):
             self.assertTrue((app / 'Contents' / 'Resources' / 'plugins' / plugin_name).is_dir(), plugin_name)
 
         # Source checkout must stay untouched on legacy profile (D2).

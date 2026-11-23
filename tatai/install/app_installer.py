@@ -54,7 +54,7 @@ REQUIRED_PAYLOAD_SCRIPTS = (
     'scripts/service_runtime.py',
 )
 PLUGIN_GLOB_PREFIX = 'session-board'
-PLUGIN_GLOB_PREFIXES = ('session-board', 'tatai')
+PLUGIN_GLOB_PREFIXES = ('session-board', 'tatai', 'tower')
 _EXISTING_INSTALL_MARKERS = (
     'auth-settings.json',
     'board-state.sqlite3',

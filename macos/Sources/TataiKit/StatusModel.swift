@@ -11,15 +11,15 @@ public enum StatusIndicator: Equatable, Sendable {
     case unread(Int)
     case running
 
-    /// SF Symbol drawn as a template image in the status bar.
+    /// Icon identifier rendered as a template image in the status bar.
     public var symbolName: String {
         switch self {
         case .error: return "exclamationmark.triangle"
-        case .paused: return "pause.circle"
-        case .starting: return "antenna.radiowaves.left.and.right.slash"
-        case .attention: return "exclamationmark.bubble"
-        case .unread: return "bubble.left"
-        case .running: return "antenna.radiowaves.left.and.right"
+        case .paused: return "tower.paused"
+        case .starting: return "tower.starting"
+        case .attention: return "tower.attention"
+        case .unread: return "tower.unread"
+        case .running: return "tower.running"
         }
     }
 

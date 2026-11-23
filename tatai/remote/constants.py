@@ -81,6 +81,17 @@ EVENT_STREAM_TYPE = 'text/event-stream'
 DEFAULT_MAX_DEVICES = 5
 DEFAULT_MAX_CLIENTS = 8
 
+# Custom URL slug + 6-digit PIN unlock.
+MIN_SLUG_BYTES = 2
+MAX_SLUG_BYTES = 32
+PIN_DIGITS = 6
+MAX_PIN_FAILURES = 5
+PIN_LOCKOUT_SECONDS = 60
+RESERVED_SLUGS = frozenset({
+    'assets', 'licenses', 'v1', 'pair', 'tasks', 'api', 'healthz',
+    'index.html', 'sha256sums', 'files.json', 'static', 'favicon.ico',
+})
+
 
 class InnerType:
     """Second byte of every end-to-end message carried inside DATA envelopes."""
@@ -89,6 +100,10 @@ class InnerType:
     PAIR_AUTH = 0x03
     PAIR_DONE = 0x04
     PAIR_WAIT = 0x05
+    PIN_HELLO = 0x06
+    PIN_REPLY = 0x07
+    PIN_AUTH = 0x08
+    PIN_DONE = 0x09
     HELLO = 0x10
     HELLO_REPLY = 0x11
     AUTH = 0x12
@@ -101,6 +116,8 @@ class EnvelopeType:
     CHALLENGE = 0x01
     AGENT_AUTH = 0x02
     AGENT_READY = 0x03
+    AGENT_SLUG = 0x04
+    AGENT_SLUG_ACK = 0x05
     CONN_OPEN = 0x10
     CONN_READY = 0x11
     CONN_CLOSE = 0x12
@@ -112,6 +129,8 @@ class EnvelopeType:
     CLIENT_OPEN = 0x40
     CLIENT_OPENED = 0x41
     CLIENT_DATA = 0x42
+    CLIENT_OPEN_SLUG = 0x43
+    CLIENT_SLUG_OPENED = 0x44
 
 
 class MuxType:
@@ -157,11 +176,15 @@ class ErrorCode:
     PAIRING_REJECTED = 35
     PAIRING_UNCONFIRMED = 36
     PAIRING_SUPERSEDED = 37
+    PIN_INVALID = 38
+    PIN_LOCKED = 39
     AGENT_OFFLINE = 40
     AGENT_AUTH_FAILED = 41
     RATE_LIMITED = 42
     TOO_MANY_CLIENTS = 43
     QUOTA_EXCEEDED = 44
+    SLUG_TAKEN = 45
+    SLUG_NOT_FOUND = 46
     CANCELLED = 50
     REFUSED_STREAM = 51
     INTERNAL_ERROR = 53

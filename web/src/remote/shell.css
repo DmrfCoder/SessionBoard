@@ -7,6 +7,10 @@ body.tatai-overlay-open>.shell,body.tatai-overlay-open>.modal-backdrop,body.tata
 .tatai-card .tatai-hint{font-size:12px;color:#6b7c8d}
 .tatai-card .tatai-warning{font-size:12px;color:#7a4b12;background:#fff7ea;border:1px solid #f0dcb5;border-radius:8px;padding:8px 10px}
 .tatai-input{display:block;width:100%;border:1px solid #cbd8e2;border-radius:8px;padding:10px;color:#253545;background:#fff;font:inherit;font-size:16px}
+.tatai-pin-input{letter-spacing:.32em;font-size:22px;font-weight:700;text-align:center;font-variant-numeric:tabular-nums}
+.tatai-field-label{display:block;margin:12px 0 6px;font-size:12px;font-weight:650;color:#485e72}
+.tatai-details{margin-top:10px;font-size:12px;color:#6b7c8d}
+.tatai-details summary{cursor:pointer;user-select:none}
 .tatai-input:focus-visible,.tatai-card button:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
 .tatai-code-label{margin-top:14px;font-size:12px;font-weight:700;color:#485e72}
 .tatai-code{margin:4px 0 6px;font-size:40px;font-weight:750;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:#184a75;text-align:center}

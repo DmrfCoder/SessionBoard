@@ -6,14 +6,19 @@
 
   function updateHealthIndicator(summary){
     const dot=typeof $==='function'?$('health-status-dot'):null;
+    const labelEl=typeof $==='function'?$('health-status-label'):null;
     const badge=typeof $==='function'?$('health-issue-badge'):null;
     const btn=typeof $==='function'?$('open-health'):null;
     if(!summary)return;
     const status=summary.overall_status||'ok';
     const issues=Number(summary.issue_count)||0;
+    const isReady=status==='ok'&&issues<=0;
     if(dot){
       dot.classList.remove('is-ok','is-warn','is-error');
       dot.classList.add(status==='error'?'is-error':status==='warn'?'is-warn':'is-ok');
+    }
+    if(labelEl){
+      labelEl.textContent=isReady?'就绪':'健康状态';
     }
     if(badge){
       badge.hidden=issues<=0;
@@ -21,7 +26,7 @@
       badge.classList.toggle('is-warn',status==='warn');
     }
     if(btn){
-      btn.title=issues>0?'健康状态：发现 '+issues+' 项待处理问题，点击查看并一键修复':'健康状态：全部正常';
+      btn.title=issues>0?'健康状态：发现 '+issues+' 项待处理问题，点击查看并一键修复':'系统已就绪（点击查看各端状态）';
     }
   }
 

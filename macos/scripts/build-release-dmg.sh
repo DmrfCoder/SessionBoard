@@ -19,7 +19,7 @@ repo=$(CDPATH= cd -- "$here/.." && pwd)
 
 output_dir="$repo/dist"
 version="${VERSION:-1.0.0}"
-profile="tatai"
+profile="tower"
 python_src="${TATAI_BUNDLED_PYTHON_SRC:-}"
 python_cache_dir="${PYTHON_CACHE_DIR:-$here/.build/python-cache}"
 python_runtime_dir="${PYTHON_RUNTIME_DIR:-$here/.build/python-runtime}"
@@ -110,8 +110,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$profile" in
-    tatai|legacy) ;;
-    *) echo "build-release-dmg: 不支持的 profile（仅支持 tatai 或 legacy）: $profile" >&2; exit 2 ;;
+    tower|tatai|legacy) ;;
+    *) echo "build-release-dmg: 不支持的 profile（仅支持 tower、tatai 或 legacy）: $profile" >&2; exit 2 ;;
 esac
 
 if [ ! -x "$build_python" ]; then

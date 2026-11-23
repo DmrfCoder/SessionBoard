@@ -209,6 +209,8 @@ test('whenConnected: waits while connecting, times out, aborts, and fails at onc
   noCrypto.start(A);
   assert.deepEqual([noCrypto.status.state, noCrypto.status.reason], ['stopped', 'crypto']);
   assert.equal(relayEndpoint({ protocol: 'https:', host: 'relay.example.cn' }), 'wss://relay.example.cn/v1/client');
+  assert.equal(relayEndpoint({ protocol: 'https:', host: 'jofun.net', pathname: '/tower/' }), 'wss://jofun.net/tower/v1/client');
+  assert.equal(relayEndpoint({ protocol: 'https:', host: 'jofun.net', pathname: '/tower/pair' }), 'wss://jofun.net/tower/v1/client');
   assert.equal(relayEndpoint({ protocol: 'http:', host: '127.0.0.1:8080' }), 'ws://127.0.0.1:8080/v1/client');
 });
 

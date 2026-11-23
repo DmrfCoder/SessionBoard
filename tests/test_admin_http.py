@@ -295,9 +295,9 @@ class AdminHttpTest(unittest.TestCase):
         self.assertEqual(set(body['hosts'].keys()), {'codex', 'claude', 'antigravity', 'trae'})
         self.assertEqual(body['hosts']['codex']['version_status'], 'supported')
         self.assertEqual(body['hosts']['claude']['version_status'], 'unverified')
-        self.assertEqual(body['hosts']['claude']['health_level'], 'warn')
+        self.assertEqual(body['hosts']['claude']['health_level'], 'ok')
         self.assertEqual(body['hosts']['trae']['version_status'], 'missing')
-        self.assertEqual(body['hosts']['antigravity']['health_level'], 'warn')  # sidecar disconnected in app mode
+        self.assertEqual(body['hosts']['antigravity']['health_level'], 'ok')
         self.assertEqual(body['spool_pending'], 2)
         self.assertEqual(body['hook_failures']['total'], 3)
         self.assertEqual(body['hook_failures']['recent_24h'], 2)
@@ -514,6 +514,7 @@ class AdminHttpTest(unittest.TestCase):
             'onboarding_completed': False,
             'onboarding_dismissed': False,
             'auto_open_at_login': True,
+            'enabled_endpoints': None,
         })
         self.assertFalse(storage.db_exists(self.data_dir))
 
@@ -523,6 +524,7 @@ class AdminHttpTest(unittest.TestCase):
             'onboarding_completed': False,
             'onboarding_dismissed': False,
             'auto_open_at_login': True,
+            'enabled_endpoints': None,
         })
 
         # Invalid field / type rejected with 400
@@ -530,18 +532,22 @@ class AdminHttpTest(unittest.TestCase):
         self.assertEqual(st_err1, 400)
         st_err2, _ = self._request('PUT', '/api/admin/app-prefs', {'auto_open_at_login': 'yes'})
         self.assertEqual(st_err2, 400)
+        st_err3, _ = self._request('PUT', '/api/admin/app-prefs', {'enabled_endpoints': ['invalid_ep']})
+        self.assertEqual(st_err3, 400)
 
         # Partial update persists and surfaces in /api/summary
         seq_before = self.board.event_seq
         st_put, put_body = self._request('PUT', '/api/admin/app-prefs', {
             'onboarding_completed': True,
             'auto_open_at_login': False,
+            'enabled_endpoints': ['codex_app', 'antigravity_app'],
         })
         self.assertEqual(st_put, 200)
         self.assertTrue(put_body['ok'])
         self.assertTrue(put_body['onboarding_completed'])
         self.assertFalse(put_body['onboarding_dismissed'])
         self.assertFalse(put_body['auto_open_at_login'])
+        self.assertEqual(put_body['enabled_endpoints'], ['codex_app', 'antigravity_app'])
         self.assertGreater(self.board.event_seq, seq_before)
 
         st_sum2, summary2 = self._request('GET', '/api/summary', principal='local_tool')
@@ -550,7 +556,16 @@ class AdminHttpTest(unittest.TestCase):
             'onboarding_completed': True,
             'onboarding_dismissed': False,
             'auto_open_at_login': False,
+            'enabled_endpoints': ['codex_app', 'antigravity_app'],
         })
+
+        # Health should be Ready ('ok', 0 issues) when user enabled a subset of hosts and they are installed!
+        self.fake_adapters['claude']._configured = False
+        self.fake_adapters['claude']._install_status = 'not_installed'
+        st_h, h_body = self._request('GET', '/api/admin/health?probe=1')
+        self.assertEqual(st_h, 200)
+        self.assertEqual(h_body['overall_status'], 'ok')
+        self.assertEqual(h_body['issue_count'], 0)
 
 
 if __name__ == '__main__':

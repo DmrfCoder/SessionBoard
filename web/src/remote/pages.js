@@ -24,6 +24,123 @@ export function needPairingPage(layer, doc, {records = [], onOpen = () => {}, ti
   );
 }
 
+// One-time 6-digit PIN unlock screen for custom URL access (`https://jofun.net/tower/<slug>`).
+export function pinUnlockPage(layer, doc, {
+  initialSlug = '',
+  defaultName = '远程浏览器',
+  lead = null,
+  records = [],
+  onOpen = () => {},
+  onSubmit = async () => {},
+  storageWarning = null,
+} = {}) {
+  let busy = false;
+  let slugVal = initialSlug || '';
+  let pinVal = '';
+  let nameVal = defaultName;
+  let errText = '';
+
+  const render = () => {
+    const hasFixedSlug = Boolean(initialSlug);
+    const slugInput = hasFixedSlug
+      ? null
+      : h(doc, 'input', {
+          id: 'tatai-slug-input',
+          class: 'tatai-input',
+          maxlength: '128',
+          autocomplete: 'off',
+          autocapitalize: 'none',
+          spellcheck: 'false',
+          placeholder: COPY.pin.slugPlaceholder,
+          value: slugVal,
+          disabled: busy ? 'disabled' : null,
+        });
+    const pinInput = h(doc, 'input', {
+      id: 'tatai-pin-input',
+      class: 'tatai-input tatai-pin-input',
+      type: 'password',
+      inputmode: 'numeric',
+      pattern: '[0-9]*',
+      maxlength: '6',
+      autocomplete: 'one-time-code',
+      placeholder: COPY.pin.pinPlaceholder,
+      value: pinVal,
+      disabled: busy ? 'disabled' : null,
+    });
+    const nameInput = h(doc, 'input', {
+      id: 'tatai-device-name',
+      class: 'tatai-input',
+      maxlength: '96',
+      autocomplete: 'off',
+      value: nameVal,
+      disabled: busy ? 'disabled' : null,
+    });
+    const errorEl = h(doc, 'div', {class: 'modal-error', role: 'alert', text: errText});
+    const submitBtn = h(doc, 'button', {
+      class: 'send',
+      type: 'button',
+      text: busy ? COPY.pin.unlockingButton : COPY.pin.unlockButton,
+      disabled: busy ? 'disabled' : null,
+    });
+
+    const submit = async () => {
+      if (busy) return;
+      slugVal = slugInput ? slugInput.value : initialSlug;
+      pinVal = pinInput.value.replace(/\D+/g, '').slice(0, 6);
+      nameVal = nameInput.value;
+      busy = true;
+      errText = '';
+      render();
+      try {
+        await onSubmit({slug: slugVal, pin: pinVal, deviceName: nameVal});
+      } catch (err) {
+        busy = false;
+        errText = err?.userMessage || err?.message || COPY.pin.errors.failed;
+        pinVal = '';
+        render();
+      }
+    };
+
+    if (slugInput) {
+      slugInput.addEventListener('input', (e) => { slugVal = e.target.value; });
+      slugInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') pinInput.focus?.(); });
+    }
+    pinInput.addEventListener('input', (e) => {
+      const digits = String(e.target.value || '').replace(/\D+/g, '').slice(0, 6);
+      if (e.target.value !== digits) e.target.value = digits;
+      pinVal = digits;
+      if (digits.length === 6 && (hasFixedSlug || slugVal.trim())) submit();
+    });
+    pinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+    nameInput.addEventListener('input', (e) => { nameVal = e.target.value; });
+    submitBtn.addEventListener('click', submit);
+
+    layer.show(
+      h(doc, 'h2', {text: hasFixedSlug ? COPY.pin.titleWithSlug(initialSlug) : COPY.pin.titleNoSlug}),
+      lead ? h(doc, 'p', {class: 'tatai-lead', text: lead}) : null,
+      h(doc, 'p', {text: hasFixedSlug ? COPY.pin.introWithSlug : COPY.pin.introNoSlug}),
+      storageWarning ? h(doc, 'p', {class: 'tatai-hint', text: storageWarning}) : null,
+      slugInput ? h(doc, 'label', {class: 'tatai-field-label', for: 'tatai-slug-input', text: COPY.pin.slugLabel}) : null,
+      slugInput,
+      h(doc, 'label', {class: 'tatai-field-label', for: 'tatai-pin-input', text: COPY.pin.pinLabel}),
+      pinInput,
+      h(
+        doc,
+        'details',
+        {class: 'tatai-details'},
+        h(doc, 'summary', {text: `${COPY.pin.deviceNameLabel}：${nameVal}`}),
+        nameInput,
+      ),
+      errorEl,
+      h(doc, 'div', {class: 'modal-actions'}, submitBtn),
+      otherComputers(doc, records, onOpen),
+    );
+    (slugInput && !slugVal ? slugInput : pinInput).focus?.();
+  };
+
+  render();
+}
+
 export function messagePage(layer, doc, {title, body, actions = []}) {
   layer.show(
     h(doc, 'h2', {text: title}),

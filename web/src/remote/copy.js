@@ -2,7 +2,7 @@
 // Wording of the outcomes follows the specification's suggestions (relay-protocol.md, section 12).
 
 export const COPY = Object.freeze({
-  product: '塔台',
+  product: 'Tower',
 
   // ----- status bar -------------------------------------------------------------------------------------
   via: '经中继连接',
@@ -15,7 +15,7 @@ export const COPY = Object.freeze({
   }),
   reason: Object.freeze({
     unreachable: '连不上中继服务器，请检查手机网络',
-    offline: '电脑不在线：请确认电脑已开机、塔台正在运行并已联网',
+    offline: '电脑不在线：请确认电脑已开机、Tower 正在运行并已联网',
     rekey: '正在更新加密连接…',
     busy: '连接太多，请稍后再试',
     quota: '今日中继流量额度已用完，明天再试',
@@ -42,7 +42,7 @@ export const COPY = Object.freeze({
 
   // ----- explanation pages -----------------------------------------------------------------------------
   needPairingTitle: '需要先在电脑上扫码配对',
-  needPairingBody: '在电脑上打开塔台，进入「设置 → 远程访问与设备 → 生成手机配对二维码」，然后用这个浏览器扫码。'
+  needPairingBody: '在电脑上打开 Tower，进入「设置 → 远程访问与设备 → 生成手机配对二维码」，然后用这个浏览器扫码。'
     + '配对按浏览器计：在哪个浏览器里扫码，就在哪个浏览器里使用（微信、飞书里的内置浏览器各算一个）。',
   needPairingHint: '二维码只在 10 分钟内有效，并且只能用一次。',
   removedTitle: '这台设备已被电脑移除',
@@ -55,7 +55,7 @@ export const COPY = Object.freeze({
 
   // ----- pairing page ---------------------------------------------------------------------------------
   pairTitle: '配对这个浏览器',
-  pairIntro: '配对后，就可以在这个浏览器里通过中继访问电脑上的塔台。内容端到端加密，中继看不到。',
+  pairIntro: '配对后，就可以在这个浏览器里通过中继访问电脑上的 Tower。内容端到端加密，中继看不到。',
   deviceNameLabel: '设备名称（电脑上会显示这个名字）',
   deviceNameInvalid: '设备名称不能为空，最长 96 字节（约 32 个汉字），不能包含控制字符',
   startPairing: '开始配对',
@@ -79,7 +79,7 @@ export const COPY = Object.freeze({
   linkMalformedTitle: '配对链接不完整',
   linkMalformedBody: '二维码链接缺少内容或已被改动。请直接用浏览器扫码，不要手动复制链接。',
   linkVersionTitle: '配对链接的版本不受支持',
-  linkVersionBody: '这个页面比电脑上的塔台旧，请刷新页面后重新扫码。',
+  linkVersionBody: '这个页面比电脑上的 Tower 旧，请刷新页面后重新扫码。',
   cryptoTitle: '这个浏览器不支持加密连接',
   storageMissing: '这个浏览器不能长期保存配对（可能处于隐私模式），关闭页面后需要重新扫码。',
 
@@ -90,15 +90,44 @@ export const COPY = Object.freeze({
     pairing_invalid: ['二维码已失效，请在电脑上刷新', '二维码 10 分钟内有效且只能用一次。请在电脑上生成新的二维码再扫。'],
     pairing_superseded: ['这个二维码已被另一台设备使用，请在电脑上刷新', '如果那不是你，请在电脑上检查已配对设备并移除陌生设备。'],
     device_limit: ['电脑上的已配对设备数已满', '请先在电脑上移除不再使用的设备，再重新扫码。'],
-    agent_offline: ['电脑不在线', '请确认电脑已开机、塔台正在运行并已联网，然后重新扫码。'],
+    agent_offline: ['电脑不在线', '请确认电脑已开机、Tower 正在运行并已联网，然后重新扫码。'],
     unreachable: ['连不上中继服务器', '请检查手机网络后重试。'],
     busy: ['连接太多，请稍后再试', '稍等片刻后重新扫码。'],
     quota: ['今日中继流量额度已用完', '明天再试，或在电脑上查看额度说明。'],
-    unsupported_version: ['版本不兼容', '请刷新页面；如果仍不行，请更新电脑上的塔台。'],
+    unsupported_version: ['版本不兼容', '请刷新页面；如果仍不行，请更新电脑上的 Tower。'],
     tampered: ['连接异常，已断开（可能被篡改）', '配对没有完成。请换个网络后重新扫码。'],
     timeout: ['连接超时', '网络太慢或中断了，请重新扫码。'],
     cancelled: ['已取消配对', '需要时请重新扫码。'],
     storage: ['无法保存配对', '浏览器拒绝了存储（可能处于隐私模式或空间不足）。请换用普通模式后重新扫码。'],
     failed: ['配对没有完成', '请在电脑上重新生成二维码后再试。'],
+  }),
+
+  // ----- custom URL + 6-digit PIN unlock ---------------------------------------------------------------
+  pin: Object.freeze({
+    titleWithSlug: (slug) => `访问「${slug}」`,
+    titleNoSlug: '远程访问 Tower',
+    introWithSlug: '首次在这个浏览器打开，请输入电脑端设置的 6 位数字访问密码；验证通过后本浏览器会自动记住，下次直接进入。',
+    introNoSlug: '输入你在电脑端 Tower「设置 → 远程访问与设备」里配置的专属后缀（或完整链接）与 6 位访问密码；验证一次后本浏览器会自动记住。',
+    reauthLead: '电脑端已更换访问密码或移除了本浏览器缓存，请重新输入 6 位访问密码。',
+    slugLabel: '专属后缀（或完整专属链接）',
+    slugPlaceholder: '例如 xue 或 https://jofun.net/tower/xue',
+    pinLabel: '6 位访问密码',
+    pinPlaceholder: '输入 6 位数字密码',
+    deviceNameLabel: '本机备注名（在电脑端授权列表中显示）',
+    unlockButton: '验证并进入看板',
+    unlockingButton: '正在加密验证…',
+    slugInvalid: '请填写有效的专属后缀（2–32 位字母、数字、下划线或连字符）',
+    pinInvalidFormat: '请输入完整的 6 位纯数字密码',
+    errors: Object.freeze({
+      pin_invalid: '访问密码不正确，请核对电脑端设置的 6 位数字密码后重试。',
+      pin_locked: '密码连续输错次数过多，已进入 60 秒安全保护冷却，请稍后再试。',
+      slug_not_found: '未找到该专属后缀，请确认电脑端 Tower 已开启远程访问并保存了该专属后缀。',
+      agent_offline: '电脑当前不在线：请确认你的电脑已开机、Tower 正在运行并已连接网络。',
+      unreachable: '无法连接中继服务器，请检查当前网络后重试。',
+      busy: '当前连接繁忙，请稍等片刻后重试。',
+      timeout: '连接超时，请检查网络后重试。',
+      storage: '当前浏览器无法保存登录凭证（可能处于受限无痕模式），请换用普通浏览器窗口。',
+      failed: '验证未完成，请检查专属后缀与电脑在线状态后重试。',
+    }),
   }),
 });

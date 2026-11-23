@@ -8,10 +8,17 @@ from tatai import paths
 from tatai.core.approvals import policy as approval_policy
 from tatai.hosts.adapter import (
     HostAdapter,
+    VersionRange,
     build_endpoint_capabilities,
     latest_install_report,
 )
 from tatai.hosts.origins import classify_trae
+
+TRAE_VERSION_RANGE = VersionRange(
+    min_version='3.0.0',
+    max_exclusive='10.0.0',
+    verified_version='3.4.22',
+)
 
 
 def _read_workspaces_list(path):
@@ -21,6 +28,14 @@ def _read_workspaces_list(path):
         return []
     workspaces = data.get('workspaces') if isinstance(data, dict) else None
     return workspaces if isinstance(workspaces, list) else []
+
+
+def _read_global_enabled(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return bool(isinstance(data, dict) and data.get('global'))
 
 
 class TraeAdapter(HostAdapter):
@@ -35,9 +50,7 @@ class TraeAdapter(HostAdapter):
         'Trae.app/Contents/Resources/app/bin/trae',
         'Trae CN.app/Contents/Resources/app/bin/trae-cn',
     )
-    # Per host-matrix.md §6, TRAE has not been verified on a real host yet:
-    # installed TRAE reports `unverified`, absent reports `not_installed`.
-    version_ranges = {'trae': None}
+    version_ranges = {'trae': TRAE_VERSION_RANGE}
 
     def _endpoint_detections(self, cli_info, app_info):
         primary = app_info if app_info.get('installed') else (cli_info if cli_info.get('installed') else app_info)
@@ -46,7 +59,9 @@ class TraeAdapter(HostAdapter):
     def hook_status(self, *, data_dir=None, home=None, board=None):
         data = Path(data_dir) if data_dir is not None else paths.DATA_DIR
         resolved_home = Path(home) if home is not None else Path.home()
-        hook_workspaces = _read_workspaces_list(data / 'trae-installations.json')
+        inst_path = data / 'trae-installations.json'
+        hook_workspaces = _read_workspaces_list(inst_path)
+        global_enabled = _read_global_enabled(inst_path)
         native_workspaces = _read_workspaces_list(data / 'trae-native-workspaces.json')
         user_hooks_present = any(
             (resolved_home / dirname / 'hooks.json').is_file()
@@ -60,7 +75,7 @@ class TraeAdapter(HostAdapter):
                     1 for task in board.sessions.values()
                     if task.get('provider') == 'trae'
                 )
-        configured = bool(hook_workspaces or native_workspaces)
+        configured = bool(global_enabled or hook_workspaces or native_workspaces)
         if configured:
             install_status = 'installed'
         elif last_report and not last_report.get('ok'):
@@ -70,9 +85,10 @@ class TraeAdapter(HostAdapter):
         return {
             'host': self.host_id,
             'configured': configured,
-            'connected': bool(session_count > 0),
+            'connected': bool(session_count > 0 or global_enabled),
             'plugin_id': 'session-board-local.session-board-original-session',
             'plugin_version': None,
+            'global_enabled': global_enabled,
             'workspaces': len(hook_workspaces),
             'native_workspaces': len(native_workspaces),
             'user_hooks_present': user_hooks_present,

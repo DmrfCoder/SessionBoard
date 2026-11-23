@@ -109,6 +109,11 @@ test('Antigravity App mode renders bridge status, disables model/effort, and kee
   assert.equal(fOff.controls.get('prompt').placeholder, '输入消息，直接在 Antigravity 桌面端原会话继续…');
   assert.match(fOff.scope.antigravityStateText(fOff.task), /SessionBoard App Bridge/);
 
+  const fTowerOff = makeFixture({antigravityStatus: {transport_mode: 'app', sidecar_connected: false, sidecar_title: 'Tower App Bridge'}});
+  fTowerOff.scope.renderComposer(fTowerOff.task);
+  assert.match(fTowerOff.scope.antigravityStateText(fTowerOff.task), /Tower App Bridge/);
+  assert.doesNotMatch(fTowerOff.scope.antigravityStateText(fTowerOff.task), /SessionBoard App Bridge/);
+
   // Connected Sidecar
   const fOn = makeFixture({antigravityStatus: {transport_mode: 'app', sidecar_connected: true}});
   fOn.scope.renderComposer(fOn.task);

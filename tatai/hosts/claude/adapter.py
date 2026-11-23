@@ -31,13 +31,13 @@ BUILTIN_CLAUDE_MODELS = (
 )
 
 CLAUDE_CLI_VERSION_RANGE = VersionRange(
-    min_version='2.1.325',
+    min_version='2.0.0',
     max_exclusive='3.0.0',
     verified_version='2.1.330',
 )
 CLAUDE_APP_VERSION_RANGE = VersionRange(
-    min_version='6.0.0',
-    max_exclusive='7.0.0',
+    min_version='1.0.0',
+    max_exclusive='10.0.0',
     verified_version='6.28899.2',
 )
 

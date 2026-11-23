@@ -18,7 +18,7 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai import paths
+from tatai import identity, paths
 from tatai.core.dispatch import dispatch_ready_cli_followups, mark_awaiting_confirmation, resolve_board_session
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.ids import UUID_TEXT
@@ -28,7 +28,13 @@ from tatai.core.prompts import image_prompt
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity import acp as agy_acp
-from tatai.hosts.antigravity.app import _bind_antigravity_app_launch, wake_antigravity_app
+from tatai.hosts.antigravity.app import (
+    _bind_antigravity_app_launch,
+    apply_antigravity_job_result,
+    direct_bridge_available,
+    run_direct_agentapi_job,
+    wake_antigravity_app,
+)
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
 from tatai.hosts.antigravity.state import ANTIGRAVITY_TRANSPORT_MODES, _latest_antigravity_assistant_text, antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, set_antigravity_transport_mode
 from tatai.hosts.antigravity.turns import _use_legacy_agy_cli
@@ -153,65 +159,20 @@ class AntigravityHandlers:
         conv_id = payload.get('conversation_id') if isinstance(payload.get('conversation_id'), str) else None
 
         sidecar = antigravity_sidecar(self.server)
-        job = sidecar.complete(job_id, {
+        result = {
             'ok': ok,
             'returncode': payload.get('returncode'),
             'stdout': stdout[:4000],
             'stderr': stderr[:4000],
             'conversation_id': conv_id,
-        }, notify=False)
+        }
+        job = sidecar.complete(job_id, result, notify=False)
         if job is None:
             self.send_json(200, {'ok': True, 'unknown': True})
             return
 
         try:
-            if job.get('kind') == 'send_message':
-                sid = job.get('session_id')
-                if sid:
-                    if ok:
-                        now = time.time()
-                        sync_req = None
-                        with self.server.lock:
-                            state = self.server.followups.get(sid)
-                            if state and state.get('sidecar_job_id') == job_id and state.get('status') in {'starting', 'waiting_relay'}:
-                                task = self.server.sessions.get(sid)
-                                if task is not None:
-                                    task.update(
-                                        status='running',
-                                        status_pending=False,
-                                        needs_input=False,
-                                        prompt_at=now,
-                                        turn_started_at=now,
-                                        updated_at=now,
-                                        last_activity_at=now,
-                                    )
-                                state.update(status='running', notice=None, error=None, updated_at=now)
-                                sync_req = state.get('client_request_id')
-                        if sync_req:
-                            followup_outbox.sync_from_followup(sid, sync_req, status='running')
-                    else:
-                        err_detail = (stderr or stdout or 'agentapi error').strip()[:240]
-                        stopped_already = False
-                        matches = False
-                        with self.server.lock:
-                            state = self.server.followups.get(sid)
-                            task = self.server.sessions.get(sid)
-                            if (state and state.get('sidecar_job_id') == job_id
-                                    and state.get('status') in {'starting', 'waiting_relay', 'running'}
-                                    and not state.get('stopped')):
-                                matches = True
-                                stopped_already = (
-                                    sid in antigravity_stops(self.server)
-                                    or bool(task and task.get('last_event') == 'board_stopped')
-                                )
-                        if matches:
-                            if stopped_already:
-                                self.server.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
-                            else:
-                                self.server.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}')
-            elif job.get('kind') == 'new_conversation':
-                if ok and conv_id and UUID_TEXT.fullmatch(conv_id.lower()):
-                    _bind_antigravity_app_launch(self.server, job.get('launch_id'), conv_id.lower())
+            apply_antigravity_job_result(self.server, job, result)
         finally:
             sidecar.notify_done(job_id)
         self.send_json(200, {'ok': True})
@@ -274,7 +235,8 @@ class AntigravityHandlers:
                 launch_req_id = 'launch_' + launch_id.replace('-', '')
                 envelope = antigravity_queue.delivery_text(raw_prompt, request_id=launch_req_id)
                 sidecar = antigravity_sidecar(self.server)
-                connected = sidecar.is_connected()
+                direct = direct_bridge_available()
+                connected = True if direct else sidecar.is_connected()
                 with self.server.lock:
                     launch_entry = {
                         'session_id': None,
@@ -290,27 +252,47 @@ class AntigravityHandlers:
                         launch_entry['model'] = model
                     antigravity_launches(self.server)[launch_id] = launch_entry
                 sidecar.register_launch_request(launch_req_id, launch_id)
-                job = sidecar.enqueue(
-                    'new_conversation',
-                    prompt=envelope,
-                    model=model,
-                    launch_id=launch_id,
-                    launch_req_id=launch_req_id,
-                )
-                if not connected:
-                    wake_antigravity_app()
-                done, result, _claimed = sidecar.wait_result(job['job_id'], timeout=SIDECAR_NEW_TIMEOUT)
+                if direct:
+                    result = run_direct_agentapi_job(
+                        {
+                            'job_id': 'direct_' + launch_id[:8],
+                            'kind': 'new_conversation',
+                            'prompt': envelope,
+                            'model': model,
+                            'cwd': root,
+                            'launch_id': launch_id,
+                            'launch_req_id': launch_req_id,
+                        },
+                        timeout=SIDECAR_NEW_TIMEOUT,
+                    )
+                    done = True
+                else:
+                    job = sidecar.enqueue(
+                        'new_conversation',
+                        prompt=envelope,
+                        model=model,
+                        launch_id=launch_id,
+                        launch_req_id=launch_req_id,
+                    )
+                    if not connected:
+                        wake_antigravity_app()
+                    done, result, _claimed = sidecar.wait_result(job['job_id'], timeout=SIDECAR_NEW_TIMEOUT)
                 if not done:
                     if sidecar.cancel_unclaimed(job['job_id']):
                         sidecar.remove_launch_request(launch_req_id)
                         with self.server.lock:
                             antigravity_launches(self.server).pop(launch_id, None)
                         self.send_json(503, {
-                            'error': 'Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」后再新建会话。',
+                            'error': (
+                                'Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「'
+                                + identity.ANTIGRAVITY_SIDECAR_TITLE + '」后再新建会话。'
+                            ),
                         })
                         return
                 elif not result.get('ok'):
                     sidecar.remove_launch_request(launch_req_id)
+                    with self.server.lock:
+                        antigravity_launches(self.server).pop(launch_id, None)
                     err = (result.get('stderr') or result.get('stdout') or 'agentapi error').strip()[:240]
                     self.send_json(503, {'error': 'Antigravity 创建会话失败：' + err})
                     return
@@ -495,7 +477,10 @@ class AntigravityHandlers:
                 self.server.update_followup(session_id, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
                 self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已停止尚未投递的 Antigravity 追问。'})
                 return
-            if task.get('status') != 'running':
+            if task.get('status') != 'running' and not (
+                followup and followup.get('transport') == 'app_sidecar'
+                and followup.get('status') in {'starting', 'waiting_relay'}
+            ):
                 self.send_json(409, {'error': '当前没有正在执行的任务'})
                 return
             antigravity_stops(self.server)[session_id] = time.time()

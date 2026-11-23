@@ -34,7 +34,7 @@ const FAILURE_CATEGORY_LABELS = {
 };
 
 const OVERALL_META = {
-  ok: {label: '全部正常', tone: 'ok'},
+  ok: {label: '已就绪', tone: 'ok'},
   warn: {label: '存在警告', tone: 'warn'},
   error: {label: '需要处理', tone: 'error'},
 };
@@ -213,21 +213,24 @@ export function createHealth({
     }
 
     const alerts = [];
-    if (item.version_status === 'unverified') {
+    if (configured && item.version_status === 'unverified') {
       alerts.push(noticeBox(
         doc,
-        item.status_message || '未验证的版本，可能不稳定（建议留意异常日志或升级至已验证区间）',
-        'warn',
+        item.status_message || '当前版本未经验证，如遇异常可关注更新',
+        'info',
       ));
     }
     for (const issue of item.issues || []) {
       if (issue.code === 'unverified_version') continue;
+      if (!configured && issue.code === 'hooks_not_installed') continue;
       alerts.push(noticeBox(
         doc,
         issue.message || issue.code,
         issue.severity === 'error' ? 'error' : issue.severity === 'warn' ? 'warn' : 'info',
       ));
     }
+
+    const vBadge = configured ? badge(doc, vMeta.label, vMeta.tone) : null;
 
     return el(
       doc,
@@ -242,8 +245,8 @@ export function createHealth({
           'div',
           {className: 'cn-card-title-group'},
           el(doc, 'h4', {className: 'cn-card-title', text: item.display_name || HOST_DISPLAY_NAMES[hostId] || hostId}),
-          badge(doc, vMeta.label, vMeta.tone),
-          badge(doc, configured ? '钩子已安装' : '未安装钩子', configured ? 'ok' : 'muted'),
+          vBadge,
+          badge(doc, configured ? '已启用' : item.installed ? '未启用（按需安装）' : '未检测到', configured ? 'ok' : 'muted'),
           ...extraBadges,
         ),
         el(doc, 'div', {className: 'cn-btn-row'}, ...actions),

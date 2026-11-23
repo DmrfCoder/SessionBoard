@@ -243,7 +243,7 @@ test('the shell erases the pairing fragment at once and opens nothing before the
   context.Tatai.relay.connection.stop();
 });
 
-test('an unpaired browser gets the explanation instead of the board, without connecting', {skip}, async () => {
+test('an unpaired browser gets the slug + 6-digit PIN unlock screen without connecting prematurely', {skip}, async () => {
   const {files} = await shell();
   const code = [...files.entries()].find(([n]) => /^assets\/shell-/.test(n))[1].toString('utf8');
   for (const url of ['https://relay.example.cn/', 'https://relay.example.cn/tasks/x']) {
@@ -251,14 +251,44 @@ test('an unpaired browser gets the explanation instead of the board, without con
     vm.runInContext(code, context);
     await settle();
     assert.deepEqual(replaced, []);
-    assert.ok(texts(doc).includes('需要先在电脑上扫码配对'), texts(doc).join(' | '));
+    assert.ok(texts(doc).includes('远程访问 Tower'), texts(doc).join(' | '));
+    assert.ok([...doc.documentElement.walk()].some((e) => e.id === 'tatai-slug-input'));
+    assert.ok([...doc.documentElement.walk()].some((e) => e.id === 'tatai-pin-input'));
     assert.deepEqual([context.Tatai.relay.connection.status.state, context.Tatai.relay.connection.status.reason], ['stopped', 'unpaired']);
     assert.equal(context.Tatai.net.canStream(), false);
     await assert.rejects(context.Tatai.net.request('/api/sessions'), (err) => err.message === 'Failed to fetch');
     assert.deepEqual(sockets, []);
   }
+  // Visiting /<slug> pre-locks the slug and asks only for the 6-digit PIN
+  const {doc: slugDoc, sockets: slugSockets} = fakeBrowser('https://relay.example.cn/xue');
+  vm.runInContext(code, slugDoc.defaultView ?? fakeBrowser('https://relay.example.cn/xue').context);
+  assert.deepEqual(slugSockets, []);
+
   const {context, doc} = fakeBrowser('https://relay.example.cn/pair');
   vm.runInContext(code, context);
   await settle();
   assert.ok(texts(doc).includes('没有找到配对信息'), 'a /pair visit without a fragment explains itself');
+});
+
+test('subpath relay shell (--base-path /tower) renders 6-digit PIN screen on /tower/<slug> and keeps wss://<host>/tower/v1/client', {skip}, async () => {
+  const {files} = await buildShell({basePath: '/tower'});
+  const html = files.get('index.html').toString('utf8');
+  assert.ok(html.includes('<meta name="board-base-path" content="/tower">'));
+  assert.ok(html.includes('href="/tower/assets/board-'));
+  assert.ok(html.includes('src="/tower/assets/shell-'));
+  const code = [...files.entries()].find(([n]) => /^assets\/shell-/.test(n))[1].toString('utf8');
+
+  const {context, doc, sockets} = fakeBrowser('https://jofun.net/tower/xue');
+  const meta = doc.createElement('meta');
+  meta.setAttribute('name', 'board-base-path');
+  meta.setAttribute('content', '/tower');
+  doc.head.append(meta);
+  vm.runInContext(code, context);
+  await settle();
+  assert.ok(texts(doc).includes('访问「xue」'), texts(doc).join(' | '));
+  assert.equal([...doc.documentElement.walk()].some((e) => e.id === 'tatai-slug-input'), false, 'slug already known from URL');
+  assert.ok([...doc.documentElement.walk()].some((e) => e.id === 'tatai-pin-input'));
+  assert.equal(meta.getAttribute('content'), '/tower/xue');
+  assert.deepEqual(sockets, []);
+  context.Tatai.relay.connection.stop();
 });

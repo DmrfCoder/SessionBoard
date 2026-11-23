@@ -1105,6 +1105,205 @@ sys.exit(1)
         _, f_after_ans = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertIsNone(f_after_ans['followup'])
 
+    def test_direct_hub_discovery_presence_lock_routing_and_zero_sidecar_e2e(self):
+        daemon_dir = self.gemini / 'antigravity' / 'daemon'
+        bin_dir = self.gemini / 'antigravity' / 'bin'
+        presence_dir = self.gemini / 'antigravity' / 'presence'
+        daemon_dir.mkdir(parents=True)
+        bin_dir.mkdir(parents=True)
+        presence_dir.mkdir(parents=True)
+
+        # Spawn two harmless sleeper processes so we have two distinct live PIDs inside the sandbox
+        proc_gemini = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(lambda: (proc_gemini.kill(), proc_gemini.wait()))
+        proc_ide = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(lambda: (proc_ide.kill(), proc_ide.wait()))
+
+        # Dead hub entry must be ignored; Gemini hub (priority 0) sorts ahead of IDE hub (priority 1)
+        (daemon_dir / 'hub_59999.json').write_text(
+            json.dumps({'pid': 99999999, 'httpPort': 59999, 'csrfToken': 'dead-tok'}), encoding='utf-8',
+        )
+        (daemon_dir / 'hub_61905.json').write_text(
+            json.dumps({'pid': proc_ide.pid, 'httpPort': 61905, 'csrfToken': 'ide-csrf', 'appKind': 'ide'}),
+            encoding='utf-8',
+        )
+        (daemon_dir / 'hub_53812.json').write_text(
+            json.dumps({'pid': proc_gemini.pid, 'httpPort': 53812, 'csrfToken': 'gemini-csrf', 'appKind': 'gemini'}),
+            encoding='utf-8',
+        )
+
+        hubs = antigravity_app.discover_local_hubs(gemini_home=self.gemini)
+        self.assertEqual([h['http_port'] for h in hubs], [53812, 61905])
+
+        # Presence lock held by proc_ide promotes 61905 ahead of 53812 for that specific conversation
+        ide_conv = 'bbbbbbbb-1111-4222-8333-cccccccccccc'
+        (presence_dir / f'{ide_conv}.lock').write_text('', encoding='utf-8')
+        ordered_for_ide = antigravity_app.order_hubs_for_conversation(
+            ide_conv,
+            hubs,
+            gemini_home=self.gemini,
+            lsof_runner=lambda _cmd: type('R', (), {'stdout': f'{proc_ide.pid}\n'})(),
+        )
+        self.assertEqual([h['http_port'] for h in ordered_for_ide], [61905, 53812])
+
+        # Presence lock held by proc_gemini keeps 53812 first for self.native
+        (presence_dir / f'{self.native}.lock').write_text('', encoding='utf-8')
+        ordered_for_gemini = antigravity_app.order_hubs_for_conversation(
+            self.native,
+            hubs,
+            gemini_home=self.gemini,
+            lsof_runner=lambda _cmd: type('R', (), {'stdout': f'{proc_gemini.pid}\n'})(),
+        )
+        self.assertEqual([h['http_port'] for h in ordered_for_gemini], [53812, 61905])
+
+        # Install fake executable `~/.gemini/antigravity/bin/agentapi` recording LS_ADDRESS & CSRF_TOKEN
+        calls_file = self.root / 'direct_agentapi_calls.jsonl'
+        new_uuid = 'dddddddd-eeee-4fff-8000-111111111111'
+        agentapi_shim = bin_dir / 'agentapi'
+        agentapi_shim.write_text(
+            '#!/bin/sh\n'
+            f'exec "{sys.executable}" - "$@" <<\'PY\'\n'
+            'import json, os, sys\n'
+            f'out = {str(calls_file)!r}\n'
+            'entry = {\n'
+            '    "argv": sys.argv[1:],\n'
+            '    "ls": os.environ.get("ANTIGRAVITY_LS_ADDRESS"),\n'
+            '    "csrf": os.environ.get("ANTIGRAVITY_CSRF_TOKEN"),\n'
+            '}\n'
+            'with open(out, "a", encoding="utf-8") as f:\n'
+            '    f.write(json.dumps(entry, ensure_ascii=False) + "\\n")\n'
+            'if sys.argv[1:2] == ["new-conversation"]:\n'
+            f'    print(json.dumps({{"conversationId": {new_uuid!r}}}))\n'
+            'else:\n'
+            '    print("delivered")\n'
+            'PY\n',
+            encoding='utf-8',
+        )
+        agentapi_shim.chmod(0o755)
+
+        self.assertTrue(antigravity_app.direct_bridge_available(gemini_home=self.gemini))
+
+        # Summary immediately reports sidecar_connected=True & sidecar_configured=True with ZERO Sidecar polling!
+        st_sum, summary = self.browser('GET', '/api/summary')
+        self.assertEqual(st_sum, 200)
+        self.assertTrue(summary['hosts']['antigravity']['sidecar_connected'])
+        self.assertTrue(summary['hosts']['antigravity']['sidecar_configured'])
+
+        # Register session self.native and start a competing wrong-daemon Sidecar long-poll in background
+        tpath = self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-23T01:00:00Z', 'content': '<USER_REQUEST>\n原会话任务\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-23T01:00:03Z', 'content': '原会话已就绪'},
+        ])
+        sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))
+
+        stolen = []
+        t_wrong_sidecar = threading.Thread(
+            target=lambda: stolen.append(self.sidecar_post('/internal/antigravity-sidecar/poll', {
+                'worker_id': 'wrong-ide-sidecar', 'pid': proc_ide.pid, 'has_agentapi': True, 'wait_seconds': 0.6,
+            })),
+            daemon=True,
+        )
+        t_wrong_sidecar.start()
+
+        # Send follow-up on board -> MUST run directly against localhost:53812 (Gemini hub), NOT stolen by wrong sidecar!
+        st_f, res_f = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '直接唤醒 Gemini 桌面端原会话',
+            'client_request_id': 'req_direct_hub_01',
+        })
+        self.assertEqual((st_f, res_f['queued']), (202, False))
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            _, f_cur = self.browser('GET', f'/api/sessions/{sid}/followup')
+            if (f_cur.get('followup') or {}).get('status') == 'running':
+                break
+            time.sleep(0.03)
+        self.assertEqual(self.board.sessions[sid]['status'], 'running')
+
+        t_wrong_sidecar.join(timeout=2.0)
+        self.assertEqual(stolen[0][0], 200)
+        self.assertIsNone(stolen[0][1]['job'])
+
+        recorded = [json.loads(line) for line in calls_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]['ls'], 'localhost:53812')
+        self.assertEqual(recorded[0]['csrf'], 'gemini-csrf')
+        self.assertEqual(recorded[0]['argv'][0], 'send-message')
+        self.assertEqual(recorded[0]['argv'][1], self.native)
+        self.assertIn('req_direct_hub_01', recorded[0]['argv'][2])
+
+        # Stop hook reconciles transcript & completes turn cleanly
+        self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-23T01:00:00Z', 'content': '<USER_REQUEST>\n原会话任务\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-23T01:00:03Z', 'content': '原会话已就绪'},
+            {'step_index': 2, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+             'created_at': '2026-11-23T01:01:00Z',
+             'content': '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-23T01:01:00Z content=' + recorded[0]['argv'][2] + '\n</SYSTEM_MESSAGE>'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-23T01:01:02Z', 'content': '直连回复成功！'},
+        ])
+        self.hook('Stop', executionNum=2, fullyIdle=True, transcriptPath=str(tpath))
+        _, f_done = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_done['followup']['status'], 'completed')
+
+        # Creating a brand-new Antigravity session also runs directly with zero Sidecar polling
+        st_new, created = self.browser('POST', '/api/threads', {
+            'host': 'antigravity',
+            'projectId': str(self.workspace),
+            'prompt': '零配置直连新建会话',
+            'model': 'gemini-4-carbon-high',
+        })
+        self.assertEqual(st_new, 201, created)
+        self.assertFalse(created['pending'])
+        self.assertIsNotNone(created['threadId'])
+        recorded2 = [json.loads(line) for line in calls_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+        self.assertEqual(len(recorded2), 2)
+        self.assertEqual(recorded2[1]['ls'], 'localhost:53812')
+        self.assertEqual(recorded2[1]['argv'][0], 'new-conversation')
+        self.assertIn('--model=gemini-4-carbon-high', recorded2[1]['argv'])
+
+        # Project ID resolution, inherited ANTIGRAVITY_* env hygiene, and target project_id mismatch auto-retry
+        projects_dir = self.gemini / 'config' / 'projects'
+        projects_dir.mkdir(parents=True)
+        (projects_dir / 'proj1.json').write_text(json.dumps({
+            'id': 'proj-uuid-1234',
+            'projectResources': {'resources': [{'folderUri': self.workspace.resolve().as_uri()}]},
+        }), encoding='utf-8')
+        self.assertEqual(
+            antigravity_app.resolve_project_id_for_cwd(str(self.workspace), gemini_home=self.gemini),
+            'proj-uuid-1234',
+        )
+
+        seen_envs = []
+
+        def fake_run(cmd, env=None, **_kw):
+            seen_envs.append(dict(env or {}))
+            if len(seen_envs) == 1:
+                err_json = json.dumps({
+                    'response': {},
+                    'error': 'rpc error: code = PermissionDenied desc = permission_denied: '
+                             'source project_id "proj-uuid-1234" does not match target project_id "other-proj-999"',
+                })
+                return subprocess.CompletedProcess(cmd, 1, stdout=err_json, stderr='')
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"response":{}}', stderr='')
+
+        with patch.dict(os.environ, {'ANTIGRAVITY_PROJECT_ID': 'polluted-env-id', 'ANTIGRAVITY_CONVERSATION_ID': 'polluted-conv'}):
+            retry_res = antigravity_app.run_direct_agentapi_job(
+                {'job_id': 'j_retry', 'kind': 'send_message', 'native_session_id': self.native, 'prompt': 'hi', 'cwd': str(self.workspace)},
+                gemini_home=self.gemini,
+                run=fake_run,
+            )
+        self.assertTrue(retry_res['ok'])
+        self.assertEqual(len(seen_envs), 2)
+        self.assertNotIn('ANTIGRAVITY_CONVERSATION_ID', seen_envs[0])
+        self.assertEqual(seen_envs[0].get('ANTIGRAVITY_PROJECT_ID'), 'proj-uuid-1234')
+        self.assertEqual(seen_envs[1].get('ANTIGRAVITY_PROJECT_ID'), 'other-proj-999')
+
 
 if __name__ == '__main__':
     unittest.main()

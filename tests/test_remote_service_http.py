@@ -200,7 +200,7 @@ class RemoteSettingsTests(unittest.TestCase):
         with patch.object(remote_settings.platform, 'node', return_value='My-Mac\x07\nPro  '):
             defaults = remote_settings.default_remote_settings()
         self.assertEqual(defaults['enabled'], False)
-        self.assertEqual(defaults['relay_url'], '')
+        self.assertEqual(defaults['relay_url'], 'https://jofun.net/tower')
         self.assertEqual(defaults['allow_folder_browse'], True)
         self.assertEqual(defaults['allow_global_settings'], False)
         self.assertEqual(defaults['confirmation_timeout'], 120)
@@ -217,7 +217,7 @@ class RemoteSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             remote_settings.validate_remote_settings({'enabled': True, 'relay_url': ''})
         for bad_url in ('http://relay.example.cn', 'ws://relay.example.cn', 'wss://u:p@relay.example.cn',
-                        'wss://relay.example.cn/other', 'wss://relay.example.cn?x=1'):
+                        'wss://relay.example.cn/../bad', 'wss://relay.example.cn?x=1'):
             with self.assertRaises(ValueError, msg=bad_url):
                 remote_settings.validate_remote_settings({'enabled': True, 'relay_url': bad_url})
             with self.assertRaises(ValueError, msg=bad_url):

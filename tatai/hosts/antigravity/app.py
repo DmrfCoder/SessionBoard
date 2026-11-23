@@ -1,45 +1,100 @@
-"""The Antigravity desktop app as a follow-up channel: waking it in the background, sending a follow-up
-through the sidecar, failing sends nobody claimed, and binding a new-conversation launch to its id."""
+"""The Antigravity desktop app as a follow-up channel: direct local hub (`agentapi`) discovery and
+presence-lock routing, background app wake, Sidecar fallback queue, and new-conversation binding."""
+import json
 import os
 from pathlib import Path
+import re
 import secrets
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 
+import antigravity_app_sidecar as sidecar_worker
+import antigravity_sessions
 import followup_outbox
 import session_hosts
 
+from tatai import identity, paths
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import editable_prompt
+from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.state import antigravity_launches, antigravity_sidecar, antigravity_stops
 
 
+ANTIGRAVITY_GEMINI_APP_PATH = '/Applications/Gemini.app'
 ANTIGRAVITY_APP_PATH = '/Applications/Antigravity.app'
 ANTIGRAVITY_WAKE_ENABLED = True
+ANTIGRAVITY_DIRECT_HUB_ENABLED = True
 SIDE_CAR_CLAIM_TIMEOUT = 15.0
+DIRECT_WAKE_TIMEOUT = 8.0
+DIRECT_AGENTAPI_TIMEOUT = 30.0
 _antigravity_wake_lock = threading.Lock()
 _antigravity_last_wake = 0.0
+_LIBSYSTEM_PIDPATH = []
 
 
-def wake_antigravity_app(now=None):
-    """Best-effort macOS background wake of Antigravity.app, throttled to once per 30s."""
+def _resolve_gemini_home(*, gemini_home=None, home=None):
+    if gemini_home is not None:
+        return Path(gemini_home)
+    if home is not None:
+        return Path(home) / '.gemini'
+    return Path(antigravity_sessions.GEMINI_HOME)
+
+
+def _allow_system_bundles(*, gemini_home=None, home=None):
+    return bool(
+        gemini_home is None
+        and home is None
+        and ANTIGRAVITY_WAKE_ENABLED
+        and not os.environ.get('TATAI_TEST_GUARD_LOG')
+    )
+
+
+def _desktop_bundle_candidates(*, home=None):
+    candidates = []
+    if home is not None:
+        user_apps = Path(home) / 'Applications'
+        candidates.extend([user_apps / 'Gemini.app', user_apps / 'Antigravity.app'])
+    else:
+        candidates.extend([Path(ANTIGRAVITY_GEMINI_APP_PATH), Path(ANTIGRAVITY_APP_PATH)])
+        if not os.environ.get('TATAI_TEST_GUARD_LOG'):
+            user_apps = Path.home() / 'Applications'
+            candidates.extend([user_apps / 'Gemini.app', user_apps / 'Antigravity.app'])
+    seen = set()
+    existing = []
+    for item in candidates:
+        key = str(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isdir(key):
+            existing.append(key)
+    return existing
+
+
+def wake_antigravity_app(now=None, *, force=False):
+    """Best-effort macOS background wake of Gemini.app / Antigravity.app without stealing focus."""
     global _antigravity_last_wake
     if not ANTIGRAVITY_WAKE_ENABLED or sys.platform != 'darwin':
         return False
-    if not os.path.isdir(ANTIGRAVITY_APP_PATH):
+    bundles = _desktop_bundle_candidates()
+    if not bundles:
         return False
     ts = time.time() if now is None else float(now)
+    min_interval = 5.0 if force else 30.0
     with _antigravity_wake_lock:
-        if ts - _antigravity_last_wake < 30.0:
+        if ts - _antigravity_last_wake < min_interval:
             return False
         _antigravity_last_wake = ts
     try:
         subprocess.Popen(
-            ['/usr/bin/open', '-g', '-a', ANTIGRAVITY_APP_PATH],
+            ['/usr/bin/open', '-g', '-j', '-a', bundles[0]],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -48,8 +103,404 @@ def wake_antigravity_app(now=None):
         return False
 
 
+def _pid_is_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pid_executable_path(pid):
+    if sys.platform != 'darwin':
+        return ''
+    if not _LIBSYSTEM_PIDPATH:
+        import ctypes
+        try:
+            lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            fn = lib.proc_pidpath
+        except (OSError, AttributeError):
+            fn = None
+        _LIBSYSTEM_PIDPATH.append((fn, ctypes))
+    fn, ctypes = _LIBSYSTEM_PIDPATH[0]
+    if fn is None:
+        return ''
+    buf = ctypes.create_string_buffer(4096)
+    try:
+        length = fn(int(pid), buf, ctypes.sizeof(buf))
+    except Exception:
+        return ''
+    if length <= 0:
+        return ''
+    return buf.value.decode('utf-8', 'replace')
+
+
+def discover_local_hubs(*, gemini_home=None, home=None):
+    """Discover live Antigravity / Gemini 2.0 local hub daemons from `<gemini_home>/antigravity/daemon/hub_*.json`."""
+    if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
+        return []
+    g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
+    daemon_dir = g_home / 'antigravity' / 'daemon'
+    try:
+        if not daemon_dir.is_dir() or daemon_dir.is_symlink():
+            return []
+        hub_files = sorted(daemon_dir.glob('hub_*.json'))
+    except OSError:
+        return []
+
+    raw_hubs = []
+    for path in hub_files:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            st = path.stat()
+            payload = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        pid = payload.get('pid')
+        http_port = payload.get('httpPort')
+        csrf_token = payload.get('csrfToken')
+        if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1
+                or not isinstance(http_port, int) or isinstance(http_port, bool) or not (1 <= http_port <= 65535)
+                or not isinstance(csrf_token, str) or not csrf_token.strip()):
+            continue
+        if not _pid_is_alive(pid):
+            continue
+        exe_path = _pid_executable_path(pid)
+        exe_lower = exe_path.lower()
+        hint_kind = str(payload.get('appKind') or '').strip().lower()
+        if hint_kind == 'ide' or 'antigravity.app' in exe_lower or 'language_server' in exe_lower:
+            priority = 1
+        elif hint_kind == 'gemini' or 'gemini.app' in exe_lower:
+            priority = 0
+        else:
+            priority = 0
+        raw_hubs.append({
+            'pid': pid,
+            'http_port': http_port,
+            'csrf_token': csrf_token.strip(),
+            'ls_version': str(payload.get('lsVersion') or ''),
+            'priority': priority,
+            'mtime': float(st.st_mtime),
+            'exe_path': exe_path,
+        })
+
+    raw_hubs.sort(key=lambda h: (h['priority'], -h['mtime'], -h['http_port']))
+    deduped = []
+    seen_ports = set()
+    for hub in raw_hubs:
+        if hub['http_port'] in seen_ports:
+            continue
+        seen_ports.add(hub['http_port'])
+        deduped.append(hub)
+    return deduped
+
+
+def resolve_direct_agentapi(*, gemini_home=None, home=None):
+    """Resolve direct `agentapi` command without relying on Sidecar environment injection."""
+    if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
+        return None
+    g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
+    shim = g_home / 'antigravity' / 'bin' / 'agentapi'
+    try:
+        if shim.is_file() and os.access(shim, os.X_OK):
+            return [str(shim)]
+    except OSError:
+        pass
+    if _allow_system_bundles(gemini_home=gemini_home, home=home):
+        app_helpers = [
+            Path(ANTIGRAVITY_GEMINI_APP_PATH) / 'Contents' / 'Helpers' / 'agy',
+            Path.home() / 'Applications' / 'Gemini.app' / 'Contents' / 'Helpers' / 'agy',
+            Path(ANTIGRAVITY_APP_PATH) / 'Contents' / 'Resources' / 'app' / 'bin' / 'agy',
+            Path(ANTIGRAVITY_APP_PATH) / 'Contents' / 'Resources' / 'bin' / 'agy',
+        ]
+        for candidate in app_helpers:
+            try:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return [str(candidate), 'agentapi']
+            except OSError:
+                continue
+    return None
+
+
+def direct_bridge_available(*, gemini_home=None, home=None):
+    """True when Tower can talk directly to Antigravity / Gemini 2.0 via local hub + `agentapi`."""
+    if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
+        return False
+    if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is None:
+        return False
+    if discover_local_hubs(gemini_home=gemini_home, home=home):
+        return True
+    if _allow_system_bundles(gemini_home=gemini_home, home=home) and _desktop_bundle_candidates(home=home):
+        return True
+    return False
+
+
+def _presence_lock_is_held(lock_file):
+    """Fast non-blocking check whether a conversation `.lock` file currently has an active file lock."""
+    if sys.platform != 'darwin':
+        return True
+    import fcntl
+    fd = None
+    try:
+        fd = os.open(str(lock_file), os.O_RDONLY)
+        probe = struct.pack('qqi2h', 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, probe)
+        _start, _len, _pid, l_type, _whence = struct.unpack('qqi2h', res)
+        return l_type != fcntl.F_UNLCK
+    except OSError:
+        return True
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def order_hubs_for_conversation(native_session_id, hubs, *, gemini_home=None, home=None, lsof_runner=None):
+    """Put the exact hub daemon holding `presence/<conversation_id>.lock` first when multiple hubs run."""
+    ordered = list(hubs or [])
+    if len(ordered) <= 1 or not isinstance(native_session_id, str):
+        return ordered
+    conv_id = native_session_id.strip().lower()
+    if not UUID_TEXT.fullmatch(conv_id):
+        return ordered
+    g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
+    lock_file = g_home / 'antigravity' / 'presence' / f'{conv_id}.lock'
+    try:
+        if not lock_file.is_file() or lock_file.is_symlink():
+            return ordered
+    except OSError:
+        return ordered
+    if lsof_runner is None and not _presence_lock_is_held(lock_file):
+        return ordered
+
+    pid_csv = ','.join(str(h['pid']) for h in ordered)
+    cmd = ['/usr/sbin/lsof', '-a', '-p', pid_csv, '-t', '--', str(lock_file)]
+    try:
+        if lsof_runner is not None:
+            proc = lsof_runner(cmd)
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+        stdout = getattr(proc, 'stdout', '') or ''
+    except (OSError, subprocess.SubprocessError):
+        return ordered
+
+    owner_pids = set()
+    for line in stdout.splitlines():
+        token = line.strip()
+        if token.isdigit():
+            owner_pids.add(int(token))
+    if not owner_pids:
+        return ordered
+    owners = [h for h in ordered if h['pid'] in owner_pids]
+    others = [h for h in ordered if h['pid'] not in owner_pids]
+    return owners + others
+
+
+_TARGET_PROJECT_MISMATCH_RE = re.compile(r'does not match target project_id\s+\\?"([^"\\]*)\\?"')
+
+
+def _clean_base_env(source_env=None):
+    """Strip inherited `ANTIGRAVITY_*` variables so Tower never leaks a foreign conversation/project context."""
+    raw = os.environ if source_env is None else source_env
+    return {k: v for k, v in raw.items() if not k.startswith('ANTIGRAVITY_')}
+
+
+def resolve_project_id_for_cwd(cwd, *, gemini_home=None, home=None):
+    """Find the registered Antigravity `projectId` matching `cwd` under `<gemini_home>/config/projects/*.json`."""
+    if not isinstance(cwd, str) or not cwd.strip():
+        return ''
+    try:
+        if cwd == chat_folder():
+            return ''
+        target_real = os.path.realpath(cwd)
+    except OSError:
+        return ''
+    g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
+    projects_dir = g_home / 'config' / 'projects'
+    try:
+        if not projects_dir.is_dir() or projects_dir.is_symlink():
+            return ''
+        files = sorted(projects_dir.glob('*.json'))
+    except OSError:
+        return ''
+    best_id = ''
+    best_len = -1
+    for path in files:
+        try:
+            if path.is_symlink() or path.stat().st_size > 512 * 1024:
+                continue
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get('sidecar'):
+            continue
+        pid = data.get('id')
+        if not isinstance(pid, str) or not pid.strip():
+            continue
+        resources = ((data.get('projectResources') or {}).get('resources'))
+        for res in (resources if isinstance(resources, list) else ()):
+            if not isinstance(res, dict):
+                continue
+            uri = res.get('folderUri') if isinstance(res.get('folderUri'), str) else None
+            if not uri:
+                for kind in ('gitFolder', 'localFolder', 'folder'):
+                    block = res.get(kind)
+                    if isinstance(block, dict) and isinstance(block.get('folderUri'), str):
+                        uri = block['folderUri']
+                        break
+            if not uri:
+                continue
+            folder = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri
+            if not os.path.isabs(folder):
+                continue
+            folder_real = os.path.realpath(folder)
+            if target_real == folder_real or target_real.startswith(folder_real + os.sep):
+                if len(folder_real) > best_len:
+                    best_len = len(folder_real)
+                    best_id = pid.strip()
+    return best_id
+
+
+def _extract_mismatched_target_project_id(stdout, stderr=''):
+    """Extract `<target>` when `agentapi` fails with `does not match target project_id "<target>"`."""
+    for text in (stdout, stderr):
+        if not isinstance(text, str) or 'does not match target project_id' not in text:
+            continue
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get('error'), str):
+                m = _TARGET_PROJECT_MISMATCH_RE.search(parsed['error'])
+                if m:
+                    return m.group(1)
+        except ValueError:
+            pass
+        m = _TARGET_PROJECT_MISMATCH_RE.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def run_direct_agentapi_job(
+    job,
+    *,
+    gemini_home=None,
+    home=None,
+    wake_timeout=DIRECT_WAKE_TIMEOUT,
+    timeout=DIRECT_AGENTAPI_TIMEOUT,
+    run=subprocess.run,
+    lsof_runner=None,
+):
+    """Execute `send_message` or `new_conversation` directly against the owning local hub daemon."""
+    job_id = job.get('job_id')
+    base_cmd = resolve_direct_agentapi(gemini_home=gemini_home, home=home)
+    if base_cmd is None:
+        return {
+            'job_id': job_id,
+            'ok': False,
+            'returncode': 127,
+            'stdout': '',
+            'stderr': 'agentapi command is not available',
+            'conversation_id': None,
+        }
+
+    hubs = discover_local_hubs(gemini_home=gemini_home, home=home)
+    if not hubs and wake_timeout > 0:
+        wake_antigravity_app(force=True)
+        deadline = time.monotonic() + float(wake_timeout)
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            hubs = discover_local_hubs(gemini_home=gemini_home, home=home)
+            if hubs:
+                break
+
+    if not hubs:
+        err = {
+            'job_id': job_id,
+            'ok': False,
+            'returncode': 1,
+            'stdout': '',
+            'stderr': '未检测到正在运行的 Antigravity 桌面端服务，请先打开 Antigravity 桌面端后重试。',
+            'conversation_id': None,
+        }
+        sidecar_worker.log_error(paths.DATA_DIR, job, err)
+        return err
+
+    ordered_hubs = order_hubs_for_conversation(
+        job.get('native_session_id'),
+        hubs,
+        gemini_home=gemini_home,
+        home=home,
+        lsof_runner=lsof_runner,
+    )
+    clean_base = _clean_base_env()
+    initial_project_id = job.get('project_id')
+    if not isinstance(initial_project_id, str):
+        initial_project_id = resolve_project_id_for_cwd(job.get('cwd'), gemini_home=gemini_home, home=home)
+    job_cwd = job.get('cwd')
+    exec_cwd = job_cwd if (isinstance(job_cwd, str) and os.path.isdir(job_cwd)) else tempfile.gettempdir()
+
+    last_result = None
+    for hub in ordered_hubs:
+        child_env = {
+            **clean_base,
+            'ANTIGRAVITY_LS_ADDRESS': f"localhost:{hub['http_port']}",
+            'ANTIGRAVITY_CSRF_TOKEN': hub['csrf_token'],
+        }
+        if initial_project_id:
+            child_env['ANTIGRAVITY_PROJECT_ID'] = initial_project_id
+
+        def _invoke(env_dict):
+            def _runner(cmd, **kwargs):
+                if run is subprocess.run:
+                    kwargs.setdefault('cwd', exec_cwd)
+                return run(cmd, env=env_dict, **kwargs)
+            return sidecar_worker.execute_job(job, base_cmd, True, run=_runner, timeout=timeout)
+
+        result = _invoke(child_env)
+        if result.get('ok'):
+            return result
+
+        target_pid = _extract_mismatched_target_project_id(
+            result.get('stdout', ''), result.get('stderr', ''),
+        )
+        if target_pid is not None and target_pid != child_env.get('ANTIGRAVITY_PROJECT_ID', ''):
+            retry_env = dict(child_env)
+            if target_pid:
+                retry_env['ANTIGRAVITY_PROJECT_ID'] = target_pid
+            else:
+                retry_env.pop('ANTIGRAVITY_PROJECT_ID', None)
+            result = _invoke(retry_env)
+            if result.get('ok'):
+                return result
+
+        last_result = result
+
+    if last_result is not None:
+        sidecar_worker.log_error(paths.DATA_DIR, job, last_result)
+        return last_result
+    return {
+        'job_id': job_id,
+        'ok': False,
+        'returncode': 1,
+        'stdout': '',
+        'stderr': 'agentapi execution failed',
+        'conversation_id': None,
+    }
+
+
 def _bind_antigravity_app_launch(board, launch_id, conv_id):
-    """Bind a Sidecar new-conversation launch to its native Antigravity UUID."""
+    """Bind an App new-conversation launch to its native Antigravity UUID."""
     if not launch_id or not isinstance(conv_id, str) or not UUID_TEXT.fullmatch(conv_id.lower()):
         return None
     conv_id = conv_id.lower()
@@ -112,10 +563,111 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
     return sid
 
 
+def apply_antigravity_job_result(board, job, result):
+    """Apply completion of an Antigravity `send_message` or `new_conversation` job to `board`."""
+    job_id = job.get('job_id')
+    kind = job.get('kind')
+    ok = bool(result.get('ok'))
+    stdout = result.get('stdout') if isinstance(result.get('stdout'), str) else ''
+    stderr = result.get('stderr') if isinstance(result.get('stderr'), str) else ''
+    conv_id = result.get('conversation_id') if isinstance(result.get('conversation_id'), str) else None
+
+    if kind == 'send_message':
+        sid = job.get('session_id')
+        if not sid:
+            return
+        if ok:
+            now = time.time()
+            sync_req = None
+            notify = False
+            with board.lock:
+                state = board.followups.get(sid)
+                if state and state.get('sidecar_job_id') == job_id and state.get('status') in {'starting', 'waiting_relay'}:
+                    task = board.sessions.get(sid)
+                    if task is not None:
+                        task.update(
+                            status='running',
+                            status_pending=False,
+                            needs_input=False,
+                            prompt_at=now,
+                            turn_started_at=now,
+                            updated_at=now,
+                            last_activity_at=now,
+                        )
+                    state.update(status='running', notice=None, error=None, updated_at=now)
+                    sync_req = state.get('client_request_id')
+                    notify = True
+            if sync_req:
+                followup_outbox.sync_from_followup(sid, sync_req, status='running')
+            if notify:
+                with board.events:
+                    board.event_seq += 1
+                    board.events.notify_all()
+        else:
+            err_detail = (stderr or stdout or 'agentapi error').strip()[:240]
+            stopped_already = False
+            matches = False
+            with board.lock:
+                state = board.followups.get(sid)
+                task = board.sessions.get(sid)
+                if (state and state.get('sidecar_job_id') == job_id
+                        and state.get('status') in {'starting', 'waiting_relay', 'running'}
+                        and not state.get('stopped')):
+                    matches = True
+                    stopped_already = (
+                        sid in antigravity_stops(board)
+                        or bool(task and task.get('last_event') == 'board_stopped')
+                    )
+            if matches:
+                if stopped_already:
+                    board.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
+                else:
+                    board.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}')
+    elif kind == 'new_conversation':
+        if ok and conv_id and UUID_TEXT.fullmatch(conv_id.lower()):
+            _bind_antigravity_app_launch(board, job.get('launch_id'), conv_id.lower())
+
+
+def start_direct_antigravity_send(
+    board,
+    *,
+    job_id,
+    session_id,
+    native_session_id,
+    prompt,
+    cwd=None,
+    request_id=None,
+    now=None,
+):
+    """Run a direct local-hub `send_message` on a background thread without exposing it to Sidecar polling."""
+    job = {
+        'job_id': job_id,
+        'kind': 'send_message',
+        'session_id': session_id,
+        'native_session_id': native_session_id,
+        'prompt': prompt,
+        'cwd': cwd,
+        'request_id': request_id,
+        'created_at': time.time() if now is None else float(now),
+    }
+
+    def _worker():
+        result = run_direct_agentapi_job(job)
+        apply_antigravity_job_result(board, job, result)
+
+    threading.Thread(
+        target=_worker,
+        daemon=True,
+        name=f"agy-direct-{str(job_id)[:12]}",
+    ).start()
+    return job
+
+
 def dispatch_antigravity_sidecar_followup(board, session_id, spec):
-    """Dispatch a prepared Antigravity follow-up spec to the Desktop App via Sidecar agentapi."""
+    """Dispatch a prepared Antigravity follow-up spec to the Desktop App via direct hub or Sidecar fallback."""
+    direct = direct_bridge_available()
     sidecar = antigravity_sidecar(board)
-    connected = sidecar.is_connected()
+    connected = True if direct else sidecar.is_connected()
     job_id = 'sc_' + secrets.token_hex(8)
     now = time.time()
     request_id = spec['request_id']
@@ -132,6 +684,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
         if task.get('last_event') == 'board_stopped':
             task.pop('last_event', None)
         native_id = task.get('native_session_id') or session_id
+        task_cwd = task.get('cwd')
         _set_followup_state(board, session_id, {
             'provider': 'antigravity',
             'transport': 'app_sidecar',
@@ -151,6 +704,17 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'image_paths': saved_images,
         })
     followup_outbox.sync_from_followup(session_id, request_id, status=status)
+    if direct:
+        return start_direct_antigravity_send(
+            board,
+            job_id=job_id,
+            session_id=session_id,
+            native_session_id=native_id,
+            prompt=spec['prompt'],
+            cwd=task_cwd,
+            request_id=request_id,
+            now=now,
+        )
     job = sidecar.enqueue(
         'send_message',
         job_id=job_id,
@@ -182,7 +746,10 @@ def expire_stale_sidecar_jobs(board, now=None):
         board.update_followup(
             sid,
             status='failed',
-            error='Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」后点击重试。',
+            error=(
+                'Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「'
+                + identity.ANTIGRAVITY_SIDECAR_TITLE + '」后点击重试。'
+            ),
         )
         failed += 1
     return failed

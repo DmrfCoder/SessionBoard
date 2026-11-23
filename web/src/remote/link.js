@@ -5,6 +5,7 @@
 
 import { ErrorCode } from '../relay/constants.js';
 import { RelayClient } from '../relay/client.js';
+import { normalizeSlug } from '../relay/envelope.js';
 
 export class LinkUnreachable extends Error {
   constructor(code = null) {
@@ -16,10 +17,62 @@ export class LinkUnreachable extends Error {
 
 export const closeCodeToError = (code) => (code >= 4000 && code <= 4999 ? code - 4000 : ErrorCode.SHUTDOWN);
 
-// The relay endpoint of the origin that served the shell (the shell, /pair and /v1/client share one host;
-// specification 9.1 and 16.2).
-export function relayEndpoint(location = globalThis.location) {
-  return `${location.protocol === 'http:' ? 'ws:' : 'wss:'}//${location.host}/v1/client`;
+// Derive optional base path prefix (e.g. '/tower' when served at https://jofun.net/tower/ or /tower/pair).
+export function relayBasePath(pathname = '') {
+  if (!pathname || pathname === '/' || pathname === '/pair' || pathname === '/index.html') return '';
+  let p = String(pathname);
+  const taskMatch = p.match(/^(.*)\/tasks\/[^/]+\/?$/);
+  if (taskMatch) p = taskMatch[1];
+  else if (p.endsWith('/pair')) p = p.slice(0, -5);
+  else if (p.endsWith('/index.html')) p = p.slice(0, -11);
+  else if (p.endsWith('/')) p = p.slice(0, -1);
+  return p === '/' ? '' : p;
+}
+
+export function findBoardBaseMeta(doc = globalThis.document) {
+  const direct = doc?.querySelector?.('meta[name="board-base-path"]');
+  if (direct) return direct;
+  const kids = doc?.head?.children;
+  if (Array.isArray(kids)) {
+    return kids.find((el) => el?.tagName === 'META' && el?.getAttribute?.('name') === 'board-base-path') || null;
+  }
+  return null;
+}
+
+// Read explicit base path injected at build time (<meta name="board-base-path" content="/tower">),
+// falling back to '' when absent.
+export function readShellBase(doc = globalThis.document) {
+  const meta = findBoardBaseMeta(doc);
+  const configured = meta?.getAttribute?.('content') || meta?.content || '';
+  if (configured) return configured.replace(/\/+$/, '');
+  return '';
+}
+
+// Extract custom access slug from URL pathname (e.g. '/tower/xue' -> 'xue' when shellBase is '/tower').
+export function extractUrlSlug(pathname = '', shellBase = '') {
+  if (!pathname) return null;
+  let rest = String(pathname);
+  if (shellBase) {
+    if (rest === shellBase || rest === `${shellBase}/`) return null;
+    if (!rest.startsWith(`${shellBase}/`)) return null;
+    rest = rest.slice(shellBase.length + 1);
+  } else {
+    rest = rest.replace(/^\/+/, '');
+  }
+  rest = rest.replace(/\/+$/, '');
+  if (!rest) return null;
+  const first = rest.split('/')[0];
+  try {
+    return normalizeSlug(first);
+  } catch {
+    return null;
+  }
+}
+
+// The relay endpoint of the origin (+ optional base path) that served the shell.
+export function relayEndpoint(location = globalThis.location, explicitBase = null) {
+  const base = explicitBase !== null ? explicitBase : relayBasePath(location?.pathname || '');
+  return `${location.protocol === 'http:' ? 'ws:' : 'wss:'}//${location.host}${base}/v1/client`;
 }
 
 export function openLink({url, store, WebSocket = globalThis.WebSocket, makeClient = (options) => new RelayClient(options), onClient = null}) {

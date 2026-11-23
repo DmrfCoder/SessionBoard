@@ -33,7 +33,7 @@ import logging
 import threading
 import time
 
-from . import routes
+from . import envelope, routes
 from .constants import CONFIRMATION_TIMEOUT_SECONDS, ErrorCode, ERROR_NAMES, MAX_CONFIRMATION_TIMEOUT_SECONDS
 from .errors import CryptoUnavailable
 from .forward import ForwardTimeouts, LocalForwarder
@@ -64,12 +64,14 @@ class RelayConfig:
 
     FIELDS = ('data_dir', 'enabled', 'relay_url', 'local_host', 'local_port', 'connector_token',
               'allow_folder_browse', 'allow_global_settings', 'confirmation_timeout', 'agent_name',
+              'custom_slug', 'access_pin',
               'legacy_forwarding_headers', 'allow_insecure_loopback', 'use_system_proxy', 'forward_timeouts',
               'reconnect', 'ssl_context', 'last_seen_interval')
 
     def __init__(self, data_dir, enabled=False, relay_url='', local_host='127.0.0.1', local_port=0,
                  connector_token='', allow_folder_browse=True, allow_global_settings=False,
                  confirmation_timeout=CONFIRMATION_TIMEOUT_SECONDS, agent_name='我的电脑',
+                 custom_slug='', access_pin='',
                  legacy_forwarding_headers=True, allow_insecure_loopback=False, use_system_proxy=False,
                  forward_timeouts=None, reconnect=None, ssl_context=None, last_seen_interval=300.0):
         self.data_dir = data_dir
@@ -82,6 +84,8 @@ class RelayConfig:
         self.allow_global_settings = allow_global_settings
         self.confirmation_timeout = confirmation_timeout
         self.agent_name = agent_name
+        self.custom_slug = custom_slug or ''
+        self.access_pin = access_pin or ''
         self.legacy_forwarding_headers = legacy_forwarding_headers
         self.allow_insecure_loopback = allow_insecure_loopback
         self.use_system_proxy = use_system_proxy
@@ -105,12 +109,20 @@ class RelayConfig:
                 not 1 <= self.confirmation_timeout <= MAX_CONFIRMATION_TIMEOUT_SECONDS:
             raise ValueError('配对确认时限必须在 1–3600 秒之间')
         encode_name(self.agent_name)
+        if self.custom_slug:
+            envelope.normalize_slug(self.custom_slug)
+        if self.access_pin and (len(self.access_pin) != 6 or not self.access_pin.isascii() or not self.access_pin.isdigit()):
+            raise ValueError('访问密码必须是 6 位纯数字')
         return endpoint
 
     def __repr__(self):
         shown = ', '.join('%s=%r' % (name, getattr(self, name)) for name in self.FIELDS
-                          if name not in ('connector_token', 'ssl_context'))
-        return 'RelayConfig(%s, connector_token=%s)' % (shown, '<set>' if self.connector_token else '<unset>')
+                          if name not in ('connector_token', 'access_pin', 'ssl_context'))
+        return 'RelayConfig(%s, connector_token=%s, access_pin=%s)' % (
+            shown,
+            '<set>' if self.connector_token else '<unset>',
+            '<set>' if self.access_pin else '<unset>',
+        )
 
 
 def _device_id(value):
@@ -142,6 +154,8 @@ class RelayService:
         self._sessions = {}                   # conn_id -> device_id (connector thread)
         self._pending_pairings = 0
         self._offer = None
+        self._slug_status = None
+        self._slug_error = None
         self._capabilities = {routes.FOLDER_BROWSE: bool(config.allow_folder_browse),
                               routes.GLOBAL_SETTINGS: bool(config.allow_global_settings)}
 
@@ -181,8 +195,12 @@ class RelayService:
             self._endpoint = endpoint
             self._identity_store = identity_store
             self._registry = registry
+            self._slug_status = 'pending' if config.custom_slug else None
+            self._slug_error = None
             self._connector = AgentConnector(identity, registry, endpoint.relay_host, config.agent_name,
-                                             confirmation_timeout=config.confirmation_timeout)
+                                             confirmation_timeout=config.confirmation_timeout,
+                                             custom_slug=config.custom_slug,
+                                             access_pin=config.access_pin)
             self._forwarder = LocalForwarder(lambda: self._connector, self._post, lambda: dict(self._capabilities),
                                              config.local_host, config.local_port, config.connector_token,
                                              config.legacy_forwarding_headers, config.forward_timeouts,
@@ -260,7 +278,7 @@ class RelayService:
     def _on_events(self, events):
         from .agent import (ConnectionEnded, LinkFailed, PairingCompleted, PairingConfirmationEnded,
                             PairingConfirmationRequested, RelayReady, RemoteRequest, RemoteRequestData,
-                            RemoteStreamCancelled, SessionOpened)
+                            RemoteStreamCancelled, SessionOpened, SlugRegistered)
         forwarder = self._forwarder
         for event in events:
             if isinstance(event, RemoteRequest):
@@ -270,7 +288,21 @@ class RelayService:
             elif isinstance(event, RemoteStreamCancelled):
                 forwarder.on_cancel(event.conn_id, event.stream_id)
             elif isinstance(event, RelayReady):
+                if self.config.custom_slug:
+                    self._slug_status = 'pending'
+                    self._slug_error = None
                 self._notify('relay_online', {})
+            elif isinstance(event, SlugRegistered):
+                if event.code == ErrorCode.OK:
+                    self._slug_status = 'ok'
+                    self._slug_error = None
+                elif event.code == ErrorCode.SLUG_TAKEN:
+                    self._slug_status = 'taken'
+                    self._slug_error = f'专属后缀「{event.slug}」已被占用，请更换一个名称'
+                else:
+                    self._slug_status = 'error'
+                    self._slug_error = '专属后缀注册失败，请检查格式后重试'
+                self._notify('slug_registered', {'slug': event.slug, 'status': self._slug_status, 'error': self._slug_error})
             elif isinstance(event, LinkFailed):
                 self._notify('relay_offline', {'code': ERROR_NAMES.get(event.code, event.code)})
             elif isinstance(event, SessionOpened):
@@ -325,6 +357,12 @@ class RelayService:
         snap['pending_pairings'] = self._pending_pairings
         snap['registry_error'] = registry.last_error if registry is not None else None
         snap['capabilities'] = dict(self._capabilities)
+        slug = connector.custom_slug if connector is not None else (self.config.custom_slug or '')
+        snap['custom_slug'] = slug or None
+        snap['has_pin'] = bool(self.config.access_pin)
+        snap['slug_status'] = self._slug_status
+        snap['slug_error'] = self._slug_error
+        snap['access_url'] = self._endpoint.access_url(slug) if (self._endpoint and slug) else None
         return snap
 
     def set_capabilities(self, allow_folder_browse=_UNSET, allow_global_settings=_UNSET):
