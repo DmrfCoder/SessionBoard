@@ -649,6 +649,133 @@ test('Onboarding auto-open guard, dismiss-later, and 6-step completion without p
   assert.ok(net.calls.some((c) => c.method === 'PUT' && c.path === '/api/admin/app-prefs' && c.body.onboarding_dismissed === true));
 });
 
+test('Onboarding Step 3 splits App/CLI endpoints, auto-installs on advance, requires TRAE workspace, and filters Step 4 & Step 6', async () => {
+  const {createOnboarding} = await importWebModule('onboarding/index.js');
+  const {doc} = createMockDocument();
+  const configuredHosts = new Set();
+  const detailedHealth = () => ({
+    schema: 1,
+    allow_hook_registration: true,
+    hosts: {
+      codex: {
+        host: 'codex', display_name: 'Codex', installed: true,
+        detection: {
+          installed: true, app_version: '26.1111.71704', cli_version: '0.156.0',
+          endpoints: {
+            codex_app: {endpoint: 'codex_app', installed: true, version: '26.1111.71704'},
+            codex_cli: {endpoint: 'codex_cli', installed: true, version: '0.156.0'},
+          },
+        },
+        hooks: {configured: configuredHosts.has('codex')},
+      },
+      claude: {
+        host: 'claude', display_name: 'Claude', installed: true,
+        detection: {
+          installed: true, cli_version: '2.1.245',
+          endpoints: {
+            claude_app: {endpoint: 'claude_app', installed: false, version: null},
+            claude_cli: {endpoint: 'claude_cli', installed: true, version: '2.1.245'},
+          },
+        },
+        hooks: {configured: configuredHosts.has('claude')},
+      },
+      antigravity: {
+        host: 'antigravity', display_name: 'Antigravity', installed: true,
+        detection: {
+          installed: true, app_version: '2.33.0',
+          endpoints: {
+            antigravity_app: {endpoint: 'antigravity_app', installed: true, version: '2.33.0'},
+            antigravity_cli: {endpoint: 'antigravity_cli', installed: false, version: null},
+          },
+        },
+        hooks: {configured: configuredHosts.has('antigravity')},
+      },
+      trae: {
+        host: 'trae', display_name: 'TRAE', installed: true,
+        detection: {
+          installed: true, app_version: '3.4.22',
+          endpoints: {trae: {endpoint: 'trae', installed: true, version: '3.4.22'}},
+        },
+        hooks: {configured: configuredHosts.has('trae'), workspaces: 0, native_workspaces: 0},
+      },
+    },
+  });
+
+  const net = makeFakeNet({
+    'GET /api/admin/app-prefs': () => ({app_prefs: {onboarding_completed: false, onboarding_dismissed: false, auto_open_at_login: true}}),
+    'GET /api/permissions': () => samplePermissions({configured: false}),
+    'PUT /api/permissions': ({body}) => ({ok: true, ...samplePermissions({configured: true}), ...body}),
+    'GET /api/admin/health': () => detailedHealth(),
+    'POST /api/admin/hosts/codex/install': () => { configuredHosts.add('codex'); return {ok: true, host: 'codex'}; },
+    'POST /api/admin/hosts/antigravity/install': () => { configuredHosts.add('antigravity'); return {ok: true, host: 'antigravity'}; },
+    'POST /api/admin/hosts/trae/install': ({body}) => {
+      assert.equal(body.workspace, '/tmp/trae-proj');
+      configuredHosts.add('trae');
+      return {ok: true, host: 'trae'};
+    },
+  });
+
+  const ob = createOnboarding({net, isRelay: false, document: doc});
+  await ob.open({startStep: 3});
+
+  // 1. Sub-endpoint preselection matches local detection; TRAE without workspace is NOT prechecked
+  assert.equal(doc.querySelector('[data-onboard-host-check="codex"]').checked, true);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="codex_app"]').checked, true);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="codex_cli"]').checked, true);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="claude_app"]').checked, false);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="claude_cli"]').checked, true);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="antigravity_app"]').checked, true);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="antigravity_cli"]').checked, false);
+  assert.equal(doc.querySelector('[data-onboard-host-check="trae"]').checked, false);
+
+  // 2. Uncheck Claude completely and uncheck Codex CLI; check TRAE without workspace warns cleanly
+  const claudeChk = doc.querySelector('[data-onboard-host-check="claude"]');
+  claudeChk.checked = false;
+  claudeChk.dispatchEvent({type: 'change', target: claudeChk});
+  assert.equal(doc.querySelector('[data-onboard-endpoint-check="claude_cli"]').checked, false);
+
+  const codexCliChk = doc.querySelector('[data-onboard-endpoint-check="codex_cli"]');
+  codexCliChk.checked = false;
+  codexCliChk.dispatchEvent({type: 'change', target: codexCliChk});
+  assert.equal(doc.querySelector('[data-onboard-host-check="codex"]').checked, true);
+
+  const traeChk = doc.querySelector('[data-onboard-host-check="trae"]');
+  traeChk.checked = true;
+  traeChk.dispatchEvent({type: 'change', target: traeChk});
+  doc.querySelector('[data-onboard-action="install-selected"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ob.currentStep(), 3);
+  assert.match(doc.body.textContent, /请先在 TRAE 卡片中填写项目工作区目录路径/);
+
+  // 3. Fill TRAE workspace and click primary button -> installs Codex, Antigravity, TRAE (NOT Claude) and auto-advances to Step 4
+  const traeInput = doc.querySelector('[data-field="onboard-trae-workspace"]');
+  traeInput.value = '/tmp/trae-proj';
+  traeInput.dispatchEvent({type: 'input', target: traeInput});
+  doc.querySelector('[data-onboard-action="install-selected"]').click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(ob.currentStep(), 4);
+  assert.ok(net.calls.some((c) => c.path === '/api/admin/hosts/codex/install'));
+  assert.ok(net.calls.some((c) => c.path === '/api/admin/hosts/antigravity/install'));
+  assert.ok(net.calls.some((c) => c.path === '/api/admin/hosts/trae/install'));
+  assert.equal(net.calls.some((c) => c.path === '/api/admin/hosts/claude/install'), false);
+
+  // 4. Step 4 shows ONLY codex_app, antigravity_app, and trae — NO claude_app, NO claude_cli, NO codex_cli
+  assert.ok(doc.querySelector('[data-onboard-endpoint-tier="codex_app"]'));
+  assert.equal(doc.querySelector('[data-onboard-endpoint-tier="codex_cli"]'), null);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-tier="claude_app"]'), null);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-tier="claude_cli"]'), null);
+  assert.equal(doc.querySelector('[data-onboard-endpoint-tier="antigravity_cli"]'), null);
+  assert.match(doc.body.textContent, /Antigravity 桌面端/);
+  assert.match(doc.body.textContent, /TRAE IDE/);
+
+  // 5. Step 6 shows honest installation summary and alerts for still-uninstalled Claude
+  await ob.goToStep(6);
+  assert.match(doc.body.textContent, /Codex: 已接入/);
+  assert.match(doc.body.textContent, /Claude: 未安装/);
+  assert.ok(doc.querySelector('[data-onboard-action="back-to-install"]'));
+});
+
 // ----- 6. Part D: Strict-CSP PDF Relay Preview & Host-Matrix G5/G7/G12/G15/G16 -----------------------------
 
 test('Relay shell PDF preview renders file card with ZERO <iframe> and blob open/download actions', async () => {

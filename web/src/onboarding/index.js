@@ -23,8 +23,10 @@ import {
 } from '../settings/api.js';
 import {
   ENDPOINT_DISPLAY_NAMES,
+  ENDPOINT_HOST,
   ENDPOINT_ORDER,
   HOST_DISPLAY_NAMES,
+  HOST_ENDPOINTS,
   HOST_ORDER,
   TIER_LABELS,
   badge,
@@ -71,6 +73,8 @@ export function createOnboarding({
   // Step state
   let health = null;
   let selectedHosts = new Set();
+  let selectedEndpoints = new Set();
+  let traeWorkspace = '';
   let hostResults = {};
   let permsSnapshot = null;
   let permsDraft = null;
@@ -115,8 +119,67 @@ export function createOnboarding({
     }
   }
 
-  async function loadStepData(targetStep) {
-    feedback = null;
+  function endpointDetectionInfo(hostInfo, ep) {
+    const endpointsMap = hostInfo?.detection?.endpoints;
+    if (endpointsMap && Object.prototype.hasOwnProperty.call(endpointsMap, ep) && endpointsMap[ep]) {
+      const det = endpointsMap[ep];
+      return {
+        installed: Boolean(det.installed),
+        version: det.version || null,
+      };
+    }
+    const det = hostInfo?.detection || {};
+    if (ep.endsWith('_app')) {
+      const ver = det.app_version || det.app?.version || null;
+      return {installed: Boolean(ver || det.app?.installed), version: ver};
+    }
+    if (ep.endsWith('_cli')) {
+      const ver = det.cli_version || det.cli?.version || null;
+      return {installed: Boolean(ver || det.cli?.installed), version: ver};
+    }
+    return {
+      installed: Boolean(hostInfo?.installed),
+      version: det.app_version || det.cli_version || det.version || null,
+    };
+  }
+
+  function defaultEndpointsForHost(hostId, hostInfo) {
+    const eps = HOST_ENDPOINTS[hostId] || [];
+    const detected = eps.filter((ep) => endpointDetectionInfo(hostInfo, ep).installed);
+    return detected.length ? detected : eps;
+  }
+
+  function hostHasRegisteredTraeWorkspace(hostInfo) {
+    return Boolean(
+      (Number(hostInfo?.hooks?.workspaces) || 0) > 0
+      || (Number(hostInfo?.hooks?.native_workspaces) || 0) > 0
+      || traeWorkspace.trim(),
+    );
+  }
+
+  function initSelectionsFromHealth(healthData) {
+    selectedHosts = new Set();
+    selectedEndpoints = new Set();
+    for (const h of HOST_ORDER) {
+      const info = healthData?.hosts?.[h];
+      const configured = Boolean(info?.hooks?.configured);
+      const shouldSelect = !configured && Boolean(info?.installed) && (h !== 'trae' || hostHasRegisteredTraeWorkspace(info));
+      if (shouldSelect) selectedHosts.add(h);
+      if (configured || shouldSelect) {
+        for (const ep of defaultEndpointsForHost(h, info)) {
+          selectedEndpoints.add(ep);
+        }
+      }
+    }
+  }
+
+  function visibleEndpointsForStep4() {
+    if (!health) return ENDPOINT_ORDER;
+    return ENDPOINT_ORDER.filter((ep) => selectedEndpoints.has(ep));
+  }
+
+  async function loadStepData(targetStep, {nextFeedback = null} = {}) {
+    feedback = nextFeedback;
     if (targetStep === 2 || targetStep === 3) {
       if (!health) {
         busy = true;
@@ -125,13 +188,7 @@ export function createOnboarding({
           const res = await fetchAdminHealth(net, {probe: true, refresh: true});
           if (res.ok) {
             health = res.data;
-            selectedHosts = new Set();
-            for (const h of HOST_ORDER) {
-              const info = health.hosts?.[h];
-              if (info?.installed && !info?.hooks?.configured) {
-                selectedHosts.add(h);
-              }
-            }
+            initSelectionsFromHealth(health);
           } else {
             feedback = {text: errorMessage(res, '探测宿主失败'), tone: 'error'};
           }
@@ -182,10 +239,10 @@ export function createOnboarding({
     render();
   }
 
-  function goToStep(nextStep) {
+  function goToStep(nextStep, opts = {}) {
     step = Math.max(1, Math.min(6, nextStep));
     render();
-    return loadStepData(step);
+    return loadStepData(step, opts);
   }
 
   async function dismissLater() {
@@ -203,19 +260,28 @@ export function createOnboarding({
 
   async function installSelectedHosts() {
     if (busy) return;
-    const targets = HOST_ORDER.filter((h) => selectedHosts.has(h));
+    const targets = HOST_ORDER.filter((h) => selectedHosts.has(h) && !health?.hosts?.[h]?.hooks?.configured);
     if (!targets.length) {
-      feedback = {text: '请至少勾选一个要接入的宿主，或直接点击「下一步」稍后再装', tone: 'info'};
+      await goToStep(4);
+      return;
+    }
+    if (targets.includes('trae') && !hostHasRegisteredTraeWorkspace(health?.hosts?.trae)) {
+      feedback = {
+        text: '已勾选 TRAE：请先在 TRAE 卡片中填写项目工作区目录路径，或取消勾选 TRAE。',
+        tone: 'warn',
+      };
       render();
       return;
     }
     busy = true;
     feedback = null;
     render();
+    let advanceFeedback = null;
     try {
       let okCount = 0;
       for (const h of targets) {
-        const res = await installHostHooks(net, h, {});
+        const payload = h === 'trae' && traeWorkspace.trim() ? {workspace: traeWorkspace.trim()} : {};
+        const res = await installHostHooks(net, h, payload);
         if (res.ok) {
           okCount += 1;
           hostResults[h] = {ok: true, message: '安装成功'};
@@ -225,15 +291,24 @@ export function createOnboarding({
       }
       const hRes = await fetchAdminHealth(net, {probe: true, refresh: true});
       if (hRes.ok) health = hRes.data;
-      feedback = {
-        text: okCount === targets.length
-          ? `已完成 ${okCount} 个宿主的插件与钩子安装`
-          : `完成 ${okCount}/${targets.length} 个宿主安装，请查看下方失败说明`,
-        tone: okCount === targets.length ? 'ok' : 'warn',
-      };
+      if (okCount === targets.length) {
+        advanceFeedback = {
+          text: `已完成 ${okCount} 个宿主的插件与钩子安装，请确认以下权限默认档位。`,
+          tone: 'ok',
+        };
+      } else {
+        feedback = {
+          text: `完成 ${okCount}/${targets.length} 个宿主安装，请查看下方失败说明后重试，或点击「跳过安装，先配权限 →」。`,
+          tone: 'warn',
+        };
+      }
     } finally {
       busy = false;
-      render();
+      if (advanceFeedback) {
+        await goToStep(4, {nextFeedback: advanceFeedback});
+      } else {
+        render();
+      }
     }
   }
 
@@ -246,6 +321,8 @@ export function createOnboarding({
       const res = await uninstallHostHooks(net, hostId, {});
       if (res.ok) {
         hostResults[hostId] = {ok: true, message: '已卸载'};
+        selectedHosts.delete(hostId);
+        for (const ep of HOST_ENDPOINTS[hostId] || []) selectedEndpoints.delete(ep);
         const hRes = await fetchAdminHealth(net, {probe: true, refresh: true});
         if (hRes.ok) health = hRes.data;
       } else {
@@ -469,11 +546,74 @@ export function createOnboarding({
 
   function renderStep3() {
     const translocated = health?.allow_hook_registration === false;
+    const pendingTargets = HOST_ORDER.filter((h) => selectedHosts.has(h) && !health?.hosts?.[h]?.hooks?.configured);
     const rows = el(doc, 'div', {className: 'cn-list'});
     for (const h of HOST_ORDER) {
       const info = health?.hosts?.[h] || {host: h, display_name: HOST_DISPLAY_NAMES[h], installed: false, hooks: {}};
       const configured = Boolean(info.hooks?.configured);
+      const checked = configured || selectedHosts.has(h);
       const resNote = hostResults[h];
+      const hostEndpoints = HOST_ENDPOINTS[h] || [];
+
+      const subRow = hostEndpoints.length > 1
+        ? el(
+            doc,
+            'div',
+            {className: 'cn-endpoint-subrow'},
+            ...hostEndpoints.map((ep) => {
+              const epInfo = endpointDetectionInfo(info, ep);
+              const epLabel = ENDPOINT_DISPLAY_NAMES[ep] || ep;
+              const verText = epInfo.installed ? (epInfo.version ? `已装 ${epInfo.version}` : '已装') : '未装';
+              return el(
+                doc,
+                'label',
+                {className: 'cn-pill-check'},
+                el(doc, 'input', {
+                  type: 'checkbox',
+                  checked: selectedEndpoints.has(ep),
+                  disabled: busy || translocated,
+                  dataset: {onboardEndpointCheck: ep},
+                  on: {
+                    change: (e) => {
+                      if (e.target.checked) {
+                        selectedEndpoints.add(ep);
+                        if (!configured) selectedHosts.add(h);
+                      } else {
+                        selectedEndpoints.delete(ep);
+                        const anyLeft = hostEndpoints.some((item) => selectedEndpoints.has(item));
+                        if (!anyLeft && !configured) selectedHosts.delete(h);
+                      }
+                      render();
+                    },
+                  },
+                }),
+                el(doc, 'span', {text: epLabel}),
+                el(doc, 'span', {className: 'cn-endpoint-ver', text: verText}),
+              );
+            }),
+          )
+        : null;
+
+      const traeWorkspaceBox = h === 'trae' && !configured && checked
+        ? el(
+            doc,
+            'div',
+            {className: 'cn-endpoint-subrow'},
+            el(doc, 'input', {
+              type: 'text',
+              className: 'cn-input cn-mono cn-field-grow',
+              value: traeWorkspace,
+              placeholder: '填写要接入 TRAE 的项目工作区路径（如 /Users/.../my-repo）',
+              disabled: busy,
+              dataset: {field: 'onboard-trae-workspace'},
+              on: {input: (e) => { traeWorkspace = e.target.value; }},
+            }),
+          )
+        : null;
+
+      const traeHint = h === 'trae' && !configured && !checked && info.installed && !hostHasRegisteredTraeWorkspace(info)
+        ? el(doc, 'div', {className: 'cn-field-hint', text: 'TRAE 需指定工作区目录接入，若使用请勾选并填写项目路径。'})
+        : null;
 
       rows.append(
         el(
@@ -490,13 +630,19 @@ export function createOnboarding({
               {className: 'cn-check-row'},
               el(doc, 'input', {
                 type: 'checkbox',
-                checked: configured || selectedHosts.has(h),
+                checked,
                 disabled: busy || configured || translocated,
                 dataset: {onboardHostCheck: h},
                 on: {
                   change: (e) => {
-                    if (e.target.checked) selectedHosts.add(h);
-                    else selectedHosts.delete(h);
+                    if (e.target.checked) {
+                      selectedHosts.add(h);
+                      for (const ep of defaultEndpointsForHost(h, info)) selectedEndpoints.add(ep);
+                    } else {
+                      selectedHosts.delete(h);
+                      for (const ep of hostEndpoints) selectedEndpoints.delete(ep);
+                    }
+                    render();
                   },
                 },
               }),
@@ -514,6 +660,9 @@ export function createOnboarding({
                 })
               : null,
           ),
+          subRow,
+          traeWorkspaceBox,
+          traeHint,
           resNote ? el(doc, 'div', {className: resNote.ok ? 'cn-ok-text' : 'cn-error-text', text: resNote.message}) : null,
         ),
       );
@@ -523,8 +672,8 @@ export function createOnboarding({
       doc,
       'div',
       {className: 'cn-onboard-step', dataset: {step: '3'}},
-      el(doc, 'h3', {className: 'cn-section-title', text: '第 3 步：一键安装插件与观测钩子'}),
-      el(doc, 'p', {className: 'cn-muted', text: '每一项插件均仅由塔台管理，随时可单独卸载且不破坏宿主原有配置。'}),
+      el(doc, 'h3', {className: 'cn-section-title', text: '第 3 步：选择端并安装插件与观测钩子'}),
+      el(doc, 'p', {className: 'cn-muted', text: '勾选要接入的宿主与 App / CLI 子端；Codex 与 Claude 的插件在底层与对应 CLI 共用目录，下方可控制看板启用哪些端。点击主按钮会自动完成安装并进入下一步。'}),
       translocated
         ? noticeBox(doc, health.app_location?.warning || '请先将应用移入“应用程序”文件夹后再安装宿主插件', 'error')
         : null,
@@ -544,21 +693,23 @@ export function createOnboarding({
           doc,
           'div',
           {className: 'cn-btn-row'},
+          pendingTargets.length > 0
+            ? el(doc, 'button', {
+                type: 'button',
+                className: 'cn-btn cn-btn-secondary',
+                disabled: busy,
+                text: '跳过安装，先配权限 →',
+                dataset: {onboardAction: 'skip-install'},
+                on: {click: () => goToStep(4)},
+              })
+            : null,
           el(doc, 'button', {
             type: 'button',
             className: 'cn-btn cn-btn-primary',
-            disabled: busy || translocated,
-            text: busy ? '安装中…' : '一键安装所选宿主',
+            disabled: busy || (pendingTargets.length > 0 && translocated),
+            text: busy ? '安装中…' : pendingTargets.length > 0 ? '安装所选宿主并继续 →' : '下一步：权限档位 →',
             dataset: {onboardAction: 'install-selected'},
             on: {click: () => installSelectedHosts()},
-          }),
-          el(doc, 'button', {
-            type: 'button',
-            className: 'cn-btn cn-btn-secondary',
-            disabled: busy,
-            text: '下一步：权限档位 →',
-            dataset: {onboardAction: 'next'},
-            on: {click: () => goToStep(4)},
           }),
         ),
       ),
@@ -567,12 +718,13 @@ export function createOnboarding({
 
   function renderStep4() {
     if (!permsSnapshot || !permsDraft) {
-      return el(doc, 'div', {className: 'cn-loading', text: '正在加载七端权限配置…'});
+      return el(doc, 'div', {className: 'cn-loading', text: '正在加载端权限配置…'});
     }
-    const hasTurbo = Object.values(permsDraft.tiers).includes('turbo');
+    const visibleEndpoints = visibleEndpointsForStep4();
+    const hasTurbo = visibleEndpoints.some((ep) => permsDraft.tiers[ep] === 'turbo');
 
     const tbody = el(doc, 'tbody');
-    for (const ep of ENDPOINT_ORDER) {
+    for (const ep of visibleEndpoints) {
       const info = permsSnapshot.endpoints?.[ep];
       if (!info) continue;
       const allowed = Array.isArray(info.allowed_tiers) ? info.allowed_tiers : ['host'];
@@ -616,63 +768,67 @@ export function createOnboarding({
       doc,
       'div',
       {className: 'cn-onboard-step', dataset: {step: '4'}},
-      el(doc, 'h3', {className: 'cn-section-title', text: '第 4 步：按端选择权限档位'}),
+      el(doc, 'h3', {className: 'cn-section-title', text: '第 4 步：按已选端配置权限档位'}),
       el(doc, 'p', {
         className: 'cn-muted',
-        text: '默认采用安全推荐值（每次询问 / 沿用宿主设置），绝不会预选「完全免授权」。您可按需单独调整。',
+        text: '仅显示您在上一步勾选或已接入的端（未选或未安装的宿主暂不打扰，后续随时可在「设置 → 权限默认值」调整）。默认采用安全推荐值（每次询问 / 沿用宿主设置），绝不会预选「完全免授权」。',
       }),
-      el(
-        doc,
-        'div',
-        {className: 'cn-btn-row'},
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-secondary',
-          disabled: busy,
-          text: '全部设为每次询问',
-          dataset: {onboardBatchTier: 'ask'},
-          on: {
-            click: () => {
-              for (const ep of ENDPOINT_ORDER) {
-                const info = permsSnapshot.endpoints?.[ep];
-                if (!info?.readonly && info?.allowed_tiers?.includes('ask')) permsDraft.tiers[ep] = 'ask';
-              }
-              render();
-            },
-          },
-        }),
-        el(doc, 'button', {
-          type: 'button',
-          className: 'cn-btn cn-btn-secondary',
-          disabled: busy,
-          text: '全部设为自动放行编辑',
-          dataset: {onboardBatchTier: 'auto_edit'},
-          on: {
-            click: () => {
-              for (const ep of ENDPOINT_ORDER) {
-                const info = permsSnapshot.endpoints?.[ep];
-                if (!info?.readonly && info?.allowed_tiers?.includes('auto_edit')) permsDraft.tiers[ep] = 'auto_edit';
-              }
-              render();
-            },
-          },
-        }),
-      ),
+      visibleEndpoints.length
+        ? el(
+            doc,
+            'div',
+            {className: 'cn-btn-row'},
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-secondary',
+              disabled: busy,
+              text: '全部设为每次询问',
+              dataset: {onboardBatchTier: 'ask'},
+              on: {
+                click: () => {
+                  for (const ep of visibleEndpoints) {
+                    const info = permsSnapshot.endpoints?.[ep];
+                    if (!info?.readonly && info?.allowed_tiers?.includes('ask')) permsDraft.tiers[ep] = 'ask';
+                  }
+                  render();
+                },
+              },
+            }),
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-secondary',
+              disabled: busy,
+              text: '全部设为自动放行编辑',
+              dataset: {onboardBatchTier: 'auto_edit'},
+              on: {
+                click: () => {
+                  for (const ep of visibleEndpoints) {
+                    const info = permsSnapshot.endpoints?.[ep];
+                    if (!info?.readonly && info?.allowed_tiers?.includes('auto_edit')) permsDraft.tiers[ep] = 'auto_edit';
+                  }
+                  render();
+                },
+              },
+            }),
+          )
+        : null,
       hasTurbo
         ? noticeBox(doc, '风险提示：您已为部分端选择了「完全免授权（Turbo）」，执行文件改动与命令将不再弹窗确认，请确认工作区安全。', 'warn')
         : null,
-      el(
-        doc,
-        'div',
-        {className: 'cn-table-wrap'},
-        el(
-          doc,
-          'table',
-          {className: 'cn-table'},
-          el(doc, 'thead', {}, el(doc, 'tr', {}, el(doc, 'th', {text: '宿主端'}), el(doc, 'th', {text: '默认档位'}), el(doc, 'th', {text: '说明'}))),
-          tbody,
-        ),
-      ),
+      visibleEndpoints.length
+        ? el(
+            doc,
+            'div',
+            {className: 'cn-table-wrap'},
+            el(
+              doc,
+              'table',
+              {className: 'cn-table'},
+              el(doc, 'thead', {}, el(doc, 'tr', {}, el(doc, 'th', {text: '宿主端'}), el(doc, 'th', {text: '默认档位'}), el(doc, 'th', {text: '说明'}))),
+              tbody,
+            ),
+          )
+        : noticeBox(doc, '您暂未选择任何要接入的宿主端；可直接保存安全默认值并继续，或返回第 3 步勾选宿主。', 'info'),
       el(
         doc,
         'div',
@@ -872,11 +1028,56 @@ export function createOnboarding({
   }
 
   function renderStep6() {
+    const installedMissing = health?.hosts
+      ? HOST_ORDER.filter((h) => health.hosts[h]?.installed && !health.hosts[h]?.hooks?.configured)
+      : [];
+    const summaryCard = health?.hosts
+      ? el(
+          doc,
+          'div',
+          {className: 'cn-card'},
+          el(doc, 'h4', {className: 'cn-card-title', text: '宿主插件与钩子接入状态'}),
+          el(
+            doc,
+            'div',
+            {className: 'cn-summary-pills'},
+            ...HOST_ORDER.map((h) => {
+              const info = health.hosts[h];
+              const ok = Boolean(info?.hooks?.configured);
+              const name = info?.display_name || HOST_DISPLAY_NAMES[h] || h;
+              return badge(
+                doc,
+                `${name}: ${ok ? '已接入' : info?.installed ? '未安装' : '未检测到'}`,
+                ok ? 'ok' : info?.installed ? 'warn' : 'muted',
+              );
+            }),
+          ),
+          installedMissing.length
+            ? noticeBox(
+                doc,
+                `仍有已探测到的宿主尚未安装插件：${installedMissing.map((h) => HOST_DISPLAY_NAMES[h] || h).join('、')}。若暂不安装，后续可随时在顶部「健康状态」面板一键安装。`,
+                'warn',
+                [
+                  el(doc, 'button', {
+                    type: 'button',
+                    className: 'cn-btn cn-btn-secondary',
+                    disabled: busy,
+                    text: '返回第 3 步安装',
+                    dataset: {onboardAction: 'back-to-install'},
+                    on: {click: () => goToStep(3)},
+                  }),
+                ],
+              )
+            : null,
+        )
+      : null;
+
     return el(
       doc,
       'div',
       {className: 'cn-onboard-step', dataset: {step: '6'}},
       el(doc, 'h3', {className: 'cn-section-title', text: '第 6 步：登录自启与完成'}),
+      summaryCard,
       el(
         doc,
         'div',

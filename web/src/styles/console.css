@@ -181,6 +181,9 @@
 .cn-warn-text{margin:0;font-size:12px;color:#9a4508}
 .cn-ok-text{font-size:12px;color:#166534;font-weight:600}
 .cn-error-text{font-size:12px;color:#b42318;font-weight:600}
+.cn-endpoint-subrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-left:24px}
+.cn-endpoint-ver{font-size:11px;color:#5c7287}
+.cn-summary-pills{display:flex;flex-wrap:wrap;gap:8px}
 
 @media (max-width:760px){
   .cn-modal-backdrop{padding:8px}

@@ -3,6 +3,23 @@
 
 export const HOST_ORDER = ['codex', 'claude', 'antigravity', 'trae'];
 
+export const HOST_ENDPOINTS = {
+  codex: ['codex_app', 'codex_cli'],
+  claude: ['claude_app', 'claude_cli'],
+  antigravity: ['antigravity_app', 'antigravity_cli'],
+  trae: ['trae'],
+};
+
+export const ENDPOINT_HOST = {
+  codex_app: 'codex',
+  codex_cli: 'codex',
+  claude_app: 'claude',
+  claude_cli: 'claude',
+  antigravity_app: 'antigravity',
+  antigravity_cli: 'antigravity',
+  trae: 'trae',
+};
+
 export const ENDPOINT_ORDER = [
   'codex_app',
   'codex_cli',
