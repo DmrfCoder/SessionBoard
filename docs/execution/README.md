@@ -149,6 +149,7 @@
 | 2026-11-22 | M5-2、M5-4（含 M5-4b） | ✅ | 18 份合成脱敏七端回放样本与 CI 回放套件、`weekly_host_smoke.py`；全链路红队审查 `docs/security/security-audit-v1.md`、落地 `FIX-01`~`FIX-04` 与跨边界 `SEC-01`~`SEC-08` 全部修复（禁远端改 `remote_cap`/`remote_allow`、`security -i` stdin、`folder_picker` 敏感目录封禁、文件预览防 FIFO/`%2e%2e`/密文黑名单、重复头防走私、全状态文件 `0600`+`O_NOFOLLOW`）及对抗测试套件 |
 | 2026-11-22 | M5-1、M5-3、M4-7（就绪与演练） | ✅ | 由内向外 `sign-app.sh`（ad-hoc 实测验签通过）、`notarize-app.sh`、`build-dmg.sh`、`generate-appcast.py`；`Apache-2.0` `LICENSE`、用户向 `README.md`、6 篇 `docs/guide/`（含 M3-5 自建中继指南）、国内离线自包含官网单页 `site/`；`rename_switch.py` 标识切换与数据原子迁移/回滚工具已在隔离 `$TMPDIR` 全流程演练通过（真机切换遵 D2/D11 留待发版窗口） |
 | 2026-11-22 | 第八批及收尾合并后 | ✅ | 全仓可编码任务全部收官并无冲突合入 `tatai-v1`：集成全量（含真实 `TataiRelay` 联调）953 个 Python 测试、27 个前端脚本、77 个 Swift 测试、`make build-check`、`make build-shell` 与七端契约检查 100% 通过，守卫日志为空 |
+| 2026-11-22 | M5-1b（独立新机器通用包） | ✅ | 记录 D13 主人确认；打通打包模式 `runtime/plugins` 回退、全新安装默认 `auth.enforce=True`、`Tatai.app`（显示名「塔台」）完整可逆标识切换与 [build-release-dmg.sh](../../macos/scripts/build-release-dmg.sh)；产出含内置 universal2 CPython 3.12.9 + 依赖的 `dist/Tatai-1.0.0-universal.dmg`（35 MB）并完成全新 Mac 模拟实测（956 py + 27 js + 78 swift 全过） |
 
 ## 第一批的主要发现
 
