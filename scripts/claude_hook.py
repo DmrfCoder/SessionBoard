@@ -14,7 +14,23 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex/session-board-ui')
+if str(ROOT) not in sys.path:
+    sys.path.insert(1, str(ROOT))
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+_ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
+_ENV_PORT = _identity.ENV_PORT if _identity else 'BOARD_PORT'
+_DEFAULT_PORT = str(_identity.DEFAULT_PORT) if _identity else '50544'
+_DEFAULT_DATA_DIR = (
+    Path.home() / _identity.DATA_DIR_PARENT / _identity.DATA_DIR_NAME
+    if _identity else Path.home() / '.codex/session-board-ui'
+)
+
+DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
 MAX_INPUT = 2 * 1024 * 1024
 MAX_WAIT = 61 * 60          # standby is capped at 60 minutes by the board
 MAX_REWAKE_WAIT = 24 * 60 * 60
@@ -32,7 +48,7 @@ REWAKE_UNREACHABLE_GRACE = 180  # an idle listener holds nothing; ride out a boa
 
 
 def post(path, payload, token, timeout=5):
-    client = http.client.HTTPConnection('127.0.0.1', int(os.environ.get('BOARD_PORT', '50544')), timeout=timeout)
+    client = http.client.HTTPConnection('127.0.0.1', int(os.environ.get(_ENV_PORT, _DEFAULT_PORT)), timeout=timeout)
     try:
         client.request('POST', path, body=json.dumps(payload, ensure_ascii=False).encode(),
                        headers={'Content-Type': 'application/json', 'X-Board-Token': token})

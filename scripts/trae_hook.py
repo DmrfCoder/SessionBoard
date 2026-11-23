@@ -7,7 +7,23 @@ import sys
 import argparse
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home()/'.codex/session-board-ui')
+if str(ROOT) not in sys.path:
+    sys.path.insert(1, str(ROOT))
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+_ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
+_ENV_PORT = _identity.ENV_PORT if _identity else 'BOARD_PORT'
+_DEFAULT_PORT = str(_identity.DEFAULT_PORT) if _identity else '50544'
+_DEFAULT_DATA_DIR = (
+    Path.home() / _identity.DATA_DIR_PARENT / _identity.DATA_DIR_NAME
+    if _identity else Path.home() / '.codex/session-board-ui'
+)
+
+DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
 
 
 def _spool_observation(payload):
@@ -50,7 +66,7 @@ def main():
             return
         workspace_ok = True
         token=(DATA_DIR/'token').read_text().strip()
-        client=http.client.HTTPConnection('127.0.0.1',int(os.environ.get('BOARD_PORT','50544')),timeout=8)
+        client=http.client.HTTPConnection('127.0.0.1',int(os.environ.get(_ENV_PORT,_DEFAULT_PORT)),timeout=8)
         try:
             client.request('POST','/internal/trae-hooks',body=json.dumps(payload,ensure_ascii=False).encode(),
                            headers={'Content-Type':'application/json','X-Board-Token':token})

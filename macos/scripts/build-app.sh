@@ -41,7 +41,7 @@ EOF
     esac
 done
 
-build_number=$(git -C "$repo" rev-list --count HEAD 2>/dev/null || echo 0)
+build_number=${BUILD_NUMBER:-$(git -C "$repo" rev-list --count HEAD 2>/dev/null || echo 0)}
 
 arch_flags=""
 for arch in ${ARCHS:-}; do arch_flags="$arch_flags --arch $arch"; done

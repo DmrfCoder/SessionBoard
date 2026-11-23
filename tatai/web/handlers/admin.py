@@ -490,9 +490,12 @@ def _default_install_host(host, data_dir, payload, board=None):
         import project_install as install
         from app_server_bridge import resolve_codex_cli
         project_root = Path(__file__).resolve().parents[3]
-        plan = install.make_plan(project_root, data, Path.home(), codex=True)
+        plugins_root = data / 'runtime' / 'plugins'
+        plan = install.make_plan(project_root, data, Path.home(), codex=True, plugins_root=plugins_root)
         report_dir = data / 'install-reports' / str(time.time_ns())
         report_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for pkg in plan.get('packages', ()):
+            install.stage_tree(Path(pkg['source']), Path(pkg['snapshot']), pkg['files'])
         install.snapshot_packages(plan, report_dir)
         install.register_packages(plan, report_dir)
         cli = resolve_codex_cli()

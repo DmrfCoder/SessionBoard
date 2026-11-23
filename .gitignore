@@ -8,6 +8,8 @@ artifacts/
 *.log
 # Relay web shell output (make build-shell)
 /build/
+# Release packaging output (.dmg / .sha256)
+/dist/
 
 .claude/settings.local.json
 

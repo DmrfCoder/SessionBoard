@@ -133,19 +133,28 @@ if [ ! -x "$python_bin" ]; then
 fi
 
 effective_entitlements="$entitlements"
-if [ "$allow_unsigned_exec_memory" = "1" ]; then
+if [ "$allow_unsigned_exec_memory" = "1" ] || [ "$mode" = "ad-hoc" ]; then
     effective_entitlements="$work/Tatai.effective.entitlements"
-    PYTHONDONTWRITEBYTECODE=1 "$python_bin" - "$entitlements" "$effective_entitlements" <<'PY'
+    PYTHONDONTWRITEBYTECODE=1 "$python_bin" - "$entitlements" "$effective_entitlements" "$allow_unsigned_exec_memory" "$mode" <<'PY'
 import plistlib
 import sys
 from pathlib import Path
 
 src = Path(sys.argv[1])
 dst = Path(sys.argv[2])
+allow_exec = sys.argv[3] == '1'
+mode = sys.argv[4]
 data = plistlib.loads(src.read_bytes())
 if not isinstance(data, dict):
     raise SystemExit('entitlements root must be a dict')
-data['com.apple.security.cs.allow-unsigned-executable-memory'] = True
+if allow_exec:
+    data['com.apple.security.cs.allow-unsigned-executable-memory'] = True
+if mode == 'ad-hoc':
+    # Ad-hoc signatures have no Team ID, so AMFI Library Validation under Hardened
+    # Runtime rejects loading co-bundled libpython3.12.dylib / .so extensions unless
+    # disabled for ad-hoc builds. Developer ID release builds share a real Team ID
+    # and NEVER add this entitlement.
+    data['com.apple.security.cs.disable-library-validation'] = True
 with dst.open('wb') as f:
     plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=True)
 PY
@@ -321,6 +330,38 @@ run_codesign() {
     fi
 }
 
+refresh_python_manifest() {
+    py_dir="$app_path/Contents/Resources/python"
+    manifest_file="$py_dir/runtime-manifest.json"
+    payload_dir="$app_path/Contents/Resources/payload"
+    [ -f "$manifest_file" ] && [ -f "$payload_dir/tatai/install/app_installer.py" ] || return 0
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$payload_dir" "$python_bin" -B - "$py_dir" "$manifest_file" "$payload_dir" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+py_dir = Path(sys.argv[1])
+manifest_file = Path(sys.argv[2])
+payload_dir = Path(sys.argv[3])
+scripts_dir = str(payload_dir / 'scripts')
+if scripts_dir not in sys.path:
+    sys.path.insert(1, scripts_dir)
+
+import project_install as install
+from tatai.install.app_installer import python_runtime_manifest
+
+old = json.loads(manifest_file.read_text(encoding='utf-8'))
+updated = python_runtime_manifest(
+    py_dir,
+    interpreter=old.get('interpreter') or 'bin/python3',
+    python_version=old.get('python_version'),
+)
+install.atomic_json(manifest_file, updated)
+os.chmod(manifest_file, 0o644)
+PY
+}
+
 lib_count=0
 exec_count=0
 bundle_count=0
@@ -331,7 +372,11 @@ while IFS="$(printf '\t')" read -r kind target; do
         lib) lib_count=$((lib_count + 1)) ;;
         exec) exec_count=$((exec_count + 1)) ;;
         bundle) bundle_count=$((bundle_count + 1)) ;;
-        app) ;;
+        app)
+            if [ "$dry_run" = "0" ] && [ $((lib_count + exec_count)) -gt 0 ]; then
+                refresh_python_manifest
+            fi
+            ;;
     esac
     run_codesign "$kind" "$target"
 done < "$work/plan.tsv"

@@ -25,12 +25,22 @@ import uuid
 # Even a default plan must not mutate the source tree through Python imports.
 sys.dont_write_bytecode = True
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
 import service_control as control
 from service_runtime import build_version
 
 
-PLUGIN_NAMES = ("session-board",)
-OLD_PLUGIN = "session-board@personal"
+CODEX_MARKETPLACE = _identity.CODEX_MARKETPLACE if _identity else "personal"
+PLUGIN_NAMES = (_identity.CODEX_PLUGIN,) if _identity else ("session-board",)
+OLD_PLUGIN = f"{_identity.CODEX_PLUGIN}@{CODEX_MARKETPLACE}" if _identity else "session-board@personal"
 PAYLOAD_DIRS = ("scripts", "assets", "tatai")
 EXCLUDED = {"__pycache__", "cache", ".cache", "tests", "artifacts", "plugins", "node_modules", ".git"}
 HASH_RE = re.compile(r"sha256:[0-9a-f]{64}(?:/sha256:[0-9a-f]{64})?$")
@@ -98,8 +108,13 @@ def backend_manifest(project):
     return dict(sorted(files.items()))
 
 
-def package_info(project, name):
+def package_info(project, name, *, plugins_root=None):
+    project = Path(project)
     source = project / "plugins" / name
+    if not source.exists() and not source.is_symlink() and plugins_root is not None:
+        fallback = Path(plugins_root) / name
+        if fallback.exists() or fallback.is_symlink():
+            source = fallback
     if not source.is_dir() or source.is_symlink():
         raise InstallError("Expected a regular plugin source directory: " + str(source))
     files = file_manifest(source)
@@ -113,7 +128,7 @@ def package_info(project, name):
         raise InstallError("Invalid reviewed plugin package " + name + ": " + str(exc)) from exc
     if name == "codex-delivery-workflow" and ".mcp.json" in files:
         raise InstallError("The workflow plugin must not start a second companion MCP")
-    return {"name": name, "plugin_id": name + "@personal", "version": version,
+    return {"name": name, "plugin_id": name + "@" + CODEX_MARKETPLACE, "version": version,
             "source": str(source), "files": files, "content_hash": manifest_hash(files)}
 
 
@@ -172,12 +187,13 @@ def write_runtime_locator(data_dir, release_root, version, content_hash, *, pyth
     return value
 
 
-def make_plan(project, data, home, codex=True, *, python=None, installed_by=None, app_mode=False):
+def make_plan(project, data, home, codex=True, *, python=None, installed_by=None, app_mode=False, plugins_root=None):
     """codex=False installs the shared runtime and service without the Codex plugin."""
     project, data, home = Path(project).resolve(), Path(data).resolve(), Path(home).resolve()
     files = backend_manifest(project)
     content_hash = manifest_hash(files)
-    packages = [package_info(project, name) for name in PLUGIN_NAMES] if codex else []
+    effective_plugins_root = Path(plugins_root).resolve() if plugins_root is not None else (data / "runtime" / "plugins")
+    packages = [package_info(project, name, plugins_root=effective_plugins_root) for name in PLUGIN_NAMES] if codex else []
     for item in packages:
         item["snapshot"] = str(data / "runtime/plugin-packages" / item["name"] / item["content_hash"])
         item["registration"] = str(home / "plugins" / item["name"])

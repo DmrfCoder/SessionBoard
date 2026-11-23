@@ -99,9 +99,13 @@ final class ConfigurationTests: XCTestCase {
     }
 
     func testDevelopmentRefusesTheProductionDataDirectory() {
-        for path in ["/Users/someone/.codex/session-board-ui", "/Users/someone/.codex/session-board-ui/",
-                     "/Users/someone/.codex/session-board-ui/preview", "/Users/someone/.codex",
-                     "/Users/someone/.codex/x/../session-board-ui", "~/.codex/session-board-ui"] {
+        let identity = AppIdentity.current
+        let prod = identity.productionDataDirectory(home: home)
+        let parent = prod.deletingLastPathComponent().path
+        let leaf = prod.lastPathComponent
+        for path in [prod.path, prod.path + "/",
+                     prod.path + "/preview", parent,
+                     "\(parent)/x/../\(leaf)", "~/\(identity.dataDirectoryRelativePath)"] {
             XCTAssertThrowsError(try resolve(["--dev", "--repo", "/src", "--data-dir", path]), path) { error in
                 guard case ConfigurationError.productionDataDirectory = error else { return XCTFail("\(path): \(error)") }
             }
@@ -117,12 +121,33 @@ final class ConfigurationTests: XCTestCase {
     // MARK: Bundled
 
     func testBundledUsesTheBundleAndTheProductionIdentity() throws {
+        let identity = AppIdentity.current
         let configuration = try resolve([])
         XCTAssertEqual(configuration.mode, .bundled)
         XCTAssertEqual(configuration.pythonExecutable.path, "/Applications/SessionBoard.app/Contents/Resources/python/bin/python3")
         XCTAssertEqual(configuration.runtimeRoot.path, "/Applications/SessionBoard.app/Contents/Resources/payload")
-        XCTAssertEqual(configuration.dataDirectory.path, "/Users/someone/.codex/session-board-ui")
-        XCTAssertEqual(configuration.port, 50544)
+        XCTAssertEqual(configuration.dataDirectory.path, identity.productionDataDirectory(home: home).path)
+        XCTAssertEqual(configuration.port, identity.defaultPort)
+    }
+
+    func testBundledHonorsIdentityPortAndDataDirEnvironmentWithCLIOverride() throws {
+        let identity = AppIdentity.current
+        let fromEnv = try resolve([], environment: [
+            identity.portEnvironmentVariable: "51234",
+            identity.dataDirectoryEnvironmentVariable: "/tmp/sim-data",
+        ])
+        XCTAssertEqual(fromEnv.mode, .bundled)
+        XCTAssertEqual(fromEnv.port, 51234)
+        XCTAssertEqual(fromEnv.dataDirectory.path, "/tmp/sim-data")
+
+        let cliWins = try resolve(["--port", "51235", "--data-dir", "/tmp/cli-data"], environment: [
+            identity.portEnvironmentVariable: "51234",
+            identity.dataDirectoryEnvironmentVariable: "/tmp/sim-data",
+        ])
+        XCTAssertEqual(cliWins.port, 51235)
+        XCTAssertEqual(cliWins.dataDirectory.path, "/tmp/cli-data")
+
+        XCTAssertThrowsError(try resolve([], environment: [identity.portEnvironmentVariable: "not-a-port"]))
     }
 
     // MARK: Paths

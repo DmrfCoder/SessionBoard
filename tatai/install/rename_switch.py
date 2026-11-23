@@ -49,6 +49,7 @@ class RenameSwitchError(RuntimeError):
 
 # Canonical production target identity constants (D2 / M4-7).
 TATAI_TARGET_IDENTITY = {
+    'BUNDLE_NAME': 'Tatai',
     'PRODUCT_NAME': '塔台',
     'ENGLISH_NAME': 'Tatai',
     'PAGE_TITLE': '塔台 · AI 会话看板',
@@ -93,6 +94,7 @@ TATAI_TARGET_IDENTITY = {
 
 # Pre-switch SessionBoard identity constants (matches current tatai/identity.py & Identity.swift).
 LEGACY_IDENTITY = {
+    'BUNDLE_NAME': 'SessionBoard',
     'PRODUCT_NAME': 'SessionBoard',
     'ENGLISH_NAME': 'SessionBoard',
     'PAGE_TITLE': 'AI SessionBoard',
@@ -142,6 +144,7 @@ IDENTITY_PROFILES = {
 
 # Python constants written in `tatai/identity.py` (strictly matching existing module keys).
 _PYTHON_IDENTITY_KEYS = (
+    'BUNDLE_NAME',
     'PRODUCT_NAME',
     'PAGE_TITLE',
     'ANTIGRAVITY_SIDECAR_TITLE',
@@ -180,7 +183,13 @@ _PYTHON_IDENTITY_KEYS = (
     'LOGO_BUNDLE_ID',
 )
 
-# Relative paths of plugin hook clients carrying default data directory / env var constants.
+# Top-level runtime helper scripts carrying default data directory / env var constants.
+_TOP_LEVEL_SCRIPT_PATHS = (
+    'scripts/run-python.sh',
+    'scripts/trae_hook_client.py',
+)
+
+# Relative paths of legacy plugin hook clients (kept for callers/tests inspecting legacy layout).
 _PLUGIN_HOOK_CLIENT_PATHS = (
     'plugins/session-board/scripts/hook_client.py',
     'plugins/session-board/scripts/relay_launcher.py',
@@ -191,6 +200,75 @@ _PLUGIN_HOOK_CLIENT_PATHS = (
     'plugins/session-board-antigravity/scripts/antigravity_hook_client.py',
     'plugins/session-board-antigravity/scripts/run-python.sh',
     'plugins/session-board-antigravity/sidecars/app_bridge/bridge_client.py',
+)
+
+# Full reversible plugin directory & manifest switch specs (legacy <-> tatai).
+_PLUGIN_DIR_SPECS = (
+    {
+        'legacy_dir': LEGACY_IDENTITY['CODEX_PLUGIN'],
+        'tatai_dir': TATAI_TARGET_IDENTITY['CODEX_PLUGIN'],
+        'client_files': (
+            'scripts/hook_client.py',
+            'scripts/relay_launcher.py',
+            'scripts/run-python.sh',
+            '.mcp.json',
+        ),
+        'manifest_rewrites': (
+            (
+                '.codex-plugin/plugin.json',
+                (
+                    ('"name": "session-board"', '"name": "tatai"'),
+                    ('"displayName": "独立会话看板"', '"displayName": "塔台"'),
+                ),
+            ),
+        ),
+    },
+    {
+        'legacy_dir': LEGACY_IDENTITY['CLAUDE_PLUGIN'],
+        'tatai_dir': TATAI_TARGET_IDENTITY['CLAUDE_PLUGIN'],
+        'client_files': (
+            'scripts/claude_hook_client.py',
+            'scripts/run-python.sh',
+        ),
+        'manifest_rewrites': (
+            (
+                '.claude-plugin/plugin.json',
+                (
+                    ('"name": "session-board-claude"', '"name": "tatai-claude"'),
+                ),
+            ),
+        ),
+    },
+    {
+        'legacy_dir': LEGACY_IDENTITY['ANTIGRAVITY_PLUGIN'],
+        'tatai_dir': TATAI_TARGET_IDENTITY['ANTIGRAVITY_PLUGIN'],
+        'client_files': (
+            'scripts/antigravity_hook_client.py',
+            'scripts/run-python.sh',
+            'sidecars/app_bridge/bridge_client.py',
+        ),
+        'manifest_rewrites': (
+            (
+                'plugin.json',
+                (
+                    ('"name": "session-board-antigravity"', '"name": "tatai-antigravity"'),
+                    ('"displayName": "SessionBoard Antigravity"', '"displayName": "塔台 Antigravity"'),
+                ),
+            ),
+            (
+                'hooks.json',
+                (
+                    ('__HOOKS_TOP_KEY__', None),
+                ),
+            ),
+            (
+                'sidecars/app_bridge/sidecar.json',
+                (
+                    ('"display_name": "SessionBoard App Bridge"', '"display_name": "塔台 App Bridge"'),
+                ),
+            ),
+        ),
+    },
 )
 
 # SQLite databases migrated via WAL checkpoint + integrity check.
@@ -226,7 +304,7 @@ _SWIFT_FIELD_LIST_RE = re.compile(r'^(\s*)([a-zA-Z0-9_]+):\s*\[([^\]]*)\](,?)$',
 
 def _swift_values_for_profile(spec):
     return {
-        'appName': spec['PRODUCT_NAME'],
+        'appName': spec['BUNDLE_NAME'],
         'displayName': spec['PRODUCT_NAME'],
         'bundleIdentifier': spec['BUNDLE_IDENTIFIER'],
         'serviceName': spec['SERVICE'],
@@ -293,7 +371,7 @@ def verify_identity_alignment(repo_root, *, expected_profile=None):
         if left != right:
             mismatches.append(f'{label}: swift={left!r} != python={right!r}')
 
-    check('appName == PRODUCT_NAME', swift_vals.get('appName'), py_vals.get('PRODUCT_NAME'))
+    check('appName == BUNDLE_NAME', swift_vals.get('appName'), py_vals.get('BUNDLE_NAME', py_vals.get('PRODUCT_NAME')))
     check('displayName == PRODUCT_NAME', swift_vals.get('displayName'), py_vals.get('PRODUCT_NAME'))
     check('serviceName == SERVICE', swift_vals.get('serviceName'), py_vals.get('SERVICE'))
     expected_rel = f"{py_vals.get('DATA_DIR_PARENT')}/{py_vals.get('DATA_DIR_NAME')}"
@@ -421,6 +499,40 @@ def _rewrite_plugin_client_text(source, profile):
     return updated
 
 
+def _rewrite_manifest_text(source, pairs, profile, *, label='manifest'):
+    """Apply exact reversible string/regex substitutions to a JSON plugin manifest and verify JSON."""
+    updated = source
+    for old_token, new_token in pairs:
+        if old_token == '__HOOKS_TOP_KEY__':
+            legacy_key = LEGACY_IDENTITY['SERVICE']
+            tatai_key = TATAI_TARGET_IDENTITY['SERVICE']
+            if profile == 'tatai':
+                updated = re.sub(
+                    r'^(\s*)"' + re.escape(legacy_key) + r'"(\s*:\s*\{)',
+                    r'\1"' + tatai_key + r'"\2',
+                    updated,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+            else:
+                updated = re.sub(
+                    r'^(\s*)"' + re.escape(tatai_key) + r'"(\s*:\s*\{)',
+                    r'\1"' + legacy_key + r'"\2',
+                    updated,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+        elif profile == 'tatai':
+            updated = updated.replace(old_token, new_token)
+        else:
+            updated = updated.replace(new_token, old_token)
+    try:
+        json.loads(updated)
+    except ValueError as exc:
+        raise RenameSwitchError(f'Rewritten JSON manifest is invalid ({label}): {exc}') from exc
+    return updated
+
+
 def _atomic_write_preserving_mode(path, content_bytes):
     target = Path(path)
     mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
@@ -428,10 +540,11 @@ def _atomic_write_preserving_mode(path, content_bytes):
 
 
 def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include_plugins=True):
-    """Atomically switch `tatai/identity.py`, `Identity.swift`, and plugin hook defaults to `profile`.
+    """Atomically switch `tatai/identity.py`, `Identity.swift`, top-level scripts, and plugins to `profile`.
 
     Supported profiles: `'tatai'` (formal release) and `'legacy'` (pre-switch SessionBoard).
-    Re-verifies 100% Python <-> Swift alignment after writing.
+    Re-verifies 100% Python <-> Swift alignment after writing, and guarantees `'tatai' <-> 'legacy'`
+    is 100% byte-for-byte reversible across all switched files and plugin directory names.
     """
     if profile not in IDENTITY_PROFILES:
         raise RenameSwitchError('Unsupported identity profile (expected tatai or legacy): ' + repr(profile))
@@ -446,6 +559,7 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
         raise RenameSwitchError('Missing regular file: ' + str(swift_path))
 
     planned = []
+    planned_renames = []
 
     py_before = py_path.read_text(encoding='utf-8')
     py_after = _rewrite_python_identity_text(py_before, spec)
@@ -455,15 +569,59 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
     swift_after = _rewrite_swift_identity_text(swift_before, spec)
     planned.append((swift_path, swift_before != swift_after, swift_after.encode('utf-8')))
 
+    for rel in _TOP_LEVEL_SCRIPT_PATHS:
+        p = root / rel
+        if p.is_file() and not p.is_symlink():
+            before = p.read_text(encoding='utf-8')
+            after = _rewrite_plugin_client_text(before, profile)
+            planned.append((p, before != after, after.encode('utf-8')))
+
     if include_plugins:
-        for rel in _PLUGIN_HOOK_CLIENT_PATHS:
-            p = root / rel
-            if p.is_file() and not p.is_symlink():
-                before = p.read_text(encoding='utf-8')
-                after = _rewrite_plugin_client_text(before, profile)
-                planned.append((p, before != after, after.encode('utf-8')))
+        plugins_root = root / 'plugins'
+        for pspec in _PLUGIN_DIR_SPECS:
+            src_name = pspec['legacy_dir'] if profile == 'tatai' else pspec['tatai_dir']
+            dst_name = pspec['tatai_dir'] if profile == 'tatai' else pspec['legacy_dir']
+            src_dir = plugins_root / src_name
+            dst_dir = plugins_root / dst_name
+            if src_dir.is_symlink() or dst_dir.is_symlink():
+                raise RenameSwitchError(f'Refusing symlinked plugin directory under {plugins_root}')
+            if src_dir.is_dir() and dst_dir.is_dir() and src_dir != dst_dir:
+                raise RenameSwitchError(
+                    f'Ambiguous plugin directories under {plugins_root}: both {src_name} and {dst_name} exist'
+                )
+            if src_dir.is_dir():
+                read_dir = src_dir
+                write_dir = dst_dir
+                if src_dir != dst_dir:
+                    planned_renames.append((src_dir, dst_dir))
+            elif dst_dir.is_dir():
+                read_dir = dst_dir
+                write_dir = dst_dir
+            else:
+                continue
+
+            for rel in pspec['client_files']:
+                src_file = read_dir / rel
+                if src_file.is_file() and not src_file.is_symlink():
+                    before = src_file.read_text(encoding='utf-8')
+                    after = _rewrite_plugin_client_text(before, profile)
+                    if rel.endswith('.json'):
+                        try:
+                            json.loads(after)
+                        except ValueError as exc:
+                            raise RenameSwitchError(f'Rewritten JSON file is invalid ({rel}): {exc}') from exc
+                    planned.append((write_dir / rel, before != after, after.encode('utf-8')))
+
+            for rel, pairs in pspec['manifest_rewrites']:
+                src_file = read_dir / rel
+                if src_file.is_file() and not src_file.is_symlink():
+                    before = src_file.read_text(encoding='utf-8')
+                    after = _rewrite_manifest_text(before, pairs, profile, label=f'{dst_name}/{rel}')
+                    planned.append((write_dir / rel, before != after, after.encode('utf-8')))
 
     if not dry_run:
+        for src_dir, dst_dir in planned_renames:
+            os.rename(src_dir, dst_dir)
         for path, changed, payload in planned:
             if changed:
                 _atomic_write_preserving_mode(path, payload)
@@ -476,6 +634,10 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
         'profile': profile,
         'dry_run': bool(dry_run),
         'repo_root': str(root),
+        'renamed_dirs': [
+            {'from': str(src.relative_to(root)), 'to': str(dst.relative_to(root))}
+            for src, dst in planned_renames
+        ],
         'files': [
             {'path': str(p.relative_to(root)), 'changed': bool(ch)}
             for p, ch, _ in planned

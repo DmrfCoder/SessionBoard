@@ -7,8 +7,26 @@ import sys
 from urllib import error as urllib_error, request
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex/session-board-ui')
-BASE = 'http://127.0.0.1:' + os.environ.get('BOARD_PORT', '50544')
+if str(ROOT) not in sys.path:
+    sys.path.insert(1, str(ROOT))
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+_ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
+_ENV_PORT = _identity.ENV_PORT if _identity else 'BOARD_PORT'
+_ENV_CLI_RUNNER = _identity.ENV_CLI_RUNNER if _identity else 'SESSION_BOARD_CLI_RUNNER'
+_ENV_ROOT_SESSION = _identity.ENV_ROOT_SESSION if _identity else 'SESSION_BOARD_ROOT_SESSION'
+_DEFAULT_PORT = str(_identity.DEFAULT_PORT) if _identity else '50544'
+_DEFAULT_DATA_DIR = (
+    Path.home() / _identity.DATA_DIR_PARENT / _identity.DATA_DIR_NAME
+    if _identity else Path.home() / '.codex/session-board-ui'
+)
+
+DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
+BASE = 'http://127.0.0.1:' + os.environ.get(_ENV_PORT, _DEFAULT_PORT)
 EVENTS = {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop', 'Interrupt'}
 
 
@@ -33,10 +51,10 @@ def main():
         source = event.get('source')
         if event.get('thread_source') == 'subagent' or isinstance(source, dict) and 'subagent' in source:
             return
-        if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
+        if os.environ.get(_ENV_CLI_RUNNER) == '1':
             event['cli_runner'] = True
-        if os.environ.get('SESSION_BOARD_ROOT_SESSION'):
-            event.setdefault('root_session_id', os.environ['SESSION_BOARD_ROOT_SESSION'])
+        if os.environ.get(_ENV_ROOT_SESSION):
+            event.setdefault('root_session_id', os.environ[_ENV_ROOT_SESSION])
         from service_control import ensure_server
         if not ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
             _spool_observation(event)

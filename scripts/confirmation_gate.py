@@ -15,9 +15,12 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
-from tatai import storage as _board_storage
+from tatai import identity as _board_identity, storage as _board_storage
 
-DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex' / 'session-board-ui')
+DATA_DIR = Path(
+    os.environ.get(_board_identity.ENV_DATA_DIR)
+    or Path.home() / _board_identity.DATA_DIR_PARENT / _board_identity.DATA_DIR_NAME
+)
 SETTINGS_FILE = DATA_DIR / 'confirmation-settings.json'
 PENDING_FILE = DATA_DIR / 'confirmation-pending.json'
 LOCK_FILE = DATA_DIR / '.confirmation.lock'

@@ -353,6 +353,161 @@ class AppInstallerTests(unittest.TestCase):
         rb_data = json.loads(rb.stdout)
         self.assertEqual(rb_data['release_root'], d1['release_root'])
 
+    def test_plugins_sync_tatai_names_idempotency_and_host_fallbacks(self):
+        # 1. assemble_bundle_plugins must recognize both session-board* and tatai* directories.
+        project = _make_fake_project(self.root / 'proj-tatai', marker='1.0.0')
+        # Add tatai, tatai-claude, tatai-antigravity plugin trees alongside an unrelated dir to ignore.
+        for name in ('tatai', 'tatai-claude', 'tatai-antigravity'):
+            pdir = project / 'plugins' / name
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / 'README.txt').write_text(f'plugin {name}\n', encoding='utf-8')
+        (project / 'plugins' / 'unrelated-other').mkdir(parents=True, exist_ok=True)
+        (project / 'plugins' / 'unrelated-other' / 'x.txt').write_text('ignore me\n', encoding='utf-8')
+
+        resources = self.root / 'tatai.app' / 'Contents' / 'Resources'
+        assembled = app_installer.assemble_bundle(
+            project,
+            resources,
+            app_version='1.0.0',
+            use_local_python_shim=True,
+            shim_python=sys.executable,
+        )
+        plugin_names = set(assembled['plugins']['plugins'])
+        self.assertEqual(plugin_names, {'session-board', 'tatai', 'tatai-claude', 'tatai-antigravity'})
+        self.assertNotIn('unrelated-other', plugin_names)
+
+        # 2. First install atomically syncs <data>/runtime/plugins/ + plugins-manifest.json
+        #    without modifying releases/<hash> (manifest_hash integrity preserved).
+        first = app_installer.install_or_upgrade_from_bundle(resources, self.data, installed_by='1.0.0')
+        self.assertTrue(first['ok'])
+        self.assertTrue(first['changed'])
+        self.assertEqual(set(first['plugins_synced']), plugin_names)
+        runtime_plugins = self.data / 'runtime' / 'plugins'
+        self.assertTrue((runtime_plugins / 'plugins-manifest.json').is_file())
+        for name in plugin_names:
+            self.assertTrue((runtime_plugins / name).is_dir())
+        # Verify releases/<hash> has no plugins/ injected inside it.
+        self.assertFalse((Path(first['release_root']) / 'plugins').exists())
+
+        # 3. Deleting plugins-manifest.json invalidates the fast-path idempotent check and re-syncs.
+        (runtime_plugins / 'plugins-manifest.json').unlink()
+        resync = app_installer.install_or_upgrade_from_bundle(resources, self.data, installed_by='1.0.0')
+        self.assertTrue(resync['changed'])
+        self.assertFalse(resync['skipped'])
+        self.assertTrue((runtime_plugins / 'plugins-manifest.json').is_file())
+
+        # Subsequent call hits fast-path skip cleanly.
+        skipped = app_installer.install_or_upgrade_from_bundle(resources, self.data, installed_by='1.0.0')
+        self.assertTrue(skipped['skipped'])
+        self.assertFalse(skipped['changed'])
+
+        # 4. Verify host installers fall back to <data>/runtime/plugins/<name> when release has no plugins/.
+        import claude_integration
+        import antigravity_integration
+
+        release_root = Path(first['release_root'])
+        (release_root / 'scripts' / 'claude_hook.py').write_text('# stub\n', encoding='utf-8')
+        (release_root / 'scripts' / 'antigravity_hook.py').write_text('# stub\n', encoding='utf-8')
+
+        # Copy real repo plugins into <data>/runtime/plugins/ for full package validation.
+        for plugin_name in (install.PLUGIN_NAMES[0], claude_integration.PLUGIN, antigravity_integration.PLUGIN):
+            dst = runtime_plugins / plugin_name
+            if dst.exists():
+                import shutil
+                shutil.rmtree(dst)
+            import shutil
+            shutil.copytree(ROOT / 'plugins' / plugin_name, dst)
+
+        # Codex make_plan / package_info fallback when project_root has no plugins/ dir.
+        plan = install.make_plan(release_root, self.data, self.root / 'fake-home', codex=True)
+        self.assertEqual(len(plan['packages']), 1)
+        self.assertEqual(
+            Path(plan['packages'][0]['source']).resolve(),
+            (runtime_plugins / install.PLUGIN_NAMES[0]).resolve(),
+        )
+
+        # Symlinked project/plugins/<name> must still be rejected rather than silently falling back.
+        sym_proj = self.root / 'sym-proj'
+        (sym_proj / 'plugins').mkdir(parents=True)
+        (sym_proj / 'plugins' / install.PLUGIN_NAMES[0]).symlink_to(runtime_plugins / install.PLUGIN_NAMES[0])
+        with self.assertRaises(install.InstallError):
+            install.package_info(sym_proj, install.PLUGIN_NAMES[0], plugins_root=runtime_plugins)
+
+        # Claude & Antigravity plan() fallback when module's own parents[1]/plugins/<PLUGIN> is absent.
+        fake_claude_file = release_root / 'scripts' / 'claude_integration.py'
+        fake_agy_file = release_root / 'scripts' / 'antigravity_integration.py'
+        with patch.object(claude_integration, '__file__', str(fake_claude_file)):
+            c_plan = claude_integration.plan(self.data)
+            self.assertEqual(Path(c_plan['source']).resolve(), (runtime_plugins / claude_integration.PLUGIN).resolve())
+        with patch.object(antigravity_integration, '__file__', str(fake_agy_file)):
+            a_plan = antigravity_integration.plan(self.data)
+            self.assertEqual(Path(a_plan['source']).resolve(), (runtime_plugins / antigravity_integration.PLUGIN).resolve())
+
+        # admin._default_install_host('codex', ...) uses <data>/runtime/plugins fallback and stages snapshot.
+        from tatai.web.handlers import admin as admin_handlers
+        import app_server_bridge
+        fake_admin_file = release_root / 'tatai' / 'web' / 'handlers' / 'admin.py'
+        fake_home = self.root / 'fake-home'
+        fake_home.mkdir(exist_ok=True)
+        staged_calls = []
+        orig_stage = install.stage_tree
+
+        def record_stage(src, dst, files):
+            staged_calls.append((Path(src).resolve(), Path(dst).resolve()))
+            return orig_stage(src, dst, files)
+
+        with patch.object(admin_handlers, '__file__', str(fake_admin_file)), \
+             patch.object(Path, 'home', return_value=fake_home), \
+             patch.object(install, 'stage_tree', side_effect=record_stage), \
+             patch.object(install, 'snapshot_packages', return_value={}), \
+             patch.object(install, 'register_packages', return_value=[]), \
+             patch.object(install, 'add_plugin'), \
+             patch.object(install, 'trust_reviewed_hooks', return_value=[]), \
+             patch.object(app_server_bridge, 'resolve_codex_cli', return_value=Path('/fake/codex')):
+            codex_res = admin_handlers._default_install_host('codex', self.data, {})
+        self.assertTrue(codex_res['ok'])
+        self.assertEqual(len(staged_calls), 1)
+        self.assertEqual(staged_calls[0][0], (runtime_plugins / install.PLUGIN_NAMES[0]).resolve())
+        self.assertTrue(staged_calls[0][1].is_dir())
+
+    def test_fresh_bundle_install_enables_auth_enforce_and_never_overwrites_existing(self):
+        resources, _ = self._build_bundle('auth-fresh', marker='1.0.0', use_shim=True)
+
+        # 1. Truly fresh data directory -> creates 0600 auth-settings.json with {"enforce": true}.
+        fresh_data = self.root / 'fresh-data'
+        fresh_data.mkdir()
+        res = app_installer.install_or_upgrade_from_bundle(resources, fresh_data, installed_by='1.0.0')
+        self.assertTrue(res['auth_enforce_initialized'])
+        auth_file = fresh_data / 'auth-settings.json'
+        self.assertTrue(auth_file.is_file())
+        self.assertEqual(stat.S_IMODE(auth_file.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(auth_file.read_text(encoding='utf-8')), {'enforce': True})
+
+        # 2. Existing auth-settings.json (enforce: false) must NEVER be overwritten.
+        explicit_off = self.root / 'explicit-off-data'
+        explicit_off.mkdir()
+        (explicit_off / 'auth-settings.json').write_text('{"enforce": false}\n', encoding='utf-8')
+        res_off = app_installer.install_or_upgrade_from_bundle(resources, explicit_off, installed_by='1.0.0')
+        self.assertFalse(res_off['auth_enforce_initialized'])
+        self.assertEqual(
+            json.loads((explicit_off / 'auth-settings.json').read_text(encoding='utf-8')),
+            {'enforce': False},
+        )
+
+        # 3. Existing legacy markers (board-state.sqlite3 / observed-sessions.json / runtime-location.json)
+        #    indicate an existing installation -> must NOT create auth-settings.json.
+        for marker_name, marker_body in (
+            ('board-state.sqlite3', b'stub-db'),
+            ('observed-sessions.json', b'{}\n'),
+            ('runtime-location.json', b'{"schema": 1, "root": "/old"}\n'),
+        ):
+            existing_dir = self.root / ('existing-' + marker_name.replace('.', '-'))
+            existing_dir.mkdir()
+            (existing_dir / marker_name).write_bytes(marker_body)
+            res_ex = app_installer.install_or_upgrade_from_bundle(resources, existing_dir, installed_by='1.0.0')
+            self.assertFalse(res_ex['auth_enforce_initialized'], marker_name)
+            self.assertFalse((existing_dir / 'auth-settings.json').exists(), marker_name)
+
 
 if __name__ == '__main__':
     unittest.main()

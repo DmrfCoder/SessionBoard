@@ -131,6 +131,43 @@ uni_root="$work/universal/python"
 echo "fetch-python-runtime: merging arm64 and x86_64 into universal2 runtime"
 cp -R "$arm_root" "$uni_root"
 
+merge_macho_universal() {
+    local a_file="$1"
+    local x_file="$2"
+    local u_file="$3"
+    local a_archs x_archs a_slice x_slice mode
+    a_archs="$(lipo -archs "$a_file" 2>/dev/null || true)"
+    x_archs="$(lipo -archs "$x_file" 2>/dev/null || true)"
+    case " $a_archs " in
+        *" arm64 "*" x86_64 "*|*" x86_64 "*" arm64 "*)
+            cp -f "$a_file" "$u_file"
+            return 0
+            ;;
+    esac
+    case " $x_archs " in
+        *" arm64 "*" x86_64 "*|*" x86_64 "*" arm64 "*)
+            cp -f "$x_file" "$u_file"
+            return 0
+            ;;
+    esac
+    a_slice="$a_file"
+    x_slice="$x_file"
+    if [ "$a_archs" != "arm64" ]; then
+        a_slice="${u_file}.arm64.tmp"
+        lipo -thin arm64 "$a_file" -output "$a_slice"
+    fi
+    if [ "$x_archs" != "x86_64" ]; then
+        x_slice="${u_file}.x86_64.tmp"
+        lipo -thin x86_64 "$x_file" -output "$x_slice"
+    fi
+    lipo -create "$a_slice" "$x_slice" -output "${u_file}.lipo"
+    [ "$a_slice" = "$a_file" ] || rm -f "$a_slice"
+    [ "$x_slice" = "$x_file" ] || rm -f "$x_slice"
+    mode="$(stat -f '%OLp' "$a_file")"
+    chmod "$mode" "${u_file}.lipo"
+    mv "${u_file}.lipo" "$u_file"
+}
+
 # Merge every Mach-O binary present in both architectures with lipo.
 while IFS= read -r -d '' rel; do
     rel="${rel#./}"
@@ -142,9 +179,7 @@ while IFS= read -r -d '' rel; do
     fi
     if file -b "$a_file" | grep -q 'Mach-O'; then
         if file -b "$x_file" | grep -q 'Mach-O'; then
-            lipo -create "$a_file" "$x_file" -output "${u_file}.lipo"
-            chmod --reference="$a_file" "${u_file}.lipo" 2>/dev/null || chmod "$(stat -f '%OLp' "$a_file")" "${u_file}.lipo"
-            mv "${u_file}.lipo" "$u_file"
+            merge_macho_universal "$a_file" "$x_file" "$u_file"
         fi
     fi
 done < <(cd "$arm_root" && find . -type f -print0)
@@ -162,26 +197,40 @@ find "$uni_root" -type d -name '__pycache__' -exec rm -rf {} +
 if [ -f "$REQUIREMENTS_FILE" ]; then
     site_packages="$uni_root/lib/python${PYTHON_MAJOR_MINOR}/site-packages"
     mkdir -p "$site_packages"
-    pip_args=(--only-binary=:all: --python-version "${PYTHON_MAJOR_MINOR}" --implementation cp --abi "cp${PYTHON_MAJOR_MINOR/./}")
+
+    pip_py=""
+    if "$uni_root/bin/python3" -m pip --version >/dev/null 2>&1; then
+        pip_py="$uni_root/bin/python3"
+    elif [ -x "$repo/.venv/bin/python" ] && "$repo/.venv/bin/python" -m pip --version >/dev/null 2>&1; then
+        pip_py="$repo/.venv/bin/python"
+    elif python3 -m pip --version >/dev/null 2>&1; then
+        pip_py="python3"
+    else
+        echo "fetch-python-runtime: no pip available to download wheels for $REQUIREMENTS_FILE" >&2
+        exit 1
+    fi
+
+    # Omit --abi so pip accepts cp312, abi3 (e.g. cryptography), and pure-Python wheels.
+    pip_args=(--only-binary=:all: --python-version "${PYTHON_MAJOR_MINOR}" --implementation cp --cache-dir "$CACHE_DIR/wheels")
     if [ -n "$PIP_INDEX_URL" ]; then
         pip_args+=(--index-url "$PIP_INDEX_URL")
     fi
-    if grep -q -- '--hash=' "$REQUIREMENTS_FILE"; then
+    if grep -Eq '^[[:space:]]*[^#[:space:]].*--hash=' "$REQUIREMENTS_FILE"; then
         pip_args+=(--require-hashes)
     fi
 
     echo "fetch-python-runtime: downloading universal2/arch wheels for $REQUIREMENTS_FILE"
     # Prefer universal2 wheels; fall back to merging arm64 + x86_64 wheels when needed.
-    if "$uni_root/bin/python3" -m pip download "${pip_args[@]}" --platform macosx_11_0_universal2 \
+    if "$pip_py" -m pip download "${pip_args[@]}" --platform macosx_13_0_universal2 \
         -r "$REQUIREMENTS_FILE" -d "$work/wheels/universal" 2>/dev/null; then
         for whl in "$work/wheels/universal"/*.whl; do
             "$uni_root/bin/python3" -m zipfile -e "$whl" "$site_packages"
         done
     else
         mkdir -p "$work/wheels/arm64" "$work/wheels/x86_64" "$work/sp-arm64" "$work/sp-x86_64"
-        "$uni_root/bin/python3" -m pip download "${pip_args[@]}" --platform macosx_11_0_arm64 \
+        "$pip_py" -m pip download "${pip_args[@]}" --platform macosx_13_0_arm64 \
             -r "$REQUIREMENTS_FILE" -d "$work/wheels/arm64"
-        "$uni_root/bin/python3" -m pip download "${pip_args[@]}" --platform macosx_11_0_x86_64 \
+        "$pip_py" -m pip download "${pip_args[@]}" --platform macosx_13_0_x86_64 \
             -r "$REQUIREMENTS_FILE" -d "$work/wheels/x86_64"
         for whl in "$work/wheels/arm64"/*.whl; do
             "$uni_root/bin/python3" -m zipfile -e "$whl" "$work/sp-arm64"
@@ -196,18 +245,17 @@ if [ -f "$REQUIREMENTS_FILE" ]; then
             x_so="$work/sp-x86_64/$rel"
             u_so="$site_packages/$rel"
             if [ -f "$a_so" ] && [ -f "$x_so" ] && file -b "$a_so" | grep -q 'Mach-O'; then
-                lipo -create "$a_so" "$x_so" -output "${u_so}.lipo"
-                chmod 755 "${u_so}.lipo"
-                mv "${u_so}.lipo" "$u_so"
+                merge_macho_universal "$a_so" "$x_so" "$u_so"
             fi
-        done < <(cd "$work/sp-arm64" && find . -type f -name '*.so' -print0)
+        done < <(cd "$work/sp-arm64" && find . -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
     fi
-    # Remove pip/wheel packaging tools from bundled runtime if present.
+    # Remove pip/wheel packaging tools and any .pyc caches from bundled runtime.
     rm -rf "$site_packages"/pip* "$site_packages"/setuptools* "$site_packages"/wheel*
+    find "$site_packages" -type d -name '__pycache__' -exec rm -rf {} +
 fi
 
 echo "fetch-python-runtime: smoke-testing universal2 Python runtime"
-"$uni_root/bin/python3" -I -c "import ssl, sqlite3, cryptography, websockets; print('python-runtime-ok', cryptography.__version__, websockets.__version__)"
+"$uni_root/bin/python3" -B -I -c "import ssl, sqlite3, cryptography, websockets; print('python-runtime-ok', cryptography.__version__, websockets.__version__)"
 
 mkdir -p "$(dirname "$OUTPUT_DIR")"
 rm -rf "$OUTPUT_DIR"

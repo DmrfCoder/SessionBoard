@@ -13,11 +13,26 @@ import re
 import sqlite3
 import shlex
 import stat
+import sys
 import time
 import uuid
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
 
-DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home()/'.codex/session-board-ui')
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+_ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
+_DEFAULT_DATA_DIR = (
+    Path.home() / _identity.DATA_DIR_PARENT / _identity.DATA_DIR_NAME
+    if _identity else Path.home() / '.codex/session-board-ui'
+)
+
+DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
 DB = DATA_DIR/'session-hosts.sqlite3'
 NAMESPACE = uuid.UUID('6d4cf61b-e707-4667-b25e-574495e376ca')
 TRAE_ID = re.compile(r'[0-9a-f]{24}')

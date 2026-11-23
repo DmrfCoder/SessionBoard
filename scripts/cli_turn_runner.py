@@ -60,6 +60,8 @@ DENY_STOPPED_ERROR = '已在看板上拒绝这次操作并停止这一轮'
 CLAUDE_PROCESS_GONE_REASON = 'Claude 进程已退出，请重新发起'
 
 
+from tatai import identity as _identity
+
 def clean_cli_env(*, root_session_id=None, launch_id=None, data_dir=None, port=None):
     """Build a clean subprocess environment tagged as a board-managed CLI runner."""
     env = {
@@ -70,15 +72,15 @@ def clean_cli_env(*, root_session_id=None, launch_id=None, data_dir=None, port=N
     }
     env.setdefault('TERM', 'xterm-256color')
     env.setdefault('LANG', 'en_US.UTF-8')
-    env['SESSION_BOARD_CLI_RUNNER'] = '1'
+    env[_identity.ENV_CLI_RUNNER] = '1'
     if root_session_id:
-        env['SESSION_BOARD_ROOT_SESSION'] = str(root_session_id)
+        env[_identity.ENV_ROOT_SESSION] = str(root_session_id)
     if launch_id:
-        env['SESSION_BOARD_AGY_LAUNCH_ID'] = str(launch_id)
+        env[_identity.ENV_AGY_LAUNCH_ID] = str(launch_id)
     if data_dir:
-        env['BOARD_DATA_DIR'] = str(data_dir)
+        env[_identity.ENV_DATA_DIR] = str(data_dir)
     if port:
-        env['BOARD_PORT'] = str(port)
+        env[_identity.ENV_PORT] = str(port)
     return env
 
 
