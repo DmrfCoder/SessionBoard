@@ -67,11 +67,31 @@ function quoteButton(item){
   const button=document.createElement('button');
   button.className='quote-button';
   button.type='button';
-  button.textContent=uiText('conversation.quoteButton','引用此条');
+  button.textContent=uiText('conversation.quoteButton','引用');
   button.title=uiText('conversation.quoteButtonTitle','点击后才将此消息加入追问');
   button.setAttribute('aria-label',uiText('conversation.quoteButtonAria','点击引用此消息追问'));
   button.addEventListener('click',()=>setQuote(item));
   return button
+}
+
+function processSnippet(text){
+  const clean=String(text||'').replace(/```[\s\S]*?```/g,' ').replace(/[#*_`>\[\]]/g,' ').replace(/\s+/g,' ').trim();
+  return clean.length>52?clean.slice(0,51)+'…':clean
+}
+
+function updateProcessSummary(node,items,replySource,isLive=false){
+  const count=items.length;
+  const lastItem=items[count-1];
+  const rawSnippet=lastItem?.text||(Array.isArray(lastItem?.tool_steps)&&lastItem.tool_steps.length?formatToolStepsCopy(lastItem.tool_steps):'');
+  const snippet=processSnippet(rawSnippet);
+  const textEl=node.querySelector?.('.process-summary-text');
+  if(textEl)textEl.textContent=(isLive?'正在执行第 '+count+' 步':'已执行 '+count+' 步工具调用')+(snippet?' · '+snippet:'');
+  const srcEl=node.querySelector?.('.process-pill-src');
+  if(srcEl){
+    srcEl.textContent=replySource==='cli'?'CLI':'App';
+    srcEl.className='process-pill-src'+(replySource==='cli'?' cli':'')
+  }
+  if(isLive)node.dataset.live='1';else delete node.dataset.live
 }
 
 function isAutoToolSummaryText(item){
@@ -217,14 +237,14 @@ function processEntry(item,entryKey=''){
 function messageNode(item,msgKey=''){
   const process=item.role==='assistant'&&item.phase!=='final_answer';
   const section=document.createElement('section');
-  section.className='message '+item.role+(process?' process':'');
+  section.className='message '+item.role+(process?' process':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
   const head=document.createElement('div');
   head.className='message-head';
   const label=document.createElement('strong');
   if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');else assistantLabel(label,selectedProvider(),process);
   head.append(label);
+  const replySource=item.role==='assistant'?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null;
   if(item.role==='assistant'){
-    const replySource=(item.reply_source==='cli'||item.via_cli)?'cli':'app';
     const badge=document.createElement('span');
     badge.className='message-context reply-badge '+(replySource==='cli'?'cli-badge':'app-badge');
     badge.textContent=replySource==='cli'?uiText('conversation.replyCli','CLI'):uiText('conversation.replyApp','App');
@@ -256,15 +276,30 @@ function messageNode(item,msgKey=''){
     details.className='process-details';
     const procDetailsKey=sid?sid+':pdet:'+msgKey:'';
     const savedOpen=readFoldExpanded(procDetailsKey);
-    details.open=savedOpen!==undefined?savedOpen:!finalOnly;
+    details.open=savedOpen!==undefined?savedOpen:false;
     if(procDetailsKey)details.addEventListener('toggle',()=>writeFoldExpanded(procDetailsKey,details.open));
     const summary=document.createElement('summary');
-    summary.textContent=uiText('conversation.processSummary','过程记录 · 点击展开或收起');
+    summary.className='process-summary';
+    const icon=document.createElement('span');
+    icon.className='process-pill-icon';
+    icon.setAttribute('aria-hidden','true');
+    icon.innerHTML='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 2 8 4 10"/><polyline points="12 6 14 8 12 10"/><line x1="9.5" y1="4" x2="6.5" y2="12"/></svg>';
+    const sumText=document.createElement('span');
+    sumText.className='process-summary-text';
+    const src=document.createElement('span');
+    src.className='process-pill-src'+(replySource==='cli'?' cli':'');
+    src.textContent=replySource==='cli'?'CLI':'App';
+    const chev=document.createElement('span');
+    chev.className='process-pill-chev';
+    chev.setAttribute('aria-hidden','true');
+    chev.textContent='▸';
+    summary.append(icon,sumText,src,chev);
     const entries=document.createElement('div');
     entries.className='process-list';
     entries.append(processEntry(item,msgKey+'-0'));
     details.append(summary,entries);
-    body.append(details)
+    body.append(details);
+    updateProcessSummary(section,[item],replySource,false)
   }else{
     if(item.quote){
       const cited=document.createElement('div');

@@ -4,7 +4,7 @@ let promptMeasureSignature='';
 
 function resizePrompt(){
   const input=$('prompt'),scrollTop=input.scrollTop,atBottom=input.scrollHeight-input.clientHeight-scrollTop<4;
-  const style=getComputedStyle(input),minHeight=parseFloat(style.minHeight)||72,maxHeight=parseFloat(style.maxHeight)||320;
+  const style=getComputedStyle(input),minHeight=parseFloat(style.minHeight)||38,maxHeight=parseFloat(style.maxHeight)||320;
   const signature=JSON.stringify([input.value,input.clientWidth,minHeight,maxHeight,style.font,style.lineHeight]);
   if(signature===promptMeasureSignature)return;
   promptMeasureSignature=signature;

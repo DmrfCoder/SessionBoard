@@ -29,9 +29,12 @@ $('settings-toggle').addEventListener('click',()=>{
   const panel=$('settings-panel'),expanded=panel.hidden;
   if(expanded&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.closePermissionPanel==='function')Tatai.approvals.closePermissionPanel();
   panel.hidden=!expanded;
+  if($('settings-backdrop'))$('settings-backdrop').hidden=!expanded;
   $('settings-toggle').setAttribute('aria-expanded',String(expanded));
   if(expanded)syncSettingChips()
 });
+
+$('settings-backdrop')?.addEventListener('click',()=>closeSettings());
 
 $('agy-transport-switch')?.addEventListener('click',()=>switchAntigravityTransport($('agy-transport-switch').dataset.targetMode));
 

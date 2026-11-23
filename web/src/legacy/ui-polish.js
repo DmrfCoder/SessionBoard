@@ -3,7 +3,7 @@
 let chatSearchOpen=false,chatSearchQuery='',chatSearchHits=[],chatSearchIndex=-1;
 
 const CHAT_SEARCH_SKIP_TAGS=new Set(['BUTTON','SCRIPT','STYLE','MARK','SVG','INPUT','TEXTAREA','SELECT']);
-const CHAT_SEARCH_SKIP_CLASSES=['message-head','code-block-bar','fold-toggle','process-actions','quote-button','copy-button'];
+const CHAT_SEARCH_SKIP_CLASSES=['message-head','code-block-bar','fold-toggle','process-summary','process-actions','quote-button','copy-button'];
 
 function isEditableTarget(target){
   if(!target)return false;

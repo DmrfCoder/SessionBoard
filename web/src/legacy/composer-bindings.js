@@ -2,6 +2,8 @@
 
 $('photo-picker').addEventListener('click',()=>$('photo-input').click());
 for(const title of document.querySelectorAll('.quota-title[data-host]'))title.replaceChildren(hostIcon(title.dataset.host),document.createTextNode(title.dataset.label||'剩余'));
+for(const iconSlot of document.querySelectorAll('.quota-pill-icon[data-host]'))iconSlot.replaceChildren(hostIcon(iconSlot.dataset.host));
+$('quota-summary-bar')?.addEventListener('click',()=>{const detail=$('quotas-detail'),bar=$('quota-summary-bar');if(!detail||!bar)return;const expanded=detail.hidden;detail.hidden=!expanded;bar.setAttribute('aria-expanded',String(expanded))});
 for(const button of document.querySelectorAll('.list-mode button'))button.addEventListener('click',()=>setListMode(button.dataset.mode));
 
 $('photo-input').addEventListener('change',event=>{
@@ -20,11 +22,15 @@ $('prompt').addEventListener('paste',event=>{
   addPhotos(files.map((file,index)=>file.name&&file.name!=='image.png'?file:new File([file],'粘贴图片-'+(pendingPhotos.length+index+1)+'.'+(file.type.split('/')[1]||'png'),{type:file.type})))
 });
 
+$('send').addEventListener('mousedown',event=>{if(!$('send').disabled)event.preventDefault()});
+
 $('form').addEventListener('submit',event=>{
   event.preventDefault();
   if($('send').disabled)return;
   if(draft&&!selected){sendDraft();return}
   if($('send').dataset.mode==='interrupt'){interruptCurrent();return}
+  if($('send').dataset.mode==='force-stop'){forceStopCurrent();return}
+  if($('send').dataset.mode==='cancel-stop'){cancelStopRequest();return}
   if($('send').dataset.mode==='cancel'){cancelQueued();return}
   const id=selected,prompt=$('prompt').value.trim();
   if(!id||(!prompt&&!pendingPhotos.length)||busy)return;

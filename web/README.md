@@ -10,8 +10,9 @@ web/
   src/
     index.html             页面骨架；样式、模块、旧脚本的位置用占位符标出（两种产物共用）
     manifest.json          拼接清单：modules（本机页面的模块入口）、shell（外壳的模块入口与额外样式）、styles、legacy
-    styles/*.css           样式表，按页面区域分成 16 个文件，按清单顺序拼接（层叠顺序即清单顺序）
-    legacy/*.js            旧脚本，按功能分成 47 个文件，按清单顺序拼成一个经典脚本，共用一个作用域
+    styles/*.css           样式表，按页面区域分成 10 个文件，按清单顺序拼接（层叠顺序即清单顺序）
+    legacy/*.js            旧脚本，按功能分成 54 个文件，按清单顺序拼成一个经典脚本，共用一个作用域
+    capabilities.js        后端能力探测（console / approvals / pin），在 SessionBoard 旧后端上自动降级
     bridge.js              本机页面的模块入口：Tatai.net 用直连传输
     shell.js               外壳的模块入口：Tatai.net 用中继传输，加配对页、说明页、状态条
     net/                   传输层（ES 模块）
@@ -53,7 +54,7 @@ web/
 
 ```sh
 make web-deps      # npm ci：安装锁定版本的开发依赖（esbuild、acorn）到 node_modules
-make build         # 重新构建 assets/dashboard.html
+make build         # 重新构建 assets/dashboard.html（若存在兄弟仓库 ../SessionBoard/assets/，同时同步生成 ../SessionBoard/assets/dashboard.html）
 make build-check   # 重新构建到临时位置，与入库的产物逐字节比较；不一致即失败
 make build-shell   # 构建中继网页外壳到 build/shell（不入库；可用 SHELL_OUT=目录 改位置）
 make verify-split  # 用核对工具比较 assets/dashboard.html 与 tatai-v1 上拆分前的页面
@@ -113,6 +114,7 @@ node web/tools/verify-split.mjs --before-ref <版本> --src <源码目录>
 | `Tatai.net` | 传输层外观（`src/net/transport.js` 的 `createNet`）：`request`、`upload`、`canStream`、`events`、`image`，以及 `use(transport)` 切换实现、`transport` 读取当前实现 |
 | `Tatai.i18n` | 前端文案资源化（`src/i18n/index.js`、`src/i18n/zh-CN.js`）：`locale`、`messages`、`locales`、`t(key, vars, fallback)`、`has(key)`、`setLocale(locale)` |
 | `Tatai.approvals` | 统一审批卡与输入区权限档位控制（`src/approvals/index.js` 的 `createApprovals`）：票据拉取/按需详情补全/提交/倒计时、输入区权限胶囊与按会话覆盖（本机页面与中继外壳共用） |
+| `Tatai.capabilities` | 后端能力探测（`src/capabilities.js` 的 `createCapabilities`）：根据 `/api/admin/health`、`/api/permissions` 和 `/api/sessions` 探测 `console`/`approvals`/`pin`，使同一份构建产物兼容 `SessionBoard` 旧后端 |
 | `Tatai.relay` | 只在外壳里有：`{mode: 'relay', connection}`，`connection` 是 `src/remote/connection.js` 的 `RelayConnection`（`status`、`subscribe()`） |
 
 ### 传输层

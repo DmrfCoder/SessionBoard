@@ -3,8 +3,8 @@
 const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map();
 let selectionGeneration=0;
 const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,listSignature='',followup=null,busy=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
-let serverMessages=[],quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[];
+let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,busy=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
+let serverMessages=[],quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[],readingIds=new Set();
 const finalOnlyKey='codex-session-board-final-only:';
 let finalOnly=false;
 let draftStorage=null;

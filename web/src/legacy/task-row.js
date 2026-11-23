@@ -1,5 +1,32 @@
 // One row of the task list: status, icon and times.
 
+function cleanTaskTitle(task){
+  let title=String(task?.title||uiText('sidebar.untitledTask','未命名任务')).trim();
+  const proj=String(task?.project_name||'').trim();
+  if(proj&&title.length>proj.length+1){
+    const lt=title.toLowerCase(),lp=proj.toLowerCase();
+    for(const sep of ['-',' - ','·',' · ',': ','：','/',' ']){
+      if(lt.startsWith(lp+sep)){
+        const rest=title.slice(proj.length+sep.length).trim();
+        if(rest)return rest
+      }
+    }
+  }
+  return title||uiText('sidebar.untitledTask','未命名任务')
+}
+
+function compactRowUsage(task){
+  if(!task||task.status!=='completed')return '';
+  if(task.last_error)return '出错结束';
+  const bits=[];
+  const m=task.provider==='claude'&&typeof claudeModelName==='function'?claudeModelName(task.model):task.provider==='antigravity'&&typeof antigravityModelName==='function'?antigravityModelName(task.model):'';
+  if(m&&!m.includes('默认'))bits.push(m.replace(/^Gemini\s+/,''));
+  if(Number.isFinite(task.last_turn_tokens)&&typeof compactTokens==='function')bits.push(compactTokens(task.last_turn_tokens));
+  else if(Number.isFinite(task.last_turn_tokens))bits.push(String(task.last_turn_tokens)+' tok');
+  if(bits.length<2&&Number.isFinite(task.last_turn_duration_ms)&&typeof durationText==='function')bits.push(durationText(task.last_turn_duration_ms));
+  return bits.join(' · ')
+}
+
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
@@ -21,14 +48,30 @@ function statusIcon(task){
 
 function taskRow(task){
   const a=document.createElement('a');
-  a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'');
+  a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
   a.href=boardPath('/?task='+encodeURIComponent(task.session_id));
   a.setAttribute('aria-current',task.session_id===selected?'true':'false');
   const top=document.createElement('div');
   top.className='task-top';
+  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting){
+    const ind=document.createElement('span');
+    ind.className='ask-dot';
+    ind.setAttribute('aria-hidden','true');
+    top.append(ind)
+  }else if(task.status==='running'){
+    const ind=document.createElement('span');
+    ind.className='spin-dot';
+    ind.setAttribute('aria-hidden','true');
+    top.append(ind)
+  }else if(task.unread){
+    const ind=document.createElement('span');
+    ind.className='unread-dot';
+    ind.setAttribute('aria-hidden','true');
+    top.append(ind)
+  }
   const title=document.createElement('div');
   title.className='task-title';
-  title.textContent=(task.project_name||uiText('sidebar.localTask','本地任务'))+'-'+(task.title||uiText('sidebar.untitledTask','未命名任务'));
+  title.textContent=cleanTaskTitle(task);
   const time=document.createElement('span');
   time.className='task-time';
   time.textContent=dateTime.format(new Date((task.last_activity_at||task.updated_at)*1000));
@@ -37,9 +80,21 @@ function taskRow(task){
   bottom.className='task-bottom';
   const pendingApprovals=Number(task.pending_approvals||0);
   const dot=statusIcon(task);
+  const compactMeta=compactRowUsage(task);
+  const isActionState=!!(task.needs_approval||pendingApprovals>0||task.awaiting||task.status_pending||task.status==='running');
   const status=document.createElement('span');
+  status.className='state-tag'+(task.needs_approval||pendingApprovals>0||task.awaiting?' approval':task.status==='running'?' running':compactMeta?' done-with-meta':'');
   status.textContent=pendingApprovals>0&&task.awaiting==='question'?uiText('status.awaitingQuestion','待回答'):taskStatusLabel(task);
   if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
+  const hostProj=document.createElement('span');
+  hostProj.className='task-host-proj';
+  const proj=document.createElement('span');
+  proj.className='proj-tag';
+  proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
+  hostProj.append(hostIcon(task.provider),proj);
+  const sep=document.createElement('span');
+  sep.className='task-sep';
+  sep.textContent='·';
   bottom.append(dot,status);
   if(pendingApprovals>0){
     const badge=document.createElement('span');
@@ -47,26 +102,24 @@ function taskRow(task){
     badge.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingApprovals});
     bottom.append(badge)
   }
-  if(task.unread){
-    const badge=document.createElement('span');
-    badge.className='unread-badge';
-    badge.textContent=uiText('status.unread','未读');
-    bottom.append(badge)
+  bottom.append(hostProj,sep);
+  if(!isActionState&&compactMeta){
+    const meta=document.createElement('span');
+    meta.className='task-meta-info'+(task.last_error?' has-error':'');
+    meta.textContent=compactMeta;
+    if(task.last_error)meta.title=String(task.last_error);
+    bottom.append(meta)
   }
-  const id=document.createElement('span');
-  id.className='task-id';
-  id.textContent='· '+task.session_id.slice(0,8);
-  bottom.append(id);
   a.append(top,bottom);
-  const usage=usageText(task);
-  if(usage){
-    const stats=document.createElement('div');
-    stats.className='task-stats';
-    stats.textContent=usage;
-    a.append(stats)
-  }
   a.addEventListener('click',event=>{
     if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    if(Number(a.dataset.swipeSuppressUntil||0)>Date.now()){event.preventDefault();return}
+    const wrap=a.parentNode;
+    if(wrap?.classList?.contains?.('swiped')){
+      event.preventDefault();
+      if(typeof closeSwipeRow==='function')closeSwipeRow(wrap);
+      return
+    }
     event.preventDefault();
     navigateToTask(task.session_id,true)
   });

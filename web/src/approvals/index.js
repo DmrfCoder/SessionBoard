@@ -36,6 +36,7 @@ function mergeDetail(ticket, detailCache) {
 export function createApprovals({
   net,
   i18n,
+  capabilities = null,
   document: doc = globalThis.document,
   storage = null,
   now = () => Date.now() / 1000,
@@ -226,6 +227,10 @@ export function createApprovals({
   }
 
   async function loadPermissions({force = false} = {}) {
+    if (capabilities && capabilities.get().approvals === false && !force) {
+      permissionUI.hide();
+      return null;
+    }
     if (permissionsSnapshot && !force) return permissionsSnapshot;
     if (permissionsPromise) return permissionsPromise;
     const nowSec = now();
@@ -237,6 +242,7 @@ export function createApprovals({
       try {
         const res = await fetchPermissions(net);
         if (res.ok && res.data && typeof res.data === 'object') {
+          capabilities?.set({approvals: true});
           permissionsSnapshot = res.data;
           if (lastDraft && !selectedSessionId) {
             permissionUI.renderDraft(lastDraft, {permissionsSnapshot, ...(lastDraftOpts || {})});
@@ -247,6 +253,9 @@ export function createApprovals({
             permissionUI.renderSession(lastTask, {permissionsSnapshot, ...(lastTaskOpts || {})});
           }
           if (selectedSessionId) renderCurrentStream();
+        } else if (res.status === 404 || res.status === 405 || res.status === 501) {
+          capabilities?.set({approvals: false});
+          permissionUI.hide();
         }
       } catch {
         // Permissions load failure degrades gracefully without breaking the board.
@@ -259,9 +268,18 @@ export function createApprovals({
   }
 
   async function fetchApprovalsOnce(sessionId) {
+    if (capabilities && capabilities.get().approvals === false) {
+      return ticketsBySession.get(sessionId) || [];
+    }
     try {
       const res = await fetchSessionApprovals(net, sessionId);
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        capabilities?.set({approvals: false});
+        permissionUI.hide();
+        return ticketsBySession.get(sessionId) || [];
+      }
       if (!res.ok) return ticketsBySession.get(sessionId) || [];
+      capabilities?.set({approvals: true});
       const raw = Array.isArray(res.data?.approvals) ? res.data.approvals : [];
       const merged = raw.map((ticket) => mergeDetail(ticket, detailCache));
       ticketsBySession.set(sessionId, merged);
@@ -327,6 +345,11 @@ export function createApprovals({
 
   function syncSession(task, {hadEvent = false} = {}) {
     if (!task || !task.session_id) return Promise.resolve([]);
+    const hasApprovalSignals = Number(task.pending_approvals || 0) > 0 || Boolean(task.permission_tier);
+    if (hasApprovalSignals) capabilities?.set({approvals: true});
+    if (capabilities && capabilities.get().approvals === false && !hasApprovalSignals) {
+      return Promise.resolve([]);
+    }
     const sid = task.session_id;
     const prev = sessionMeta.get(sid);
     const pendingCount = Number(task.pending_approvals || 0);
@@ -470,6 +493,10 @@ export function createApprovals({
     lastTaskOpts = opts || {};
     lastDraft = null;
     lastDraftOpts = null;
+    if (capabilities && capabilities.get().approvals === false) {
+      permissionUI.hide();
+      return;
+    }
     if (!permissionsSnapshot && !permissionsPromise) {
       loadPermissions();
     }
@@ -481,6 +508,10 @@ export function createApprovals({
     lastDraftOpts = opts || {};
     lastTask = null;
     lastTaskOpts = null;
+    if (capabilities && capabilities.get().approvals === false) {
+      permissionUI.hide();
+      return;
+    }
     if (!permissionsSnapshot && !permissionsPromise) {
       loadPermissions();
     }
@@ -488,6 +519,7 @@ export function createApprovals({
   }
 
   function getDraftPermissionHint(draft, opts = {}) {
+    if (capabilities && capabilities.get().approvals === false) return '';
     return permissionUI.getDraftHint(draft, {permissionsSnapshot, ...opts});
   }
 

@@ -22,6 +22,7 @@ function endDraft(){
   for(const id of ['model-select','effort-select'])delete $(id).dataset.draft;
   settingsSignature='';
   $('settings-panel').hidden=true;
+  if($('settings-backdrop'))$('settings-backdrop').hidden=true;
   document.body.classList.remove('draft-claude');
   promptDrafts.save('new:'+draft.root,$('prompt').value);
   draft=null;

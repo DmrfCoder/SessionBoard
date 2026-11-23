@@ -33,9 +33,31 @@
     badge.textContent=n>9?'9+':String(n);
   }
 
+  const consoleNavEl=typeof $==='function'?$('console-nav'):null;
+  let consolePollTimer=0;
+
+  function syncConsoleVisibility(caps){
+    const supported=caps?caps.console===true:(Tatai.capabilities?.supportsConsole?.()??true);
+    if(consoleNavEl)consoleNavEl.hidden=!supported;
+    if(caps&&caps.console===false&&consolePollTimer&&typeof clearInterval==='function'){
+      clearInterval(consolePollTimer);
+      consolePollTimer=0
+    }
+  }
+
+  Tatai.capabilities?.subscribe?.(caps=>{
+    syncConsoleVisibility(caps);
+    if(typeof showTask==='function'&&typeof selected!=='undefined')showTask();
+    if(typeof listSignature!=='undefined')listSignature='';
+    if(typeof renderList==='function')renderList()
+  });
+  syncConsoleVisibility();
+
   async function pollPendingPairings(){
+    if(Tatai.capabilities&&Tatai.capabilities.get().console!==true)return;
     try{
       const res=await Tatai.net.request('/api/remote/pairing/requests',{method:'GET',cache:'no-store'});
+      if(res.status===404||res.status===405||res.status===501)return;
       if(!res.ok)return;
       const data=await res.json();
       updatePairingBadge(Array.isArray(data?.requests)?data.requests.length:0);
@@ -97,14 +119,24 @@
   });
 
   if(!isRelay){
-    Tatai.health?.refreshSummary?.();
-    pollPendingPairings();
-    Tatai.onboarding?.maybeAutoOpen?.();
-    if(typeof setInterval==='function'){
-      setInterval(()=>{
-        Tatai.health?.refreshSummary?.();
-        pollPendingPairings();
-      },30000);
-    }
+    Promise.resolve(Tatai.health?.refreshSummary?.()).then(summary=>{
+      syncConsoleVisibility();
+      if(Tatai.capabilities&&Tatai.capabilities.get().console!==true)return;
+      pollPendingPairings();
+      Tatai.onboarding?.maybeAutoOpen?.();
+      if(typeof setInterval==='function'&&!consolePollTimer){
+        consolePollTimer=setInterval(()=>{
+          if(Tatai.capabilities&&Tatai.capabilities.get().console===false){
+            clearInterval(consolePollTimer);
+            consolePollTimer=0;
+            return;
+          }
+          Tatai.health?.refreshSummary?.();
+          pollPendingPairings();
+        },30000);
+      }
+    });
+  }else{
+    syncConsoleVisibility({console:true});
   }
 })();

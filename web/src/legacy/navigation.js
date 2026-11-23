@@ -13,6 +13,7 @@ function select(id,markAsRead=false){
   listScrollFrame=0;
   if(draft)endDraft();
   if(selected!==id&&typeof closeFilePreview==='function')closeFilePreview(true);
+  if(typeof closeDetailMore==='function')closeDetailMore();
   if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
@@ -30,9 +31,16 @@ function select(id,markAsRead=false){
   selected=id;
   finalOnly=!!id&&localStorage.getItem(finalOnlyKey+id)==='true';
   $('final-only').checked=finalOnly;
+  const foBtn=$('final-only-btn');
+  if(foBtn){
+    foBtn.setAttribute('aria-pressed',String(finalOnly));
+    foBtn.classList?.toggle?.('active',finalOnly)
+  }
+  messages.classList?.toggle?.('final-only-mode',finalOnly);
   pendingRead=markAsRead;
   interruptNotice='';
   $('settings-panel').hidden=true;
+  if($('settings-backdrop'))$('settings-backdrop').hidden=true;
   $('settings-toggle').setAttribute('aria-expanded','false');
   $('shell').classList.toggle('mobile-detail',!!id);
   schedulePromptResize();

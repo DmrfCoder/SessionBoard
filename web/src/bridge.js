@@ -10,20 +10,23 @@
 //   Tatai.health     four-host & channel health panel + one-click repair (web/src/health/).
 //   Tatai.onboarding first-run six-step onboarding wizard (web/src/onboarding/).
 import {createApprovals} from './approvals/index.js';
+import {createCapabilities} from './capabilities.js';
 import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
 import {createNet, createDirectTransport, pageBase} from './net/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
 
+const capabilities = createCapabilities({isRelay: false});
 const net = createNet(createDirectTransport({base: pageBase()}));
 const i18n = createI18n();
-const approvals = createApprovals({net, i18n});
+const approvals = createApprovals({net, i18n, capabilities});
 const settings = createSettings({net, i18n, isRelay: false});
-const health = createHealth({net, i18n, isRelay: false});
+const health = createHealth({net, i18n, isRelay: false, capabilities});
 const onboarding = createOnboarding({net, i18n, isRelay: false});
 
 globalThis.Tatai = {
+  capabilities,
   net,
   i18n,
   approvals,

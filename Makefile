@@ -60,17 +60,30 @@ venv:
 web-deps:
 	npm ci --no-audit --no-fund
 
+SESSIONBOARD_DASHBOARD ?= ../SessionBoard/assets/dashboard.html
+
 build:
-	@$(NODE) web/build.mjs
+	@if [ -f ../SessionBoard/scripts/server.py ] && [ -d "$(dir $(SESSIONBOARD_DASHBOARD))" ]; then \
+		$(NODE) web/build.mjs --also "$(SESSIONBOARD_DASHBOARD)"; \
+	else \
+		$(NODE) web/build.mjs; \
+	fi
 
 build-check:
 	@tmp=`mktemp -d` || exit 1; \
 	$(NODE) web/build.mjs --out "$$tmp/dashboard.html" >/dev/null || { rm -rf "$$tmp"; exit 1; }; \
-	if cmp -s "$$tmp/dashboard.html" assets/dashboard.html; then \
-		rm -rf "$$tmp"; echo "build-check: assets/dashboard.html matches web/src"; \
-	else \
+	if ! cmp -s "$$tmp/dashboard.html" assets/dashboard.html; then \
 		rm -rf "$$tmp"; echo "build-check: assets/dashboard.html is out of date; run make build and commit it" >&2; exit 1; \
-	fi
+	fi; \
+	if [ -f ../SessionBoard/scripts/server.py ] && [ -f "$(SESSIONBOARD_DASHBOARD)" ]; then \
+		if ! cmp -s "$$tmp/dashboard.html" "$(SESSIONBOARD_DASHBOARD)"; then \
+			rm -rf "$$tmp"; echo "build-check: $(SESSIONBOARD_DASHBOARD) is out of date; run make build" >&2; exit 1; \
+		fi; \
+		echo "build-check: assets/dashboard.html and $(SESSIONBOARD_DASHBOARD) match web/src"; \
+	else \
+		echo "build-check: assets/dashboard.html matches web/src"; \
+	fi; \
+	rm -rf "$$tmp"
 
 build-shell:
 	@$(NODE) web/build.mjs --shell --out "$(SHELL_OUT)"

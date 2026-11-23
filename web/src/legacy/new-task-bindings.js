@@ -24,5 +24,4 @@ $('folder-new-name').addEventListener('input',renderFolderTrust);
 // New session in a project: a blank conversation whose composer sends the first message (text and images).
 let draft=null;
 
-document.querySelector('.brand-icon').replaceChildren(hostIcon('claude'));
 $('new-task').addEventListener('click',()=>openNewTask());

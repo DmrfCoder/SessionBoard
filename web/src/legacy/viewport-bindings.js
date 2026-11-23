@@ -1,5 +1,29 @@
 // Event wiring of the prompt box and the mobile viewport.
 
+// Natural keyboard dismissal when tapping blank conversation space or dragging vertically >22px.
+function setupConversationKeyboardDismiss(convEl){
+  if(!convEl||typeof convEl.addEventListener!=='function')return;
+  let touchStartY=null;
+  convEl.addEventListener('click',event=>{
+    if(!textEntryFocused())return;
+    if(window.getSelection?.()?.toString?.())return;
+    if(event.target?.closest?.('a,button,summary,input,textarea,select,img,.file-code-ref,.next-step'))return;
+    document.activeElement?.blur?.()
+  });
+  convEl.addEventListener('touchstart',event=>{touchStartY=event.touches?.[0]?.clientY??null},{passive:true});
+  convEl.addEventListener('touchmove',event=>{
+    if(touchStartY===null||!textEntryFocused())return;
+    const y=event.touches?.[0]?.clientY;
+    if(Number.isFinite(y)&&Math.abs(touchStartY-y)>22){touchStartY=null;document.activeElement?.blur?.()}
+  },{passive:true});
+  const clearTouch=()=>{touchStartY=null};
+  convEl.addEventListener('touchend',clearTouch,{passive:true});
+  convEl.addEventListener('touchcancel',clearTouch,{passive:true})
+}
+if(typeof conversation!=='undefined')setupConversationKeyboardDismiss(conversation);
+
+$('prompt').addEventListener('focus',()=>{if(typeof closeSettings==='function')closeSettings()});
+
 $('prompt').addEventListener('input',()=>{
   if(selected){
     promptDrafts.save(selected,$('prompt').value);

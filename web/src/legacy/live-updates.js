@@ -33,5 +33,6 @@ function connectEvents(){
 
 function resume(){
   if(eventSource&&eventSource.readyState===2)connectEvents();
+  if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
   kick()
 }

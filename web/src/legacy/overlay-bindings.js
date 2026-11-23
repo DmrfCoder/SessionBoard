@@ -9,7 +9,28 @@ $('lightbox').addEventListener('click',event=>{
 
 $('lightbox-close').addEventListener('click',event=>{event.stopPropagation();closeLightbox()});
 
+$('detail-more-btn')?.addEventListener('click',event=>{event.stopPropagation();toggleDetailMore()});
+$('open-app')?.addEventListener('click',()=>{closeDetailMore()});
+document.addEventListener('pointerdown',event=>{
+  if(!detailMoreOpen)return;
+  const wrap=$('detail-more-wrap');
+  if(wrap&&!wrap.contains?.(event.target))closeDetailMore()
+});
+
+$('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
+$('reopen-question-btn')?.addEventListener('click',()=>{
+  if($('reopen-question-btn')?.dataset?.mode==='nudge-question'){
+    if(typeof nudgeMissingQuestionCard==='function')nudgeMissingQuestionCard();
+    return
+  }
+  if(typeof reopenQuestionPanel==='function')reopenQuestionPanel()
+});
+$('detail-status')?.addEventListener('click',()=>{if(typeof questionGroups!=='undefined'&&questionGroups.length&&typeof isQuestionDismissed==='function'&&isQuestionDismissed()&&typeof reopenQuestionPanel==='function')reopenQuestionPanel()});
+
 document.addEventListener('keydown',event=>{
   if(event.key!=='Escape')return;
-  if(!$('lightbox').hidden){event.preventDefault();closeLightbox()}else if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen){event.preventDefault();closeFilePreview()}
+  if(!$('lightbox').hidden){event.preventDefault();closeLightbox()}
+  else if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen){event.preventDefault();closeFilePreview()}
+  else if(detailMoreOpen){event.preventDefault();closeDetailMore()}
+  else if($('question-panel')&&!$('question-panel').hidden&&typeof dismissQuestionPanel==='function'){event.preventDefault();dismissQuestionPanel()}
 });

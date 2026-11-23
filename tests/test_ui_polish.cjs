@@ -578,7 +578,7 @@ test('status filters (running, pending, unread) and explicit archived view with 
   // Unread filter
   h.scope.setStatusFilter('unread');
   titles = h.getEl('list').querySelectorAll('.task-title').map(e => e.textContent);
-  assert.deepEqual(titles, ['P-未读已完成']);
+  assert.deepEqual(titles, ['未读已完成']);
 
   // Enter explicit Archived view & restore with one click
   h.scope.setStatusFilter('archived');
@@ -586,7 +586,7 @@ test('status filters (running, pending, unread) and explicit archived view with 
   const archivedRows = h.getEl('list').querySelectorAll('a.task');
   assert.equal(archivedRows.length, 1);
   const restoreBtn = archivedRows[0].querySelector('.row-archive');
-  assert.equal(restoreBtn.textContent, '取消归档');
+  assert.equal(restoreBtn.textContent, '恢复');
   restoreBtn.dispatch('click');
   await new Promise(r => setTimeout(r, 10));
   assert.equal(h.requests.at(-1).url, '/api/sessions/aaaa0005-0000-4000-8000-000000000005/archive');
@@ -609,7 +609,7 @@ test('pinned sessions sort into top pinned-group in recent and project modes and
   const pinnedGroup = h.getEl('list').querySelector('.pinned-group');
   assert.ok(pinnedGroup, 'pinned-group section must render at top');
   const pinnedTitles = pinnedGroup.querySelectorAll('.task-title').map(e => e.textContent);
-  assert.deepEqual(pinnedTitles, ['Gamma-更新置顶', 'Beta-较旧置顶']);
+  assert.deepEqual(pinnedTitles, ['更新置顶', '较旧置顶']);
   assert.equal(pinnedGroup.querySelectorAll('.pin-indicator').length, 2);
 
   // Project mode also puts pinned-group at the very top

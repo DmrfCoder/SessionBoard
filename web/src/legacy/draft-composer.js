@@ -3,13 +3,15 @@
 function renderDraft(){
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
-  $('detail-title').textContent=draft.name+'-新会话';
+  $('detail-title').textContent=draft.name+' · 新会话';
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
   $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
   $('detail-usage').textContent='';
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
+  if($('final-only-btn'))$('final-only-btn').hidden=true;
+  if($('detail-more-wrap'))$('detail-more-wrap').hidden=true;
   renderDraftComposer()
 }
 
@@ -64,7 +66,10 @@ function renderDraftComposer(){
       model.title=agyApp?'可在新建 Antigravity 桌面端会话时选择初始模型；思考深度由桌面端管理':'';
       effort.title=agyApp?'App 原会话直连模式下思考深度由桌面端管理；切换为 Turbo CLI 后可按轮调整':''
     }
-  }else $('settings-panel').hidden=true;
+  }else{
+    $('settings-panel').hidden=true;
+    if($('settings-backdrop'))$('settings-backdrop').hidden=true
+  }
   $('prompt').disabled=draft.sending;
   $('photo-picker').disabled=draft.sending;
   $('prompt').placeholder='输入新会话的第一条消息，可粘贴图片…';

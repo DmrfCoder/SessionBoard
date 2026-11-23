@@ -19,16 +19,19 @@ async function showCachedConversation(id){
 
 function renderConversation(){
   if(!selected)return;
+  const currentTask=tasks.find(x=>x.session_id===selected);
   const provider=selectedProvider();
   if(provider&&messageNodes.labelProvider!==provider){messageNodes.clear();messageNodes.labelProvider=provider}
   conversationScroller.beforeRender();
-  messages.className='conversation-inner';
+  messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,item] of serverMessages.entries()){
     const process=item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,last=groups.at(-1);
     if(process&&last?.process&&last.replySource===replySource)last.items.push(item);
     else groups.push({key:'server-'+index,start:index,process,replySource,items:[item]});
   }
+  const lastServerGroup=groups.at(-1);
+  const sessionRunning=currentTask?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
   // A canceled follow-up stays where it was sent; ones still on their way stay last.
   for(const item of optimisticItems(selected)){
     const group={key:'pending-'+item.requestId,optimistic:item};
@@ -39,19 +42,26 @@ function renderConversation(){
   const nodes=[],keep=new Set();
   for(const group of groups){
     keep.add(group.key);
+    const isLive=!!(group.process&&sessionRunning&&group===lastServerGroup);
     const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>key==='file'?undefined:value));
     let cached=messageNodes.get(group.key);
-    if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){nodes.push(cached.node);continue}
+    if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
+      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive);
+      nodes.push(cached.node);
+      continue
+    }
     if(cached&&group.process&&cached.signatures.length<=signatures.length&&cached.signatures.every((sig,index)=>sig===signatures[index])){
       const entries=cached.node.querySelector('.process-list');
       for(const [offset,item] of group.items.slice(cached.signatures.length).entries())entries.append(processEntry(item,group.key+'-'+(cached.signatures.length+offset)));
+      updateProcessSummary(cached.node,group.items,group.replySource,isLive);
       cached.signatures=signatures;
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
       const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0],group.key);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
-        if(open!==undefined)node.querySelector('.process-details').open=open
+        if(open!==undefined)node.querySelector('.process-details').open=open;
+        updateProcessSummary(node,group.items,group.replySource,isLive)
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};
@@ -69,13 +79,35 @@ function renderConversation(){
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   conversationScroller.afterRender();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
+  if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
 }
 
 async function markRead(id){
+  if(!id)return;
+  const inflight=typeof readingIds!=='undefined'?readingIds:null;
+  if(inflight?.has(id))return;
+  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  const stamp=task?.content_stamp||null,wasUnread=!!task?.unread;
+  inflight?.add(id);
+  if(task&&task.unread){
+    task.unread=false;
+    if(typeof renderList==='function')renderList()
+  }
+  let ok=false;
   try{
     const response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-    if(!response.ok)return;
-    const task=tasks.find(x=>x.session_id===id);
-    if(task){task.unread=false;renderList()}
-  }catch(e){}
+    ok=!!response?.ok
+  }catch(e){}finally{
+    inflight?.delete(id)
+  }
+  const current=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  if(ok){
+    if(current&&current.unread&&(!stamp||current.content_stamp===stamp)){
+      current.unread=false;
+      if(typeof renderList==='function')renderList()
+    }
+  }else if(wasUnread&&current&&current.status==='completed'){
+    current.unread=true;
+    if(typeof renderList==='function')renderList()
+  }
 }

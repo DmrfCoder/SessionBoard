@@ -3,7 +3,25 @@
 function closeSettings(){
   if($('settings-panel').hidden)return;
   $('settings-panel').hidden=true;
+  if($('settings-backdrop'))$('settings-backdrop').hidden=true;
   $('settings-toggle').setAttribute('aria-expanded','false')
+}
+
+let detailMoreOpen=false;
+
+function closeDetailMore(){
+  detailMoreOpen=false;
+  const menu=$('detail-more-menu'),btn=$('detail-more-btn');
+  if(menu)menu.hidden=true;
+  if(btn)btn.setAttribute('aria-expanded','false')
+}
+
+function toggleDetailMore(){
+  const menu=$('detail-more-menu'),btn=$('detail-more-btn');
+  if(!menu||!btn)return;
+  detailMoreOpen=menu.hidden;
+  menu.hidden=!detailMoreOpen;
+  btn.setAttribute('aria-expanded',String(detailMoreOpen))
 }
 
 // Images in the conversation and the pending ones open over the page: tap to fit or show actual size.
@@ -36,12 +54,13 @@ function handleAttachmentLightboxClick(event){
 }
 
 function hasOpenOverlay(){
-  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden||(typeof Tatai!=='undefined'&&Tatai.approvals?.isPermissionPanelOpen?.()))
+  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||detailMoreOpen||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden||(typeof Tatai!=='undefined'&&Tatai.approvals?.isPermissionPanelOpen?.()))
 }
 
 function closeOverlays(fromHistory=false){
   closeLightbox(fromHistory);
   if(typeof closeFilePreview==='function')closeFilePreview(fromHistory);
+  closeDetailMore();
   $('new-task-modal').hidden=true;
   closeSettings();
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.closePermissionPanel==='function')Tatai.approvals.closePermissionPanel()

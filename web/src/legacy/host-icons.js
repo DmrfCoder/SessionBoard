@@ -33,5 +33,5 @@ function hostIcon(provider){
 
 function assistantLabel(label,provider,process){
   label.classList.add('host-label');
-  label.replaceChildren(hostIcon(provider),document.createTextNode(process?'过程记录':'最终回复'))
+  label.replaceChildren(hostIcon(provider),document.createTextNode(process?'过程记录':providerName(provider)))
 }

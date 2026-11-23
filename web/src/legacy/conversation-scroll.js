@@ -80,6 +80,7 @@ function createConversationScroller(view, content){
     },
     beforeRender(){if(!following)anchor=capture()},
     afterRender(){apply();schedule()},
-    latest(){following=true;anchor=null;apply();schedule()}
+    latest(){following=true;anchor=null;apply();schedule()},
+    keepBottomIfNear(){if(following){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{frame=0;if(following&&!touching)apply()})}}
   };
 }

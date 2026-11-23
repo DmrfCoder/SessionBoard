@@ -17,6 +17,7 @@ function updateViewportPixels(root,name,value){
 
 function syncMobileViewport(){
   const root=document.documentElement,shell=$('shell'),viewport=window.visualViewport;
+  const wasKeyboard=typeof shell.classList?.contains==='function'?shell.classList.contains('keyboard-open'):false;
   const clearOverride=()=>{
     if(root.style.getPropertyValue('--board-viewport-height'))root.style.removeProperty('--board-viewport-height');
     if(root.style.getPropertyValue('--board-viewport-top'))root.style.removeProperty('--board-viewport-top');
@@ -44,6 +45,8 @@ function syncMobileViewport(){
     updateViewportPixels(root,'--board-viewport-height',geometry.height);
     updateViewportPixels(root,'--board-viewport-top',geometry.top);
     shell.classList.toggle('keyboard-open',true);
+    if(typeof closeSettings==='function')closeSettings();
+    if(!wasKeyboard&&typeof conversationScroller!=='undefined')conversationScroller?.keepBottomIfNear?.()
   }else{
     clearOverride();
   }

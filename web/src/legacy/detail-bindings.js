@@ -1,11 +1,20 @@
 // Event wiring of the composer options, the confirmation buttons and the copy button.
 
-$('final-only').addEventListener('change',event=>{
+function setFinalOnly(next){
   if(!selected)return;
-  finalOnly=event.target.checked;
-  localStorage.setItem(finalOnlyKey+selected,String(finalOnly));
-  for(const detail of messages.querySelectorAll('.process-details'))detail.open=!finalOnly
-});
+  finalOnly=!!next;
+  $('final-only').checked=finalOnly;
+  const btn=$('final-only-btn');
+  if(btn){
+    btn.setAttribute('aria-pressed',String(finalOnly));
+    btn.classList?.toggle?.('active',finalOnly)
+  }
+  try{localStorage.setItem(finalOnlyKey+selected,String(finalOnly))}catch(e){}
+  messages.classList?.toggle?.('final-only-mode',finalOnly)
+}
+
+$('final-only').addEventListener('change',event=>setFinalOnly(event.target.checked));
+$('final-only-btn')?.addEventListener('click',()=>setFinalOnly(!finalOnly));
 
 $('clear-quote').addEventListener('click',()=>{quote=null;showTask()});
 
@@ -31,7 +40,29 @@ $('copy-screen').addEventListener('click',async event=>{
   const ok=await copyText(cmd);
   btn.textContent=ok?'已复制命令':'复制失败';
   clearTimeout(btn.resetTimer);
-  btn.resetTimer=setTimeout(()=>{btn.textContent='复制终端命令'},1500)
+  btn.resetTimer=setTimeout(()=>{
+    btn.textContent='复制终端命令';
+    if(typeof closeDetailMore==='function')closeDetailMore()
+  },900)
+});
+
+$('copy-session-id')?.addEventListener('click',async event=>{
+  const btn=event.currentTarget,task=tasks.find(x=>x.session_id===selected),sid=task?.native_session_id||selected;
+  if(!sid)return;
+  const ok=await copyText(sid);
+  btn.textContent=ok?'已复制 ID':'复制失败';
+  clearTimeout(btn.resetTimer);
+  btn.resetTimer=setTimeout(()=>{
+    btn.textContent='复制会话 ID';
+    if(typeof closeDetailMore==='function')closeDetailMore()
+  },900)
+});
+
+$('detail-archive-btn')?.addEventListener('click',async event=>{
+  const btn=event.currentTarget,task=tasks.find(x=>x.session_id===selected);
+  if(!task)return;
+  await setArchived(task.session_id,!task.board_archived,btn);
+  if(typeof closeDetailMore==='function')closeDetailMore()
 });
 
 ; // An empty statement the original page had after resolveConfirmation; kept so the statement sequence stays identical.

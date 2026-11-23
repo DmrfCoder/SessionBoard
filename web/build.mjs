@@ -149,12 +149,15 @@ export async function writeShell(out) {
 
 async function main(argv) {
   let out = null, shell = false;
+  const also = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--out' && i + 1 < argv.length) out = path.resolve(argv[++i]);
+    else if (argv[i] === '--also' && i + 1 < argv.length) also.push(path.resolve(argv[++i]));
     else if (argv[i] === '--shell') shell = true;
-    else throw new Error(`unknown argument ${argv[i]}; usage: node web/build.mjs [--out FILE] | --shell [--out DIR]`);
+    else throw new Error(`unknown argument ${argv[i]}; usage: node web/build.mjs [--out FILE] [--also FILE]... | --shell [--out DIR]`);
   }
   if (shell) {
+    if (also.length) throw new Error('--also cannot be used with --shell');
     out ??= path.join(ROOT, 'build/shell');
     const list = await writeShell(out);
     const shown = path.relative(ROOT, out);
@@ -163,10 +166,12 @@ async function main(argv) {
   }
   out ??= path.join(ROOT, 'assets/dashboard.html');
   const html = await build();
-  fs.mkdirSync(path.dirname(out), {recursive: true});
-  fs.writeFileSync(out, html);
-  const shown = path.relative(ROOT, out);
-  console.log(`built ${shown.startsWith('..') ? out : shown} (${Buffer.byteLength(html)} bytes)`);
+  for (const target of [out, ...also]) {
+    fs.mkdirSync(path.dirname(target), {recursive: true});
+    fs.writeFileSync(target, html);
+    const shown = path.relative(ROOT, target);
+    console.log(`built ${shown.startsWith('..') ? target : shown} (${Buffer.byteLength(html)} bytes)`);
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

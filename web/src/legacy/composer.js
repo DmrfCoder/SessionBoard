@@ -13,11 +13,92 @@ function isStaleFollowup(task,f){
   return !!(f&&['failed','canceled','completed'].includes(f.status)&&!f.confirmation_pending&&Number.isFinite(f.updated_at)&&Math.max(Number(task?.prompt_at||0),task?.status==='completed'?Number(task?.last_activity_at||0)-2:0)>f.updated_at+2)
 }
 
+const PROMISED_QUESTION_CARD_RE=/(?:请|先|待你)[^。\n]{0,36}(?:问题卡片|提问卡片|下方卡片|选项卡片)|在(?:下方)?(?:问题卡片|提问卡片|下方卡片|选项卡片)[^。\n]{0,24}(?:确认|选择|作答|勾选|拍板)|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$/;
+const NUDGE_MISSING_QUESTION_PROMPT='你上一条回复末尾提示在问题卡片确认，但未实际调用结构化提问工具；请不要重复输出上文已写过的方案正文，直接调用提问工具补发对应的问题卡片。';
+
+function isProcessMessage(m){
+  return !!(m&&m.role==='assistant'&&((m.phase&&m.phase!=='final_answer')||(!String(m.text||'').trim()&&Array.isArray(m.tool_steps)&&m.tool_steps.length>0)))
+}
+
+function missingQuestionCardTurn(task){
+  if(!task||task.status!=='completed')return false;
+  if(task.provider!=='antigravity'&&task.provider!=='claude')return false;
+  if(typeof selected!=='undefined'&&selected&&task.session_id&&task.session_id!==selected)return false;
+  if(typeof draft!=='undefined'&&draft)return false;
+  if(typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.length)return false;
+  const rawFollowup=typeof followup!=='undefined'?followup:null;
+  if(rawFollowup?.confirmation_pending)return false;
+  if(['starting','running','waiting_relay','waiting_session'].includes(rawFollowup?.status))return false;
+  if(typeof optimisticItems==='function'&&optimisticItems(task.session_id).some(x=>['pending','sending','queued'].includes(x.state)))return false;
+  const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
+  let last=null;
+  for(let i=msgs.length-1;i>=0;i--){
+    if(!isProcessMessage(msgs[i])){last=msgs[i];break}
+  }
+  if(!last||last.role!=='assistant')return false;
+  const tail=String(last.text||'').trim().slice(-360);
+  return !!tail&&PROMISED_QUESTION_CARD_RE.test(tail)
+}
+
+function syncQuestionReopenButton(task){
+  const reopenBtn=$('reopen-question-btn');
+  if(!reopenBtn)return;
+  const groups=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)?questionGroups:[];
+  const isDismissed=groups.length>0&&typeof isQuestionDismissed==='function'&&isQuestionDismissed();
+  if(isDismissed){
+    const totalQ=groups.reduce((sum,g)=>sum+(Array.isArray(g?.questions)?g.questions.length:0),0);
+    reopenBtn.hidden=false;
+    reopenBtn.dataset.mode='reopen';
+    reopenBtn.textContent='展开待回答问题'+(totalQ>1?' ('+totalQ+')':'');
+    reopenBtn.title='展开待回答问题卡片';
+    return
+  }
+  if(missingQuestionCardTurn(task)){
+    reopenBtn.hidden=false;
+    reopenBtn.dataset.mode='nudge-question';
+    reopenBtn.textContent='补发问题卡片';
+    reopenBtn.title='模型上轮提示在问题卡片确认但漏调了提问工具，点击一键让模型补发问题卡片';
+    return
+  }
+  reopenBtn.hidden=true;
+  delete reopenBtn.dataset.mode;
+  reopenBtn.title=''
+}
+
+function nudgeMissingQuestionCard(){
+  const id=typeof selected!=='undefined'?selected:'';
+  if(!id||(typeof busy!=='undefined'&&busy))return;
+  const task=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  if(!missingQuestionCardTurn(task))return;
+  const item={
+    sessionId:id,
+    requestId:typeof newRequestId==='function'?newRequestId():('nudge-'+Date.now()),
+    text:NUDGE_MISSING_QUESTION_PROMPT,
+    photos:[],
+    imageIds:[],
+    quote:null,
+    model:typeof chosenModel!=='undefined'?chosenModel:'',
+    effort:typeof chosenEffort!=='undefined'?chosenEffort:'',
+    state:'pending',
+    error:'',
+    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    createdAt:Date.now()/1000,
+  };
+  item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
+  if(typeof optimisticItems==='function')optimisticItems(id).push(item);
+  if(typeof renderConversation==='function')renderConversation();
+  if(typeof conversationScroller!=='undefined'&&conversationScroller?.latest)conversationScroller.latest();
+  if(typeof showTask==='function')showTask();
+  else if(typeof renderComposer==='function')renderComposer(task);
+  if(typeof sendFollowup==='function')sendFollowup(item)
+}
+
 function antigravityStateText(task){
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
-  if(questionGroups.length)return 'Antigravity 正在等待回答，请在问题框中选择或填写。';
+  if(questionGroups.length&&typeof isQuestionDismissed==='function'&&isQuestionDismissed())return '已收起待回答问题卡片，可点击右侧重新展开作答。';
+  if(questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true)))return 'Antigravity 正在等待回答，请在问题框中选择或填写。';
   if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Antigravity'});
-  if(task?.desktop_awaiting_question&&task?.status==='running')return 'Antigravity 正在桌面端等待你回答提问。';
+  if((task?.desktop_awaiting_question||questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true))&&task?.status==='running')return 'Antigravity 正在桌面端等待你回答提问。';
   const appMode=!antigravityUsesCli();
   if(activeFollowup?.status==='waiting_session')return activeFollowup.notice||(appMode?'已排队：Antigravity 当前这一轮结束时自动在原会话继续。':'已排队：Antigravity 当前这一轮结束时立即通过 CLI 自动接力执行。');
   if(activeFollowup?.status==='waiting_relay')return activeFollowup.notice||'正在连接 Antigravity 桌面端桥接…';
@@ -25,6 +106,7 @@ function antigravityStateText(task){
   if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
   if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
   if(task?.status==='running')return appMode?'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时自动在原会话继续。':'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
+  if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   if(activeFollowup?.notice)return activeFollowup.notice;
   if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「SessionBoard App Bridge」。';
   return '';
@@ -33,7 +115,7 @@ function antigravityStateText(task){
 function claudeStateText(task){
   if(task?.provider==='antigravity')return antigravityStateText(task);
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
-  if(questionGroups.length)return 'Claude 正在等待回答，请在问题框中选择或填写。';
+  if(questionGroups.length)return (typeof isQuestionDismissed==='function'&&isQuestionDismissed())?'已收起待回答问题卡片，可点击右侧重新展开作答。':'Claude 正在等待回答，请在问题框中选择或填写。';
   if(Number(task?.pending_approvals)>0)return uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Claude'});
   if(task?.needs_approval)return 'Claude 正在等待你在桌面 App 中审批。';
   if(task?.needs_input&&task?.status==='running')return 'Claude 正在等待你在桌面 App 中处理。';
@@ -42,6 +124,7 @@ function claudeStateText(task){
   if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
   if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
   if(task?.status==='running')return 'Claude 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
+  if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   return activeFollowup?.notice||'';
 }
 
@@ -55,11 +138,12 @@ function renderClaudeComposer(task,action){
   // Running with nothing typed: the button stops the turn; typing while native App runs turns it back into "发送" (queued auto-relay).
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
   const stoppable=(cliActive||(task?.status==='running'&&!waiting&&!typed));
-  action.dataset.mode=waiting?'cancel':stoppable?'interrupt':'send';
+  const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
+  action.dataset.mode=waiting?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
   action.classList.toggle('stop-mode',waiting||stoppable);
-  action.disabled=busy||(stoppable?(interruptBusy||stopping):(blocked&&!waiting));
-  action.textContent=busy?'发送中…':waiting?'取消排队':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
-  action.title=stoppable?'停止当前 '+hostLabel+' 任务；若桌面端正在执行，输入内容后此按钮可排队下一条追问':'';
+  action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!waiting));
+  action.textContent=busy?'发送中…':waiting?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
+  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；若桌面端正在执行，输入内容后此按钮可排队下一条追问':'';
   if(agyApp){
     $('prompt').placeholder=waiting?'追问已排队（当前轮结束自动在原会话继续），可先写下一条…':relayWaiting?'正在连接 Antigravity 桌面端桥接，可先写好下一条…':cliActive?'追问正在 Antigravity 桌面端原会话执行，可先写好下一条…':blocked&&task?'可先写好下一条，确认后再发送…':task?.status==='running'?'Antigravity 执行中，现在发送会自动排队并在本轮结束时自动在原会话继续…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
@@ -93,7 +177,7 @@ function renderComposer(task){
     copyScreenBtn.dataset.cmd=resumeCmd;
     copyScreenBtn.title='复制本机终端续写命令：'+resumeCmd
   }
-  $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(' '+(task?.native_session_id||selected||'').slice(0,8)));
+  $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const cliRunning=['starting','running','needs_approval'].includes(followup?.status);
   const running=task?.status==='running'||cliRunning;
@@ -107,7 +191,7 @@ function renderComposer(task){
   const state=$('followup-state');
   const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   const isFollowupError=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
-  if(task?.status==='completed'&&!running&&interruptNotice.startsWith('已请求停止'))interruptNotice='';
+  if(task?.status==='completed'&&!running&&(interruptNotice.startsWith('已请求停止')||interruptNotice.startsWith('已取消停止')))interruptNotice='';
   const stopNotice=interruptNotice;
   $('confirmation-review').hidden=!followup?.confirmation_pending;
   $('confirmation-review-text').textContent='请先查看上方 '+providerName(task?.provider)+' 对需求的复述。确认后才会执行原任务。';
@@ -139,6 +223,7 @@ function renderComposer(task){
     $('relay-state').textContent='TRAE：通过原对话 Hook 接入';
     $('relay-state').title='在 TRAE 原对话中执行追问；停止与模型切换请在 TRAE 内操作';
     $('relay-state').className='relay-state connected';
+    $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError);
     if(running)state.textContent='在 TRAE 原对话中执行追问；任务正在运行，停止、批准与模型切换请在 TRAE 内操作。';
@@ -157,6 +242,7 @@ function renderComposer(task){
       $('relay-state').textContent=connected?'Antigravity · App 原会话直连就绪':'Antigravity · 需在 App 启用桥接';
       $('relay-state').title=connected?'追问与新建任务通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端原会话执行，沿用桌面端账号与订阅额度':'请打开 Antigravity 桌面端，在左侧 Automations 面板启用「SessionBoard App Bridge」';
       $('relay-state').className='relay-state '+(connected?'connected':'disconnected');
+      $('channel-dot')?.classList?.toggle?.('disconnected',!connected);
     }else{
       $('settings-toggle').hidden=false;
       $('settings-toggle').disabled=settingsLocked;
@@ -167,10 +253,12 @@ function renderComposer(task){
       $('relay-state').textContent=hostLabel+' · Turbo CLI 就绪';
       $('relay-state').title='看板追问直接通过本机 CLI（Turbo 免审批模式）执行并合并到当前会话；回到桌面端继续提问时自动同步进展';
       $('relay-state').className='relay-state connected';
+      $('channel-dot')?.classList?.toggle?.('disconnected',false);
     }
     state.className='followup-state';
-    state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
-    const hostStop=task?.stop_requested?('已请求停止：'+hostLabel+' 桌面会话做完当前这一步就会停下。'):stopNotice&&(task?.status==='running'||stopNotice.startsWith('停止失败'))?stopNotice:'';
+    const isStopErr=stopNotice.startsWith('停止失败')||stopNotice.startsWith('取消停止失败')||stopNotice.startsWith('强制结束失败');
+    state.classList.toggle('error',isFollowupError||isStopErr);
+    const hostStop=task?.stop_requested?(task?.stop_stalled?('已预约在当前步骤结束后停止；'+hostLabel+' 桌面端当前步骤耗时较长或被弹窗阻塞，可点击右侧「强制结束」立即在看板结束本轮。'):('已请求停止：'+hostLabel+' 桌面会话做完当前这一步就会停下。')):stopNotice||'';
     state.textContent=hostStop||(agy?antigravityStateText(task):claudeStateText(task));
     renderClaudeComposer(task,action);
   }else{
@@ -183,13 +271,16 @@ function renderComposer(task){
     $('relay-state').textContent='Codex · Turbo CLI 就绪';
     $('relay-state').title='看板追问直接通过本机 Codex App Server（Turbo 免审批模式）执行；若桌面端正占用会话则自动无感分叉并合并展示';
     $('relay-state').className='relay-state connected';
+    $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
     state.textContent=stopNotice||(
-      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?'Codex 正在等待回答，请在问题框中选择或填写。':task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
+      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?((typeof isQuestionDismissed==='function'&&isQuestionDismissed())?'已收起待回答问题卡片，可点击右侧重新展开作答。':'Codex 正在等待回答，请在问题框中选择或填写。'):task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
     renderClaudeComposer(task,action);
   }
-  $('question-title').textContent=providerName(task?.provider)+' 正在等待你的回答';
+  const allDesktopOnly=questionGroups.length>0&&questionGroups.every(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
+  const questionTitleHost=allDesktopOnly?(questionGroups[0]?.kind==='antigravity'?'Antigravity':questionGroups[0]?.kind==='claude'?'Claude App':'App'):providerName(task?.provider);
+  $('question-title').textContent=questionTitleHost+(allDesktopOnly?' 正在桌面端等待你的回答':' 正在等待你的回答');
   const confirmation=confirmationBySession.get(selected);
   $('confirm-before').checked=!!confirmation?.enabled;
   $('confirm-before').disabled=!task||!!confirmation?.loading;
@@ -197,6 +288,7 @@ function renderComposer(task){
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForTask==='function')Tatai.approvals.renderPermissionForTask(task,{antigravityUsesCli:antigravityUsesCli()});
+  syncQuestionReopenButton(task);
   syncSettingChips();
 }
 
@@ -212,6 +304,36 @@ async function interruptCurrent(){
     const data=await readJson(response);
     if(!response.ok)throw Error(data.error||'停止失败');
     if(selected===id)interruptNotice=data.notice||'已请求停止，等待任务停下。';
+    await refresh()
+  }catch(e){if(selected===id)interruptNotice='停止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}
+}
+
+async function cancelStopRequest(){
+  const id=selected;
+  if(!id||interruptBusy||busy)return;
+  interruptBusy=true;
+  interruptNotice='';
+  showTask();
+  try{
+    const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'取消停止失败');
+    if(selected===id)interruptNotice=data.notice||'';
+    await refresh()
+  }catch(e){if(selected===id)interruptNotice='取消停止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}
+}
+
+async function forceStopCurrent(){
+  const id=selected,current=tasks.find(x=>x.session_id===id),turnId=current?.turn_id;
+  if(!id||interruptBusy||busy)return;
+  interruptBusy=true;
+  interruptNotice='';
+  showTask();
+  try{
+    const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({turn_id:turnId,force:true})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'强制结束失败');
+    if(selected===id)interruptNotice=data.notice||'已在看板结束当前轮次；可直接在下方发送新消息继续。';
     await refresh()
   }catch(e){if(selected===id)interruptNotice='停止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}
 }

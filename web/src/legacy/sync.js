@@ -1,6 +1,20 @@
 // Keeping the open conversation and its questions in step with the board.
 
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
+function isDetailVisibleForRead(){
+  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return false;
+  if(typeof isMobileLayout==='function'&&isMobileLayout())return !!$('shell')?.classList?.contains?.('mobile-detail');
+  return true
+}
+
+function maybeMarkSelectedRead(freshMessages=false){
+  if(!selected||draft||shownRevision<0||!isDetailVisibleForRead())return;
+  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===selected):null;
+  if(!task||task.status!=='completed')return;
+  if(!freshMessages&&task.content_stamp&&task.content_stamp!==shownStamp)return;
+  if(pendingRead||task.unread){pendingRead=false;markRead(selected)}
+}
+
 function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
   messagesBusy=(async()=>{
     try{
@@ -28,6 +42,7 @@ async function loadMessages(){
     if(data.revision===shownRevision&&merged.length===serverMessages.length){
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
       showSync();
+      maybeMarkSelectedRead(true);
       return
     }
     shownRevision=data.revision;
@@ -45,7 +60,7 @@ async function loadMessages(){
     }
     renderConversation();
     showSync();
-    if(pendingRead&&tasks.find(x=>x.session_id===id)?.status==='completed'){pendingRead=false;markRead(id)}
+    maybeMarkSelectedRead(true)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
     syncFailed=true;

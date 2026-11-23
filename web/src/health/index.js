@@ -43,6 +43,7 @@ export function createHealth({
   net,
   i18n = null,
   isRelay = false,
+  capabilities = null,
   document: doc = globalThis.document,
   onNotify = null,
   onOpenSettings = null,
@@ -80,11 +81,16 @@ export function createHealth({
 
   async function refreshSummary() {
     if (isRelay) return null;
+    if (capabilities && capabilities.get().console === false) return null;
     try {
       const res = await fetchAdminHealth(net, {probe: false, refresh: false});
       if (res.ok) {
+        capabilities?.set({console: true, pin: true});
         applySummary(res.data);
         return res.data;
+      }
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        capabilities?.set({console: false});
       }
     } catch {
       // silent background check

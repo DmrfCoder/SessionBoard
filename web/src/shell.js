@@ -14,6 +14,7 @@
 // (assets/dashboard.html) never contains this code, so it can only ever talk to its own server directly.
 
 import { createApprovals } from './approvals/index.js';
+import { createCapabilities } from './capabilities.js';
 import { createHealth } from './health/index.js';
 import { createI18n } from './i18n/index.js';
 import { createNet } from './net/transport.js';
@@ -39,14 +40,16 @@ const keys = new ShellKeyStore();
 const connection = new RelayConnection({url: endpoint, store: keys});
 const transport = createRelayTransport({connection, document: doc});
 
+const capabilities = createCapabilities({isRelay: true});
 const net = createNet(transport);
 net.isRelay = true;
 const i18n = createI18n();
-const approvals = createApprovals({net, i18n, document: doc});
+const approvals = createApprovals({net, i18n, capabilities, document: doc});
 const settings = createSettings({net, i18n, isRelay: true, document: doc});
-const health = createHealth({net, i18n, isRelay: true, document: doc});
+const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc});
 
 win.Tatai = {
+  capabilities,
   net,
   shell: {mode: 'relay', strictCsp: true},
   relay: {mode: 'relay', connection},

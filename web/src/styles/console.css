@@ -2,8 +2,8 @@
    and Strict-CSP Relay PDF Preview Card. Zero inline styles. */
 
 .console-nav{display:flex;align-items:center;gap:6px;margin-top:8px}
-.console-nav-btn{flex:1 1 0;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 10px;border-radius:8px;border:1px solid #d5e0ea;background:#f7fafe;color:#24384c;font-size:12px;font-weight:650;cursor:pointer;transition:background .15s,border-color .15s;min-width:0;white-space:nowrap}
-.console-nav-btn:hover{background:#ebf3fb;border-color:#b8cee2}
+.console-nav-btn{flex:1 1 0;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--border-default,#d5e0ea);background:var(--bg-surface,#f7fafe);color:var(--text-secondary,#24384c);font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,border-color .15s;min-width:0;white-space:nowrap}
+.console-nav-btn:hover{background:var(--bg-hover,#ebf3fb);border-color:var(--border-strong,#b8cee2);color:var(--text-primary,#111827)}
 .console-nav-btn:focus-visible{outline:2px solid #2563eb;outline-offset:1px}
 .console-dot{width:8px;height:8px;border-radius:999px;background:#94a3b8;flex:none}
 .console-dot.is-ok{background:#16a34a}
