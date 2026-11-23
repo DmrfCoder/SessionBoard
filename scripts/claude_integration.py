@@ -12,13 +12,23 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
 import project_install as install
 
-MARKETPLACE = 'session-board-local'
-PLUGIN = 'session-board-claude'
+MARKETPLACE = _identity.CLAUDE_MARKETPLACE if _identity else 'session-board-local'
+PLUGIN = _identity.CLAUDE_PLUGIN if _identity else 'session-board-claude'
 PLUGIN_ID = PLUGIN + '@' + MARKETPLACE
 MIN_VERSION = (2, 1, 319)
 REGISTRATION = 'claude-integration.json'
@@ -150,8 +160,11 @@ def plan(data, source=None):
         raise ClaudeIntegrationError('Install this project runtime (with Claude support) before its Claude integration')
     if source is None:
         candidate = Path(__file__).resolve().parents[1] / 'plugins' / PLUGIN
+        bundled_candidate = data / 'runtime' / 'plugins' / PLUGIN
         if candidate.is_dir():
             source = candidate
+        elif bundled_candidate.is_dir() and not bundled_candidate.is_symlink():
+            source = bundled_candidate
         else:
             saved = read_registration(data) or {}
             source = saved.get('snapshot')

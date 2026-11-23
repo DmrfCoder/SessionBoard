@@ -36,20 +36,26 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         self.tmp = Path(tmp.name).resolve()
         self.repo_copy = self.tmp / 'repo-copy'
 
-        # Copy identity files + plugin hook clients into a temporary repo clone.
-        self.tracked_relpaths = [
+        # Copy identity files, top-level helper scripts, and all plugin trees into a temporary repo clone.
+        self.originals = {}
+        for rel in (
             'tatai/identity.py',
             'macos/Sources/TataiKit/Identity.swift',
-            *rename_switch._PLUGIN_HOOK_CLIENT_PATHS,
-        ]
-        self.originals = {}
-        for rel in self.tracked_relpaths:
+            *rename_switch._TOP_LEVEL_SCRIPT_PATHS,
+        ):
             src = ROOT / rel
             if src.is_file():
                 dst = self.repo_copy / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 self.originals[rel] = src.read_bytes()
+
+        plugins_src = ROOT / 'plugins'
+        shutil.copytree(plugins_src, self.repo_copy / 'plugins')
+        for p in sorted((self.repo_copy / 'plugins').rglob('*')):
+            if p.is_file() and not p.is_symlink():
+                rel = p.relative_to(self.repo_copy).as_posix()
+                self.originals[rel] = p.read_bytes()
 
     def test_current_checkout_remains_on_legacy_profile_per_d2(self):
         report = rename_switch.verify_identity_alignment(ROOT, expected_profile='legacy')
@@ -61,14 +67,24 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         before = rename_switch.verify_identity_alignment(self.repo_copy, expected_profile='legacy')
         self.assertEqual(before['profile'], 'legacy')
 
+        # 1b. Dry-run must not rename directories or mutate any file.
+        dry = rename_switch.apply_identity_profile(self.repo_copy, profile='tatai', dry_run=True)
+        self.assertTrue(dry['ok'])
+        self.assertTrue(dry['dry_run'])
+        self.assertEqual(len(dry['renamed_dirs']), 3)
+        self.assertTrue((self.repo_copy / 'plugins' / 'session-board').is_dir())
+        self.assertFalse((self.repo_copy / 'plugins' / 'tatai').exists())
+
         # 2. Switch temporary copy to 'tatai' profile.
         res_tatai = rename_switch.apply_identity_profile(self.repo_copy, profile='tatai')
         self.assertTrue(res_tatai['ok'])
         self.assertEqual(res_tatai['profile'], 'tatai')
         self.assertEqual(res_tatai['alignment']['profile'], 'tatai')
+        self.assertEqual(len(res_tatai['renamed_dirs']), 3)
 
         py_vals = res_tatai['alignment']['python']
         swift_vals = res_tatai['alignment']['swift']
+        self.assertEqual(py_vals['BUNDLE_NAME'], 'Tatai')
         self.assertEqual(py_vals['PRODUCT_NAME'], '塔台')
         self.assertEqual(py_vals['SERVICE'], 'tatai')
         self.assertEqual(py_vals['DATA_DIR_PARENT'], 'Library/Application Support')
@@ -83,7 +99,8 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         self.assertEqual(py_vals['ANTIGRAVITY_SIDECAR_ID'], 'tatai-antigravity/app_bridge')
         self.assertEqual(py_vals['COOKIE_SESSION'], 'tatai_auth')
 
-        self.assertEqual(swift_vals['appName'], '塔台')
+        # ASCII bundle name separated from Chinese displayName.
+        self.assertEqual(swift_vals['appName'], 'Tatai')
         self.assertEqual(swift_vals['displayName'], '塔台')
         self.assertEqual(swift_vals['serviceName'], 'tatai')
         self.assertEqual(swift_vals['dataDirectoryRelativePath'], 'Library/Application Support/Tatai')
@@ -91,17 +108,65 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         self.assertEqual(swift_vals['dataDirectoryEnvironmentVariable'], 'TATAI_DATA_DIR')
         self.assertEqual(swift_vals['portEnvironmentVariable'], 'TATAI_PORT')
 
-        # Plugin hook clients switched cleanly to Tatai default data directory and env var.
-        for rel in rename_switch._PLUGIN_HOOK_CLIENT_PATHS:
-            p = self.repo_copy / rel
-            if p.is_file():
+        # Top-level run-python.sh & trae_hook_client.py switched cleanly and kept exec bit.
+        run_py = self.repo_copy / 'scripts' / 'run-python.sh'
+        run_py_text = run_py.read_text(encoding='utf-8')
+        self.assertIn('TATAI_DATA_DIR', run_py_text)
+        self.assertIn('Library/Application Support/Tatai', run_py_text)
+        self.assertNotIn('BOARD_DATA_DIR', run_py_text)
+        self.assertNotIn('.codex/session-board-ui', run_py_text)
+        self.assertTrue(os.access(run_py, os.X_OK))
+
+        # All three plugin directories renamed to plugins/tatai* and manifests rewritten cleanly.
+        for legacy_dir, tatai_dir in (
+            ('session-board', 'tatai'),
+            ('session-board-claude', 'tatai-claude'),
+            ('session-board-antigravity', 'tatai-antigravity'),
+        ):
+            self.assertFalse((self.repo_copy / 'plugins' / legacy_dir).exists(), legacy_dir)
+            self.assertTrue((self.repo_copy / 'plugins' / tatai_dir).is_dir(), tatai_dir)
+
+        codex_manifest = json.loads(
+            (self.repo_copy / 'plugins/tatai/.codex-plugin/plugin.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(codex_manifest['name'], 'tatai')
+        self.assertEqual(codex_manifest['interface']['displayName'], '塔台')
+        mcp_json = json.loads((self.repo_copy / 'plugins/tatai/.mcp.json').read_text(encoding='utf-8'))
+        env_vars = mcp_json['mcpServers']['session_board_ui_relay']['env_vars']
+        self.assertIn('TATAI_DATA_DIR', env_vars)
+        self.assertNotIn('BOARD_DATA_DIR', env_vars)
+
+        claude_manifest = json.loads(
+            (self.repo_copy / 'plugins/tatai-claude/.claude-plugin/plugin.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(claude_manifest['name'], 'tatai-claude')
+
+        agy_manifest = json.loads(
+            (self.repo_copy / 'plugins/tatai-antigravity/plugin.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(agy_manifest['name'], 'tatai-antigravity')
+        self.assertEqual(agy_manifest['displayName'], '塔台 Antigravity')
+        agy_hooks = json.loads((self.repo_copy / 'plugins/tatai-antigravity/hooks.json').read_text(encoding='utf-8'))
+        self.assertIn('tatai', agy_hooks)
+        self.assertNotIn('session-board', agy_hooks)
+        agy_sidecar = json.loads(
+            (self.repo_copy / 'plugins/tatai-antigravity/sidecars/app_bridge/sidecar.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(agy_sidecar['display_name'], '塔台 App Bridge')
+
+        # Plugin hook clients inside plugins/tatai* switched cleanly to Tatai default data directory and env var.
+        for pspec in rename_switch._PLUGIN_DIR_SPECS:
+            tatai_dir = self.repo_copy / 'plugins' / pspec['tatai_dir']
+            for rel in pspec['client_files']:
+                p = tatai_dir / rel
+                self.assertTrue(p.is_file(), str(p))
                 text = p.read_text(encoding='utf-8')
-                self.assertNotIn('.codex/session-board-ui', text, rel)
-                self.assertNotIn('BOARD_DATA_DIR', text, rel)
+                self.assertNotIn('.codex/session-board-ui', text, str(p))
+                self.assertNotIn('BOARD_DATA_DIR', text, str(p))
                 if rel.endswith('.mcp.json'):
-                    self.assertIn('TATAI_DATA_DIR', text, rel)
+                    self.assertIn('TATAI_DATA_DIR', text, str(p))
                 else:
-                    self.assertIn('Library/Application Support/Tatai', text, rel)
+                    self.assertIn('Library/Application Support/Tatai', text, str(p))
 
         # Verify misalignment detection catches drift if only one side is edited.
         swift_path = self.repo_copy / 'macos/Sources/TataiKit/Identity.swift'
@@ -110,14 +175,24 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         with self.assertRaises(rename_switch.RenameSwitchError):
             rename_switch.verify_identity_alignment(self.repo_copy)
 
-        # 3. Revert back to 'legacy' and assert exact byte-for-byte restoration across every file.
+        # 3. Revert back to 'legacy' and assert exact directory & byte-for-byte restoration across every file.
         res_legacy = rename_switch.apply_identity_profile(self.repo_copy, profile='legacy')
         self.assertTrue(res_legacy['ok'])
         self.assertEqual(res_legacy['alignment']['profile'], 'legacy')
+        self.assertEqual(len(res_legacy['renamed_dirs']), 3)
+
+        for legacy_dir, tatai_dir in (
+            ('session-board', 'tatai'),
+            ('session-board-claude', 'tatai-claude'),
+            ('session-board-antigravity', 'tatai-antigravity'),
+        ):
+            self.assertTrue((self.repo_copy / 'plugins' / legacy_dir).is_dir(), legacy_dir)
+            self.assertFalse((self.repo_copy / 'plugins' / tatai_dir).exists(), tatai_dir)
 
         for rel, expected_bytes in self.originals.items():
-            actual_bytes = (self.repo_copy / rel).read_bytes()
-            self.assertEqual(actual_bytes, expected_bytes, f'File did not restore byte-for-byte: {rel}')
+            actual_path = self.repo_copy / rel
+            self.assertTrue(actual_path.is_file(), f'Missing restored file: {rel}')
+            self.assertEqual(actual_path.read_bytes(), expected_bytes, f'File did not restore byte-for-byte: {rel}')
 
     def test_cli_blocks_mutating_active_checkout_without_explicit_opt_in(self):
         proc = subprocess.run(

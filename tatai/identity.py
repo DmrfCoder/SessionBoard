@@ -16,6 +16,7 @@ docs/design/backend-split-plan.md, appendix B).
 """
 
 # Names people see.
+BUNDLE_NAME = 'SessionBoard'  # ASCII .app bundle and executable name (SessionBoard -> Tatai)
 PRODUCT_NAME = 'SessionBoard'
 PAGE_TITLE = 'AI SessionBoard'  # assets/dashboard.html <title>
 ANTIGRAVITY_SIDECAR_TITLE = 'SessionBoard App Bridge'  # display_name of the Antigravity sidecar

@@ -9,7 +9,7 @@ import readline from 'node:readline';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 
 const appPipe = process.env.CODEX_APP_TOOLS_PIPE_PATH;
-const dataDir = process.env.BOARD_DATA_DIR || path.join(os.homedir(), '.codex', 'session-board-ui');
+const dataDir = process.env.TATAI_DATA_DIR || process.env.BOARD_DATA_DIR || path.join(os.homedir(), '.codex', 'session-board-ui');
 const relaySocket = path.join(dataDir, 'native-relay-v2.sock');
 const tokenFile = path.join(dataDir, 'token');
 const receiptsDir = path.join(dataDir, 'native-receipts');

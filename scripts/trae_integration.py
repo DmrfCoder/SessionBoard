@@ -9,10 +9,20 @@ import shlex
 import socket
 import stat
 import subprocess
+import sys
 import time
 
-DATA_NAME = 'session-board-ui'
-SOCKET_PREFIX = 'session-board-trae-'
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+DATA_NAME = _identity.DATA_DIR_NAME if _identity else 'session-board-ui'
+SOCKET_PREFIX = _identity.TRAE_SOCKET_PREFIX if _identity else 'session-board-trae-'
 EVENTS = ('SessionStart','UserPromptSubmit','PreToolUse','Stop')
 
 

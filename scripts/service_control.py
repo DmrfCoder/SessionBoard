@@ -20,9 +20,18 @@ import tempfile
 import time
 from urllib import error, request
 
-SERVICE='session-board'
-LABEL='com.codex.session-board-ui'
-PORT=50544
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+SERVICE=_identity.SERVICE if _identity else 'session-board'
+LABEL=_identity.LAUNCHD_LABEL if _identity else 'com.codex.session-board-ui'
+PORT=_identity.DEFAULT_PORT if _identity else 50544
 SERVICE_OWNER_FILE='service-owner.json'
 DEFAULT_APP_BUNDLE_ID='net.jofun.tatai'
 ACTIVE_EVENTS=('queued','dispatching','running','writing','recovering',
@@ -45,10 +54,13 @@ def _root(value=None):
 
 
 def _data_dir(value=None):
-    return Path(value or os.environ.get('BOARD_DATA_DIR') or Path.home()/'.codex/session-board-ui').resolve()
+    env_key=_identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
+    return Path(value or os.environ.get(env_key) or _default_data_dir()).resolve()
 
 
 def _default_data_dir():
+    if _identity is not None:
+        return (Path.home()/_identity.DATA_DIR_PARENT/_identity.DATA_DIR_NAME).resolve()
     return (Path.home()/'.codex/session-board-ui').resolve()
 
 
@@ -306,11 +318,12 @@ def ensure_server(root=None,data_dir=None,timeout=2):
                 _wait_ready(root,version,deadline,True,data_dir=data)
             else:
                 log=data/'server.log'
+                env_key=_identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
                 with log.open('ab') as output:
                     process=subprocess.Popen([sys.executable,str(root/'scripts/server.py')],
                         stdin=subprocess.DEVNULL,stdout=output,stderr=output,
                         start_new_session=True,close_fds=True,
-                        env={**os.environ,'PLUGIN_DATA':str(data),'BOARD_DATA_DIR':str(data)})
+                        env={**os.environ,'PLUGIN_DATA':str(data),env_key:str(data)})
                 _wait_ready(root,version,deadline,False,process,data)
         return True
     except _PausedByApp:

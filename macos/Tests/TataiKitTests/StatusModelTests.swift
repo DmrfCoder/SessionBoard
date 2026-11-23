@@ -4,7 +4,7 @@ import XCTest
 final class PayloadTests: XCTestCase {
     func testDecodesTheServerHealthAnswer() {
         let health = RuntimeHealth.decode(Fixtures.health(pid: 42).body)
-        XCTAssertEqual(health?.service, "session-board")
+        XCTAssertEqual(health?.service, AppIdentity.current.serviceName)
         XCTAssertEqual(health?.pid, 42)
         XCTAssertEqual(health?.root, Fixtures.repository.path)
         XCTAssertEqual(health?.dataDirectory, Fixtures.dataDirectory.path)
@@ -26,7 +26,7 @@ final class PayloadTests: XCTestCase {
         if case .ours = verdict(HTTPResponse(status: 500, body: Fixtures.health(pid: 42).body)) { XCTFail("HTTP 500") }
         // An old service whose health has no data_dir is not ours either.
         let legacy = try! JSONSerialization.data(withJSONObject: [
-            "service": "session-board", "pid": 42, "runtime": ["root": Fixtures.repository.path, "pid": 42]])
+            "service": AppIdentity.current.serviceName, "pid": 42, "runtime": ["root": Fixtures.repository.path, "pid": 42]])
         if case .ours = verdict(HTTPResponse(status: 200, body: legacy)) { XCTFail("missing data_dir") }
     }
 

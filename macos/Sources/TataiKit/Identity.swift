@@ -12,7 +12,7 @@ import Foundation
 /// (`macos/scripts/build-app.sh`) reads the same values through
 /// `TataiMenuBar --print-identity`, so Info.plist never spells them out.
 public struct AppIdentity: Codable, Equatable, Sendable {
-    /// Bundle name and executable name inside `Contents/MacOS` (identity.PRODUCT_NAME).
+    /// Bundle name and executable name inside `Contents/MacOS` (identity.BUNDLE_NAME).
     public var appName: String
     /// Name people see in the menu and in Finder (identity.PRODUCT_NAME).
     public var displayName: String

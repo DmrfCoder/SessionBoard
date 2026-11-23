@@ -20,8 +20,21 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA_DIR = Path.home() / '.codex/session-board-ui'
-DEFAULT_PORT = 50544
+if str(ROOT) not in sys.path:
+    sys.path.insert(1, str(ROOT))
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
+
+_ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
+_ENV_PORT = _identity.ENV_PORT if _identity else 'BOARD_PORT'
+DEFAULT_DATA_DIR = (
+    Path.home() / _identity.DATA_DIR_PARENT / _identity.DATA_DIR_NAME
+    if _identity else Path.home() / '.codex/session-board-ui'
+)
+DEFAULT_PORT = _identity.DEFAULT_PORT if _identity else 50544
 POLL_HTTP_TIMEOUT = 25
 COMPLETE_HTTP_TIMEOUT = 10
 AGENTAPI_TIMEOUT = 3600
@@ -195,8 +208,8 @@ def run_worker(
 ):
     """Long-poll loopback SessionBoard and execute Antigravity `agentapi` jobs concurrently."""
     env = os.environ if env is None else env
-    data = Path(data_dir or env.get('BOARD_DATA_DIR') or DEFAULT_DATA_DIR)
-    port = int(port if port is not None else env.get('BOARD_PORT', str(DEFAULT_PORT)))
+    data = Path(data_dir or env.get(_ENV_DATA_DIR) or DEFAULT_DATA_DIR)
+    port = int(port if port is not None else env.get(_ENV_PORT, str(DEFAULT_PORT)))
     stop = stop_event or threading.Event()
     worker_id = f'agy-sidecar-{os.getpid()}-{secrets.token_hex(4)}'
     sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))

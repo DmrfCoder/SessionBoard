@@ -12,7 +12,9 @@
 # after downloading verified macosx_*_universal2 wheels (fetch-python-runtime.sh
 # automatically passes `--require-hashes` when `--hash=` entries are present).
 
-cryptography==50.0.2
+# cryptography==48.0.1 is the latest PyCA release publishing native macosx_10_9_universal2
+# wheels (49+/50+ publish macOS arm64-only wheels and drop Intel x86_64 support).
+cryptography==48.0.1
 websockets==15.0.1
 
 # Transitive dependencies of cryptography, pinned for reproducible builds.

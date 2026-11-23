@@ -191,11 +191,28 @@ public struct RuntimeConfiguration: Codable, Equatable, Sendable {
             // Bundled mode starts from the bundle payload and syncs into
             // `<dataDirectory>/runtime/` before supervising the service
             // (docs/design/macos-app.md 2.2). Optional `--data-dir` / `--port`
-            // flags allow isolated bundled-mode verification under $TMPDIR.
+            // flags (or the identity's data-dir/port environment variables)
+            // allow isolated bundled-mode verification under $TMPDIR.
             let resources = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
-            let data = options.dataDirectory.map { absoluteURL($0, home: home) }
-                ?? identity.productionDataDirectory(home: home)
-            let port = options.port ?? identity.defaultPort
+            let data: URL
+            if let explicit = options.dataDirectory {
+                data = absoluteURL(explicit, home: home)
+            } else if let raw = environment[identity.dataDirectoryEnvironmentVariable], !raw.isEmpty {
+                data = absoluteURL(raw, home: home)
+            } else {
+                data = identity.productionDataDirectory(home: home)
+            }
+            let port: Int
+            if let explicit = options.port {
+                port = explicit
+            } else if let raw = environment[identity.portEnvironmentVariable], !raw.isEmpty {
+                guard let parsed = Int(raw) else {
+                    throw ConfigurationError.invalidArgument(identity.portEnvironmentVariable + "=" + raw)
+                }
+                port = parsed
+            } else {
+                port = identity.defaultPort
+            }
             guard (1024...65535).contains(port) else { throw ConfigurationError.invalidPort(port) }
             configuration = RuntimeConfiguration(
                 mode: .bundled, identity: identity,

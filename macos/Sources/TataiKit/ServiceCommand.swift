@@ -14,6 +14,8 @@ public struct ServiceCommand: Equatable, Sendable {
     public static let strippedVariables: Set<String> = [
         "SESSION_BOARD_CLI_RUNNER", "SESSION_BOARD_ROOT_SESSION", "SESSION_BOARD_AGY_LAUNCH_ID",
         "SESSION_BOARD_DATA_DIR", "BOARD_DATA_DIR", "BOARD_PORT", "PLUGIN_DATA",
+        "TATAI_CLI_RUNNER", "TATAI_ROOT_SESSION", "TATAI_AGY_LAUNCH_ID",
+        "TATAI_STATUSLINE_DATA_DIR", "TATAI_DATA_DIR", "TATAI_PORT",
         "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_EFFORT",
     ]
 

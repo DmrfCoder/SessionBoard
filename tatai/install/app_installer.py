@@ -54,6 +54,13 @@ REQUIRED_PAYLOAD_SCRIPTS = (
     'scripts/service_runtime.py',
 )
 PLUGIN_GLOB_PREFIX = 'session-board'
+PLUGIN_GLOB_PREFIXES = ('session-board', 'tatai')
+_EXISTING_INSTALL_MARKERS = (
+    'auth-settings.json',
+    'board-state.sqlite3',
+    'observed-sessions.json',
+    'runtime-location.json',
+)
 
 # Mach-O CPU type constants for pure-Python architecture detection (no subprocess needed).
 _MACHO_CPU_TYPES = {
@@ -387,8 +394,18 @@ def assemble_bundle_payload(project_root, output_dir, *, app_version='0.0.0', co
     }
 
 
+def _is_owned_plugin_dir(name):
+    """Recognize plugin directories declared by current identity or owned prefixes."""
+    owned_names = {
+        identity.CODEX_PLUGIN,
+        identity.CLAUDE_PLUGIN,
+        identity.ANTIGRAVITY_PLUGIN,
+    }
+    return name in owned_names or name.startswith(PLUGIN_GLOB_PREFIXES)
+
+
 def assemble_bundle_plugins(project_root, output_dir):
-    """Assemble `Contents/Resources/plugins/session-board*` cleanly from a checkout."""
+    """Assemble `Contents/Resources/plugins/` for all owned host plugins cleanly from a checkout."""
     project = Path(project_root).resolve()
     plugins_src = project / 'plugins'
     out = Path(output_dir)
@@ -400,7 +417,7 @@ def assemble_bundle_plugins(project_root, output_dir):
     summary = {}
     if plugins_src.is_dir():
         for entry in sorted(plugins_src.iterdir()):
-            if not entry.name.startswith(PLUGIN_GLOB_PREFIX) or entry.is_symlink() or not entry.is_dir():
+            if not _is_owned_plugin_dir(entry.name) or entry.is_symlink() or not entry.is_dir():
                 continue
             files = install.file_manifest(entry, filtered=True)
             content_hash = install.manifest_hash(files)
@@ -411,6 +428,74 @@ def assemble_bundle_plugins(project_root, output_dir):
             }
     install.atomic_json(out / 'plugins-manifest.json', {'schema': 1, 'plugins': summary})
     return {'output_dir': str(out), 'plugins': summary}
+
+
+def validate_plugins_manifest(manifest):
+    """Validate structure of `plugins/plugins-manifest.json`."""
+    if not isinstance(manifest, dict):
+        raise AppInstallError('plugins/plugins-manifest.json must be a JSON object')
+    plugins = manifest.get('plugins')
+    if not isinstance(plugins, dict):
+        raise AppInstallError('plugins/plugins-manifest.json is missing plugins map')
+    cleaned = {}
+    for name, meta in sorted(plugins.items()):
+        clean_name = _validate_relative_path(name, 'Plugin directory name')
+        if '/' in clean_name or not _is_owned_plugin_dir(clean_name):
+            raise AppInstallError('Unexpected plugin directory entry in plugins-manifest.json: ' + clean_name)
+        if not isinstance(meta, dict):
+            raise AppInstallError('Invalid plugin metadata in plugins-manifest.json: ' + clean_name)
+        content_hash = meta.get('content_hash')
+        file_count = meta.get('file_count')
+        if (not isinstance(content_hash, str) or len(content_hash) != 64
+                or not isinstance(file_count, int) or file_count < 0):
+            raise AppInstallError('Invalid plugin digest metadata in plugins-manifest.json: ' + clean_name)
+        cleaned[clean_name] = {
+            'content_hash': content_hash,
+            'file_count': file_count,
+        }
+    return {'schema': int(manifest.get('schema', 1)), 'plugins': cleaned}
+
+
+def stage_bundle_plugins(bundle_plugins_dir, target_plugins_dir, plugins_manifest):
+    """Atomically sync `Contents/Resources/plugins/` into `<data_dir>/runtime/plugins/`."""
+    source = Path(bundle_plugins_dir).resolve()
+    target = Path(target_plugins_dir)
+    checked = validate_plugins_manifest(plugins_manifest)
+    if target.is_symlink():
+        raise AppInstallError('Runtime plugins directory must not be a symlink')
+    if not source.is_dir() or source.is_symlink():
+        raise AppInstallError('Bundle plugins directory does not exist: ' + str(source))
+
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix='.staging-plugins-', dir=str(target.parent)))
+    os.chmod(temporary, 0o700)
+    backup = None
+    try:
+        for name, meta in checked['plugins'].items():
+            src_plugin = source / name
+            if src_plugin.is_symlink() or not src_plugin.is_dir():
+                raise AppInstallError('Bundled plugin source directory missing: ' + name)
+            files = install.file_manifest(src_plugin, filtered=True)
+            actual_hash = install.manifest_hash(files)
+            if actual_hash != meta['content_hash'] or len(files) != meta['file_count']:
+                raise AppInstallError('Bundled plugin content hash mismatch: ' + name)
+            install.stage_tree(src_plugin, temporary / name, files)
+        install.atomic_json(temporary / 'plugins-manifest.json', checked)
+        if target.exists():
+            backup = target.parent / ('.old-plugins-' + uuid.uuid4().hex[:8])
+            os.rename(target, backup)
+        try:
+            os.rename(temporary, target)
+        except BaseException:
+            if backup is not None and backup.exists() and not target.exists():
+                os.rename(backup, target)
+            raise
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+    return sorted(checked['plugins'])
 
 
 def assemble_bundle_python(python_src, output_dir, *, interpreter=DEFAULT_INTERPRETER_REL, python_version=None):
@@ -522,10 +607,25 @@ def read_bundle_manifests(bundle_resources_dir):
     if install.manifest_hash(files) != content_hash:
         raise AppInstallError('payload/manifest.json content_hash does not match its file list')
     checked_python = validate_python_manifest(python_manifest)
+    plugins_dir = res_dir / 'plugins'
+    checked_plugins = None
+    if plugins_dir.exists():
+        if plugins_dir.is_symlink() or not plugins_dir.is_dir():
+            raise AppInstallError('Bundle plugins entry must be a regular directory: ' + str(plugins_dir))
+        plugins_manifest_path = plugins_dir / 'plugins-manifest.json'
+        if plugins_manifest_path.is_symlink():
+            raise AppInstallError('Bundle plugins-manifest.json must not be a symlink')
+        if plugins_manifest_path.is_file():
+            try:
+                raw_plugins_manifest = json.loads(plugins_manifest_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise AppInstallError('Invalid bundle plugins-manifest.json: ' + str(exc)) from exc
+            checked_plugins = validate_plugins_manifest(raw_plugins_manifest)
     return {
         'resources_dir': res_dir,
         'payload_dir': payload_dir,
         'python_dir': python_dir,
+        'plugins_dir': plugins_dir if checked_plugins is not None else None,
         'payload': {
             'version': version,
             'app_version': str(payload_manifest.get('app_version') or '0.0.0'),
@@ -534,6 +634,7 @@ def read_bundle_manifests(bundle_resources_dir):
             'files': files,
         },
         'python': checked_python,
+        'plugins': checked_plugins,
     }
 
 
@@ -614,8 +715,31 @@ def _write_app_runtime_locator(data_dir, release_root, version, content_hash, *,
     return locator_value
 
 
+def _is_fresh_install(data_dir):
+    """True only when `<data_dir>` has no existing install or auth state markers (decisions.md D8)."""
+    data = Path(data_dir)
+    return not any((data / name).exists() or (data / name).is_symlink() for name in _EXISTING_INSTALL_MARKERS)
+
+
+def _plugins_current(data_dir, expected_plugins_manifest):
+    if expected_plugins_manifest is None:
+        return True
+    target_plugins = Path(data_dir) / 'runtime' / 'plugins'
+    if target_plugins.is_symlink() or not target_plugins.is_dir():
+        return False
+    actual = _read_json_regular(target_plugins / 'plugins-manifest.json')
+    if not actual or actual.get('plugins') != expected_plugins_manifest.get('plugins'):
+        return False
+    for name in expected_plugins_manifest.get('plugins', {}):
+        entry = target_plugins / name
+        if entry.is_symlink() or not entry.is_dir():
+            return False
+    return True
+
+
 def _is_idempotent_current(data_dir, *, expected_release, expected_version, expected_content_hash,
-                           expected_python_bin, expected_python_hash, bundle_id, clear_disabled):
+                           expected_python_bin, expected_python_hash, bundle_id, clear_disabled,
+                           expected_plugins_manifest=None):
     if clear_disabled and (data_dir / 'service-disabled.json').exists():
         return None
     locator = _read_json_regular(data_dir / 'runtime-location.json')
@@ -646,6 +770,8 @@ def _is_idempotent_current(data_dir, *, expected_release, expected_version, expe
             or owner.get('bundle_id') != bundle_id
             or not isinstance(owner.get('paused'), bool)):
         return None
+    if not _plugins_current(data_dir, expected_plugins_manifest):
+        return None
     return {'locator': locator, 'owner': owner}
 
 
@@ -659,11 +785,12 @@ def install_or_upgrade_from_bundle(
     prune_stale=True,
     clear_disabled=True,
 ):
-    """Sync bundled payload & Python runtime into `<data_dir>/runtime/` atomically."""
+    """Sync bundled payload, plugins, & Python runtime into `<data_dir>/runtime/` atomically."""
     bundle = read_bundle_manifests(bundle_resources_dir)
     data = Path(data_dir).resolve()
     payload_info = bundle['payload']
     python_info = bundle['python']
+    plugins_info = bundle['plugins']
     content_hash = payload_info['content_hash']
     python_hash = python_info['python_hash']
     version = payload_info['version']
@@ -683,6 +810,7 @@ def install_or_upgrade_from_bundle(
         expected_python_hash=python_hash,
         bundle_id=bundle_id,
         clear_disabled=clear_disabled,
+        expected_plugins_manifest=plugins_info,
     )
     if fast is not None:
         return {
@@ -701,6 +829,8 @@ def install_or_upgrade_from_bundle(
             'previous_python': None,
             'report_dir': None,
             'pruned': {'releases': [], 'python': []},
+            'plugins_synced': sorted((plugins_info or {}).get('plugins', {})),
+            'auth_enforce_initialized': False,
         }
 
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -716,6 +846,7 @@ def install_or_upgrade_from_bundle(
             expected_python_hash=python_hash,
             bundle_id=bundle_id,
             clear_disabled=clear_disabled,
+            expected_plugins_manifest=plugins_info,
         )
         if fast_locked is not None:
             return {
@@ -734,7 +865,11 @@ def install_or_upgrade_from_bundle(
                 'previous_python': None,
                 'report_dir': None,
                 'pruned': {'releases': [], 'python': []},
+                'plugins_synced': sorted((plugins_info or {}).get('plugins', {})),
+                'auth_enforce_initialized': False,
             }
+
+        fresh_install = _is_fresh_install(data)
 
         prev_locator = _read_json_regular(data / 'runtime-location.json')
         prev_owner = _read_json_regular(data / control.SERVICE_OWNER_FILE)
@@ -757,6 +892,13 @@ def install_or_upgrade_from_bundle(
         if actual_version != version:
             raise AppInstallError('Staged payload version does not match manifest version')
         staged_python_bin = stage_python_runtime(bundle['python_dir'], target_python_dir, python_info)
+        plugins_synced = []
+        if plugins_info is not None and bundle['plugins_dir'] is not None:
+            plugins_synced = stage_bundle_plugins(
+                bundle['plugins_dir'],
+                data / 'runtime' / 'plugins',
+                plugins_info,
+            )
 
         # Create backup & report directory before flipping pointers.
         report_name = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8] + '-app-install'
@@ -777,6 +919,10 @@ def install_or_upgrade_from_bundle(
             installed_by=installer_tag,
         )
         control.write_service_owner(data, owner='app', bundle_id=bundle_id, paused=preserved_paused)
+        # decisions.md D8: fresh app installs enable local API authentication by default;
+        # existing installations and explicit auth-settings.json files are never overwritten.
+        if fresh_install:
+            install.atomic_json(data / 'auth-settings.json', {'enforce': True})
         if clear_disabled:
             (data / 'service-disabled.json').unlink(missing_ok=True)
 
@@ -827,6 +973,8 @@ def install_or_upgrade_from_bundle(
             'previous_python_hash': prev_python_hash,
             'report_dir': str(report_dir),
             'pruned': pruned,
+            'plugins_synced': plugins_synced,
+            'auth_enforce_initialized': bool(fresh_install),
             'installed_at': time.time(),
         }
         install.atomic_json(report_dir / 'report.json', result)

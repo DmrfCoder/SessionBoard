@@ -68,8 +68,8 @@ final class SupervisorTests: XCTestCase {
         let command = h.launcher.launched[0]
         XCTAssertEqual(command.executable.path, "/usr/bin/python3")
         XCTAssertEqual(command.arguments, [Fixtures.repository.appendingPathComponent("scripts/server.py").path])
-        XCTAssertEqual(command.environment["BOARD_PORT"], "50650")
-        XCTAssertEqual(command.environment["BOARD_DATA_DIR"], Fixtures.dataDirectory.path)
+        XCTAssertEqual(command.environment[AppIdentity.current.portEnvironmentVariable], "50650")
+        XCTAssertEqual(command.environment[AppIdentity.current.dataDirectoryEnvironmentVariable], Fixtures.dataDirectory.path)
     }
 
     func testAdoptsOurServiceAlreadyRunning() async {

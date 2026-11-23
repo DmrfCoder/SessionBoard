@@ -16,19 +16,22 @@ final class ServiceCommandTests: XCTestCase {
     }
 
     func testEnvironmentPointsTheServiceAtThisConfiguration() {
+        let identity = AppIdentity.current
         let command = make(["HOME": "/Users/someone", "LANG": "zh_CN.UTF-8"])
-        XCTAssertEqual(command.environment["BOARD_DATA_DIR"], "/tmp/tatai-tests/data")
+        XCTAssertEqual(command.environment[identity.dataDirectoryEnvironmentVariable], "/tmp/tatai-tests/data")
         XCTAssertEqual(command.environment["PLUGIN_DATA"], "/tmp/tatai-tests/data")
-        XCTAssertEqual(command.environment["BOARD_PORT"], "50650")
+        XCTAssertEqual(command.environment[identity.portEnvironmentVariable], "50650")
         XCTAssertEqual(command.environment["PYTHONDONTWRITEBYTECODE"], "1")
         XCTAssertEqual(command.environment["HOME"], "/Users/someone")
         XCTAssertEqual(command.environment["LANG"], "zh_CN.UTF-8")
     }
 
     func testInheritedBoardAndHostVariablesAreDropped() {
+        let identity = AppIdentity.current
         let command = make([
             "SESSION_BOARD_CLI_RUNNER": "1", "SESSION_BOARD_ROOT_SESSION": "abc", "BOARD_DATA_DIR": "/prod",
-            "BOARD_PORT": "50544", "PLUGIN_DATA": "/prod", "CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli",
+            "BOARD_PORT": "50544", "TATAI_DATA_DIR": "/prod-tatai", "TATAI_PORT": "50544",
+            "PLUGIN_DATA": "/prod", "CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli",
             "CLAUDE_CODE_SSE_PORT": "1", "CLAUDE_EFFORT": "high", "PYTHONPATH": "/evil", "PYTHONHOME": "/evil",
             "TATAI_DEV_REPO": "/src", "KEEP_ME": "yes",
         ])
@@ -36,8 +39,8 @@ final class ServiceCommandTests: XCTestCase {
                      "CLAUDE_CODE_SSE_PORT", "CLAUDE_EFFORT", "PYTHONPATH", "PYTHONHOME", "TATAI_DEV_REPO"] {
             XCTAssertNil(command.environment[name], name)
         }
-        XCTAssertEqual(command.environment["BOARD_DATA_DIR"], "/tmp/tatai-tests/data")
-        XCTAssertEqual(command.environment["BOARD_PORT"], "50650")
+        XCTAssertEqual(command.environment[identity.dataDirectoryEnvironmentVariable], "/tmp/tatai-tests/data")
+        XCTAssertEqual(command.environment[identity.portEnvironmentVariable], "50650")
         XCTAssertEqual(command.environment["KEEP_ME"], "yes")
     }
 

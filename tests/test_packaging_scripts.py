@@ -27,6 +27,7 @@ BUILD_APP_SH = SCRIPTS_DIR / 'build-app.sh'
 SIGN_APP_SH = SCRIPTS_DIR / 'sign-app.sh'
 NOTARIZE_APP_SH = SCRIPTS_DIR / 'notarize-app.sh'
 BUILD_DMG_SH = SCRIPTS_DIR / 'build-dmg.sh'
+BUILD_RELEASE_DMG_SH = SCRIPTS_DIR / 'build-release-dmg.sh'
 GENERATE_APPCAST_PY = SCRIPTS_DIR / 'generate-appcast.py'
 
 SPARKLE_NS = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
@@ -166,7 +167,7 @@ class PackagingScriptsTests(unittest.TestCase):
         self.assertIn('com.apple.security.cs.allow-unsigned-executable-memory', raw_text)
 
     def test_scripts_have_valid_syntax_and_never_pass_deep(self):
-        for script in (SIGN_APP_SH, NOTARIZE_APP_SH, BUILD_DMG_SH):
+        for script in (SIGN_APP_SH, NOTARIZE_APP_SH, BUILD_DMG_SH, BUILD_RELEASE_DMG_SH):
             self.assertTrue(script.is_file(), str(script))
             self.assertTrue(os.access(script, os.X_OK), f'not executable: {script}')
             check = subprocess.run(['/bin/sh', '-n', str(script)], capture_output=True, text=True, timeout=15)
@@ -265,6 +266,24 @@ class PackagingScriptsTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(verify_so.returncode, 0, verify_so.stderr)
+
+        # Verify sign-app.sh refreshed runtime-manifest.json to match signed embedded Mach-O binaries
+        # so install_or_upgrade_from_bundle succeeds cleanly on the signed .app bundle.
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        if str(ROOT / 'scripts') not in sys.path:
+            sys.path.insert(1, str(ROOT / 'scripts'))
+        from tatai.install import app_installer
+        signed_data = self.tmp / 'signed-install-data'
+        signed_data.mkdir()
+        installed = app_installer.install_or_upgrade_from_bundle(
+            app / 'Contents' / 'Resources',
+            signed_data,
+            installed_by='1.0.0',
+        )
+        self.assertTrue(installed['ok'])
+        self.assertTrue(installed['auth_enforce_initialized'])
+        self.assertTrue((signed_data / 'runtime' / 'plugins' / 'plugins-manifest.json').is_file())
 
         # 3. Build compressed UDZO .dmg + .dmg.sha256 and inspect genuine DMG header via hdiutil imageinfo.
         dmg_path = self.tmp / 'dist' / 'Tatai-1.0.0-universal.dmg'
@@ -422,6 +441,60 @@ class PackagingScriptsTests(unittest.TestCase):
             for it in root2.findall('./channel/item')
         ]
         self.assertEqual(versions, ['1.0.1', '1.0.0'])
+
+    def test_build_release_dmg_offline_tatai_profile_keeps_repo_legacy(self):
+        dist_dir = self.tmp / 'release-dist'
+        host_arch = os.uname().machine
+        proc = subprocess.run(
+            [
+                '/bin/sh',
+                str(BUILD_RELEASE_DMG_SH),
+                '--use-local-python-shim',
+                '--shim-python',
+                sys.executable,
+                '--configuration',
+                'debug',
+                '--archs',
+                host_arch,
+                '--output-dir',
+                str(dist_dir),
+                '--version',
+                '1.0.0',
+                '--ad-hoc',
+                '--keep-app',
+            ],
+            cwd=str(ROOT),
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+        self.assertEqual(proc.returncode, 0, f'build-release-dmg.sh failed:\n{proc.stdout}\n{proc.stderr}')
+
+        dmg = dist_dir / 'Tatai-1.0.0-universal.dmg'
+        sha = dist_dir / 'Tatai-1.0.0-universal.dmg.sha256'
+        app = dist_dir / 'Tatai.app'
+        self.assertTrue(dmg.is_file())
+        self.assertTrue(sha.is_file())
+        self.assertTrue(app.is_dir())
+
+        plist = plistlib.loads((app / 'Contents' / 'Info.plist').read_bytes())
+        self.assertEqual(plist['CFBundleName'], 'Tatai')
+        self.assertEqual(plist['CFBundleExecutable'], 'Tatai')
+        self.assertEqual(plist['CFBundleDisplayName'], '塔台')
+        self.assertEqual(plist['CFBundleIdentifier'], 'net.jofun.tatai')
+        self.assertEqual(plist['CFBundleShortVersionString'], '1.0.0')
+
+        # Bundled plugins inside Tatai.app must use formal tatai* names.
+        for plugin_name in ('tatai', 'tatai-claude', 'tatai-antigravity'):
+            self.assertTrue((app / 'Contents' / 'Resources' / 'plugins' / plugin_name).is_dir(), plugin_name)
+
+        # Source checkout must stay untouched on legacy profile (D2).
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from tatai.install import rename_switch
+        report = rename_switch.verify_identity_alignment(ROOT, expected_profile='legacy')
+        self.assertEqual(report['profile'], 'legacy')
 
     def test_sign_app_rejects_missing_identity_and_get_task_allow(self):
         # Create a lightweight minimal valid .app layout for fast negative-path testing.

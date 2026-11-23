@@ -23,7 +23,7 @@ final class IdentityTests: XCTestCase {
     func testMatchesThePythonIdentityModule() throws {
         let python = try Self.pythonIdentity()
         let swift = AppIdentity.current
-        XCTAssertEqual(swift.appName, python["PRODUCT_NAME"])
+        XCTAssertEqual(swift.appName, python["BUNDLE_NAME"] ?? python["PRODUCT_NAME"])
         XCTAssertEqual(swift.displayName, python["PRODUCT_NAME"])
         XCTAssertEqual(swift.serviceName, python["SERVICE"])
         XCTAssertEqual(swift.dataDirectoryRelativePath, "\(python["DATA_DIR_PARENT"]!)/\(python["DATA_DIR_NAME"]!)")
@@ -45,9 +45,11 @@ final class IdentityTests: XCTestCase {
 
     func testDerivedPaths() {
         let home = URL(fileURLWithPath: "/Users/someone", isDirectory: true)
-        XCTAssertEqual(AppIdentity.current.productionDataDirectory(home: home).path, "/Users/someone/.codex/session-board-ui")
-        XCTAssertEqual(AppIdentity.current.legacyLaunchAgentPlist(home: home).path,
-                       "/Users/someone/Library/LaunchAgents/com.codex.session-board-ui.plist")
+        let identity = AppIdentity.current
+        XCTAssertEqual(identity.productionDataDirectory(home: home).path,
+                       "/Users/someone/\(identity.dataDirectoryRelativePath)")
+        XCTAssertEqual(identity.legacyLaunchAgentPlist(home: home).path,
+                       "/Users/someone/Library/LaunchAgents/\(identity.legacyLaunchdLabel).plist")
     }
 
     func testJSONForTheBuildScriptHasEveryField() throws {

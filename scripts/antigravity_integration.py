@@ -13,12 +13,23 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
 
 import project_install as install
 
-PLUGIN = 'session-board-antigravity'
-SIDECAR_NAME = 'app_bridge'
+PLUGIN = _identity.ANTIGRAVITY_PLUGIN if _identity else 'session-board-antigravity'
+SIDECAR_NAME = _identity.ANTIGRAVITY_SIDECAR if _identity else 'app_bridge'
+HOOKS_KEY = _identity.SERVICE if _identity else 'session-board'
 REGISTRATION = 'antigravity-integration.json'
 
 
@@ -124,9 +135,9 @@ def _is_our_installed_dir(path):
         hooks = json.loads((root / 'hooks.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return False
-    if manifest.get('name') != PLUGIN or not isinstance(hooks, dict) or 'session-board' not in hooks:
+    if manifest.get('name') != PLUGIN or not isinstance(hooks, dict) or HOOKS_KEY not in hooks:
         return False
-    spec = hooks['session-board']
+    spec = hooks[HOOKS_KEY]
     if not isinstance(spec, dict):
         return False
     for event_name, entries in spec.items():
@@ -188,9 +199,9 @@ def package(source):
     version = manifest.get('version')
     if manifest.get('name') != PLUGIN or not isinstance(version, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', version):
         raise AntigravityIntegrationError('Antigravity plugin manifest name/version mismatch')
-    spec = hooks.get('session-board') if isinstance(hooks, dict) else None
+    spec = hooks.get(HOOKS_KEY) if isinstance(hooks, dict) else None
     if not isinstance(spec, dict) or not spec:
-        raise AntigravityIntegrationError('Antigravity plugin hooks.json missing session-board spec')
+        raise AntigravityIntegrationError(f'Antigravity plugin hooks.json missing {HOOKS_KEY} spec')
     for event_name, entries in spec.items():
         if event_name == 'enabled':
             continue
@@ -216,8 +227,11 @@ def plan(data, source=None):
         raise AntigravityIntegrationError('Install this project runtime (with Antigravity support) before its Antigravity integration')
     if source is None:
         candidate = Path(__file__).resolve().parents[1] / 'plugins' / PLUGIN
+        bundled_candidate = data / 'runtime' / 'plugins' / PLUGIN
         if candidate.is_dir():
             source = candidate
+        elif bundled_candidate.is_dir() and not bundled_candidate.is_symlink():
+            source = bundled_candidate
         else:
             saved = read_registration(data) or {}
             source = saved.get('snapshot')

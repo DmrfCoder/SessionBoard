@@ -8,14 +8,29 @@ import os
 from pathlib import Path
 import queue
 import socket
+import sys
 import threading
 import time
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(1, _REPO_ROOT)
+
+try:
+    from tatai import identity as _identity
+except ImportError:
+    _identity = None
 
 from app_server_bridge import AppServerBridge
 from app_questions import AppIPC, QuestionError, turns_in
 
 
-RELAY_SOCKET = Path(os.environ.get("BOARD_DATA_DIR") or Path.home() / ".codex" / "session-board-ui") / "native-relay-v2.sock"
+_ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else "BOARD_DATA_DIR"
+_DEFAULT_DATA_DIR = (
+    Path.home() / _identity.DATA_DIR_PARENT / _identity.DATA_DIR_NAME
+    if _identity else Path.home() / ".codex" / "session-board-ui"
+)
+RELAY_SOCKET = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR) / "native-relay-v2.sock"
 TOKEN_FILE = RELAY_SOCKET.parent / "token"
 RELAY_HEALTH_INTERVAL = 30
 APP_DISCONNECT_GRACE = 60
