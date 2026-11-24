@@ -427,6 +427,7 @@ class AdminHttpTest(unittest.TestCase):
         (self.data_dir / 'remote-settings.json').write_text('{"enabled":false}', encoding='utf-8')
         (self.data_dir / 'feishu-settings.json').write_text('{"enabled":false}', encoding='utf-8')
         (self.data_dir / 'pinned-sessions.json').write_text(json.dumps({SID_1: now}), encoding='utf-8')
+        (self.data_dir / 'custom-titles.json').write_text(json.dumps({SID_1: '自定义名'}), encoding='utf-8')
 
         self.board.approvals.open(
             session_id=SID_2,
@@ -483,6 +484,7 @@ class AdminHttpTest(unittest.TestCase):
         self.assertFalse(active_upload.exists())
         self.assertFalse((self.data_dir / 'approvals.json').exists())
         self.assertFalse((self.data_dir / 'pinned-sessions.json').exists())
+        self.assertFalse((self.data_dir / 'custom-titles.json').exists())
         self.assertEqual(cleared['storage']['tables']['observed_sessions'], 0)
         # Preserved auth tokens & settings
         self.assertEqual(token_file.read_text(encoding='utf-8'), 'keep-local-token')

@@ -27,7 +27,7 @@ if BASE_PATH and not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", BASE_P
     raise ValueError("Invalid board base path")
 TOKEN_HASH = Path(os.environ["BOARD_TOKEN_HASH_FILE"]).read_text().strip()
 PERSONAL_LINK = re.compile(r"^/([A-Za-z0-9_-]{16})/?$")
-TASK_WRITE = re.compile(r"^/api/sessions/[0-9a-f-]{36}/(?:followup|questions|approval|read|archive|interrupt|confirmation(?:/resolve)?)$")
+TASK_WRITE = re.compile(r"^/api/sessions/[0-9a-f-]{36}/(?:followup|questions|approval|read|archive|title|interrupt|confirmation(?:/resolve)?)$")
 # A session's own images, and images pasted into a new-session draft before it exists.
 IMAGE_UPLOAD = re.compile(r"^/api/(?:sessions|drafts)/[0-9a-f-]{36}/uploads$")
 # The board's change stream (server-sent events) is relayed as it arrives, never buffered.

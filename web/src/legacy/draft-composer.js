@@ -1,9 +1,12 @@
 // Rendering a draft and its composer.
 
 function renderDraft(){
+  if(typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
   $('detail-title').textContent=draft.name+' · 新会话';
+  $('detail-title').title='';
+  if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
   $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));

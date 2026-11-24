@@ -65,6 +65,24 @@ $('detail-archive-btn')?.addEventListener('click',async event=>{
   if(typeof closeDetailMore==='function')closeDetailMore()
 });
 
+$('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-title')?.addEventListener('dblclick',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-rename-btn')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-title-save')?.addEventListener('click',()=>{if(typeof submitTitleEdit==='function')submitTitleEdit()});
+$('detail-title-cancel')?.addEventListener('click',()=>{if(typeof cancelTitleEdit==='function')cancelTitleEdit(true)});
+$('detail-title-reset')?.addEventListener('click',()=>{if(typeof resetTitleEdit==='function')resetTitleEdit()});
+$('detail-title-input')?.addEventListener('keydown',event=>{
+  if(event.key==='Enter'){
+    if(event.isComposing||event.keyCode===229)return;
+    event.preventDefault();
+    if(typeof submitTitleEdit==='function')submitTitleEdit()
+  }else if(event.key==='Escape'){
+    event.preventDefault();
+    event.stopPropagation();
+    if(typeof cancelTitleEdit==='function')cancelTitleEdit(true)
+  }
+});
+
 ; // An empty statement the original page had after resolveConfirmation; kept so the statement sequence stays identical.
 $('confirm-execute').addEventListener('click',()=>resolveConfirmation('confirm'));
 $('cancel-execute').addEventListener('click',()=>resolveConfirmation('cancel'));

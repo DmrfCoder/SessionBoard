@@ -135,11 +135,11 @@ def _read_claude_file_items(board, cache_key, path):
         file_caches = board._claude_file_caches = {}
     entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'last_entrypoint': None}
+        entry = {'path': path, 'offset': 0, 'items': [], 'last_entrypoint': None, 'can_attach_ask': False}
         file_caches[cache_key] = entry
     try:
         if path.stat().st_size < entry['offset']:
-            entry.update(offset=0, items=[], last_entrypoint=None)
+            entry.update(offset=0, items=[], last_entrypoint=None, can_attach_ask=False)
     except OSError:
         return _copy_claude_items(entry['items'], path)
     prev_offset = entry['offset']
@@ -215,6 +215,8 @@ def _read_claude_file_items(board, cache_key, path):
                         'tool_steps': steps,
                         'tool_only': True,
                     }
+                    if claude_sessions._calls_ask_question(message.get('content')):
+                        tool_item['asks_question'] = True
                     if ep:
                         tool_item['entrypoint'] = ep
                     entry['items'].append(tool_item)
@@ -300,6 +302,7 @@ def read_claude_transcript(board, session_id):
                 'from_board': bool(item.get('board') or item.get('from_board')),
                 'via_cli': bool(item.get('via_cli')),
                 'next_step': item.get('next_step'),
+                'asks_question': bool(item.get('asks_question')),
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]

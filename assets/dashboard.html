@@ -117,10 +117,23 @@
 .task-meta-info.has-error{color:var(--status-err)}
 .archived-tag{order:5;flex:none;border-radius:4px;background:var(--bg-muted);color:var(--text-secondary);padding:1px 5px;font-size:10px;font-weight:650}
 .row-actions{order:6;margin-left:auto;display:none;align-items:center;gap:4px;flex:none}
-.task:hover .row-actions,.task:focus-within .row-actions{display:inline-flex}
-.mark-read,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.4;cursor:pointer}
+.task:hover .row-actions,.task:focus-within .row-actions,.task.selected .row-actions{display:inline-flex}
+.mark-read,.row-rename,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:5px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.4;cursor:pointer}
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
-.row-archive:hover{background:var(--bg-hover);color:var(--text-primary)}
+.row-rename:hover,.row-archive:hover{background:var(--bg-hover);color:var(--text-primary)}
+.task.is-row-editing{cursor:default;background:var(--bg-surface);border-color:var(--border-strong);box-shadow:0 1px 4px rgba(15,23,42,.08);gap:6px;padding:8px 10px}
+.task.is-row-editing:hover{background:var(--bg-surface)}
+.row-title-input{width:100%;height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-surface);color:var(--text-primary);font-size:13px;font-weight:560;outline:none}
+.row-title-input:focus{border-color:var(--accent-ink);box-shadow:0 0 0 2px rgba(24,24,27,.1)}
+.row-title-input:disabled{opacity:.65}
+.row-title-actions{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.row-title-btn{height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;flex:none}
+.row-title-btn:hover:not(:disabled){background:var(--bg-muted);color:var(--text-primary)}
+.row-title-btn.primary{background:var(--accent-ink);color:#fff;border-color:var(--accent-ink)}
+.row-title-btn.primary:hover:not(:disabled){opacity:.9;background:var(--accent-ink);color:#fff}
+.row-title-btn.reset{color:var(--text-tertiary);margin-left:auto}
+.row-title-btn:disabled{opacity:.5;cursor:not-allowed}
+.row-title-error{font-size:11px;color:var(--status-err);font-weight:550;line-height:1.4;word-break:break-word}
 .task-swipe.in-project .proj-tag{display:none}
 .task-swipe.in-project .task{padding:8px 10px}
 
@@ -157,9 +170,28 @@
 .detail-head{height:56px;min-height:56px;padding:0 20px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;gap:10px;flex:none;background:var(--bg-surface)}
 .mobile-back{display:none;align-items:center;justify-content:center;width:32px;height:32px;margin-left:-6px;border:0;border-radius:8px;background:transparent;color:var(--text-primary);font-size:22px;line-height:1;cursor:pointer;flex:none}
 .mobile-back:hover{background:var(--bg-muted)}
-.detail-title-wrap{flex:1;min-width:0;display:flex;align-items:baseline;gap:10px}
+.detail-title-wrap{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
 .detail-title{margin:0;flex:0 1 auto;min-width:0;font-size:15.5px;font-weight:650;line-height:1.3;letter-spacing:-.015em;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.detail-meta{display:inline-flex;align-items:center;gap:7px;flex:0 1 auto;min-width:0;color:var(--text-tertiary);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.icon-rename{width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--text-tertiary);display:inline-grid;place-items:center;flex:none;cursor:pointer;opacity:.48;transition:opacity .12s ease,background .12s ease,color .12s ease}
+.icon-rename svg{width:13.5px;height:13.5px;display:block}
+.detail-title-wrap:hover .icon-rename,.icon-rename:hover,.icon-rename:focus-visible{opacity:1}
+.icon-rename:hover,.icon-rename:focus-visible{background:var(--bg-muted);color:var(--text-primary)}
+@media(hover:none){.icon-rename{opacity:.78}}
+.detail-title-wrap.is-editing .detail-title,.detail-title-wrap.is-editing .icon-rename,.detail-title-wrap.is-editing .detail-meta{display:none!important}
+.detail-title-editor{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+.detail-title-proj{flex:none;color:var(--text-secondary);font-size:13px;font-weight:600;white-space:nowrap;max-width:130px;overflow:hidden;text-overflow:ellipsis}
+.detail-title-input{flex:1;min-width:120px;height:30px;padding:0 9px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-surface);color:var(--text-primary);font-size:13.5px;font-weight:560;outline:none}
+.detail-title-input:focus{border-color:var(--accent-ink);box-shadow:0 0 0 2px rgba(24,24,27,.1)}
+.detail-title-input:disabled{opacity:.65}
+.detail-title-btn{height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex:none}
+.detail-title-btn:hover:not(:disabled){background:var(--bg-muted);color:var(--text-primary)}
+.detail-title-btn.primary{background:var(--accent-ink);color:#fff;border-color:var(--accent-ink)}
+.detail-title-btn.primary:hover:not(:disabled){opacity:.9;background:var(--accent-ink);color:#fff}
+.detail-title-btn.reset{color:var(--text-tertiary)}
+.detail-title-btn:disabled{opacity:.5;cursor:not-allowed}
+.detail-title-error{font-size:11.5px;color:var(--status-err);font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.detail-head.is-editing-title .detail-title-wrap{gap:6px}
+.detail-meta{display:inline-flex;align-items:center;gap:7px;flex:0 1 auto;min-width:0;margin-left:4px;color:var(--text-tertiary);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 .detail-meta>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 #detail-id{display:inline-flex;align-items:center;gap:5px;flex:none;color:var(--text-secondary);font-weight:520}
 .status{font-weight:600;color:var(--text-tertiary);flex:none}
@@ -534,21 +566,33 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .task-swipe-tray{position:absolute;top:0;right:0;bottom:0;display:flex;align-items:stretch;z-index:0}
   .swipe-act{border:0;min-width:68px;padding:0 14px;color:#fff;font-size:12.5px;font-weight:650;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
   .swipe-act.swipe-read{background:var(--status-run)}
+  .swipe-act.swipe-rename{background:#0D9488}
   .swipe-act.swipe-archive{background:#4B5563}
   .task{padding:11px 4px;border:0;border-radius:0;background:var(--bg-surface)}
   .task:hover,.task.selected{background:var(--bg-surface);border-color:transparent;box-shadow:none}
+  .task.is-row-editing{padding:10px 6px;background:var(--bg-surface);border-radius:0;border:0;box-shadow:none}
+  .row-title-input{font-size:16px;height:34px;padding:0 10px}
+  .row-title-btn{height:30px;padding:0 11px;font-size:12.5px}
   .task-swipe.swiping .task{transition:none}
   .task-swipe.swiped[data-tray-count="1"] .task{transform:translateX(-68px)}
   .task-swipe.swiped[data-tray-count="2"] .task{transform:translateX(-136px)}
+  .task-swipe.swiped[data-tray-count="3"] .task{transform:translateX(-204px)}
   .task-title{font-size:14.5px}
   .row-actions,.mark-read,.row-archive{display:none!important}
   .row-pin{display:none!important}
+  .row-rename{display:none!important}
 
   .detail-head{height:50px;min-height:50px;padding:0 12px;gap:6px}
   .mobile-back{display:inline-flex}
-  .detail-title-wrap{gap:0}
+  .detail-title-wrap{gap:4px}
   .detail-title{font-size:15px}
   .detail-meta{display:none}
+  .detail-head.is-editing-title,.keyboard-open .detail-head.is-editing-title{height:auto;min-height:50px;padding:7px 12px;align-items:flex-start}
+  .detail-head.is-editing-title .detail-actions{display:none!important}
+  .detail-title-editor{flex-wrap:wrap;gap:6px}
+  .detail-title-input{font-size:16px;height:34px;min-width:0;flex:1 1 160px}
+  .detail-title-btn{height:30px;padding:0 10px;font-size:12.5px}
+  .detail-title-error{flex-basis:100%;max-width:none;white-space:normal}
   .pill-toggle{height:28px;padding:0 9px;font-size:11.5px}
 
   .conversation{min-width:0;padding:14px 12px 18px;overscroll-behavior:contain}
@@ -588,7 +632,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 
   .file-preview-modal{padding:0}.file-preview-sheet{width:100%;height:100%;max-height:100%;border-radius:0}.file-preview-body{padding:14px}.file-preview-head{padding:10px;gap:6px}.preview-gallery{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
 }
-@media(max-width:760px){.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
+@media(max-width:760px){.detail-title-input,.row-title-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.settings-toggle .chevron,.chip,.settings-toggle,.task{transition:none}}
 /* M4-6 UI polish: sidebar search, status filters, pinned group, unified tool steps, code copy/fold, in-chat search. */
 .sidebar-search{position:relative;display:flex;align-items:center;padding:2px 14px 8px}
@@ -1069,7 +1113,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
 </head>
 <body><main class="shell" id="shell">
   <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quota-bar-wrap"><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
-  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -3709,6 +3753,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       close: "关闭",
       cancel: "取消",
       confirm: "确认",
+      save: "保存",
       copy: "复制",
       copied: "已复制",
       copyFailed: "复制失败",
@@ -3742,6 +3787,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       pinFailed: "置顶失败：{error}",
       unpinFailed: "取消置顶失败：{error}",
       pinGatewayDenied: "看板网关未放行置顶，请更新网关",
+      rename: "改名",
+      renameTitle: "重命名此会话",
       archive: "归档",
       unarchive: "取消归档",
       restore: "恢复",
@@ -3797,7 +3844,14 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       searchToggle: "查找",
       searchToggleTitle: "在当前对话中查找（⌘F）",
       copyCmd: "复制终端命令",
-      copiedCmd: "已复制命令"
+      copiedCmd: "已复制命令",
+      rename: "重命名会话",
+      renameTitle: "重命名会话",
+      renameDblClickTitle: "双击重命名会话",
+      renamePlaceholder: "输入会话名称（留空恢复默认）",
+      renameReset: "恢复默认",
+      renaming: "保存中…",
+      renameFailed: "重命名失败：{error}"
     },
     conversation: {
       selectTask: "请选择左侧任务",
@@ -9569,8 +9623,47 @@ function hookQueuedProvider(provider){return provider==='claude'||provider==='an
 function hostVerifyName(provider){return provider==='antigravity'?'Antigravity':'Claude App'}
 // One row of the task list: status, icon and times.
 
+function initialCustomTitleDraft(task){
+  return typeof task?.custom_title==='string'&&task.custom_title.trim()
+    ?task.custom_title.trim()
+    :cleanTaskTitle(task)
+}
+
+async function persistSessionCustomTitle(id,nextTitle){
+  const normalized=String(nextTitle??'').replace(/\s+/g,' ').trim().slice(0,120);
+  let response=await fetch('/api/sessions/'+id+'/title',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:normalized})});
+  if(response.status===403){
+    response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({custom_title:normalized,mark_read:false})});
+  }
+  let data={};
+  try{
+    data=typeof readJson==='function'?await readJson(response):JSON.parse(await response.text())
+  }catch(e){
+    if(!response.ok)throw e
+  }
+  if(!response.ok){
+    throw Error(data?.error||(typeof responseProblem==='function'?responseProblem(response.status):'HTTP '+response.status))
+  }
+  const target=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  if(target){
+    if(Object.prototype.hasOwnProperty.call(data,'custom_title')){
+      target.custom_title=data.custom_title||null;
+      if(typeof data.auto_title==='string')target.auto_title=data.auto_title;
+      if(typeof data.title==='string')target.title=data.title
+    }else{
+      const autoTitle=typeof target.auto_title==='string'?target.auto_title:(target.title||'');
+      target.auto_title=autoTitle;
+      target.custom_title=normalized||null;
+      target.title=normalized||autoTitle
+    }
+  }
+  return {normalized,data,target}
+}
+
 function cleanTaskTitle(task){
-  let title=String(task?.title||uiText('sidebar.untitledTask','未命名任务')).trim();
+  const custom=typeof task?.custom_title==='string'?task.custom_title.trim():'';
+  if(custom)return custom;
+  let title=String(task?.auto_title||task?.title||uiText('sidebar.untitledTask','未命名任务')).trim();
   const proj=String(task?.project_name||'').trim();
   if(proj&&title.length>proj.length+1){
     const lt=title.toLowerCase(),lp=proj.toLowerCase();
@@ -9707,6 +9800,7 @@ function promptTime(task){
 
 const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects';
 let listMode='recent',collapsedProjects=new Set(),activeSwipeWrap=null;
+let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditSaving=false,rowTitleEditError='',rowTitleEditRequestId=0;
 
 try{
   listMode=['recent','project'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
@@ -9715,7 +9809,192 @@ try{
 
 const PIN_ICON_SVG='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 6.7 8.8 9.3 9.4 11.3 8.3 12.4 5.9 10 3 12.9 2.1 12 5 9.1 2.6 6.7 3.7 5.6 5.7 6.2 8.3 3.6 7.6 2.4z" fill="currentColor"/></svg>';
 
+function findRowTitleInput(){
+  return list?.querySelector?.('.row-title-input')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-input'):null)
+}
+
+function isRowTitleEditMounted(){
+  if(!rowTitleEditSessionId)return false;
+  if(!tasks.some(t=>t.session_id===rowTitleEditSessionId))return false;
+  const input=findRowTitleInput();
+  return !!(input&&(!input.dataset?.sessionId||input.dataset.sessionId===rowTitleEditSessionId))
+}
+
+function syncRowTitleEditorUI(){
+  const input=findRowTitleInput();
+  const row=input?.parentNode||list?.querySelector?.('.is-row-editing');
+  if(!row)return;
+  if(input)input.disabled=rowTitleEditSaving;
+  const saveBtn=row.querySelector?.('.row-title-save')||list?.querySelector?.('#row-title-save')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-save'):null);
+  const cancelBtn=row.querySelector?.('.row-title-cancel')||list?.querySelector?.('#row-title-cancel')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-cancel'):null);
+  const resetBtn=row.querySelector?.('.row-title-reset')||list?.querySelector?.('#row-title-reset')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-reset'):null);
+  const errEl=row.querySelector?.('.row-title-error');
+  if(saveBtn){
+    saveBtn.disabled=rowTitleEditSaving;
+    saveBtn.textContent=rowTitleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存')
+  }
+  if(cancelBtn)cancelBtn.disabled=rowTitleEditSaving;
+  if(resetBtn)resetBtn.disabled=rowTitleEditSaving;
+  if(errEl){
+    errEl.textContent=rowTitleEditError;
+    errEl.hidden=!rowTitleEditError
+  }
+}
+
+function startRowTitleEdit(id){
+  const task=tasks.find(x=>x.session_id===id);
+  if(!task)return;
+  if(typeof cancelTitleEdit==='function')cancelTitleEdit(true);
+  closeSwipeRow();
+  rowTitleEditRequestId++;
+  rowTitleEditSessionId=task.session_id;
+  rowTitleEditDraft=typeof initialCustomTitleDraft==='function'?initialCustomTitleDraft(task):cleanTaskTitle(task);
+  rowTitleEditSaving=false;
+  rowTitleEditError='';
+  listSignature='';
+  renderList(false,true);
+  const input=findRowTitleInput();
+  if(input){
+    input.focus?.();
+    input.select?.()
+  }
+}
+
+function cancelRowTitleEdit(rerender=true){
+  const hadEdit=!!rowTitleEditSessionId||rowTitleEditSaving||!!rowTitleEditError;
+  rowTitleEditRequestId++;
+  rowTitleEditSessionId=null;
+  rowTitleEditDraft='';
+  rowTitleEditSaving=false;
+  rowTitleEditError='';
+  if(!hadEdit||!rerender)return;
+  listSignature='';
+  renderList()
+}
+
+async function saveRowCustomTitle(sessionId,nextTitle){
+  const id=sessionId;
+  if(!id||rowTitleEditSaving)return false;
+  const reqId=++rowTitleEditRequestId;
+  rowTitleEditSaving=true;
+  rowTitleEditError='';
+  syncRowTitleEditorUI();
+  try{
+    await persistSessionCustomTitle(id,nextTitle);
+    if(reqId===rowTitleEditRequestId){
+      rowTitleEditSaving=false;
+      rowTitleEditSessionId=null;
+      rowTitleEditDraft='';
+      rowTitleEditError=''
+    }
+    listSignature='';
+    renderList();
+    if(typeof showTask==='function'&&selected===id)showTask();
+    return true
+  }catch(e){
+    if(reqId===rowTitleEditRequestId){
+      rowTitleEditSaving=false;
+      rowTitleEditError=uiText('detail.renameFailed','重命名失败：{error}',{error:e?.message||'请稍后重试'});
+      syncRowTitleEditorUI()
+    }
+    return false
+  }
+}
+
+function submitRowTitleEdit(){
+  if(!rowTitleEditSessionId||rowTitleEditSaving)return;
+  const input=findRowTitleInput();
+  const nextTitle=input?input.value:rowTitleEditDraft;
+  rowTitleEditDraft=nextTitle;
+  saveRowCustomTitle(rowTitleEditSessionId,nextTitle)
+}
+
+function resetRowTitleEdit(){
+  if(!rowTitleEditSessionId||rowTitleEditSaving)return;
+  saveRowCustomTitle(rowTitleEditSessionId,'')
+}
+
+function rowTitleEditorNode(task){
+  const row=document.createElement('div');
+  row.className='task is-row-editing'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'')+(task.pinned?' pinned':'');
+  row.dataset.sessionId=task.session_id;
+  row.setAttribute?.('role','group');
+  row.setAttribute?.('aria-label',uiText('sidebar.renameTitle','重命名此会话'));
+  const input=document.createElement('input');
+  input.type='text';
+  input.className='row-title-input';
+  input.id='row-title-input';
+  input.maxLength=120;
+  input.setAttribute?.('maxlength','120');
+  input.dataset.sessionId=task.session_id;
+  input.placeholder=uiText('detail.renamePlaceholder','输入会话名称（留空恢复默认）');
+  input.setAttribute?.('aria-label',uiText('detail.renameTitle','重命名会话'));
+  input.value=rowTitleEditDraft;
+  input.disabled=rowTitleEditSaving;
+  input.addEventListener('input',()=>{rowTitleEditDraft=input.value});
+  input.addEventListener('keydown',event=>{
+    if(event.key==='Enter'){
+      if(event.isComposing||event.keyCode===229)return;
+      event.preventDefault();
+      event.stopPropagation();
+      submitRowTitleEdit()
+    }else if(event.key==='Escape'){
+      event.preventDefault();
+      event.stopPropagation();
+      cancelRowTitleEdit(true)
+    }
+  });
+  const actions=document.createElement('div');
+  actions.className='row-title-actions';
+  const saveBtn=document.createElement('button');
+  saveBtn.type='button';
+  saveBtn.id='row-title-save';
+  saveBtn.className='row-title-btn primary row-title-save';
+  saveBtn.textContent=rowTitleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存');
+  saveBtn.disabled=rowTitleEditSaving;
+  saveBtn.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    submitRowTitleEdit()
+  });
+  const cancelBtn=document.createElement('button');
+  cancelBtn.type='button';
+  cancelBtn.id='row-title-cancel';
+  cancelBtn.className='row-title-btn row-title-cancel';
+  cancelBtn.textContent=uiText('common.cancel','取消');
+  cancelBtn.disabled=rowTitleEditSaving;
+  cancelBtn.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    cancelRowTitleEdit(true)
+  });
+  actions.append(saveBtn,cancelBtn);
+  if(typeof task.custom_title==='string'?task.custom_title.trim():Boolean(task.custom_title)){
+    const resetBtn=document.createElement('button');
+    resetBtn.type='button';
+    resetBtn.id='row-title-reset';
+    resetBtn.className='row-title-btn reset row-title-reset';
+    resetBtn.textContent=uiText('detail.renameReset','恢复默认');
+    resetBtn.disabled=rowTitleEditSaving;
+    resetBtn.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      resetRowTitleEdit()
+    });
+    actions.append(resetBtn)
+  }
+  const errEl=document.createElement('span');
+  errEl.id='row-title-error';
+  errEl.className='row-title-error';
+  errEl.setAttribute?.('role','alert');
+  errEl.textContent=rowTitleEditError;
+  errEl.hidden=!rowTitleEditError;
+  row.append(input,actions,errEl);
+  return row
+}
+
 function setListMode(mode){
+  cancelRowTitleEdit(false);
   listMode=mode;
   try{localStorage.setItem(listModeKey,mode)}catch(e){}
   listSignature='';
@@ -9723,6 +10002,7 @@ function setListMode(mode){
 }
 
 function toggleProject(name){
+  cancelRowTitleEdit(false);
   collapsedProjects.has(name)?collapsedProjects.delete(name):collapsedProjects.add(name);
   try{
     localStorage.setItem(collapsedProjectsKey,JSON.stringify([...collapsedProjects]))
@@ -9833,13 +10113,14 @@ function isTaskPending(task){
 function matchesTaskSearch(task,query){
   const q=String(query||'').trim().toLowerCase();
   if(!q)return true;
-  const hay=[task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
+  const hay=[task?.custom_title,task?.auto_title,task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
   return q.split(/\s+/).every(term=>hay.includes(term))
 }
 
 function setTaskSearch(query){
   const next=String(query||'');
   if(next===taskSearchQuery)return;
+  cancelRowTitleEdit(false);
   taskSearchQuery=next;
   const clearBtn=typeof $==='function'?$('task-search-clear'):null;
   if(clearBtn)clearBtn.hidden=!taskSearchQuery.trim();
@@ -9848,6 +10129,7 @@ function setTaskSearch(query){
 }
 
 function setStatusFilter(next){
+  cancelRowTitleEdit(false);
   const valid=['all','running','pending','unread','archived'];
   const chosen=valid.includes(next)?next:'all';
   statusFilter=chosen;
@@ -9857,10 +10139,22 @@ function setStatusFilter(next){
   renderList()
 }
 
+function setHostFilter(next){
+  cancelRowTitleEdit(false);
+  hostFilter=next||'all';
+  listSignature='';
+  renderList()
+}
+
 function listRow(task){
   const wrap=document.createElement('div');
   wrap.className='task-swipe';
   wrap.dataset.sessionId=task.session_id;
+  if(rowTitleEditSessionId&&rowTitleEditSessionId===task.session_id){
+    wrap.dataset.trayCount='0';
+    wrap.append(rowTitleEditorNode(task));
+    return wrap
+  }
   const tray=document.createElement('div');
   tray.className='task-swipe-tray';
   tray.setAttribute?.('aria-hidden','true');
@@ -9880,6 +10174,18 @@ function listRow(task){
     tray.append(sRead);
     trayCount++
   }
+  const sRename=document.createElement('button');
+  sRename.type='button';
+  sRename.className='swipe-act swipe-rename';
+  sRename.textContent=uiText('sidebar.rename','改名');
+  sRename.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    closeSwipeRow(wrap);
+    startRowTitleEdit(task.session_id)
+  });
+  tray.append(sRename);
+  trayCount++;
   const sArch=document.createElement('button');
   sArch.type='button';
   sArch.className='swipe-act swipe-archive';
@@ -9946,6 +10252,17 @@ function listRow(task){
       });
       actions.append(pin)
     }
+    const rename=document.createElement('button');
+    rename.type='button';
+    rename.className='row-rename';
+    rename.textContent=uiText('sidebar.rename','改名');
+    rename.title=uiText('sidebar.renameTitle','重命名此会话');
+    rename.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      startRowTitleEdit(task.session_id)
+    });
+    actions.append(rename);
     const archive=document.createElement('button');
     archive.type='button';
     archive.className='row-archive'+(task.board_archived?' row-restore':'');
@@ -10023,7 +10340,7 @@ function listRows(){
   const created=task=>task.created_at||activityTime(task),byName=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
   const ordered=[...groups.entries()].map(([name,items])=>[name,items.sort((a,b)=>created(b)-created(a)||a.session_id.localeCompare(b.session_id))]).sort((a,b)=>byName.compare(a[0],b[0]));
   for(const [name,items] of ordered){
-    const collapsed=collapsedProjects.has(name)&&!items.some(task=>task.session_id===selected)&&!taskSearchQuery.trim();
+    const collapsed=collapsedProjects.has(name)&&!items.some(task=>task.session_id===selected||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
     const group=document.createElement('section');
     group.className='project-group'+(collapsed?' collapsed':'');
     const head=document.createElement('button');
@@ -10225,9 +10542,7 @@ function listTools(){
       cnt.textContent=String(count);
       b.append(document.createTextNode(label+' '),cnt);
       b.addEventListener('click',()=>{
-        hostFilter=hostFilter===key&&key!=='all'?'all':key;
-        listSignature='';
-        renderList()
+        setHostFilter(hostFilter===key&&key!=='all'?'all':key)
       });
       bar.append(b)
     }
@@ -10331,6 +10646,7 @@ function listTools(){
 }
 
 function setAllProjects(collapse){
+  cancelRowTitleEdit(false);
   collapsedProjects=collapse?new Set(tasks.map(task=>task.project_name||uiText('sidebar.localTask','本地任务'))):new Set();
   try{
     localStorage.setItem(collapsedProjectsKey,JSON.stringify([...collapsedProjects]))
@@ -10378,9 +10694,17 @@ function emptyListNode(){
   return box
 }
 
-function renderList(restoring=false){
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
-  if(signature===listSignature)return;
+function renderList(restoring=false,force=false){
+  if(rowTitleEditSessionId&&!tasks.some(t=>t.session_id===rowTitleEditSessionId)){
+    rowTitleEditRequestId++;
+    rowTitleEditSessionId=null;
+    rowTitleEditDraft='';
+    rowTitleEditSaving=false;
+    rowTitleEditError=''
+  }
+  if(!force&&isRowTitleEditMounted())return;
+  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  if(!force&&signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
   listSignature=signature;
@@ -10403,21 +10727,152 @@ list.addEventListener('scroll',()=>{
   listScrollFrame=0;
   savedListScrollTop=list.scrollTop
 },{passive:true});
-// Showing the selected task: header, actions and composer.
+// Showing the selected task: header, actions, inline rename and composer.
+
+let titleEditSessionId=null,titleEditSaving=false,titleEditError='',titleEditRequestId=0;
+
+function syncTitleEditorUI(task){
+  const isDraft=typeof draft!=='undefined'&&!!draft;
+  const editing=!!(task&&!isDraft&&titleEditSessionId&&titleEditSessionId===task.session_id);
+  const head=$('detail-head');
+  const wrap=$('detail-title-wrap');
+  const titleEl=$('detail-title');
+  const renameBtn=$('rename-task-inline');
+  const editor=$('detail-title-editor');
+  const projEl=$('detail-title-proj');
+  const input=$('detail-title-input');
+  const saveBtn=$('detail-title-save');
+  const cancelBtn=$('detail-title-cancel');
+  const resetBtn=$('detail-title-reset');
+  const errEl=$('detail-title-error');
+  const moreRenameBtn=$('detail-rename-btn');
+  if(wrap)wrap.classList?.toggle?.('is-editing',editing);
+  if(head)head.classList?.toggle?.('is-editing-title',editing);
+  if(titleEl)titleEl.hidden=editing;
+  if(renameBtn)renameBtn.hidden=!task||isDraft||editing;
+  if(editor)editor.hidden=!editing;
+  if(moreRenameBtn)moreRenameBtn.disabled=!task||isDraft;
+  if(editing){
+    if(projEl){
+      const proj=String(task.project_name||'').trim();
+      projEl.textContent=proj?proj+' ·':'';
+      projEl.hidden=!proj
+    }
+    if(input)input.disabled=titleEditSaving;
+    if(saveBtn){
+      saveBtn.disabled=titleEditSaving;
+      saveBtn.textContent=titleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存')
+    }
+    if(cancelBtn)cancelBtn.disabled=titleEditSaving;
+    if(resetBtn){
+      resetBtn.hidden=!task.custom_title;
+      resetBtn.disabled=titleEditSaving
+    }
+    if(errEl){
+      errEl.textContent=titleEditError;
+      errEl.hidden=!titleEditError
+    }
+  }else if(errEl){
+    errEl.textContent='';
+    errEl.hidden=true
+  }
+}
+
+function startTitleEdit(){
+  if((typeof draft!=='undefined'&&draft)||!selected)return;
+  const task=tasks.find(x=>x.session_id===selected);
+  if(!task)return;
+  if(typeof closeDetailMore==='function')closeDetailMore();
+  if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
+  titleEditRequestId++;
+  titleEditSessionId=task.session_id;
+  titleEditSaving=false;
+  titleEditError='';
+  const input=$('detail-title-input');
+  if(input){
+    const initial=typeof initialCustomTitleDraft==='function'
+      ?initialCustomTitleDraft(task)
+      :(typeof task.custom_title==='string'&&task.custom_title.trim()
+        ?task.custom_title.trim()
+        :(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim()));
+    input.value=initial
+  }
+  syncTitleEditorUI(task);
+  if(input){
+    input.focus?.();
+    input.select?.()
+  }
+}
+
+function cancelTitleEdit(rerender=true){
+  const hadEdit=!!titleEditSessionId||titleEditSaving||!!titleEditError;
+  titleEditRequestId++;
+  titleEditSessionId=null;
+  titleEditSaving=false;
+  titleEditError='';
+  if(!hadEdit&&!rerender)return;
+  const task=selected?tasks.find(x=>x.session_id===selected):null;
+  syncTitleEditorUI(task)
+}
+
+async function saveCustomTitle(sessionId,nextTitle){
+  const id=sessionId;
+  if(!id||titleEditSaving)return false;
+  const reqId=++titleEditRequestId;
+  titleEditSaving=true;
+  titleEditError='';
+  const currentTask=tasks.find(x=>x.session_id===selected);
+  syncTitleEditorUI(currentTask);
+  try{
+    await persistSessionCustomTitle(id,nextTitle);
+    if(reqId===titleEditRequestId){
+      titleEditSaving=false;
+      titleEditSessionId=null;
+      titleEditError=''
+    }
+    if(typeof listSignature!=='undefined')listSignature='';
+    if(typeof renderList==='function')renderList();
+    if(selected===id||reqId===titleEditRequestId)showTask();
+    return true
+  }catch(e){
+    if(reqId===titleEditRequestId){
+      titleEditSaving=false;
+      titleEditError=uiText('detail.renameFailed','重命名失败：{error}',{error:e?.message||'请稍后重试'});
+      syncTitleEditorUI(tasks.find(x=>x.session_id===selected))
+    }
+    return false
+  }
+}
+
+function submitTitleEdit(){
+  if(!titleEditSessionId||titleEditSessionId!==selected)return;
+  const input=$('detail-title-input');
+  saveCustomTitle(titleEditSessionId,input?input.value:'')
+}
+
+function resetTitleEdit(){
+  if(!titleEditSessionId||titleEditSessionId!==selected)return;
+  saveCustomTitle(titleEditSessionId,'')
+}
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
   if(!selected){
+    cancelTitleEdit(false);
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
     return
   }
+  if(titleEditSessionId&&titleEditSessionId!==selected)cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
-  $('detail-title').textContent=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
+  const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
+  $('detail-title').textContent=fullTitle;
+  $('detail-title').title=task?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
+  syncTitleEditorUI(task);
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   $('detail-status').textContent=pendingCount>0?uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingCount}):taskStatusLabel(task,true);
@@ -10785,7 +11240,7 @@ async function forceStopCurrent(){
 }
 // Message bubbles, unified tool-step lists, collapsible long outputs, and copy/quote buttons.
 
-const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,MESSAGE_FOLD_LINES=48,TOOL_STEPS_PREVIEW=4;
+const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
 
@@ -11110,11 +11565,6 @@ function messageNode(item,msgKey=''){
     const content=document.createElement('div');
     renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
-    const hasCollapsedCode=typeof content.querySelector==='function'&&!!content.querySelector('.code-block-wrap.is-collapsed');
-    if(!hasCollapsedCode&&item.text){
-      const foldBtn=attachLongOutputFold(content,item.text,foldPrefix+':out',MESSAGE_FOLD_LINES,4000);
-      if(foldBtn)body.append(foldBtn)
-    }
   }
   if(item.images?.length){
     const attachments=document.createElement('div');
@@ -12721,6 +13171,24 @@ $('detail-archive-btn')?.addEventListener('click',async event=>{
   if(typeof closeDetailMore==='function')closeDetailMore()
 });
 
+$('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-title')?.addEventListener('dblclick',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-rename-btn')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-title-save')?.addEventListener('click',()=>{if(typeof submitTitleEdit==='function')submitTitleEdit()});
+$('detail-title-cancel')?.addEventListener('click',()=>{if(typeof cancelTitleEdit==='function')cancelTitleEdit(true)});
+$('detail-title-reset')?.addEventListener('click',()=>{if(typeof resetTitleEdit==='function')resetTitleEdit()});
+$('detail-title-input')?.addEventListener('keydown',event=>{
+  if(event.key==='Enter'){
+    if(event.isComposing||event.keyCode===229)return;
+    event.preventDefault();
+    if(typeof submitTitleEdit==='function')submitTitleEdit()
+  }else if(event.key==='Escape'){
+    event.preventDefault();
+    event.stopPropagation();
+    if(typeof cancelTitleEdit==='function')cancelTitleEdit(true)
+  }
+});
+
 ; // An empty statement the original page had after resolveConfirmation; kept so the statement sequence stays identical.
 $('confirm-execute').addEventListener('click',()=>resolveConfirmation('confirm'));
 $('cancel-execute').addEventListener('click',()=>resolveConfirmation('cancel'));
@@ -13029,9 +13497,12 @@ async function sendDraft(){
 // Rendering a draft and its composer.
 
 function renderDraft(){
+  if(typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
   $('detail-title').textContent=draft.name+' · 新会话';
+  $('detail-title').title='';
+  if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
   $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
@@ -13513,6 +13984,8 @@ document.addEventListener('keydown',event=>{
   if(!$('lightbox').hidden){event.preventDefault();closeLightbox()}
   else if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen){event.preventDefault();closeFilePreview()}
   else if(detailMoreOpen){event.preventDefault();closeDetailMore()}
+  else if(typeof titleEditSessionId!=='undefined'&&titleEditSessionId&&typeof cancelTitleEdit==='function'){event.preventDefault();cancelTitleEdit(true)}
+  else if(typeof rowTitleEditSessionId!=='undefined'&&rowTitleEditSessionId&&typeof cancelRowTitleEdit==='function'){event.preventDefault();cancelRowTitleEdit(true)}
   else if($('question-panel')&&!$('question-panel').hidden&&typeof dismissQuestionPanel==='function'){event.preventDefault();dismissQuestionPanel()}
 });
 // Event wiring of the in-web file preview modal.
@@ -13552,6 +14025,7 @@ function select(id,markAsRead=false){
   if(draft)endDraft();
   if(selected!==id&&typeof closeFilePreview==='function')closeFilePreview(true);
   if(typeof closeDetailMore==='function')closeDetailMore();
+  if((selected!==id||!id)&&typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
@@ -13637,6 +14111,7 @@ function navigateToTask(id,markAsRead=true){
   clearTimeout(backFallbackTimer);
   const url=boardPath('/?task='+encodeURIComponent(id));
   if(selected===id&&!draft){
+    if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
     if(markAsRead){
@@ -13645,6 +14120,7 @@ function navigateToTask(id,markAsRead=true){
     }
     return
   }
+  if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,taskId:id},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,taskId:id},'',url);
   select(id,markAsRead)
@@ -13653,6 +14129,7 @@ function navigateToTask(id,markAsRead=true){
 function navigateToDraft(preset){
   backPending=false;
   clearTimeout(backFallbackTimer);
+  if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const url=boardPath('/'),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,draft:true},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,draft:true},'',url);
   startDraft(preset)

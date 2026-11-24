@@ -25,6 +25,11 @@ LOCAL_ID_RE = re.compile(r'^local_[A-Za-z0-9-]{1,64}$')
 IMAGE_TYPES = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
 BOARD_MARKER = '【看板追问】'
 STOP_FEEDBACK = 'Stop hook feedback:\n'
+PROMISED_QUESTION_CARD_RE = re.compile(
+    r'(?:请|先|待你)[^。\n]{0,36}(?:问题卡片|提问卡片|下方卡片|选项卡片)'
+    r'|在(?:下方)?(?:问题卡片|提问卡片|下方卡片|选项卡片)[^。\n]{0,24}(?:确认|选择|作答|勾选|拍板)'
+    r'|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$'
+)
 HIDDEN_USER_PREFIXES = ('<task-notification>', '<local-command', '<command-name>', '<command-message>',
                         '<system-reminder>', '<session-board-app-sync>', '[Request interrupted by user', '[Image: source:')
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
@@ -153,6 +158,64 @@ def next_step(value):
     return {'recap': recap, 'ask': ask, 'actions': actions}
 
 
+def promised_uncalled_question_card(text):
+    """Return True when the tail of an assistant reply directs the user to confirm/choose in a question card."""
+    if not isinstance(text, str):
+        return False
+    tail = text.strip()[-360:]
+    if not tail:
+        return False
+    return bool(PROMISED_QUESTION_CARD_RE.search(tail))
+
+
+def _calls_ask_question(parts):
+    if not isinstance(parts, list):
+        return False
+    return any(
+        isinstance(p, dict) and p.get('type') == 'tool_use' and p.get('name') == 'AskUserQuestion'
+        for p in parts
+    )
+
+
+def _parse_ask_question_result(record):
+    tur = record.get('toolUseResult')
+    if not isinstance(tur, dict):
+        return None
+    answers = tur.get('answers')
+    if not isinstance(answers, dict) or not answers:
+        return None
+    ordered_questions = []
+    seen = set()
+    raw_questions = tur.get('questions')
+    if isinstance(raw_questions, list):
+        for q in raw_questions:
+            if not isinstance(q, dict):
+                continue
+            qtext = q.get('question')
+            if isinstance(qtext, str) and qtext in answers and qtext not in seen:
+                seen.add(qtext)
+                ordered_questions.append(qtext)
+    for qtext in answers:
+        if isinstance(qtext, str) and qtext not in seen:
+            seen.add(qtext)
+            ordered_questions.append(qtext)
+    chunks = []
+    for qtext in ordered_questions:
+        ans = answers.get(qtext)
+        if ans is None:
+            continue
+        ans_text = (
+            ', '.join(str(x).strip() for x in ans if str(x).strip())
+            if isinstance(ans, list)
+            else str(ans).strip()
+        )
+        if not ans_text:
+            continue
+        clean_q = qtext.strip().rstrip('：:')
+        chunks.append(f'{clean_q}\n回答：{ans_text}' if clean_q else f'回答：{ans_text}')
+    return '\n\n'.join(chunks) if chunks else None
+
+
 def parse_line(record):
     """Map one transcript line to a board message dict, or None.
 
@@ -174,14 +237,24 @@ def parse_line(record):
                  and isinstance(p.get('text'), str) and p['text'].strip()]
         step = next((next_step(p.get('input')) for p in parts if isinstance(p, dict)
                      and p.get('type') == 'tool_use' and p.get('name') == WRAP_UP_TOOL), None)
+        asks_question = _calls_ask_question(parts)
         if not texts and not step:
             return None
         item = {'role': 'assistant', 'text': '\n\n'.join(texts), 'timestamp': timestamp, 'images': [],
                 'board': False, 'message_id': message.get('id'), 'next_step': step}
+        if asks_question:
+            item['asks_question'] = True
         if entrypoint:
             item['entrypoint'] = entrypoint
         return item
     # user lines
+    answer_text = _parse_ask_question_result(record)
+    if answer_text:
+        item = {'role': 'user', 'text': answer_text, 'timestamp': timestamp, 'images': [],
+                'board': False, 'message_id': None}
+        if entrypoint:
+            item['entrypoint'] = entrypoint
+        return item
     if isinstance(content, str):
         parts = [{'type': 'text', 'text': content}]
     elif isinstance(content, list):
@@ -271,15 +344,20 @@ def read_messages(path, offset=0, last_entrypoint=None, state=None):
     """
     messages = []
     current_entrypoint = last_entrypoint
-    if isinstance(state, dict) and current_entrypoint is None:
-        current_entrypoint = state.get('last_entrypoint')
+    can_attach_ask = False
+    if isinstance(state, dict):
+        if current_entrypoint is None:
+            current_entrypoint = state.get('last_entrypoint')
+        can_attach_ask = bool(state.get('can_attach_ask'))
     try:
         size = path.stat().st_size
         if size < offset:
             offset = 0
             current_entrypoint = None
+            can_attach_ask = False
             if isinstance(state, dict):
                 state['last_entrypoint'] = None
+                state['can_attach_ask'] = False
         if size == offset:
             return messages, offset
         with path.open('rb') as stream:
@@ -308,8 +386,30 @@ def read_messages(path, offset=0, last_entrypoint=None, state=None):
                 item['entrypoint'] = current_entrypoint
             item['line'] = (start, len(raw))
             messages.append(item)
+            if item['role'] == 'assistant' and item.get('text'):
+                can_attach_ask = True
+            else:
+                can_attach_ask = False
+        elif isinstance(record, dict) and not record.get('isSidechain'):
+            kind = record.get('type')
+            if kind == 'user':
+                can_attach_ask = False
+            elif kind == 'assistant':
+                parts = (record.get('message') or {}).get('content')
+                if _calls_ask_question(parts) and can_attach_ask:
+                    target = None
+                    if messages and messages[-1].get('role') == 'assistant' and messages[-1].get('text'):
+                        target = messages[-1]
+                    elif (not messages and isinstance(state, dict) and isinstance(state.get('items'), list)
+                          and state['items'] and state['items'][-1].get('role') == 'assistant'
+                          and state['items'][-1].get('text')):
+                        target = state['items'][-1]
+                    if target is not None:
+                        target['asks_question'] = True
+                    can_attach_ask = False
     if isinstance(state, dict):
         state['last_entrypoint'] = current_entrypoint
+        state['can_attach_ask'] = can_attach_ask
     return messages, offset + last_newline + 1
 
 
@@ -317,7 +417,7 @@ def with_phases(messages, open_turn=False):
     """Last assistant text before the next user message is the final answer.
 
     While the host still runs the latest turn (`open_turn`), its newest text is
-    only progress: that turn has no final answer yet.
+    only progress unless it calls `AskUserQuestion` or promises a question card.
 
     A next-step box belongs under its turn's final answer, like in the app. It
     is still answerable only while no person prompt has followed it.
@@ -346,10 +446,12 @@ def with_phases(messages, open_turn=False):
                 synthetic['via_cli'] = step_meta['via_cli']
             result.append(synthetic)
         step, step_meta = None, {}
-    for index, item in enumerate(messages):
-        item = dict(item)
+    for index, original in enumerate(messages):
+        item = dict(original)
         if item['role'] == 'user':
             settle(True)
+        tool_only = bool(item.pop('tool_only', False)) and not item.get('text')
+        asks_question = bool(item.pop('asks_question', False))
         box_only = item['role'] == 'assistant' and bool(item.get('next_step')) and not item.get('text')
         if item.get('next_step'):
             step = item['next_step']
@@ -358,10 +460,31 @@ def with_phases(messages, open_turn=False):
         if box_only:
             continue
         if item['role'] == 'assistant':
-            following = next((m['role'] for m in messages[index + 1:]
-                              if not (m.get('next_step') and not m.get('text'))), None)
-            item['phase'] = ('final_answer' if following == 'user' or (following is None and not open_turn)
-                             else 'commentary')
+            if tool_only:
+                item['phase'] = 'commentary'
+            else:
+                later_real = None
+                followed_by_tool_ask = False
+                for rest in messages[index + 1:]:
+                    if rest.get('next_step') and not rest.get('text'):
+                        continue
+                    if rest['role'] == 'user':
+                        later_real = 'user'
+                        break
+                    if rest['role'] == 'assistant':
+                        rest_tool_only = bool(rest.get('tool_only')) and not rest.get('text')
+                        if not rest_tool_only:
+                            later_real = 'assistant'
+                            break
+                        if rest.get('asks_question'):
+                            followed_by_tool_ask = True
+                is_final = (
+                    asks_question
+                    or followed_by_tool_ask
+                    or later_real == 'user'
+                    or (later_real is None and (not open_turn or promised_uncalled_question_card(item.get('text') or '')))
+                )
+                item['phase'] = 'final_answer' if is_final else 'commentary'
         else:
             item['phase'] = None
         result.append(item)

@@ -763,7 +763,7 @@ sequenceDiagram
 | POST | `/api/sessions/<uuid>/followup` | — | JSON ≤ 256 KiB | |
 | POST | `/api/sessions/<uuid>/questions` | — | JSON ≤ 32 KiB | |
 | POST | `/api/sessions/<uuid>/approval` | — | JSON ≤ 1 KiB | 本机服务自己限 256 B |
-| POST | `/api/sessions/<uuid>/interrupt`、`/confirmation/resolve`、`/read`、`/archive`、`/pin` | — | JSON ≤ 1 KiB | 会话停止、需求确认、已读、归档、置顶/取消置顶 |
+| POST | `/api/sessions/<uuid>/interrupt`、`/confirmation/resolve`、`/read`、`/archive`、`/pin`、`/title` | — | JSON ≤ 1 KiB | 会话停止、需求确认、已读、归档、置顶/取消置顶、自定义会话标题 |
 | POST | `/api/sessions/<uuid>/uploads`、`/api/drafts/<uuid>/uploads` | — | `image/jpeg\|png\|webp\|gif\|heic\|heif` ≤ 8 MiB | |
 | PUT | `/api/permissions` | — | JSON ≤ 16 KiB | 修改全局权限档位与远程上限；受开关 `remote.allow_global_settings` 约束，**默认不允许**（11.5），本机服务端另有 `allow_remote_settings` 门控且始终禁止远程改写该开关 |
 | PUT | `/api/sessions/<uuid>/confirmation` | — | JSON ≤ 1 KiB | |

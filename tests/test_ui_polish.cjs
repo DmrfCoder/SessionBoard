@@ -701,6 +701,43 @@ test('code blocks render language + copy button, collapse > 28 lines, and keep u
   assert.equal(procFoldBtn.textContent, '收起');
 });
 
+test('formal final_answer and user messages render in full without 48-line truncation while commentary and code blocks still fold', () => {
+  const longProposal = Array.from({length: 70}, (_, i) => `方案条目 ${i + 1}：${'详细说明内容'.repeat(12)}`).join('\n');
+  const longUser = Array.from({length: 60}, (_, i) => `用户需求第 ${i + 1} 条`).join('\n');
+  const longProc = Array.from({length: 34}, (_, i) => `process log line ${i + 1}`).join('\n');
+  const h = createHarness({
+    tasks: [{session_id: 'cccc0003-0000-4000-8000-000000000003', provider: 'antigravity', title: 'Long Proposal'}],
+    selected: 'cccc0003-0000-4000-8000-000000000003',
+  });
+  h.scope.serverMessages = [
+    {role: 'user', text: longUser, timestamp: '2026-11-23T04:00:00Z'},
+    {role: 'assistant', phase: 'commentary', text: longProc, timestamp: '2026-11-23T04:01:00Z'},
+    {role: 'assistant', phase: 'final_answer', text: longProposal, timestamp: '2026-11-23T04:02:00Z'},
+  ];
+  h.scope.renderConversation();
+
+  const messagesEl = h.getEl('messages');
+  const userSection = messagesEl.querySelector('section.message.user');
+  const assistantSections = messagesEl.querySelectorAll('section.message.assistant');
+  const finalSection = assistantSections.find(el => !el.classList.contains('process'));
+  const processSection = assistantSections.find(el => el.classList.contains('process'));
+  assert.ok(userSection, 'user section must render');
+  assert.ok(finalSection, 'formal final_answer section must render');
+  assert.ok(processSection, 'commentary process section must render');
+
+  assert.equal(Boolean(userSection.querySelector('.output-fold-toggle')), false, 'user message must not be truncated by output-fold-toggle');
+  assert.equal(Boolean(userSection.querySelector('.collapsible-output')), false, 'user message must not get .collapsible-output');
+  assert.equal(Boolean(finalSection.querySelector('.output-fold-toggle')), false, '70-line final_answer must not be truncated by output-fold-toggle');
+  assert.equal(Boolean(finalSection.querySelector('.collapsible-output')), false, '70-line final_answer must not get .collapsible-output');
+
+  const procText = processSection.querySelector('.process-text.collapsible-output');
+  assert.ok(procText, '34-line commentary process entry must still render inside .collapsible-output');
+  assert.equal(procText.classList.contains('is-collapsed'), true);
+  const procFoldBtn = processSection.querySelector('.output-fold-toggle');
+  assert.ok(procFoldBtn, '34-line commentary process entry must still have .output-fold-toggle');
+  assert.equal(procFoldBtn.textContent, '展开全部（共 34 行）');
+});
+
 test('unified tool_steps display renders consistently and collapses long step lists', () => {
   const steps = [
     {name: 'exec_command', kind: 'command', summary: 'make test', count: 2},

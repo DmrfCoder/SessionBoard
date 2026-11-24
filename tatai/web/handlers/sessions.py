@@ -24,6 +24,104 @@ from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, prune_drafts
 from tatai.core.workspace import chat_folder
 
 PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
+CUSTOM_TITLES_FILENAME = 'custom-titles.json'
+
+
+def normalize_custom_title(raw):
+    if raw is None:
+        return ''
+    if not isinstance(raw, str):
+        raise ValueError('title')
+    return ' '.join(raw.split())[:120]
+
+
+def load_custom_titles(board):
+    """Return the in-memory {session_id: custom_title} map on `board`, lazily loaded from disk."""
+    titles_path = paths.DATA_DIR / CUSTOM_TITLES_FILENAME
+    with board.lock:
+        titles = getattr(board, 'custom_titles', None)
+        loaded_path = getattr(board, '_custom_titles_path', None)
+        if titles is None or loaded_path != titles_path:
+            titles = {}
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            fd = -1
+            try:
+                fd = os.open(str(titles_path), flags)
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 4 * 1024 * 1024:
+                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                        fd = -1
+                        raw = json.load(handle)
+                    if isinstance(raw, dict):
+                        for sid, val in raw.items():
+                            if isinstance(sid, str) and isinstance(val, str):
+                                cleaned = ' '.join(val.split())[:120]
+                                if cleaned:
+                                    titles[sid] = cleaned
+            except (OSError, ValueError):
+                titles = {}
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            board.custom_titles = titles
+            board._custom_titles_path = titles_path
+        return dict(titles)
+
+
+def set_custom_session_title(board, session_id, title):
+    """Persist a board-only custom title for an observed session and advance `event_seq` for live sync."""
+    normalized = normalize_custom_title(title)
+    titles_path = paths.DATA_DIR / CUSTOM_TITLES_FILENAME
+    with board.lock:
+        task = board.sessions.get(session_id)
+        if task is None:
+            return False, None, ''
+        load_custom_titles(board)
+        titles = board.custom_titles
+        if normalized:
+            titles[session_id] = normalized
+        else:
+            titles.pop(session_id, None)
+        titles_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            existing = os.lstat(str(titles_path))
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+                raise PermissionError('refusing unsafe custom-titles target')
+        except FileNotFoundError:
+            pass
+        temporary = titles_path.with_name(f'.{titles_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
+        descriptor = os.open(str(temporary), flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                descriptor = -1
+                json.dump(titles, output, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
+        os.replace(temporary, titles_path)
+        auto_title = task.get('title') or ''
+        custom_title = titles.get(session_id) or None
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+    return True, custom_title, auto_title
 
 
 def load_pinned_sessions(board):
@@ -202,7 +300,23 @@ class SessionHandlers:
 
     def handle_read(self, session_id):
         try:
-            self.read_browser_json(1024)
+            payload = self.read_browser_json(1024)
+            if isinstance(payload, dict) and 'custom_title' in payload:
+                known, custom_title, auto_title = set_custom_session_title(
+                    self.server, session_id, payload['custom_title']
+                )
+                if not known:
+                    self.send_json(404, {'error': 'task not observed'})
+                    return
+                if payload.get('mark_read', True) is not False:
+                    self.server.mark_read(session_id)
+                self.send_json(200, {
+                    'ok': True,
+                    'title': custom_title or auto_title,
+                    'custom_title': custom_title,
+                    'auto_title': auto_title,
+                })
+                return
             known = self.server.mark_read(session_id)
         except PermissionError:
             self.send_json(403, {'error': 'origin'})
@@ -211,6 +325,30 @@ class SessionHandlers:
             self.send_json(400, {'error': 'invalid request'})
             return
         self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
+
+    def handle_title(self, session_id):
+        try:
+            payload = self.read_browser_json(1024)
+            if not isinstance(payload, dict) or 'title' not in payload:
+                raise ValueError('title')
+            known, custom_title, auto_title = set_custom_session_title(
+                self.server, session_id, payload['title']
+            )
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': 'invalid request'})
+            return
+        if not known:
+            self.send_json(404, {'error': 'task not observed'})
+            return
+        self.send_json(200, {
+            'ok': True,
+            'title': custom_title or auto_title,
+            'custom_title': custom_title,
+            'auto_title': auto_title,
+        })
 
     def handle_archive(self, session_id):
         try:

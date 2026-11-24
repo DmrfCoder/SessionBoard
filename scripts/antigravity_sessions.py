@@ -22,6 +22,14 @@ GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
 UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 BOARD_REQUEST_RE = re.compile(r'\n<session-board-request>([A-Za-z0-9_-]{8,100})</session-board-request>\n')
+BOARD_QUESTION_ANSWER_MARKER = '用户在会话看板已回答你的提问'
+STEP_META_LINE_RE = re.compile(r'^(?:Created|Completed) At:\s*')
+DESKTOP_ANSWER_LINE_RE = re.compile(r'^A(\d+):\s*(.*)$')
+PROMISED_QUESTION_CARD_RE = re.compile(
+    r'(?:请|先|待你)[^。\n]{0,36}(?:问题卡片|提问卡片|下方卡片|选项卡片)'
+    r'|在(?:下方)?(?:问题卡片|提问卡片|下方卡片|选项卡片)[^。\n]{0,24}(?:确认|选择|作答|勾选|拍板)'
+    r'|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$'
+)
 SYSTEM_WRAPPER_RE = re.compile(r'(?:^|\n)<SYSTEM_MESSAGE>\s*\n(.*?)\n?\s*</SYSTEM_MESSAGE>', re.DOTALL)
 MESSAGE_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bcontent=')
 WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
@@ -254,7 +262,159 @@ def _clean_board_title(text):
     return '查看图片' if had_images else None
 
 
-def parse_line(record):
+def promised_uncalled_question_card(text):
+    """Return True when the tail of an assistant reply directs the user to confirm/choose in a question card."""
+    if not isinstance(text, str):
+        return False
+    tail = text.strip()[-360:]
+    if not tail:
+        return False
+    return bool(PROMISED_QUESTION_CARD_RE.search(tail))
+
+
+def _parse_ask_question_list(raw_questions):
+    """Parse ask_question `questions` arg whether stored as list or JSON string."""
+    parsed = raw_questions
+    for _ in range(2):
+        if isinstance(parsed, str):
+            parsed = _decode_arg(parsed)
+        else:
+            break
+    if not isinstance(parsed, list):
+        return []
+    return [
+        q for q in parsed
+        if isinstance(q, dict) and isinstance(q.get('question'), str) and q['question'].strip()
+    ]
+
+
+def _calls_ask_question(tool_calls):
+    if not isinstance(tool_calls, list):
+        return False
+    return any(isinstance(call, dict) and call.get('name') == 'ask_question' for call in tool_calls)
+
+
+def _ask_question_texts(tool_calls):
+    if not isinstance(tool_calls, list):
+        return []
+    for call in tool_calls:
+        if not isinstance(call, dict) or call.get('name') != 'ask_question':
+            continue
+        args = _decode_arg(call.get('args'))
+        if not isinstance(args, dict):
+            continue
+        questions = _parse_ask_question_list(args.get('questions'))
+        if questions:
+            return [q['question'].strip() for q in questions]
+    return []
+
+
+def _split_board_answer_bullet(entry, pending_questions=None):
+    """Split `<question>：<answer>` from a `- ` bullet line in a board question answer."""
+    if isinstance(pending_questions, list) and pending_questions:
+        ordered = sorted(
+            (q.strip() for q in pending_questions if isinstance(q, str) and q.strip()),
+            key=len,
+            reverse=True,
+        )
+        for q in ordered:
+            prefix = q + '：'
+            if entry.startswith(prefix):
+                return q, entry[len(prefix):]
+            prefix_ascii = q + ': '
+            if entry.startswith(prefix_ascii):
+                return q, entry[len(prefix_ascii):]
+    if '？：' in entry:
+        left, right = entry.split('？：', 1)
+        return left + '？', right
+    if '?: ' in entry:
+        left, right = entry.split('?: ', 1)
+        return left + '?', right
+    if '?：' in entry:
+        left, right = entry.split('?：', 1)
+        return left + '?', right
+    if '：：' in entry:
+        left, right = entry.split('：：', 1)
+        return left, right
+    if '：' in entry:
+        left, right = entry.split('：', 1)
+        return left, right
+    if ': ' in entry:
+        left, right = entry.split(': ', 1)
+        return left, right
+    return None, None
+
+
+def _parse_board_question_answer(content, pending_questions=None):
+    if not isinstance(content, str) or BOARD_QUESTION_ANSWER_MARKER not in content:
+        return None
+    marker_idx = content.find(BOARD_QUESTION_ANSWER_MARKER)
+    nl_idx = content.find('\n', marker_idx)
+    if nl_idx < 0:
+        return None
+    body = content[nl_idx + 1:]
+    pairs = []
+    for line in body.splitlines():
+        if line.startswith('- '):
+            q, a = _split_board_answer_bullet(line[2:], pending_questions=pending_questions)
+            if q is not None:
+                pairs.append([q, a])
+                continue
+        if pairs:
+            pairs[-1][1] += '\n' + line
+    formatted = '\n\n'.join(
+        f"{q.strip().rstrip('：:')}\n回答：{a.strip()}"
+        for q, a in pairs
+        if a.strip()
+    )
+    return formatted or None
+
+
+def _parse_desktop_question_answer(record, pending_questions):
+    if not isinstance(pending_questions, list) or not pending_questions:
+        return None
+    if record.get('status') == 'ERROR':
+        return None
+    content = record.get('content')
+    if not isinstance(content, str) or not content.strip():
+        return None
+    lines = content.splitlines()
+    start = 0
+    while start < len(lines) and (not lines[start].strip() or STEP_META_LINE_RE.match(lines[start])):
+        start += 1
+    body_lines = lines[start:]
+    if not body_lines or body_lines[0].startswith('Encountered error'):
+        return None
+    first_match = DESKTOP_ANSWER_LINE_RE.match(body_lines[0])
+    if not first_match:
+        return None
+    first_idx = int(first_match.group(1))
+    if first_idx < 1 or first_idx > len(pending_questions):
+        return None
+    entries = []
+    for line in body_lines:
+        match = DESKTOP_ANSWER_LINE_RE.match(line)
+        if match:
+            idx = int(match.group(1))
+            if idx >= 1:
+                entries.append([idx, match.group(2)])
+                continue
+        if entries:
+            entries[-1][1] += '\n' + line
+    chunks = []
+    for idx, raw_ans in entries:
+        ans = raw_ans.strip()
+        if not ans:
+            continue
+        if 1 <= idx <= len(pending_questions) and isinstance(pending_questions[idx - 1], str) and pending_questions[idx - 1].strip():
+            q = pending_questions[idx - 1].strip().rstrip('：:')
+            chunks.append(f'{q}\n回答：{ans}')
+        else:
+            chunks.append(f'回答：{ans}')
+    return '\n\n'.join(chunks) if chunks else None
+
+
+def parse_line(record, pending_questions=None):
     """Map one Antigravity transcript JSONL step to a board message dict, or None."""
     if not isinstance(record, dict):
         return None
@@ -294,15 +454,32 @@ def parse_line(record):
             item['request_id'] = req_id
         return item
     if step_type == 'PLANNER_RESPONSE' and source == 'MODEL':
+        asks_question = _calls_ask_question(record.get('tool_calls'))
         content = record.get('content')
         text = content.strip() if isinstance(content, str) else ''
         if text:
-            return {'role': 'assistant', 'text': text, 'timestamp': timestamp, 'images': [],
+            item = {'role': 'assistant', 'text': text, 'timestamp': timestamp, 'images': [],
                     'board': False, 'tool_only': False}
+            if asks_question:
+                item['asks_question'] = True
+            return item
         summary = _summarize_tool_calls(record.get('tool_calls'))
         if summary:
-            return {'role': 'assistant', 'text': summary, 'timestamp': timestamp, 'images': [],
+            item = {'role': 'assistant', 'text': summary, 'timestamp': timestamp, 'images': [],
                     'board': False, 'tool_only': True}
+            if asks_question:
+                item['asks_question'] = True
+            return item
+    if step_type == 'GENERIC':
+        board_ans = _parse_board_question_answer(record.get('content'), pending_questions=pending_questions)
+        if board_ans:
+            return {'role': 'user', 'text': board_ans, 'timestamp': timestamp, 'images': [],
+                    'board': True, 'tool_only': False}
+        desktop_ans = _parse_desktop_question_answer(record, pending_questions)
+        if desktop_ans:
+            return {'role': 'user', 'text': desktop_ans, 'timestamp': timestamp, 'images': [],
+                    'board': False, 'tool_only': False}
+        return None
     if step_type == 'ERROR_MESSAGE' and source == 'SYSTEM':
         err = record.get('error')
         if isinstance(err, str) and err.strip():
@@ -312,14 +489,22 @@ def parse_line(record):
     return None
 
 
-def read_messages(path, offset=0):
+def read_messages(path, offset=0, state=None):
     """Parse complete lines from offset. Returns (messages, new_offset)."""
     messages = []
+    pending_questions = (
+        list(state['pending_questions'])
+        if isinstance(state, dict) and isinstance(state.get('pending_questions'), list)
+        else None
+    )
     path = Path(path)
     try:
         size = path.stat().st_size
         if size < offset:
             offset = 0
+            pending_questions = None
+            if isinstance(state, dict):
+                state['pending_questions'] = None
         if size == offset:
             return messages, offset
         with path.open('rb') as stream:
@@ -338,38 +523,62 @@ def read_messages(path, offset=0):
             record = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        item = parse_line(record)
+        item = parse_line(record, pending_questions=pending_questions)
+        if isinstance(record, dict):
+            step_type = record.get('type')
+            if step_type == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
+                q_texts = _ask_question_texts(record.get('tool_calls'))
+                pending_questions = q_texts if q_texts else None
+            elif step_type == 'USER_INPUT':
+                pending_questions = None
+            elif step_type == 'SYSTEM_MESSAGE' and extract_board_followup(record.get('content'))[0] is not None:
+                pending_questions = None
+            elif step_type == 'GENERIC' and item is not None and item.get('role') == 'user':
+                pending_questions = None
         if item:
             item['line'] = (start, len(raw))
             messages.append(item)
+    if isinstance(state, dict):
+        state['pending_questions'] = pending_questions
     return messages, offset + last_newline + 1
 
 
 def with_phases(messages, open_turn=False):
     """Assign commentary vs final_answer phases.
 
-    Tool-only steps stay in commentary (collapsible process log). The last genuine
-    assistant text reply before the next user message (or at turn completion) is
+    Tool-only steps stay in commentary (collapsible process log). Formal replies
+    calling `ask_question`, preceding a tool-only `ask_question`, promising a
+    question card, before the next user message, or at turn completion are
     marked `final_answer`.
     """
     result = []
     for index, original in enumerate(messages):
         item = dict(original)
         tool_only = bool(item.pop('tool_only', False))
+        asks_question = bool(item.pop('asks_question', False))
         if item['role'] == 'assistant':
             if tool_only:
                 item['phase'] = 'commentary'
             else:
                 later_real = None
+                followed_by_tool_ask = False
                 for rest in messages[index + 1:]:
                     if rest['role'] == 'user':
                         later_real = 'user'
                         break
-                    if rest['role'] == 'assistant' and not rest.get('tool_only'):
-                        later_real = 'assistant'
-                        break
-                item['phase'] = ('final_answer' if later_real == 'user' or (later_real is None and not open_turn)
-                                 else 'commentary')
+                    if rest['role'] == 'assistant':
+                        if not rest.get('tool_only'):
+                            later_real = 'assistant'
+                            break
+                        if rest.get('asks_question'):
+                            followed_by_tool_ask = True
+                is_final = (
+                    asks_question
+                    or followed_by_tool_ask
+                    or later_real == 'user'
+                    or (later_real is None and (not open_turn or promised_uncalled_question_card(item.get('text') or '')))
+                )
+                item['phase'] = 'final_answer' if is_final else 'commentary'
         else:
             item['phase'] = None
         result.append(item)

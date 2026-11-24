@@ -73,11 +73,13 @@ def content_stamp(board, task):
 def board_signature(board):
     """Everything a watching browser should react to at once: conversations, states, waits."""
     with board.lock:
+        custom_titles = getattr(board, 'custom_titles', None) or {}
         rows = sorted([
             sid,
             task.get('status'),
             task.get('endpoint'),
             task.get('last_activity_at'),
+            custom_titles.get(sid),
             content_stamp(board, task),
             (getattr(board, 'followups', {}).get(sid) or {}).get('status'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('stopped'),

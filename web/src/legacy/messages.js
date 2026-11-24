@@ -1,6 +1,6 @@
 // Message bubbles, unified tool-step lists, collapsible long outputs, and copy/quote buttons.
 
-const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,MESSAGE_FOLD_LINES=48,TOOL_STEPS_PREVIEW=4;
+const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
 
@@ -325,11 +325,6 @@ function messageNode(item,msgKey=''){
     const content=document.createElement('div');
     renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
-    const hasCollapsedCode=typeof content.querySelector==='function'&&!!content.querySelector('.code-block-wrap.is-collapsed');
-    if(!hasCollapsedCode&&item.text){
-      const foldBtn=attachLongOutputFold(content,item.text,foldPrefix+':out',MESSAGE_FOLD_LINES,4000);
-      if(foldBtn)body.append(foldBtn)
-    }
   }
   if(item.images?.length){
     const attachments=document.createElement('div');

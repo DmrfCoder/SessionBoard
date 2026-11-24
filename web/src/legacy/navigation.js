@@ -14,6 +14,7 @@ function select(id,markAsRead=false){
   if(draft)endDraft();
   if(selected!==id&&typeof closeFilePreview==='function')closeFilePreview(true);
   if(typeof closeDetailMore==='function')closeDetailMore();
+  if((selected!==id||!id)&&typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
@@ -99,6 +100,7 @@ function navigateToTask(id,markAsRead=true){
   clearTimeout(backFallbackTimer);
   const url=boardPath('/?task='+encodeURIComponent(id));
   if(selected===id&&!draft){
+    if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
     if(markAsRead){
@@ -107,6 +109,7 @@ function navigateToTask(id,markAsRead=true){
     }
     return
   }
+  if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,taskId:id},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,taskId:id},'',url);
   select(id,markAsRead)
@@ -115,6 +118,7 @@ function navigateToTask(id,markAsRead=true){
 function navigateToDraft(preset){
   backPending=false;
   clearTimeout(backFallbackTimer);
+  if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const url=boardPath('/'),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,draft:true},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,draft:true},'',url);
   startDraft(preset)

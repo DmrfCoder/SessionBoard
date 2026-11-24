@@ -180,6 +180,11 @@ class Board(ThreadingHTTPServer):
             self.followup_requests = requests if isinstance(requests, dict) else {}
         except (OSError, ValueError):
             self.followup_requests = {}
+        try:
+            from tatai.web.handlers.sessions import load_custom_titles
+            load_custom_titles(self)
+        except (OSError, ValueError):
+            self.custom_titles = {}
 
     def save_observed_sessions(self):
         with self.lock:

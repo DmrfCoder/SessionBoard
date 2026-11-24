@@ -946,7 +946,7 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('POST', S + '/approval', 'application/json', 1025), 413)
 
     def test_row_post_small_session_actions(self):
-        for suffix in ('/interrupt', '/confirmation/resolve', '/read', '/archive', '/pin'):
+        for suffix in ('/interrupt', '/confirmation/resolve', '/read', '/archive', '/pin', '/title'):
             self.assertOnly('POST', S + suffix, 'application/json', 1024)
             self.assertEqual(decide('POST', S + suffix, 'application/json', 1025), 413, suffix)
             self.assertEqual(decide('POST', S + suffix, 'text/json', 2), 415, suffix)
@@ -1046,6 +1046,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/approval', (), j, k, None), ('POST', s + '/interrupt', (), j, k, None),
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
+            ('POST', s + '/title', (), j, k, None),
             ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
             ('PUT', '/api/permissions', (), j, 16 * k, routes.GLOBAL_SETTINGS),

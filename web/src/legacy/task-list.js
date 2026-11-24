@@ -2,6 +2,7 @@
 
 const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects';
 let listMode='recent',collapsedProjects=new Set(),activeSwipeWrap=null;
+let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditSaving=false,rowTitleEditError='',rowTitleEditRequestId=0;
 
 try{
   listMode=['recent','project'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
@@ -10,7 +11,192 @@ try{
 
 const PIN_ICON_SVG='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 6.7 8.8 9.3 9.4 11.3 8.3 12.4 5.9 10 3 12.9 2.1 12 5 9.1 2.6 6.7 3.7 5.6 5.7 6.2 8.3 3.6 7.6 2.4z" fill="currentColor"/></svg>';
 
+function findRowTitleInput(){
+  return list?.querySelector?.('.row-title-input')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-input'):null)
+}
+
+function isRowTitleEditMounted(){
+  if(!rowTitleEditSessionId)return false;
+  if(!tasks.some(t=>t.session_id===rowTitleEditSessionId))return false;
+  const input=findRowTitleInput();
+  return !!(input&&(!input.dataset?.sessionId||input.dataset.sessionId===rowTitleEditSessionId))
+}
+
+function syncRowTitleEditorUI(){
+  const input=findRowTitleInput();
+  const row=input?.parentNode||list?.querySelector?.('.is-row-editing');
+  if(!row)return;
+  if(input)input.disabled=rowTitleEditSaving;
+  const saveBtn=row.querySelector?.('.row-title-save')||list?.querySelector?.('#row-title-save')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-save'):null);
+  const cancelBtn=row.querySelector?.('.row-title-cancel')||list?.querySelector?.('#row-title-cancel')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-cancel'):null);
+  const resetBtn=row.querySelector?.('.row-title-reset')||list?.querySelector?.('#row-title-reset')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-reset'):null);
+  const errEl=row.querySelector?.('.row-title-error');
+  if(saveBtn){
+    saveBtn.disabled=rowTitleEditSaving;
+    saveBtn.textContent=rowTitleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存')
+  }
+  if(cancelBtn)cancelBtn.disabled=rowTitleEditSaving;
+  if(resetBtn)resetBtn.disabled=rowTitleEditSaving;
+  if(errEl){
+    errEl.textContent=rowTitleEditError;
+    errEl.hidden=!rowTitleEditError
+  }
+}
+
+function startRowTitleEdit(id){
+  const task=tasks.find(x=>x.session_id===id);
+  if(!task)return;
+  if(typeof cancelTitleEdit==='function')cancelTitleEdit(true);
+  closeSwipeRow();
+  rowTitleEditRequestId++;
+  rowTitleEditSessionId=task.session_id;
+  rowTitleEditDraft=typeof initialCustomTitleDraft==='function'?initialCustomTitleDraft(task):cleanTaskTitle(task);
+  rowTitleEditSaving=false;
+  rowTitleEditError='';
+  listSignature='';
+  renderList(false,true);
+  const input=findRowTitleInput();
+  if(input){
+    input.focus?.();
+    input.select?.()
+  }
+}
+
+function cancelRowTitleEdit(rerender=true){
+  const hadEdit=!!rowTitleEditSessionId||rowTitleEditSaving||!!rowTitleEditError;
+  rowTitleEditRequestId++;
+  rowTitleEditSessionId=null;
+  rowTitleEditDraft='';
+  rowTitleEditSaving=false;
+  rowTitleEditError='';
+  if(!hadEdit||!rerender)return;
+  listSignature='';
+  renderList()
+}
+
+async function saveRowCustomTitle(sessionId,nextTitle){
+  const id=sessionId;
+  if(!id||rowTitleEditSaving)return false;
+  const reqId=++rowTitleEditRequestId;
+  rowTitleEditSaving=true;
+  rowTitleEditError='';
+  syncRowTitleEditorUI();
+  try{
+    await persistSessionCustomTitle(id,nextTitle);
+    if(reqId===rowTitleEditRequestId){
+      rowTitleEditSaving=false;
+      rowTitleEditSessionId=null;
+      rowTitleEditDraft='';
+      rowTitleEditError=''
+    }
+    listSignature='';
+    renderList();
+    if(typeof showTask==='function'&&selected===id)showTask();
+    return true
+  }catch(e){
+    if(reqId===rowTitleEditRequestId){
+      rowTitleEditSaving=false;
+      rowTitleEditError=uiText('detail.renameFailed','重命名失败：{error}',{error:e?.message||'请稍后重试'});
+      syncRowTitleEditorUI()
+    }
+    return false
+  }
+}
+
+function submitRowTitleEdit(){
+  if(!rowTitleEditSessionId||rowTitleEditSaving)return;
+  const input=findRowTitleInput();
+  const nextTitle=input?input.value:rowTitleEditDraft;
+  rowTitleEditDraft=nextTitle;
+  saveRowCustomTitle(rowTitleEditSessionId,nextTitle)
+}
+
+function resetRowTitleEdit(){
+  if(!rowTitleEditSessionId||rowTitleEditSaving)return;
+  saveRowCustomTitle(rowTitleEditSessionId,'')
+}
+
+function rowTitleEditorNode(task){
+  const row=document.createElement('div');
+  row.className='task is-row-editing'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'')+(task.pinned?' pinned':'');
+  row.dataset.sessionId=task.session_id;
+  row.setAttribute?.('role','group');
+  row.setAttribute?.('aria-label',uiText('sidebar.renameTitle','重命名此会话'));
+  const input=document.createElement('input');
+  input.type='text';
+  input.className='row-title-input';
+  input.id='row-title-input';
+  input.maxLength=120;
+  input.setAttribute?.('maxlength','120');
+  input.dataset.sessionId=task.session_id;
+  input.placeholder=uiText('detail.renamePlaceholder','输入会话名称（留空恢复默认）');
+  input.setAttribute?.('aria-label',uiText('detail.renameTitle','重命名会话'));
+  input.value=rowTitleEditDraft;
+  input.disabled=rowTitleEditSaving;
+  input.addEventListener('input',()=>{rowTitleEditDraft=input.value});
+  input.addEventListener('keydown',event=>{
+    if(event.key==='Enter'){
+      if(event.isComposing||event.keyCode===229)return;
+      event.preventDefault();
+      event.stopPropagation();
+      submitRowTitleEdit()
+    }else if(event.key==='Escape'){
+      event.preventDefault();
+      event.stopPropagation();
+      cancelRowTitleEdit(true)
+    }
+  });
+  const actions=document.createElement('div');
+  actions.className='row-title-actions';
+  const saveBtn=document.createElement('button');
+  saveBtn.type='button';
+  saveBtn.id='row-title-save';
+  saveBtn.className='row-title-btn primary row-title-save';
+  saveBtn.textContent=rowTitleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存');
+  saveBtn.disabled=rowTitleEditSaving;
+  saveBtn.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    submitRowTitleEdit()
+  });
+  const cancelBtn=document.createElement('button');
+  cancelBtn.type='button';
+  cancelBtn.id='row-title-cancel';
+  cancelBtn.className='row-title-btn row-title-cancel';
+  cancelBtn.textContent=uiText('common.cancel','取消');
+  cancelBtn.disabled=rowTitleEditSaving;
+  cancelBtn.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    cancelRowTitleEdit(true)
+  });
+  actions.append(saveBtn,cancelBtn);
+  if(typeof task.custom_title==='string'?task.custom_title.trim():Boolean(task.custom_title)){
+    const resetBtn=document.createElement('button');
+    resetBtn.type='button';
+    resetBtn.id='row-title-reset';
+    resetBtn.className='row-title-btn reset row-title-reset';
+    resetBtn.textContent=uiText('detail.renameReset','恢复默认');
+    resetBtn.disabled=rowTitleEditSaving;
+    resetBtn.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      resetRowTitleEdit()
+    });
+    actions.append(resetBtn)
+  }
+  const errEl=document.createElement('span');
+  errEl.id='row-title-error';
+  errEl.className='row-title-error';
+  errEl.setAttribute?.('role','alert');
+  errEl.textContent=rowTitleEditError;
+  errEl.hidden=!rowTitleEditError;
+  row.append(input,actions,errEl);
+  return row
+}
+
 function setListMode(mode){
+  cancelRowTitleEdit(false);
   listMode=mode;
   try{localStorage.setItem(listModeKey,mode)}catch(e){}
   listSignature='';
@@ -18,6 +204,7 @@ function setListMode(mode){
 }
 
 function toggleProject(name){
+  cancelRowTitleEdit(false);
   collapsedProjects.has(name)?collapsedProjects.delete(name):collapsedProjects.add(name);
   try{
     localStorage.setItem(collapsedProjectsKey,JSON.stringify([...collapsedProjects]))
@@ -128,13 +315,14 @@ function isTaskPending(task){
 function matchesTaskSearch(task,query){
   const q=String(query||'').trim().toLowerCase();
   if(!q)return true;
-  const hay=[task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
+  const hay=[task?.custom_title,task?.auto_title,task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
   return q.split(/\s+/).every(term=>hay.includes(term))
 }
 
 function setTaskSearch(query){
   const next=String(query||'');
   if(next===taskSearchQuery)return;
+  cancelRowTitleEdit(false);
   taskSearchQuery=next;
   const clearBtn=typeof $==='function'?$('task-search-clear'):null;
   if(clearBtn)clearBtn.hidden=!taskSearchQuery.trim();
@@ -143,6 +331,7 @@ function setTaskSearch(query){
 }
 
 function setStatusFilter(next){
+  cancelRowTitleEdit(false);
   const valid=['all','running','pending','unread','archived'];
   const chosen=valid.includes(next)?next:'all';
   statusFilter=chosen;
@@ -152,10 +341,22 @@ function setStatusFilter(next){
   renderList()
 }
 
+function setHostFilter(next){
+  cancelRowTitleEdit(false);
+  hostFilter=next||'all';
+  listSignature='';
+  renderList()
+}
+
 function listRow(task){
   const wrap=document.createElement('div');
   wrap.className='task-swipe';
   wrap.dataset.sessionId=task.session_id;
+  if(rowTitleEditSessionId&&rowTitleEditSessionId===task.session_id){
+    wrap.dataset.trayCount='0';
+    wrap.append(rowTitleEditorNode(task));
+    return wrap
+  }
   const tray=document.createElement('div');
   tray.className='task-swipe-tray';
   tray.setAttribute?.('aria-hidden','true');
@@ -175,6 +376,18 @@ function listRow(task){
     tray.append(sRead);
     trayCount++
   }
+  const sRename=document.createElement('button');
+  sRename.type='button';
+  sRename.className='swipe-act swipe-rename';
+  sRename.textContent=uiText('sidebar.rename','改名');
+  sRename.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    closeSwipeRow(wrap);
+    startRowTitleEdit(task.session_id)
+  });
+  tray.append(sRename);
+  trayCount++;
   const sArch=document.createElement('button');
   sArch.type='button';
   sArch.className='swipe-act swipe-archive';
@@ -241,6 +454,17 @@ function listRow(task){
       });
       actions.append(pin)
     }
+    const rename=document.createElement('button');
+    rename.type='button';
+    rename.className='row-rename';
+    rename.textContent=uiText('sidebar.rename','改名');
+    rename.title=uiText('sidebar.renameTitle','重命名此会话');
+    rename.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      startRowTitleEdit(task.session_id)
+    });
+    actions.append(rename);
     const archive=document.createElement('button');
     archive.type='button';
     archive.className='row-archive'+(task.board_archived?' row-restore':'');
@@ -318,7 +542,7 @@ function listRows(){
   const created=task=>task.created_at||activityTime(task),byName=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
   const ordered=[...groups.entries()].map(([name,items])=>[name,items.sort((a,b)=>created(b)-created(a)||a.session_id.localeCompare(b.session_id))]).sort((a,b)=>byName.compare(a[0],b[0]));
   for(const [name,items] of ordered){
-    const collapsed=collapsedProjects.has(name)&&!items.some(task=>task.session_id===selected)&&!taskSearchQuery.trim();
+    const collapsed=collapsedProjects.has(name)&&!items.some(task=>task.session_id===selected||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
     const group=document.createElement('section');
     group.className='project-group'+(collapsed?' collapsed':'');
     const head=document.createElement('button');
@@ -520,9 +744,7 @@ function listTools(){
       cnt.textContent=String(count);
       b.append(document.createTextNode(label+' '),cnt);
       b.addEventListener('click',()=>{
-        hostFilter=hostFilter===key&&key!=='all'?'all':key;
-        listSignature='';
-        renderList()
+        setHostFilter(hostFilter===key&&key!=='all'?'all':key)
       });
       bar.append(b)
     }
@@ -626,6 +848,7 @@ function listTools(){
 }
 
 function setAllProjects(collapse){
+  cancelRowTitleEdit(false);
   collapsedProjects=collapse?new Set(tasks.map(task=>task.project_name||uiText('sidebar.localTask','本地任务'))):new Set();
   try{
     localStorage.setItem(collapsedProjectsKey,JSON.stringify([...collapsedProjects]))
@@ -673,9 +896,17 @@ function emptyListNode(){
   return box
 }
 
-function renderList(restoring=false){
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
-  if(signature===listSignature)return;
+function renderList(restoring=false,force=false){
+  if(rowTitleEditSessionId&&!tasks.some(t=>t.session_id===rowTitleEditSessionId)){
+    rowTitleEditRequestId++;
+    rowTitleEditSessionId=null;
+    rowTitleEditDraft='';
+    rowTitleEditSaving=false;
+    rowTitleEditError=''
+  }
+  if(!force&&isRowTitleEditMounted())return;
+  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  if(!force&&signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
   listSignature=signature;

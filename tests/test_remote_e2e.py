@@ -158,6 +158,8 @@ _LOCAL_ONLY_API_PREFIXES = (
 _SERVER_ROUTE_SAMPLES = {
     'GET': [
         ('/', False),
+        ('/favicon.ico', False),
+        ('/apple-touch-icon.png', False),
         ('/tasks/' + SID, False),
         ('/assets/vendor/marked.umd.js', False),
         ('/health', False),
@@ -222,6 +224,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/read', True),
         (f'/api/sessions/{SID}/archive', True),
         (f'/api/sessions/{SID}/pin', True),
+        (f'/api/sessions/{SID}/title', True),
         ('/api/remote/pairing', False),
         ('/api/remote/pairing/cancel', False),
         (f'/api/remote/pairing/requests/{ATTEMPT_HEX}/confirm', True),

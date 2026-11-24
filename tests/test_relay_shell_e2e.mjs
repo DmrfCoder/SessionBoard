@@ -648,8 +648,8 @@ async function runFullShellMatrix(t, { realRelay }) {
   assert.equal(conn.status.agentOnline, true);
   assert.equal(conn.status.agentName, '塔台联调机');
   await until(() => page.doc.querySelector('.tatai-relay-line')?.textContent === '经中继连接 · 塔台联调机 · 已连接', 'status bar text');
-  // shell.js automatically fetches favicon via Tatai.net.image('/api/host-icons/claude.png') and sets a blob: URL.
-  await until(() => [...page.doc.head.walk()].some((e) => e.tagName === 'LINK' && e.getAttribute('href')?.startsWith('blob:')), 'encrypted blob favicon');
+  // shell.js mounts the Tower SVG favicon immediately on boot (mountTowerFavicon).
+  await until(() => [...page.doc.head.walk()].some((e) => e.tagName === 'LINK' && e.getAttribute('href')?.startsWith('data:image/svg+xml')), 'Tower SVG favicon');
 
   // 4. Full board operations via real `Tatai.net` over the encrypted channel.
   const sessionsRes = await net.request('/api/sessions');
@@ -854,8 +854,7 @@ async function runFullShellMatrix(t, { realRelay }) {
   await until(() => conn.status.terminal && conn.status.reason === 'revoked', 'authenticated revocation');
   assert.equal(conn.status.code, 34);
   assert.equal(idb.rawGet(savedRecord.agentId), null, 'local pairing record deleted on authenticated revocation');
-  await until(() => page.allText().includes('这台设备已被电脑移除'), 'removed overlay title');
-  assert.ok(page.allText().some((txt) => txt.includes('该设备已被电脑移除，请重新扫码配对')));
+  await until(() => page.allText().some((txt) => txt.includes('电脑端已更换访问密码或移除了本浏览器缓存')), 'revoked PIN reauth prompt');
   await until(() => sse.readyState === 2, 'SSE closed after revocation');
   assert.equal(net.canStream(), false);
 
@@ -867,7 +866,7 @@ async function runFullShellMatrix(t, { realRelay }) {
   await until(() => reloadConn.status.terminal && reloadConn.status.reason === 'revoked', 'device_not_recognized on reload');
   assert.equal(reloadConn.status.code, 33);
   assert.equal(idb.rawGet(savedRecord.agentId), null, 'stale pairing record deleted on authenticated refusal');
-  await until(() => reloadPage.allText().includes('这台设备已被电脑移除'), 'removed screen after reload');
+  await until(() => reloadPage.allText().some((txt) => txt.includes('电脑端已更换访问密码或移除了本浏览器缓存')), 'revoked PIN reauth screen after reload');
 
   // 8. Final wiretap & real relay debug log zero-plaintext verification!
   const wireCheck = await bridge.cmd('wiretap_check', {

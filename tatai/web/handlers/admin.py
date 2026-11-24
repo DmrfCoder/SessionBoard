@@ -70,6 +70,7 @@ _CLEARABLE_LEGACY_FILES = (
     'archived-sessions.json',
     'followup-requests.json',
     'pinned-sessions.json',
+    'custom-titles.json',
     'approvals.json',
 )
 _CLEARABLE_EPHEMERAL_DIRS = ('uploads', 'handoffs', 'inline-images', 'hook-spool')
@@ -1132,6 +1133,7 @@ class AdminHandlers:
                     'followup_requests',
                     'excluded_sessions',
                     'pinned_sessions',
+                    'custom_titles',
                 ):
                     container = getattr(self.server, attr, None)
                     if hasattr(container, 'clear'):

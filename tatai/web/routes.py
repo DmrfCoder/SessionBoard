@@ -43,7 +43,7 @@ from tatai.hosts.origins import effective_session_transport, resolve_session_ori
 from tatai.hosts import registry as host_registry
 from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate_next_path
 from tatai.web.handlers.codex import _is_app_bridge
-from tatai.web.handlers.sessions import load_pinned_sessions
+from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import APPLE_TOUCH_ICON_PNG, FAVICON_ICO, PAGE, VENDOR_SCRIPTS
 from tatai.web.summary import get_service_activity, get_summary
@@ -60,6 +60,7 @@ QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
 PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/pin$')
+TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
@@ -149,10 +150,17 @@ def get_sessions(self, path, match):
         project_groups.apply(sessions, codex_project_roots())
         agy_mode = get_antigravity_transport_mode()
         pinned_map = load_pinned_sessions(self.server)
+        custom_titles = load_custom_titles(self.server)
         for task in sessions:
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
+            auto_title = task.get('title') or ''
+            custom_title = custom_titles.get(sid) or None
+            task['auto_title'] = auto_title
+            task['custom_title'] = custom_title
+            if custom_title:
+                task['title'] = custom_title
             tpath_hint = (
                 getattr(self.server, 'antigravity_transcripts', {}).get(sid) if task['provider'] == 'antigravity'
                 else getattr(self.server, 'claude_transcripts', {}).get(sid) if task['provider'] == 'claude'
@@ -605,6 +613,10 @@ def post_pin(self, path, match):
     self.handle_pin_session(match.group(1))
 
 
+def post_title(self, path, match):
+    self.handle_title(match.group(1))
+
+
 def put_confirmation(self, path, match):
     self.handle_confirmation_setting(match.group(1))
 
@@ -909,6 +921,7 @@ POST_ROUTES = [
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
     (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
+    (lambda path: TITLE_PATH_RE.fullmatch(path), post_title),
     (lambda path: path == '/api/remote/pairing', post_remote_pairing),
     (lambda path: path == '/api/remote/pairing/cancel', post_remote_pairing_cancel),
     (lambda path: REMOTE_PAIRING_CONFIRM_RE.fullmatch(path), post_remote_pairing_confirm),

@@ -147,6 +147,7 @@ ROUTES = (
     Route('POST', S + '/read', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/archive', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/pin', body=JSON, max_body=1 * KIB, note='置顶或取消置顶会话'),
+    Route('POST', S + '/title', body=JSON, max_body=1 * KIB, note='自定义或恢复会话标题'),
     Route('POST', S + '/uploads', body=IMAGE, max_body=8 * MIB),
     Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
     # ---- PUT ----

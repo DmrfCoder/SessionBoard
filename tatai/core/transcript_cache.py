@@ -10,5 +10,6 @@ def _transcript_lock(board):
 
 
 def transcript_revision(messages, open_turn):
-    """Grows with new messages and also when the latest turn ends, which settles its final answer."""
-    return len(messages) * 2 + (0 if open_turn else 1)
+    """Grows with new messages, phase promotions, and when the latest turn ends."""
+    finals = sum(1 for m in messages if m.get('phase') == 'final_answer')
+    return len(messages) * 4 + finals * 2 + (0 if open_turn else 1)

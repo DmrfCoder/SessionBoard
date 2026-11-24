@@ -173,12 +173,12 @@ class HostSemVerMatrixTests(unittest.TestCase):
         registry = HostRegistry()
         # (endpoint, in_range_ver, below_min_ver, above_max_ver)
         matrix = [
-            ('codex_cli', 'codex-cli 0.167.0-alpha.3.2', 'codex-cli 0.159.9', 'codex-cli 1.0.0'),
-            ('codex_app', '26.1103.60933', '25.999.0', '27.0.0'),
-            ('claude_cli', '2.1.330 (Claude Code)', '2.1.324', '3.0.0'),
-            ('claude_app', '6.28899.2', '5.99.0', '7.0.0'),
-            ('antigravity_cli', 'agy 1.5.14', 'agy 1.4.99', 'agy 2.0.0'),
-            ('antigravity_app', '2.34.0', '2.33.9', '3.0.0'),
+            ('codex_cli', 'codex-cli 0.167.0-alpha.3.2', 'codex-cli 0.99.9', 'codex-cli 2.0.0'),
+            ('codex_app', '26.1103.60933', '24.999.0', '30.0.0'),
+            ('claude_cli', '2.1.330 (Claude Code)', '1.99.0', '3.0.0'),
+            ('claude_app', '6.28899.2', '0.99.0', '10.0.0'),
+            ('antigravity_cli', 'agy 1.5.14', 'agy 0.99.9', 'agy 2.0.0'),
+            ('antigravity_app', '2.34.0', '1.99.9', '3.0.0'),
         ]
         for ep, ok_ver, low_ver, high_ver in matrix:
             adapter = registry.for_endpoint(ep)
@@ -205,12 +205,15 @@ class HostSemVerMatrixTests(unittest.TestCase):
                 self.assertEqual(res_bad['supported_status'], STATUS_UNVERIFIED, (ep, malformed, res_bad))
                 self.assertTrue(res_bad['status_message'], (ep, malformed))
 
-        # TRAE has no verified range: installed -> unverified, absent -> not_installed
+        # TRAE verified range >= 3.0.0, < 10.0.0
         trae_adapter = registry.for_endpoint('trae')
-        self.assertIsNone(trae_adapter.version_ranges['trae'])
-        res_trae_on = evaluate_version(True, '1.2.3', trae_adapter.version_ranges['trae'])
-        self.assertEqual(res_trae_on['supported_status'], STATUS_UNVERIFIED)
-        res_trae_off = evaluate_version(False, None, trae_adapter.version_ranges['trae'])
+        trae_vr = trae_adapter.version_ranges['trae']
+        self.assertIsNotNone(trae_vr)
+        res_trae_on = evaluate_version(True, '3.4.22', trae_vr)
+        self.assertEqual(res_trae_on['supported_status'], STATUS_SUPPORTED)
+        res_trae_low = evaluate_version(True, '2.99.0', trae_vr)
+        self.assertEqual(res_trae_low['supported_status'], STATUS_UNVERIFIED)
+        res_trae_off = evaluate_version(False, None, trae_vr)
         self.assertEqual(res_trae_off['supported_status'], STATUS_NOT_INSTALLED)
 
     def test_synthetic_registry_detection_covers_all_seven_endpoints(self):

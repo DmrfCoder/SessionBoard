@@ -1,7 +1,46 @@
 // One row of the task list: status, icon and times.
 
+function initialCustomTitleDraft(task){
+  return typeof task?.custom_title==='string'&&task.custom_title.trim()
+    ?task.custom_title.trim()
+    :cleanTaskTitle(task)
+}
+
+async function persistSessionCustomTitle(id,nextTitle){
+  const normalized=String(nextTitle??'').replace(/\s+/g,' ').trim().slice(0,120);
+  let response=await fetch('/api/sessions/'+id+'/title',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:normalized})});
+  if(response.status===403){
+    response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({custom_title:normalized,mark_read:false})});
+  }
+  let data={};
+  try{
+    data=typeof readJson==='function'?await readJson(response):JSON.parse(await response.text())
+  }catch(e){
+    if(!response.ok)throw e
+  }
+  if(!response.ok){
+    throw Error(data?.error||(typeof responseProblem==='function'?responseProblem(response.status):'HTTP '+response.status))
+  }
+  const target=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  if(target){
+    if(Object.prototype.hasOwnProperty.call(data,'custom_title')){
+      target.custom_title=data.custom_title||null;
+      if(typeof data.auto_title==='string')target.auto_title=data.auto_title;
+      if(typeof data.title==='string')target.title=data.title
+    }else{
+      const autoTitle=typeof target.auto_title==='string'?target.auto_title:(target.title||'');
+      target.auto_title=autoTitle;
+      target.custom_title=normalized||null;
+      target.title=normalized||autoTitle
+    }
+  }
+  return {normalized,data,target}
+}
+
 function cleanTaskTitle(task){
-  let title=String(task?.title||uiText('sidebar.untitledTask','未命名任务')).trim();
+  const custom=typeof task?.custom_title==='string'?task.custom_title.trim():'';
+  if(custom)return custom;
+  let title=String(task?.auto_title||task?.title||uiText('sidebar.untitledTask','未命名任务')).trim();
   const proj=String(task?.project_name||'').trim();
   if(proj&&title.length>proj.length+1){
     const lt=title.toLowerCase(),lp=proj.toLowerCase();

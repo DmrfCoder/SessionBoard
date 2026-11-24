@@ -139,14 +139,14 @@ def _read_antigravity_file_items(board, cache_key, path):
         file_caches = board._agy_file_caches = {}
     entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': []}
+        entry = {'path': path, 'offset': 0, 'items': [], 'pending_questions': None}
         file_caches[cache_key] = entry
     try:
         if path.stat().st_size < entry['offset']:
-            entry.update(offset=0, items=[])
+            entry.update(offset=0, items=[], pending_questions=None)
     except OSError:
         return _copy_antigravity_items(entry['items'], path)
-    new_items, entry['offset'] = antigravity_sessions.read_messages(path, entry['offset'])
+    new_items, entry['offset'] = antigravity_sessions.read_messages(path, entry['offset'], state=entry)
     if new_items:
         assistant_with_line = [
             item for item in new_items
@@ -237,6 +237,7 @@ def read_antigravity_transcript(board, session_id):
                 'from_board': bool(item.get('board') or item.get('from_board')),
                 'via_cli': bool(item.get('via_cli')),
                 'tool_only': item.get('tool_only', False),
+                'asks_question': bool(item.get('asks_question')),
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]

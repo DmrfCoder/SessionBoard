@@ -500,8 +500,9 @@ test('4. Mobile left-swipe on .task reveals swipe action tray while ignoring ver
   const wrap1 = scope.listRow(tasks[0]);
   const row1 = wrap1.querySelector('a.task');
   const tray1 = wrap1.querySelector('.task-swipe-tray');
-  assert.equal(wrap1.dataset.trayCount, '2');
+  assert.equal(wrap1.dataset.trayCount, '3');
   assert.equal(tray1.querySelector('.swipe-read').textContent, '已读');
+  assert.equal(tray1.querySelector('.swipe-rename').textContent, '改名');
   assert.equal(tray1.querySelector('.swipe-archive').textContent, '归档');
 
   row1.dispatch('touchstart', {touches: [{clientX: 240, clientY: 300}]});
@@ -525,7 +526,8 @@ test('4. Mobile left-swipe on .task reveals swipe action tray while ignoring ver
 
   const wrap2 = scope.listRow(tasks[1]);
   const row2 = wrap2.querySelector('a.task');
-  assert.equal(wrap2.dataset.trayCount, '1');
+  assert.equal(wrap2.dataset.trayCount, '2');
+  assert.equal(wrap2.querySelector('.swipe-rename').textContent, '改名');
   row2.dispatch('touchstart', {touches: [{clientX: 280, clientY: 360}]});
   row2.dispatch('touchmove', {touches: [{clientX: 210, clientY: 365}]});
   row2.dispatch('touchend', {changedTouches: [{clientX: 210, clientY: 365}]});
@@ -540,7 +542,13 @@ test('4. Mobile left-swipe on .task reveals swipe action tray while ignoring ver
   assert.equal(tasks[1].board_archived, true);
   assert.equal(wrap2.classList.contains('swiped'), false);
 
+  tray1.querySelector('.swipe-rename').dispatch('click');
+  assert.equal(wrap1.classList.contains('swiped'), false);
+  assert.equal(scope.list.querySelector('.row-title-input')?.dataset?.sessionId, 's1');
+
   assert.match(html, /\.row-actions,\.mark-read,\.row-archive\{display:none!important\}/);
+  assert.match(html, /\.row-rename\{display:none!important\}/);
+  assert.match(html, /\.task-swipe\.swiped\[data-tray-count="3"\] \.task\{transform:translateX\(-204px\)\}/);
 });
 
 test('5. Mobile typing (keyboard-open) UX: compact 38px prompt, slim header/pill CSS, first-tap send, blank-tap/drag blur, and scroll-follow', () => {

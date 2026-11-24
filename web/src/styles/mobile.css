@@ -20,21 +20,33 @@
   .task-swipe-tray{position:absolute;top:0;right:0;bottom:0;display:flex;align-items:stretch;z-index:0}
   .swipe-act{border:0;min-width:68px;padding:0 14px;color:#fff;font-size:12.5px;font-weight:650;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
   .swipe-act.swipe-read{background:var(--status-run)}
+  .swipe-act.swipe-rename{background:#0D9488}
   .swipe-act.swipe-archive{background:#4B5563}
   .task{padding:11px 4px;border:0;border-radius:0;background:var(--bg-surface)}
   .task:hover,.task.selected{background:var(--bg-surface);border-color:transparent;box-shadow:none}
+  .task.is-row-editing{padding:10px 6px;background:var(--bg-surface);border-radius:0;border:0;box-shadow:none}
+  .row-title-input{font-size:16px;height:34px;padding:0 10px}
+  .row-title-btn{height:30px;padding:0 11px;font-size:12.5px}
   .task-swipe.swiping .task{transition:none}
   .task-swipe.swiped[data-tray-count="1"] .task{transform:translateX(-68px)}
   .task-swipe.swiped[data-tray-count="2"] .task{transform:translateX(-136px)}
+  .task-swipe.swiped[data-tray-count="3"] .task{transform:translateX(-204px)}
   .task-title{font-size:14.5px}
   .row-actions,.mark-read,.row-archive{display:none!important}
   .row-pin{display:none!important}
+  .row-rename{display:none!important}
 
   .detail-head{height:50px;min-height:50px;padding:0 12px;gap:6px}
   .mobile-back{display:inline-flex}
-  .detail-title-wrap{gap:0}
+  .detail-title-wrap{gap:4px}
   .detail-title{font-size:15px}
   .detail-meta{display:none}
+  .detail-head.is-editing-title,.keyboard-open .detail-head.is-editing-title{height:auto;min-height:50px;padding:7px 12px;align-items:flex-start}
+  .detail-head.is-editing-title .detail-actions{display:none!important}
+  .detail-title-editor{flex-wrap:wrap;gap:6px}
+  .detail-title-input{font-size:16px;height:34px;min-width:0;flex:1 1 160px}
+  .detail-title-btn{height:30px;padding:0 10px;font-size:12.5px}
+  .detail-title-error{flex-basis:100%;max-width:none;white-space:normal}
   .pill-toggle{height:28px;padding:0 9px;font-size:11.5px}
 
   .conversation{min-width:0;padding:14px 12px 18px;overscroll-behavior:contain}
@@ -74,5 +86,5 @@
 
   .file-preview-modal{padding:0}.file-preview-sheet{width:100%;height:100%;max-height:100%;border-radius:0}.file-preview-body{padding:14px}.file-preview-head{padding:10px;gap:6px}.preview-gallery{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
 }
-@media(max-width:760px){.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
+@media(max-width:760px){.detail-title-input,.row-title-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.settings-toggle .chevron,.chip,.settings-toggle,.task{transition:none}}
