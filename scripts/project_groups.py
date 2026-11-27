@@ -1,0 +1,86 @@
+"""One project per folder, whichever host owns the session.
+
+Codex names a project after its Codex App project; Claude and TRAE only know the
+folder. Grouping by those names split one folder into several groups (记账 vs
+MoneyManager). Here every session is mapped to the root of the repository it runs
+in (a subfolder or a git worktree counts as its main checkout; a folder inside a
+Codex App project counts as that project), and every session
+under one root gets the same name: the Codex project name when there is one,
+otherwise the folder name.
+"""
+from functools import lru_cache
+from pathlib import Path
+
+FALLBACK_NAME = '本地任务'
+
+
+@lru_cache(maxsize=1024)
+def _git_root(cwd):
+    """The main checkout of the git repository containing ``cwd``, or None."""
+    try:
+        path = Path(cwd)
+        for folder in (path, *path.parents):
+            marker = folder / '.git'
+            if marker.is_dir():
+                return str(folder)
+            if marker.is_file():
+                # A linked worktree: ".git" holds "gitdir: <main>/.git/worktrees/<name>".
+                text = marker.read_text(encoding='utf-8', errors='replace').strip()
+                if text.startswith('gitdir:'):
+                    gitdir = Path(text[len('gitdir:'):].strip())
+                    if not gitdir.is_absolute():
+                        gitdir = (folder / gitdir).resolve()
+                    parts = gitdir.parts
+                    if len(parts) >= 3 and parts[-2] == 'worktrees' and parts[-3] == '.git':
+                        main = Path(*parts[:-3])
+                        if main.is_dir():
+                            return str(main)
+                return str(folder)
+            if folder == Path.home():
+                return None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _inside(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def project_root(cwd, known_roots=()):
+    """The project folder for ``cwd``: its git checkout, lifted to the nearest
+    enclosing known project folder (Codex App projects need not be git repos)."""
+    if not isinstance(cwd, str) or not cwd.strip():
+        return ''
+    cwd = cwd.rstrip('/') or '/'
+    root = _git_root(cwd) or cwd
+    enclosing = [known for known in known_roots if _inside(root, known)]
+    return max(enclosing, key=len) if enclosing else root
+
+
+def apply(tasks, codex_roots=None):
+    """Set ``project_root`` and a shared ``project_name`` on each task in place.
+
+    ``codex_roots`` maps a Codex App project's root folder to its name.
+    """
+    names = {}
+    for root_path, name in (codex_roots or {}).items():
+        root = project_root(root_path)
+        if root and isinstance(name, str) and name.strip():
+            names.setdefault(root, name.strip())
+    known = tuple(names)
+    for task in tasks:
+        task['project_root'] = project_root(task.get('cwd'), known)
+    # A Codex session's own project assignment wins over a folder name.
+    for task in tasks:
+        root, name = task['project_root'], task.get('project_name')
+        if (root and task.get('provider', 'codex') == 'codex' and isinstance(name, str) and name.strip()
+                and name != Path(task.get('cwd') or '').name):
+            names.setdefault(root, name.strip())
+    for task in tasks:
+        root = task['project_root']
+        if root:
+            task['project_name'] = names.get(root) or Path(root).name or root
+        elif not task.get('project_name'):
+            task['project_name'] = FALLBACK_NAME
+    return tasks

@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import claude_integration as ci
+import claude_statusline
 import project_install
 
 FAKE_CLI = textwrap.dedent('''\
@@ -71,6 +72,11 @@ class ClaudeIntegrationTests(unittest.TestCase):
         env = patch.dict(os.environ, {'FAKE_CLAUDE_STATE': str(self.state)})
         env.start()
         self.addCleanup(env.stop)
+        # Installing the plugin also adds the usage status line; keep it off the real ~/.claude.
+        self.user_settings = self.tmp / 'home/.claude/settings.json'
+        home = patch.object(claude_statusline, '_user_settings', lambda home=None: self.user_settings)
+        home.start()
+        self.addCleanup(home.stop)
 
     def fake(self):
         return json.loads(self.state.read_text())
@@ -134,8 +140,10 @@ class ClaudeIntegrationTests(unittest.TestCase):
 
     def test_uninstall_keeps_selection_and_disable_forgets_it(self):
         ci.apply(self.data, self.source, self.cli)
+        self.assertIn('statusLine', json.loads(self.user_settings.read_text()), 'install adds the usage status line')
         result = ci.uninstall(self.data, self.cli)
-        self.assertEqual(result['removed'], [ci.PLUGIN_ID, 'marketplace:' + ci.MARKETPLACE])
+        self.assertEqual(result['removed'], [ci.PLUGIN_ID, 'marketplace:' + ci.MARKETPLACE, 'statusLine'])
+        self.assertNotIn('statusLine', json.loads(self.user_settings.read_text()))
         self.assertEqual((self.fake()['markets'], self.fake()['plugins']), ({}, {}))
         self.assertTrue(ci.read_registration(self.data)['enabled'])
         with patch.object(ci, 'cli_path', return_value=self.cli):

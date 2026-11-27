@@ -17,6 +17,7 @@ from app_native_bridge import NativeBusy, NativeUnavailable
 
 SID='01a1bf0d-720f-7763-b544-b8daa71b4042'
 OTHER='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
+SUGGESTION='This is an app-generated request for a suggested next user message. The user did not write this message.'
 
 
 def item(sid=SID,status='completed',updated=10):
@@ -108,11 +109,85 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertIn(SID,board.sessions)
         self.assertIn(SID,observations.read(self.path))
 
+    def test_restored_suggestion_is_removed_but_same_title_with_rollout_stays(self):
+        observations.upsert(self.path,[dict(item(SID),title=SUGGESTION,last_event='Interrupt'),
+                                       dict(item(OTHER),title=SUGGESTION,last_event='Interrupt')])
+        server.SESSIONS_DIR.mkdir()
+        (server.SESSIONS_DIR/f'rollout-{OTHER}.jsonl').write_text('{}\n')
+
+        board=self.board()
+        board.save_observed_sessions()
+
+        self.assertEqual(set(board.sessions),{OTHER})
+        self.assertEqual(set(observations.read(self.path)),{OTHER})
+
+    def test_suggestion_hook_does_not_create_a_task(self):
+        board=self.board()
+        handler=server.Handler.__new__(server.Handler);handler.server=board
+        event={'hook_event_name':'UserPromptSubmit','turn_id':'original-turn','cwd':'/own/project'}
+        handler.record_plugin_activity(dict(event,session_id=SID,prompt=SUGGESTION+'\n\nSuggest the next message.'))
+        handler.record_plugin_activity(dict(event,session_id=OTHER,prompt='Explain this message:\n'+SUGGESTION))
+        handler.record_plugin_activity(dict(event,session_id=SID,hook_event_name='Interrupt'))
+
+        self.assertEqual(set(board.sessions),{OTHER})
+        self.assertEqual(set(observations.read(self.path)),{OTHER})
+
     def test_live_persistence_preserves_a_concurrent_import_it_has_not_loaded(self):
         board=self.board();board.sessions[OTHER]=item(OTHER)
         observations.upsert(self.path,[item()])
         board.save_observed_sessions()
         self.assertEqual(set(observations.read(self.path)),{SID,OTHER})
+
+    def test_metadata_and_read_strip_synthetic_model_placeholders(self):
+        for bad in ('<synthetic>', '<unknown>', 'synthetic', 'null', '   '):
+            row = dict(item(SID), provider='claude', model=bad, effort='max')
+            cleaned = observations.metadata(row)
+            self.assertNotIn('model', cleaned, bad)
+            self.assertEqual(cleaned['effort'], 'max')
+
+        valid = observations.metadata(dict(item(SID), provider='claude', model='claude-fable-5-2'))
+        self.assertEqual(valid['model'], 'claude-fable-5-2')
+
+        poisoned = {
+            'version': 1,
+            'sessions': {
+                SID: dict(item(SID), provider='claude', model='<synthetic>', effort='max'),
+                OTHER: dict(item(OTHER), provider='claude', model='claude-opus-5-5', effort='high'),
+            },
+        }
+        self.path.write_text(json.dumps(poisoned), encoding='utf-8')
+        loaded = observations.read(self.path, restoring=True)
+        self.assertNotIn('model', loaded[SID])
+        self.assertEqual(loaded[SID]['effort'], 'max')
+        self.assertEqual(loaded[OTHER]['model'], 'claude-opus-5-5')
+
+    def test_force_stop_and_active_app_native_id_persist_but_strip_from_api_sessions(self):
+        row = dict(
+            item(SID, status='completed', updated=500),
+            provider='antigravity',
+            board_force_stopped_at=500.25,
+            active_app_native_id='11111111-2222-4333-8444-555555555555',
+        )
+        observations.upsert(self.path, [row])
+        loaded = observations.read(self.path, restoring=True)
+        self.assertEqual(loaded[SID]['board_force_stopped_at'], 500.25)
+        self.assertEqual(loaded[SID]['active_app_native_id'], '11111111-2222-4333-8444-555555555555')
+
+        board = self.board()
+        self.assertEqual(board.sessions[SID]['board_force_stopped_at'], 500.25)
+        self.assertEqual(board.sessions[SID]['active_app_native_id'], '11111111-2222-4333-8444-555555555555')
+
+        handler = server.Handler.__new__(server.Handler)
+        handler.server = board
+        handler.path = '/api/sessions'
+        handler.headers = {'Host': server.HOST}
+        handler.send_json = Mock()
+        with patch.object(server, 'relay_connected', return_value=False), \
+                patch.object(server.session_hosts, 'status', return_value={}):
+            handler.do_GET()
+        serialized = handler.send_json.call_args.args[1]['sessions'][0]
+        self.assertNotIn('board_force_stopped_at', serialized)
+        self.assertNotIn('active_app_native_id', serialized)
 
 
 class ImportObservedSessionsTest(unittest.TestCase):

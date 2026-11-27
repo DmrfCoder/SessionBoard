@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Antigravity Hook entry inside this project's runtime release.
+
+Posts the host's camelCase Hook payload to the loopback board and relays the
+board's ProtoJSON Hook output. Wait tickets (standby, command approval, remote
+question answer) hold the Hook process only while polling and immediately yield
+when the parent host cancels or exits.
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex/session-board-ui')
+MAX_INPUT = 2 * 1024 * 1024
+MAX_WAIT = 61 * 60
+POLL_INTERVAL = 1.0
+UNREACHABLE_GRACE = 60
+DECISION_EVENTS = {'Stop', 'PreToolUse'}
+REREGISTER_EVENTS = {'PreToolUse'}
+
+
+def arg_event(argv):
+    for index, item in enumerate(argv):
+        if item == '--event' and index + 1 < len(argv):
+            return argv[index + 1]
+    return None
+
+
+def default_output(event_name):
+    return {'decision': 'allow'} if event_name in DECISION_EVENTS else {}
+
+
+def post(path, payload, token, timeout=5):
+    client = http.client.HTTPConnection('127.0.0.1', int(os.environ.get('BOARD_PORT', '50544')), timeout=timeout)
+    try:
+        client.request('POST', path, body=json.dumps(payload, ensure_ascii=False).encode(),
+                       headers={'Content-Type': 'application/json', 'X-Board-Token': token})
+        response = client.getresponse()
+        value = json.loads(response.read(MAX_INPUT + 1))
+        if response.status != 200:
+            raise RuntimeError('board answered HTTP ' + str(response.status))
+        return value
+    finally:
+        client.close()
+
+
+def wait_for(ticket, token, parent, payload=None):
+    """Poll one ticket. Returns the Hook output dict or None (host proceeds normally)."""
+    deadline = time.monotonic() + MAX_WAIT
+    last_ok = time.monotonic()
+    event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
+    while time.monotonic() < deadline:
+        if os.getppid() != parent:
+            return None
+        try:
+            request = {'ticket': ticket}
+            if event_name in REREGISTER_EVENTS:
+                request['replay'] = True
+            value = post('/internal/antigravity-hooks/wait', request, token)
+            last_ok = time.monotonic()
+        except Exception:
+            if time.monotonic() - last_ok > UNREACHABLE_GRACE:
+                return None
+            try:
+                token = (DATA_DIR / 'token').read_text().strip() or token
+            except (OSError, UnicodeError):
+                pass
+            time.sleep(POLL_INTERVAL)
+            continue
+        if value.get('lost') and event_name in REREGISTER_EVENTS and isinstance(payload, dict):
+            try:
+                again = post('/internal/antigravity-hooks', dict(payload, replayed=True), token)
+            except Exception:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if isinstance(again.get('output'), dict):
+                return again['output']
+            wait = again.get('wait')
+            if not (isinstance(wait, dict) and isinstance(wait.get('ticket'), str)):
+                return None
+            ticket = wait['ticket']
+            time.sleep(POLL_INTERVAL)
+            continue
+        if value.get('lost'):
+            return None
+        if not value.get('done') and isinstance(value.get('ticket'), str):
+            ticket = value['ticket']
+        if value.get('done'):
+            return value.get('output') if isinstance(value.get('output'), dict) else None
+        time.sleep(POLL_INTERVAL)
+    return None
+
+
+def main():
+    parent = os.getppid()
+    explicit = arg_event(sys.argv[1:])
+    event_name = explicit
+    raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    output = None
+    try:
+        if len(raw) > MAX_INPUT:
+            raise ValueError('Hook input too large')
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError('Hook input must be an object')
+        if explicit:
+            payload['hookEventName'] = explicit
+        event_name = payload.get('hookEventName') or explicit
+        launch_id = os.environ.get('SESSION_BOARD_AGY_LAUNCH_ID')
+        if launch_id and 'launchId' not in payload:
+            payload['launchId'] = launch_id
+        if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
+            payload['cliRunner'] = True
+        root_session = os.environ.get('SESSION_BOARD_ROOT_SESSION')
+        if root_session and 'rootSessionId' not in payload:
+            payload['rootSessionId'] = root_session
+        from service_control import ensure_server
+        if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
+            token = (DATA_DIR / 'token').read_text().strip()
+            value = post('/internal/antigravity-hooks', payload, token)
+            output = value.get('output') if isinstance(value.get('output'), dict) else None
+            wait = value.get('wait')
+            if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
+                output = wait_for(wait['ticket'], token, parent, payload=payload)
+    except Exception as exc:
+        print(f'SessionBoard Antigravity observation unavailable: {type(exc).__name__}', file=sys.stderr)
+    if os.getppid() == parent:
+        final = output if isinstance(output, dict) else default_output(event_name)
+        sys.stdout.write(json.dumps(final, ensure_ascii=False))
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -2,10 +2,9 @@
 """Claude Code Hook entry inside this project's runtime release.
 
 Posts the host's Hook payload to the loopback board and relays the board's Hook
-output. When the board answers with a wait ticket (standby, remote approval or
-remote answer) this process polls the ticket and holds the host only while it
-polls. Any failure is silent for the host: the original Claude conversation
-never depends on the board being up.
+output. Normal wait tickets hold the host while polling. Official async
+re-wake listeners instead emit a marked board reason with exit 2 to wake the
+original host session. Re-wake failures produce no output and exit 0.
 """
 import http.client
 import json
@@ -18,8 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get('BOARD_DATA_DIR') or Path.home() / '.codex/session-board-ui')
 MAX_INPUT = 2 * 1024 * 1024
 MAX_WAIT = 61 * 60          # standby is capped at 60 minutes by the board
+MAX_REWAKE_WAIT = 24 * 60 * 60
+REWAKE_EVENTS = {'Stop', 'StopFailure', 'SessionStart'}
+
+
+def one_shot_run():
+    """`claude -p` and Agent SDK scripts (entrypoint sdk-*) wait for async hooks
+    before exiting, so an idle listener would keep them alive for up to a day."""
+    return os.environ.get('CLAUDE_CODE_ENTRYPOINT', '').startswith('sdk-')
+BOARD_MARKER = '【看板追问】'
 POLL_INTERVAL = 1.0
-UNREACHABLE_GRACE = 10      # stop holding the host if the board vanishes
+UNREACHABLE_GRACE = 60      # ride out a board restart before letting the host decide alone
+REWAKE_UNREACHABLE_GRACE = 180  # an idle listener holds nothing; ride out a board restart
 
 
 def post(path, payload, token, timeout=5):
@@ -36,21 +45,57 @@ def post(path, payload, token, timeout=5):
         client.close()
 
 
-def wait_for(ticket, token, parent):
-    """Poll one ticket. Returns the Hook output or None (host proceeds normally)."""
-    deadline = time.monotonic() + MAX_WAIT
+REREGISTER_EVENTS = {'PreToolUse', 'PermissionRequest'}
+
+
+def wait_for(ticket, token, parent, mode=None, native_id=None, payload=None):
+    """Poll one ticket. Returns the Hook output or None (host proceeds normally).
+
+    A question or approval whose ticket a board restart lost is registered again
+    from the original Hook payload, so it reappears on the board and the wait goes on.
+    """
+    deadline = time.monotonic() + (MAX_REWAKE_WAIT if mode == 'rewake' else MAX_WAIT)
     last_ok = time.monotonic()
+    grace = REWAKE_UNREACHABLE_GRACE if mode == 'rewake' else UNREACHABLE_GRACE
     while time.monotonic() < deadline:
         if os.getppid() != parent:
             return None  # our Hook client was stopped: never claim anything afterwards
         try:
-            value = post('/internal/claude-hooks/wait', {'ticket': ticket}, token)
+            request = {'ticket': ticket}
+            if isinstance(payload, dict) and payload.get('hook_event_name') in REREGISTER_EVENTS:
+                request['replay'] = True  # this wait can register its question again if the board lost it
+            if mode == 'rewake' and isinstance(native_id, str):
+                request['rearm'] = native_id  # lets a restarted board renew a lost listener
+            value = post('/internal/claude-hooks/wait', request, token)
             last_ok = time.monotonic()
         except Exception:
-            if time.monotonic() - last_ok > UNREACHABLE_GRACE:
+            if time.monotonic() - last_ok > grace:
                 return None
+            # A restarted board replaces its local token before accepting polls.
+            try:
+                token = (DATA_DIR / 'token').read_text().strip() or token
+            except (OSError, UnicodeError):
+                pass  # the token may not be ready while the board is starting
             time.sleep(POLL_INTERVAL)
             continue
+        if value.get('lost') and isinstance(payload, dict) and payload.get('hook_event_name') in REREGISTER_EVENTS:
+            try:
+                again = post('/internal/claude-hooks', payload, token)
+            except Exception:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if isinstance(again.get('output'), dict):
+                return again['output']
+            wait = again.get('wait')
+            if not (isinstance(wait, dict) and isinstance(wait.get('ticket'), str)):
+                return None
+            ticket = wait['ticket']
+            time.sleep(POLL_INTERVAL)
+            continue
+        if value.get('lost'):
+            return None
+        if not value.get('done') and isinstance(value.get('ticket'), str):
+            ticket = value['ticket']
         if value.get('done'):
             return value.get('output') if isinstance(value.get('output'), dict) else None
         time.sleep(POLL_INTERVAL)
@@ -59,6 +104,7 @@ def wait_for(ticket, token, parent):
 
 def main():
     parent = os.getppid()
+    rewake = '--rewake' in sys.argv[1:]
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     try:
         if len(raw) > MAX_INPUT:
@@ -66,6 +112,16 @@ def main():
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError('Hook input must be an object')
+        if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
+            payload['cliRunner'] = True
+        root_session = os.environ.get('SESSION_BOARD_ROOT_SESSION')
+        if root_session and 'rootSessionId' not in payload:
+            payload['rootSessionId'] = root_session
+        if rewake:
+            if (payload.get('hook_event_name') not in REWAKE_EVENTS or payload.get('agent_id') is not None
+                    or one_shot_run()):
+                return 0
+            payload['board_async_rewake'] = True
         from service_control import ensure_server
         if not ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
             return 0
@@ -74,12 +130,23 @@ def main():
         output = value.get('output') if isinstance(value.get('output'), dict) else None
         wait = value.get('wait')
         if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
-            output = wait_for(wait['ticket'], token, parent)
+            if not rewake or wait.get('kind') == 'rewake':
+                output = wait_for(wait['ticket'], token, parent, mode='rewake' if rewake else None,
+                                  native_id=payload.get('session_id'), payload=None if rewake else payload)
         if output is not None and os.getppid() == parent:
+            if rewake:
+                reason = output.get('reason')
+                if (set(output) == {'decision', 'reason'} and output.get('decision') == 'block'
+                        and isinstance(reason, str) and reason.startswith(BOARD_MARKER)):
+                    sys.stderr.write(reason)
+                    sys.stderr.flush()
+                    return 2
+                return 0
             sys.stdout.write(json.dumps(output, ensure_ascii=False))
             sys.stdout.flush()
     except Exception as exc:
-        print(f'SessionBoard observation unavailable: {type(exc).__name__}', file=sys.stderr)
+        if not rewake:
+            print(f'SessionBoard observation unavailable: {type(exc).__name__}', file=sys.stderr)
     return 0
 
 

@@ -27,8 +27,12 @@ if BASE_PATH and not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", BASE_P
     raise ValueError("Invalid board base path")
 TOKEN_HASH = Path(os.environ["BOARD_TOKEN_HASH_FILE"]).read_text().strip()
 PERSONAL_LINK = re.compile(r"^/([A-Za-z0-9_-]{16})/?$")
-TASK_WRITE = re.compile(r"^/api/sessions/[0-9a-f-]{36}/(?:followup|questions|approval|read|interrupt|confirmation(?:/resolve)?)$")
-IMAGE_UPLOAD = re.compile(r"^/api/sessions/[0-9a-f-]{36}/uploads$")
+TASK_WRITE = re.compile(r"^/api/sessions/[0-9a-f-]{36}/(?:followup|questions|approval|read|archive|title|interrupt|confirmation(?:/resolve)?)$")
+# A session's own images, and images pasted into a new-session draft before it exists.
+IMAGE_UPLOAD = re.compile(r"^/api/(?:sessions|drafts)/[0-9a-f-]{36}/uploads$")
+# The board's change stream (server-sent events) is relayed as it arrives, never buffered.
+EVENT_STREAM = "/api/events"
+EVENT_IDLE_TIMEOUT = 60  # the board pings every 15 s; silence this long means the tunnel is gone
 
 
 class Gateway(ThreadingHTTPServer):
@@ -45,15 +49,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body=b"", headers=()):
         self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
+        if not any(name.lower() == "cache-control" for name, _ in headers):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD" and status != 304:
             self.wfile.write(body)
 
     def valid_token(self, token):
@@ -110,10 +116,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/hook":
             self.reply(404)
             return
+        if self.command == "GET" and path == EVENT_STREAM:
+            self.stream(upstream_path)
+            return
         uploading = False
         if self.command in {"POST", "PUT"}:
             uploading = self.command == "POST" and bool(IMAGE_UPLOAD.fullmatch(path))
-            allowed = bool(TASK_WRITE.fullmatch(path) or (self.command == "POST" and path == "/api/threads") or uploading)
+            allowed = bool(TASK_WRITE.fullmatch(path) or (self.command == "POST" and path in {"/api/threads", "/api/antigravity-transport"}) or uploading)
             if not allowed or self.headers.get("Origin") not in PUBLIC_ORIGINS:
                 self.reply(403)
                 return
@@ -126,18 +135,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > (8 * 1024 * 1024 if uploading else 65536):
+            if length < 0 or length > (8 * 1024 * 1024 if uploading else 256 * 1024):
                 self.reply(413)
                 return
             body = self.rfile.read(length) if length else None
             connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=25)
             headers = {"Host": urlsplit(BOARD_ORIGIN).netloc, "Accept": self.headers.get("Accept", "*/*")}
+            if (ae := self.headers.get("Accept-Encoding")):
+                clean_ae = ae.replace("\r", "").replace("\n", "").strip()[:256]
+                if clean_ae:
+                    headers["Accept-Encoding"] = clean_ae
+            if self.command in {"GET", "HEAD"} and (inm := self.headers.get("If-None-Match")):
+                clean_inm = inm.replace("\r", "").replace("\n", "")[:512]
+                if clean_inm:
+                    headers["If-None-Match"] = clean_inm
             if self.command in {"POST", "PUT"}:
                 headers.update({"Origin": BOARD_ORIGIN, "Content-Type": content_type})
             connection.request(self.command, upstream_path, body=body, headers=headers)
             response = connection.getresponse()
             content = response.read()
-            if BASE_PATH and response.getheader("Content-Type", "").startswith("text/html"):
+            if response.status == 304:
+                content = b""
+            content_encoding = response.getheader("Content-Encoding")
+            if BASE_PATH and response.status != 304 and not content_encoding and response.getheader("Content-Type", "").startswith("text/html"):
                 content = content.replace(b"<head>", ("<head><meta name=\"board-base-path\" content=\"" + BASE_PATH + "\">").encode(), 1)
                 content = content.replace(b'src="/assets/', ('src="' + BASE_PATH + '/assets/').encode())
             response_headers = []
@@ -147,10 +167,61 @@ class Handler(BaseHTTPRequestHandler):
                     if name == "Location" and value.startswith("/") and not value.startswith("//"):
                         value = BASE_PATH + value
                     response_headers.append((name, value))
+            if content_encoding:
+                clean_ce = content_encoding.replace("\r", "").replace("\n", "").strip()[:64]
+                if clean_ce:
+                    response_headers.append(("Content-Encoding", clean_ce))
+            vary = response.getheader("Vary")
+            if vary:
+                clean_vary = vary.replace("\r", "").replace("\n", "").strip()[:128]
+                if clean_vary:
+                    response_headers.append(("Vary", clean_vary))
+            if self.command in {"GET", "HEAD"} and response.status in {200, 304}:
+                etag = response.getheader("ETag")
+                if etag:
+                    clean_etag = etag.replace("\r", "").replace("\n", "").strip()[:256]
+                    if clean_etag:
+                        response_headers.append(("ETag", clean_etag))
+                cache_control = response.getheader("Cache-Control")
+                if cache_control:
+                    clean_cc = cache_control.replace("\r", "").replace("\n", "").strip()[:256]
+                    if clean_cc.lower().startswith(("private", "no-store", "no-cache")):
+                        response_headers.append(("Cache-Control", clean_cc))
             self.reply(response.status, content, response_headers)
             connection.close()
         except (OSError, ValueError, http.client.HTTPException):
             self.reply(502, b"Mac board is unavailable", (("Content-Type", "text/plain; charset=utf-8"),))
+
+
+    def stream(self, upstream_path):
+        try:
+            connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=EVENT_IDLE_TIMEOUT)
+            connection.request("GET", upstream_path, headers={"Host": urlsplit(BOARD_ORIGIN).netloc, "Accept": "text/event-stream"})
+            response = connection.getresponse()
+        except (OSError, ValueError, http.client.HTTPException):
+            self.reply(502, b"Mac board is unavailable", (("Content-Type", "text/plain; charset=utf-8"),))
+            return
+        try:
+            if response.status != 200 or not response.getheader("Content-Type", "").startswith("text/event-stream"):
+                self.reply(response.status if response.status != 200 else 502, response.read(65536))
+                return
+            self.send_response(200)
+            for name, value in (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-store"),
+                                ("X-Accel-Buffering", "no"), ("X-Content-Type-Options", "nosniff"),
+                                ("Referrer-Policy", "no-referrer"), ("Connection", "close")):
+                self.send_header(name, value)
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = response.read1(4096)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            connection.close()
 
 
 def main():

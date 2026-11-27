@@ -1,0 +1,152 @@
+"""New tasks in any folder under home: browse, create a subfolder, trust it for Claude."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_claude_followups
+import claude_launch
+import folder_picker
+import server
+
+
+class Result:
+    def __init__(self, code=0):
+        self.returncode, self.stdout, self.stderr = code, '', ''
+
+
+class FolderPickerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(claude_launch.real_path(temporary.name))
+        (self.home / 'work' / 'app').mkdir(parents=True)
+        (self.home / '.hidden').mkdir()
+        (self.home / 'note.txt').write_text('x')
+        patcher = patch.object(folder_picker, 'HOME', self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_lists_only_visible_subfolders_inside_home(self):
+        listing = folder_picker.list_folders()
+        self.assertEqual(([f['name'] for f in listing['folders']], listing['parent']), (['work'], None))
+        inner = folder_picker.list_folders(str(self.home / 'work'))
+        self.assertEqual((inner['parent'], [f['name'] for f in inner['folders']]), (str(self.home), ['app']))
+        for outside in ('/etc', str(self.home.parent), 'relative', str(self.home / 'missing')):
+            with self.assertRaises(ValueError):
+                folder_picker.list_folders(outside)
+
+    def test_target_folder_creates_one_safe_subfolder(self):
+        made = folder_picker.target_folder(str(self.home / 'work'), ' 新项目 ')
+        self.assertEqual(made, str(self.home / 'work' / '新项目'))
+        self.assertTrue(os.path.isdir(made))
+        for bad in ('../escape', '.secret', 'a/b', '   '):
+            with self.assertRaises(ValueError):
+                folder_picker.target_folder(str(self.home / 'work'), bad)
+        with self.assertRaises(ValueError):
+            folder_picker.target_folder('/etc')
+
+    def test_trust_prompt_is_answered_only_when_it_appears(self):
+        logs = self.home / 'logs'
+        logs.mkdir()
+        native = '0b1c2d3e-0000-4000-8000-00000000000a'
+        sent, clock = [], [0.0]
+
+        def tick(seconds):
+            clock[0] += seconds
+            if clock[0] >= 2:  # the prompt shows up two seconds after launch
+                (logs / (native + '.log')).write_bytes('❯\x1b[3GNo,\x1b[7Gexit\r\nYes,\x1b[7GI\x1b[9Gtrust\x1b[15Gthis\x1b[20Gfolder\r\n'.encode())
+
+        answered = claude_launch.answer_trust_prompt(native, logs, run=lambda c, **k: sent.append(c) or Result(),
+                                                     sleep=tick, clock=lambda: clock[0])
+        self.assertTrue(answered)
+        self.assertEqual(sent, [['/usr/bin/screen', '-S', 'sb-claude-0b1c2d3e', '-p', '0', '-X', 'stuff', '\033[B\015']])
+        clock[0] = 0
+        self.assertFalse(claude_launch.answer_trust_prompt('0b1c2d3e-0000-4000-8000-00000000000b', logs,
+                                                           run=lambda c, **k: self.fail('no prompt, no keys'),
+                                                           sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                                                           clock=lambda: clock[0], wait=3))
+
+
+class FolderHttpTests(test_claude_followups.ClaudeFollowupTests):
+    def setUp(self):
+        super().setUp()
+        self.home = Path(claude_launch.real_path(str(self.root)))
+        (self.home / 'work').mkdir()
+        patcher = patch.object(folder_picker, 'HOME', self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.trusted = set()
+        patcher = patch.object(claude_launch, 'is_trusted', side_effect=lambda path, *a: claude_launch.real_path(path) in self.trusted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def create(self, local=True, **fields):
+        return self.call('POST', '/api/threads', {'prompt': '修复登录', **fields}, local=local)
+
+    def test_folder_listing_reports_claude_trust_and_local_browser(self):
+        status, value = self.call('GET', '/api/folders?path=' + str(self.home / 'work'))
+        self.assertEqual((status, value['path'], value['claudeTrusted'], value['local']),
+                         (200, str(self.home / 'work'), False, True))
+        self.assertEqual(self.call('GET', '/api/folders?path=/etc')[0], 400)
+
+    def test_claude_in_an_untrusted_folder_needs_explicit_trust(self):
+        folder = str(self.home / 'work')
+        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']) as build_cmd, \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner, \
+                patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
+            self.assertEqual(self.create(host='claude', folderPath=folder)[0], 400)
+            build_cmd.assert_not_called()
+            ensure_trust.assert_not_called()
+            # The person may confirm trust from outside too (relayed by the remote gateway).
+            status, _ = self.create(local=False, host='claude', folderPath=folder, newFolder='新项目', trustFolder=True)
+            self.assertEqual(status, 201)
+            expected_root = str(self.home / 'work' / '新项目')
+            self.assertEqual(build_cmd.call_args.args[0], expected_root)
+            ensure_trust.assert_called_once_with(expected_root)
+            runner.return_value.start.assert_called_once()
+
+    def test_claude_in_an_already_trusted_folder_works_remotely_without_answering(self):
+        folder = str(self.home / 'work')
+        self.trusted.add(folder)
+        with patch.object(server.cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']), \
+                patch.object(server.cli_turn_runner, 'CliTurnRunner') as runner, \
+                patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
+            self.assertEqual(self.create(local=False, host='claude', folderPath=folder)[0], 201)
+        ensure_trust.assert_not_called()
+        runner.return_value.start.assert_called_once()
+
+    def test_codex_folder_reuses_or_creates_a_project(self):
+        folder = str(self.home / 'work')
+        calls = []
+
+        def fake(requests, experimental=False):
+            method, params = requests[0]
+            calls.append(method)
+            if method == 'project/list':
+                return [{'data': [{'id': 'p-existing', 'roots': [{'path': '/elsewhere'}]}]}]
+            if method == 'project/create':
+                self.assertEqual({k: v for k, v in params.items() if k != 'idempotencyKey'},
+                                 {'name': 'work', 'roots': [{'path': folder}]})
+                self.assertTrue(params['idempotencyKey'])
+                return [{'project': {'id': 'p-new'}}]
+            raise AssertionError(method)
+
+        with patch.object(server, 'query_app_server', side_effect=fake):
+            self.assertEqual(server.codex_project_for(folder), 'p-new')
+        self.assertEqual(calls, ['project/list', 'project/create'])
+        with patch.object(server, 'query_app_server',
+                          return_value=[{'data': [{'id': 'p-same', 'roots': [{'path': folder}]}]}]):
+            self.assertEqual(server.codex_project_for(folder), 'p-same')
+
+
+def load_tests(loader, tests, pattern):
+    suite = unittest.TestSuite(loader.loadTestsFromTestCase(FolderPickerTests))
+    suite.addTests(FolderHttpTests(name) for name in vars(FolderHttpTests) if name.startswith('test_'))
+    return suite
+
+
+if __name__ == '__main__':
+    unittest.main()

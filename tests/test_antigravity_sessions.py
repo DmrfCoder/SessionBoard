@@ -1,0 +1,221 @@
+"""Unit tests for Antigravity transcript parsing, media, token stats, and project discovery."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import antigravity_followups as agy_queue
+import antigravity_hook_dispatch as agy_dispatch
+import antigravity_sessions as agy_sessions
+
+PNG_BYTES = (
+    b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+    b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0'
+    b'\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82'
+)
+
+
+class AntigravitySessionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.gemini = self.root / '.gemini'
+        self.native = '8408254c-bee0-420c-8323-d7b86519c2af'
+        self.logs = self.gemini / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs'
+        self.logs.mkdir(parents=True)
+
+    def write_jsonl(self, path, rows):
+        path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf-8')
+
+    def test_prefers_untruncated_full_transcript_and_extracts_messages_and_phases(self):
+        media_file = self.gemini / 'antigravity' / 'brain' / self.native / 'shot.png'
+        media_file.write_bytes(PNG_BYTES)
+        compact = self.logs / 'transcript.jsonl'
+        full = self.logs / 'transcript_full.jsonl'
+        self.write_jsonl(compact, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-19T15:00:00Z',
+             'content': '<USER_REQUEST>\n分析项目结构\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>',
+             'truncated_fields': ['content']},
+        ])
+        board_sys = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+            '<SYSTEM_MESSAGE>\n' + agy_queue.delivery_text('继续检查测试', 'req_12345678') + '\n</SYSTEM_MESSAGE>'
+        )
+        noise_sys = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+            '<SYSTEM_MESSAGE>\n[Message] background task finished\n</SYSTEM_MESSAGE>'
+        )
+        self.write_jsonl(full, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-19T15:00:00Z',
+             'content': '<USER_REQUEST>\n分析项目完整结构与模块职责\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>',
+             'media': [{'mime_type': 'image/png', 'uri': str(media_file)}]},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-19T15:00:02Z', 'input_tokens': 100, 'cache_read_tokens': 50, 'output_tokens': 20,
+             'tool_calls': [{'name': 'run_command', 'args': {'toolSummary': '"Run unit tests"'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-19T15:00:05Z', 'input_tokens': 200, 'cache_read_tokens': 100, 'output_tokens': 80,
+             'content': '这是第一轮完整结论。'},
+            {'step_index': 3, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+             'created_at': '2026-11-19T15:00:06Z', 'content': noise_sys},
+            {'step_index': 4, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+             'created_at': '2026-11-19T15:01:00Z', 'content': board_sys},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-19T15:01:05Z', 'input_tokens': 300, 'cache_read_tokens': 400, 'output_tokens': 50,
+             'content': '测试已全部通过。'},
+        ])
+
+        chosen = agy_sessions.find_transcript(self.native, hint=str(compact), gemini_home=self.gemini)
+        self.assertEqual(chosen, full)
+        self.assertEqual(agy_sessions.first_title(chosen), '分析项目完整结构与模块职责')
+        self.assertTrue(agy_sessions.receipt_matches(chosen, 'req_12345678'))
+        self.assertFalse(agy_sessions.receipt_matches(chosen, 'req_other999'))
+
+        raw_messages, _ = agy_sessions.read_messages(chosen)
+        settled = agy_sessions.with_phases(raw_messages, open_turn=False)
+        self.assertEqual([m['role'] for m in settled], ['user', 'assistant', 'assistant', 'user', 'assistant'])
+        self.assertEqual(settled[0]['text'], '分析项目完整结构与模块职责')
+        self.assertEqual(len(settled[0]['images']), 1)
+        self.assertEqual(settled[1]['phase'], 'commentary')
+        self.assertIn('Run unit tests', settled[1]['text'])
+        self.assertEqual(settled[2]['phase'], 'final_answer')
+        self.assertEqual(settled[3]['text'], '继续检查测试')
+        self.assertTrue(settled[3]['board'])
+        self.assertEqual(settled[3]['request_id'], 'req_12345678')
+        self.assertEqual(settled[4]['phase'], 'final_answer')
+
+        running = agy_sessions.with_phases(raw_messages, open_turn=True)
+        self.assertEqual(running[4]['phase'], 'commentary')
+
+        stats = agy_sessions.turn_stats(chosen)
+        self.assertEqual(stats, {'last_turn_tokens': 750})
+
+        img = agy_sessions.read_image(str(media_file), 'image/png', gemini_home=self.gemini)
+        self.assertEqual(img, ('image/png', PNG_BYTES))
+
+        outside = self.root / 'outside.png'
+        outside.write_bytes(PNG_BYTES)
+        self.assertIsNone(agy_sessions.read_image(str(outside), 'image/png', gemini_home=self.gemini))
+
+    def test_tool_summary_deduplication_rich_tools_and_error_message_steps(self):
+        path = self.logs / 'transcript_full.jsonl'
+        self.write_jsonl(path, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-20T10:00:00Z', 'content': '<USER_REQUEST>\n检查并重构\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-20T10:00:02Z',
+             'tool_calls': [
+                 {'name': 'edit_file', 'args': {'Path': '"/a/b/BudgetViews.swift"'}},
+                 {'name': 'edit_file', 'args': {'Path': '"/a/b/BudgetViews.swift"'}},
+                 {'name': 'edit_file', 'args': {'Path': '"/a/b/BudgetViews.swift"'}},
+                 {'name': 'invoke_subagent', 'args': {'TypeName': '"browser"', 'Role': '"UI Verifier"'}},
+                 {'name': 'ask_question', 'args': {
+                     'questions': json.dumps([{'question': '采用哪种路由方案？'}, {'question': '放行范围？'}], ensure_ascii=False)
+                 }},
+             ]},
+            {'step_index': 2, 'source': 'SYSTEM', 'type': 'ERROR_MESSAGE',
+             'created_at': '2026-11-20T10:00:05Z', 'error': 'API error (attempt 1): dial tcp timeout'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-20T10:00:10Z', 'content': '已完成全部重构。'},
+        ])
+        raw_messages, _ = agy_sessions.read_messages(path)
+        settled = agy_sessions.with_phases(raw_messages, open_turn=False)
+        self.assertEqual([m['phase'] for m in settled], [None, 'commentary', 'commentary', 'final_answer'])
+        self.assertIn('调用 `edit_file`：BudgetViews.swift ×3', settled[1]['text'])
+        self.assertIn('调用 `invoke_subagent`：browser · UI Verifier', settled[1]['text'])
+        self.assertIn('调用 `ask_question`：采用哪种路由方案？（共 2 题）', settled[1]['text'])
+        self.assertIn('系统重试/异常：API error (attempt 1)', settled[2]['text'])
+
+    def test_subagent_detection_and_transcript_path_validation(self):
+        sub_id = '11111111-2222-3333-4444-555555555555'
+        sub_logs = self.gemini / 'antigravity-ide' / 'brain' / sub_id / '.system_generated' / 'logs'
+        sub_logs.mkdir(parents=True)
+        sub_file = sub_logs / 'transcript.jsonl'
+        self.write_jsonl(sub_file, [
+            {'step_index': 0, 'source': 'SYSTEM', 'type': 'USER_INPUT', 'content': 'Subagent prompt'},
+        ])
+        self.assertTrue(agy_sessions.is_subagent_transcript(sub_file))
+        valid = agy_dispatch.transcript_path({'transcriptPath': str(sub_file)}, sub_id, gemini_home=self.gemini)
+        self.assertEqual(valid, str(sub_file.resolve()))
+        wrong_owner = agy_dispatch.transcript_path({'transcriptPath': str(sub_file)}, self.native, gemini_home=self.gemini)
+        self.assertIsNone(wrong_owner)
+
+    def test_known_projects_reads_folder_uris_and_skips_sidecars(self):
+        proj_dir = self.gemini / 'config' / 'projects'
+        proj_dir.mkdir(parents=True)
+        repo = self.root / 'MyRepo'
+        (repo / '.git').mkdir(parents=True)
+        (proj_dir / '1.json').write_text(json.dumps({
+            'id': 'p1', 'name': 'My Project',
+            'projectResources': {'resources': [{'gitFolder': {'folderUri': repo.as_uri()}}]},
+        }), encoding='utf-8')
+        (proj_dir / 'sidecar.json').write_text(json.dumps({
+            'id': 'p2', 'name': 'swarm/board', 'sidecar': {'sidecarId': 'swarm/board'},
+            'projectResources': {'resources': [{'gitFolder': {'folderUri': repo.as_uri()}}]},
+        }), encoding='utf-8')
+        projects = agy_sessions.known_projects(proj_dir)
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(projects[0]['name'], 'My Project')
+        self.assertTrue(projects[0]['isGitRepository'])
+
+    def test_discover_sessions_combines_summaries_db_and_brain_and_excludes_subagents(self):
+        import sqlite3
+        main_id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+        sub_id = 'ffffffff-1111-4222-8333-444444444444'
+        repo = self.root / 'SessionBoardRepo'
+        repo.mkdir()
+        # Write transcript for main_id in antigravity-ide and older CLI summary with step_index=-1
+        logs = self.gemini / 'antigravity-ide' / 'brain' / main_id / '.system_generated' / 'logs'
+        logs.mkdir(parents=True)
+        self.write_jsonl(logs / 'transcript.jsonl', [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-18T15:36:31Z', 'content': '<USER_REQUEST>\n原始提问标题\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-18T15:37:00Z', 'content': '已完成分析。',
+             'input_tokens': 300, 'cache_read_tokens': 100, 'output_tokens': 50},
+        ])
+        for app, status, mod_time, step_idx, ws in (
+            ('antigravity-cli', '', '2026-11-18 16:00:00+00:00', -1, ''),
+            ('antigravity', 'CASCADE_RUN_STATUS_IDLE', '2026-11-18 16:36:17+00:00', 12, json.dumps([repo.as_uri()])),
+        ):
+            app_dir = self.gemini / app
+            app_dir.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(app_dir / 'conversation_summaries.db')
+            con.execute('''CREATE TABLE conversation_summaries (
+                conversation_id TEXT, title TEXT, preview TEXT, step_count INT,
+                last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+                agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT,
+                not_fully_idle INT, killed INT, last_user_input_time TEXT,
+                last_user_input_step_index INT)''')
+            con.execute('CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)')
+            con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+                main_id, 'AI 总结标题', '预览', 20, mod_time, ws, status, '', '', 0, 0, 0,
+                '2026-11-18 16:29:13+00:00', step_idx,
+            ))
+            con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+                sub_id, '', '', 5, mod_time, ws, 'CASCADE_RUN_STATUS_IDLE', 'browser', main_id, 1, 0, 0,
+                '0001-01-01 00:00:00+00:00', -1,
+            ))
+            con.commit()
+            con.close()
+
+        sessions, subagents = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        self.assertIn(sub_id, subagents)
+        self.assertNotIn(main_id, subagents)
+        by_id = {item['native_session_id']: item for item in sessions}
+        self.assertIn(main_id, by_id)
+        self.assertNotIn(sub_id, by_id)
+        found = by_id[main_id]
+        self.assertEqual(found['title'], 'AI 总结标题')
+        self.assertEqual(found['cwd'], str(repo.resolve()))
+        self.assertTrue(found['idle'])
+        self.assertFalse(found['running'])
+        self.assertEqual(found['last_turn_tokens'], 450)
+
+
+if __name__ == '__main__':
+    unittest.main()

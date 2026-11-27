@@ -24,6 +24,7 @@ REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,100}')
 
 
 CLAUDE_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+ANTIGRAVITY_ID = CLAUDE_ID
 
 
 def canonical(provider, native_id):
@@ -34,6 +35,10 @@ def canonical(provider, native_id):
             raise ValueError('无效的 Claude 会话 ID')
         # Separate namespace: a Claude UUID can never alias a Codex thread.
         return str(uuid.uuid5(NAMESPACE, 'claude:'+native_id))
+    if provider == 'antigravity':
+        if not isinstance(native_id, str) or not ANTIGRAVITY_ID.fullmatch(native_id):
+            raise ValueError('无效的 Antigravity 会话 ID')
+        return str(uuid.uuid5(NAMESPACE, 'antigravity:'+native_id))
     if provider != 'trae' or not isinstance(native_id, str) or not TRAE_ID.fullmatch(native_id):
         raise ValueError('不支持的会话平台或原生会话 ID')
     return str(uuid.uuid5(NAMESPACE, 'trae:'+native_id))
@@ -435,9 +440,14 @@ def require_command(session_id, command, *, consume=True):
 def transcript(session_id):
     with closing(database()) as db:
         rows = db.execute('SELECT * FROM trae_messages WHERE session_id=? ORDER BY id', (session_id,)).fetchall()
-    messages = [{'role':r['role'], 'phase':'final_answer' if r['role']=='assistant' else None,
-                 'text':r['text'], 'timestamp':datetime.fromtimestamp(r['timestamp'],timezone.utc).isoformat(),
-                 'images':[], 'quote':None, 'confirmation_stage':None, 'context_attached':False} for r in rows]
+    messages = []
+    for r in rows:
+        item = {'role':r['role'], 'phase':'final_answer' if r['role']=='assistant' else None,
+                'text':r['text'], 'timestamp':datetime.fromtimestamp(r['timestamp'],timezone.utc).isoformat(),
+                'images':[], 'quote':None, 'confirmation_stage':None, 'context_attached':False}
+        if r['role'] == 'assistant':
+            item['reply_source'] = 'app'
+        messages.append(item)
     return {'messages':messages, 'revision':rows[-1]['id'] if rows else 0,
             'source':'trae_hooks', 'history_scope':'since_hook_install'}
 

@@ -6,3 +6,5 @@ node_modules/
 .data/
 artifacts/
 *.log
+
+.claude/settings.local.json

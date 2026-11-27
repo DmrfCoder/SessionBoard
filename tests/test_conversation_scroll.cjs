@@ -53,6 +53,7 @@ function fixture(){
   const {c,view,flush}=fixture();c.afterRender();view.scrollHeight=900;c.reset();c.afterRender();flush();
   assert.equal(view.scrollTop,400,'switching conversations must not retain old scroll position');
 }
-assert.ok(html.includes('generation!==selectionGeneration||data.revision<=shownRevision'),'out-of-order/old-selection responses must be rejected');
+assert.ok(html.includes("if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages("),'old-selection responses must be rejected');
+assert.ok(html.includes('function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy}'),'one conversation request at a time, so replies cannot land out of order');
 assert.ok(html.includes('messages.insertBefore(node,cursor)'),'unchanged message nodes must be retained');
 console.log('Conversation scroll regression checks passed');

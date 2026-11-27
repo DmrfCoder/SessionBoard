@@ -21,6 +21,10 @@ def main():
         source = event.get('source')
         if event.get('thread_source') == 'subagent' or isinstance(source, dict) and 'subagent' in source:
             return
+        if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
+            event['cli_runner'] = True
+        if os.environ.get('SESSION_BOARD_ROOT_SESSION'):
+            event.setdefault('root_session_id', os.environ['SESSION_BOARD_ROOT_SESSION'])
         from service_control import ensure_server
         if not ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
             return

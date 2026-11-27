@@ -30,6 +30,8 @@ class StandaloneBoardTest(unittest.TestCase):
             patch.object(gate, 'SETTINGS_FILE', self.data/'settings.json'),
             patch.object(gate, 'PENDING_FILE', self.data/'pending.json'),
             patch.object(gate, 'LOCK_FILE', self.data/'confirmation.lock'),
+            patch.object(server.session_hosts, 'DATA_DIR', self.data),
+            patch.object(server.session_hosts, 'DB', self.data/'hosts.sqlite3'),
             patch.object(server.session_hosts, 'owner', return_value={'provider': 'codex'}),
             patch.object(server, 'DATA_DIR', self.data)]
         for item in self.patches:
@@ -71,9 +73,9 @@ class StandaloneBoardTest(unittest.TestCase):
 
     def test_plain_followup_is_exact_and_has_no_archive_side_effect(self):
         handler = self.handler()
-        with patch.object(server, 'AppNativeBridge') as bridge:
+        with patch.object(server, 'AppServerBridge') as bridge:
             handler.handle_followup(SID)
-        self.assertEqual(bridge.call_args.args[1], QUESTION)
+        self.assertEqual(bridge.call_args.args[1], server.with_reply_language(QUESTION))
         bridge.return_value.start.assert_called_once()
         self.assertEqual(handler.send_json.call_args.args[0], 202)
         self.assertNotIn('topic_turn_id', handler.server.followups[SID])
@@ -81,7 +83,7 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_explicit_quote_is_validated_and_delivered_as_reference(self):
         quote = {'role':'assistant','text':'此前的结论','timestamp':None,'phase':'final_answer'}
         handler = self.handler({'prompt':QUESTION,'quote':quote,'client_request_id':'quoted-request'})
-        with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(server,'AppNativeBridge') as bridge:
+        with patch.object(server,'read_transcript',return_value={'messages':[quote]}), patch.object(server,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         sent = bridge.call_args.args[1]
         self.assertEqual(server.presented_prompt(sent)[:2], (QUESTION,quote))
@@ -90,9 +92,10 @@ class StandaloneBoardTest(unittest.TestCase):
     def test_confirm_modify_cancel_and_execute_remain_board_owned(self):
         gate.set_enabled(SID, True)
         handler = self.handler()
-        with patch.object(server,'AppNativeBridge') as bridge:
+        with patch.object(server,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
-        self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(QUESTION))
+        self.assertEqual(bridge.call_args.args[1],gate.make_confirmation_prompt(server.with_reply_language(QUESTION)))
+        self.assertTrue(bridge.call_args.kwargs['read_only'])
         state = handler.server.followups[SID]
         handler.server.sessions[SID]['status'] = 'running'
         server.Board.update_followup(handler.server,SID,status='running',turn_id='board-preview')
@@ -103,9 +106,10 @@ class StandaloneBoardTest(unittest.TestCase):
         self.assertTrue(state['confirmation_pending'])
         self.assertFalse(gate.should_block_tool(SID,'board-preview'))
         handler.read_browser_json.return_value = {'decision':'confirm'}
-        with patch.object(server,'AppNativeBridge') as confirmed:
+        with patch.object(server,'AppServerBridge') as confirmed:
             handler.handle_confirmation_resolve(SID)
-        self.assertEqual(confirmed.call_args.args[1],QUESTION)
+        self.assertEqual(confirmed.call_args.args[1],server.with_reply_language(QUESTION))
+        self.assertFalse(confirmed.call_args.kwargs['read_only'])
         self.assertFalse(state['confirmation_pending'])
         server.Board.update_followup(handler.server,SID,status='completed')
         self.assertIsNone(gate.pending_board_request(SID))
@@ -114,6 +118,14 @@ class StandaloneBoardTest(unittest.TestCase):
         handler.read_browser_json.return_value={'decision':'cancel'}
         handler.handle_confirmation_resolve(SID)
         self.assertIsNone(gate.pending_board_request(SID))
+
+    def test_reply_language_note_is_sent_but_never_shown(self):
+        sent = server.with_reply_language(QUESTION)
+        self.assertTrue(sent.endswith('</board-reply-language>'))
+        self.assertEqual(server.presented_prompt(sent)[:3], (QUESTION, None, None))
+        self.assertEqual(server.presented_prompt(gate.make_confirmation_prompt(sent))[:3], (QUESTION, None, 'preview'))
+        self.assertEqual(server.editable_prompt(sent), QUESTION)
+        self.assertIsNone(server.editable_prompt(None))
 
     def test_ordinary_original_prompts_are_not_captured_by_board_settings(self):
         gate.set_enabled(SID,True)
@@ -150,7 +162,7 @@ class StandaloneBoardTest(unittest.TestCase):
 
     def test_duplicate_uncertain_request_does_not_send_again(self):
         handler=self.handler();handler.server.followup_requests[f'{SID}:board-test-request']=1
-        with patch.object(server,'AppNativeBridge') as bridge:
+        with patch.object(server,'AppServerBridge') as bridge:
             handler.handle_followup(SID)
         bridge.assert_not_called()
         self.assertTrue(handler.send_json.call_args.args[1]['delivery_uncertain'])

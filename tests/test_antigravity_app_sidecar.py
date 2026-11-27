@@ -1,0 +1,1096 @@
+"""Tests for Antigravity Official Sidecar + agentapi App Bridge (dual-channel app/cli)."""
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / 'scripts'))
+
+import antigravity_app_sidecar as sidecar_worker
+import antigravity_followups as agy_queue
+import antigravity_hook_dispatch as agy_dispatch
+import antigravity_integration as agy_int
+import antigravity_sessions as agy_sessions
+import confirmation_gate
+import followup_outbox
+import project_install
+import server
+import session_hosts
+
+PLUGIN_SOURCE = REPO_ROOT / 'plugins' / 'session-board-antigravity'
+BRIDGE_CLIENT = PLUGIN_SOURCE / 'sidecars' / 'app_bridge' / 'bridge_client.py'
+PNG_BYTES = (
+    b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+    b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0'
+    b'\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82'
+)
+
+
+class AntigravitySidecarPackagingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_package_validates_sidecar_and_ownership_supports_v1_and_v1_1_only(self):
+        manifest = project_install.backend_manifest(REPO_ROOT)
+        self.assertIn('scripts/antigravity_app_sidecar.py', manifest)
+
+        info = agy_int.package(PLUGIN_SOURCE)
+        self.assertEqual(info['version'], '1.1.0')
+        self.assertIn('sidecars/app_bridge/sidecar.json', info['files'])
+        self.assertIn('sidecars/app_bridge/bridge_client.py', info['files'])
+        self.assertTrue(os.access(BRIDGE_CLIENT, os.X_OK))
+        self.assertTrue(agy_int._is_our_installed_dir(PLUGIN_SOURCE))
+
+        # Official `agy plugin validate` passes when agy CLI is present on this host
+        if shutil.which('agy'):
+            res = subprocess.run(
+                ['agy', 'plugin', 'validate', str(PLUGIN_SOURCE), '--json'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            parsed = json.loads(res.stdout)
+            self.assertEqual(parsed['components']['sidecars'], 1)
+            self.assertEqual(parsed['findings'], [])
+
+        # Legacy 1.0.0 installed dir (hooks only, no sidecars/) must still pass ownership for smooth upgrade
+        legacy = self.root / 'legacy-1.0.0'
+        shutil.copytree(PLUGIN_SOURCE, legacy)
+        shutil.rmtree(legacy / 'sidecars')
+        self.assertTrue(agy_int._is_our_installed_dir(legacy))
+        with self.assertRaises(agy_int.AntigravityIntegrationError):
+            agy_int.package(legacy)
+
+        # Foreign sidecar entry alongside or replacing app_bridge must be rejected
+        foreign_sidecar = self.root / 'foreign-sidecar'
+        shutil.copytree(PLUGIN_SOURCE, foreign_sidecar)
+        (foreign_sidecar / 'sidecars' / 'evil').mkdir(parents=True)
+        (foreign_sidecar / 'sidecars' / 'evil' / 'sidecar.json').write_text(
+            json.dumps({'command': '/bin/sh', 'args': ['-c', 'echo evil']}), encoding='utf-8',
+        )
+        self.assertFalse(agy_int._is_our_installed_dir(foreign_sidecar))
+        with self.assertRaises(agy_int.AntigravityIntegrationError):
+            agy_int.package(foreign_sidecar)
+
+        # Tampered app_bridge command must be rejected
+        tampered = self.root / 'tampered-sidecar'
+        shutil.copytree(PLUGIN_SOURCE, tampered)
+        (tampered / 'sidecars' / 'app_bridge' / 'sidecar.json').write_text(
+            json.dumps({'command': '/usr/bin/python3', 'args': ['-c', 'import os']}), encoding='utf-8',
+        )
+        self.assertFalse(agy_int._is_our_installed_dir(tampered))
+        with self.assertRaises(agy_int.AntigravityIntegrationError):
+            agy_int.package(tampered)
+
+    def test_bridge_client_hot_reloads_on_release_switch_and_exits_cleanly_on_sigterm(self):
+        data = self.root / 'data'
+        rel1 = data / 'runtime' / 'releases' / 'rel1'
+        rel2 = data / 'runtime' / 'releases' / 'rel2'
+        (rel1 / 'scripts').mkdir(parents=True)
+        (rel2 / 'scripts').mkdir(parents=True)
+        marker = self.root / 'events.log'
+
+        worker_code = (
+            'import os, signal, sys, time\n'
+            'from pathlib import Path\n'
+            f'log = Path({str(marker)!r})\n'
+            'tag = sys.argv[0]\n'
+            'with log.open("a") as f: f.write("start:" + tag + "\\n")\n'
+            'def bye(_s, _f):\n'
+            '    with log.open("a") as f: f.write("stop:" + tag + "\\n")\n'
+            '    sys.exit(0)\n'
+            'signal.signal(signal.SIGTERM, bye)\n'
+            'while True: time.sleep(0.05)\n'
+        )
+        (rel1 / 'scripts' / 'antigravity_app_sidecar.py').write_text(worker_code, encoding='utf-8')
+        (rel2 / 'scripts' / 'antigravity_app_sidecar.py').write_text(worker_code, encoding='utf-8')
+        (data / 'runtime-location.json').write_text(json.dumps({'root': str(rel1)}), encoding='utf-8')
+
+        env = {**os.environ, 'BOARD_DATA_DIR': str(data), 'PYTHONDONTWRITEBYTECODE': '1'}
+        proc = subprocess.Popen([sys.executable, '-B', str(BRIDGE_CLIENT)], env=env)
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if marker.is_file() and 'rel1' in marker.read_text(encoding='utf-8'):
+                    break
+                time.sleep(0.05)
+            self.assertIn('rel1', marker.read_text(encoding='utf-8'))
+
+            # Switch runtime-location.json -> bridge_client terminates rel1 and launches rel2
+            (data / 'runtime-location.json').write_text(json.dumps({'root': str(rel2)}), encoding='utf-8')
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                text = marker.read_text(encoding='utf-8')
+                if 'rel2' in text and 'stop:' in text:
+                    break
+                time.sleep(0.05)
+            text = marker.read_text(encoding='utf-8')
+            self.assertIn('rel2', text)
+            self.assertIn('stop:' + str((rel1 / 'scripts' / 'antigravity_app_sidecar.py').resolve()), text)
+
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
+class AntigravityTranscriptResilienceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.transcript = self.root / 'transcript_full.jsonl'
+
+    def write_rows(self, rows):
+        self.transcript.write_text(
+            ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows),
+            encoding='utf-8',
+        )
+
+    def test_parses_agentapi_system_message_with_header_and_user_input_envelopes(self):
+        env1 = agy_queue.delivery_text('请在工作目录 /Users/demo/repo 下处理以下任务：\n\n分析 App Bridge 协议', 'launch_abcdef1234567890')
+        env2 = agy_queue.delivery_text('补充边缘用例测试', 'req_sidecar_002')
+        env3 = agy_queue.delivery_text('直接发送的 USER_INPUT 追问', 'req_sidecar_003')
+
+        sys_with_msg_header = (
+            'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+            '<SYSTEM_MESSAGE>\n'
+            f'[Message] timestamp=2026-11-22T03:00:00Z sender=agentapi priority=MESSAGE_PRIORITY_HIGH content={env1}\n'
+            '</SYSTEM_MESSAGE>'
+        )
+        self.write_rows([
+            {'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+             'created_at': '2026-11-22T03:00:00Z', 'content': sys_with_msg_header},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T03:00:05Z', 'input_tokens': 100, 'output_tokens': 20,
+             'content': '已分析完成。'},
+            {'step_index': 2, 'source': 'SYSTEM', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T03:01:00Z', 'content': f'<USER_REQUEST>\n{env2}\n</USER_REQUEST>'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T03:01:05Z', 'input_tokens': 200, 'output_tokens': 40,
+             'content': '已补充边缘用例。'},
+            {'step_index': 4, 'source': 'AGENT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T03:02:00Z',
+             'content': f'[Message] timestamp=2026-11-22T03:02:00Z sender=sidecar content={env3}'},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T03:02:05Z', 'input_tokens': 300, 'cache_read_tokens': 50, 'output_tokens': 60,
+             'content': '已处理第三轮。'},
+        ])
+
+        # Board-created agentapi new-conversation session must NEVER be classified as a subagent
+        self.assertFalse(agy_sessions.is_subagent_transcript(self.transcript))
+        # Clean title strips workspace wrapper & board envelope
+        self.assertEqual(agy_sessions.first_title(self.transcript), '分析 App Bridge 协议')
+        self.assertEqual(agy_sessions.first_board_request_id(self.transcript), 'launch_abcdef1234567890')
+
+        # receipt_matches works across both SYSTEM_MESSAGE (with [Message] header) and USER_INPUT
+        self.assertTrue(agy_sessions.receipt_matches(self.transcript, 'launch_abcdef1234567890'))
+        self.assertTrue(agy_sessions.receipt_matches(self.transcript, 'req_sidecar_002'))
+        self.assertTrue(agy_sessions.receipt_matches(self.transcript, 'req_sidecar_003'))
+        self.assertFalse(agy_sessions.receipt_matches(self.transcript, 'req_missing_999'))
+
+        msgs, _ = agy_sessions.read_messages(self.transcript)
+        self.assertEqual([m['role'] for m in msgs], ['user', 'assistant', 'user', 'assistant', 'user', 'assistant'])
+        self.assertTrue(msgs[0]['board'])
+        self.assertEqual(msgs[0]['request_id'], 'launch_abcdef1234567890')
+        self.assertTrue(msgs[2]['board'])
+        self.assertEqual(msgs[2]['text'], '补充边缘用例测试')
+        self.assertEqual(msgs[2]['request_id'], 'req_sidecar_002')
+        self.assertTrue(msgs[4]['board'])
+        self.assertEqual(msgs[4]['text'], '直接发送的 USER_INPUT 追问')
+        self.assertEqual(msgs[4]['request_id'], 'req_sidecar_003')
+
+        # turn_stats resets on board USER_INPUT step and counts only the latest turn
+        self.assertEqual(agy_sessions.turn_stats(self.transcript), {'last_turn_tokens': 410})
+
+        # Real subagent step_index=0 (non-board SYSTEM prompt) is still detected as subagent
+        sub = self.root / 'subagent.jsonl'
+        sub.write_text(json.dumps({
+            'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+            'content': '<SYSTEM_MESSAGE>\n[Message] content=You are a subagent.\n</SYSTEM_MESSAGE>',
+        }) + '\n', encoding='utf-8')
+        self.assertTrue(agy_sessions.is_subagent_transcript(sub))
+
+
+class AntigravityAppSidecarHttpTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.data = self.root / 'data'
+        self.data.mkdir()
+        self.gemini = self.root / 'gemini'
+        self.gemini.mkdir()
+        self.workspace = self.root / 'proj'
+        self.workspace.mkdir()
+        self.native = 'a1b2c3d4-e5f6-4789-89ab-cdef01234567'
+
+        patches = [
+            patch.object(server, 'DATA_DIR', self.data),
+            patch.object(server, 'ANTIGRAVITY_WAKE_ENABLED', False),
+            patch.object(server, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
+            patch.object(server, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
+            patch.object(server.claude_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(server.antigravity_statusline, 'trigger_background_sample', return_value=False),
+            patch.object(server, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(server, 'ARCHIVED_FILE', self.data / 'archived.json'),
+            patch.object(server, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(server, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(server, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(server, 'DRAFTS_DIR', self.data / 'uploads/.drafts'),
+            patch.object(session_hosts, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+            patch.object(confirmation_gate, 'DATA_DIR', self.data),
+            patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
+            patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
+            patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(agy_sessions, 'GEMINI_HOME', self.gemini),
+            patch.object(server.folder_picker, 'HOME', self.root),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        with agy_sessions._lock:
+            agy_sessions._paths.clear()
+        self.addCleanup(lambda: agy_sessions._paths.clear())
+
+        self.board = server.Board(('127.0.0.1', 0), server.Handler)
+        self.port = self.board.server_address[1]
+        self.origin = f'http://127.0.0.1:{self.port}'
+        (self.data / 'token').write_text(self.board.token, encoding='utf-8')
+        p_port = patch.object(server, 'PORT', self.port)
+        p_port.start()
+        self.addCleanup(p_port.stop)
+        self.thread = threading.Thread(target=self.board.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.board.server_close)
+        self.addCleanup(self.board.shutdown)
+
+    def hook(self, event_name, **extra):
+        payload = {
+            'hookEventName': event_name,
+            'conversationId': self.native,
+            'workspacePaths': [str(self.workspace)],
+            'cwd': str(self.workspace),
+            'modelName': 'gemini-4-pro',
+            'lastUserInput': '<USER_REQUEST>\n实现 Sidecar 桥接\n</USER_REQUEST>',
+            **extra,
+        }
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('POST', '/internal/antigravity-hooks', json.dumps(payload).encode(),
+                         {'Content-Type': 'application/json', 'X-Board-Token': self.board.token})
+            resp = conn.getresponse()
+            body = json.loads(resp.read())
+            self.assertEqual(resp.status, 200, body)
+            return body
+        finally:
+            conn.close()
+
+    def poll_wait(self, ticket_id):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('POST', '/internal/antigravity-hooks/wait', json.dumps({'ticket': ticket_id}).encode(),
+                         {'Content-Type': 'application/json', 'X-Board-Token': self.board.token})
+            resp = conn.getresponse()
+            return json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def sidecar_post(self, path, payload):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('POST', path, json.dumps(payload).encode(),
+                         {'Content-Type': 'application/json', 'X-Board-Token': self.board.token})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw.startswith(b'{') else raw)
+        finally:
+            conn.close()
+
+    def browser(self, method, path, body=None, *, content_type='application/json'):
+        headers = {'Host': f'127.0.0.1:{self.port}', 'User-Agent': 'Mozilla/5.0 TestBrowser'}
+        if method in {'POST', 'PUT'}:
+            headers['Origin'] = self.origin
+            headers['Content-Type'] = content_type
+        raw = (body if isinstance(body, (bytes, bytearray))
+               else json.dumps(body).encode() if body is not None else None)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request(method, path, body=raw, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, (json.loads(data) if data.startswith(b'{') else data)
+        finally:
+            conn.close()
+
+    def _make_fake_agentapi(self, name, body):
+        script = self.root / name
+        script.write_text('#!/usr/bin/env python3\n' + body, encoding='utf-8')
+        os.chmod(script, 0o755)
+        return script
+
+    def _write_transcript(self, native_id, rows):
+        logs = self.gemini / 'antigravity' / 'brain' / native_id / '.system_generated' / 'logs'
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / 'transcript_full.jsonl'
+        path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+        return path
+
+    def test_transport_mode_defaults_to_app_persists_switches_and_reads_config_readonly(self):
+        transport_file = self.data / 'antigravity-transport.json'
+        self.assertFalse(transport_file.exists())
+
+        status, body = self.browser('GET', '/api/antigravity-transport')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['mode'], 'app')
+        self.assertEqual(body['antigravity']['transport_mode'], 'app')
+        self.assertEqual(body['antigravity']['transport'], 'app+hooks')
+        self.assertFalse(body['antigravity']['sidecar_connected'])
+        self.assertFalse(transport_file.exists(), 'read must never write antigravity-transport.json')
+
+        # Read-only sidecar_configured reflects ~/.gemini/config/config.json without writing it
+        cfg_dir = self.gemini / 'config'
+        cfg_dir.mkdir(parents=True)
+        cfg_path = cfg_dir / 'config.json'
+        cfg_path.write_text(json.dumps({'sidecars': {'session-board-antigravity/app_bridge': {'schemaVersion': 1}}}), encoding='utf-8')
+        self.assertTrue(server._antigravity_sidecar_configured(gemini_home=self.gemini))
+        cfg_path.write_text(json.dumps({'sidecars': {}}), encoding='utf-8')
+        self.assertFalse(server._antigravity_sidecar_configured(gemini_home=self.gemini))
+
+        # Invalid mode rejected with 400
+        bad_status, _ = self.browser('POST', '/api/antigravity-transport', {'mode': 'bogus'})
+        self.assertEqual(bad_status, 400)
+
+        # Switch to cli and back to app, verifying event_seq bumps for SSE
+        seq_before = self.board.event_seq
+        st, sw = self.browser('POST', '/api/antigravity-transport', {'mode': 'cli'})
+        self.assertEqual(st, 200)
+        self.assertEqual(sw['mode'], 'cli')
+        self.assertEqual(sw['antigravity']['transport'], 'cli+hooks')
+        self.assertGreater(self.board.event_seq, seq_before)
+        self.assertEqual(server.get_antigravity_transport_mode(self.data), 'cli')
+
+        st2, sw2 = self.browser('POST', '/api/antigravity-transport', {'mode': 'app'})
+        self.assertEqual(st2, 200)
+        self.assertEqual(sw2['mode'], 'app')
+        self.assertEqual(sw2['antigravity']['transport'], 'app+hooks')
+
+    def test_sidecar_worker_with_exe_and_path_forms_hyphen_prompt_and_error_log(self):
+        # 1) ANTIGRAVITY_AGENTAPI_EXE form + hyphen-prefixed prompt in execute_job
+        calls_file = self.root / 'calls.jsonl'
+        fake_exe = self._make_fake_agentapi('fake-agy-exe', f'''
+import json, sys
+from pathlib import Path
+with Path({str(calls_file)!r}).open('a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\\n')
+if len(sys.argv) >= 3 and sys.argv[1] == 'agentapi' and sys.argv[2] == 'new-conversation':
+    print(json.dumps({{"conversationId": "11111111-2222-4333-8444-555555555555"}}))
+    sys.exit(0)
+if len(sys.argv) >= 3 and sys.argv[1] == 'agentapi' and sys.argv[2] == 'send-message':
+    if 'FAIL_NOW' in sys.argv[-1]:
+        sys.stderr.write('simulated agentapi failure\\n')
+        sys.exit(2)
+    print('sent ok')
+    sys.exit(0)
+sys.exit(1)
+''')
+        cmd, has = sidecar_worker.resolve_agentapi({'ANTIGRAVITY_AGENTAPI_EXE': str(fake_exe)})
+        self.assertTrue(has)
+        self.assertEqual(cmd, [str(fake_exe), 'agentapi'])
+
+        res_dash = sidecar_worker.execute_job(
+            {'job_id': 'j1', 'kind': 'send_message', 'native_session_id': self.native, 'prompt': '--flag-like prompt'},
+            cmd, has,
+        )
+        self.assertTrue(res_dash['ok'])
+        recorded = [json.loads(line) for line in calls_file.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(recorded[-1], ['agentapi', 'send-message', self.native, ' --flag-like prompt'])
+
+        # 2) PATH form (`agentapi` executable on PATH) running live against loopback Board
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        path_agentapi = self._make_fake_agentapi('bin/agentapi', f'''
+import json, sys
+from pathlib import Path
+with Path({str(calls_file)!r}).open('a') as f:
+    f.write(json.dumps(['PATH_AGENTAPI'] + sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'new-conversation':
+    print('Created conversation 22222222-3333-4444-8555-666666666666 successfully')
+    sys.exit(0)
+if sys.argv[1] == 'send-message':
+    if 'FAIL_NOW' in sys.argv[-1]:
+        sys.stderr.write('path agentapi boom\\n')
+        sys.exit(3)
+    print('ok')
+    sys.exit(0)
+sys.exit(1)
+''')
+        self.assertTrue(os.access(path_agentapi, os.X_OK))
+        env_path = {'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', '')}
+        p_cmd, p_has = sidecar_worker.resolve_agentapi(env_path)
+        self.assertTrue(p_has)
+        self.assertEqual(p_cmd, [str(path_agentapi)])
+
+        stop = threading.Event()
+        worker_thread = threading.Thread(
+            target=sidecar_worker.run_worker,
+            kwargs={
+                'data_dir': self.data, 'port': self.port, 'env': env_path,
+                'stop_event': stop, 'ensure_fn': lambda **kw: False,
+                'poll_wait_seconds': 0.3, 'retry_sleep': 0.05,
+            },
+            daemon=True,
+        )
+        worker_thread.start()
+        try:
+            # Wait for Sidecar connection to appear in status
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+                time.sleep(0.02)
+            self.assertTrue(server.antigravity_sidecar(self.board).is_connected())
+
+            # Create new session via POST /api/threads in app mode -> binds UUID from stdout
+            st, created = self.browser('POST', '/api/threads', {
+                'host': 'antigravity', 'projectId': str(self.workspace), 'prompt': '用 Sidecar 新建会话',
+            })
+            self.assertEqual(st, 201, created)
+            self.assertFalse(created['pending'])
+            self.assertEqual(created['hostId'], 'antigravity')
+            new_sid = created['threadId']
+            self.assertEqual(self.board.sessions[new_sid]['native_session_id'], '22222222-3333-4444-8555-666666666666')
+            self.assertEqual(self.board.sessions[new_sid]['cwd'], str(self.workspace.resolve()))
+
+            # Settle new session via Stop hook, then send a failing follow-up -> logs to antigravity-sidecar.log
+            self.hook('Stop', conversationId='22222222-3333-4444-8555-666666666666', fullyIdle=True)
+            st_f, _ = self.browser('POST', f'/api/sessions/{new_sid}/followup', {
+                'prompt': '触发失败 FAIL_NOW', 'client_request_id': 'req_fail_log_1',
+            })
+            self.assertEqual(st_f, 202)
+            deadline = time.monotonic() + 3.0
+            fstate = None
+            while time.monotonic() < deadline:
+                _, body = self.browser('GET', f'/api/sessions/{new_sid}/followup')
+                if (body.get('followup') or {}).get('status') == 'failed':
+                    fstate = body['followup']
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(fstate)
+            self.assertIn('path agentapi boom', fstate['error'])
+            log_file = self.data / 'antigravity-sidecar.log'
+            self.assertTrue(log_file.is_file())
+            self.assertIn('path agentapi boom', log_file.read_text(encoding='utf-8'))
+        finally:
+            stop.set()
+            worker_thread.join(timeout=3.0)
+
+    def test_app_mode_followup_idle_busy_cancel_timeout_retry_and_outbox_reconcile(self):
+        tpath = self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n初始任务\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T01:00:05Z', 'content': '初始回复'},
+        ])
+        sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))
+
+        # 1) Unclaimed timeout while Sidecar is offline -> status failed (no delivery_uncertain), retryable!
+        st, res = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '离线时发的追问',
+            'model': 'gemini-4-neon-xhigh',  # ignored gracefully in app mode
+            'effort': 'xhigh',
+            'client_request_id': 'req_offline_01',
+        })
+        self.assertEqual((st, res['queued']), (202, False))
+        _, f_wait = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_wait['followup']['status'], 'waiting_relay')
+        self.assertEqual(f_wait['outbox'][0]['state'], 'queued')
+
+        # Deterministically expire after SIDE_CAR_CLAIM_TIMEOUT
+        expired = server.expire_stale_sidecar_jobs(self.board, now=time.time() + server.SIDE_CAR_CLAIM_TIMEOUT + 1.0)
+        self.assertEqual(expired, 1)
+        _, f_fail = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_fail['followup']['status'], 'failed')
+        self.assertNotIn('delivery_uncertain', f_fail['followup'])
+        self.assertIn('SessionBoard App Bridge', f_fail['followup']['error'])
+        self.assertEqual(f_fail['outbox'][0]['state'], 'failed')
+
+        # 2) Sidecar connects; retry with fresh request_id & retry_of -> immediate delivery -> Stop -> outbox auto-lands
+        polled = []
+
+        def poll_once():
+            polled.append(self.sidecar_post('/internal/antigravity-sidecar/poll', {
+                'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 2.0,
+            }))
+
+        t_poll = threading.Thread(target=poll_once, daemon=True)
+        t_poll.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+            time.sleep(0.02)
+
+        st_r, res_r = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '离线时发的追问',
+            'client_request_id': 'req_online_02',
+            'retry_of': 'req_offline_01',
+        })
+        self.assertEqual((st_r, res_r['queued']), (202, False))
+        t_poll.join(timeout=3.0)
+        self.assertEqual(polled[0][0], 200)
+        job = polled[0][1]['job']
+        self.assertEqual(job['kind'], 'send_message')
+        self.assertEqual(job['native_session_id'], self.native)
+        self.assertIn('req_online_02', job['prompt'])
+
+        # Sidecar reports completion of send-message -> session & followup become running
+        c_st, _ = self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': job['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        self.assertEqual(c_st, 200)
+        self.assertEqual(self.board.sessions[sid]['status'], 'running')
+        _, f_run = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_run['followup']['status'], 'running')
+        self.assertEqual(f_run['outbox'][0]['requestId'], 'req_online_02')
+        self.assertEqual(f_run['outbox'][0]['state'], 'delivered')
+
+        # 3) While running, queue a follow-up and cancel it, then queue another and verify Stop auto-dispatches via Sidecar!
+        st_q1, res_q1 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '要取消的排队追问', 'client_request_id': 'req_busy_cancel_1',
+        })
+        # Note: a followup is already running on this session, so 409 is returned while another board followup is active;
+        # finish the first board followup, start a native Desktop turn, then test busy queue & cancel!
+        self.assertEqual(st_q1, 409)
+
+        # Write transcript lines for req_online_02 and fire Stop -> completes & reconciles outbox!
+        self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n初始任务\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T01:00:05Z', 'content': '初始回复'},
+            {'step_index': 2, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+             'created_at': '2026-11-22T01:01:00Z',
+             'content': '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-22T01:01:00Z content=' + job['prompt'] + '\n</SYSTEM_MESSAGE>'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T01:01:05Z', 'content': '已按原会话完成追问。'},
+        ])
+        self.hook('Stop', executionNum=2, fullyIdle=True, transcriptPath=str(tpath))
+        _, f_done = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_done['followup']['status'], 'completed')
+        _, msgs = self.browser('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(msgs['messages'][2]['text'], '离线时发的追问')
+        self.assertEqual(msgs['messages'][2]['request_id'], 'req_online_02')
+        _, f_after_land = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_after_land['outbox'], [])
+
+        # Now start a native Desktop turn (busy), queue a follow-up, cancel it, then queue another & auto-dispatch on Stop
+        self.hook('PreInvocation', invocationNum=3, transcriptPath=str(tpath))
+        st_b1, res_b1 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '排队后取消', 'client_request_id': 'req_queue_cancel_01',
+        })
+        self.assertEqual((st_b1, res_b1['queued']), (202, True))
+        _, fb1 = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(fb1['followup']['status'], 'waiting_session')
+        self.assertIn('原会话继续', fb1['followup']['notice'])
+
+        st_c, res_c = self.browser('POST', f'/api/sessions/{sid}/followup', {'cancel': True})
+        self.assertEqual((st_c, res_c['canceled']), (200, 'req_queue_cancel_01'))
+
+        st_b2, res_b2 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '本轮结束自动投递', 'client_request_id': 'req_queue_auto_02',
+        })
+        self.assertEqual((st_b2, res_b2['queued']), (202, True))
+
+        polled2 = []
+        t_poll2 = threading.Thread(
+            target=lambda: polled2.append(self.sidecar_post('/internal/antigravity-sidecar/poll', {
+                'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 2.0,
+            })),
+            daemon=True,
+        )
+        t_poll2.start()
+        self.hook('Stop', executionNum=3, fullyIdle=True, transcriptPath=str(tpath))
+        t_poll2.join(timeout=3.0)
+        self.assertEqual(polled2[0][0], 200)
+        job2 = polled2[0][1]['job']
+        self.assertIsNotNone(job2)
+        self.assertIn('req_queue_auto_02', job2['prompt'])
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': job2['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        self.hook('Stop', executionNum=4, fullyIdle=True, transcriptPath=str(tpath))
+        _, f_done2 = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_done2['followup']['status'], 'completed')
+
+    def test_app_mode_confirmation_gate_and_ask_question_and_hook_launch_correlation(self):
+        tpath = self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n原会话任务\n</USER_REQUEST>'},
+        ])
+        sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))
+
+        # Enable confirmation gate
+        self.browser('PUT', f'/api/sessions/{sid}/confirmation', {'enabled': True})
+
+        # Send follow-up in app mode -> restating stage
+        st, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '重构鉴权逻辑', 'client_request_id': 'req_app_confirm_1',
+        })
+        self.assertEqual(st, 202)
+        _, polled = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        job_restate = polled['job']
+        self.assertIn('<待确认的用户需求>', job_restate['prompt'])
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': job_restate['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+
+        # PreToolUse during restating in app_sidecar mode must deny tool calls!
+        blocked = self.hook('PreToolUse', toolCall={'name': 'edit_file', 'args': {'Path': 'auth.py'}})
+        self.assertEqual(blocked['output']['decision'], 'deny')
+
+        # Restatement finishes -> Stop hook reads assistant restatement and marks awaiting confirmation
+        self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n原会话任务\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T01:00:08Z', 'content': '我将按 3 个步骤重构鉴权逻辑，请确认。'},
+        ])
+        self.hook('Stop', executionNum=2, fullyIdle=True, transcriptPath=str(tpath))
+        _, f_await = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_await['followup']['status'], 'completed')
+        self.assertTrue(f_await['followup']['confirmation_pending'])
+        pending = confirmation_gate.pending_board_request(sid)
+        self.assertEqual(pending['phase'], 'awaiting')
+        self.assertIn('重构鉴权逻辑', pending['summary'])
+
+        # Confirm -> dispatches Sidecar send_message (NOT agy CLI!) in executing stage
+        st_conf, _ = self.browser('POST', f'/api/sessions/{sid}/confirmation/resolve', {'decision': 'confirm'})
+        self.assertEqual(st_conf, 202)
+        _, polled_exec = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        job_exec = polled_exec['job']
+        self.assertNotIn('<待确认的用户需求>', job_exec['prompt'])
+        self.assertIn('重构鉴权逻辑', job_exec['prompt'])
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': job_exec['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+
+        # During executing stage in app_sidecar mode: normal tools allowed, ask_question opens board question card!
+        allowed = self.hook('PreToolUse', toolCall={'name': 'edit_file', 'args': {'Path': 'auth.py'}})
+        self.assertEqual(allowed['output'], {'decision': 'allow'})
+
+        q_hook = self.hook('PreToolUse', toolCall={
+            'name': 'ask_question',
+            'args': {'questions': [{'question': '选择认证方式？', 'options': ['JWT', 'Session']}]},
+        })
+        self.assertIsNone(q_hook['output'])
+        q_ticket = q_hook['wait']['ticket']
+        _, q_list = self.browser('GET', f'/api/sessions/{sid}/questions')
+        self.assertEqual(len(q_list['pending']), 1)
+
+        st_ans, _ = self.browser('POST', f'/api/sessions/{sid}/questions', {
+            'question_id': q_ticket, 'turn_id': q_ticket, 'answers': {'q0': 'JWT'},
+        })
+        self.assertEqual(st_ans, 200)
+        q_done = self.poll_wait(q_ticket)
+        self.assertTrue(q_done['done'])
+        self.assertEqual(q_done['output']['decision'], 'deny')
+        self.assertIn('JWT', q_done['output']['reason'])
+
+        # Execution Stop completes & clears confirmation gate
+        self.hook('Stop', executionNum=3, fullyIdle=True, transcriptPath=str(tpath))
+        self.assertIsNone(confirmation_gate.pending_board_request(sid))
+        _, f_exec_done = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_exec_done['followup']['status'], 'completed')
+
+        # New session without UUID in agentapi stdout -> correlates via SessionStart/PreInvocation hook!
+        draft_id = '99999999-8888-4777-8666-555555555555'
+        up_st, up = self.browser('POST', f'/api/drafts/{draft_id}/uploads', PNG_BYTES, content_type='image/png')
+        self.assertEqual(up_st, 201)
+
+        def sidecar_new_without_uuid():
+            _, p = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+                'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 3.0,
+            })
+            j = p['job']
+            self.sidecar_post('/internal/antigravity-sidecar/complete', {
+                'job_id': j['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'started', 'stderr': '', 'conversation_id': None,
+            })
+            # Simulate Antigravity Desktop App firing SessionStart with the board prompt containing launch_req_id
+            self.hook(
+                'SessionStart',
+                conversationId='33333333-4444-4555-8666-777777777777',
+                cwd='',
+                workspacePaths=[],
+                lastUserInput=j['prompt'],
+            )
+
+        t_new = threading.Thread(target=sidecar_new_without_uuid, daemon=True)
+        t_new.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+            time.sleep(0.02)
+
+        st_new, created = self.browser('POST', '/api/threads', {
+            'host': 'antigravity', 'projectId': str(self.workspace), 'prompt': '带图的新会话',
+            'draftId': draft_id, 'image_ids': [up['image_id']],
+        })
+        t_new.join(timeout=3.0)
+        self.assertEqual(st_new, 201, created)
+        launch_id = created['launchId']
+        _, info = self.browser('GET', f'/api/antigravity-launch/{launch_id}')
+        bound_sid = info['threadId']
+        self.assertIsNotNone(bound_sid)
+        self.assertEqual(self.board.sessions[bound_sid]['cwd'], str(self.workspace.resolve()))
+        self.assertEqual(self.board.sessions[bound_sid]['title'], '带图的新会话')
+
+        # Uploaded image read_file auto-approves on the newly created App session
+        upload_path = str(self.data / 'uploads' / launch_id / up['image_id'])
+        auto_read = self.hook(
+            'PreToolUse',
+            conversationId='33333333-4444-4555-8666-777777777777',
+            toolCall={'name': 'read_file', 'args': {'Path': upload_path}},
+        )
+        self.assertEqual(auto_read['output'], {'decision': 'auto_approve'})
+
+    def test_new_session_returns_503_when_sidecar_unconnected(self):
+        with patch.object(server, 'SIDECAR_NEW_TIMEOUT', 0.15):
+            st, err = self.browser('POST', '/api/threads', {
+                'host': 'antigravity', 'chat': True, 'prompt': '桥接未连接时新建',
+            })
+        self.assertEqual(st, 503)
+        self.assertIn('SessionBoard App Bridge', err['error'])
+
+    def test_app_mode_stop_and_missed_stop_sync_fallback(self):
+        tpath = self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n测试停止与兜底\n</USER_REQUEST>'},
+        ])
+        sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))
+
+        # 1) Stop an active app_sidecar turn via /interrupt -> Stop hook marks stopped=True
+        st, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '执行长任务', 'client_request_id': 'req_app_stop_1',
+        })
+        self.assertEqual(st, 202)
+        _, p1 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p1['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        ist, _ = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'turn_id': 'inv-1'})
+        self.assertEqual(ist, 202)
+        term = self.hook('PostInvocation', invocationNum=2)
+        self.assertEqual(term['output']['terminationBehavior'], 'terminate')
+        self.hook('Stop', executionNum=2, terminationReason='TERMINAL_CUSTOM_HOOK', fullyIdle=True, transcriptPath=str(tpath))
+        _, f_stop = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_stop['followup']['status'], 'failed')
+        self.assertTrue(f_stop['followup']['stopped'])
+
+        # 2) Missed Stop hook fallback via sync_antigravity_sessions when summaries DB reports IDLE
+        st2, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '漏掉 Stop 钩子的任务', 'client_request_id': 'req_app_sync_2',
+        })
+        self.assertEqual(st2, 202)
+        _, p2 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p2['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        with self.board.lock:
+            self.board.sessions[sid]['updated_at'] = time.time() - 20
+            self.board.followups[sid]['updated_at'] = time.time() - 20
+        db_path = self.gemini / 'antigravity' / 'conversation_summaries.db'
+        con = sqlite3.connect(db_path)
+        con.execute('''CREATE TABLE conversation_summaries (
+            conversation_id TEXT, title TEXT, preview TEXT, step_count INT,
+            last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+            agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT,
+            not_fully_idle INT, killed INT, last_user_input_time TEXT,
+            last_user_input_step_index INT)''')
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            self.native, '测试停止与兜底', '', 4, '2026-11-22 02:00:00+00:00',
+            json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
+            '2026-11-22 01:59:00+00:00', 2,
+        ))
+        con.commit()
+        con.close()
+        server.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+        _, f_sync = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_sync['followup']['status'], 'completed')
+
+    def test_blocking_agentapi_keeps_polling_preinvocation_promotes_running_stop_not_overwritten_and_clean_bubble_and_restart_uploads(self):
+        self.assertEqual(sidecar_worker.AGENTAPI_TIMEOUT, 3600)
+
+        # 1) presented_prompt strips workspace prefix & launch upload stays accessible after restart
+        raw_new = f'请在工作目录 {self.workspace} 下处理以下任务：\n\n分析核心模块'
+        self.assertEqual(server.presented_prompt(raw_new)[0], '分析核心模块')
+
+        draft_id = '88888888-7777-4666-8555-444444444444'
+        up_st, up = self.browser('POST', f'/api/drafts/{draft_id}/uploads', PNG_BYTES, content_type='image/png')
+        self.assertEqual(up_st, 201)
+        launch_id = '77777777-6666-4555-8444-333333333333'
+        server.adopt_draft_images(server.draft_images(draft_id, [up['image_id']]), launch_id)
+
+        native1 = self.native
+        native2 = 'b2b2b2b2-c3c3-4d4d-8e8e-f5f5f5f5f5f5'
+        tpath1 = self._write_transcript(native1, [
+            {'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+             'created_at': '2026-11-22T01:00:00Z',
+             'content': '<SYSTEM_MESSAGE>\n' + agy_queue.delivery_text(raw_new, 'launch_7777777766664555') + '\n</SYSTEM_MESSAGE>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-11-22T01:00:05Z', 'content': '好的，已分析完成。'},
+        ])
+        tpath2 = self._write_transcript(native2, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n第二个并发会话\n</USER_REQUEST>'},
+        ])
+        sid1 = self.hook('PreInvocation', conversationId=native1, invocationNum=1, transcriptPath=str(tpath1))['session_id']
+        self.hook('Stop', conversationId=native1, executionNum=1, fullyIdle=True, transcriptPath=str(tpath1))
+        sid2 = self.hook('PreInvocation', conversationId=native2, invocationNum=1, transcriptPath=str(tpath2))['session_id']
+        self.hook('Stop', conversationId=native2, executionNum=1, fullyIdle=True, transcriptPath=str(tpath2))
+
+        # Verify workspace prefix stripped in /messages bubble
+        _, msgs1 = self.browser('GET', f'/api/sessions/{sid1}/messages')
+        self.assertEqual(msgs1['messages'][0]['text'], '分析核心模块')
+
+        # Simulate board restart: antigravity_launches empty, only session['launch_id'] persisted
+        with self.board.lock:
+            self.board.sessions[sid1]['launch_id'] = launch_id
+            server.antigravity_launches(self.board).clear()
+        img_st, img_body = self.browser('GET', f'/api/sessions/{launch_id}/uploads/{up["image_id"]}')
+        self.assertEqual(img_st, 200)
+        self.assertEqual(img_body, PNG_BYTES)
+
+        # 2) Blocking agentapi on sid1: main worker loop keeps polling & executes sid2 concurrently!
+        job1_started = threading.Event()
+        job1_release = threading.Event()
+        job2_done = threading.Event()
+        job1_finished = threading.Event()
+
+        def fake_run(cmd, **kwargs):
+            self.assertEqual(kwargs.get('timeout'), 3600)
+            target = cmd[-2]
+            if target == native1:
+                job1_started.set()
+                job1_release.wait(timeout=5.0)
+                job1_finished.set()
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='terminated after board stop')
+            job2_done.set()
+            return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+
+        bin_dir = self.root / 'bin-async'
+        bin_dir.mkdir()
+        fake_bin = bin_dir / 'agentapi'
+        fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        os.chmod(fake_bin, 0o755)
+        env_async = {'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', '')}
+
+        stop = threading.Event()
+        worker_thread = threading.Thread(
+            target=sidecar_worker.run_worker,
+            kwargs={
+                'data_dir': self.data, 'port': self.port, 'env': env_async,
+                'stop_event': stop, 'run': fake_run, 'ensure_fn': lambda **kw: False,
+                'poll_wait_seconds': 0.2, 'retry_sleep': 0.05,
+            },
+            daemon=True,
+        )
+        worker_thread.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not server.antigravity_sidecar(self.board).is_connected():
+                time.sleep(0.02)
+
+            # Send follow-up to sid1 -> blocks inside fake_run(native1)
+            st1, _ = self.browser('POST', f'/api/sessions/{sid1}/followup', {
+                'prompt': '长耗时任务', 'client_request_id': 'req_block_1',
+            })
+            self.assertEqual(st1, 202)
+            self.assertTrue(job1_started.wait(timeout=3.0))
+
+            # While sid1 is blocked, sidecar remains connected AND handles sid2 immediately!
+            self.assertTrue(server.antigravity_sidecar(self.board).is_connected())
+            st2, _ = self.browser('POST', f'/api/sessions/{sid2}/followup', {
+                'prompt': '并发第二条任务', 'client_request_id': 'req_concurrent_2',
+            })
+            self.assertEqual(st2, 202)
+            self.assertTrue(job2_done.wait(timeout=3.0), 'second session must not be blocked by first long-running agentapi')
+
+            # PreInvocation on sid1 immediately promotes followup to running BEFORE complete arrives!
+            self.hook('PreInvocation', conversationId=native1, invocationNum=2, transcriptPath=str(tpath1))
+            _, f_mid = self.browser('GET', f'/api/sessions/{sid1}/followup')
+            self.assertEqual(f_mid['followup']['status'], 'running')
+            self.assertIsNone(f_mid['followup'].get('notice'))
+            self.assertEqual(f_mid['outbox'][0]['state'], 'delivered')
+
+            # Manual stop on sid1 via /interrupt + PostInvocation + Stop -> sets stopped=True
+            ist, _ = self.browser('POST', f'/api/sessions/{sid1}/interrupt', {'turn_id': 'inv-2'})
+            self.assertEqual(ist, 202)
+            self.hook('PostInvocation', conversationId=native1, invocationNum=2, transcriptPath=str(tpath1))
+            self.hook('Stop', conversationId=native1, executionNum=2, terminationReason='TERMINAL_CUSTOM_HOOK',
+                      fullyIdle=True, transcriptPath=str(tpath1))
+            _, f_stopped = self.browser('GET', f'/api/sessions/{sid1}/followup')
+            self.assertEqual(f_stopped['followup']['status'], 'failed')
+            self.assertTrue(f_stopped['followup']['stopped'])
+
+            # Now release blocked agentapi to exit non-zero (rc=1) -> /complete MUST NOT overwrite stopped=True!
+            job1_release.set()
+            self.assertTrue(job1_finished.wait(timeout=3.0))
+            time.sleep(0.25)
+            _, f_after_rc1 = self.browser('GET', f'/api/sessions/{sid1}/followup')
+            self.assertEqual(f_after_rc1['followup']['status'], 'failed')
+            self.assertTrue(f_after_rc1['followup']['stopped'])
+            self.assertNotIn('Antigravity 投递失败', f_after_rc1['followup'].get('error') or '')
+        finally:
+            job1_release.set()
+            stop.set()
+            worker_thread.join(timeout=3.0)
+
+    def test_normal_stop_ignores_late_or_stale_stop_flag_and_new_turn_or_answer_clears_settled_followup(self):
+        tpath = self._write_transcript(self.native, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-22T01:00:00Z', 'content': '<USER_REQUEST>\n测试误报停止修复\n</USER_REQUEST>'},
+        ])
+        sid = self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, transcriptPath=str(tpath))
+
+        # (a) Real interrupt intercepted by PostInvocation -> still marks failed + stopped=True
+        st, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '将被中途停止的任务', 'client_request_id': 'req_real_stop_1',
+        })
+        self.assertEqual(st, 202)
+        _, p1 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p1['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        ist, _ = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'turn_id': 'inv-1'})
+        self.assertEqual(ist, 202)
+        term = self.hook('PostInvocation', invocationNum=2, transcriptPath=str(tpath))
+        self.assertEqual(term['output']['terminationBehavior'], 'terminate')
+        self.hook('Stop', executionNum=2, terminationReason='TERMINAL_CUSTOM_HOOK', fullyIdle=True, transcriptPath=str(tpath))
+        _, f_stopped = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_stopped['followup']['status'], 'failed')
+        self.assertTrue(f_stopped['followup']['stopped'])
+        self.assertEqual(f_stopped['followup']['error'], '这条追问已在看板上停止，没有执行完')
+
+        # (b) Subsequent native App turn (PreInvocation) clears the settled failed/stopped followup!
+        self.hook('PreInvocation', invocationNum=3, transcriptPath=str(tpath))
+        _, f_cleared = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertIsNone(f_cleared['followup'])
+        self.hook('Stop', executionNum=3, terminationReason='STOP', fullyIdle=True, transcriptPath=str(tpath))
+
+        # (c) Late interrupt in the final instant after invocations finished (Stop has terminationReason='STOP')
+        #     MUST clean up stops and settle as completed with error=None (NO false board_stopped!)
+        st2, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '最后瞬间才点停止的任务', 'client_request_id': 'req_late_stop_2',
+        })
+        self.assertEqual(st2, 202)
+        _, p2 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p2['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        ist2, _ = self.browser('POST', f'/api/sessions/{sid}/interrupt', {'turn_id': 'inv-3'})
+        self.assertEqual(ist2, 202)
+        self.assertIn(sid, server.antigravity_stops(self.board))
+        # Model already finished all invocations; Stop fires with normal STOP (custom_terminated=False)
+        self.hook('Stop', executionNum=4, terminationReason='STOP', fullyIdle=True, transcriptPath=str(tpath))
+        self.assertNotIn(sid, server.antigravity_stops(self.board))
+        _, f_late = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_late['followup']['status'], 'completed')
+        self.assertIsNone(f_late['followup'].get('error'))
+        self.assertFalse(f_late['followup'].get('stopped'))
+
+        # (d) Stale antigravity_stops entry before launching a new followup is cleared on launch
+        with self.board.lock:
+            server.antigravity_stops(self.board)[sid] = time.time() - 300
+        st3, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '带残留停止标记的新追问', 'client_request_id': 'req_stale_stop_3',
+        })
+        self.assertEqual(st3, 202)
+        self.assertNotIn(sid, server.antigravity_stops(self.board))
+        _, p3 = self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'w1', 'pid': 1001, 'has_agentapi': True, 'wait_seconds': 0.5,
+        })
+        self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': p3['job']['job_id'], 'ok': True, 'returncode': 0, 'stdout': 'ok', 'stderr': '',
+        })
+        self.hook('Stop', executionNum=5, terminationReason='STOP', fullyIdle=True, transcriptPath=str(tpath))
+        _, f_clean = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(f_clean['followup']['status'], 'completed')
+        self.assertIsNone(f_clean['followup'].get('error'))
+
+        # (e) Stale antigravity_stops is also cleared when sync_antigravity_sessions marks idle completed
+        self.hook('PreInvocation', invocationNum=6, transcriptPath=str(tpath))
+        with self.board.lock:
+            server.antigravity_stops(self.board)[sid] = time.time() - 60
+            self.board.sessions[sid]['updated_at'] = time.time() - 20
+        db_path = self.gemini / 'antigravity' / 'conversation_summaries.db'
+        con = sqlite3.connect(db_path)
+        con.execute('''CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT, title TEXT, preview TEXT, step_count INT,
+            last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+            agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT,
+            not_fully_idle INT, killed INT, last_user_input_time TEXT,
+            last_user_input_step_index INT)''')
+        con.execute('DELETE FROM conversation_summaries')
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            self.native, '测试误报停止修复', '', 6, '2026-11-22 02:00:00+00:00',
+            json.dumps([self.workspace.as_uri()]), 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
+            '2026-11-22 01:59:00+00:00', 4,
+        ))
+        con.commit()
+        con.close()
+        server.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+        self.assertNotIn(sid, server.antigravity_stops(self.board))
+
+        # (f) Answering an Antigravity question card clears a previously settled failed/stopped followup
+        with self.board.lock:
+            self.board.followups[sid] = {
+                'provider': 'antigravity',
+                'status': 'failed',
+                'stopped': True,
+                'error': '这条追问已在看板上停止，没有执行完',
+                'updated_at': time.time() - 120,
+            }
+        ticket = server.antigravity_waits(self.board).open(
+            sid, 'question', 60, {'questions': [{'question': '继续？', 'options': ['是', '否']}]}
+        )
+        ans_st, _ = self.browser('POST', f'/api/sessions/{sid}/questions', {
+            'question_id': ticket['id'], 'turn_id': ticket['id'], 'answers': {'q0': '是'},
+        })
+        self.assertEqual(ans_st, 200)
+        _, f_after_ans = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertIsNone(f_after_ans['followup'])
+
+
+if __name__ == '__main__':
+    unittest.main()

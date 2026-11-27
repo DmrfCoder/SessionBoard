@@ -11,6 +11,40 @@
 # /condex/ gateway and its Mac are untouched. Re-running is safe.
 set -euo pipefail
 
+ensure_sshd_keepalive() {
+  local cfg="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
+  local dropin_dir="${SSHD_DROPIN_DIR:-/etc/ssh/sshd_config.d}"
+  local sshd_bin="${SSHD_BIN:-/usr/sbin/sshd}"
+  local ctl_bin="${SYSTEMCTL_BIN:-systemctl}"
+  [ -d "$dropin_dir" ] || return 0
+  grep -qE '^Include[[:space:]].*sshd_config\.d' "$cfg" 2>/dev/null || return 0
+  local keepalive="$dropin_dir/session-board-keepalive.conf"
+  local had_prev=0 prev=""
+  if [ -f "$keepalive" ]; then
+    had_prev=1
+    prev=$(mktemp)
+    cp -p "$keepalive" "$prev"
+  fi
+  cat > "$keepalive" <<'EOF'
+# Reap half-open reverse tunnel sessions within ~45s when a Mac sleeps or changes networks,
+# matching scripts/board_tunnel.sh (ServerAliveInterval=15, ServerAliveCountMax=3).
+ClientAliveInterval 15
+ClientAliveCountMax 3
+EOF
+  chmod 644 "$keepalive"
+  if ! "$sshd_bin" -t 2>/dev/null; then
+    if [ "$had_prev" = 1 ]; then mv -f "$prev" "$keepalive"; else rm -f "$keepalive"; fi
+    echo "sshd -t failed for $keepalive; rolled back" >&2
+    return 1
+  fi
+  [ -n "$prev" ] && rm -f "$prev"
+  "$ctl_bin" reload ssh 2>/dev/null || "$ctl_bin" reload sshd 2>/dev/null || true
+}
+
+if [ "${1:-}" = "--source-only" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 NAME=${NAME:-condex-mini}
 GW_PORT=${GW_PORT:-50553}
 TUNNEL_PORT=${TUNNEL_PORT:-50552}
@@ -92,6 +126,9 @@ if grep -q " $KEY_COMMENT\$" "$ak"; then
 else
   echo "note: no authorized key with comment $KEY_COMMENT; add it before starting the tunnel"
 fi
+
+# 4. Reap half-open sshd reverse tunnel listeners quickly when a Mac sleeps or switches networks.
+ensure_sshd_keepalive
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: jofun.net' "http://127.0.0.1/$NAME/" || true)
 echo "OK: /$NAME/ -> gateway :$GW_PORT -> tunnel :$TUNNEL_PORT (nginx answered $code; 403 before login is expected)"

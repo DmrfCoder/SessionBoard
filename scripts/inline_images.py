@@ -3,7 +3,10 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import threading
 from urllib.parse import unquote, urlsplit
+
+import file_preview
 
 MARKDOWN_IMAGE = re.compile(r'!\[(?:\\.|[^\]\\])*\]\(\s*(<[^>\n]+>|(?:\\.|[^\s)])+)(?:\s+["\'][^\n]*?["\'])?\s*\)')
 FORMATS = {
@@ -14,6 +17,38 @@ FORMATS = {
     ".webp": ("image/webp", lambda b: b.startswith(b"RIFF") and b[8:12] == b"WEBP"),
 }
 MAX_BYTES = 15 * 1024 * 1024
+_REPO_ROOT_CACHE_MAX = 512
+_REPO_ROOT_CACHE = {}
+_REPO_ROOT_CACHE_LOCK = threading.Lock()
+
+
+def _cached_repo_root(cwd_root, *, home=None, data_dir=None):
+    if cwd_root is None:
+        return None
+    finder = file_preview._find_repo_root
+    key = (id(finder), str(cwd_root), str(home or ""), str(data_dir or ""))
+    with _REPO_ROOT_CACHE_LOCK:
+        if key in _REPO_ROOT_CACHE:
+            return _REPO_ROOT_CACHE[key]
+    resolved = finder(
+        cwd_root,
+        prefixes=file_preview.safe_user_prefixes(home=home),
+        home=home,
+        data_dir=data_dir,
+    )
+    with _REPO_ROOT_CACHE_LOCK:
+        if len(_REPO_ROOT_CACHE) >= _REPO_ROOT_CACHE_MAX:
+            _REPO_ROOT_CACHE.pop(next(iter(_REPO_ROOT_CACHE)), None)
+        _REPO_ROOT_CACHE[key] = resolved
+    return resolved
+
+
+def _is_within(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def image_mime(raw):
@@ -21,7 +56,7 @@ def image_mime(raw):
     return next((mime for mime, matches in FORMATS.values() if matches(raw)), None)
 
 
-def capture_images(text, session_id, timestamp, message_index, first_index, data_dir):
+def capture_images(text, session_id, timestamp, message_index, first_index, data_dir, *, cwd=None, home=None):
     """Return original Markdown source -> numeric board endpoint mappings.
 
     Retain the source text for quoting and context extraction. The cache key
@@ -29,7 +64,20 @@ def capture_images(text, session_id, timestamp, message_index, first_index, data
     No endpoint accepts a client-selected filesystem path.
     """
     refs, locations, seen = [], {}, set()
-    for match in MARKDOWN_IMAGE.finditer(text):
+    if not text or "![" not in text:
+        return refs, locations
+    matches = list(MARKDOWN_IMAGE.finditer(text))
+    if not matches:
+        return refs, locations
+    cwd_root = None
+    if isinstance(cwd, (str, Path)) and str(cwd).strip():
+        try:
+            cwd_root = Path(cwd).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            cwd_root = None
+    repo_root = _cached_repo_root(cwd_root, home=home, data_dir=data_dir)
+    allowed_roots = [r for r in (cwd_root, repo_root) if r is not None]
+    for match in matches:
         source = match.group(1).strip("<>")
         if source in seen:
             continue
@@ -40,9 +88,39 @@ def capture_images(text, session_id, timestamp, message_index, first_index, data
             continue
         if parsed.scheme and (parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}):
             continue
-        path = Path(unquote(parsed.path))
+        raw_path = unquote(parsed.path)
+        if not raw_path or "\x00" in raw_path:
+            continue
+        is_relative = False
+        rel_root = cwd_root
+        try:
+            if not parsed.scheme and (raw_path == "~" or raw_path.startswith("~/")):
+                if raw_path == "~":
+                    continue
+                home_path = Path(home) if home is not None else Path.home()
+                path = (home_path / raw_path[2:]).resolve(strict=False)
+            else:
+                candidate = Path(raw_path)
+                if not candidate.is_absolute():
+                    if parsed.scheme == "file" or cwd_root is None:
+                        continue
+                    is_relative = True
+                    path = (cwd_root / candidate).resolve(strict=False)
+                    if _is_within(path, cwd_root) and not path.exists() and repo_root is not None:
+                        repo_cand = (repo_root / candidate).resolve(strict=False)
+                        if _is_within(repo_cand, repo_root) and repo_cand.is_file():
+                            path = repo_cand
+                            rel_root = repo_root
+                else:
+                    path = candidate.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            continue
         fmt = FORMATS.get(path.suffix.lower())
-        if not path.is_absolute() or fmt is None:
+        if fmt is None:
+            continue
+        if is_relative and not _is_within(path, rel_root):
+            continue
+        if not file_preview.is_allowed_preview_path(path, allowed_roots, data_dir=data_dir, home=home):
             continue
         key = hashlib.sha256(f"{session_id}:{timestamp}:{source}".encode()).hexdigest()
         saved = Path(data_dir) / "inline-images" / (key + path.suffix.lower())

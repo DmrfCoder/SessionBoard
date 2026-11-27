@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Antigravity official Sidecar worker: bridge loopback SessionBoard jobs to `agentapi`.
+
+Runs inside this project's immutable runtime release (supervised by
+`plugins/session-board-antigravity/sidecars/app_bridge/bridge_client.py`).
+Only talks to 127.0.0.1 SessionBoard using `X-Board-Token` and invokes
+Antigravity's own `agentapi` CLI (`send-message` / `new-conversation`).
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DATA_DIR = Path.home() / '.codex/session-board-ui'
+DEFAULT_PORT = 50544
+POLL_HTTP_TIMEOUT = 25
+COMPLETE_HTTP_TIMEOUT = 10
+AGENTAPI_TIMEOUT = 3600
+MAX_CONCURRENT_JOBS = 8
+RETRY_SLEEP = 2.0
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
+
+
+def resolve_agentapi(env=None):
+    """Resolve `agentapi` following Antigravity 2.34's Sidecar convention."""
+    env = os.environ if env is None else env
+    exe = env.get('ANTIGRAVITY_AGENTAPI_EXE')
+    if exe:
+        has_agentapi = os.path.isfile(exe) and os.access(exe, os.X_OK)
+        return [exe, 'agentapi'], has_agentapi
+    found = shutil.which('agentapi', path=env.get('PATH'))
+    return [found or 'agentapi'], bool(found)
+
+
+def extract_conversation_id(stdout, stderr=''):
+    """Find a canonical lowercase UUID from agentapi new-conversation stdout/stderr."""
+    for text in (stdout, stderr):
+        if not isinstance(text, str) or not text.strip():
+            continue
+        parsed = None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ('conversation_id', 'conversationId', 'id', 'session_id', 'sessionId'):
+                value = parsed.get(key)
+                if isinstance(value, str):
+                    match = UUID_RE.search(value)
+                    if match:
+                        return match.group(0).lower()
+        match = UUID_RE.search(text)
+        if match:
+            return match.group(0).lower()
+    return None
+
+
+def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGENTAPI_TIMEOUT):
+    """Execute one Sidecar job (`send_message` or `new_conversation`) via `agentapi`."""
+    job_id = job.get('job_id')
+    kind = job.get('kind')
+    if not has_agentapi:
+        return {
+            'job_id': job_id,
+            'ok': False,
+            'returncode': 127,
+            'stdout': '',
+            'stderr': 'agentapi command is not available in Sidecar environment',
+            'conversation_id': None,
+        }
+    if kind == 'send_message':
+        native_id = str(job.get('native_session_id') or '')
+        prompt = str(job.get('prompt') or '')
+        safe_prompt = (' ' + prompt) if prompt.startswith('-') else prompt
+        cmd = [*base_cmd, 'send-message', native_id, safe_prompt]
+    elif kind == 'new_conversation':
+        prompt = str(job.get('prompt') or '')
+        cmd = [*base_cmd, 'new-conversation', '--', prompt]
+    else:
+        return {
+            'job_id': job_id,
+            'ok': False,
+            'returncode': 2,
+            'stdout': '',
+            'stderr': f'unsupported Sidecar job kind: {kind}',
+            'conversation_id': None,
+        }
+    try:
+        proc = run(cmd, capture_output=True, text=True, timeout=timeout)
+        rc = int(proc.returncode)
+        stdout = proc.stdout or ''
+        stderr = proc.stderr or ''
+    except subprocess.TimeoutExpired as exc:
+        rc = 124
+        stdout = exc.stdout.decode('utf-8', 'replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+        stderr = (exc.stderr.decode('utf-8', 'replace') if isinstance(exc.stderr, bytes) else (exc.stderr or '')) or 'agentapi timed out'
+    except OSError as exc:
+        rc = 127
+        stdout = ''
+        stderr = str(exc)
+    conv_id = extract_conversation_id(stdout, stderr) if (kind == 'new_conversation' and rc == 0) else None
+    return {
+        'job_id': job_id,
+        'ok': rc == 0,
+        'returncode': rc,
+        'stdout': stdout[:4000],
+        'stderr': stderr[:4000],
+        'conversation_id': conv_id,
+    }
+
+
+def log_error(data_dir, job, result):
+    """Append concise JSONL diagnostics to `DATA/antigravity-sidecar.log` on failure."""
+    try:
+        data_dir = Path(data_dir)
+        data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        entry = {
+            'time': round(time.time(), 3),
+            'job_id': job.get('job_id'),
+            'kind': job.get('kind'),
+            'native_session_id': job.get('native_session_id'),
+            'returncode': result.get('returncode'),
+            'stderr': (result.get('stderr') or '')[:500],
+            'stdout': (result.get('stdout') or '')[:500],
+        }
+        fd = os.open(
+            str(data_dir / 'antigravity-sidecar.log'),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
+def read_token(data_dir):
+    try:
+        return (Path(data_dir) / 'token').read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
+def post_board(port, path, payload, token, *, timeout=POLL_HTTP_TIMEOUT):
+    conn = http.client.HTTPConnection('127.0.0.1', int(port), timeout=timeout)
+    try:
+        conn.request(
+            'POST',
+            path,
+            body=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'X-Board-Token': token},
+        )
+        resp = conn.getresponse()
+        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        data = json.loads(raw) if raw.strip() else {}
+        return resp.status, data
+    finally:
+        conn.close()
+
+
+def _default_ensure_server(root, data_dir, timeout=2):
+    from service_control import ensure_server
+    return ensure_server(root=root, data_dir=data_dir, timeout=timeout)
+
+
+def run_worker(
+    *,
+    data_dir=None,
+    port=None,
+    env=None,
+    stop_event=None,
+    run=subprocess.run,
+    ensure_fn=_default_ensure_server,
+    poll_timeout=POLL_HTTP_TIMEOUT,
+    retry_sleep=RETRY_SLEEP,
+    poll_wait_seconds=None,
+    max_concurrent=MAX_CONCURRENT_JOBS,
+):
+    """Long-poll loopback SessionBoard and execute Antigravity `agentapi` jobs concurrently."""
+    env = os.environ if env is None else env
+    data = Path(data_dir or env.get('BOARD_DATA_DIR') or DEFAULT_DATA_DIR)
+    port = int(port if port is not None else env.get('BOARD_PORT', str(DEFAULT_PORT)))
+    stop = stop_event or threading.Event()
+    worker_id = f'agy-sidecar-{os.getpid()}-{secrets.token_hex(4)}'
+    sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))
+
+    def _sleep(seconds):
+        stop.wait(timeout=seconds)
+
+    def _run_and_report(job, base_cmd, has_agentapi, initial_token):
+        try:
+            with sem:
+                result = execute_job(job, base_cmd, has_agentapi, run=run)
+            if not result['ok']:
+                log_error(data, job, result)
+            for attempt in range(2):
+                cur_token = initial_token if attempt == 0 else read_token(data)
+                if not cur_token:
+                    break
+                try:
+                    c_status, _ = post_board(
+                        port,
+                        '/internal/antigravity-sidecar/complete',
+                        result,
+                        cur_token,
+                        timeout=COMPLETE_HTTP_TIMEOUT,
+                    )
+                    if c_status == 200 or c_status != 403:
+                        break
+                except (OSError, http.client.HTTPException, ValueError):
+                    break
+        except Exception as exc:
+            log_error(data, job, {'returncode': 1, 'stderr': f'worker exception: {exc}', 'stdout': ''})
+
+    while not stop.is_set():
+        if (data / 'service-disabled.json').is_file():
+            _sleep(retry_sleep)
+            continue
+        token = read_token(data)
+        if not token:
+            try:
+                ensure_fn(root=ROOT, data_dir=data, timeout=2)
+            except Exception:
+                pass
+            _sleep(retry_sleep)
+            continue
+
+        base_cmd, has_agentapi = resolve_agentapi(env)
+        poll_body = {
+            'worker_id': worker_id,
+            'pid': os.getpid(),
+            'has_agentapi': has_agentapi,
+        }
+        if poll_wait_seconds is not None:
+            poll_body['wait_seconds'] = poll_wait_seconds
+        try:
+            status, body = post_board(port, '/internal/antigravity-sidecar/poll', poll_body, token, timeout=poll_timeout)
+        except (ConnectionRefusedError, OSError, http.client.HTTPException):
+            if stop.is_set():
+                break
+            try:
+                ensure_fn(root=ROOT, data_dir=data, timeout=2)
+            except Exception:
+                pass
+            _sleep(retry_sleep)
+            continue
+        except ValueError:
+            _sleep(retry_sleep)
+            continue
+
+        if status == 403:
+            _sleep(min(retry_sleep, 0.5))
+            continue
+        if status != 200 or not isinstance(body, dict):
+            _sleep(retry_sleep)
+            continue
+
+        job = body.get('job')
+        if not isinstance(job, dict) or not job.get('job_id'):
+            continue
+
+        threading.Thread(
+            target=_run_and_report,
+            args=(job, base_cmd, has_agentapi, token),
+            daemon=True,
+            name=f"agy-job-{str(job['job_id'])[:12]}",
+        ).start()
+
+
+def main():
+    stop_event = threading.Event()
+
+    def _on_signal(_signum, _frame):
+        stop_event.set()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
+    try:
+        run_worker(stop_event=stop_event)
+    except SystemExit:
+        return 0
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,7 @@
+{
+  "command": "/usr/bin/python3",
+  "args": ["-B", "bridge_client.py"],
+  "restart_policy": "always",
+  "display_name": "SessionBoard App Bridge",
+  "description": "将 AI SessionBoard 看板上的追问与新建任务通过官方 agentapi 投递至本机 Antigravity 桌面端原会话（仅连接 127.0.0.1 看板服务）。"
+}
