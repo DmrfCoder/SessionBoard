@@ -139,6 +139,7 @@ class RelayServer:
         max_devices=10,
         daily_quota_mib=0,
         state_file='',
+        feishu_hub=None,
     ):
         if not relay_hosts:
             raise ValueError('at least one relay_host is required')
@@ -149,6 +150,7 @@ class RelayServer:
         self.max_devices = int(max_devices)
         self.daily_quota_mib = int(daily_quota_mib)
         self.state_file = Path(state_file) if state_file else None
+        self.feishu_hub = feishu_hub
 
         self.agents = {}
         self._slug_owners = {}
@@ -176,9 +178,11 @@ class RelayServer:
             self.listen_port,
             process_request=self._http_request,
             compression=None,
-            max_size=MAX_ENVELOPE_SIZE * 2,
+            max_size=128 * 1024,
             ping_interval=None,
         )
+        if self.feishu_hub is not None:
+            self.feishu_hub.start(asyncio.get_running_loop())
         LOG.info(
             'Tower relay listening on %s:%d for hosts=%s',
             self.listen_host,
@@ -204,6 +208,8 @@ class RelayServer:
             tasks.append(self._send_error_and_close(slot.ws, ErrorCode.SHUTDOWN))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self.feishu_hub is not None:
+            await self.feishu_hub.stop()
         if self._ws_server is not None:
             await self._ws_server.wait_closed()
 
@@ -268,16 +274,22 @@ class RelayServer:
     def _http_request(self, connection, request):
         path = urlsplit(request.path).path
         if path in ('/healthz', '/tower/healthz'):
-            payload = json.dumps({
+            health_doc = {
                 'ok': True,
                 'agents_online': len(self.agents),
-            }).encode('utf-8')
+            }
+            if self.feishu_hub is not None:
+                health_doc['feishu_bot'] = self.feishu_hub.public_health()
+            payload = json.dumps(health_doc).encode('utf-8')
             headers = self._Headers([
                 ('Content-Type', 'application/json; charset=utf-8'),
                 ('Cache-Control', 'no-store'),
             ])
             return self._Response(200, 'OK', headers, payload)
-        if path in ('/v1/agent', '/v1/client', '/tower/v1/agent', '/tower/v1/client'):
+        if path in (
+            '/v1/agent', '/v1/client', '/v1/feishu-agent',
+            '/tower/v1/agent', '/tower/v1/client', '/tower/v1/feishu-agent',
+        ):
             return None
         headers = self._Headers([
             ('Content-Type', 'text/plain; charset=utf-8'),
@@ -342,8 +354,35 @@ class RelayServer:
             await self._handle_agent(ws)
         elif path in ('/v1/client', '/tower/v1/client'):
             await self._handle_client(ws)
+        elif path in ('/v1/feishu-agent', '/tower/v1/feishu-agent'):
+            await self._handle_feishu_agent(ws)
         else:
             await self._send_error_and_close(ws, ErrorCode.PROTOCOL_ERROR)
+
+    async def _handle_feishu_agent(self, ws):
+        if self.feishu_hub is None:
+            await self._send_error_and_close(ws, ErrorCode.UNSUPPORTED_VERSION)
+            return
+        ip = self._peer_ip(ws)
+        if not self._agent_ip_rate.allow(ip, MAX_AGENT_DIALS_PER_IP_MIN * 2):
+            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            return
+        nonce = os.urandom(32)
+        try:
+            await ws.send(envelope.encode_challenge(nonce))
+            msg = await self._recv_binary_envelope(ws, timeout=AGENT_AUTH_TIMEOUT)
+            if msg.type != EnvelopeType.AGENT_AUTH:
+                raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'expected AGENT_AUTH')
+            agent_id = self._verify_agent_auth(nonce, msg.agent_public, msg.signature)
+        except self._ConnectionClosed:
+            return
+        except RelayProtocolError as exc:
+            await self._send_error_and_close(ws, exc.code)
+            return
+        try:
+            await self.feishu_hub.handle_agent_ws(ws, agent_id)
+        except self._ConnectionClosed:
+            return
 
     async def _recv_binary_envelope(self, ws, timeout=None):
         try:
@@ -700,6 +739,16 @@ def build_arg_parser():
         default=os.environ.get('TOWER_RELAY_STATE_FILE', ''),
         help='Optional JSON path persisting slug -> agent_id ownership across restarts',
     )
+    parser.add_argument(
+        '--feishu-bot-config',
+        default=os.environ.get('TOWER_RELAY_FEISHU_CONFIG', ''),
+        help='Optional 0600 JSON file with shared Feishu bot credentials (domain, app_id, app_secret)',
+    )
+    parser.add_argument(
+        '--feishu-state-file',
+        default=os.environ.get('TOWER_RELAY_FEISHU_STATE_FILE', ''),
+        help='Optional JSON path persisting shared Feishu agent bindings across restarts',
+    )
     parser.add_argument('--ready-file', default='', help='Optional path written with JSON once listening')
     parser.add_argument('--log-level', default=os.environ.get('TOWER_RELAY_LOG_LEVEL', 'INFO'))
     return parser
@@ -708,6 +757,14 @@ def build_arg_parser():
 async def _async_main(args):
     listen_host, listen_port = _parse_listen(args.listen)
     hosts = [h.strip() for h in args.hosts.split(',') if h.strip()]
+    feishu_hub = None
+    if args.feishu_bot_config:
+        from .feishu_hub import RelayFeishuHub, load_feishu_bot_config
+        cfg, bot_name = load_feishu_bot_config(args.feishu_bot_config)
+        fstate = args.feishu_state_file
+        if not fstate and args.state_file:
+            fstate = str(Path(args.state_file).with_name('feishu-state.json'))
+        feishu_hub = RelayFeishuHub(cfg, bot_name=bot_name, state_file=fstate)
     server = RelayServer(
         listen_host=listen_host,
         listen_port=listen_port,
@@ -715,6 +772,7 @@ async def _async_main(args):
         max_clients=args.max_clients,
         max_devices=args.max_devices,
         state_file=args.state_file,
+        feishu_hub=feishu_hub,
     )
     await server.start()
     if args.ready_file:

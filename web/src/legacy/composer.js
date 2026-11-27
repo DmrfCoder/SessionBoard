@@ -165,19 +165,20 @@ async function cancelQueued(){
 
 function renderComposer(task){
   if(draft&&!selected){renderDraftComposer();return}
-  const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity';
+  const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
+  if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
   const appLink=claude?claudeAppLink(task):'';
-  $('open-app').hidden=trae||agy||(claude&&!appLink);
+  $('open-app').hidden=isTeam||trae||agy||(claude&&!appLink);
   $('open-app').textContent=claude?'在 Claude 中打开 ↗':'在 Codex 中打开 ↗';
   if(claude&&appLink)$('open-app').href=appLink;
   const resumeCmd=localBoard()?(task?.resume_command||''):'';
   const copyScreenBtn=$('copy-screen');
-  copyScreenBtn.hidden=!resumeCmd;
+  copyScreenBtn.hidden=isTeam||!resumeCmd;
   if(resumeCmd){
     copyScreenBtn.dataset.cmd=resumeCmd;
     copyScreenBtn.title='复制本机终端续写命令：'+resumeCmd
   }
-  $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
+  $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const cliRunning=['starting','running','needs_approval'].includes(followup?.status);
   const running=task?.status==='running'||cliRunning;
@@ -206,8 +207,19 @@ function renderComposer(task){
   $('approval-error').textContent=attempt?.error||'';
   $('approve').title='';
   renderSettings(task);
-  renderAntigravityTransportControl(agy);
-  if(trae){
+  renderAntigravityTransportControl(agy&&!isTeam);
+  if(isTeam){
+    $('settings-panel').hidden=true;
+    $('settings-toggle').hidden=true;
+    $('relay-state').textContent='协同编队 · '+((task.team.hosts||[]).map(h=>providerName(h)).join(' + ')||'就绪');
+    $('relay-state').title='多 Agent 跨宿主协同就绪：点击右上角「协同编队」可随时增删角色或切换模型';
+    $('relay-state').className='relay-state connected';
+    $('channel-dot')?.classList?.toggle?.('disconnected',false);
+    state.className='followup-state';
+    state.classList.toggle('error',!!task.team.last_error||isFollowupError);
+    state.textContent=stopNotice||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
+    renderClaudeComposer(task,action);
+  }else if(trae){
     const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
@@ -295,7 +307,7 @@ function renderComposer(task){
 async function interruptCurrent(){
   const id=selected,current=tasks.find(x=>x.session_id===id),turnId=current?.turn_id;
   if(!id||interruptBusy||busy)return;
-  if(!turnId&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){interruptNotice='请刷新看板，获取当前运行轮次后再停止。';showTask();return}
+  if(!turnId&&!current?.team?.enabled&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){interruptNotice='请刷新看板，获取当前运行轮次后再停止。';showTask();return}
   interruptBusy=true;
   interruptNotice='';
   showTask();

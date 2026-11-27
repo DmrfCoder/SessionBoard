@@ -11,7 +11,7 @@ from tatai.core.ids import SESSION_ID_RE
 
 def codex_task(task):
     """Only Codex tasks may be checked against the Codex App or its rollouts."""
-    return task.get('provider') in {None, 'codex'}
+    return task.get('provider') in {None, 'codex'} and not task.get('is_team_root')
 
 
 CODEX_SUGGESTION_HEADER = (
@@ -47,17 +47,21 @@ def relay_connected(path=RELAY_SOCKET):
 
 
 def app_unread_ids(state):
-    """Read the local Codex App's unread IDs from its persisted sidebar state."""
+    """Read the local Codex App's unread IDs across identities in its persisted sidebar state."""
     read_state = state.get('electron-thread-read-state-v1') or {}
-    identity = (read_state.get('legacyMigration') or {}).get('identityKey')
-    hosts = (read_state.get('unreadByIdentity') or {}).get(identity)
-    if not isinstance(hosts, dict):
+    by_identity = read_state.get('unreadByIdentity')
+    if not isinstance(by_identity, dict) or not by_identity:
         return None
     unread = set()
-    for (host, ids) in hosts.items():
-        if isinstance(host, str) and host.startswith('local:') and isinstance(ids, list):
-            unread.update((item for item in ids if isinstance(item, str)))
-    return unread
+    saw_hosts = False
+    for hosts in by_identity.values():
+        if not isinstance(hosts, dict):
+            continue
+        saw_hosts = True
+        for (host, ids) in hosts.items():
+            if isinstance(host, str) and (host == 'local' or host.startswith('local:')) and isinstance(ids, list):
+                unread.update((item for item in ids if isinstance(item, str)))
+    return unread if saw_hosts else None
 
 
 _codex_roots_cache = {'mtime': None, 'roots': {}}

@@ -136,11 +136,80 @@ def watch_rollouts(board):
                                 apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
                             if latest_activity is not None:
                                 task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
+            sync_codex_app_unread(board)
             persist_observed(board)
         except Exception as exc:
             with (paths.DATA_DIR / 'watcher.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
         time.sleep(2)
+
+
+def sync_codex_app_unread(board, state=None):
+    """Sync Codex Desktop App's persisted unread IDs into board tasks within 2 seconds."""
+    cache = getattr(board, '_codex_read_cache', None)
+    if not isinstance(cache, dict):
+        cache = {'stamp': None, 'prev_unread': None}
+        setattr(board, '_codex_read_cache', cache)
+    if state is None:
+        try:
+            st = paths.GLOBAL_STATE.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return False
+        if cache.get('stamp') == stamp:
+            return False
+        try:
+            state = json.loads(paths.GLOBAL_STATE.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        cache['stamp'] = stamp
+    unread_ids = app_unread_ids(state)
+    if unread_ids is None:
+        return False
+    prev_unread = cache.get('prev_unread')
+    newly_cleared = (prev_unread - unread_ids) if isinstance(prev_unread, set) else set()
+    cache['prev_unread'] = set(unread_ids)
+    changed = False
+    markers_to_advance = []
+    with board.lock:
+        read_markers = getattr(board, 'read_markers', None)
+        for (session_id, task) in board.sessions.items():
+            if not codex_task(task):
+                continue
+            cleared_in_app = session_id in newly_cleared
+            seen_marker = read_markers.get(session_id, 0) if isinstance(read_markers, dict) else 0
+            keep_fork_unread = (
+                not cleared_in_app
+                and task.get('app_unread')
+                and task.get('last_event') == 'browser_followup'
+                and task.get('last_activity_at', 0) > seen_marker
+            )
+            next_unread = True if keep_fork_unread else (session_id in unread_ids)
+            if bool(task.get('app_unread')) != bool(next_unread):
+                task['app_unread'] = next_unread
+                changed = True
+            if cleared_in_app:
+                seen_at = task.get('last_activity_at', task.get('updated_at', 0))
+                if isinstance(seen_at, (int, float)) and seen_at > seen_marker:
+                    markers_to_advance.append((session_id, seen_at))
+    advance = getattr(board, 'advance_read_marker', None)
+    if callable(advance):
+        for (sid, seen_at) in markers_to_advance:
+            if advance(sid, seen_at):
+                changed = True
+    elif markers_to_advance:
+        with board.lock:
+            rm = getattr(board, 'read_markers', None)
+            if isinstance(rm, dict):
+                for (sid, seen_at) in markers_to_advance:
+                    rm[sid] = max(rm.get(sid, 0), float(seen_at))
+                    changed = True
+    if changed:
+        persist_observed(board)
+        bump = getattr(board, 'bump_event_seq', None)
+        if callable(bump):
+            bump()
+    return changed
 
 
 def refresh_display_metadata(board):
@@ -156,20 +225,29 @@ def refresh_display_metadata(board):
                     state = {}
                 projects = state.get('local-projects') or {}
                 assignments = state.get('thread-project-assignments') or {}
-                unread_ids = app_unread_ids(state)
+                sync_codex_app_unread(board, state=state)
                 results = query_app_server([('thread/read', {'threadId': sid, 'includeTurns': False}) for sid in session_ids])
+                stale_ephemeral_candidates = []
                 with board.lock:
                     for (session_id, result) in zip(session_ids, results):
                         task = board.sessions.get(session_id)
                         if not task:
                             continue
-                        if unread_ids is not None:
-                            keep_fork_unread = (
-                                task.get('app_unread')
-                                and task.get('last_event') == 'browser_followup'
-                                and task.get('last_activity_at', 0) > board.read_markers.get(session_id, 0)
-                            )
-                            task['app_unread'] = True if keep_fork_unread else (session_id in unread_ids)
+                        err_msg = result.get('error') if isinstance(result, dict) else None
+                        thread = (result.get('thread') if isinstance(result, dict) else None) or {}
+                        if thread.get('ephemeral') is True:
+                            board.excluded_sessions.add(session_id)
+                            board.sessions.pop(session_id, None)
+                            board.followups.pop(session_id, None)
+                            continue
+                        if (
+                            isinstance(err_msg, str)
+                            and ('not loaded' in err_msg.lower() or 'not found' in err_msg.lower())
+                            and not task.get('created_by_board')
+                            and session_id not in board.rollout_paths
+                        ):
+                            stale_ephemeral_candidates.append(session_id)
+                            continue
                         thread = result.get('thread') or {}
                         name = thread.get('name')
                         if isinstance(name, str) and name.strip():
@@ -186,6 +264,15 @@ def refresh_display_metadata(board):
                         updated_at = thread.get('updatedAt')
                         if isinstance(updated_at, (int, float)):
                             task['last_activity_at'] = max(task.get('last_activity_at', 0), updated_at)
+                for session_id in stale_ephemeral_candidates:
+                    if next(paths.SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
+                        continue
+                    with board.lock:
+                        task = board.sessions.get(session_id)
+                        if task and not task.get('created_by_board') and session_id not in board.rollout_paths:
+                            board.excluded_sessions.add(session_id)
+                            board.sessions.pop(session_id, None)
+                            board.followups.pop(session_id, None)
             cutoff = time.time() - 180
             with board.lock:
                 transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]

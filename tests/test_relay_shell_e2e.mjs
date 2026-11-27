@@ -725,6 +725,10 @@ async function runFullShellMatrix(t, { realRelay }) {
   assert.equal(previewJson.kind, 'markdown');
   assert.ok(previewJson.content.includes(info.secrets.file));
 
+  // Feishu status is allowed over encrypted channel (200).
+  const feishuStatusRes = await net.request('/api/feishu/status');
+  assert.equal(feishuStatusRes.status, 200);
+
   // Blocked sensitive endpoints return 403.
   for (const [m, p, b] of [
     ['GET', '/api/hosts', null],
@@ -732,7 +736,6 @@ async function runFullShellMatrix(t, { realRelay }) {
     ['GET', '/api/remote/devices', null],
     ['POST', '/api/remote/pairing', '{}'],
     ['PUT', '/api/remote/settings', '{"enabled":false}'],
-    ['GET', '/api/feishu/status', null],
     ['GET', '/auth/bootstrap?ticket=abc', null],
   ]) {
     const r = await net.request(p, {

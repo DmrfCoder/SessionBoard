@@ -16,6 +16,7 @@ import session_hosts
 
 from tatai.core.followup_state import pending_cli_followups
 from tatai.core.observed import persist_observed
+from tatai.hosts.antigravity.app import schedule_hide_background_conversation
 from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, antigravity_stops, antigravity_waits
 from tatai.hosts.origins import apply_session_origin
 
@@ -27,6 +28,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
     session IDs that just settled to idle while having a queued board follow-up.
     """
     sessions, subagent_natives = antigravity_sessions.discover_sessions(gemini_home=gemini_home)
+    for bg_native in antigravity_sessions.drain_unarchived_background_ids():
+        schedule_hide_background_conversation(bg_native, gemini_home=gemini_home)
     changed = False
     now = time.time()
     for sub_native in subagent_natives:
@@ -41,14 +44,17 @@ def sync_antigravity_sessions(board, gemini_home=None):
     child_ids = cli_continuations.all_child_ids()
     sidecar_idle_completions = []
     dispatch_queued = []
+    view_markers = []
     for item in sessions:
         native_id = item['native_session_id']
         cwd = item.get('cwd')
+        view_at = item.get('last_view_at')
         sid = session_hosts.register('antigravity', native_id, cwd)
         root_sid = cli_continuations.root_for_child(sid, 'antigravity') if sid in child_ids else None
         with board.lock:
             if sid in board.excluded_sessions:
                 continue
+            read_markers = getattr(board, 'read_markers', None)
             if item.get('transcript_path'):
                 board.antigravity_transcripts[sid] = Path(item['transcript_path'])
             if root_sid:
@@ -64,6 +70,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         root_task['last_activity_at'] = item['updated_at']
                         root_task['updated_at'] = max(root_task.get('updated_at', 0), item['updated_at'])
                         changed = True
+                    if isinstance(view_at, (int, float)) and view_at > (read_markers.get(root_sid, 0) if isinstance(read_markers, dict) else 0):
+                        view_markers.append((root_sid, view_at))
                 continue
             waits = antigravity_waits(board)
             active_hook = bool(waits.pending(sid, 'question'))
@@ -98,8 +106,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     row['last_turn_tokens'] = item['last_turn_tokens']
                 apply_session_origin(row, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir'))
                 board.sessions[sid] = row
+                if isinstance(view_at, (int, float)) and view_at > (read_markers.get(sid, 0) if isinstance(read_markers, dict) else 0):
+                    view_markers.append((sid, view_at))
                 changed = True
                 continue
+            if isinstance(view_at, (int, float)) and view_at > (read_markers.get(sid, 0) if isinstance(read_markers, dict) else 0):
+                view_markers.append((sid, view_at))
             if apply_session_origin(current, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir')):
                 changed = True
             summary_title = item.get('summary_title')
@@ -137,6 +149,20 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                 if sid in pending_cli_followups(board):
                     dispatch_queued.append(sid)
+    if view_markers:
+        advance = getattr(board, 'advance_read_marker', None)
+        if callable(advance):
+            for target_sid, view_at in view_markers:
+                if advance(target_sid, view_at):
+                    changed = True
+        else:
+            with board.lock:
+                rm = getattr(board, 'read_markers', None)
+                if isinstance(rm, dict):
+                    for target_sid, view_at in view_markers:
+                        if view_at > rm.get(target_sid, 0):
+                            rm[target_sid] = float(view_at)
+                            changed = True
     for sid, native_id, tpath, stage in sidecar_idle_completions:
         if stage == 'restating' and (pending_board_request(sid) or {}).get('phase') == 'restating':
             restatement = _latest_antigravity_assistant_text(board, sid, native_id=native_id, transcript_hint=tpath)

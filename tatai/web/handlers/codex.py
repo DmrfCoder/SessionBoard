@@ -48,6 +48,9 @@ class CodexHandlers:
             if isinstance(payload, dict) and payload.get('host') == 'antigravity':
                 self.handle_create_antigravity_session(payload)
                 return
+            if isinstance(payload, dict) and payload.get('host') == 'team':
+                self.handle_create_team_session(payload)
+                return
             if isinstance(payload, dict) and payload.get('folderPath') is not None:
                 try:
                     folder = folder_picker.target_folder(payload.get('folderPath'), payload.get('newFolder'))
@@ -223,7 +226,30 @@ class CodexHandlers:
     def record_plugin_activity(self, payload):
         import hashlib
         (name, sid) = (payload['hook_event_name'], payload['session_id'])
+        if payload.get('provider') != 'trae' and (
+            payload.get('ephemeral') is True
+            or ('transcript_path' in payload and not payload.get('transcript_path'))
+        ):
+            with self.server.lock:
+                self.server.excluded_sessions.add(sid)
+                existed = self.server.sessions.pop(sid, None) is not None
+                self.server.followups.pop(sid, None)
+            if existed:
+                persist_observed(self.server)
+            return
         prompt = payload.get('prompt')
+        if payload.get('provider') != 'trae':
+            import observed_sessions as _obs
+            with self.server.lock:
+                existing_row = self.server.sessions.get(sid)
+            if _obs.is_ignored_background_session(existing_row, title=prompt, prompt=prompt):
+                with self.server.lock:
+                    self.server.excluded_sessions.add(sid)
+                    existed = self.server.sessions.pop(sid, None) is not None
+                    self.server.followups.pop(sid, None)
+                if existed:
+                    persist_observed(self.server)
+                return
         if (name == 'UserPromptSubmit' and codex_task(payload) and isinstance(prompt, str)
                 and prompt.strip().split('\n', 1)[0].rstrip() == CODEX_SUGGESTION_HEADER):
             return
@@ -262,6 +288,16 @@ class CodexHandlers:
                     title = title.strip().splitlines()[0][:120] if isinstance(title, str) and title.strip() else 'Untitled task'
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
+                if payload.get('provider') != 'trae':
+                    cwd_val = payload.get('cwd')
+                    if isinstance(cwd_val, str) and cwd_val.strip() and not current.get('cwd'):
+                        current['cwd'] = cwd_val.strip()
+                        current.setdefault('project_name', Path(current['cwd']).name or '本地任务')
+                    tpath_val = payload.get('transcript_path')
+                    if isinstance(tpath_val, str) and tpath_val.strip():
+                        tp = Path(tpath_val.strip())
+                        if tp.is_file():
+                            self.server.rollout_paths[sid] = tp
                 current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name, prompt_at=now)
                 _clear_settled_followup(self.server, sid)
                 apply_session_origin(current, rollout_path=getattr(self.server, 'rollout_paths', {}).get(sid))

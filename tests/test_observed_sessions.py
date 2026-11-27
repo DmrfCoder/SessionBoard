@@ -1,6 +1,7 @@
 """Observed display metadata survives restart without inventing host completion."""
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -170,6 +171,45 @@ class ObservedSessionsTest(unittest.TestCase):
         self.assertEqual(loaded[SID]['effort'], 'max')
         self.assertEqual(loaded[OTHER]['model'], 'claude-opus-5-5')
 
+    def test_ephemeral_codex_hooks_ignored_and_stale_ephemeral_rows_pruned(self):
+        board = self.board()
+        handler = web_handler.Handler.__new__(web_handler.Handler)
+        handler.server = board
+
+        # 1. Ephemeral hook (`transcript_path: None`) never creates a session
+        handler.record_plugin_activity({
+            'hook_event_name': 'UserPromptSubmit',
+            'session_id': SID,
+            'turn_id': 'ephem-turn',
+            'prompt': 'Schema extractor job',
+            'cwd': '/tmp',
+            'transcript_path': None,
+        })
+        self.assertNotIn(SID, board.sessions)
+
+        # 2. Pre-existing zombie row with `thread not loaded` and no rollout file is auto-pruned from DB
+        observations.upsert(self.path, [item(SID, status='running'), item(OTHER, status='completed')])
+        paths.SESSIONS_DIR.mkdir(exist_ok=True)
+        (paths.SESSIONS_DIR / f'rollout-{OTHER}.jsonl').write_text('{}\n', encoding='utf-8')
+
+        board2 = self.board()
+        self.assertIn(SID, board2.sessions)
+        self.assertIn(OTHER, board2.sessions)
+        with patch.object(
+            codex_watch,
+            'query_app_server',
+            return_value=[
+                {'error': f'thread not loaded: {SID}'},
+                {'error': f'thread not loaded: {OTHER}'},
+            ],
+        ), patch.object(time, 'sleep', side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                codex_watch.refresh_display_metadata(board2)
+
+        self.assertNotIn(SID, board2.sessions)
+        self.assertIn(OTHER, board2.sessions)
+        self.assertEqual(set(observations.read(self.path)), {OTHER})
+
 
 class ImportObservedSessionsTest(unittest.TestCase):
     def setUp(self):
@@ -223,6 +263,420 @@ class ImportObservedSessionsTest(unittest.TestCase):
         with patch.object(importer,'DEFAULT_DATA',self.data),patch('sys.stderr',new_callable=io.StringIO):
             self.assertEqual(importer.main([str(self.snapshot),'--data-dir',str(other),'--apply']),1)
         self.assertFalse(other.exists())
+
+
+class CrossClientAndHostReadSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.data.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_mark_read_bumps_event_seq_and_board_signature_tracks_read_state(self):
+        from tatai import paths
+        from tatai.core import board as core_board
+        from tatai.core.events import board_signature
+        from tatai.web import handler as web_handler
+        import confirmation_gate
+
+        sid = '77777777-7777-4777-8777-777777777777'
+        with patch.object(paths, 'DATA_DIR', self.data), \
+                patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
+                patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'), \
+                patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
+                patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
+                patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'), \
+                patch.object(confirmation_gate, 'DATA_DIR', self.data), \
+                patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
+                patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
+                patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'):
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(board.server_close)
+            board.sessions[sid] = {
+                'session_id': sid, 'provider': 'codex', 'status': 'completed',
+                'app_unread': True, 'last_activity_at': 500.0, 'updated_at': 500.0,
+            }
+            seq_before = board.event_seq
+            sig_before = board_signature(board)
+            self.assertTrue(board.mark_read(sid))
+            self.assertGreater(board.event_seq, seq_before)
+            sig_after_read = board_signature(board)
+            self.assertNotEqual(sig_before, sig_after_read)
+
+            seq_before_arch = board.event_seq
+            self.assertTrue(board.set_archived(sid, True))
+            self.assertGreater(board.event_seq, seq_before_arch)
+            self.assertNotEqual(sig_after_read, board_signature(board))
+
+    def test_codex_app_unread_sync_handles_switched_identity_and_clears_board_unread(self):
+        from tatai import paths
+        from tatai.core import board as core_board
+        from tatai.hosts.codex.app import app_unread_ids
+        from tatai.hosts.codex.watch import sync_codex_app_unread
+        from tatai.web import handler as web_handler
+        import confirmation_gate
+
+        sid_a = '88888888-8888-4888-8888-888888888888'
+        sid_b = '99999999-9999-4999-8999-999999999999'
+        global_state = self.root / '.codex-global-state.json'
+        state_obj = {
+            'electron-thread-read-state-v1': {
+                'legacyMigration': {'identityKey': 'stale-legacy-id'},
+                'unreadByIdentity': {
+                    'acct-empty': {'local:host1': []},
+                    'acct-active': {'local:host1': [sid_a, sid_b], 'remote-control:x': ['ignore-remote']},
+                },
+            }
+        }
+        self.assertEqual(app_unread_ids(state_obj), {sid_a, sid_b})
+        global_state.write_text(json.dumps(state_obj), encoding='utf-8')
+
+        with patch.object(paths, 'DATA_DIR', self.data), \
+                patch.object(paths, 'GLOBAL_STATE', global_state), \
+                patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
+                patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'), \
+                patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
+                patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
+                patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'), \
+                patch.object(confirmation_gate, 'DATA_DIR', self.data), \
+                patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
+                patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
+                patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'):
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(board.server_close)
+            board.sessions[sid_a] = {
+                'session_id': sid_a, 'provider': 'codex', 'status': 'completed',
+                'app_unread': True, 'last_event': 'browser_followup',
+                'last_activity_at': 1200.0, 'updated_at': 1200.0,
+            }
+            board.sessions[sid_b] = {
+                'session_id': sid_b, 'provider': 'codex', 'status': 'completed',
+                'app_unread': True, 'last_activity_at': 1300.0, 'updated_at': 1300.0,
+            }
+            sync_codex_app_unread(board)
+            self.assertTrue(board.sessions[sid_a]['app_unread'])
+            self.assertTrue(board.sessions[sid_b]['app_unread'])
+
+            # User clicks sid_a and sid_b in Codex Desktop App -> removed from unreadByIdentity
+            state_obj['electron-thread-read-state-v1']['unreadByIdentity']['acct-active']['local:host1'] = []
+            global_state.write_text(json.dumps(state_obj) + ' ', encoding='utf-8')
+            seq_before = board.event_seq
+            self.assertTrue(sync_codex_app_unread(board))
+            self.assertFalse(board.sessions[sid_a]['app_unread'])
+            self.assertFalse(board.sessions[sid_b]['app_unread'])
+            self.assertEqual(board.read_markers.get(sid_a), 1200.0)
+            self.assertEqual(board.read_markers.get(sid_b), 1300.0)
+            self.assertGreater(board.event_seq, seq_before)
+
+    def test_antigravity_annotation_view_time_advances_read_marker_and_wakes_clients(self):
+        import sqlite3
+        from tatai import paths
+        from tatai.core import board as core_board
+        from tatai.hosts.antigravity import watch as agy_watch
+        from tatai.web import handler as web_handler
+        import confirmation_gate
+        import session_hosts
+
+        gemini = self.root / 'gemini'
+        app_dir = gemini / 'antigravity'
+        (app_dir / 'annotations').mkdir(parents=True)
+        native_id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+        con = sqlite3.connect(app_dir / 'conversation_summaries.db')
+        con.execute('''CREATE TABLE conversation_summaries (
+            conversation_id TEXT, title TEXT, preview TEXT, step_count INT,
+            last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+            agent_name TEXT, parent_conversation_id TEXT, nesting_depth INT,
+            not_fully_idle INT, killed INT, last_user_input_time TEXT,
+            last_user_input_step_index INT)''')
+        con.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (
+            native_id, 'AGY 已读同步测试', '', 2, '2026-11-24 08:00:00+00:00',
+            '[]', 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0,
+            '2026-11-24 07:59:00+00:00', 0,
+        ))
+        con.commit()
+        con.close()
+
+        with patch.object(paths, 'DATA_DIR', self.data), \
+                patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
+                patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'), \
+                patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
+                patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
+                patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'), \
+                patch.object(session_hosts, 'DATA_DIR', self.data), \
+                patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'), \
+                patch.object(confirmation_gate, 'DATA_DIR', self.data), \
+                patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
+                patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
+                patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'):
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(board.server_close)
+            agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
+            sid = session_hosts.canonical('antigravity', native_id)
+            turn_done_ts = board.sessions[sid]['last_activity_at'] + 10.0
+            board.sessions[sid]['last_activity_at'] = turn_done_ts
+            board.sessions[sid]['app_unread'] = True
+            self.assertGreater(turn_done_ts, board.read_markers.get(sid, 0))
+
+            # User opens conversation in Antigravity Desktop App -> pbtxt records last_user_view_time > turn_done_ts
+            view_secs = int(turn_done_ts) + 5
+            ann_file = app_dir / 'annotations' / f'{native_id}.pbtxt'
+            ann_file.write_text(
+                f'title:"AGY 已读同步测试"  last_user_view_time:{{seconds:{view_secs}  nanos:250000000}}',
+                encoding='utf-8',
+            )
+            seq_before = board.event_seq
+            changed, _ = agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
+            self.assertTrue(changed)
+            self.assertAlmostEqual(board.read_markers[sid], view_secs + 0.25, places=3)
+            self.assertGreater(board.event_seq, seq_before)
+
+
+class BackgroundExtractorFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.data = self.root / 'data'
+        self.data.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_classifier_matches_headless_extractors_without_matching_human_discussions(self):
+        self.assertTrue(observations.is_ignored_background_session(title='larkai-archive-extractor'))
+        self.assertTrue(observations.is_ignored_background_session(title='<larkai-archive-extractor-task>'))
+        self.assertTrue(observations.is_ignored_background_session(title='larkai-extractor-probe'))
+        self.assertTrue(observations.is_ignored_background_session(title='TowerDirectVerify'))
+        self.assertTrue(observations.is_ignored_background_session(
+            prompt='你是问题档案整理器，请根据下方对话输出增量摘要 JSON。'
+        ))
+        self.assertTrue(observations.is_ignored_background_session(
+            prompt='<USER_REQUEST>\n<larkai-archive-extractor-task>\n严禁调用任何工具\n</USER_REQUEST>'
+        ))
+        self.assertTrue(observations.is_ignored_background_session(
+            prompt='<session-tag>larkai-archive-extractor</session-tag>\n整理以下记录'
+        ))
+
+        # Real human discussions about 问题档案 or Tower or board-created sessions must never be ignored
+        self.assertFalse(observations.is_ignored_background_session(
+            title='问题档案内容更新逻辑',
+            prompt='看一下当前问题档案的内容更新逻辑是怎么样的',
+        ))
+        self.assertFalse(observations.is_ignored_background_session(title='tower建设'))
+        self.assertFalse(observations.is_ignored_background_session(
+            {'created_by_board': True, 'title': 'larkai-archive-extractor'},
+        ))
+
+    def test_isolated_app_data_dir_and_extractor_hooks_never_enter_board_and_existing_rows_prune(self):
+        import antigravity_hook_dispatch
+        import confirmation_gate
+
+        gemini = self.root / 'gemini'
+        (gemini / 'antigravity' / 'brain').mkdir(parents=True)
+        isolated_root = self.root / 'isolated-agy-tmp' / 'brain'
+        iso_native = '11111111-2222-4333-8444-555555555555'
+        ephem_native = '22222222-3333-4444-8555-666666666666'
+        human_native = '33333333-4444-4555-8666-777777777777'
+        stale_ext_sid = '44444444-5555-4666-8777-888888888888'
+        stale_probe_sid = '55555555-6666-4777-8888-999999999999'
+        human_saved_sid = '66666666-7777-4888-8999-aaaaaaaaaaaa'
+
+        iso_tpath = isolated_root / iso_native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        iso_tpath.parent.mkdir(parents=True)
+        iso_tpath.write_text('{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hi"}\n', encoding='utf-8')
+
+        human_tpath = gemini / 'antigravity' / 'brain' / human_native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        human_tpath.parent.mkdir(parents=True)
+        human_tpath.write_text('{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"看一下当前问题档案的内容更新逻辑是怎么样的"}\n', encoding='utf-8')
+
+        with patch.object(paths, 'DATA_DIR', self.data), \
+                patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
+                patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'), \
+                patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
+                patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
+                patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'), \
+                patch.object(session_hosts, 'DATA_DIR', self.data), \
+                patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'), \
+                patch.object(confirmation_gate, 'DATA_DIR', self.data), \
+                patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
+                patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
+                patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'), \
+                patch.object(core_board, 'observation_boundary', return_value=1), \
+                patch.object(session_hosts, 'observed_sessions', return_value=[]):
+            obs_path = self.data / 'observed-sessions.json'
+            observations.upsert(obs_path, [
+                {'session_id': stale_ext_sid, 'provider': 'antigravity', 'title': 'larkai-archive-extractor',
+                 'status': 'completed', 'created_at': 10, 'updated_at': 20, 'last_activity_at': 20, 'app_unread': True},
+                {'session_id': stale_probe_sid, 'provider': 'antigravity', 'title': 'larkai-extractor-probe',
+                 'status': 'completed', 'created_at': 10, 'updated_at': 21, 'last_activity_at': 21, 'app_unread': True},
+                {'session_id': human_saved_sid, 'provider': 'antigravity', 'title': '问题档案内容更新逻辑',
+                 'cwd': '/Users/demo/LarkAI', 'status': 'completed', 'created_at': 10, 'updated_at': 22, 'last_activity_at': 22},
+            ])
+
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(board.server_close)
+
+            # Startup prunes stale extractor/probe rows from memory AND SQLite while keeping human session
+            self.assertNotIn(stale_ext_sid, board.sessions)
+            self.assertNotIn(stale_probe_sid, board.sessions)
+            self.assertIn(human_saved_sid, board.sessions)
+            persisted = observations.read(obs_path)
+            self.assertNotIn(stale_ext_sid, persisted)
+            self.assertNotIn(stale_probe_sid, persisted)
+            self.assertIn(human_saved_sid, persisted)
+
+            handler = web_handler.Handler.__new__(web_handler.Handler)
+            handler.server = board
+
+            # 1. Isolated --app-data-dir hook is flagged and excluded
+            ev_iso = antigravity_hook_dispatch.normalize({
+                'hookEventName': 'Stop',
+                'conversationId': iso_native,
+                'lastUserInput': '<USER_REQUEST>任意后台总结任务</USER_REQUEST>',
+                'transcriptPath': str(iso_tpath),
+            }, gemini_home=gemini)
+            self.assertTrue(ev_iso['isolated_background'])
+            with board.lock:
+                out, wait, cont, sb = handler.antigravity_decide(ev_iso)
+                handler.record_antigravity_activity(ev_iso, continuing=cont, standby_until=sb)
+            self.assertNotIn(ev_iso['session_id'], board.sessions)
+
+            # 2. Ephemeral hook (empty transcriptPath) is flagged and excluded
+            ev_ephem = antigravity_hook_dispatch.normalize({
+                'hookEventName': 'Stop',
+                'conversationId': ephem_native,
+                'lastUserInput': '<USER_REQUEST>ephemeral background run</USER_REQUEST>',
+                'transcriptPath': '',
+            }, gemini_home=gemini)
+            self.assertTrue(ev_ephem['isolated_background'])
+            with board.lock:
+                out, wait, cont, sb = handler.antigravity_decide(ev_ephem)
+                handler.record_antigravity_activity(ev_ephem, continuing=cont, standby_until=sb)
+            self.assertNotIn(ev_ephem['session_id'], board.sessions)
+
+            # 3. Normal human Antigravity conversation inside gemini_home about 问题档案 IS recorded
+            ev_human = antigravity_hook_dispatch.normalize({
+                'hookEventName': 'Stop',
+                'conversationId': human_native,
+                'cwd': '/Users/demo/LarkAI',
+                'lastUserInput': '<USER_REQUEST>看一下当前问题档案的内容更新逻辑是怎么样的</USER_REQUEST>',
+                'transcriptPath': str(human_tpath),
+            }, gemini_home=gemini)
+            self.assertFalse(ev_human['isolated_background'])
+            with board.lock:
+                out, wait, cont, sb = handler.antigravity_decide(ev_human)
+                handler.record_antigravity_activity(ev_human, continuing=cont, standby_until=sb)
+            self.assertIn(ev_human['session_id'], board.sessions)
+
+            # 4. In-daemon `<larkai-archive-extractor-task>` / `.pbtxt` `title:"larkai-archive-extractor"`
+            # is excluded immediately at SessionStart/PreInvocation, auto-archived on Antigravity LS,
+            # and never sends a Feishu completion card!
+            from http.server import BaseHTTPRequestHandler, HTTPServer
+            from tatai.hosts.antigravity import app as agy_app
+            from tatai.integrations.feishu.service import FeishuService
+
+            archived_calls = []
+
+            class _MockLSHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    length = int(self.headers.get('Content-Length') or 0)
+                    body = json.loads(self.rfile.read(length).decode('utf-8'))
+                    archived_calls.append((self.path, self.headers.get('x-antigravity-csrf-token'), body))
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(b'{"annotations":{"archived":true}}')
+
+                def log_message(self, *_args):
+                    pass
+
+            ls_srv = HTTPServer(('127.0.0.1', 0), _MockLSHandler)
+            self.addCleanup(ls_srv.server_close)
+            self.addCleanup(ls_srv.shutdown)
+            threading.Thread(target=ls_srv.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
+
+            daemon_dir = gemini / 'antigravity' / 'daemon'
+            daemon_dir.mkdir(parents=True, exist_ok=True)
+            (daemon_dir / f'hub_{ls_srv.server_port}.json').write_text(
+                json.dumps({'pid': os.getpid(), 'httpPort': ls_srv.server_port, 'csrfToken': 'test-ls-csrf'}),
+                encoding='utf-8',
+            )
+            with agy_app._bg_archive_lock:
+                agy_app._ARCHIVED_BG_CONVERSATIONS.clear()
+                agy_app._ARCHIVING_BG_INFLIGHT.clear()
+
+            bg_native = '77777777-8888-4999-8aaa-bbbbbbbbbbbb'
+            ann_dir = gemini / 'antigravity' / 'annotations'
+            ann_dir.mkdir(parents=True, exist_ok=True)
+            (ann_dir / f'{bg_native}.pbtxt').write_text('title:"larkai-archive-extractor"', encoding='utf-8')
+            bg_tpath = gemini / 'antigravity' / 'brain' / bg_native / '.system_generated' / 'logs' / 'transcript.jsonl'
+            bg_tpath.parent.mkdir(parents=True)
+            bg_tpath.write_text(
+                '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\\n<larkai-archive-extractor-task>\\n严禁调用任何工具\\n</USER_REQUEST>"}\n',
+                encoding='utf-8',
+            )
+
+            import antigravity_sessions as agy_sessions_mod
+            with patch.object(agy_sessions_mod, 'GEMINI_HOME', gemini):
+                ev_start = antigravity_hook_dispatch.normalize({
+                    'hookEventName': 'SessionStart',
+                    'conversationId': bg_native,
+                    'lsHttpPort': ls_srv.server_port,
+                }, gemini_home=gemini)
+                self.assertEqual(ev_start['annotation_title'], 'larkai-archive-extractor')
+                with board.lock:
+                    out, wait, cont, sb = handler.antigravity_decide(ev_start)
+                    handler.record_antigravity_activity(ev_start, continuing=cont, standby_until=sb)
+                self.assertNotIn(ev_start['session_id'], board.sessions)
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not archived_calls:
+                    time.sleep(0.02)
+                self.assertEqual(len(archived_calls), 1)
+                self.assertEqual(archived_calls[0][0], '/product.v1.ConversationService/UpdateConversation')
+                self.assertEqual(archived_calls[0][1], 'test-ls-csrf')
+                self.assertEqual(archived_calls[0][2], {
+                    'conversationId': bg_native,
+                    'annotations': {'archived': True},
+                })
+
+                # Also verify `<larkai-archive-extractor-task>` Stop hook without .pbtxt is blocked
+                bg2_native = '88888888-9999-4aaa-8bbb-cccccccccccc'
+                bg2_tpath = gemini / 'antigravity' / 'brain' / bg2_native / '.system_generated' / 'logs' / 'transcript.jsonl'
+                bg2_tpath.parent.mkdir(parents=True)
+                bg2_tpath.write_text(
+                    '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\\n<larkai-archive-extractor-task>\\n严禁调用任何工具\\n</USER_REQUEST>"}\n',
+                    encoding='utf-8',
+                )
+                ev_stop2 = antigravity_hook_dispatch.normalize({
+                    'hookEventName': 'Stop',
+                    'conversationId': bg2_native,
+                    'lastUserInput': '<USER_REQUEST>\n<larkai-archive-extractor-task>\n严禁调用任何工具\n</USER_REQUEST>',
+                    'transcriptPath': str(bg2_tpath),
+                }, gemini_home=gemini)
+                with board.lock:
+                    out, wait, cont, sb = handler.antigravity_decide(ev_stop2)
+                    handler.record_antigravity_activity(ev_stop2, continuing=cont, standby_until=sb)
+                self.assertNotIn(ev_stop2['session_id'], board.sessions)
+
+            # 5. Even if an extractor task somehow exists in board.sessions, FeishuService never sends a card
+            feishu = FeishuService(board)
+            fake_sid = '99999999-aaaa-4bbb-8ccc-dddddddddddd'
+            board.sessions[fake_sid] = {
+                'session_id': fake_sid,
+                'provider': 'antigravity',
+                'title': '<larkai-archive-extractor-task>',
+                'status': 'completed',
+                'observed_by_board': True,
+                'created_at': time.time(),
+                'updated_at': time.time(),
+                'last_activity_at': time.time(),
+            }
+            visible_ids = {t['session_id'] for t in feishu._visible_sessions()}
+            self.assertNotIn(fake_sid, visible_ids)
+            self.assertIn(ev_human['session_id'], visible_ids)
 
 
 if __name__=='__main__':unittest.main()

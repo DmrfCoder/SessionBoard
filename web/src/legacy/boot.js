@@ -9,6 +9,7 @@ refresh();
 schedulePoll();
 connectEvents();
 loadModels();
+if(typeof loadTeamCatalog==='function')loadTeamCatalog();
 loadUsageLimits();
 loadClaudeUsage();
 loadAntigravityUsage();

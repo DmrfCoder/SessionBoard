@@ -61,6 +61,7 @@ READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
 PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/pin$')
 TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
+TEAM_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/team$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
@@ -129,6 +130,8 @@ def get_sessions(self, path, match):
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
+    from tatai.core import teams
+    hidden_team_workers = teams.all_hidden_worker_session_ids()
     with self.server.lock:
         for cid in child_ids:
             self.server.sessions.pop(cid, None)
@@ -137,6 +140,7 @@ def get_sessions(self, path, match):
                 item.copy()
                 for item in self.server.sessions.values()
                 if item['session_id'] not in child_ids
+                and item['session_id'] not in hidden_team_workers
                 and (
                     item.get('observed_by_board')
                     or item.get('created_by_board')
@@ -223,6 +227,31 @@ def get_sessions(self, path, match):
                     task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
             if pcount > 0:
                 task['needs_approval'] = True
+            if teams.is_team_session(sid):
+                tpub = teams.public_session_info(sid)
+                if tpub:
+                    task['team'] = tpub
+                    if tpub.get('checkpoint'):
+                        task['needs_input'] = True
+                    wsid = tpub.get('active_worker_sid')
+                    if wsid and wsid != sid:
+                        wpcount = pending_counts.get(wsid, 0)
+                        if wpcount > 0:
+                            task['pending_approvals'] = pcount + wpcount
+                            task['needs_approval'] = True
+                        wowner = session_hosts.owner(wsid)['provider']
+                        if wowner == 'claude' and claude_waits(self.server).pending(wsid, 'question'):
+                            q = claude_waits(self.server).pending(wsid, 'question')[0]
+                            task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
+                        elif wowner == 'antigravity' and antigravity_waits(self.server).pending(wsid, 'question'):
+                            q = antigravity_waits(self.server).pending(wsid, 'question')[0]
+                            task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
+                        elif wowner == 'codex':
+                            wf = self.server.followups.get(wsid)
+                            wb = wf.get('bridge') if wf else None
+                            wqs = wb.pending_questions() if _is_app_bridge(wb) else []
+                            if wqs:
+                                task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
     self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server)})
 
 
@@ -493,6 +522,12 @@ def get_followup(self, path, match):
 
 def get_questions(self, path, match):
     sid = match.group(1)
+    from tatai.core import teams
+    if teams.is_team_session(sid):
+        tinfo = teams.get_team_session(sid)
+        wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
+        if wsid and wsid != sid:
+            sid = wsid
     with self.server.lock:
         known = sid in self.server.sessions
         state = self.server.followups.get(sid) if known else None
@@ -615,6 +650,18 @@ def post_pin(self, path, match):
 
 def post_title(self, path, match):
     self.handle_title(match.group(1))
+
+
+def post_session_team(self, path, match):
+    self.handle_session_team_action(match.group(1))
+
+
+def get_teams_catalog(self, path, match):
+    self.handle_get_teams_catalog()
+
+
+def put_teams_catalog(self, path, match):
+    self.handle_put_teams_catalog()
 
 
 def put_confirmation(self, path, match):
@@ -803,6 +850,18 @@ def post_feishu_reconnect(self, path, match):
     self.handle_feishu_reconnect()
 
 
+def post_feishu_bind_code(self, path, match):
+    self.handle_feishu_bind_code()
+
+
+def post_feishu_bind_target(self, path, match):
+    self.handle_feishu_bind_target()
+
+
+def post_feishu_unbind(self, path, match):
+    self.handle_feishu_unbind()
+
+
 def get_admin_health(self, path, match):
     self.handle_admin_health()
 
@@ -891,6 +950,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/remote/devices', get_remote_devices),
     (lambda path: path == '/api/feishu/status', get_feishu_status),
     (lambda path: path == '/api/feishu/settings', get_feishu_settings),
+    (lambda path: path == '/api/teams/catalog', get_teams_catalog),
     (lambda path: path == '/api/admin/health', get_admin_health),
     (lambda path: path == '/api/admin/storage', get_admin_storage),
     (lambda path: path == '/api/admin/app-prefs', get_admin_app_prefs),
@@ -922,6 +982,7 @@ POST_ROUTES = [
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
     (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
     (lambda path: TITLE_PATH_RE.fullmatch(path), post_title),
+    (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), post_session_team),
     (lambda path: path == '/api/remote/pairing', post_remote_pairing),
     (lambda path: path == '/api/remote/pairing/cancel', post_remote_pairing_cancel),
     (lambda path: REMOTE_PAIRING_CONFIRM_RE.fullmatch(path), post_remote_pairing_confirm),
@@ -933,6 +994,9 @@ POST_ROUTES = [
     (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
     (lambda path: path == '/api/feishu/test-card', post_feishu_test_card),
     (lambda path: path == '/api/feishu/reconnect', post_feishu_reconnect),
+    (lambda path: path == '/api/feishu/bind-code', post_feishu_bind_code),
+    (lambda path: path == '/api/feishu/bind-target', post_feishu_bind_target),
+    (lambda path: path == '/api/feishu/unbind', post_feishu_unbind),
     (lambda path: ADMIN_HOST_INSTALL_RE.fullmatch(path), post_admin_host_install),
     (lambda path: ADMIN_HOST_UNINSTALL_RE.fullmatch(path), post_admin_host_uninstall),
     (lambda path: ADMIN_HOST_REPAIR_RE.fullmatch(path), post_admin_host_repair),
@@ -948,5 +1012,6 @@ PUT_ROUTES = [
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
     (lambda path: path == '/api/remote/settings', put_remote_settings),
     (lambda path: path == '/api/feishu/settings', put_feishu_settings),
+    (lambda path: path == '/api/teams/catalog', put_teams_catalog),
     (lambda path: path == '/api/admin/app-prefs', put_admin_app_prefs),
 ]

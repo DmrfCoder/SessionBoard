@@ -15,8 +15,8 @@ import threading
 from urllib.parse import quote, unquote, urlsplit
 
 from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
-from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, clean_user_input
-from observed_sessions import clean_model_name
+from antigravity_hook_dispatch import APP_DIRS, USER_REQUEST_RE, allowed_brain_roots, annotation_info, clean_user_input
+from observed_sessions import clean_model_name, is_ignored_background_session
 
 GEMINI_HOME = Path.home() / '.gemini'
 PROJECTS_CONFIG_DIR = GEMINI_HOME / 'config' / 'projects'
@@ -34,6 +34,9 @@ SYSTEM_WRAPPER_RE = re.compile(r'(?:^|\n)<SYSTEM_MESSAGE>\s*\n(.*?)\n?\s*</SYSTE
 MESSAGE_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bcontent=')
 WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
 BOARD_IMAGES_SUFFIX_RE = re.compile(r'\n\n<codex-board-images>\n.*?\n</codex-board-images>\s*$', re.DOTALL)
+ANNOTATION_VIEW_TIME_RE = re.compile(
+    r'last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?\s*\}'
+)
 IMAGE_TYPES = {
     'image/png': lambda data: data.startswith(b'\x89PNG\r\n\x1a\n'),
     'image/jpeg': lambda data: data.startswith(b'\xff\xd8\xff'),
@@ -44,7 +47,19 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TEMPORARY_ROOTS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
 
 _paths = {}
+_annotation_cache = {}
+_unarchived_bg_ids = set()
 _lock = threading.Lock()
+
+
+def drain_unarchived_background_ids():
+    """Return and clear native UUIDs of ignored background conversations not yet marked archived."""
+    with _lock:
+        if not _unarchived_bg_ids:
+            return []
+        items = list(_unarchived_bg_ids)
+        _unarchived_bg_ids.clear()
+        return items
 
 
 def preferred_transcript(path):
@@ -828,6 +843,52 @@ def desktop_summaries(gemini_home=None):
     return summaries, subagents
 
 
+def _annotation_view_times(base):
+    """Read `last_user_view_time` from `<base>/<app>/annotations/<uuid>.pbtxt` (cached by mtime/size)."""
+    view_times = {}
+    for app in APP_DIRS:
+        ann_dir = base / app / 'annotations'
+        try:
+            entries = list(ann_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.suffix != '.pbtxt':
+                continue
+            cid = entry.stem
+            if not UUID_RE.fullmatch(cid):
+                continue
+            try:
+                st = entry.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+                    continue
+                stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+            key = str(entry)
+            with _lock:
+                cached = _annotation_cache.get(key)
+            if cached is not None and cached[0] == stamp:
+                ts = cached[1]
+            else:
+                ts = None
+                try:
+                    raw = entry.read_text(encoding='utf-8', errors='replace')
+                    match = ANNOTATION_VIEW_TIME_RE.search(raw)
+                    if match:
+                        secs = int(match.group(1))
+                        nanos = int(match.group(2) or 0)
+                        if secs > 0:
+                            ts = secs + (nanos / 1_000_000_000.0)
+                except (OSError, ValueError):
+                    ts = None
+                with _lock:
+                    _annotation_cache[key] = (stamp, ts)
+            if isinstance(ts, (int, float)) and ts > view_times.get(cid, 0.0):
+                view_times[cid] = ts
+    return view_times
+
+
 def discover_sessions(gemini_home=None):
     """Discover human Antigravity conversations from summaries DBs and brain transcripts.
 
@@ -837,6 +898,7 @@ def discover_sessions(gemini_home=None):
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
     summaries, subagents = desktop_summaries(base)
+    view_times = _annotation_view_times(base)
     transcripts = {}
     for app in APP_DIRS:
         brain = base / app / 'brain'
@@ -877,6 +939,18 @@ def discover_sessions(gemini_home=None):
         summary_title = summary.get('summary_title')
         if not summary and not prompt_title:
             continue
+        effective_title = summary_title or prompt_title or 'Antigravity 任务'
+        ann_title, ann_archived = annotation_info(cid, base)
+        if is_ignored_background_session(
+            title=effective_title,
+            extra_titles=(ann_title, prompt_title),
+            prompt=prompt_title,
+        ):
+            subagents.add(cid)
+            if not ann_archived:
+                with _lock:
+                    _unarchived_bg_ids.add(cid)
+            continue
         created_at = (first_timestamp(chosen) if chosen else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
         updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
         stats = turn_stats(chosen) if chosen else {}
@@ -888,6 +962,7 @@ def discover_sessions(gemini_home=None):
             'created_at': created_at,
             'updated_at': updated_at,
             'prompt_at': summary.get('prompt_at'),
+            'last_view_at': view_times.get(cid),
             'running': bool(summary.get('running')),
             'idle': bool(summary.get('idle')) if summary else True,
             'transcript_path': str(chosen) if chosen else None,

@@ -17,6 +17,8 @@ UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 APP_DIRS = ('antigravity', 'antigravity-ide', 'antigravity-cli')
 USER_REQUEST_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.DOTALL)
 STRIP_TAGS_RE = re.compile(r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>', re.DOTALL)
+ANNOTATION_TITLE_RE = re.compile(r'\btitle\s*:\s*"((?:[^"\\]|\\.)*)"')
+ANNOTATION_ARCHIVED_RE = re.compile(r'\barchived\s*:\s*true\b', re.IGNORECASE)
 
 
 def _text(value, limit):
@@ -36,6 +38,10 @@ def clean_user_input(raw_input):
 
 
 def allowed_brain_roots(gemini_home=None):
+    if gemini_home is None:
+        import sys
+        _agy_mod = sys.modules.get('antigravity_sessions')
+        gemini_home = getattr(_agy_mod, 'GEMINI_HOME', None)
     base = Path(gemini_home) if gemini_home else (Path.home() / '.gemini')
     roots = []
     for name in APP_DIRS:
@@ -45,6 +51,54 @@ def allowed_brain_roots(gemini_home=None):
         except OSError:
             roots.append(candidate)
     return roots
+
+
+def annotation_info(native_id, gemini_home=None):
+    """Read `(title, archived)` from Antigravity's `annotations/<uuid>.pbtxt` if present."""
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
+        return None, False
+    if gemini_home is None:
+        import sys
+        _agy_mod = sys.modules.get('antigravity_sessions')
+        gemini_home = getattr(_agy_mod, 'GEMINI_HOME', None)
+    base = Path(gemini_home) if gemini_home else (Path.home() / '.gemini')
+    found_title = None
+    found_archived = False
+    for name in APP_DIRS:
+        pb = base / name / 'annotations' / f'{native_id}.pbtxt'
+        try:
+            if not pb.is_file() or pb.stat().st_size > 256 * 1024:
+                continue
+            raw = pb.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        if ANNOTATION_ARCHIVED_RE.search(raw):
+            found_archived = True
+        if found_title is None:
+            m = ANNOTATION_TITLE_RE.search(raw)
+            if m and m.group(1).strip():
+                found_title = m.group(1).replace('\\"', '"').replace('\\\\', '\\').strip()[:200]
+    return found_title, found_archived
+
+
+def is_isolated_or_ephemeral_transcript(raw, native_id, gemini_home=None):
+    """True when the Hook explicitly comes from an ephemeral or isolated non-default `--app-data-dir` run."""
+    if not isinstance(raw, dict) or 'transcriptPath' not in raw:
+        return False
+    if raw.get('launchId') or raw.get('cliRunner'):
+        return False
+    value = raw.get('transcriptPath')
+    if not isinstance(value, str) or not value.strip():
+        return True
+    try:
+        resolved = Path(value).expanduser().resolve()
+    except OSError:
+        return False
+    expected_tail = (native_id, '.system_generated', 'logs', resolved.name)
+    if resolved.name in {'transcript.jsonl', 'transcript_full.jsonl'} and resolved.parts[-4:] == expected_tail:
+        if not any(root in resolved.parents for root in allowed_brain_roots(gemini_home)):
+            return True
+    return False
 
 
 def transcript_path(raw, native_id, gemini_home=None):
@@ -111,6 +165,13 @@ def normalize(raw, *, gemini_home=None):
     launch_id = launch_id if isinstance(launch_id, str) and UUID_RE.fullmatch(launch_id) else None
     root_sid = raw.get('rootSessionId')
     root_sid = root_sid if isinstance(root_sid, str) and UUID_RE.fullmatch(root_sid) else None
+    raw_ls_port = raw.get('lsHttpPort')
+    ls_http_port = (
+        raw_ls_port
+        if isinstance(raw_ls_port, int) and not isinstance(raw_ls_port, bool) and 1 <= raw_ls_port <= 65535
+        else None
+    )
+    ann_title, ann_archived = annotation_info(native, gemini_home)
     prompt = clean_user_input(raw.get('lastUserInput'))
     return {
         'hook_event_name': name,
@@ -120,6 +181,9 @@ def normalize(raw, *, gemini_home=None):
         'cwd': cwd,
         'model': clean_model_name(_text(raw.get('modelName'), 150)),
         'prompt': prompt,
+        'annotation_title': ann_title,
+        'annotation_archived': ann_archived,
+        'ls_http_port': ls_http_port,
         'raw_last_user_input': _text(raw.get('lastUserInput'), 32000),
         'tool_name': tool_name,
         'tool_input': tool_args,
@@ -134,5 +198,6 @@ def normalize(raw, *, gemini_home=None):
         'launch_id': launch_id,
         'cli_runner': raw.get('cliRunner') is True,
         'root_session_id': root_sid,
+        'isolated_background': is_isolated_or_ephemeral_transcript(raw, native, gemini_home),
         'transcript_path': transcript_path(raw, native, gemini_home),
     }

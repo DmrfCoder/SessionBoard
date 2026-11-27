@@ -129,6 +129,8 @@ def _spool_observation(payload):
 
 
 def main():
+    if os.environ.get('TOWER_IGNORE_SESSION') == '1' or os.environ.get('SESSION_BOARD_IGNORE') == '1':
+        return 0
     parent = os.getppid()
     rewake = '--rewake' in sys.argv[1:]
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)

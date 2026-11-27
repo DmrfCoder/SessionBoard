@@ -165,6 +165,8 @@ def build_summary(board):
         else set()
     )
 
+    from tatai.core import teams
+    hidden_team_workers = teams.all_hidden_worker_session_ids()
     with board.lock:
         rollout_paths = getattr(board, 'rollout_paths', {})
         read_markers = getattr(board, 'read_markers', {})
@@ -179,7 +181,7 @@ def build_summary(board):
             if not isinstance(item, dict):
                 continue
             sid = item.get('session_id')
-            if not sid or sid in child_ids:
+            if not sid or sid in child_ids or sid in hidden_team_workers:
                 continue
             provider = item.get('provider') or 'codex'
             visible = (

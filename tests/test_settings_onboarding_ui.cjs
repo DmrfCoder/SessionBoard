@@ -513,11 +513,13 @@ test('Settings and Health degrade gracefully in relay shell mode without calling
     'GET /api/remote/pairing/requests': () => ({requests: [{attempt_id: '1122334455667788', device_name: 'iPad', verification_code: '654 321', expires_in: 90}]}),
     'POST /api/remote/pairing/requests/1122334455667788/reject': () => ({ok: true, rejected: true}),
     'GET /api/antigravity-transport': () => ({mode: 'app', sidecar_connected: true, cli_available: true}),
+    'GET /api/feishu/settings': () => ({enabled: false, mode: 'shared', domain: 'feishu', app_id: '', app_secret_set: false, recipient: null, allowed_operators: [], categories: {completion: true, approval: true, question: true, error: true}, endpoints: null, projects: null}),
+    'GET /api/feishu/status': () => ({enabled: false, mode: 'shared', connection_state: 'idle', shared_bound: false, shared_bot_name: 'Tower', setup_steps: []}),
   });
 
   const settings = createSettings({net, isRelay: true, document: doc, setIntervalFn: () => 1, clearIntervalFn: () => {}});
   await settings.open();
-  assert.match(doc.body.textContent, /当前为远程连接，宿主插件、飞书密钥与数据清理请在电脑端设置/);
+  assert.match(doc.body.textContent, /当前为远程连接，宿主插件与数据清理请在电脑端设置/);
   assert.equal(doc.querySelector('[data-endpoint-tier="codex_cli"]').disabled, true);
   await settings.switchTab('remote');
   assert.equal(doc.querySelector('[data-sas-code="654 321"]').textContent, '654 321');
@@ -525,6 +527,7 @@ test('Settings and Health degrade gracefully in relay shell mode without calling
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(net.calls.some((c) => c.path === '/api/remote/pairing/requests/1122334455667788/reject'));
   await settings.switchTab('feishu');
+  assert.ok(doc.querySelector('[data-action="feishu-bind-code"]'), 'Feishu bind code button should be available in relay mode');
   await settings.switchTab('storage');
   settings.close();
 
@@ -533,7 +536,8 @@ test('Settings and Health degrade gracefully in relay shell mode without calling
   assert.match(doc.body.textContent, /当前为远程连接模式/);
   health.close();
 
-  assert.equal(net.calls.some((c) => c.path.startsWith('/api/admin/') || c.path.startsWith('/api/feishu/')), false);
+  assert.equal(net.calls.some((c) => c.path.startsWith('/api/admin/')), false);
+  assert.equal(net.calls.some((c) => c.path.startsWith('/api/feishu/')), true);
 });
 
 // ----- 4. Health Panel (M4-2) ------------------------------------------------------------------------------
@@ -996,4 +1000,174 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(postedQuestions.length, 1);
   assert.equal(postedQuestions[0].answers.q0, 'DuckDB');
+});
+
+test('Feishu settings tab defaults to shared official Tower bot mode (6-digit bind code, email bind card, unbind)', async () => {
+  const {createSettings} = await importWebModule('settings/index.js');
+  const {doc} = createMockDocument();
+  let sharedBound = false;
+  const net = makeFakeNet({
+    'GET /api/feishu/settings': () => ({
+      enabled: false,
+      mode: 'shared',
+      domain: 'feishu',
+      app_id: '',
+      app_secret_set: false,
+      recipient: null,
+      allowed_operators: [],
+      categories: {completion: true, approval: true, question: true, error: true},
+      endpoints: null,
+      projects: null,
+    }),
+    'GET /api/feishu/status': () => ({
+      enabled: sharedBound,
+      mode: 'shared',
+      connection_state: sharedBound ? 'connected' : 'idle',
+      shared_bound: sharedBound,
+      shared_open_id: sharedBound ? 'ou_shared_me' : '',
+      shared_bot_name: 'Tower',
+      setup_steps: [],
+    }),
+    'POST /api/feishu/bind-code': () => ({
+      status: 200,
+      data: {
+        ok: true,
+        code: '618902',
+        bot_name: 'Tower',
+        status: {enabled: true, mode: 'shared', connection_state: 'connected', shared_bound: false, shared_bot_name: 'Tower', pending_bind_code: '618902'},
+      },
+    }),
+    'POST /api/feishu/bind-target': ({body}) => {
+      assert.equal(body.type, 'email');
+      assert.equal(body.id, 'user@company.com');
+      sharedBound = true;
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          message_id: 'om_bind_1',
+          status: {enabled: true, mode: 'shared', connection_state: 'connected', shared_bound: true, shared_open_id: 'ou_shared_me', shared_bot_name: 'Tower'},
+        },
+      };
+    },
+    'POST /api/feishu/unbind': () => {
+      sharedBound = false;
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          status: {enabled: true, mode: 'shared', connection_state: 'connected', shared_bound: false, shared_open_id: '', shared_bot_name: 'Tower'},
+        },
+      };
+    },
+  });
+
+  const settings = createSettings({
+    net,
+    isRelay: false,
+    document: doc,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+
+  await settings.open('feishu');
+  assert.match(doc.body.textContent, /官方 Tower 机器人（推荐）/);
+  assert.equal(doc.querySelector('[data-field="feishu-app-id"]'), null);
+
+  doc.querySelector('[data-action="feishu-bind-code"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(doc.querySelector('[data-bind-code="618902"]').textContent, '618 902');
+
+  const emailInput = doc.querySelector('[data-field="feishu-shared-target-id"]');
+  emailInput.value = 'user@company.com';
+  emailInput.dispatchEvent({type: 'input', target: emailInput});
+  doc.querySelector('[data-action="feishu-bind-target"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(doc.body.textContent, /已绑定 · ou_shared_me/);
+
+  doc.querySelector('[data-action="feishu-unbind"]').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(doc.body.textContent, /尚未绑定/);
+  settings.close();
+});
+
+test('Teams settings tab supports interactive editing/saving and never flickers or clobbers edits on SSE refresh', async () => {
+  const {createSettings} = await importWebModule('settings/index.js');
+  const {doc} = createMockDocument();
+
+  let serverPresets = [
+    {
+      id: 'fast-dev',
+      name: '日常快研组',
+      description: 'desc',
+      mode: 'pipeline',
+      coordinator_role: 'coder',
+      max_hops: 6,
+      max_revisions: 2,
+      roles: [
+        {
+          id: 'coder',
+          mention: 'coder',
+          name: '编码工程师',
+          color: '#2563eb',
+          host: 'antigravity',
+          harness: 'auto',
+          model: 'gemini-4-carbon-high',
+          effort: 'high',
+          permission_mode: 'write',
+          can_delegate: true,
+          review_gate: false,
+          pause_after: false,
+          prompt: '负责编码',
+        },
+      ],
+    },
+  ];
+  let savedPayloads = [];
+
+  const net = makeFakeNet({
+    'GET /api/teams/catalog': () => ({
+      presets: serverPresets,
+      roles: serverPresets[0].roles,
+      host_hints: {antigravity: {label: 'Antigravity', brain_strengths: '长上下文', harness_strengths: '直连'}},
+    }),
+    'PUT /api/teams/catalog': ({body}) => {
+      savedPayloads.push(body);
+      serverPresets = body.presets;
+      return {ok: true, presets: serverPresets, roles: body.roles || []};
+    },
+  });
+
+  const settings = createSettings({
+    net,
+    isRelay: true,
+    document: doc,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+
+  await settings.open('teams');
+  const panelBefore = doc.querySelector('[data-tab-panel="teams"]');
+  const firstChildBefore = panelBefore.children[0];
+
+  // Silent SSE refresh when server data is unchanged MUST NOT rebuild DOM (zero flicker)
+  await settings.open('teams');
+  assert.equal(panelBefore.children[0], firstChildBefore);
+  assert.equal(doc.body.textContent.includes('正在读取多 Agent 编队配置'), false);
+
+  // Add a blank role via interactive button (`opts.on.click`)
+  doc.querySelector('[data-action="add-blank-role"]').click();
+  assert.match(doc.body.textContent, /保存全部编队配置 \*/);
+
+  // While dirty, silent refresh MUST NOT wipe user's unsaved new role
+  await settings.open('teams');
+  assert.match(doc.body.textContent, /自定义角色 2/);
+
+  // Save persists to PUT /api/teams/catalog and shows success notice
+  doc.querySelector('[data-action="save-teams-catalog"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].presets[0].roles.length, 2);
+  assert.match(doc.body.textContent, /编队配置已保存/);
+  settings.close();
 });

@@ -476,3 +476,135 @@ test('Bug 2f: markRead is optimistic, deduplicates in-flight calls, prevents ref
   assert.equal(h.scope.tasks[1].unread, true);
   assert.ok(h.renderListCalls.length >= rendersBeforeFail + 2);
 });
+
+test('Browser tab badge dynamically updates SVG favicon red badge (1..9, 9+) and document.title, resetting at 0', async () => {
+  const path = require('node:path');
+  const {pathToFileURL} = require('node:url');
+  const {
+    buildTowerFaviconDataUri,
+    countAttentionTasks,
+    createTabBadge,
+  } = await import(pathToFileURL(path.join(__dirname, '..', 'web/src/tab-badge.js')).href);
+
+  const headLinks = [];
+  const doc = {
+    title: 'Tower',
+    createElement(tag) {
+      const attrs = new Map();
+      return {
+        tagName: String(tag).toUpperCase(),
+        rel: '',
+        type: '',
+        href: '',
+        setAttribute(k, v) { attrs.set(k, String(v)); this[k] = String(v); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : (this[k] || null); },
+      };
+    },
+    head: {
+      children: headLinks,
+      append(node) { headLinks.push(node); },
+    },
+  };
+
+  const badge = createTabBadge({document: doc, basePath: '/tower'});
+  badge.mount();
+  assert.equal(doc.title, 'Tower');
+  const svgIcon = headLinks.find((l) => l.getAttribute('type') === 'image/svg+xml');
+  assert.ok(svgIcon && svgIcon.href === buildTowerFaviconDataUri(0));
+  assert.equal(decodeURIComponent(svgIcon.href).includes('#ef4444'), false);
+
+  // 2 unread + 1 pending approval + 1 archived unread (ignored) => count = 3
+  const sampleTasks = [
+    {session_id: '1', unread: true, board_archived: false},
+    {session_id: '2', unread: true, board_archived: false},
+    {session_id: '3', unread: false, needs_approval: true, board_archived: false},
+    {session_id: '4', unread: true, board_archived: true},
+  ];
+  assert.equal(countAttentionTasks(sampleTasks), 3);
+  badge.syncFromTasks(sampleTasks);
+  assert.equal(doc.title, '(3) Tower');
+  const decoded3 = decodeURIComponent(svgIcon.href);
+  assert.ok(decoded3.includes('#ef4444'));
+  assert.ok(decoded3.includes('>3</text>'));
+
+  // 12 unread => icon shows "9+", title shows "(12) Tower"
+  badge.setCount(12);
+  assert.equal(doc.title, '(12) Tower');
+  assert.ok(decodeURIComponent(svgIcon.href).includes('>9+</text>'));
+
+  // All read => resets to clean Tower icon and title
+  badge.setCount(0);
+  assert.equal(doc.title, 'Tower');
+  assert.equal(svgIcon.href, buildTowerFaviconDataUri(0));
+});
+
+test('Cross-tab BroadcastChannel and hidden-tab SSE push immediately sync read state without timer throttling', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const liveUpdatesCode = fs.readFileSync(path.join(__dirname, '..', 'web/src/legacy/live-updates.js'), 'utf8');
+
+  const channels = [];
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const peer of channels) {
+        if (peer !== this && peer.name === this.name && typeof peer.onmessage === 'function') {
+          peer.onmessage({data});
+        }
+      }
+    }
+    unref() {}
+  }
+
+  let tabBRendered = 0;
+  let tabBRefreshed = 0;
+  let tabBTimeoutScheduled = 0;
+  const tabBTasks = [{session_id: SID_A, unread: true, content_stamp: 's1'}];
+
+  const makeCtx = (extra) => {
+    const ctx = vm.createContext({
+      BroadcastChannel: FakeBroadcastChannel,
+      Tatai: {net: {canStream: () => false}},
+      pollTimer: null,
+      kickTimer: null,
+      liveEvents: true,
+      eventSource: null,
+      clearTimeout: () => {},
+      setTimeout: () => { extra.onTimeout?.(); return 1; },
+      Date,
+      Array,
+      ...extra,
+    });
+    vm.runInContext(liveUpdatesCode, ctx);
+    return ctx;
+  };
+
+  const tabA = makeCtx({
+    tasks: [{session_id: SID_A, unread: false, content_stamp: 's1'}],
+    document: {visibilityState: 'visible'},
+    renderList: () => {},
+    refresh: async () => {},
+  });
+  const tabB = makeCtx({
+    tasks: tabBTasks,
+    document: {visibilityState: 'hidden'},
+    renderList: () => { tabBRendered += 1; },
+    refresh: async () => { tabBRefreshed += 1; },
+    onTimeout: () => { tabBTimeoutScheduled += 1; },
+  });
+
+  tabA.connectEvents();
+  tabB.connectEvents();
+
+  // Tab A marks SID_A read -> Tab B (even while hidden!) clears unread immediately and refreshes synchronously
+  tabA.broadcastSessionRead(SID_A, 's1');
+  assert.equal(tabBTasks[0].unread, false);
+  assert.equal(tabBRendered, 1);
+  assert.equal(tabBRefreshed, 1);
+  assert.equal(tabBTimeoutScheduled, 0);
+});

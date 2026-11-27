@@ -28,6 +28,7 @@ import { chooseActive, forgetActive, listRecords, recordProblem, rememberActive 
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
+import { createTabBadge } from './tab-badge.js';
 
 const win = globalThis;
 const doc = win.document;
@@ -56,6 +57,7 @@ const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities, document: doc});
 const settings = createSettings({net, i18n, isRelay: true, document: doc});
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc});
+const tabBadge = createTabBadge({document: doc, basePath: relayBase});
 
 win.Tatai = {
   capabilities,
@@ -66,6 +68,7 @@ win.Tatai = {
   approvals,
   settings,
   health,
+  tabBadge,
 };
 
 const pairing = loc.pathname === '/pair' || loc.pathname === `${relayBase}/pair`;
@@ -79,28 +82,7 @@ win.addEventListener('pagehide', (event) => { if (!event.persisted) { approvals.
 const targetUrlFor = (slug) => (slug ? `${relayBase}/${slug}/` : `${relayBase}/`);
 const reload = (slug = urlSlug) => loc.replace(targetUrlFor(slug));
 
-const TOWER_ICON_SVG_DATA_URI = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%231c2945'/%3E%3Cstop offset='100%25' stop-color='%230a1224'/%3E%3C/linearGradient%3E%3CradialGradient id='glow' cx='50%25' cy='38%25' r='52%25'%3E%3Cstop offset='0%25' stop-color='%2329adfa' stop-opacity='.26'/%3E%3Cstop offset='100%25' stop-color='%231a4d99' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(%23bg)' stroke='%23ffffff' stroke-opacity='.14' stroke-width='.6'/%3E%3Crect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(%23glow)'/%3E%3Cg transform='translate(2.64 2.64) scale(.78)'%3E%3Cpolygon points='5.5,6.6 18.5,6.6 16.3,11 7.7,11' fill='%2338bdf8' fill-opacity='.38' stroke='%23f8fafc' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpath d='M10 6.6L10.5 11M14 6.6L13.5 11' stroke='%23f8fafc' stroke-width='1.3' stroke-linecap='round'/%3E%3Cpath d='M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8' stroke='%23f8fafc' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='2.2' r='1.35' fill='%2356dcff'/%3E%3C/g%3E%3C/svg%3E";
-
-function mountTowerFavicon() {
-  if (!doc?.head) return;
-  const specs = [
-    ['icon', 'image/svg+xml', TOWER_ICON_SVG_DATA_URI],
-    ['alternate icon', 'image/x-icon', `${relayBase}/favicon.ico`],
-    ['apple-touch-icon', 'image/png', `${relayBase}/apple-touch-icon.png`],
-  ];
-  for (const [rel, type, href] of specs) {
-    const link = doc.createElement('link');
-    link.rel = rel;
-    link.type = type;
-    link.href = href;
-    link.setAttribute?.('rel', rel);
-    link.setAttribute?.('type', type);
-    link.setAttribute?.('href', href);
-    doc.head.append(link);
-  }
-}
-
-mountTowerFavicon();
+tabBadge.mount();
 
 function cryptoPage(layer) {
   connection.stop('crypto');

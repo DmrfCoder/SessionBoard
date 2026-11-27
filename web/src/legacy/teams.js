@@ -1,0 +1,637 @@
+// Multi-Agent Team Mode frontend integration:
+// 1) Catalog loading & sync (`/api/teams/catalog`)
+// 2) Draft inline Team Preset & per-task Role Customizer
+// 3) Mid-conversation Single -> Team Session upgrade & live Roster Editor modal
+// 4) Unified Timeline rendering (role header badges, handoff cards, checkpoint cards, changed-file chips)
+// 5) Composer `@role` quick mention bar & autocomplete
+
+let teamCatalog = {presets: [], roles: [], host_hints: {}};
+let teamCatalogLoaded = false;
+
+const TEAM_ICON_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#2563eb"/><circle cx="5.3" cy="6" r="1.7" fill="#fff"/><circle cx="10.7" cy="6" r="1.7" fill="#93c5fd"/><path d="M2.7 12.2c0-1.6 1.2-2.6 2.7-2.6s2.7 1 2.7 2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><path d="M8.3 12.2c.1-1.4 1.1-2.3 2.4-2.3 1.3 0 2.3.9 2.4 2.3" fill="none" stroke="#93c5fd" stroke-width="1.4" stroke-linecap="round"/></svg>';
+
+function cloneTeamData(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+async function loadTeamCatalog(force = false) {
+  if (teamCatalogLoaded && !force && teamCatalog.presets.length) return teamCatalog;
+  try {
+    const res = await fetch('/api/teams/catalog', {cache: 'no-store'});
+    if (!res.ok) return teamCatalog;
+    const data = await readJson(res);
+    teamCatalog = {
+      presets: Array.isArray(data.presets) ? data.presets : [],
+      roles: Array.isArray(data.roles) ? data.roles : [],
+      host_hints: data.host_hints || {},
+    };
+    teamCatalogLoaded = true;
+    if (typeof draft !== 'undefined' && draft && draft.host === 'team') {
+      ensureDraftTeamConfig(draft);
+      if (typeof renderDraftIntro === 'function') renderDraftIntro();
+      if (typeof renderDraftComposer === 'function') renderDraftComposer();
+    }
+    if (typeof selected !== 'undefined' && selected && typeof showTask === 'function') {
+      renderTeamMentionBar(tasks.find((x) => x.session_id === selected));
+    }
+  } catch (e) {}
+  return teamCatalog;
+}
+
+if (typeof addEventListener === 'function') {
+  addEventListener('tatai:teams-updated', () => { loadTeamCatalog(true); });
+}
+
+function defaultFallbackTeamConfig() {
+  return {
+    id: 'fast-dev',
+    name: '日常快研组 · Carbon 编码 + GPT 审查',
+    mode: 'pipeline',
+    coordinator_role: 'coder',
+    max_hops: 6,
+    max_revisions: 2,
+    roles: [
+      {
+        id: 'coder',
+        mention: 'coder',
+        name: '编码工程师',
+        color: '#2563eb',
+        host: 'antigravity',
+        harness: 'auto',
+        model: 'gemini-4-carbon-high',
+        effort: 'high',
+        permission_mode: 'write',
+        can_delegate: true,
+        review_gate: false,
+        pause_after: false,
+        prompt: '依据需求完成高质量源码编写与本地测试自检；若收到审查打回意见则逐项修复。',
+      },
+      {
+        id: 'code-reviewer',
+        mention: 'code-reviewer',
+        name: '代码审查官',
+        color: '#7c3aed',
+        host: 'codex',
+        harness: 'cli',
+        model: '',
+        effort: 'high',
+        permission_mode: 'read_only',
+        can_delegate: false,
+        review_gate: true,
+        pause_after: false,
+        prompt: '独立审查工作区真实代码改动，排查逻辑漏洞与回归风险，不直接修改业务源码。',
+      },
+    ],
+  };
+}
+
+function ensureDraftTeamConfig(d) {
+  if (!d) return null;
+  if (!d.team) {
+    const first = teamCatalog.presets[0] || defaultFallbackTeamConfig();
+    d.team = cloneTeamData(first);
+  }
+  return d.team;
+}
+
+function teamUsesClaude(teamCfg) {
+  return Array.isArray(teamCfg?.roles) && teamCfg.roles.some((r) => r.host === 'claude');
+}
+
+function roleModelOptionsForHost(host) {
+  if (host === 'claude') return [['', '默认模型'], ['fable', 'Fable'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']];
+  if (host === 'antigravity') return typeof AGY_MODELS !== 'undefined' ? AGY_MODELS : [['', '默认模型'], ['gemini-4-carbon-high', 'Gemini 4 Carbon · 高'], ['gemini-4-neon-xhigh', 'Gemini 4 Neon · 超高']];
+  const cat = typeof modelCatalog !== 'undefined' && Array.isArray(modelCatalog) ? modelCatalog : [];
+  return [['', '默认模型'], ...cat.map((m) => [m.id, m.label || m.id])];
+}
+
+function buildCompactTeamEditor(teamCfg, onUpdate) {
+  const wrap = document.createElement('div');
+  wrap.className = 'draft-team-box';
+
+  // Top preset pills + open settings shortcut
+  const top = document.createElement('div');
+  top.className = 'draft-team-top';
+  const pills = document.createElement('div');
+  pills.className = 'draft-team-presets';
+  const presets = teamCatalog.presets.length ? teamCatalog.presets : [defaultFallbackTeamConfig()];
+  for (const p of presets) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tm-preset-pill' + (teamCfg.id === p.id ? ' is-active' : '');
+    btn.textContent = p.name;
+    btn.title = p.description || p.name;
+    btn.addEventListener('click', () => {
+      const cloned = cloneTeamData(p);
+      Object.assign(teamCfg, cloned);
+      onUpdate();
+    });
+    pills.append(btn);
+  }
+  const manageBtn = document.createElement('button');
+  manageBtn.type = 'button';
+  manageBtn.className = 'subtle-button';
+  manageBtn.textContent = '管理全局编队模板…';
+  manageBtn.addEventListener('click', () => {
+    if (typeof Tatai !== 'undefined' && Tatai.settings?.open) Tatai.settings.open('teams');
+  });
+  top.append(pills, manageBtn);
+  wrap.append(top);
+
+  // Mode selector
+  const modeRow = document.createElement('div');
+  modeRow.className = 'draft-team-mode-row';
+  const modeLabel = document.createElement('span');
+  modeLabel.textContent = '本次协作模式：';
+  const modeSelect = document.createElement('select');
+  modeSelect.className = 'draft-role-select';
+  for (const [val, text] of [['pipeline', '固定顺序流水线（按顺序接力 + 质检打回）'], ['dynamic', '智能主控动态委派（主控按需派单）']]) {
+    const opt = new Option(text, val);
+    opt.selected = teamCfg.mode === val;
+    modeSelect.append(opt);
+  }
+  modeSelect.addEventListener('change', () => {
+    teamCfg.mode = modeSelect.value;
+    onUpdate();
+  });
+  modeRow.append(modeLabel, modeSelect);
+  wrap.append(modeRow);
+
+  // Compact editable role rows
+  const rolesBox = document.createElement('div');
+  rolesBox.className = 'draft-team-roles';
+  teamCfg.roles.forEach((role, idx) => {
+    const row = document.createElement('div');
+    row.className = 'draft-role-row';
+
+    const step = document.createElement('span');
+    step.className = 'draft-role-step';
+    step.textContent = teamCfg.mode === 'pipeline' ? `${idx + 1}. @${role.mention}` : `@${role.mention}`;
+
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text';
+    nameIn.className = 'draft-role-input';
+    nameIn.value = role.name || '';
+    nameIn.placeholder = '角色名称';
+    nameIn.title = role.prompt || '角色名称';
+    nameIn.addEventListener('input', () => { role.name = nameIn.value; });
+
+    const hostSel = document.createElement('select');
+    hostSel.className = 'draft-role-select';
+    for (const [hv, hl] of [['codex', 'ChatGPT / Codex'], ['claude', 'Claude'], ['antigravity', 'Antigravity']]) {
+      const o = new Option(hl, hv);
+      o.selected = role.host === hv;
+      hostSel.append(o);
+    }
+    hostSel.addEventListener('change', () => {
+      role.host = hostSel.value;
+      role.model = '';
+      onUpdate();
+    });
+
+    const harSel = document.createElement('select');
+    harSel.className = 'draft-role-select';
+    for (const [kv, kl] of [['auto', '默认通道'], ['app', '桌面原生 (CUA)'], ['cli', '轻量 CLI']]) {
+      const o = new Option(kl, kv);
+      o.selected = (role.harness || 'auto') === kv;
+      harSel.append(o);
+    }
+    harSel.title = '选择客户端 Harness 执行通道（需要 GPT Computer Use 时选“桌面原生”）';
+    harSel.addEventListener('change', () => { role.harness = harSel.value; });
+
+    const modSel = document.createElement('select');
+    modSel.className = 'draft-role-select';
+    const opts = roleModelOptionsForHost(role.host);
+    const hasCur = opts.some(([v]) => v === (role.model || ''));
+    for (const [mv, ml] of (hasCur || !role.model ? opts : [...opts, [role.model, role.model]])) {
+      const o = new Option(ml, mv);
+      o.selected = (role.model || '') === mv;
+      modSel.append(o);
+    }
+    modSel.addEventListener('change', () => { role.model = modSel.value; });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'draft-role-del';
+    delBtn.textContent = '×';
+    delBtn.title = '移除此角色';
+    delBtn.disabled = teamCfg.roles.length <= 1;
+    delBtn.addEventListener('click', () => {
+      if (teamCfg.roles.length <= 1) return;
+      teamCfg.roles.splice(idx, 1);
+      onUpdate();
+    });
+
+    row.append(step, nameIn, hostSel, harSel, modSel, delBtn);
+    rolesBox.append(row);
+  });
+  wrap.append(rolesBox);
+
+  // Add temporary role button + hint
+  const foot = document.createElement('div');
+  foot.className = 'draft-team-foot';
+  const addWrap = document.createElement('div');
+  addWrap.className = 'tm-add-group';
+  const addSel = document.createElement('select');
+  addSel.className = 'draft-role-select';
+  addSel.append(new Option('＋ 临时添加角色…', ''));
+  const lib = teamCatalog.roles.length ? teamCatalog.roles : defaultFallbackTeamConfig().roles;
+  lib.forEach((tpl, i) => {
+    addSel.append(new Option(`${tpl.name} (@${tpl.mention} · ${tpl.host})`, String(i)));
+  });
+  addSel.append(new Option('＋ 自定义空白角色', '__custom__'));
+  addSel.addEventListener('change', () => {
+    const val = addSel.value;
+    if (!val) return;
+    const n = teamCfg.roles.length + 1;
+    if (val === '__custom__') {
+      teamCfg.roles.push({
+        id: `role-${n}`,
+        mention: `role-${n}`,
+        name: `协作者 ${n}`,
+        color: '#059669',
+        host: 'codex',
+        harness: 'auto',
+        model: '',
+        effort: 'high',
+        permission_mode: 'write',
+        can_delegate: false,
+        review_gate: false,
+        pause_after: false,
+        prompt: '',
+      });
+    } else {
+      const picked = cloneTeamData(lib[Number(val)]);
+      if (teamCfg.roles.some((r) => r.mention.toLowerCase() === picked.mention.toLowerCase())) {
+        picked.mention = `${picked.mention}-${n}`;
+        picked.id = `${picked.id}-${n}`;
+      }
+      teamCfg.roles.push(picked);
+    }
+    onUpdate();
+  });
+  addWrap.append(addSel);
+  const tip = document.createElement('span');
+  tip.textContent = '此次调整仅作用于当前会话，不改动全局预设；发送后可在输入框用 @角色 直接点名。';
+  foot.append(addWrap, tip);
+  wrap.append(foot);
+
+  return wrap;
+}
+
+// ----- Session Upgrade & Mid-Conversation Roster Modal ------------------------------------------------------
+
+let activeTeamModal = null;
+
+function closeSessionTeamModal() {
+  if (activeTeamModal) {
+    activeTeamModal.remove();
+    activeTeamModal = null;
+  }
+}
+
+async function openSessionTeamModal(sessionId) {
+  await loadTeamCatalog();
+  const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+  if (!task) return;
+  closeSessionTeamModal();
+
+  const isAlreadyTeam = !!task.team?.enabled;
+  const workingCfg = isAlreadyTeam
+    ? cloneTeamData({
+      id: task.team.preset_id || 'session-team',
+      name: task.team.name || '当前协同编队',
+      mode: task.team.mode || 'pipeline',
+      coordinator_role: task.team.coordinator_role || '',
+      max_hops: task.team.max_hops || 6,
+      max_revisions: task.team.max_revisions ?? 2,
+      roles: task.team.roles || [],
+    })
+    : cloneTeamData(teamCatalog.presets[0] || defaultFallbackTeamConfig());
+
+  let bindRoleId = workingCfg.roles.find((r) => r.host === task.provider)?.id || workingCfg.roles[0]?.id || '';
+  let trustFolder = false;
+  let immediatePrompt = '';
+  let errText = '';
+  let submitting = false;
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'team-modal-backdrop';
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeSessionTeamModal(); });
+  activeTeamModal = backdrop;
+
+  const renderModal = () => {
+    const dialog = document.createElement('div');
+    dialog.className = 'team-modal-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+
+    const head = document.createElement('div');
+    head.className = 'team-modal-head';
+    const h3 = document.createElement('h3');
+    h3.textContent = isAlreadyTeam ? '调整当前多 Agent 协同编队' : '开启多 Agent 协作（无感升级当前会话）';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'subtle-button';
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', closeSessionTeamModal);
+    head.append(h3, closeBtn);
+
+    const sub = document.createElement('p');
+    sub.className = 'team-modal-sub';
+    sub.textContent = isAlreadyTeam
+      ? '随时拉入新角色、调整角色的模型/通道或切换协作模式，所有成员自动共享当前会话上下文账本。'
+      : '当前单模型会话的历史记录将自动导入中央共享账本，左侧会话列表保持同一条不分裂，新角色立即无缝接手。';
+    dialog.append(head, sub);
+
+    dialog.append(buildCompactTeamEditor(workingCfg, () => {
+      if (!workingCfg.roles.some((r) => r.id === bindRoleId)) bindRoleId = workingCfg.roles[0]?.id || '';
+      renderModal();
+    }));
+
+    if (!isAlreadyTeam) {
+      const bindWrap = document.createElement('label');
+      bindWrap.className = 'tm-field';
+      const bindLabel = document.createElement('span');
+      bindLabel.className = 'tm-field-label';
+      bindLabel.textContent = `将当前已有对话（${providerName(task.provider)}）纳管为哪个角色的原生子会话：`;
+      const bindSel = document.createElement('select');
+      bindSel.className = 'draft-role-select';
+      for (const r of workingCfg.roles) {
+        const o = new Option(`${r.name} (@${r.mention} · ${r.host})`, r.id);
+        o.selected = r.id === bindRoleId;
+        bindSel.append(o);
+      }
+      bindSel.addEventListener('change', () => { bindRoleId = bindSel.value; });
+      bindWrap.append(bindLabel, bindSel);
+      dialog.append(bindWrap);
+
+      const promptWrap = document.createElement('label');
+      promptWrap.className = 'tm-field';
+      const pLabel = document.createElement('span');
+      pLabel.className = 'tm-field-label';
+      pLabel.textContent = '开启后立即执行的指令（选填，例如：@code-reviewer 帮我审查刚才改完的代码）：';
+      const pIn = document.createElement('input');
+      pIn.type = 'text';
+      pIn.className = 'draft-role-input';
+      pIn.value = immediatePrompt;
+      pIn.placeholder = '留空则仅开启协同模式，稍后在下方输入框自由发言…';
+      pIn.addEventListener('input', () => { immediatePrompt = pIn.value; });
+      promptWrap.append(pLabel, pIn);
+      dialog.append(promptWrap);
+    }
+
+    if (teamUsesClaude(workingCfg)) {
+      const trustLbl = document.createElement('label');
+      trustLbl.className = 'tm-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = trustFolder;
+      cb.addEventListener('change', () => { trustFolder = cb.checked; });
+      trustLbl.append(cb, document.createTextNode('若项目目录尚未被 Claude 信任，允许信任此工作区以便 Claude 角色执行'));
+      dialog.append(trustLbl);
+    }
+
+    if (errText) {
+      const errNode = document.createElement('div');
+      errNode.className = 'modal-error';
+      errNode.textContent = errText;
+      dialog.append(errNode);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'team-modal-actions';
+    const cancelB = document.createElement('button');
+    cancelB.type = 'button';
+    cancelB.className = 'subtle-button';
+    cancelB.textContent = '取消';
+    cancelB.addEventListener('click', closeSessionTeamModal);
+
+    const submitB = document.createElement('button');
+    submitB.type = 'button';
+    submitB.className = 'send';
+    submitB.disabled = submitting;
+    submitB.textContent = submitting ? '正在保存…' : (isAlreadyTeam ? '保存编队变更' : '立即开启多 Agent 协作');
+    submitB.addEventListener('click', async () => {
+      submitting = true;
+      errText = '';
+      renderModal();
+      try {
+        const res = await fetch('/api/sessions/' + sessionId + '/team', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            action: isAlreadyTeam ? 'update' : 'enable',
+            team: workingCfg,
+            bind_role_id: bindRoleId,
+            trustFolder,
+            prompt: isAlreadyTeam ? '' : immediatePrompt.trim(),
+          }),
+        });
+        const data = await readJson(res);
+        if (!res.ok) throw Error(data.error || '操作失败');
+        closeSessionTeamModal();
+        shownRevision = -1;
+        fullReload = true;
+        if (typeof refresh === 'function') await refresh();
+      } catch (err) {
+        errText = err.message;
+        submitting = false;
+        renderModal();
+      }
+    });
+    actions.append(cancelB, submitB);
+    dialog.append(actions);
+
+    backdrop.replaceChildren(dialog);
+  };
+
+  renderModal();
+  document.body.append(backdrop);
+}
+
+async function continueTeamCheckpoint(sessionId, note = '') {
+  if (!sessionId) return;
+  try {
+    const res = await fetch('/api/sessions/' + sessionId + '/team', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'continue_checkpoint', note}),
+    });
+    const data = await readJson(res);
+    if (!res.ok) throw Error(data.error || '继续执行失败');
+    if (typeof refresh === 'function') await refresh();
+  } catch (err) {
+    followup = {...(followup || {}), notice: '继续下一阶段失败：' + err.message};
+    if (typeof showTask === 'function') showTask();
+  }
+}
+
+// ----- Timeline Rendering for Team Events & Role Replies ----------------------------------------------------
+
+function renderChangedFilesBar(files, sessionId) {
+  if (!Array.isArray(files) || !files.length) return null;
+  const bar = document.createElement('div');
+  bar.className = 'team-files-bar';
+  bar.append(document.createTextNode('工作区变更：'));
+  for (const rawFile of files.slice(0, 12)) {
+    const cleanPath = String(rawFile).replace(/\s*\(已删除\/还原\)$/, '');
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'team-file-chip';
+    chip.textContent = rawFile;
+    chip.addEventListener('click', () => {
+      const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+      if (typeof openFilePreview === 'function' && task?.cwd && !String(rawFile).includes('已删除')) {
+        openFilePreview(sessionId, cleanPath, task.cwd);
+      }
+    });
+    bar.append(chip);
+  }
+  return bar;
+}
+
+function renderTeamEventCard(item, sessionId) {
+  const tm = item.team_meta || {};
+  if (tm.kind === 'checkpoint') {
+    const card = document.createElement('section');
+    card.className = 'team-checkpoint-card';
+    const textWrap = document.createElement('div');
+    textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
+    const act = document.createElement('div');
+    act.className = 'team-checkpoint-actions';
+    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+    if (task?.team?.status === 'paused_checkpoint') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'send';
+      btn.textContent = `确认并交由 @${tm.next_role_mention || '下一角色'} 继续`;
+      btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+      act.append(btn);
+    }
+    card.append(textWrap, act);
+    return card;
+  }
+
+  // Handoff card
+  const card = document.createElement('section');
+  card.className = 'team-handoff-card' + (tm.verdict === 'REVISE' ? ' is-revise' : '');
+  const head = document.createElement('div');
+  head.className = 'team-handoff-head';
+  if (tm.from_host) head.append(hostIcon(tm.from_host));
+  const fromSpan = document.createElement('span');
+  fromSpan.textContent = `${tm.from_role || tm.from_mention || '上游'} (@${tm.from_mention || ''})`;
+  const arrow = document.createElement('span');
+  arrow.className = 'team-handoff-arrow';
+  arrow.textContent = tm.verdict === 'REVISE' ? '↺ 打回返修 →' : '──▶ 交接给';
+  head.append(fromSpan, arrow);
+  if (tm.to_host) head.append(hostIcon(tm.to_host));
+  const toSpan = document.createElement('span');
+  toSpan.textContent = `${tm.to_role || tm.to_mention || '下游'} (@${tm.to_mention || ''})`;
+  head.append(toSpan);
+  if (tm.verdict) {
+    const v = document.createElement('span');
+    v.className = 'msg-verdict-badge ' + (tm.verdict === 'REVISE' ? 'is-revise' : 'is-pass');
+    v.textContent = tm.verdict === 'REVISE' ? '需返修' : '评审通过';
+    head.append(v);
+  }
+  const desc = document.createElement('div');
+  desc.className = 'team-handoff-desc';
+  desc.textContent = item.text || '';
+  card.append(head, desc);
+  const fbar = renderChangedFilesBar(tm.changed_files, sessionId);
+  if (fbar) card.append(fbar);
+  return card;
+}
+
+function decorateTeamAssistantHead(head, label, item, process) {
+  const tm = item.team_meta;
+  if (!tm) return false;
+  label.className = 'host-label';
+  const pill = document.createElement('span');
+  pill.className = 'msg-team-role-pill';
+  if (tm.color) pill.dataset.tone = tm.color;
+  pill.append(
+    hostIcon(tm.host || 'codex'),
+    document.createTextNode(`${tm.role_name || tm.mention || '协作者'} @${tm.mention || tm.role_id || ''}` + (process ? ' · 过程记录' : '')),
+  );
+  label.replaceChildren(pill);
+
+  const hostModelText = [
+    providerName(tm.host || 'codex'),
+    tm.harness === 'app' ? '桌面原生' : tm.harness === 'cli' ? 'CLI' : '',
+    tm.model || '',
+  ].filter(Boolean).join(' · ');
+  if (hostModelText) {
+    const mtag = document.createElement('span');
+    mtag.className = 'msg-team-model-tag';
+    mtag.textContent = hostModelText;
+    head.append(mtag);
+  }
+  if (tm.verdict && !process) {
+    const v = document.createElement('span');
+    v.className = 'msg-verdict-badge ' + (tm.verdict === 'REVISE' ? 'is-revise' : 'is-pass');
+    v.textContent = tm.verdict === 'REVISE' ? '打回返修' : '通过';
+    head.append(v);
+  }
+  return true;
+}
+
+// ----- Composer @Role Quick Mention Bar ---------------------------------------------------------------------
+
+function renderTeamMentionBar(task) {
+  let bar = $('team-mention-menu');
+  const card = $('composer-card');
+  if (!card) return;
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'team-mention-menu';
+    bar.className = 'team-mention-menu';
+    bar.hidden = true;
+    card.insertBefore(bar, $('form'));
+  }
+  if (!task?.team?.enabled || !Array.isArray(task.team.roles) || !task.team.roles.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const hint = document.createElement('span');
+  hint.className = 'team-mention-hint';
+  hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（点击可单独 @点名追问）：' : '协同成员（点击可直接 @点名）：';
+  bar.replaceChildren(hint);
+
+  for (const r of task.team.roles) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'team-mention-item';
+    chip.title = `${r.name} · ${providerName(r.host)}${r.model ? ' / ' + r.model : ''}\n${r.prompt || ''}`;
+    chip.append(hostIcon(r.host), document.createTextNode(`@${r.mention} ${r.name}`));
+    chip.addEventListener('click', () => {
+      const input = $('prompt');
+      if (!input || input.disabled) return;
+      const prefix = `@${r.mention} `;
+      const cur = input.value;
+      input.value = cur.replace(/^\s*@[a-zA-Z0-9_\u4e00-\u9fff-]*\s*/, '') ? prefix + cur.replace(/^\s*@[a-zA-Z0-9_\u4e00-\u9fff-]*\s*/, '') : prefix;
+      if (typeof schedulePromptResize === 'function') schedulePromptResize();
+      input.focus();
+    });
+    bar.append(chip);
+  }
+}
+
+function teamStateSummaryText(task) {
+  const tm = task?.team;
+  if (!tm?.enabled) return '';
+  if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
+    return `阶段「${tm.checkpoint.completed_role_name}」已完成，可点击上方「确认并继续」交由 @${tm.checkpoint.next_role_mention}，或在下方补充说明。`;
+  }
+  if (task.status === 'running' || tm.status === 'running') {
+    const stepPart = tm.stage_index && tm.total_stages ? `（第 ${tm.stage_index}/${tm.total_stages} 步）` : '';
+    return `正在执行协同任务${stepPart}：当前由「${tm.active_role_name || '成员'}」（${providerName(tm.active_role_host || 'codex')}）处理中…`;
+  }
+  if (tm.last_error) {
+    return `上次协同执行异常：${tm.last_error}`;
+  }
+  return `多 Agent 协同已开启（${tm.name} · ${tm.mode === 'pipeline' ? '顺序流水线' : '智能主控'}）：直接发送走编队流程，或点击角色胶囊单独 @点名。`;
+}

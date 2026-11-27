@@ -26,9 +26,10 @@ function renderConversation(){
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,item] of serverMessages.entries()){
-    const process=item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,last=groups.at(-1);
-    if(process&&last?.process&&last.replySource===replySource)last.items.push(item);
-    else groups.push({key:'server-'+index,start:index,process,replySource,items:[item]});
+    const tmKind=item.team_meta?.kind,isTeamCard=tmKind==='handoff'||tmKind==='checkpoint';
+    const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
+    if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey)last.items.push(item);
+    else groups.push({key:'server-'+index,start:index,process,replySource,teamRoleKey,items:[item]});
   }
   const lastServerGroup=groups.at(-1);
   const sessionRunning=currentTask?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
@@ -102,6 +103,7 @@ async function markRead(id){
   }
   const current=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   if(ok){
+    if(typeof broadcastSessionRead==='function')broadcastSessionRead(id,stamp);
     if(current&&current.unread&&(!stamp||current.content_stamp===stamp)){
       current.unread=false;
       if(typeof renderList==='function')renderList()

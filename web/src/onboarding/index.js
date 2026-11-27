@@ -14,6 +14,7 @@ import {
   fetchRemoteStatus,
   installHostHooks,
   rejectPairingRequest,
+  requestFeishuBindCode,
   saveAppPrefs,
   saveFeishuSettings,
   savePermissionsSettings,
@@ -88,6 +89,8 @@ export function createOnboarding({
   let remoteStatus = null;
   let pairingRequests = [];
   let feishuDomain = 'feishu';
+  let feishuMode = 'shared';
+  let feishuBindCode = '';
   let feishuAppId = '';
   let feishuAppSecret = '';
   let feishuVerified = false;
@@ -422,6 +425,26 @@ export function createOnboarding({
     }
   }
 
+  async function requestOnboardFeishuCode() {
+    if (busy) return;
+    busy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await requestFeishuBindCode(net);
+      if (res.ok && res.data?.code) {
+        feishuBindCode = String(res.data.code);
+        const botName = res.data.bot_name || 'Tower';
+        feedback = {text: `已生成 6 位绑定码！请在飞书搜索打开「${botName}」机器人，发送这 6 位数字即可完成绑定。`, tone: 'ok'};
+      } else {
+        feedback = {text: errorMessage(res, '生成飞书绑定码失败'), tone: 'error'};
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   async function verifyFeishuQuick() {
     if (busy) return;
     busy = true;
@@ -437,6 +460,7 @@ export function createOnboarding({
       }
       const saveRes = await saveFeishuSettings(net, {
         enabled: true,
+        mode: 'custom',
         domain: feishuDomain,
         app_id: feishuAppId.trim(),
         ...(feishuAppSecret.trim() ? {app_secret: feishuAppSecret.trim()} : {}),
@@ -1034,40 +1058,87 @@ export function createOnboarding({
           doc,
           'div',
           {className: 'cn-card-head'},
-          el(doc, 'h4', {className: 'cn-card-title', text: '飞书卡片通知（可选）'}),
-          feishuVerified ? badge(doc, '凭据已验证', 'ok') : null,
-        ),
-        el(
-          doc,
-          'div',
-          {className: 'cn-field-row'},
-          el(doc, 'input', {
-            type: 'text',
-            className: 'cn-input cn-mono',
-            value: feishuAppId,
-            placeholder: 'App ID (cli_xxx)',
-            disabled: busy,
-            dataset: {field: 'onboard-feishu-app-id'},
-            on: {input: (e) => { feishuAppId = e.target.value; }},
-          }),
-          el(doc, 'input', {
-            type: 'password',
-            className: 'cn-input cn-mono',
-            value: feishuAppSecret,
-            placeholder: 'App Secret',
-            disabled: busy,
-            dataset: {field: 'onboard-feishu-secret'},
-            on: {input: (e) => { feishuAppSecret = e.target.value; }},
-          }),
+          el(
+            doc,
+            'div',
+            {className: 'cn-card-title-group'},
+            el(doc, 'h4', {className: 'cn-card-title', text: '飞书卡片通知（可选 · 免配密钥）'}),
+            feishuVerified ? badge(doc, '凭据已验证', 'ok') : badge(doc, feishuMode === 'shared' ? '官方 Tower 机器人' : '企业自建机器人', 'info'),
+          ),
           el(doc, 'button', {
             type: 'button',
             className: 'cn-btn cn-btn-secondary',
-            disabled: busy || !feishuAppId.trim(),
-            text: '验证并连接',
-            dataset: {onboardAction: 'verify-feishu'},
-            on: {click: () => verifyFeishuQuick()},
+            disabled: busy,
+            text: feishuMode === 'shared' ? '使用自建机器人 App ID' : '切回官方 Tower 机器人',
+            dataset: {onboardAction: 'toggle-feishu-mode'},
+            on: {
+              click: () => {
+                feishuMode = feishuMode === 'shared' ? 'custom' : 'shared';
+                render();
+              },
+            },
           }),
         ),
+        feishuMode === 'shared'
+          ? el(
+              doc,
+              'div',
+              {className: 'cn-form-grid'},
+              el(doc, 'p', {
+                className: 'cn-muted',
+                text: '点击生成 6 位绑定码，在飞书搜索打开「Tower」机器人并发送该 6 位数字即可自动绑定。',
+              }),
+              el(
+                doc,
+                'div',
+                {className: 'cn-btn-row'},
+                el(doc, 'button', {
+                  type: 'button',
+                  className: 'cn-btn cn-btn-primary',
+                  disabled: busy,
+                  text: busy ? '生成中…' : feishuBindCode ? '重新生成 6 位绑定码' : '生成 6 位绑定码',
+                  dataset: {onboardAction: 'request-feishu-code'},
+                  on: {click: () => requestOnboardFeishuCode()},
+                }),
+              ),
+              feishuBindCode
+                ? el(doc, 'div', {
+                    className: 'cn-bind-code',
+                    text: feishuBindCode.length === 6 ? `${feishuBindCode.slice(0, 3)} ${feishuBindCode.slice(3)}` : feishuBindCode,
+                  })
+                : null,
+            )
+          : el(
+              doc,
+              'div',
+              {className: 'cn-field-row'},
+              el(doc, 'input', {
+                type: 'text',
+                className: 'cn-input cn-mono',
+                value: feishuAppId,
+                placeholder: 'App ID (cli_xxx)',
+                disabled: busy,
+                dataset: {field: 'onboard-feishu-app-id'},
+                on: {input: (e) => { feishuAppId = e.target.value; }},
+              }),
+              el(doc, 'input', {
+                type: 'password',
+                className: 'cn-input cn-mono',
+                value: feishuAppSecret,
+                placeholder: 'App Secret',
+                disabled: busy,
+                dataset: {field: 'onboard-feishu-secret'},
+                on: {input: (e) => { feishuAppSecret = e.target.value; }},
+              }),
+              el(doc, 'button', {
+                type: 'button',
+                className: 'cn-btn cn-btn-secondary',
+                disabled: busy || !feishuAppId.trim(),
+                text: '验证并连接',
+                dataset: {onboardAction: 'verify-feishu'},
+                on: {click: () => verifyFeishuQuick()},
+              }),
+            ),
       ),
       el(
         doc,

@@ -63,6 +63,16 @@ _COOKIE_NONCE_RE = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
 _COOKIE_MAC_RE = re.compile(r'^[0-9a-f]{64}$')
 _TASK_PAGE_RE = re.compile(r'^/tasks/[0-9a-f-]{36}$')
 _REMOTE_PAIRING_ACTION_RE = re.compile(r'^/api/remote/pairing/requests/[0-9a-f]{16}/(?:confirm|reject)$')
+_REMOTE_FEISHU_PATHS = frozenset({
+    '/api/feishu/status',
+    '/api/feishu/settings',
+    '/api/feishu/bind-code',
+    '/api/feishu/bind-target',
+    '/api/feishu/unbind',
+    '/api/feishu/test-token',
+    '/api/feishu/test-card',
+    '/api/feishu/reconnect',
+})
 
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 _FALSY = frozenset({'0', 'false', 'no', 'off'})
@@ -303,7 +313,7 @@ def remote_path_allowed(path):
     if path == '/api/admin' or path.startswith('/api/admin/'):
         return False
     if path == '/api/feishu' or path.startswith('/api/feishu/'):
-        return False
+        return path in _REMOTE_FEISHU_PATHS
     if path == '/api/remote' or path.startswith('/api/remote/'):
         return path == '/api/remote/pairing/requests' or bool(_REMOTE_PAIRING_ACTION_RE.fullmatch(path))
     return True

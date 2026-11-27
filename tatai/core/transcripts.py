@@ -70,6 +70,10 @@ def transcript_since(data, since):
 
 
 def read_transcript(board, session_id):
+    from tatai.core import teams
+    if teams.is_team_session(session_id):
+        from tatai.core import team_orchestrator
+        return team_orchestrator.read_team_transcript(board, session_id)
     provider = session_hosts.owner(session_id)['provider']
     if provider == 'trae':
         result = session_hosts.transcript(session_id)

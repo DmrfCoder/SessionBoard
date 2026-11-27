@@ -14,7 +14,8 @@
     "mobile.css",
     "ui-polish.css",
     "approvals.css",
-    "console.css"
+    "console.css",
+    "teams.css"
   ],
   "legacy": [
     "base-path.js",
@@ -32,6 +33,7 @@
     "settings-bindings.js",
     "host-icons.js",
     "hosts.js",
+    "teams.js",
     "task-row.js",
     "task-list.js",
     "task-list-bindings.js",

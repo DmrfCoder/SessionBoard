@@ -235,16 +235,22 @@ function processEntry(item,entryKey=''){
 }
 
 function messageNode(item,msgKey=''){
+  const sid=typeof selected!=='undefined'&&selected?selected:'';
+  if((item.team_meta?.kind==='handoff'||item.team_meta?.kind==='checkpoint')&&typeof renderTeamEventCard==='function'){
+    return renderTeamEventCard(item,sid)
+  }
   const process=item.role==='assistant'&&item.phase!=='final_answer';
   const section=document.createElement('section');
   section.className='message '+item.role+(process?' process':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
   const head=document.createElement('div');
   head.className='message-head';
   const label=document.createElement('strong');
-  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');else assistantLabel(label,selectedProvider(),process);
-  head.append(label);
+  const hasTeamHead=item.role==='assistant'&&item.team_meta&&typeof decorateTeamAssistantHead==='function'&&decorateTeamAssistantHead(head,label,item,process);
+  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
+  else if(!hasTeamHead)assistantLabel(label,selectedProvider(),process);
+  if(hasTeamHead)head.prepend(label);else head.append(label);
   const replySource=item.role==='assistant'?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null;
-  if(item.role==='assistant'){
+  if(item.role==='assistant'&&!hasTeamHead){
     const badge=document.createElement('span');
     badge.className='message-context reply-badge '+(replySource==='cli'?'cli-badge':'app-badge');
     badge.textContent=replySource==='cli'?uiText('conversation.replyCli','CLI'):uiText('conversation.replyApp','App');
@@ -269,7 +275,6 @@ function messageNode(item,msgKey=''){
   if(!process)head.append(quoteButton(item),copyButton(item));
   const body=document.createElement('div');
   body.className='bubble markdown';
-  const sid=typeof selected!=='undefined'&&selected?selected:'';
   const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
   if(process){
     const details=document.createElement('details');
@@ -325,6 +330,10 @@ function messageNode(item,msgKey=''){
     const content=document.createElement('div');
     renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
+    if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
+      const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);
+      if(fbar)body.append(fbar)
+    }
   }
   if(item.images?.length){
     const attachments=document.createElement('div');

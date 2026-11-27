@@ -41,15 +41,19 @@ def _spool_observation(event):
 
 
 def main():
+    if os.environ.get('TOWER_IGNORE_SESSION') == '1' or os.environ.get('SESSION_BOARD_IGNORE') == '1':
+        return
     event = None
     posted = False
     try:
         event = json.load(sys.stdin)
         if not isinstance(event, dict) or event.get('hook_event_name') not in EVENTS:
             return
-        # Passive monitoring must not intercept child agents or background jobs.
+        # Passive monitoring must not intercept child agents or ephemeral headless jobs.
         source = event.get('source')
         if event.get('thread_source') == 'subagent' or isinstance(source, dict) and 'subagent' in source:
+            return
+        if event.get('ephemeral') is True or ('transcript_path' in event and not event.get('transcript_path')):
             return
         if os.environ.get(_ENV_CLI_RUNNER) == '1':
             event['cli_runner'] = True

@@ -161,6 +161,14 @@ function showTask(){
   }
   const searchBtn=$('chat-search-toggle');
   if(searchBtn)searchBtn.hidden=!task;
+  const teamBtn=$('team-mode-btn');
+  if(teamBtn){
+    const isTeam=!!task?.team?.enabled;
+    teamBtn.hidden=!task||task.provider==='trae';
+    teamBtn.setAttribute('aria-pressed',String(isTeam));
+    teamBtn.textContent=isTeam?('协同编队 ('+(task.team.roles?.length||0)+')'):'开启多 Agent';
+    teamBtn.title=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':'将当前单模型会话无感升级为跨宿主多 Agent 协同会话'
+  }
   if($('final-only-btn'))$('final-only-btn').hidden=false;
   if($('detail-more-wrap'))$('detail-more-wrap').hidden=false;
   if($('detail-archive-btn')){

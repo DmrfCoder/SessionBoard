@@ -76,6 +76,8 @@ def serve():
                             with legacy_lock:
                                 if legacy_instances.get('notifier') is notifier:
                                     legacy_instances['notifier'] = None
+                except FileNotFoundError:
+                    pass
                 except Exception as exc:
                     with (paths.DATA_DIR / 'feishu-bridge.log').open('a') as output:
                         output.write(f'{time.time():.0f} notifier: {exc}\n')
@@ -101,6 +103,8 @@ def serve():
                             with legacy_lock:
                                 if legacy_instances.get('replies') is replies:
                                     legacy_instances['replies'] = None
+                except FileNotFoundError:
+                    pass
                 except Exception as exc:
                     with (paths.DATA_DIR / 'feishu-bridge.log').open('a') as output:
                         output.write(f'{time.time():.0f} card replies: {exc}\n')

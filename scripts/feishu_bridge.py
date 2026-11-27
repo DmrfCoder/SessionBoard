@@ -319,7 +319,10 @@ class Notifier:
                 log(f"could not fold the earlier card for {sid}: {error}")
 
     def scan(self):
+        import observed_sessions
         for task in board("/api/sessions")["sessions"]:
+            if observed_sessions.is_ignored_background_session(task):
+                continue
             try:
                 self.scan_task(task)
             except Exception as error:

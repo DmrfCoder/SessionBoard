@@ -1,22 +1,26 @@
 // Settings Tab 4: 通知与集成（飞书）(M4-1)
-// Implements the guided Feishu direct-channel onboarding & configuration per feishu-channel.md §1.5:
-// step-by-step checklist, domain + App ID + write-only App Secret, verify & connect (longconn prompt),
-// recipient + allowed_operators + one-click adopt detected_open_id, test card, 4 notification switches,
-// and per-endpoint / per-project filters.
+// Supports two modes:
+//   1. `shared` (Default): Zero-credential official Tower Feishu bot — users bind their desktop
+//      sessions in one step via a 6-digit binding code or Feishu email / open_id confirmation card.
+//   2. `custom` (Advanced): Enterprise self-built Feishu bot with local App ID / write-only App Secret.
 
 import {
+  bindFeishuTarget,
   fetchFeishuSettings,
   fetchFeishuStatus,
   reconnectFeishu,
+  requestFeishuBindCode,
   saveFeishuSettings,
   sendFeishuTestCard,
   testFeishuToken,
+  unbindFeishu,
 } from './api.js';
 import {
   ENDPOINT_DISPLAY_NAMES,
   ENDPOINT_ORDER,
   badge,
   clear,
+  copyToClipboard,
   el,
   errorMessage,
   noticeBox,
@@ -48,7 +52,21 @@ const DEFAULT_GUIDE_STEPS = [
   {step: 7, title: '发送测试卡片并验证按钮回传', detail: '点击「发送测试卡片」，在飞书内点击卡片按钮确认原地更新。'},
 ];
 
-export function createFeishuTab({net, doc, isRelay, onNotify}) {
+function formatSixDigitCode(code) {
+  const clean = String(code || '').replace(/\s+/g, '');
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  return clean;
+}
+
+export function createFeishuTab({
+  net,
+  doc,
+  isRelay,
+  setIntervalFn = globalThis.setInterval,
+  clearIntervalFn = globalThis.clearInterval,
+  copyText = null,
+  onNotify,
+}) {
   let root = null;
   let status = null;
   let settings = null;
@@ -58,6 +76,50 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
   let busy = false;
   let feedback = null;
   let callbackHint = false;
+  let bindCode = '';
+  let waitingBindConfirm = false;
+  let pollTimer = null;
+
+  function stopBindPolling() {
+    if (pollTimer !== null && typeof clearIntervalFn === 'function') {
+      clearIntervalFn(pollTimer);
+    }
+    pollTimer = null;
+  }
+
+  function syncBindPolling() {
+    const shouldPoll = Boolean(
+      root
+      && form?.mode === 'shared'
+      && !status?.shared_bound
+      && (bindCode || status?.pending_bind_code || waitingBindConfirm),
+    );
+    if (!shouldPoll) {
+      stopBindPolling();
+      return;
+    }
+    if (pollTimer !== null || typeof setIntervalFn !== 'function') return;
+    pollTimer = setIntervalFn(async () => {
+      if (!root || busy) return;
+      try {
+        const stRes = await fetchFeishuStatus(net);
+        if (!stRes.ok) return;
+        const wasBound = Boolean(status?.shared_bound);
+        status = stRes.data;
+        if (!wasBound && status?.shared_bound) {
+          bindCode = '';
+          waitingBindConfirm = false;
+          if (form) form.enabled = true;
+          stopBindPolling();
+          feedback = {text: `已成功绑定飞书账号（${status.shared_open_id || '本人'}），会话通知与审批卡片已就绪！`, tone: 'ok'};
+          if (typeof onNotify === 'function') onNotify('已成功绑定官方 Tower 飞书机器人', 'ok');
+          render();
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 2500);
+  }
 
   function initForm(cfg) {
     const rec = cfg?.recipient || null;
@@ -67,8 +129,12 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
     const selectedEndpoints = Array.isArray(cfg?.endpoints)
       ? new Set(cfg.endpoints)
       : new Set(allEndpoints);
+    const inferredMode = cfg?.mode === 'custom' || cfg?.mode === 'shared'
+      ? cfg.mode
+      : (cfg?.app_id ? 'custom' : 'shared');
     form = {
       enabled: Boolean(cfg?.enabled),
+      mode: inferredMode,
       domain: cfg?.domain || 'feishu',
       app_id: cfg?.app_id || '',
       app_secret: '',
@@ -76,6 +142,8 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
       app_secret_set: Boolean(cfg?.app_secret_set),
       recipient_type: rec?.type || 'open_id',
       recipient_id: rec?.id || '',
+      shared_target_type: form?.shared_target_type || 'email',
+      shared_target_id: form?.shared_target_id || '',
       allowed_operators_text: Array.isArray(cfg?.allowed_operators) ? cfg.allowed_operators.join('\n') : '',
       categories: {
         completion: cfg?.categories?.completion !== false,
@@ -90,10 +158,6 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
   }
 
   async function load() {
-    if (isRelay) {
-      render();
-      return;
-    }
     loading = true;
     render();
     try {
@@ -109,6 +173,9 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
       }
       if (stRes.ok) {
         status = stRes.data;
+        if (status.pending_bind_code && !status.shared_bound) {
+          bindCode = status.pending_bind_code;
+        }
         if (status.configured && status.connection_state === 'connected') {
           showGuide = false;
         }
@@ -118,6 +185,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
     } finally {
       loading = false;
       render();
+      syncBindPolling();
     }
   }
 
@@ -137,6 +205,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
 
     const payload = {
       enabled: forceEnable ? true : Boolean(form.enabled),
+      mode: form.mode || 'shared',
       domain: form.domain || 'feishu',
       app_id: String(form.app_id || '').trim(),
       allowed_operators: ops,
@@ -147,7 +216,11 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
       projects: projects.length ? projects : null,
     };
 
-    if (adoptDetected) {
+    if (form.mode === 'shared') {
+      if (status?.shared_bound && status?.shared_open_id) {
+        payload.recipient = {type: 'open_id', id: status.shared_open_id};
+      }
+    } else if (adoptDetected) {
       payload.adopt_detected_open_id = true;
     } else if (recId) {
       payload.recipient = {type: form.recipient_type || 'open_id', id: recId};
@@ -164,8 +237,99 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
     return payload;
   }
 
+  async function handleRequestBindCode() {
+    if (!form || busy) return;
+    busy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await requestFeishuBindCode(net);
+      if (res.ok && res.data?.code) {
+        bindCode = String(res.data.code);
+        status = res.data.status || status;
+        form.enabled = true;
+        form.mode = 'shared';
+        const botName = res.data.bot_name || status?.shared_bot_name || 'Tower';
+        feedback = {
+          text: `已生成 6 位绑定码！请在飞书搜索打开「${botName}」机器人，直接发送下方 6 位数字即可自动绑定。`,
+          tone: 'ok',
+        };
+      } else {
+        feedback = {text: errorMessage(res, '生成绑定码失败，请确认网络畅通后重试'), tone: 'error'};
+      }
+    } catch {
+      feedback = {text: '请求飞书绑定码失败', tone: 'error'};
+    } finally {
+      busy = false;
+      render();
+      syncBindPolling();
+    }
+  }
+
+  async function handleSendBindTarget() {
+    if (!form || busy) return;
+    const targetId = String(form.shared_target_id || '').trim();
+    if (!targetId) {
+      feedback = {text: '请先填写你的飞书邮箱或个人 open_id', tone: 'warn'};
+      render();
+      return;
+    }
+    busy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await bindFeishuTarget(net, {
+        type: form.shared_target_type || 'email',
+        id: targetId,
+      });
+      if (res.ok && res.data?.ok !== false) {
+        waitingBindConfirm = true;
+        status = res.data.status || status;
+        form.enabled = true;
+        form.mode = 'shared';
+        feedback = {
+          text: '绑定确认卡已发送到你的飞书！请在飞书里点击卡片上的「确认绑定此电脑」完成绑定。',
+          tone: 'ok',
+        };
+      } else {
+        feedback = {text: errorMessage(res, '发送绑定确认卡失败'), tone: 'error'};
+      }
+    } catch {
+      feedback = {text: '发送绑定确认卡请求失败', tone: 'error'};
+    } finally {
+      busy = false;
+      render();
+      syncBindPolling();
+    }
+  }
+
+  async function handleSharedUnbind() {
+    if (!form || busy) return;
+    busy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await unbindFeishu(net);
+      if (res.ok) {
+        bindCode = '';
+        waitingBindConfirm = false;
+        status = res.data.status || status;
+        stopBindPolling();
+        feedback = {text: '已解除当前电脑的飞书账号绑定', tone: 'info'};
+        if (typeof onNotify === 'function') onNotify('已解除飞书账号绑定', 'info');
+      } else {
+        feedback = {text: errorMessage(res, '解除飞书绑定失败'), tone: 'error'};
+      }
+    } catch {
+      feedback = {text: '解除飞书绑定请求失败', tone: 'error'};
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   async function handleVerifyAndConnect() {
-    if (isRelay || !form || busy) return;
+    if (!form || busy) return;
     busy = true;
     feedback = null;
     callbackHint = false;
@@ -184,7 +348,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
         return;
       }
 
-      // Persist validated credentials and enable long connection immediately.
+      form.mode = 'custom';
       const savePayload = buildSavePayload({forceEnable: true});
       const saveRes = await saveFeishuSettings(net, savePayload);
       if (saveRes.ok) {
@@ -209,7 +373,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
   }
 
   async function handleSave({adoptDetected = false} = {}) {
-    if (isRelay || !form || busy) return;
+    if (!form || busy) return;
     busy = true;
     feedback = null;
     render();
@@ -233,20 +397,24 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
     } finally {
       busy = false;
       render();
+      syncBindPolling();
     }
   }
 
   async function handleSendTestCard() {
-    if (isRelay || !form || busy) return;
+    if (!form || busy) return;
     busy = true;
     feedback = null;
     render();
     try {
-      const recId = String(form.recipient_id || '').trim();
-      const payload = recId ? {recipient: {type: form.recipient_type || 'open_id', id: recId}} : {};
+      let payload = {};
+      if (form.mode === 'custom') {
+        const recId = String(form.recipient_id || '').trim();
+        payload = recId ? {recipient: {type: form.recipient_type || 'open_id', id: recId}} : {};
+      }
       const res = await sendFeishuTestCard(net, payload);
       if (res.ok && res.data?.ok !== false) {
-        feedback = {text: '测试卡片已发送到飞书，请在飞书中点击卡片按钮验证回调回传。', tone: 'ok'};
+        feedback = {text: '测试卡片已发送到你的飞书，请在飞书中点击卡片按钮验证双向回传。', tone: 'ok'};
         const stRes = await fetchFeishuStatus(net);
         if (stRes.ok) status = stRes.data;
       } else {
@@ -261,7 +429,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
   }
 
   async function handleReconnect() {
-    if (isRelay || busy) return;
+    if (busy) return;
     busy = true;
     feedback = null;
     render();
@@ -279,6 +447,254 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
       busy = false;
       render();
     }
+  }
+
+  function renderModeSwitch() {
+    return el(
+      doc,
+      'div',
+      {className: 'cn-card', dataset: {section: 'feishu-mode'}},
+      el(
+        doc,
+        'div',
+        {className: 'cn-card-head'},
+        el(
+          doc,
+          'div',
+          {className: 'cn-card-title-group'},
+          el(doc, 'h4', {className: 'cn-card-title', text: '飞书接入方式'}),
+          badge(doc, form.mode === 'shared' ? '零配置绑定' : '自建应用', 'info'),
+        ),
+        el(
+          doc,
+          'div',
+          {className: 'cn-segmented'},
+          el(doc, 'button', {
+            type: 'button',
+            className: `cn-seg-btn${form.mode === 'shared' ? ' active' : ''}`,
+            disabled: busy,
+            text: '官方 Tower 机器人（推荐）',
+            dataset: {feishuMode: 'shared'},
+            on: {
+              click: () => {
+                form.mode = 'shared';
+                feedback = null;
+                render();
+                syncBindPolling();
+              },
+            },
+          }),
+          el(doc, 'button', {
+            type: 'button',
+            className: `cn-seg-btn${form.mode === 'custom' ? ' active' : ''}`,
+            disabled: busy,
+            text: '高级：企业自建机器人',
+            dataset: {feishuMode: 'custom'},
+            on: {
+              click: () => {
+                form.mode = 'custom';
+                stopBindPolling();
+                feedback = null;
+                render();
+              },
+            },
+          }),
+        ),
+      ),
+      el(doc, 'p', {
+        className: 'cn-muted',
+        text: form.mode === 'shared'
+          ? '无需创建飞书应用或配置任何密钥：直接通过 6 位绑定码或飞书邮箱，把本机的会话完成通知与权限审批卡片绑定到你的飞书账号。'
+          : '适用于其他外部企业租户：使用你所在企业自建的飞书机器人 App ID 与 App Secret 直连推送。',
+      }),
+    );
+  }
+
+  function renderSharedBindCard(connMeta) {
+    const botName = status?.shared_bot_name || 'Tower';
+    const isBound = Boolean(status?.shared_bound);
+    const activeCode = !isBound ? (bindCode || status?.pending_bind_code || '') : '';
+    const formattedCode = formatSixDigitCode(activeCode);
+
+    const targetSelect = el(
+      doc,
+      'select',
+      {
+        className: 'cn-select',
+        disabled: busy,
+        dataset: {field: 'feishu-shared-target-type'},
+        on: {change: (e) => { form.shared_target_type = e.target.value; render(); }},
+      },
+      el(doc, 'option', {value: 'email', text: '飞书邮箱'}),
+      el(doc, 'option', {value: 'open_id', text: '个人 open_id'}),
+    );
+    targetSelect.value = form.shared_target_type || 'email';
+
+    return el(
+      doc,
+      'div',
+      {className: 'cn-card', dataset: {section: 'feishu-shared-bind'}},
+      el(
+        doc,
+        'div',
+        {className: 'cn-card-head'},
+        el(
+          doc,
+          'div',
+          {className: 'cn-card-title-group'},
+          el(doc, 'h4', {className: 'cn-card-title', text: `绑定 ${botName} 飞书机器人`}),
+          isBound
+            ? badge(doc, `已绑定 · ${status.shared_open_id || '本人'}`, 'ok')
+            : badge(doc, '尚未绑定', 'muted'),
+          form.enabled ? badge(doc, connMeta.label, connMeta.tone) : null,
+        ),
+        el(
+          doc,
+          'div',
+          {className: 'cn-btn-row'},
+          isBound
+            ? el(doc, 'button', {
+                type: 'button',
+                className: 'cn-btn cn-btn-secondary',
+                disabled: busy,
+                text: '发送测试卡片',
+                dataset: {action: 'feishu-test-card'},
+                on: {click: () => handleSendTestCard()},
+              })
+            : null,
+          isBound
+            ? el(doc, 'button', {
+                type: 'button',
+                className: 'cn-btn cn-btn-danger-ghost',
+                disabled: busy,
+                text: '解除绑定',
+                dataset: {action: 'feishu-unbind'},
+                on: {click: () => handleSharedUnbind()},
+              })
+            : null,
+          form.enabled
+            ? el(doc, 'button', {
+                type: 'button',
+                className: 'cn-btn cn-btn-secondary',
+                disabled: busy,
+                text: '重连通道',
+                dataset: {action: 'reconnect-feishu'},
+                on: {click: () => handleReconnect()},
+              })
+            : null,
+        ),
+      ),
+      status?.last_error ? noticeBox(doc, status.last_error, 'error') : null,
+      el(
+        doc,
+        'div',
+        {className: 'cn-form-grid'},
+        el(
+          doc,
+          'label',
+          {className: 'cn-check-row'},
+          el(doc, 'input', {
+            type: 'checkbox',
+            checked: form.enabled,
+            disabled: busy,
+            dataset: {field: 'feishu-enabled'},
+            on: {change: (e) => { form.enabled = Boolean(e.target.checked); render(); }},
+          }),
+          el(doc, 'span', {text: '启用飞书通知与卡片双向操作（生成绑定码或发送确认卡时自动开启）'}),
+        ),
+        el(
+          doc,
+          'div',
+          {className: 'cn-bind-code-box'},
+          el(
+            doc,
+            'div',
+            {className: 'cn-card-head'},
+            el(
+              doc,
+              'div',
+              {className: 'cn-sas-meta'},
+              el(doc, 'strong', {text: isBound ? '重新绑定其他飞书账号（6 位绑定码）' : '方式一：飞书发送 6 位绑定码（最快）'}),
+              el(doc, 'span', {
+                className: 'cn-muted',
+                text: `点击生成绑定码后，在飞书搜索打开「${botName}」机器人，直接把 6 位数字发给它即可完成绑定。`,
+              }),
+            ),
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-primary',
+              disabled: busy,
+              text: busy ? '生成中…' : activeCode ? '重新生成绑定码' : '生成 6 位绑定码',
+              dataset: {action: 'feishu-bind-code'},
+              on: {click: () => handleRequestBindCode()},
+            }),
+          ),
+          activeCode
+            ? el(
+                doc,
+                'div',
+                {className: 'cn-form-grid'},
+                el(doc, 'div', {
+                  className: 'cn-bind-code',
+                  dataset: {bindCode: activeCode},
+                  text: formattedCode,
+                }),
+                el(
+                  doc,
+                  'div',
+                  {className: 'cn-btn-row'},
+                  el(doc, 'button', {
+                    type: 'button',
+                    className: 'cn-btn cn-btn-secondary',
+                    text: '复制 6 位绑定码',
+                    dataset: {action: 'copy-feishu-bind-code'},
+                    on: {
+                      click: async () => {
+                        const ok = await copyToClipboard(activeCode, copyText);
+                        feedback = {
+                          text: ok ? `已复制绑定码 ${activeCode}，请前往飞书发送给「${botName}」机器人` : '复制失败，请手动输入上方 6 位数字',
+                          tone: ok ? 'ok' : 'warn',
+                        };
+                        render();
+                      },
+                    },
+                  }),
+                  el(doc, 'span', {className: 'cn-muted', text: '有效期 10 分钟 · 飞书发送后本页自动变为已绑定'}),
+                ),
+              )
+            : null,
+        ),
+        el(
+          doc,
+          'div',
+          {className: 'cn-field'},
+          el(doc, 'label', {className: 'cn-field-label', text: '方式二：填写飞书邮箱或个人 open_id 收确认卡一键绑定'}),
+          el(
+            doc,
+            'div',
+            {className: 'cn-field-row'},
+            targetSelect,
+            el(doc, 'input', {
+              type: 'text',
+              className: 'cn-input cn-mono cn-field-grow',
+              value: form.shared_target_id,
+              placeholder: form.shared_target_type === 'open_id' ? 'ou_xxxxxxxxxxxxxxxx' : 'name@company.com',
+              disabled: busy,
+              dataset: {field: 'feishu-shared-target-id'},
+              on: {input: (e) => { form.shared_target_id = e.target.value; }},
+            }),
+            el(doc, 'button', {
+              type: 'button',
+              className: 'cn-btn cn-btn-secondary',
+              disabled: busy,
+              text: '发送绑定确认卡',
+              dataset: {action: 'feishu-bind-target'},
+              on: {click: () => handleSendBindTarget()},
+            }),
+          ),
+        ),
+      ),
+    );
   }
 
   function renderGuideCard() {
@@ -341,42 +757,17 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
     return card;
   }
 
-  function render() {
-    if (!root) return;
-    clear(root);
-
-    if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
-
-    if (isRelay) {
-      root.append(noticeBox(
-        doc,
-        '飞书机器人 App ID、App Secret 与通知过滤配置仅限本机浏览器修改，远程设备不可读取或变更飞书密钥。',
-        'info',
-      ));
-      return;
-    }
-
-    if (loading && !form) {
-      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在加载飞书通知配置…'}));
-      return;
-    }
-    if (!form) {
-      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在初始化飞书通知配置…'}));
-      return;
-    }
-
-    const connMeta = CONN_STATE_META[status?.connection_state] || {label: status?.connection_state || '未连接', tone: 'muted'};
-    root.append(renderGuideCard());
+  function renderCustomCards(connMeta) {
+    const nodes = [renderGuideCard()];
 
     if (callbackHint) {
-      root.append(noticeBox(
+      nodes.push(noticeBox(
         doc,
         '长连接已建立，现在请去飞书后台保存「使用长连接接收回调」并添加 card.action.trigger（新版），随后在下方发送测试卡片确认回调。',
         'ok',
       ));
     }
 
-    // 1. Credentials & connection card
     const domainSelect = el(
       doc,
       'select',
@@ -510,9 +901,8 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
         ),
       ),
     );
-    root.append(credsCard);
+    nodes.push(credsCard);
 
-    // 2. Recipient & operators card
     const recTypeSelect = el(
       doc,
       'select',
@@ -611,9 +1001,37 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
         ),
       ),
     );
-    root.append(recipientCard);
+    nodes.push(recipientCard);
+    return nodes;
+  }
 
-    // 3. Categories & endpoint/project filters
+  function render() {
+    if (!root) return;
+    clear(root);
+
+    if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
+
+    if (loading && !form) {
+      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在加载飞书通知配置…'}));
+      return;
+    }
+    if (!form) {
+      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在初始化飞书通知配置…'}));
+      return;
+    }
+
+    const connMeta = CONN_STATE_META[status?.connection_state] || {label: status?.connection_state || '未连接', tone: 'muted'};
+    root.append(renderModeSwitch());
+
+    if (form.mode === 'shared') {
+      root.append(renderSharedBindCard(connMeta));
+    } else {
+      for (const node of renderCustomCards(connMeta)) {
+        root.append(node);
+      }
+    }
+
+    // Categories & endpoint/project filters (shared across both modes)
     const catList = el(doc, 'div', {className: 'cn-check-grid'});
     for (const cat of CATEGORY_META) {
       catList.append(
@@ -736,6 +1154,7 @@ export function createFeishuTab({net, doc, isRelay, onNotify}) {
       return load();
     },
     destroy() {
+      stopBindPolling();
       root = null;
     },
   };

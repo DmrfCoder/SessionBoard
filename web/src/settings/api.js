@@ -160,3 +160,25 @@ export function sendFeishuTestCard(net, payload = {}) {
 export function reconnectFeishu(net) {
   return requestJson(net, '/api/feishu/reconnect', {method: 'POST', body: {}});
 }
+
+export function requestFeishuBindCode(net) {
+  return requestJson(net, '/api/feishu/bind-code', {method: 'POST', body: {}});
+}
+
+export function bindFeishuTarget(net, payload) {
+  return requestJson(net, '/api/feishu/bind-target', {method: 'POST', body: payload});
+}
+
+export function unbindFeishu(net) {
+  return requestJson(net, '/api/feishu/unbind', {method: 'POST', body: {}});
+}
+
+// ----- Multi-Agent Team Presets & Role Library (/api/teams/*) --------------------------------------------
+
+export function fetchTeamsCatalog(net) {
+  return requestJson(net, '/api/teams/catalog', {method: 'GET'});
+}
+
+export function saveTeamsCatalog(net, payload) {
+  return requestJson(net, '/api/teams/catalog', {method: 'PUT', body: payload});
+}

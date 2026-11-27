@@ -621,7 +621,7 @@ class Surface3RelayCryptoPairingAndWhitelistTests(_BoardServerMixin, unittest.Te
             ('GET', '/api/sessions/../feishu/settings'),
             ('GET', '/api/%2e%2e/feishu/settings'),
             ('GET', '/api/feishu%2fsettings'),
-            ('PUT', '/api/feishu/settings'),
+            ('PUT', '/api/admin/app-prefs'),
             ('GET', '/api/remote/devices'),
             ('POST', '/internal/auth/bootstrap-ticket'),
             ('PUT', '/api/permissions'),

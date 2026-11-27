@@ -1,0 +1,924 @@
+// Settings Tab: Multi-Agent Team Presets & Generic Role Library (`teams-tab.js`).
+// Strict CSP compliant: zero innerHTML, zero inline style attributes.
+// Silent diff-guarded refresh: never flickers or clobbers unsaved edits during SSE pushes.
+
+import {fetchTeamsCatalog, saveTeamsCatalog} from './api.js';
+import {clear, el, noticeBox} from './dom.js';
+
+const COLOR_OPTIONS = [
+  ['#2563eb', '皇家蓝'],
+  ['#059669', '翡翠绿'],
+  ['#7c3aed', '深紫罗兰'],
+  ['#d97757', '琥珀橙'],
+  ['#0f766e', '青石绿'],
+  ['#db2777', '玫瑰红'],
+  ['#d97706', '暖金黄'],
+  ['#dc2626', '珊瑚红'],
+];
+
+const HOST_OPTIONS = [
+  ['codex', 'ChatGPT / Codex'],
+  ['claude', 'Claude'],
+  ['antigravity', 'Antigravity'],
+];
+
+const HARNESS_OPTIONS = [
+  ['auto', '自动默认通道'],
+  ['app', '桌面原生 Harness（含 Computer Use / 原会话）'],
+  ['cli', '轻量极速 CLI'],
+];
+
+const PERM_OPTIONS = [
+  ['write', '全权读写与执行（执笔角色）'],
+  ['read_only', '只读核查（不改业务文件）'],
+  ['standard', '标准审批执行'],
+];
+
+const EFFORT_OPTIONS = [
+  ['', '自动'],
+  ['low', '低'],
+  ['medium', '中'],
+  ['high', '高'],
+  ['xhigh', '超高'],
+  ['max', '最大'],
+];
+
+const BUILTIN_MODEL_HINTS = {
+  codex: [
+    ['', '默认模型'],
+  ],
+  claude: [
+    ['', '默认模型'],
+    ['fable', 'Fable'],
+    ['opus', 'Opus'],
+    ['sonnet', 'Sonnet'],
+    ['haiku', 'Haiku'],
+  ],
+  antigravity: [
+    ['', '默认模型'],
+    ['gemini-4-carbon-high', 'Gemini 4 Carbon · 高'],
+    ['gemini-4-carbon-medium', 'Gemini 4 Carbon · 中'],
+    ['gemini-4-neon-xhigh', 'Gemini 4 Neon · 超高'],
+    ['gemini-4-neon-high', 'Gemini 4 Neon · 高'],
+    ['gemini-4-neon-medium', 'Gemini 4 Neon · 中'],
+    ['gemini-4-argon-high', 'Gemini 4 Argon · 高'],
+    ['gemini-4-hydrogen-xhigh', 'Gemini 4 Hydrogen · 超高'],
+    ['gemini-3.8-flash-high', 'Gemini 3.8 Flash · 高'],
+  ],
+};
+
+function deepClone(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function makeBlankRole(index = 1) {
+  return {
+    id: `custom-${Date.now().toString(36)}-${index}`,
+    mention: `agent-${index}`,
+    name: `自定义角色 ${index}`,
+    color: '#2563eb',
+    host: 'codex',
+    harness: 'auto',
+    model: '',
+    effort: 'high',
+    permission_mode: 'write',
+    can_delegate: false,
+    review_gate: false,
+    pause_after: false,
+    prompt: '请描述该角色的核心职责、输入契约与期望产出…',
+  };
+}
+
+function makeSelect(doc, options, currentVal, onChange, className = 'cn-select') {
+  const sel = el(doc, 'select', {
+    className,
+    on: {change: () => onChange(sel.value)},
+  });
+  const hasCurrent = options.some(([val]) => val === (currentVal || ''));
+  const merged = hasCurrent || !currentVal ? options : [...options, [currentVal, currentVal]];
+  for (const [val, label] of merged) {
+    const opt = el(doc, 'option', {value: val}, label);
+    if (val === (currentVal || '')) opt.selected = true;
+    sel.append(opt);
+  }
+  return sel;
+}
+
+export function createTeamsTab({net, doc, onNotify}) {
+  let rootEl = null;
+  let initialized = false;
+  let loading = false;
+  let saving = false;
+  let dirty = false;
+  let lastServerSig = '';
+  let banner = null;
+  let presets = [];
+  let roleLibrary = [];
+  let hostHints = {};
+  let activePresetIdx = 0;
+
+  function notifyUpdated() {
+    try {
+      if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.CustomEvent === 'function') {
+        globalThis.dispatchEvent(new globalThis.CustomEvent('tatai:teams-updated'));
+      }
+    } catch {}
+  }
+
+  function hasActiveFocus() {
+    if (!rootEl || !doc?.activeElement) return false;
+    const active = doc.activeElement;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return false;
+    return typeof rootEl.contains === 'function' ? rootEl.contains(active) : false;
+  }
+
+  async function load({silent = false} = {}) {
+    if (silent && (!initialized || loading || saving || dirty || hasActiveFocus())) {
+      return;
+    }
+    if (!initialized && !silent) {
+      loading = true;
+      render();
+    }
+    const res = await fetchTeamsCatalog(net);
+    loading = false;
+    if (!res.ok) {
+      if (!initialized || !silent) {
+        initialized = true;
+        banner = {tone: 'error', text: res.data?.error || '读取多 Agent 编队失败'};
+        render();
+      }
+      return;
+    }
+    const nextSig = JSON.stringify({
+      presets: res.data?.presets || [],
+      roles: res.data?.roles || [],
+    });
+    if (silent && initialized && nextSig === lastServerSig) {
+      return;
+    }
+    if (silent && (dirty || saving || hasActiveFocus())) {
+      return;
+    }
+    lastServerSig = nextSig;
+    initialized = true;
+    presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [];
+    roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : [];
+    hostHints = res.data?.host_hints || {};
+    if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
+    render();
+  }
+
+  async function persistAll(successMsg = '编队配置已保存（本机与所有远程看板端同步生效）') {
+    if (saving) return;
+    saving = true;
+    banner = null;
+    render();
+    const res = await saveTeamsCatalog(net, {presets, roles: roleLibrary});
+    saving = false;
+    if (!res.ok) {
+      banner = {tone: 'error', text: res.data?.error || '保存失败'};
+      render();
+      return;
+    }
+    presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : presets;
+    roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : roleLibrary;
+    lastServerSig = JSON.stringify({presets, roles: roleLibrary});
+    dirty = false;
+    if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
+    banner = {tone: 'ok', text: successMsg};
+    onNotify?.(successMsg);
+    notifyUpdated();
+    render();
+  }
+
+  async function resetDefaults() {
+    if (saving) return;
+    saving = true;
+    banner = null;
+    render();
+    const res = await saveTeamsCatalog(net, {action: 'reset_defaults'});
+    saving = false;
+    if (!res.ok) {
+      banner = {tone: 'error', text: res.data?.error || '恢复默认预设失败'};
+      render();
+      return;
+    }
+    presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [];
+    roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : [];
+    lastServerSig = JSON.stringify({presets, roles: roleLibrary});
+    dirty = false;
+    activePresetIdx = 0;
+    banner = {tone: 'ok', text: '已恢复出厂推荐编队与角色库'};
+    notifyUpdated();
+    render();
+  }
+
+  function renderHostHintBox(hostKey) {
+    const h = hostHints[hostKey];
+    if (!h) return null;
+    return el(
+      doc,
+      'div',
+      {className: 'tm-host-hint'},
+      el(doc, 'div', {className: 'tm-host-hint-line'}, el(doc, 'strong', {}, `${h.label} 大脑长板：`), h.brain_strengths || ''),
+      el(doc, 'div', {className: 'tm-host-hint-line'}, el(doc, 'strong', {}, 'Harness 手脚表现：'), h.harness_strengths || ''),
+    );
+  }
+
+  function renderRoleEditorCard(preset, role, rIdx) {
+    const card = el(doc, 'div', {className: 'tm-role-card', dataset: {tone: role.color || '#2563eb'}});
+    const titleStrong = el(doc, 'strong', {}, role.name || role.mention);
+    const mentionChip = el(doc, 'span', {className: 'tm-mention-chip'}, `@${role.mention}`);
+
+    const head = el(
+      doc,
+      'div',
+      {className: 'tm-role-card-head'},
+      el(
+        doc,
+        'div',
+        {className: 'tm-role-card-title'},
+        el(doc, 'span', {className: 'tm-step-num'}, preset.mode === 'pipeline' ? `第 ${rIdx + 1} 棒` : `成员 ${rIdx + 1}`),
+        titleStrong,
+        mentionChip,
+      ),
+      el(
+        doc,
+        'div',
+        {className: 'tm-role-card-actions'},
+        el(
+          doc,
+          'button',
+          {
+            type: 'button',
+            className: 'cn-btn cn-btn-sm',
+            disabled: rIdx === 0,
+            title: '上移顺序',
+            on: {
+              click: () => {
+                if (rIdx <= 0) return;
+                const tmp = preset.roles[rIdx - 1];
+                preset.roles[rIdx - 1] = preset.roles[rIdx];
+                preset.roles[rIdx] = tmp;
+                dirty = true;
+                render();
+              },
+            },
+          },
+          '↑',
+        ),
+        el(
+          doc,
+          'button',
+          {
+            type: 'button',
+            className: 'cn-btn cn-btn-sm',
+            disabled: rIdx >= preset.roles.length - 1,
+            title: '下移顺序',
+            on: {
+              click: () => {
+                if (rIdx >= preset.roles.length - 1) return;
+                const tmp = preset.roles[rIdx + 1];
+                preset.roles[rIdx + 1] = preset.roles[rIdx];
+                preset.roles[rIdx] = tmp;
+                dirty = true;
+                render();
+              },
+            },
+          },
+          '↓',
+        ),
+        el(
+          doc,
+          'button',
+          {
+            type: 'button',
+            className: 'cn-btn cn-btn-sm',
+            disabled: preset.roles.length <= 1,
+            title: '移除此角色',
+            on: {
+              click: () => {
+                if (preset.roles.length <= 1) return;
+                preset.roles.splice(rIdx, 1);
+                dirty = true;
+                render();
+              },
+            },
+          },
+          '移除',
+        ),
+      ),
+    );
+    card.append(head);
+
+    // Row 1: Name, @mention, Color
+    const row1 = el(
+      doc,
+      'div',
+      {className: 'tm-grid-3'},
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '角色名称'),
+        el(doc, 'input', {
+          type: 'text',
+          className: 'cn-input',
+          value: role.name || '',
+          placeholder: '如：编码工程师 / iOS 专家',
+          on: {
+            input: (e) => {
+              role.name = e.target.value;
+              titleStrong.textContent = role.name || role.mention;
+              dirty = true;
+            },
+          },
+        }),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '点名标识（@）'),
+        el(doc, 'input', {
+          type: 'text',
+          className: 'cn-input',
+          value: role.mention || '',
+          placeholder: '如：coder / verifier',
+          on: {
+            input: (e) => {
+              role.mention = e.target.value.replace(/^@+/, '').trim();
+              mentionChip.textContent = `@${role.mention}`;
+              dirty = true;
+            },
+          },
+        }),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '角色色标'),
+        makeSelect(doc, COLOR_OPTIONS, role.color || '#2563eb', (v) => {
+          role.color = v;
+          dirty = true;
+          card.dataset.tone = v;
+          card.setAttribute?.('data-tone', v);
+        }),
+      ),
+    );
+    card.append(row1);
+
+    // Row 2: Host, Harness, Permission Mode
+    const row2 = el(
+      doc,
+      'div',
+      {className: 'tm-grid-3'},
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '绑定客户端宿主'),
+        makeSelect(doc, HOST_OPTIONS, role.host || 'codex', (v) => {
+          role.host = v;
+          role.model = '';
+          dirty = true;
+          render();
+        }),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '执行通道（Harness）'),
+        makeSelect(doc, HARNESS_OPTIONS, role.harness || 'auto', (v) => {
+          role.harness = v;
+          dirty = true;
+        }),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '工作区权限边界'),
+        makeSelect(doc, PERM_OPTIONS, role.permission_mode || 'write', (v) => {
+          role.permission_mode = v;
+          dirty = true;
+        }),
+      ),
+    );
+    card.append(row2);
+
+    const hintNode = renderHostHintBox(role.host || 'codex');
+    if (hintNode) card.append(hintNode);
+
+    // Row 3: Model (preset dropdown + custom text input) & Effort
+    const modelCatalogGlobal = Array.isArray(globalThis.modelCatalog) ? globalThis.modelCatalog : [];
+    const hostModels = role.host === 'codex' && modelCatalogGlobal.length
+      ? [['', '默认模型'], ...modelCatalogGlobal.map((m) => [m.id, m.label || m.name || m.id])]
+      : (BUILTIN_MODEL_HINTS[role.host] || [['', '默认模型']]);
+
+    const customModelInput = el(doc, 'input', {
+      type: 'text',
+      className: 'cn-input',
+      value: role.model || '',
+      placeholder: '留空使用宿主默认模型',
+      on: {
+        input: (e) => {
+          role.model = e.target.value.trim();
+          dirty = true;
+        },
+      },
+    });
+
+    const row3 = el(
+      doc,
+      'div',
+      {className: 'tm-grid-3'},
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '常用模型快选'),
+        makeSelect(doc, hostModels, role.model || '', (v) => {
+          role.model = v;
+          customModelInput.value = v;
+          dirty = true;
+        }),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '自定义模型 ID（可手填新模型）'),
+        customModelInput,
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '思考深度'),
+        makeSelect(doc, EFFORT_OPTIONS, role.effort || '', (v) => {
+          role.effort = v;
+          dirty = true;
+        }),
+      ),
+    );
+    card.append(row3);
+
+    // Row 4: Generic switches
+    const switches = el(
+      doc,
+      'div',
+      {className: 'tm-switches'},
+      el(
+        doc,
+        'label',
+        {className: 'tm-check'},
+        el(doc, 'input', {
+          type: 'checkbox',
+          checked: Boolean(role.can_delegate),
+          on: {
+            change: (e) => {
+              role.can_delegate = e.target.checked;
+              dirty = true;
+            },
+          },
+        }),
+        el(doc, 'span', {}, '允许发起委派（可调度其他角色）'),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-check'},
+        el(doc, 'input', {
+          type: 'checkbox',
+          checked: Boolean(role.review_gate),
+          on: {
+            change: (e) => {
+              role.review_gate = e.target.checked;
+              dirty = true;
+            },
+          },
+        }),
+        el(doc, 'span', {}, '开启质检打回门禁（不通过时自动打回上一棒返修）'),
+      ),
+      preset.mode === 'pipeline' && rIdx < preset.roles.length - 1
+        ? el(
+          doc,
+          'label',
+          {className: 'tm-check'},
+          el(doc, 'input', {
+            type: 'checkbox',
+            checked: Boolean(role.pause_after),
+            on: {
+              change: (e) => {
+                role.pause_after = e.target.checked;
+                dirty = true;
+              },
+            },
+          }),
+          el(doc, 'span', {}, '本阶段完成后暂停等我确认再进入下一棒'),
+        )
+        : null,
+    );
+    card.append(switches);
+
+    // Row 5: Prompt
+    card.append(
+      el(
+        doc,
+        'label',
+        {className: 'tm-field tm-field-full'},
+        el(doc, 'span', {className: 'tm-field-label'}, '职责说明与系统提示词（完全自由定义）'),
+        el(doc, 'textarea', {
+          className: 'cn-input tm-textarea',
+          rows: 2,
+          value: role.prompt || '',
+          placeholder: '定义该角色的专长、边界与输出要求…',
+          on: {
+            input: (e) => {
+              role.prompt = e.target.value;
+              dirty = true;
+            },
+          },
+        }),
+      ),
+    );
+
+    return card;
+  }
+
+  function render() {
+    if (!rootEl) return;
+    clear(rootEl);
+
+    const header = el(
+      doc,
+      'div',
+      {className: 'cn-section-head'},
+      el(doc, 'h3', {className: 'cn-section-title'}, '多 Agent 协同编队'),
+      el(
+        doc,
+        'p',
+        {className: 'cn-section-desc'},
+        '自由定义角色人设、宿主 Harness 通道与指定模型，底层零写死角色逻辑；所有客户端通过中央账本增量共享同一份上下文与工作区文件。',
+      ),
+    );
+    rootEl.append(header);
+
+    if (banner) {
+      rootEl.append(noticeBox(doc, banner.text, banner.tone || 'info'));
+    }
+
+    if (loading && !initialized) {
+      rootEl.append(el(doc, 'div', {className: 'cn-empty'}, '正在读取多 Agent 编队配置…'));
+      return;
+    }
+
+    // Preset selector strip + top toolbar
+    const strip = el(doc, 'div', {className: 'tm-preset-bar'});
+    const pills = el(doc, 'div', {className: 'tm-preset-pills'});
+    let activePillBtn = null;
+    presets.forEach((p, idx) => {
+      const btn = el(
+        doc,
+        'button',
+        {
+          type: 'button',
+          className: `tm-preset-pill${idx === activePresetIdx ? ' is-active' : ''}`,
+          dataset: {presetId: p.id || String(idx)},
+          on: {
+            click: () => {
+              activePresetIdx = idx;
+              banner = null;
+              render();
+            },
+          },
+        },
+        p.name || `编队 ${idx + 1}`,
+      );
+      if (idx === activePresetIdx) activePillBtn = btn;
+      pills.append(btn);
+    });
+    strip.append(pills);
+
+    const actions = el(
+      doc,
+      'div',
+      {className: 'tm-preset-actions'},
+      el(
+        doc,
+        'button',
+        {
+          type: 'button',
+          className: 'cn-btn cn-btn-sm',
+          dataset: {action: 'new-team-preset'},
+          on: {
+            click: () => {
+              const nextIdx = presets.length + 1;
+              presets.push({
+                id: `preset-${Date.now().toString(36)}`,
+                name: `自定义编队 ${nextIdx}`,
+                description: '',
+                mode: 'pipeline',
+                coordinator_role: 'agent-1',
+                max_hops: 6,
+                max_revisions: 2,
+                roles: [makeBlankRole(1), makeBlankRole(2)],
+              });
+              activePresetIdx = presets.length - 1;
+              dirty = true;
+              render();
+            },
+          },
+        },
+        '＋ 新建编队',
+      ),
+      presets[activePresetIdx]
+        ? el(
+          doc,
+          'button',
+          {
+            type: 'button',
+            className: 'cn-btn cn-btn-sm',
+            dataset: {action: 'clone-team-preset'},
+            on: {
+              click: () => {
+                const copy = deepClone(presets[activePresetIdx]);
+                copy.id = `preset-${Date.now().toString(36)}`;
+                copy.name = `${copy.name}（副本）`;
+                presets.push(copy);
+                activePresetIdx = presets.length - 1;
+                dirty = true;
+                render();
+              },
+            },
+          },
+          '克隆编队',
+        )
+        : null,
+      presets.length > 1
+        ? el(
+          doc,
+          'button',
+          {
+            type: 'button',
+            className: 'cn-btn cn-btn-sm',
+            dataset: {action: 'delete-team-preset'},
+            on: {
+              click: () => {
+                presets.splice(activePresetIdx, 1);
+                activePresetIdx = Math.max(0, activePresetIdx - 1);
+                dirty = true;
+                render();
+              },
+            },
+          },
+          '删除当前',
+        )
+        : null,
+      el(
+        doc,
+        'button',
+        {
+          type: 'button',
+          className: 'cn-btn cn-btn-sm',
+          disabled: saving,
+          dataset: {action: 'reset-team-presets'},
+          on: {click: () => resetDefaults()},
+        },
+        '恢复出厂推荐预设',
+      ),
+    );
+    strip.append(actions);
+    rootEl.append(strip);
+
+    const active = presets[activePresetIdx];
+    if (!active) {
+      rootEl.append(el(doc, 'div', {className: 'cn-empty'}, '暂无编队，请点击上方「＋ 新建编队」或「恢复出厂推荐预设」。'));
+      return;
+    }
+
+    // Active Preset metadata card
+    const metaCard = el(
+      doc,
+      'div',
+      {className: 'cn-card tm-meta-card'},
+      el(
+        doc,
+        'div',
+        {className: 'tm-grid-2'},
+        el(
+          doc,
+          'label',
+          {className: 'tm-field'},
+          el(doc, 'span', {className: 'tm-field-label'}, '编队名称'),
+          el(doc, 'input', {
+            type: 'text',
+            className: 'cn-input',
+            value: active.name || '',
+            on: {
+              input: (e) => {
+                active.name = e.target.value;
+                if (activePillBtn) activePillBtn.textContent = active.name || `编队 ${activePresetIdx + 1}`;
+                dirty = true;
+              },
+            },
+          }),
+        ),
+        el(
+          doc,
+          'label',
+          {className: 'tm-field'},
+          el(doc, 'span', {className: 'tm-field-label'}, '协作流转模式'),
+          makeSelect(
+            doc,
+            [
+              ['pipeline', '固定顺序流水线（按角色顺序接力 + 支持打回返修与人工卡点）'],
+              ['dynamic', '智能主控动态委派（主控按需点名呼叫其他角色协同）'],
+            ],
+            active.mode || 'pipeline',
+            (v) => {
+              active.mode = v;
+              dirty = true;
+              render();
+            },
+          ),
+        ),
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-field tm-field-full'},
+        el(doc, 'span', {className: 'tm-field-label'}, '适用场景备注（选填）'),
+        el(doc, 'input', {
+          type: 'text',
+          className: 'cn-input',
+          value: active.description || '',
+          placeholder: '简要描述这套编队适合什么任务…',
+          on: {
+            input: (e) => {
+              active.description = e.target.value;
+              dirty = true;
+            },
+          },
+        }),
+      ),
+      el(
+        doc,
+        'div',
+        {className: 'tm-grid-3'},
+        active.mode === 'dynamic'
+          ? el(
+            doc,
+            'label',
+            {className: 'tm-field'},
+            el(doc, 'span', {className: 'tm-field-label'}, '默认主控角色'),
+            makeSelect(
+              doc,
+              active.roles.map((r) => [r.mention, `${r.name} (@${r.mention})`]),
+              active.coordinator_role || active.roles[0]?.mention || '',
+              (v) => {
+                active.coordinator_role = v;
+                dirty = true;
+              },
+            ),
+          )
+          : el(
+            doc,
+            'div',
+            {className: 'tm-field'},
+            el(doc, 'span', {className: 'tm-field-label'}, '流水线说明'),
+            el(doc, 'div', {className: 'tm-static-hint'}, '按下方第 1 棒 → 第 N 棒依次执行；对话中仍可随时用 @角色 单独追问'),
+          ),
+        el(
+          doc,
+          'label',
+          {className: 'tm-field'},
+          el(doc, 'span', {className: 'tm-field-label'}, '单轮最大接力次数（防死循环）'),
+          el(doc, 'input', {
+            type: 'number',
+            className: 'cn-input',
+            min: 1,
+            max: 16,
+            value: active.max_hops ?? 6,
+            on: {
+              input: (e) => {
+                active.max_hops = Number(e.target.value) || 6;
+                dirty = true;
+              },
+            },
+          }),
+        ),
+        el(
+          doc,
+          'label',
+          {className: 'tm-field'},
+          el(doc, 'span', {className: 'tm-field-label'}, '评审打回最大自动返修轮数'),
+          el(doc, 'input', {
+            type: 'number',
+            className: 'cn-input',
+            min: 0,
+            max: 5,
+            value: active.max_revisions ?? 2,
+            on: {
+              input: (e) => {
+                active.max_revisions = Number(e.target.value) ?? 2;
+                dirty = true;
+              },
+            },
+          }),
+        ),
+      ),
+    );
+    rootEl.append(metaCard);
+
+    // Role list section
+    const rolesWrap = el(doc, 'div', {className: 'tm-roles-list'});
+    active.roles.forEach((role, rIdx) => {
+      rolesWrap.append(renderRoleEditorCard(active, role, rIdx));
+    });
+    rootEl.append(rolesWrap);
+
+    // Add role footer + Save button
+    const addRoleBar = el(doc, 'div', {className: 'tm-footer-bar'});
+    const addLeft = el(doc, 'div', {className: 'tm-add-group'});
+    if (roleLibrary.length) {
+      const libSelect = el(doc, 'select', {
+        className: 'cn-select tm-lib-select',
+        on: {
+          change: () => {
+            const picked = roleLibrary[Number(libSelect.value)];
+            if (!picked) return;
+            const cloned = deepClone(picked);
+            const existingMentions = new Set(active.roles.map((r) => r.mention.toLowerCase()));
+            if (existingMentions.has(cloned.mention.toLowerCase())) {
+              cloned.mention = `${cloned.mention}-${active.roles.length + 1}`;
+              cloned.id = `${cloned.id}-${active.roles.length + 1}`;
+            }
+            active.roles.push(cloned);
+            dirty = true;
+            render();
+          },
+        },
+      });
+      libSelect.append(el(doc, 'option', {value: ''}, '＋ 从角色原型库快速添加…'));
+      roleLibrary.forEach((tpl, idx) => {
+        libSelect.append(el(doc, 'option', {value: String(idx)}, `${tpl.name} (@${tpl.mention} · ${tpl.host})`));
+      });
+      addLeft.append(libSelect);
+    }
+    addLeft.append(
+      el(
+        doc,
+        'button',
+        {
+          type: 'button',
+          className: 'cn-btn',
+          dataset: {action: 'add-blank-role'},
+          on: {
+            click: () => {
+              active.roles.push(makeBlankRole(active.roles.length + 1));
+              dirty = true;
+              render();
+            },
+          },
+        },
+        '＋ 新建空白自定义角色',
+      ),
+    );
+
+    const saveBtn = el(
+      doc,
+      'button',
+      {
+        type: 'button',
+        className: 'cn-btn cn-btn-primary',
+        disabled: saving,
+        dataset: {action: 'save-teams-catalog'},
+        on: {click: () => persistAll()},
+      },
+      saving ? '正在保存…' : (dirty ? '保存全部编队配置 *' : '保存全部编队配置'),
+    );
+    addRoleBar.append(addLeft, saveBtn);
+    rootEl.append(addRoleBar);
+  }
+
+  return {
+    mount(container) {
+      rootEl = container;
+      initialized = false;
+      dirty = false;
+      return load({silent: false});
+    },
+    refresh() {
+      return load({silent: true});
+    },
+    destroy() {
+      rootEl = null;
+    },
+  };
+}

@@ -83,6 +83,12 @@ class FollowupHandlers:
     """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
 
     def handle_question_answer(self, session_id):
+        from tatai.core import teams
+        if teams.is_team_session(session_id):
+            tinfo = teams.get_team_session(session_id)
+            wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
+            if wsid and wsid != session_id:
+                session_id = wsid
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
             self.handle_claude_answer(session_id)
@@ -122,6 +128,18 @@ class FollowupHandlers:
             self.send_json(409, {'error': str(exc)[:400]})
 
     def handle_interrupt(self, session_id):
+        from tatai.core import team_orchestrator, teams
+        if teams.is_team_session(session_id):
+            try:
+                self.read_browser_json(1024)
+            except PermissionError:
+                self.send_json(403, {'error': 'origin'})
+                return
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+            res = team_orchestrator.interrupt_team_session(self.server, session_id)
+            self.send_json(200, res)
+            return
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
             self.handle_claude_stop(session_id)
@@ -525,6 +543,54 @@ class FollowupHandlers:
         self.send_json(202, {'ok': True, 'client_request_id': request_id, 'queued': not launch_now})
 
     def handle_followup(self, session_id):
+        from tatai.core import team_orchestrator, teams
+        if teams.is_team_session(session_id):
+            try:
+                payload = self.read_browser_json(MAX_PROMPT_BODY)
+                if not isinstance(payload, dict):
+                    raise ValueError('payload')
+            except PermissionError:
+                self.send_error(403)
+                return
+            except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+                self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
+                return
+            if 'dismiss' in payload or 'dismiss_request_id' in payload:
+                dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
+                self._handle_dismiss_outbox(session_id, dismiss_id)
+                return
+            try:
+                prompt = (payload.get('prompt') or '').strip()
+                image_ids = payload.get('image_ids', [])
+                if not isinstance(image_ids, list) or len(image_ids) > 4 or any(not isinstance(x, str) for x in image_ids):
+                    raise ValueError('image_ids')
+                image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
+                resume_cp = bool(payload.get('resume_checkpoint'))
+                if not prompt and not image_paths and not resume_cp:
+                    raise ValueError('prompt')
+                if len(prompt) > MAX_PROMPT_CHARS:
+                    raise ValueError('prompt')
+                request_id = payload.get('client_request_id') or str(uuid.uuid4())
+                quote = payload.get('quote')
+                effective_prompt = quoted_followup(prompt, quote) if quote and prompt else prompt
+                req_id = team_orchestrator.start_team_turn(
+                    self.server,
+                    session_id,
+                    prompt=effective_prompt,
+                    image_paths=image_paths,
+                    image_ids=image_ids,
+                    quote=quote,
+                    request_id=request_id,
+                    resume_checkpoint=resume_cp,
+                )
+                self.send_json(202, {'ok': True, 'client_request_id': req_id, 'queued': False})
+            except ValueError as exc:
+                self.send_json(400, {'error': str(exc)[:300] or '无效的协同追问'})
+            except RuntimeError as exc:
+                self.send_json(409, {'error': str(exc)[:300]})
+            except Exception as exc:
+                self.send_json(503, {'error': str(exc)[:300]})
+            return
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
             self.handle_claude_followup(session_id)

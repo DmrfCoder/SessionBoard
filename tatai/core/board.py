@@ -111,9 +111,16 @@ class Board(ThreadingHTTPServer):
                 self.sessions = {sid: task for (sid, task) in created.items() if isinstance(task, dict) and SESSION_ID_RE.fullmatch(f'{sid}.jsonl')}
         except (OSError, ValueError):
             pass
+        pruned_restored = False
         try:
             restored = observed_sessions.read(self.observed_sessions_path, restoring=True)
-            self.excluded_sessions.update(cached_codex_suggestions(restored, self.sessions))
+            ignored_bg = {
+                sid for sid, row in restored.items()
+                if sid not in self.sessions and observed_sessions.is_ignored_background_session(row)
+            }
+            if ignored_bg:
+                pruned_restored = True
+            self.excluded_sessions.update(cached_codex_suggestions(restored, self.sessions) | ignored_bg)
             for sid, row in restored.items():
                 if sid in self.excluded_sessions:
                     continue
@@ -162,6 +169,11 @@ class Board(ThreadingHTTPServer):
         self._legacy_feishu_stoppers = []
         self.permissions = PermissionSettings(paths.DATA_DIR / PERMISSIONS_FILENAME, board=self)
         self.approvals = create_board_approvals(self, self.permissions)
+        if pruned_restored:
+            try:
+                persist_observed(self)
+            except Exception:
+                pass
         try:
             rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
             markers = storage.load_read_markers(rm_dir, extra_sources=rm_extra)
@@ -222,7 +234,26 @@ class Board(ThreadingHTTPServer):
             self.read_markers[session_id] = new_seen
             rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
             storage.save_read_marker(rm_dir, session_id, new_seen, extra_sources=rm_extra)
-            return True
+        self.bump_event_seq()
+        return True
+
+    def advance_read_marker(self, session_id, seen_at):
+        """Monotonically advance `read_markers[session_id]` from desktop host view state."""
+        if not isinstance(seen_at, (int, float)) or isinstance(seen_at, bool) or seen_at <= 0:
+            return False
+        changed = False
+        with self.lock:
+            if session_id not in self.sessions:
+                return False
+            prev = self.read_markers.get(session_id, 0)
+            if seen_at > prev:
+                self.read_markers[session_id] = float(seen_at)
+                rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
+                storage.save_read_marker(rm_dir, session_id, float(seen_at), extra_sources=rm_extra)
+                changed = True
+        if changed:
+            self.bump_event_seq()
+        return changed
 
     def set_archived(self, session_id, archived):
         """Hide a session in the board only; the host's own session is untouched.
@@ -241,7 +272,8 @@ class Board(ThreadingHTTPServer):
                 marks.pop(session_id, None)
             ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
             storage.set_archived_session(ar_dir, session_id, marks.get(session_id) if archived else None, extra_sources=ar_extra)
-            return True
+        self.bump_event_seq()
+        return True
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
         completed_root = False
@@ -260,6 +292,12 @@ class Board(ThreadingHTTPServer):
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
                     _clear_settled_followup(self, session_id)
             elif event == 'user_message' and current is not None:
+                if title and observed_sessions.is_ignored_background_session(current, title=title, prompt=title):
+                    self.excluded_sessions.add(session_id)
+                    self.sessions.pop(session_id, None)
+                    self.followups.pop(session_id, None)
+                    persist_observed(self)
+                    return
                 if title and current.get('title') in {'未命名任务', 'Untitled task'}:
                     current['title'] = title
                 if when >= current.get('updated_at', 0):
@@ -706,6 +744,7 @@ class Board(ThreadingHTTPServer):
             'transport', 'connector', 'connector_factory', 'longconn_factory', 'secret_store',
             'clock', 'monotonic', 'sleep', 'rng', 'timeout', 'scan_interval', 'merge_seconds',
             'handler_deadline', 'reconnect_base', 'pong_grace', 'poll',
+            'shared_relay_url', 'shared_allow_insecure_loopback', 'shared_ssl_context', 'shared_channel_factory',
         }
         unknown = set(options) - allowed
         if unknown:
@@ -755,7 +794,8 @@ class Board(ThreadingHTTPServer):
             cfg = load_feishu_settings(paths.DATA_DIR)
         except Exception:
             return False
-        return bool(cfg.get('enabled') and cfg.get('app_id'))
+        mode = cfg.get('mode') or ('custom' if cfg.get('app_id') else 'shared')
+        return bool(cfg.get('enabled') and (mode == 'shared' or cfg.get('app_id')))
 
     def configure_feishu(self, payload):
         return self.feishu_service().update_settings(payload)

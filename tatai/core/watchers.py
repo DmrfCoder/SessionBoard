@@ -27,4 +27,4 @@ def refresh_antigravity_metadata(board):
         except Exception as exc:
             with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} antigravity: {type(exc).__name__}: {exc}\n')
-        time.sleep(5)
+        time.sleep(2)

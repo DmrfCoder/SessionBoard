@@ -24,10 +24,11 @@ class FeishuHandlers:
     """Mixin on Handler implementing ``/api/feishu/*`` management and onboarding endpoints."""
 
     def _require_local_feishu_admin(self):
-        if not self.from_local_browser():
-            self.send_json(403, {'error': 'forbidden', 'message': '飞书通知管理接口仅允许本机操作'})
-            return False
-        return True
+        principal = self.current_principal()
+        if self.from_local_browser() or (principal.authenticated and principal.kind == 'remote_device'):
+            return True
+        self.send_json(403, {'error': 'forbidden', 'message': '飞书通知管理接口需要已认证的看板会话'})
+        return False
 
     def _read_required_feishu_json(self, limit=16384):
         if not self.valid_write_origin():
@@ -190,3 +191,78 @@ class FeishuHandlers:
             self.send_json(502, {'ok': False, 'error': scrub(exc, 240), 'code': exc.code})
             return
         self.send_json(200, {'ok': True, 'status': status})
+
+    def handle_feishu_bind_code(self):
+        if not self._require_local_feishu_admin():
+            return
+        try:
+            self._read_optional_feishu_json(1024)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': scrub(exc, 240)})
+            return
+        try:
+            result = self.server.feishu_service().request_shared_bind_code()
+        except FeishuConfigError as exc:
+            self.send_json(400, {'ok': False, 'error': scrub(exc, 240), 'field': exc.field})
+            return
+        except FeishuUnavailable as exc:
+            self.send_json(503, {'ok': False, 'error': scrub(exc, 240), 'status': self.server.feishu_status()})
+            return
+        except FeishuStorageError as exc:
+            self.send_json(503, {'ok': False, 'error': scrub(exc, 240)})
+            return
+        except FeishuError as exc:
+            self.send_json(502, {'ok': False, 'error': scrub(exc, 240), 'code': exc.code})
+            return
+        self.send_json(200, result)
+
+    def handle_feishu_bind_target(self):
+        if not self._require_local_feishu_admin():
+            return
+        try:
+            payload = self._read_required_feishu_json(4096)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': scrub(exc, 240)})
+            return
+        try:
+            result = self.server.feishu_service().bind_shared_target(payload)
+        except FeishuConfigError as exc:
+            self.send_json(400, {'ok': False, 'error': scrub(exc, 240), 'field': exc.field})
+            return
+        except FeishuUnavailable as exc:
+            self.send_json(503, {'ok': False, 'error': scrub(exc, 240), 'status': self.server.feishu_status()})
+            return
+        except FeishuStorageError as exc:
+            self.send_json(503, {'ok': False, 'error': scrub(exc, 240)})
+            return
+        except FeishuError as exc:
+            self.send_json(502, {'ok': False, 'error': scrub(exc, 240), 'code': exc.code})
+            return
+        self.send_json(200, result)
+
+    def handle_feishu_unbind(self):
+        if not self._require_local_feishu_admin():
+            return
+        try:
+            self._read_optional_feishu_json(1024)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': scrub(exc, 240)})
+            return
+        try:
+            result = self.server.feishu_service().unbind_shared()
+        except FeishuStorageError as exc:
+            self.send_json(503, {'ok': False, 'error': scrub(exc, 240)})
+            return
+        except FeishuError as exc:
+            self.send_json(502, {'ok': False, 'error': scrub(exc, 240), 'code': exc.code})
+            return
+        self.send_json(200, result)

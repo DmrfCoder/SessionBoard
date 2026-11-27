@@ -31,6 +31,12 @@ def dispatch(event):
             return None
         if not event.get('cli_runner') and child_root is None:
             delta = cli_continuations.consume_unsynced_for_app(sid)
+            if not delta:
+                try:
+                    from tatai.core import teams
+                    delta = teams.consume_worker_delta_for_desktop_hook(sid)
+                except Exception:
+                    delta = None
             if delta:
                 return {'hookSpecificOutput': {
                     'hookEventName': 'UserPromptSubmit',

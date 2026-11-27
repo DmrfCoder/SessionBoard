@@ -596,7 +596,10 @@ class AntigravityHandlers:
     def handle_antigravity_hook(self):
         try:
             import antigravity_hook_dispatch
-            event = antigravity_hook_dispatch.normalize(self.read_plugin_json())
+            event = antigravity_hook_dispatch.normalize(
+                self.read_plugin_json(),
+                gemini_home=antigravity_sessions.GEMINI_HOME,
+            )
             sid = event['session_id']
             if event.get('transcript_path') and antigravity_sessions.is_subagent_transcript(event['transcript_path']):
                 name = event['hook_event_name']
@@ -676,6 +679,47 @@ class AntigravityHandlers:
             self.server.followups.pop(sid, None)
             event['subagent'] = True
             return (default_out, None, False, None)
+        existing_task = self.server.sessions.get(root_sid) or {}
+        matched_ignored_bg = (
+            not is_child
+            and not event.get('cli_runner')
+            and not event.get('launch_id')
+            and not existing_task.get('created_by_board')
+            and not existing_task.get('launch_id')
+            and observed_sessions.is_ignored_background_session(
+                existing_task,
+                title=event.get('prompt'),
+                extra_titles=(event.get('annotation_title'),),
+                prompt=event.get('raw_last_user_input'),
+            )
+        )
+        if (
+            not is_child
+            and not event.get('cli_runner')
+            and not event.get('launch_id')
+            and not existing_task.get('created_by_board')
+            and not existing_task.get('launch_id')
+            and (event.get('isolated_background') or matched_ignored_bg)
+        ):
+            self.server.excluded_sessions.add(sid)
+            existed = self.server.sessions.pop(sid, None) is not None
+            self.server.followups.pop(sid, None)
+            if existed:
+                persist_observed(self.server)
+            if (
+                matched_ignored_bg
+                and not event.get('isolated_background')
+                and not event.get('annotation_archived')
+                and event.get('native_session_id')
+            ):
+                from tatai.hosts.antigravity.app import schedule_hide_background_conversation
+                schedule_hide_background_conversation(
+                    event['native_session_id'],
+                    preferred_port=event.get('ls_http_port'),
+                    gemini_home=antigravity_sessions.GEMINI_HOME,
+                )
+            event['subagent'] = True
+            return (default_out, None, False, None)
         launch_id = event.get('launch_id')
         if launch_id and launch_id in antigravity_launches(self.server) and not is_child:
             antigravity_launches(self.server)[launch_id]['session_id'] = root_sid
@@ -702,6 +746,9 @@ class AntigravityHandlers:
             waits.drop_session(root_sid, {'standby', 'question', 'permission'})
             if not cli_runner:
                 delta = cli_continuations.consume_unsynced_for_app(root_sid)
+                if not delta:
+                    from tatai.core import teams
+                    delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
                 if delta:
                     return (
                         {

@@ -9,10 +9,12 @@ function renderDraft(){
   if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
-  $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
+  $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='team'?'多 Agent 协同':draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
   $('detail-usage').textContent='';
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
+  if($('team-mode-btn'))$('team-mode-btn').hidden=true;
+  if($('team-mention-menu'))$('team-mention-menu').hidden=true;
   if($('final-only-btn'))$('final-only-btn').hidden=true;
   if($('detail-more-wrap'))$('detail-more-wrap').hidden=true;
   renderDraftComposer()
@@ -83,6 +85,7 @@ function renderDraftComposer(){
   const state=$('followup-state');
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
-  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
+  if(draft.host==='team'&&typeof Tatai!=='undefined'&&Tatai.approvals?.hidePermissionControl)Tatai.approvals.hidePermissionControl();
+  else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()
 }

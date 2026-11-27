@@ -1068,6 +1068,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
 .cn-sas-meta{display:flex;flex-direction:column;gap:3px}
 .cn-sas-device{font-size:14.5px;color:#1a2b3c}
 .cn-sas-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:800;letter-spacing:.18em;color:#9a3412;background:#fff;border:1px dashed #e6b566;border-radius:9px;padding:10px 14px;text-align:center;user-select:all}
+.cn-bind-code-box{padding:14px 16px;border-radius:11px;border:1px solid #bfd9f4;background:#f4f9ff;display:flex;flex-direction:column;gap:10px}
+.cn-bind-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:800;letter-spacing:.2em;color:#1d4ed8;background:#fff;border:1px dashed #93c5fd;border-radius:9px;padding:10px 14px;text-align:center;user-select:all}
 
 /* Health Panel */
 .cn-health-row.cn-health-error{border-left:4px solid #dc2626}
@@ -1109,11 +1111,117 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   .cn-tab-btn{white-space:nowrap;flex:none}
   .cn-wizard-bar{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
+/* Multi-Agent Team Mode styles (strict CSP: zero inline styles required). */
+
+/* Settings Teams Tab */
+.tm-preset-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.tm-preset-pills{display:flex;flex-wrap:wrap;gap:6px}
+.tm-preset-pill{border:1px solid var(--line,#dce3ec);background:var(--surface,#fff);color:var(--ink,#1f2937);border-radius:999px;padding:5px 12px;font-size:12.5px;font-weight:500;cursor:pointer;transition:all .15s}
+.tm-preset-pill:hover{border-color:#93c5fd;background:#f8fafc}
+.tm-preset-pill.is-active{background:#1d4ed8;border-color:#1d4ed8;color:#fff;font-weight:600}
+.tm-preset-actions{display:flex;flex-wrap:wrap;gap:6px}
+
+.tm-meta-card{margin-bottom:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.tm-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.tm-grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+@media(max-width:680px){.tm-grid-2,.tm-grid-3{grid-template-columns:1fr}}
+
+.tm-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.tm-field-full{width:100%}
+.tm-field-label{font-size:11.5px;font-weight:600;color:var(--muted,#64748b)}
+.tm-static-hint{font-size:12px;color:var(--muted,#64748b);padding:6px 0;line-height:1.4}
+.tm-textarea{resize:vertical;min-height:54px;font-family:inherit;line-height:1.45}
+
+.tm-roles-list{display:flex;flex-direction:column;gap:10px;margin-bottom:14px}
+.tm-role-card{border:1px solid var(--line,#dce3ec);border-left:4px solid #2563eb;border-radius:10px;background:var(--surface,#fff);padding:12px 14px;display:flex;flex-direction:column;gap:9px}
+.tm-role-card[data-tone="#059669"]{border-left-color:#059669}
+.tm-role-card[data-tone="#7c3aed"]{border-left-color:#7c3aed}
+.tm-role-card[data-tone="#d97757"]{border-left-color:#d97757}
+.tm-role-card[data-tone="#0f766e"]{border-left-color:#0f766e}
+.tm-role-card[data-tone="#db2777"]{border-left-color:#db2777}
+.tm-role-card[data-tone="#d97706"]{border-left-color:#d97706}
+.tm-role-card[data-tone="#dc2626"]{border-left-color:#dc2626}
+
+.tm-role-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.tm-role-card-title{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:13.5px}
+.tm-step-num{background:#eff6ff;color:#1d4ed8;border-radius:5px;padding:1.5px 6px;font-size:11px;font-weight:700}
+.tm-mention-chip{background:#f1f5f9;color:#475569;border-radius:5px;padding:1px 6px;font-size:11.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.tm-role-card-actions{display:flex;gap:4px}
+
+.tm-host-hint{background:#f8fafc;border:1px dashed #cbd5e1;border-radius:8px;padding:7px 10px;font-size:11.5px;color:#475569;line-height:1.45}
+.tm-host-hint-line+.tm-host-hint-line{margin-top:2px}
+.tm-switches{display:flex;flex-wrap:wrap;gap:12px;padding:2px 0}
+.tm-check{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--ink,#334155);cursor:pointer}
+.tm-footer-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:6px;border-top:1px solid var(--line,#e2e8f0)}
+.tm-add-group{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.tm-lib-select{max-width:240px}
+
+/* Host icon & Sidebar Multi-Agent Badges */
+.host-icon.team-icon svg{width:15px;height:15px;display:block}
+.team-row-tag{display:inline-flex;align-items:center;gap:3px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:5px;padding:0 5px;font-size:10.5px;font-weight:650}
+
+/* Draft Inline Team Builder */
+.draft-team-box{width:100%;max-width:680px;margin:10px auto 4px;text-align:left;background:var(--surface,#fff);border:1px solid var(--line,#dce3ec);border-radius:12px;padding:12px 14px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+.draft-team-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.draft-team-presets{display:flex;flex-wrap:wrap;gap:6px}
+.draft-team-mode-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:8px;font-size:12px;color:var(--muted,#64748b)}
+.draft-team-roles{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+.draft-role-row{display:grid;grid-template-columns:auto minmax(90px,1.1fr) minmax(95px,1fr) minmax(95px,1fr) minmax(110px,1.2fr) auto;align-items:center;gap:6px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:6px 8px;font-size:12px}
+@media(max-width:680px){.draft-role-row{grid-template-columns:1fr 1fr;gap:5px}}
+.draft-role-step{font-size:11px;font-weight:700;color:#1d4ed8;white-space:nowrap}
+.draft-role-input,.draft-role-select{width:100%;min-width:0;border:1px solid #cbd5e1;border-radius:6px;padding:4px 6px;font-size:12px;background:#fff;color:#0f172a}
+.draft-role-del{border:none;background:transparent;color:#94a3b8;cursor:pointer;padding:2px 5px;font-size:14px;line-height:1}
+.draft-role-del:hover{color:#ef4444}
+.draft-team-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:#64748b}
+
+/* Timeline Role Header, Handoff Card, Checkpoint Card */
+.msg-team-role-pill{display:inline-flex;align-items:center;gap:5px;border-radius:6px;padding:1.5px 7px;font-size:11.5px;font-weight:650;background:#eff6ff;color:#1e40af}
+.msg-team-role-pill[data-tone="#059669"]{background:#ecfdf5;color:#065f46}
+.msg-team-role-pill[data-tone="#7c3aed"]{background:#f5f3ff;color:#5b21b6}
+.msg-team-role-pill[data-tone="#d97757"]{background:#fff7ed;color:#9a3412}
+.msg-team-role-pill[data-tone="#0f766e"]{background:#f0fdfa;color:#115e59}
+.msg-team-role-pill[data-tone="#db2777"]{background:#fdf2f8;color:#9d174d}
+.msg-team-role-pill[data-tone="#d97706"]{background:#fffbeb;color:#92400e}
+.msg-team-role-pill[data-tone="#dc2626"]{background:#fef2f2;color:#991b1b}
+
+.msg-team-model-tag{font-size:11px;color:#64748b;background:#f1f5f9;border-radius:4px;padding:1px 6px}
+.msg-verdict-badge{font-size:11px;font-weight:700;border-radius:4px;padding:1px 6px}
+.msg-verdict-badge.is-pass{background:#dcfce7;color:#166534}
+.msg-verdict-badge.is-revise{background:#fee2e2;color:#991b1b}
+
+.team-files-bar{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:8px;padding-top:7px;border-top:1px dashed #e2e8f0;font-size:11.5px;color:#64748b}
+.team-file-chip{border:1px solid #cbd5e1;background:#f8fafc;color:#1e293b;border-radius:5px;padding:1.5px 7px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer}
+.team-file-chip:hover{border-color:#60a5fa;background:#eff6ff;color:#1d4ed8}
+
+.team-handoff-card{margin:6px 0;padding:8px 12px;border-radius:9px;background:#f8fafc;border:1px solid #e2e8f0;display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155}
+.team-handoff-card.is-revise{background:#fff7ed;border-color:#fed7aa}
+.team-handoff-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-weight:600}
+.team-handoff-arrow{color:#64748b;font-weight:400}
+.team-handoff-desc{color:#475569;font-size:12px;line-height:1.45}
+
+.team-checkpoint-card{margin:8px 0;padding:11px 14px;border-radius:10px;background:#eff6ff;border:1px solid #93c5fd;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:#1e3a8a}
+.team-checkpoint-actions{display:flex;gap:8px;align-items:center}
+
+/* Composer @Role Mention Menu */
+.team-mention-menu{display:flex;flex-wrap:wrap;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line,#e2e8f0);background:#f8fafc;border-radius:10px 10px 0 0;align-items:center}
+.team-mention-menu[hidden]{display:none}
+.team-mention-hint{font-size:11px;color:#64748b;margin-right:2px}
+.team-mention-item{border:1px solid #cbd5e1;background:#fff;color:#1e293b;border-radius:999px;padding:2.5px 9px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.team-mention-item:hover,.team-mention-item.is-selected{border-color:#2563eb;background:#eff6ff;color:#1d4ed8;font-weight:600}
+
+/* Session Team Upgrade / Roster Modal */
+.team-modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:16px;z-index:1200}
+.team-modal-backdrop[hidden]{display:none}
+.team-modal-dialog{background:var(--surface,#fff);color:var(--ink,#0f172a);width:min(720px,100%);max-height:86vh;overflow-y:auto;border-radius:14px;padding:18px 20px;box-shadow:0 20px 45px rgba(15,23,42,.22);display:flex;flex-direction:column;gap:12px}
+.team-modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.team-modal-head h3{margin:0;font-size:16px}
+.team-modal-sub{margin:0;font-size:12.5px;color:#64748b;line-height:1.45}
+.team-modal-actions{display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid #e2e8f0}
 </style>
 </head>
 <body><main class="shell" id="shell">
   <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quota-bar-wrap"><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
-  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="team-mode-btn" type="button" aria-pressed="false" title="开启或配置多 Agent 跨宿主协同编队">协同编队</button><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -1132,7 +1240,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       <div class="compose-note" title="模型和思考深度默认沿用当前任务；点击左下角模型胶囊可调整本轮设置">Enter 发送 · Shift + Enter 换行</div>
     </div></div></section>
 </main>
-<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><img id="lightbox-image" alt=""></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><label class="folder-trust" id="folder-trust-wrap" hidden><input type="checkbox" id="folder-trust"><span>我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件</span></label><div class="folder-hint" id="folder-hint"></div></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><img id="lightbox-image" alt=""></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><label class="folder-trust" id="folder-trust-wrap" hidden><input type="checkbox" id="folder-trust"><span>我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件</span></label><div class="folder-hint" id="folder-hint"></div></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
 <div id="console-modal-root"></div>
 <script src="/assets/vendor/marked.umd.js"></script>
 <script src="/assets/vendor/purify.min.js"></script>
@@ -3043,6 +3151,21 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   }
   function reconnectFeishu(net2) {
     return requestJson2(net2, "/api/feishu/reconnect", { method: "POST", body: {} });
+  }
+  function requestFeishuBindCode(net2) {
+    return requestJson2(net2, "/api/feishu/bind-code", { method: "POST", body: {} });
+  }
+  function bindFeishuTarget(net2, payload) {
+    return requestJson2(net2, "/api/feishu/bind-target", { method: "POST", body: payload });
+  }
+  function unbindFeishu(net2) {
+    return requestJson2(net2, "/api/feishu/unbind", { method: "POST", body: {} });
+  }
+  function fetchTeamsCatalog(net2) {
+    return requestJson2(net2, "/api/teams/catalog", { method: "GET" });
+  }
+  function saveTeamsCatalog(net2, payload) {
+    return requestJson2(net2, "/api/teams/catalog", { method: "PUT", body: payload });
   }
 
   // web/src/settings/dom.js
@@ -5011,6 +5134,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     let remoteStatus = null;
     let pairingRequests = [];
     let feishuDomain = "feishu";
+    let feishuMode = "shared";
+    let feishuBindCode = "";
     let feishuAppId = "";
     let feishuAppSecret = "";
     let feishuVerified = false;
@@ -5321,6 +5446,25 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         render();
       }
     }
+    async function requestOnboardFeishuCode() {
+      if (busy) return;
+      busy = true;
+      feedback = null;
+      render();
+      try {
+        const res = await requestFeishuBindCode(net2);
+        if (res.ok && res.data?.code) {
+          feishuBindCode = String(res.data.code);
+          const botName = res.data.bot_name || "Tower";
+          feedback = { text: `已生成 6 位绑定码！请在飞书搜索打开「${botName}」机器人，发送这 6 位数字即可完成绑定。`, tone: "ok" };
+        } else {
+          feedback = { text: errorMessage(res, "生成飞书绑定码失败"), tone: "error" };
+        }
+      } finally {
+        busy = false;
+        render();
+      }
+    }
     async function verifyFeishuQuick() {
       if (busy) return;
       busy = true;
@@ -5336,6 +5480,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         }
         const saveRes = await saveFeishuSettings(net2, {
           enabled: true,
+          mode: "custom",
           domain: feishuDomain,
           app_id: feishuAppId.trim(),
           ...feishuAppSecret.trim() ? { app_secret: feishuAppSecret.trim() } : {}
@@ -5901,10 +6046,53 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             doc,
             "div",
             { className: "cn-card-head" },
-            el(doc, "h4", { className: "cn-card-title", text: "飞书卡片通知（可选）" }),
-            feishuVerified ? badge(doc, "凭据已验证", "ok") : null
+            el(
+              doc,
+              "div",
+              { className: "cn-card-title-group" },
+              el(doc, "h4", { className: "cn-card-title", text: "飞书卡片通知（可选 · 免配密钥）" }),
+              feishuVerified ? badge(doc, "凭据已验证", "ok") : badge(doc, feishuMode === "shared" ? "官方 Tower 机器人" : "企业自建机器人", "info")
+            ),
+            el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-secondary",
+              disabled: busy,
+              text: feishuMode === "shared" ? "使用自建机器人 App ID" : "切回官方 Tower 机器人",
+              dataset: { onboardAction: "toggle-feishu-mode" },
+              on: {
+                click: () => {
+                  feishuMode = feishuMode === "shared" ? "custom" : "shared";
+                  render();
+                }
+              }
+            })
           ),
-          el(
+          feishuMode === "shared" ? el(
+            doc,
+            "div",
+            { className: "cn-form-grid" },
+            el(doc, "p", {
+              className: "cn-muted",
+              text: "点击生成 6 位绑定码，在飞书搜索打开「Tower」机器人并发送该 6 位数字即可自动绑定。"
+            }),
+            el(
+              doc,
+              "div",
+              { className: "cn-btn-row" },
+              el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-primary",
+                disabled: busy,
+                text: busy ? "生成中…" : feishuBindCode ? "重新生成 6 位绑定码" : "生成 6 位绑定码",
+                dataset: { onboardAction: "request-feishu-code" },
+                on: { click: () => requestOnboardFeishuCode() }
+              })
+            ),
+            feishuBindCode ? el(doc, "div", {
+              className: "cn-bind-code",
+              text: feishuBindCode.length === 6 ? `${feishuBindCode.slice(0, 3)} ${feishuBindCode.slice(3)}` : feishuBindCode
+            }) : null
+          ) : el(
             doc,
             "div",
             { className: "cn-field-row" },
@@ -6352,7 +6540,20 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     { step: 6, title: "设置通知接收者与操作授权", detail: "填写 open_id / 邮箱 / 群聊 chat_id；群聊请同时配置允许操作的 open_id 名单。" },
     { step: 7, title: "发送测试卡片并验证按钮回传", detail: "点击「发送测试卡片」，在飞书内点击卡片按钮确认原地更新。" }
   ];
-  function createFeishuTab({ net: net2, doc, isRelay, onNotify }) {
+  function formatSixDigitCode(code) {
+    const clean = String(code || "").replace(/\s+/g, "");
+    if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+    return clean;
+  }
+  function createFeishuTab({
+    net: net2,
+    doc,
+    isRelay,
+    setIntervalFn = globalThis.setInterval,
+    clearIntervalFn = globalThis.clearInterval,
+    copyText = null,
+    onNotify
+  }) {
     let root = null;
     let status = null;
     let settings2 = null;
@@ -6362,12 +6563,52 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     let busy = false;
     let feedback = null;
     let callbackHint = false;
+    let bindCode = "";
+    let waitingBindConfirm = false;
+    let pollTimer = null;
+    function stopBindPolling() {
+      if (pollTimer !== null && typeof clearIntervalFn === "function") {
+        clearIntervalFn(pollTimer);
+      }
+      pollTimer = null;
+    }
+    function syncBindPolling() {
+      const shouldPoll = Boolean(
+        root && form?.mode === "shared" && !status?.shared_bound && (bindCode || status?.pending_bind_code || waitingBindConfirm)
+      );
+      if (!shouldPoll) {
+        stopBindPolling();
+        return;
+      }
+      if (pollTimer !== null || typeof setIntervalFn !== "function") return;
+      pollTimer = setIntervalFn(async () => {
+        if (!root || busy) return;
+        try {
+          const stRes = await fetchFeishuStatus(net2);
+          if (!stRes.ok) return;
+          const wasBound = Boolean(status?.shared_bound);
+          status = stRes.data;
+          if (!wasBound && status?.shared_bound) {
+            bindCode = "";
+            waitingBindConfirm = false;
+            if (form) form.enabled = true;
+            stopBindPolling();
+            feedback = { text: `已成功绑定飞书账号（${status.shared_open_id || "本人"}），会话通知与审批卡片已就绪！`, tone: "ok" };
+            if (typeof onNotify === "function") onNotify("已成功绑定官方 Tower 飞书机器人", "ok");
+            render();
+          }
+        } catch {
+        }
+      }, 2500);
+    }
     function initForm(cfg) {
       const rec = cfg?.recipient || null;
       const allEndpoints = Array.isArray(cfg?.available_endpoints) && cfg.available_endpoints.length ? cfg.available_endpoints : ENDPOINT_ORDER;
       const selectedEndpoints = Array.isArray(cfg?.endpoints) ? new Set(cfg.endpoints) : new Set(allEndpoints);
+      const inferredMode = cfg?.mode === "custom" || cfg?.mode === "shared" ? cfg.mode : cfg?.app_id ? "custom" : "shared";
       form = {
         enabled: Boolean(cfg?.enabled),
+        mode: inferredMode,
         domain: cfg?.domain || "feishu",
         app_id: cfg?.app_id || "",
         app_secret: "",
@@ -6375,6 +6616,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         app_secret_set: Boolean(cfg?.app_secret_set),
         recipient_type: rec?.type || "open_id",
         recipient_id: rec?.id || "",
+        shared_target_type: form?.shared_target_type || "email",
+        shared_target_id: form?.shared_target_id || "",
         allowed_operators_text: Array.isArray(cfg?.allowed_operators) ? cfg.allowed_operators.join("\n") : "",
         categories: {
           completion: cfg?.categories?.completion !== false,
@@ -6388,10 +6631,6 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       };
     }
     async function load() {
-      if (isRelay) {
-        render();
-        return;
-      }
       loading = true;
       render();
       try {
@@ -6407,6 +6646,9 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         }
         if (stRes.ok) {
           status = stRes.data;
+          if (status.pending_bind_code && !status.shared_bound) {
+            bindCode = status.pending_bind_code;
+          }
           if (status.configured && status.connection_state === "connected") {
             showGuide = false;
           }
@@ -6416,6 +6658,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       } finally {
         loading = false;
         render();
+        syncBindPolling();
       }
     }
     function buildSavePayload({ forceEnable = false, adoptDetected = false } = {}) {
@@ -6425,6 +6668,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       const allEndpoints = Array.isArray(settings2?.available_endpoints) && settings2.available_endpoints.length ? settings2.available_endpoints : ENDPOINT_ORDER;
       const payload = {
         enabled: forceEnable ? true : Boolean(form.enabled),
+        mode: form.mode || "shared",
         domain: form.domain || "feishu",
         app_id: String(form.app_id || "").trim(),
         allowed_operators: ops,
@@ -6432,7 +6676,11 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         endpoints: form.filter_all_endpoints ? null : allEndpoints.filter((ep) => form.selected_endpoints.has(ep)),
         projects: projects.length ? projects : null
       };
-      if (adoptDetected) {
+      if (form.mode === "shared") {
+        if (status?.shared_bound && status?.shared_open_id) {
+          payload.recipient = { type: "open_id", id: status.shared_open_id };
+        }
+      } else if (adoptDetected) {
         payload.adopt_detected_open_id = true;
       } else if (recId) {
         payload.recipient = { type: form.recipient_type || "open_id", id: recId };
@@ -6447,8 +6695,96 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       }
       return payload;
     }
+    async function handleRequestBindCode() {
+      if (!form || busy) return;
+      busy = true;
+      feedback = null;
+      render();
+      try {
+        const res = await requestFeishuBindCode(net2);
+        if (res.ok && res.data?.code) {
+          bindCode = String(res.data.code);
+          status = res.data.status || status;
+          form.enabled = true;
+          form.mode = "shared";
+          const botName = res.data.bot_name || status?.shared_bot_name || "Tower";
+          feedback = {
+            text: `已生成 6 位绑定码！请在飞书搜索打开「${botName}」机器人，直接发送下方 6 位数字即可自动绑定。`,
+            tone: "ok"
+          };
+        } else {
+          feedback = { text: errorMessage(res, "生成绑定码失败，请确认网络畅通后重试"), tone: "error" };
+        }
+      } catch {
+        feedback = { text: "请求飞书绑定码失败", tone: "error" };
+      } finally {
+        busy = false;
+        render();
+        syncBindPolling();
+      }
+    }
+    async function handleSendBindTarget() {
+      if (!form || busy) return;
+      const targetId = String(form.shared_target_id || "").trim();
+      if (!targetId) {
+        feedback = { text: "请先填写你的飞书邮箱或个人 open_id", tone: "warn" };
+        render();
+        return;
+      }
+      busy = true;
+      feedback = null;
+      render();
+      try {
+        const res = await bindFeishuTarget(net2, {
+          type: form.shared_target_type || "email",
+          id: targetId
+        });
+        if (res.ok && res.data?.ok !== false) {
+          waitingBindConfirm = true;
+          status = res.data.status || status;
+          form.enabled = true;
+          form.mode = "shared";
+          feedback = {
+            text: "绑定确认卡已发送到你的飞书！请在飞书里点击卡片上的「确认绑定此电脑」完成绑定。",
+            tone: "ok"
+          };
+        } else {
+          feedback = { text: errorMessage(res, "发送绑定确认卡失败"), tone: "error" };
+        }
+      } catch {
+        feedback = { text: "发送绑定确认卡请求失败", tone: "error" };
+      } finally {
+        busy = false;
+        render();
+        syncBindPolling();
+      }
+    }
+    async function handleSharedUnbind() {
+      if (!form || busy) return;
+      busy = true;
+      feedback = null;
+      render();
+      try {
+        const res = await unbindFeishu(net2);
+        if (res.ok) {
+          bindCode = "";
+          waitingBindConfirm = false;
+          status = res.data.status || status;
+          stopBindPolling();
+          feedback = { text: "已解除当前电脑的飞书账号绑定", tone: "info" };
+          if (typeof onNotify === "function") onNotify("已解除飞书账号绑定", "info");
+        } else {
+          feedback = { text: errorMessage(res, "解除飞书绑定失败"), tone: "error" };
+        }
+      } catch {
+        feedback = { text: "解除飞书绑定请求失败", tone: "error" };
+      } finally {
+        busy = false;
+        render();
+      }
+    }
     async function handleVerifyAndConnect() {
-      if (isRelay || !form || busy) return;
+      if (!form || busy) return;
       busy = true;
       feedback = null;
       callbackHint = false;
@@ -6465,6 +6801,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
           feedback = { text: errorMessage(testRes, "飞书凭据校验失败，请检查 App ID 与 App Secret"), tone: "error" };
           return;
         }
+        form.mode = "custom";
         const savePayload = buildSavePayload({ forceEnable: true });
         const saveRes = await saveFeishuSettings(net2, savePayload);
         if (saveRes.ok) {
@@ -6488,7 +6825,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       }
     }
     async function handleSave({ adoptDetected = false } = {}) {
-      if (isRelay || !form || busy) return;
+      if (!form || busy) return;
       busy = true;
       feedback = null;
       render();
@@ -6512,19 +6849,23 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       } finally {
         busy = false;
         render();
+        syncBindPolling();
       }
     }
     async function handleSendTestCard() {
-      if (isRelay || !form || busy) return;
+      if (!form || busy) return;
       busy = true;
       feedback = null;
       render();
       try {
-        const recId = String(form.recipient_id || "").trim();
-        const payload = recId ? { recipient: { type: form.recipient_type || "open_id", id: recId } } : {};
+        let payload = {};
+        if (form.mode === "custom") {
+          const recId = String(form.recipient_id || "").trim();
+          payload = recId ? { recipient: { type: form.recipient_type || "open_id", id: recId } } : {};
+        }
         const res = await sendFeishuTestCard(net2, payload);
         if (res.ok && res.data?.ok !== false) {
-          feedback = { text: "测试卡片已发送到飞书，请在飞书中点击卡片按钮验证回调回传。", tone: "ok" };
+          feedback = { text: "测试卡片已发送到你的飞书，请在飞书中点击卡片按钮验证双向回传。", tone: "ok" };
           const stRes = await fetchFeishuStatus(net2);
           if (stRes.ok) status = stRes.data;
         } else {
@@ -6538,7 +6879,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       }
     }
     async function handleReconnect() {
-      if (isRelay || busy) return;
+      if (busy) return;
       busy = true;
       feedback = null;
       render();
@@ -6556,6 +6897,246 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         busy = false;
         render();
       }
+    }
+    function renderModeSwitch() {
+      return el(
+        doc,
+        "div",
+        { className: "cn-card", dataset: { section: "feishu-mode" } },
+        el(
+          doc,
+          "div",
+          { className: "cn-card-head" },
+          el(
+            doc,
+            "div",
+            { className: "cn-card-title-group" },
+            el(doc, "h4", { className: "cn-card-title", text: "飞书接入方式" }),
+            badge(doc, form.mode === "shared" ? "零配置绑定" : "自建应用", "info")
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-segmented" },
+            el(doc, "button", {
+              type: "button",
+              className: `cn-seg-btn${form.mode === "shared" ? " active" : ""}`,
+              disabled: busy,
+              text: "官方 Tower 机器人（推荐）",
+              dataset: { feishuMode: "shared" },
+              on: {
+                click: () => {
+                  form.mode = "shared";
+                  feedback = null;
+                  render();
+                  syncBindPolling();
+                }
+              }
+            }),
+            el(doc, "button", {
+              type: "button",
+              className: `cn-seg-btn${form.mode === "custom" ? " active" : ""}`,
+              disabled: busy,
+              text: "高级：企业自建机器人",
+              dataset: { feishuMode: "custom" },
+              on: {
+                click: () => {
+                  form.mode = "custom";
+                  stopBindPolling();
+                  feedback = null;
+                  render();
+                }
+              }
+            })
+          )
+        ),
+        el(doc, "p", {
+          className: "cn-muted",
+          text: form.mode === "shared" ? "无需创建飞书应用或配置任何密钥：直接通过 6 位绑定码或飞书邮箱，把本机的会话完成通知与权限审批卡片绑定到你的飞书账号。" : "适用于其他外部企业租户：使用你所在企业自建的飞书机器人 App ID 与 App Secret 直连推送。"
+        })
+      );
+    }
+    function renderSharedBindCard(connMeta) {
+      const botName = status?.shared_bot_name || "Tower";
+      const isBound = Boolean(status?.shared_bound);
+      const activeCode = !isBound ? bindCode || status?.pending_bind_code || "" : "";
+      const formattedCode = formatSixDigitCode(activeCode);
+      const targetSelect = el(
+        doc,
+        "select",
+        {
+          className: "cn-select",
+          disabled: busy,
+          dataset: { field: "feishu-shared-target-type" },
+          on: { change: (e) => {
+            form.shared_target_type = e.target.value;
+            render();
+          } }
+        },
+        el(doc, "option", { value: "email", text: "飞书邮箱" }),
+        el(doc, "option", { value: "open_id", text: "个人 open_id" })
+      );
+      targetSelect.value = form.shared_target_type || "email";
+      return el(
+        doc,
+        "div",
+        { className: "cn-card", dataset: { section: "feishu-shared-bind" } },
+        el(
+          doc,
+          "div",
+          { className: "cn-card-head" },
+          el(
+            doc,
+            "div",
+            { className: "cn-card-title-group" },
+            el(doc, "h4", { className: "cn-card-title", text: `绑定 ${botName} 飞书机器人` }),
+            isBound ? badge(doc, `已绑定 · ${status.shared_open_id || "本人"}`, "ok") : badge(doc, "尚未绑定", "muted"),
+            form.enabled ? badge(doc, connMeta.label, connMeta.tone) : null
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-btn-row" },
+            isBound ? el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-secondary",
+              disabled: busy,
+              text: "发送测试卡片",
+              dataset: { action: "feishu-test-card" },
+              on: { click: () => handleSendTestCard() }
+            }) : null,
+            isBound ? el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-danger-ghost",
+              disabled: busy,
+              text: "解除绑定",
+              dataset: { action: "feishu-unbind" },
+              on: { click: () => handleSharedUnbind() }
+            }) : null,
+            form.enabled ? el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-secondary",
+              disabled: busy,
+              text: "重连通道",
+              dataset: { action: "reconnect-feishu" },
+              on: { click: () => handleReconnect() }
+            }) : null
+          )
+        ),
+        status?.last_error ? noticeBox(doc, status.last_error, "error") : null,
+        el(
+          doc,
+          "div",
+          { className: "cn-form-grid" },
+          el(
+            doc,
+            "label",
+            { className: "cn-check-row" },
+            el(doc, "input", {
+              type: "checkbox",
+              checked: form.enabled,
+              disabled: busy,
+              dataset: { field: "feishu-enabled" },
+              on: { change: (e) => {
+                form.enabled = Boolean(e.target.checked);
+                render();
+              } }
+            }),
+            el(doc, "span", { text: "启用飞书通知与卡片双向操作（生成绑定码或发送确认卡时自动开启）" })
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-bind-code-box" },
+            el(
+              doc,
+              "div",
+              { className: "cn-card-head" },
+              el(
+                doc,
+                "div",
+                { className: "cn-sas-meta" },
+                el(doc, "strong", { text: isBound ? "重新绑定其他飞书账号（6 位绑定码）" : "方式一：飞书发送 6 位绑定码（最快）" }),
+                el(doc, "span", {
+                  className: "cn-muted",
+                  text: `点击生成绑定码后，在飞书搜索打开「${botName}」机器人，直接把 6 位数字发给它即可完成绑定。`
+                })
+              ),
+              el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-primary",
+                disabled: busy,
+                text: busy ? "生成中…" : activeCode ? "重新生成绑定码" : "生成 6 位绑定码",
+                dataset: { action: "feishu-bind-code" },
+                on: { click: () => handleRequestBindCode() }
+              })
+            ),
+            activeCode ? el(
+              doc,
+              "div",
+              { className: "cn-form-grid" },
+              el(doc, "div", {
+                className: "cn-bind-code",
+                dataset: { bindCode: activeCode },
+                text: formattedCode
+              }),
+              el(
+                doc,
+                "div",
+                { className: "cn-btn-row" },
+                el(doc, "button", {
+                  type: "button",
+                  className: "cn-btn cn-btn-secondary",
+                  text: "复制 6 位绑定码",
+                  dataset: { action: "copy-feishu-bind-code" },
+                  on: {
+                    click: async () => {
+                      const ok = await copyToClipboard(activeCode, copyText);
+                      feedback = {
+                        text: ok ? `已复制绑定码 ${activeCode}，请前往飞书发送给「${botName}」机器人` : "复制失败，请手动输入上方 6 位数字",
+                        tone: ok ? "ok" : "warn"
+                      };
+                      render();
+                    }
+                  }
+                }),
+                el(doc, "span", { className: "cn-muted", text: "有效期 10 分钟 · 飞书发送后本页自动变为已绑定" })
+              )
+            ) : null
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-field" },
+            el(doc, "label", { className: "cn-field-label", text: "方式二：填写飞书邮箱或个人 open_id 收确认卡一键绑定" }),
+            el(
+              doc,
+              "div",
+              { className: "cn-field-row" },
+              targetSelect,
+              el(doc, "input", {
+                type: "text",
+                className: "cn-input cn-mono cn-field-grow",
+                value: form.shared_target_id,
+                placeholder: form.shared_target_type === "open_id" ? "ou_xxxxxxxxxxxxxxxx" : "name@company.com",
+                disabled: busy,
+                dataset: { field: "feishu-shared-target-id" },
+                on: { input: (e) => {
+                  form.shared_target_id = e.target.value;
+                } }
+              }),
+              el(doc, "button", {
+                type: "button",
+                className: "cn-btn cn-btn-secondary",
+                disabled: busy,
+                text: "发送绑定确认卡",
+                dataset: { action: "feishu-bind-target" },
+                on: { click: () => handleSendBindTarget() }
+              })
+            )
+          )
+        )
+      );
     }
     function renderGuideCard() {
       const steps = Array.isArray(status?.setup_steps) && status.setup_steps.length ? status.setup_steps : DEFAULT_GUIDE_STEPS;
@@ -6615,30 +7196,10 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       }
       return card;
     }
-    function render() {
-      if (!root) return;
-      clear(root);
-      if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
-      if (isRelay) {
-        root.append(noticeBox(
-          doc,
-          "飞书机器人 App ID、App Secret 与通知过滤配置仅限本机浏览器修改，远程设备不可读取或变更飞书密钥。",
-          "info"
-        ));
-        return;
-      }
-      if (loading && !form) {
-        root.append(el(doc, "div", { className: "cn-loading", text: "正在加载飞书通知配置…" }));
-        return;
-      }
-      if (!form) {
-        root.append(el(doc, "div", { className: "cn-loading", text: "正在初始化飞书通知配置…" }));
-        return;
-      }
-      const connMeta = CONN_STATE_META[status?.connection_state] || { label: status?.connection_state || "未连接", tone: "muted" };
-      root.append(renderGuideCard());
+    function renderCustomCards(connMeta) {
+      const nodes = [renderGuideCard()];
       if (callbackHint) {
-        root.append(noticeBox(
+        nodes.push(noticeBox(
           doc,
           "长连接已建立，现在请去飞书后台保存「使用长连接接收回调」并添加 card.action.trigger（新版），随后在下方发送测试卡片确认回调。",
           "ok"
@@ -6787,7 +7348,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
           )
         )
       );
-      root.append(credsCard);
+      nodes.push(credsCard);
       const recTypeSelect = el(
         doc,
         "select",
@@ -6890,7 +7451,30 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
           )
         )
       );
-      root.append(recipientCard);
+      nodes.push(recipientCard);
+      return nodes;
+    }
+    function render() {
+      if (!root) return;
+      clear(root);
+      if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
+      if (loading && !form) {
+        root.append(el(doc, "div", { className: "cn-loading", text: "正在加载飞书通知配置…" }));
+        return;
+      }
+      if (!form) {
+        root.append(el(doc, "div", { className: "cn-loading", text: "正在初始化飞书通知配置…" }));
+        return;
+      }
+      const connMeta = CONN_STATE_META[status?.connection_state] || { label: status?.connection_state || "未连接", tone: "muted" };
+      root.append(renderModeSwitch());
+      if (form.mode === "shared") {
+        root.append(renderSharedBindCard(connMeta));
+      } else {
+        for (const node of renderCustomCards(connMeta)) {
+          root.append(node);
+        }
+      }
       const catList = el(doc, "div", { className: "cn-check-grid" });
       for (const cat of CATEGORY_META) {
         catList.append(
@@ -7014,6 +7598,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         return load();
       },
       destroy() {
+        stopBindPolling();
         root = null;
       }
     };
@@ -8602,12 +9187,876 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     };
   }
 
+  // web/src/settings/teams-tab.js
+  var COLOR_OPTIONS = [
+    ["#2563eb", "皇家蓝"],
+    ["#059669", "翡翠绿"],
+    ["#7c3aed", "深紫罗兰"],
+    ["#d97757", "琥珀橙"],
+    ["#0f766e", "青石绿"],
+    ["#db2777", "玫瑰红"],
+    ["#d97706", "暖金黄"],
+    ["#dc2626", "珊瑚红"]
+  ];
+  var HOST_OPTIONS = [
+    ["codex", "ChatGPT / Codex"],
+    ["claude", "Claude"],
+    ["antigravity", "Antigravity"]
+  ];
+  var HARNESS_OPTIONS = [
+    ["auto", "自动默认通道"],
+    ["app", "桌面原生 Harness（含 Computer Use / 原会话）"],
+    ["cli", "轻量极速 CLI"]
+  ];
+  var PERM_OPTIONS = [
+    ["write", "全权读写与执行（执笔角色）"],
+    ["read_only", "只读核查（不改业务文件）"],
+    ["standard", "标准审批执行"]
+  ];
+  var EFFORT_OPTIONS = [
+    ["", "自动"],
+    ["low", "低"],
+    ["medium", "中"],
+    ["high", "高"],
+    ["xhigh", "超高"],
+    ["max", "最大"]
+  ];
+  var BUILTIN_MODEL_HINTS = {
+    codex: [
+      ["", "默认模型"]
+    ],
+    claude: [
+      ["", "默认模型"],
+      ["fable", "Fable"],
+      ["opus", "Opus"],
+      ["sonnet", "Sonnet"],
+      ["haiku", "Haiku"]
+    ],
+    antigravity: [
+      ["", "默认模型"],
+      ["gemini-4-carbon-high", "Gemini 4 Carbon · 高"],
+      ["gemini-4-carbon-medium", "Gemini 4 Carbon · 中"],
+      ["gemini-4-neon-xhigh", "Gemini 4 Neon · 超高"],
+      ["gemini-4-neon-high", "Gemini 4 Neon · 高"],
+      ["gemini-4-neon-medium", "Gemini 4 Neon · 中"],
+      ["gemini-4-argon-high", "Gemini 4 Argon · 高"],
+      ["gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen · 超高"],
+      ["gemini-3.8-flash-high", "Gemini 3.8 Flash · 高"]
+    ]
+  };
+  function deepClone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+  function makeBlankRole(index = 1) {
+    return {
+      id: `custom-${Date.now().toString(36)}-${index}`,
+      mention: `agent-${index}`,
+      name: `自定义角色 ${index}`,
+      color: "#2563eb",
+      host: "codex",
+      harness: "auto",
+      model: "",
+      effort: "high",
+      permission_mode: "write",
+      can_delegate: false,
+      review_gate: false,
+      pause_after: false,
+      prompt: "请描述该角色的核心职责、输入契约与期望产出…"
+    };
+  }
+  function makeSelect(doc, options, currentVal, onChange, className = "cn-select") {
+    const sel = el(doc, "select", {
+      className,
+      on: { change: () => onChange(sel.value) }
+    });
+    const hasCurrent = options.some(([val]) => val === (currentVal || ""));
+    const merged = hasCurrent || !currentVal ? options : [...options, [currentVal, currentVal]];
+    for (const [val, label] of merged) {
+      const opt = el(doc, "option", { value: val }, label);
+      if (val === (currentVal || "")) opt.selected = true;
+      sel.append(opt);
+    }
+    return sel;
+  }
+  function createTeamsTab({ net: net2, doc, onNotify }) {
+    let rootEl = null;
+    let initialized = false;
+    let loading = false;
+    let saving = false;
+    let dirty = false;
+    let lastServerSig = "";
+    let banner = null;
+    let presets = [];
+    let roleLibrary = [];
+    let hostHints = {};
+    let activePresetIdx = 0;
+    function notifyUpdated() {
+      try {
+        if (typeof globalThis.dispatchEvent === "function" && typeof globalThis.CustomEvent === "function") {
+          globalThis.dispatchEvent(new globalThis.CustomEvent("tatai:teams-updated"));
+        }
+      } catch {
+      }
+    }
+    function hasActiveFocus() {
+      if (!rootEl || !doc?.activeElement) return false;
+      const active = doc.activeElement;
+      const tag = String(active.tagName || "").toUpperCase();
+      if (!["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return false;
+      return typeof rootEl.contains === "function" ? rootEl.contains(active) : false;
+    }
+    async function load({ silent = false } = {}) {
+      if (silent && (!initialized || loading || saving || dirty || hasActiveFocus())) {
+        return;
+      }
+      if (!initialized && !silent) {
+        loading = true;
+        render();
+      }
+      const res = await fetchTeamsCatalog(net2);
+      loading = false;
+      if (!res.ok) {
+        if (!initialized || !silent) {
+          initialized = true;
+          banner = { tone: "error", text: res.data?.error || "读取多 Agent 编队失败" };
+          render();
+        }
+        return;
+      }
+      const nextSig = JSON.stringify({
+        presets: res.data?.presets || [],
+        roles: res.data?.roles || []
+      });
+      if (silent && initialized && nextSig === lastServerSig) {
+        return;
+      }
+      if (silent && (dirty || saving || hasActiveFocus())) {
+        return;
+      }
+      lastServerSig = nextSig;
+      initialized = true;
+      presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [];
+      roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : [];
+      hostHints = res.data?.host_hints || {};
+      if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
+      render();
+    }
+    async function persistAll(successMsg = "编队配置已保存（本机与所有远程看板端同步生效）") {
+      if (saving) return;
+      saving = true;
+      banner = null;
+      render();
+      const res = await saveTeamsCatalog(net2, { presets, roles: roleLibrary });
+      saving = false;
+      if (!res.ok) {
+        banner = { tone: "error", text: res.data?.error || "保存失败" };
+        render();
+        return;
+      }
+      presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : presets;
+      roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : roleLibrary;
+      lastServerSig = JSON.stringify({ presets, roles: roleLibrary });
+      dirty = false;
+      if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
+      banner = { tone: "ok", text: successMsg };
+      onNotify?.(successMsg);
+      notifyUpdated();
+      render();
+    }
+    async function resetDefaults() {
+      if (saving) return;
+      saving = true;
+      banner = null;
+      render();
+      const res = await saveTeamsCatalog(net2, { action: "reset_defaults" });
+      saving = false;
+      if (!res.ok) {
+        banner = { tone: "error", text: res.data?.error || "恢复默认预设失败" };
+        render();
+        return;
+      }
+      presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [];
+      roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : [];
+      lastServerSig = JSON.stringify({ presets, roles: roleLibrary });
+      dirty = false;
+      activePresetIdx = 0;
+      banner = { tone: "ok", text: "已恢复出厂推荐编队与角色库" };
+      notifyUpdated();
+      render();
+    }
+    function renderHostHintBox(hostKey) {
+      const h = hostHints[hostKey];
+      if (!h) return null;
+      return el(
+        doc,
+        "div",
+        { className: "tm-host-hint" },
+        el(doc, "div", { className: "tm-host-hint-line" }, el(doc, "strong", {}, `${h.label} 大脑长板：`), h.brain_strengths || ""),
+        el(doc, "div", { className: "tm-host-hint-line" }, el(doc, "strong", {}, "Harness 手脚表现："), h.harness_strengths || "")
+      );
+    }
+    function renderRoleEditorCard(preset, role, rIdx) {
+      const card = el(doc, "div", { className: "tm-role-card", dataset: { tone: role.color || "#2563eb" } });
+      const titleStrong = el(doc, "strong", {}, role.name || role.mention);
+      const mentionChip = el(doc, "span", { className: "tm-mention-chip" }, `@${role.mention}`);
+      const head = el(
+        doc,
+        "div",
+        { className: "tm-role-card-head" },
+        el(
+          doc,
+          "div",
+          { className: "tm-role-card-title" },
+          el(doc, "span", { className: "tm-step-num" }, preset.mode === "pipeline" ? `第 ${rIdx + 1} 棒` : `成员 ${rIdx + 1}`),
+          titleStrong,
+          mentionChip
+        ),
+        el(
+          doc,
+          "div",
+          { className: "tm-role-card-actions" },
+          el(
+            doc,
+            "button",
+            {
+              type: "button",
+              className: "cn-btn cn-btn-sm",
+              disabled: rIdx === 0,
+              title: "上移顺序",
+              on: {
+                click: () => {
+                  if (rIdx <= 0) return;
+                  const tmp = preset.roles[rIdx - 1];
+                  preset.roles[rIdx - 1] = preset.roles[rIdx];
+                  preset.roles[rIdx] = tmp;
+                  dirty = true;
+                  render();
+                }
+              }
+            },
+            "↑"
+          ),
+          el(
+            doc,
+            "button",
+            {
+              type: "button",
+              className: "cn-btn cn-btn-sm",
+              disabled: rIdx >= preset.roles.length - 1,
+              title: "下移顺序",
+              on: {
+                click: () => {
+                  if (rIdx >= preset.roles.length - 1) return;
+                  const tmp = preset.roles[rIdx + 1];
+                  preset.roles[rIdx + 1] = preset.roles[rIdx];
+                  preset.roles[rIdx] = tmp;
+                  dirty = true;
+                  render();
+                }
+              }
+            },
+            "↓"
+          ),
+          el(
+            doc,
+            "button",
+            {
+              type: "button",
+              className: "cn-btn cn-btn-sm",
+              disabled: preset.roles.length <= 1,
+              title: "移除此角色",
+              on: {
+                click: () => {
+                  if (preset.roles.length <= 1) return;
+                  preset.roles.splice(rIdx, 1);
+                  dirty = true;
+                  render();
+                }
+              }
+            },
+            "移除"
+          )
+        )
+      );
+      card.append(head);
+      const row1 = el(
+        doc,
+        "div",
+        { className: "tm-grid-3" },
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "角色名称"),
+          el(doc, "input", {
+            type: "text",
+            className: "cn-input",
+            value: role.name || "",
+            placeholder: "如：编码工程师 / iOS 专家",
+            on: {
+              input: (e) => {
+                role.name = e.target.value;
+                titleStrong.textContent = role.name || role.mention;
+                dirty = true;
+              }
+            }
+          })
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "点名标识（@）"),
+          el(doc, "input", {
+            type: "text",
+            className: "cn-input",
+            value: role.mention || "",
+            placeholder: "如：coder / verifier",
+            on: {
+              input: (e) => {
+                role.mention = e.target.value.replace(/^@+/, "").trim();
+                mentionChip.textContent = `@${role.mention}`;
+                dirty = true;
+              }
+            }
+          })
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "角色色标"),
+          makeSelect(doc, COLOR_OPTIONS, role.color || "#2563eb", (v) => {
+            role.color = v;
+            dirty = true;
+            card.dataset.tone = v;
+            card.setAttribute?.("data-tone", v);
+          })
+        )
+      );
+      card.append(row1);
+      const row2 = el(
+        doc,
+        "div",
+        { className: "tm-grid-3" },
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "绑定客户端宿主"),
+          makeSelect(doc, HOST_OPTIONS, role.host || "codex", (v) => {
+            role.host = v;
+            role.model = "";
+            dirty = true;
+            render();
+          })
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "执行通道（Harness）"),
+          makeSelect(doc, HARNESS_OPTIONS, role.harness || "auto", (v) => {
+            role.harness = v;
+            dirty = true;
+          })
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "工作区权限边界"),
+          makeSelect(doc, PERM_OPTIONS, role.permission_mode || "write", (v) => {
+            role.permission_mode = v;
+            dirty = true;
+          })
+        )
+      );
+      card.append(row2);
+      const hintNode = renderHostHintBox(role.host || "codex");
+      if (hintNode) card.append(hintNode);
+      const modelCatalogGlobal = Array.isArray(globalThis.modelCatalog) ? globalThis.modelCatalog : [];
+      const hostModels = role.host === "codex" && modelCatalogGlobal.length ? [["", "默认模型"], ...modelCatalogGlobal.map((m) => [m.id, m.label || m.name || m.id])] : BUILTIN_MODEL_HINTS[role.host] || [["", "默认模型"]];
+      const customModelInput = el(doc, "input", {
+        type: "text",
+        className: "cn-input",
+        value: role.model || "",
+        placeholder: "留空使用宿主默认模型",
+        on: {
+          input: (e) => {
+            role.model = e.target.value.trim();
+            dirty = true;
+          }
+        }
+      });
+      const row3 = el(
+        doc,
+        "div",
+        { className: "tm-grid-3" },
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "常用模型快选"),
+          makeSelect(doc, hostModels, role.model || "", (v) => {
+            role.model = v;
+            customModelInput.value = v;
+            dirty = true;
+          })
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "自定义模型 ID（可手填新模型）"),
+          customModelInput
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field" },
+          el(doc, "span", { className: "tm-field-label" }, "思考深度"),
+          makeSelect(doc, EFFORT_OPTIONS, role.effort || "", (v) => {
+            role.effort = v;
+            dirty = true;
+          })
+        )
+      );
+      card.append(row3);
+      const switches = el(
+        doc,
+        "div",
+        { className: "tm-switches" },
+        el(
+          doc,
+          "label",
+          { className: "tm-check" },
+          el(doc, "input", {
+            type: "checkbox",
+            checked: Boolean(role.can_delegate),
+            on: {
+              change: (e) => {
+                role.can_delegate = e.target.checked;
+                dirty = true;
+              }
+            }
+          }),
+          el(doc, "span", {}, "允许发起委派（可调度其他角色）")
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-check" },
+          el(doc, "input", {
+            type: "checkbox",
+            checked: Boolean(role.review_gate),
+            on: {
+              change: (e) => {
+                role.review_gate = e.target.checked;
+                dirty = true;
+              }
+            }
+          }),
+          el(doc, "span", {}, "开启质检打回门禁（不通过时自动打回上一棒返修）")
+        ),
+        preset.mode === "pipeline" && rIdx < preset.roles.length - 1 ? el(
+          doc,
+          "label",
+          { className: "tm-check" },
+          el(doc, "input", {
+            type: "checkbox",
+            checked: Boolean(role.pause_after),
+            on: {
+              change: (e) => {
+                role.pause_after = e.target.checked;
+                dirty = true;
+              }
+            }
+          }),
+          el(doc, "span", {}, "本阶段完成后暂停等我确认再进入下一棒")
+        ) : null
+      );
+      card.append(switches);
+      card.append(
+        el(
+          doc,
+          "label",
+          { className: "tm-field tm-field-full" },
+          el(doc, "span", { className: "tm-field-label" }, "职责说明与系统提示词（完全自由定义）"),
+          el(doc, "textarea", {
+            className: "cn-input tm-textarea",
+            rows: 2,
+            value: role.prompt || "",
+            placeholder: "定义该角色的专长、边界与输出要求…",
+            on: {
+              input: (e) => {
+                role.prompt = e.target.value;
+                dirty = true;
+              }
+            }
+          })
+        )
+      );
+      return card;
+    }
+    function render() {
+      if (!rootEl) return;
+      clear(rootEl);
+      const header = el(
+        doc,
+        "div",
+        { className: "cn-section-head" },
+        el(doc, "h3", { className: "cn-section-title" }, "多 Agent 协同编队"),
+        el(
+          doc,
+          "p",
+          { className: "cn-section-desc" },
+          "自由定义角色人设、宿主 Harness 通道与指定模型，底层零写死角色逻辑；所有客户端通过中央账本增量共享同一份上下文与工作区文件。"
+        )
+      );
+      rootEl.append(header);
+      if (banner) {
+        rootEl.append(noticeBox(doc, banner.text, banner.tone || "info"));
+      }
+      if (loading && !initialized) {
+        rootEl.append(el(doc, "div", { className: "cn-empty" }, "正在读取多 Agent 编队配置…"));
+        return;
+      }
+      const strip = el(doc, "div", { className: "tm-preset-bar" });
+      const pills = el(doc, "div", { className: "tm-preset-pills" });
+      let activePillBtn = null;
+      presets.forEach((p, idx) => {
+        const btn = el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: `tm-preset-pill${idx === activePresetIdx ? " is-active" : ""}`,
+            dataset: { presetId: p.id || String(idx) },
+            on: {
+              click: () => {
+                activePresetIdx = idx;
+                banner = null;
+                render();
+              }
+            }
+          },
+          p.name || `编队 ${idx + 1}`
+        );
+        if (idx === activePresetIdx) activePillBtn = btn;
+        pills.append(btn);
+      });
+      strip.append(pills);
+      const actions = el(
+        doc,
+        "div",
+        { className: "tm-preset-actions" },
+        el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn cn-btn-sm",
+            dataset: { action: "new-team-preset" },
+            on: {
+              click: () => {
+                const nextIdx = presets.length + 1;
+                presets.push({
+                  id: `preset-${Date.now().toString(36)}`,
+                  name: `自定义编队 ${nextIdx}`,
+                  description: "",
+                  mode: "pipeline",
+                  coordinator_role: "agent-1",
+                  max_hops: 6,
+                  max_revisions: 2,
+                  roles: [makeBlankRole(1), makeBlankRole(2)]
+                });
+                activePresetIdx = presets.length - 1;
+                dirty = true;
+                render();
+              }
+            }
+          },
+          "＋ 新建编队"
+        ),
+        presets[activePresetIdx] ? el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn cn-btn-sm",
+            dataset: { action: "clone-team-preset" },
+            on: {
+              click: () => {
+                const copy = deepClone(presets[activePresetIdx]);
+                copy.id = `preset-${Date.now().toString(36)}`;
+                copy.name = `${copy.name}（副本）`;
+                presets.push(copy);
+                activePresetIdx = presets.length - 1;
+                dirty = true;
+                render();
+              }
+            }
+          },
+          "克隆编队"
+        ) : null,
+        presets.length > 1 ? el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn cn-btn-sm",
+            dataset: { action: "delete-team-preset" },
+            on: {
+              click: () => {
+                presets.splice(activePresetIdx, 1);
+                activePresetIdx = Math.max(0, activePresetIdx - 1);
+                dirty = true;
+                render();
+              }
+            }
+          },
+          "删除当前"
+        ) : null,
+        el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn cn-btn-sm",
+            disabled: saving,
+            dataset: { action: "reset-team-presets" },
+            on: { click: () => resetDefaults() }
+          },
+          "恢复出厂推荐预设"
+        )
+      );
+      strip.append(actions);
+      rootEl.append(strip);
+      const active = presets[activePresetIdx];
+      if (!active) {
+        rootEl.append(el(doc, "div", { className: "cn-empty" }, "暂无编队，请点击上方「＋ 新建编队」或「恢复出厂推荐预设」。"));
+        return;
+      }
+      const metaCard = el(
+        doc,
+        "div",
+        { className: "cn-card tm-meta-card" },
+        el(
+          doc,
+          "div",
+          { className: "tm-grid-2" },
+          el(
+            doc,
+            "label",
+            { className: "tm-field" },
+            el(doc, "span", { className: "tm-field-label" }, "编队名称"),
+            el(doc, "input", {
+              type: "text",
+              className: "cn-input",
+              value: active.name || "",
+              on: {
+                input: (e) => {
+                  active.name = e.target.value;
+                  if (activePillBtn) activePillBtn.textContent = active.name || `编队 ${activePresetIdx + 1}`;
+                  dirty = true;
+                }
+              }
+            })
+          ),
+          el(
+            doc,
+            "label",
+            { className: "tm-field" },
+            el(doc, "span", { className: "tm-field-label" }, "协作流转模式"),
+            makeSelect(
+              doc,
+              [
+                ["pipeline", "固定顺序流水线（按角色顺序接力 + 支持打回返修与人工卡点）"],
+                ["dynamic", "智能主控动态委派（主控按需点名呼叫其他角色协同）"]
+              ],
+              active.mode || "pipeline",
+              (v) => {
+                active.mode = v;
+                dirty = true;
+                render();
+              }
+            )
+          )
+        ),
+        el(
+          doc,
+          "label",
+          { className: "tm-field tm-field-full" },
+          el(doc, "span", { className: "tm-field-label" }, "适用场景备注（选填）"),
+          el(doc, "input", {
+            type: "text",
+            className: "cn-input",
+            value: active.description || "",
+            placeholder: "简要描述这套编队适合什么任务…",
+            on: {
+              input: (e) => {
+                active.description = e.target.value;
+                dirty = true;
+              }
+            }
+          })
+        ),
+        el(
+          doc,
+          "div",
+          { className: "tm-grid-3" },
+          active.mode === "dynamic" ? el(
+            doc,
+            "label",
+            { className: "tm-field" },
+            el(doc, "span", { className: "tm-field-label" }, "默认主控角色"),
+            makeSelect(
+              doc,
+              active.roles.map((r) => [r.mention, `${r.name} (@${r.mention})`]),
+              active.coordinator_role || active.roles[0]?.mention || "",
+              (v) => {
+                active.coordinator_role = v;
+                dirty = true;
+              }
+            )
+          ) : el(
+            doc,
+            "div",
+            { className: "tm-field" },
+            el(doc, "span", { className: "tm-field-label" }, "流水线说明"),
+            el(doc, "div", { className: "tm-static-hint" }, "按下方第 1 棒 → 第 N 棒依次执行；对话中仍可随时用 @角色 单独追问")
+          ),
+          el(
+            doc,
+            "label",
+            { className: "tm-field" },
+            el(doc, "span", { className: "tm-field-label" }, "单轮最大接力次数（防死循环）"),
+            el(doc, "input", {
+              type: "number",
+              className: "cn-input",
+              min: 1,
+              max: 16,
+              value: active.max_hops ?? 6,
+              on: {
+                input: (e) => {
+                  active.max_hops = Number(e.target.value) || 6;
+                  dirty = true;
+                }
+              }
+            })
+          ),
+          el(
+            doc,
+            "label",
+            { className: "tm-field" },
+            el(doc, "span", { className: "tm-field-label" }, "评审打回最大自动返修轮数"),
+            el(doc, "input", {
+              type: "number",
+              className: "cn-input",
+              min: 0,
+              max: 5,
+              value: active.max_revisions ?? 2,
+              on: {
+                input: (e) => {
+                  active.max_revisions = Number(e.target.value) ?? 2;
+                  dirty = true;
+                }
+              }
+            })
+          )
+        )
+      );
+      rootEl.append(metaCard);
+      const rolesWrap = el(doc, "div", { className: "tm-roles-list" });
+      active.roles.forEach((role, rIdx) => {
+        rolesWrap.append(renderRoleEditorCard(active, role, rIdx));
+      });
+      rootEl.append(rolesWrap);
+      const addRoleBar = el(doc, "div", { className: "tm-footer-bar" });
+      const addLeft = el(doc, "div", { className: "tm-add-group" });
+      if (roleLibrary.length) {
+        const libSelect = el(doc, "select", {
+          className: "cn-select tm-lib-select",
+          on: {
+            change: () => {
+              const picked = roleLibrary[Number(libSelect.value)];
+              if (!picked) return;
+              const cloned = deepClone(picked);
+              const existingMentions = new Set(active.roles.map((r) => r.mention.toLowerCase()));
+              if (existingMentions.has(cloned.mention.toLowerCase())) {
+                cloned.mention = `${cloned.mention}-${active.roles.length + 1}`;
+                cloned.id = `${cloned.id}-${active.roles.length + 1}`;
+              }
+              active.roles.push(cloned);
+              dirty = true;
+              render();
+            }
+          }
+        });
+        libSelect.append(el(doc, "option", { value: "" }, "＋ 从角色原型库快速添加…"));
+        roleLibrary.forEach((tpl, idx) => {
+          libSelect.append(el(doc, "option", { value: String(idx) }, `${tpl.name} (@${tpl.mention} · ${tpl.host})`));
+        });
+        addLeft.append(libSelect);
+      }
+      addLeft.append(
+        el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn",
+            dataset: { action: "add-blank-role" },
+            on: {
+              click: () => {
+                active.roles.push(makeBlankRole(active.roles.length + 1));
+                dirty = true;
+                render();
+              }
+            }
+          },
+          "＋ 新建空白自定义角色"
+        )
+      );
+      const saveBtn = el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className: "cn-btn cn-btn-primary",
+          disabled: saving,
+          dataset: { action: "save-teams-catalog" },
+          on: { click: () => persistAll() }
+        },
+        saving ? "正在保存…" : dirty ? "保存全部编队配置 *" : "保存全部编队配置"
+      );
+      addRoleBar.append(addLeft, saveBtn);
+      rootEl.append(addRoleBar);
+    }
+    return {
+      mount(container) {
+        rootEl = container;
+        initialized = false;
+        dirty = false;
+        return load({ silent: false });
+      },
+      refresh() {
+        return load({ silent: true });
+      },
+      destroy() {
+        rootEl = null;
+      }
+    };
+  }
+
   // web/src/settings/index.js
   var SETTINGS_TABS = [
     { id: "hosts", label: "宿主接入", localOnly: false },
+    { id: "teams", label: "多 Agent 编队", localOnly: false },
     { id: "permissions", label: "权限默认值", localOnly: false },
     { id: "remote", label: "远程访问与设备", localOnly: false },
-    { id: "feishu", label: "通知与集成", localOnly: true },
+    { id: "feishu", label: "通知与集成", localOnly: false },
     { id: "storage", label: "数据与存储", localOnly: true },
     { id: "about", label: "关于与更新", localOnly: false }
   ];
@@ -8633,6 +10082,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     let activeController = null;
     let isOpen = false;
     let keydownHandler = null;
+    let lastAutoRefreshAt = 0;
     const hooks = {
       onNotify,
       onPermissionsSaved,
@@ -8656,6 +10106,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       switch (tabId) {
         case "hosts":
           return createHostsTab({ ...common, onHealthChanged: (h) => hooks.onHealthChanged?.(h) });
+        case "teams":
+          return createTeamsTab(common);
         case "permissions":
           return createPermissionsTab({ ...common, onPermissionsSaved: (s) => hooks.onPermissionsSaved?.(s) });
         case "remote":
@@ -8667,7 +10119,12 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
             onPairingCountChanged: (n) => hooks.onPairingCountChanged?.(n)
           });
         case "feishu":
-          return createFeishuTab(common);
+          return createFeishuTab({
+            ...common,
+            setIntervalFn,
+            clearIntervalFn,
+            copyText
+          });
         case "storage":
           return createStorageTab({ ...common, onDataCleared: (d) => hooks.onDataCleared?.(d) });
         case "about":
@@ -8742,7 +10199,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       );
       const remoteBanner = isRelay ? noticeBox(
         doc,
-        "当前为远程连接，宿主插件、飞书密钥与数据清理请在电脑端设置；以下为当前会话与权限信息。",
+        "当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知与会话权限可直接在此配置。",
         "info"
       ) : null;
       const dialog = el(
@@ -8820,8 +10277,139 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       isOpen: () => isOpen,
       activeTab: () => activeTabId,
       refreshActive() {
-        return isOpen && activeController?.refresh ? activeController.refresh() : Promise.resolve();
+        if (!isOpen || !activeController?.refresh) return Promise.resolve();
+        const now = Date.now();
+        if (now - lastAutoRefreshAt < 2500) return Promise.resolve();
+        lastAutoRefreshAt = now;
+        if (activeTabId === "permissions" || activeTabId === "feishu") return Promise.resolve();
+        return activeController.refresh();
       }
+    };
+  }
+
+  // web/src/tab-badge.js
+  var BASE_TOWER_SVG_INNER = [
+    "<defs>",
+    "<linearGradient id='bg' x1='0' y1='0' x2='0' y2='1'><stop offset='0%' stop-color='#1c2945'/><stop offset='100%' stop-color='#0a1224'/></linearGradient>",
+    "<radialGradient id='glow' cx='50%' cy='38%' r='52%'><stop offset='0%' stop-color='#29adfa' stop-opacity='.26'/><stop offset='100%' stop-color='#1a4d99' stop-opacity='0'/></radialGradient>",
+    "</defs>",
+    "<rect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(#bg)' stroke='#ffffff' stroke-opacity='.14' stroke-width='.6'/>",
+    "<rect x='.5' y='.5' width='23' height='23' rx='5.2' fill='url(#glow)'/>",
+    "<g transform='translate(2.64 2.64) scale(.78)'>",
+    "<polygon points='5.5,6.6 18.5,6.6 16.3,11 7.7,11' fill='#38bdf8' fill-opacity='.38' stroke='#f8fafc' stroke-width='1.8' stroke-linejoin='round'/>",
+    "<path d='M10 6.6L10.5 11M14 6.6L13.5 11' stroke='#f8fafc' stroke-width='1.3' stroke-linecap='round'/>",
+    "<path d='M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8' stroke='#f8fafc' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>",
+    "<circle cx='12' cy='2.2' r='1.35' fill='#56dcff'/>",
+    "</g>"
+  ].join("");
+  function buildTowerFaviconDataUri(rawCount = 0) {
+    const count = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
+    let badgeSvg = "";
+    if (count > 0 && count <= 9) {
+      badgeSvg = [
+        "<circle cx='17.6' cy='6.4' r='6.1' fill='#ef4444' stroke='#0a1224' stroke-width='1.3'/>",
+        `<text x='17.6' y='6.7' text-anchor='middle' dominant-baseline='central' fill='#ffffff' font-family='system-ui,-apple-system,BlinkMacSystemFont,sans-serif' font-size='8.8' font-weight='800'>${count}</text>`
+      ].join("");
+    } else if (count > 9) {
+      badgeSvg = [
+        "<rect x='9.6' y='0.4' width='14' height='11.8' rx='5.9' fill='#ef4444' stroke='#0a1224' stroke-width='1.2'/>",
+        "<text x='16.6' y='6.6' text-anchor='middle' dominant-baseline='central' fill='#ffffff' font-family='system-ui,-apple-system,BlinkMacSystemFont,sans-serif' font-size='7.4' font-weight='800'>9+</text>"
+      ].join("");
+    }
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>${BASE_TOWER_SVG_INNER}${badgeSvg}</svg>`;
+    return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  }
+  function countAttentionTasks(tasks) {
+    if (!Array.isArray(tasks)) return 0;
+    let count = 0;
+    for (const task of tasks) {
+      if (!task || task.board_archived) continue;
+      if (task.unread || task.needs_approval || Number(task.pending_approvals) > 0 || task.awaiting || task.needs_input) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+  function formatTabTitle(rawCount = 0, baseTitle = "Tower") {
+    const count = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
+    const cleanBase = String(baseTitle || "Tower").replace(/^\(\d+\+?\)\s*/, "").trim() || "Tower";
+    if (count <= 0) return cleanBase;
+    return `(${count > 99 ? "99+" : count}) ${cleanBase}`;
+  }
+  function createTabBadge({ document: doc = globalThis.document, basePath = "", baseTitle = "Tower" } = {}) {
+    let mounted = false;
+    let currentCount = 0;
+    let svgLink = null;
+    let altLink = null;
+    const cleanBase = String(basePath || "").replace(/\/+$/, "");
+    function findHeadLinks() {
+      if (!doc?.head) return [];
+      if (typeof doc.head.querySelectorAll === "function") {
+        return [...doc.head.querySelectorAll("link")];
+      }
+      return Array.isArray(doc.head.children) ? doc.head.children.filter((n) => String(n.tagName || "").toUpperCase() === "LINK") : [];
+    }
+    function setLinkAttr(node, name, val) {
+      node[name] = val;
+      node.setAttribute?.(name, val);
+    }
+    function mount() {
+      if (!doc?.head) return;
+      const links = findHeadLinks();
+      svgLink = links.find((l) => (l.getAttribute?.("rel") || l.rel) === "icon" && ((l.getAttribute?.("type") || l.type || "").includes("svg") || String(l.getAttribute?.("href") || l.href || "").startsWith("data:image/svg+xml"))) || null;
+      altLink = links.find((l) => {
+        const rel = l.getAttribute?.("rel") || l.rel || "";
+        return rel === "alternate icon" || rel === "x-Static-icon";
+      }) || null;
+      const touchLink = links.find((l) => (l.getAttribute?.("rel") || l.rel) === "apple-touch-icon") || null;
+      if (!svgLink) {
+        svgLink = doc.createElement("link");
+        setLinkAttr(svgLink, "rel", "icon");
+        setLinkAttr(svgLink, "type", "image/svg+xml");
+        setLinkAttr(svgLink, "href", buildTowerFaviconDataUri(currentCount));
+        doc.head.append(svgLink);
+      }
+      if (!altLink) {
+        altLink = doc.createElement("link");
+        setLinkAttr(altLink, "rel", currentCount > 0 ? "x-Static-icon" : "alternate icon");
+        setLinkAttr(altLink, "type", "image/x-icon");
+        setLinkAttr(altLink, "href", `${cleanBase}/favicon.ico`);
+        doc.head.append(altLink);
+      }
+      if (!touchLink) {
+        const apple = doc.createElement("link");
+        setLinkAttr(apple, "rel", "apple-touch-icon");
+        setLinkAttr(apple, "type", "image/png");
+        setLinkAttr(apple, "href", `${cleanBase}/apple-touch-icon.png`);
+        doc.head.append(apple);
+      }
+      mounted = true;
+    }
+    function setCount(nextCount) {
+      const normalized = Number.isFinite(Number(nextCount)) ? Math.max(0, Math.floor(Number(nextCount))) : 0;
+      if (!mounted) mount();
+      const prev = currentCount;
+      currentCount = normalized;
+      const expectedTitle = formatTabTitle(normalized, baseTitle);
+      if (doc && doc.title !== expectedTitle) {
+        doc.title = expectedTitle;
+      }
+      if (svgLink && (prev !== normalized || !String(svgLink.getAttribute?.("href") || svgLink.href || "").startsWith("data:image/svg+xml"))) {
+        setLinkAttr(svgLink, "href", buildTowerFaviconDataUri(normalized));
+      }
+      if (altLink) {
+        setLinkAttr(altLink, "rel", normalized > 0 ? "x-Static-icon" : "alternate icon");
+      }
+      return currentCount;
+    }
+    function syncFromTasks(tasks) {
+      return setCount(countAttentionTasks(tasks));
+    }
+    return {
+      mount,
+      setCount,
+      syncFromTasks,
+      getCount: () => currentCount
     };
   }
 
@@ -8833,6 +10421,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   var settings = createSettings({ net, i18n, isRelay: false });
   var health = createHealth({ net, i18n, isRelay: false, capabilities });
   var onboarding = createOnboarding({ net, i18n, isRelay: false });
+  var tabBadge = createTabBadge({ document: globalThis.document });
+  tabBadge.mount();
   globalThis.Tatai = {
     capabilities,
     net,
@@ -8840,7 +10430,8 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     approvals,
     settings,
     health,
-    onboarding
+    onboarding,
+    tabBadge
   };
 })();
 </script>
@@ -9569,7 +11160,8 @@ const HOST_ICONS={
   claude:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#d97757"/><g stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8"/></g></svg>',
   codex:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#111827"/><path d="M4.2 5.2 7 8l-2.8 2.8" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.3 11h3.5" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg>',
   trae:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#16a34a"/><path d="M4.3 4.8h7.4M8 4.8v6.8" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>',
-  antigravity:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#1a73e8"/><path d="M3.2 12.6C5 11.4 6.1 3.8 8 3.8s3 7.6 4.8 8.8M5.7 9.8c.7-.5 1.5-.8 2.3-.8s1.6.3 2.3.8" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>'};
+  antigravity:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#1a73e8"/><path d="M3.2 12.6C5 11.4 6.1 3.8 8 3.8s3 7.6 4.8 8.8M5.7 9.8c.7-.5 1.5-.8 2.3-.8s1.6.3 2.3.8" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  team:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#2563eb"/><circle cx="5.3" cy="6" r="1.7" fill="#fff"/><circle cx="10.7" cy="6" r="1.7" fill="#93c5fd"/><path d="M2.7 12.2c0-1.6 1.2-2.6 2.7-2.6s2.7 1 2.7 2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><path d="M8.3 12.2c.1-1.4 1.1-2.3 2.4-2.3 1.3 0 2.3.9 2.4 2.3" fill="none" stroke="#93c5fd" stroke-width="1.4" stroke-linecap="round"/></svg>'};
 
 let codexAppIcon=null,agyAppIcon=null; // false once the desktop app icon is unavailable on this Mac
 
@@ -9603,7 +11195,7 @@ function assistantLabel(label,provider,process){
 // Host names and host-specific capabilities.
 
 function providerName(provider){
-  return provider==='trae'?'TRAE':provider==='claude'?'Claude':provider==='antigravity'?'Antigravity':'Codex'
+  return provider==='team'?'多 Agent 协同':provider==='trae'?'TRAE':provider==='claude'?'Claude':provider==='antigravity'?'Antigravity':'Codex'
 }
 
 function selectedProvider(){return tasks.find(x=>x.session_id===selected)?.provider}
@@ -9621,6 +11213,643 @@ function claudeSettings(){return confirmationBySession.get(selected)||{}}
 function hookQueuedProvider(provider){return provider==='claude'||provider==='antigravity'}
 
 function hostVerifyName(provider){return provider==='antigravity'?'Antigravity':'Claude App'}
+// Multi-Agent Team Mode frontend integration:
+// 1) Catalog loading & sync (`/api/teams/catalog`)
+// 2) Draft inline Team Preset & per-task Role Customizer
+// 3) Mid-conversation Single -> Team Session upgrade & live Roster Editor modal
+// 4) Unified Timeline rendering (role header badges, handoff cards, checkpoint cards, changed-file chips)
+// 5) Composer `@role` quick mention bar & autocomplete
+
+let teamCatalog = {presets: [], roles: [], host_hints: {}};
+let teamCatalogLoaded = false;
+
+const TEAM_ICON_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#2563eb"/><circle cx="5.3" cy="6" r="1.7" fill="#fff"/><circle cx="10.7" cy="6" r="1.7" fill="#93c5fd"/><path d="M2.7 12.2c0-1.6 1.2-2.6 2.7-2.6s2.7 1 2.7 2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><path d="M8.3 12.2c.1-1.4 1.1-2.3 2.4-2.3 1.3 0 2.3.9 2.4 2.3" fill="none" stroke="#93c5fd" stroke-width="1.4" stroke-linecap="round"/></svg>';
+
+function cloneTeamData(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+async function loadTeamCatalog(force = false) {
+  if (teamCatalogLoaded && !force && teamCatalog.presets.length) return teamCatalog;
+  try {
+    const res = await fetch('/api/teams/catalog', {cache: 'no-store'});
+    if (!res.ok) return teamCatalog;
+    const data = await readJson(res);
+    teamCatalog = {
+      presets: Array.isArray(data.presets) ? data.presets : [],
+      roles: Array.isArray(data.roles) ? data.roles : [],
+      host_hints: data.host_hints || {},
+    };
+    teamCatalogLoaded = true;
+    if (typeof draft !== 'undefined' && draft && draft.host === 'team') {
+      ensureDraftTeamConfig(draft);
+      if (typeof renderDraftIntro === 'function') renderDraftIntro();
+      if (typeof renderDraftComposer === 'function') renderDraftComposer();
+    }
+    if (typeof selected !== 'undefined' && selected && typeof showTask === 'function') {
+      renderTeamMentionBar(tasks.find((x) => x.session_id === selected));
+    }
+  } catch (e) {}
+  return teamCatalog;
+}
+
+if (typeof addEventListener === 'function') {
+  addEventListener('tatai:teams-updated', () => { loadTeamCatalog(true); });
+}
+
+function defaultFallbackTeamConfig() {
+  return {
+    id: 'fast-dev',
+    name: '日常快研组 · Carbon 编码 + GPT 审查',
+    mode: 'pipeline',
+    coordinator_role: 'coder',
+    max_hops: 6,
+    max_revisions: 2,
+    roles: [
+      {
+        id: 'coder',
+        mention: 'coder',
+        name: '编码工程师',
+        color: '#2563eb',
+        host: 'antigravity',
+        harness: 'auto',
+        model: 'gemini-4-carbon-high',
+        effort: 'high',
+        permission_mode: 'write',
+        can_delegate: true,
+        review_gate: false,
+        pause_after: false,
+        prompt: '依据需求完成高质量源码编写与本地测试自检；若收到审查打回意见则逐项修复。',
+      },
+      {
+        id: 'code-reviewer',
+        mention: 'code-reviewer',
+        name: '代码审查官',
+        color: '#7c3aed',
+        host: 'codex',
+        harness: 'cli',
+        model: '',
+        effort: 'high',
+        permission_mode: 'read_only',
+        can_delegate: false,
+        review_gate: true,
+        pause_after: false,
+        prompt: '独立审查工作区真实代码改动，排查逻辑漏洞与回归风险，不直接修改业务源码。',
+      },
+    ],
+  };
+}
+
+function ensureDraftTeamConfig(d) {
+  if (!d) return null;
+  if (!d.team) {
+    const first = teamCatalog.presets[0] || defaultFallbackTeamConfig();
+    d.team = cloneTeamData(first);
+  }
+  return d.team;
+}
+
+function teamUsesClaude(teamCfg) {
+  return Array.isArray(teamCfg?.roles) && teamCfg.roles.some((r) => r.host === 'claude');
+}
+
+function roleModelOptionsForHost(host) {
+  if (host === 'claude') return [['', '默认模型'], ['fable', 'Fable'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']];
+  if (host === 'antigravity') return typeof AGY_MODELS !== 'undefined' ? AGY_MODELS : [['', '默认模型'], ['gemini-4-carbon-high', 'Gemini 4 Carbon · 高'], ['gemini-4-neon-xhigh', 'Gemini 4 Neon · 超高']];
+  const cat = typeof modelCatalog !== 'undefined' && Array.isArray(modelCatalog) ? modelCatalog : [];
+  return [['', '默认模型'], ...cat.map((m) => [m.id, m.label || m.id])];
+}
+
+function buildCompactTeamEditor(teamCfg, onUpdate) {
+  const wrap = document.createElement('div');
+  wrap.className = 'draft-team-box';
+
+  // Top preset pills + open settings shortcut
+  const top = document.createElement('div');
+  top.className = 'draft-team-top';
+  const pills = document.createElement('div');
+  pills.className = 'draft-team-presets';
+  const presets = teamCatalog.presets.length ? teamCatalog.presets : [defaultFallbackTeamConfig()];
+  for (const p of presets) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tm-preset-pill' + (teamCfg.id === p.id ? ' is-active' : '');
+    btn.textContent = p.name;
+    btn.title = p.description || p.name;
+    btn.addEventListener('click', () => {
+      const cloned = cloneTeamData(p);
+      Object.assign(teamCfg, cloned);
+      onUpdate();
+    });
+    pills.append(btn);
+  }
+  const manageBtn = document.createElement('button');
+  manageBtn.type = 'button';
+  manageBtn.className = 'subtle-button';
+  manageBtn.textContent = '管理全局编队模板…';
+  manageBtn.addEventListener('click', () => {
+    if (typeof Tatai !== 'undefined' && Tatai.settings?.open) Tatai.settings.open('teams');
+  });
+  top.append(pills, manageBtn);
+  wrap.append(top);
+
+  // Mode selector
+  const modeRow = document.createElement('div');
+  modeRow.className = 'draft-team-mode-row';
+  const modeLabel = document.createElement('span');
+  modeLabel.textContent = '本次协作模式：';
+  const modeSelect = document.createElement('select');
+  modeSelect.className = 'draft-role-select';
+  for (const [val, text] of [['pipeline', '固定顺序流水线（按顺序接力 + 质检打回）'], ['dynamic', '智能主控动态委派（主控按需派单）']]) {
+    const opt = new Option(text, val);
+    opt.selected = teamCfg.mode === val;
+    modeSelect.append(opt);
+  }
+  modeSelect.addEventListener('change', () => {
+    teamCfg.mode = modeSelect.value;
+    onUpdate();
+  });
+  modeRow.append(modeLabel, modeSelect);
+  wrap.append(modeRow);
+
+  // Compact editable role rows
+  const rolesBox = document.createElement('div');
+  rolesBox.className = 'draft-team-roles';
+  teamCfg.roles.forEach((role, idx) => {
+    const row = document.createElement('div');
+    row.className = 'draft-role-row';
+
+    const step = document.createElement('span');
+    step.className = 'draft-role-step';
+    step.textContent = teamCfg.mode === 'pipeline' ? `${idx + 1}. @${role.mention}` : `@${role.mention}`;
+
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text';
+    nameIn.className = 'draft-role-input';
+    nameIn.value = role.name || '';
+    nameIn.placeholder = '角色名称';
+    nameIn.title = role.prompt || '角色名称';
+    nameIn.addEventListener('input', () => { role.name = nameIn.value; });
+
+    const hostSel = document.createElement('select');
+    hostSel.className = 'draft-role-select';
+    for (const [hv, hl] of [['codex', 'ChatGPT / Codex'], ['claude', 'Claude'], ['antigravity', 'Antigravity']]) {
+      const o = new Option(hl, hv);
+      o.selected = role.host === hv;
+      hostSel.append(o);
+    }
+    hostSel.addEventListener('change', () => {
+      role.host = hostSel.value;
+      role.model = '';
+      onUpdate();
+    });
+
+    const harSel = document.createElement('select');
+    harSel.className = 'draft-role-select';
+    for (const [kv, kl] of [['auto', '默认通道'], ['app', '桌面原生 (CUA)'], ['cli', '轻量 CLI']]) {
+      const o = new Option(kl, kv);
+      o.selected = (role.harness || 'auto') === kv;
+      harSel.append(o);
+    }
+    harSel.title = '选择客户端 Harness 执行通道（需要 GPT Computer Use 时选“桌面原生”）';
+    harSel.addEventListener('change', () => { role.harness = harSel.value; });
+
+    const modSel = document.createElement('select');
+    modSel.className = 'draft-role-select';
+    const opts = roleModelOptionsForHost(role.host);
+    const hasCur = opts.some(([v]) => v === (role.model || ''));
+    for (const [mv, ml] of (hasCur || !role.model ? opts : [...opts, [role.model, role.model]])) {
+      const o = new Option(ml, mv);
+      o.selected = (role.model || '') === mv;
+      modSel.append(o);
+    }
+    modSel.addEventListener('change', () => { role.model = modSel.value; });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'draft-role-del';
+    delBtn.textContent = '×';
+    delBtn.title = '移除此角色';
+    delBtn.disabled = teamCfg.roles.length <= 1;
+    delBtn.addEventListener('click', () => {
+      if (teamCfg.roles.length <= 1) return;
+      teamCfg.roles.splice(idx, 1);
+      onUpdate();
+    });
+
+    row.append(step, nameIn, hostSel, harSel, modSel, delBtn);
+    rolesBox.append(row);
+  });
+  wrap.append(rolesBox);
+
+  // Add temporary role button + hint
+  const foot = document.createElement('div');
+  foot.className = 'draft-team-foot';
+  const addWrap = document.createElement('div');
+  addWrap.className = 'tm-add-group';
+  const addSel = document.createElement('select');
+  addSel.className = 'draft-role-select';
+  addSel.append(new Option('＋ 临时添加角色…', ''));
+  const lib = teamCatalog.roles.length ? teamCatalog.roles : defaultFallbackTeamConfig().roles;
+  lib.forEach((tpl, i) => {
+    addSel.append(new Option(`${tpl.name} (@${tpl.mention} · ${tpl.host})`, String(i)));
+  });
+  addSel.append(new Option('＋ 自定义空白角色', '__custom__'));
+  addSel.addEventListener('change', () => {
+    const val = addSel.value;
+    if (!val) return;
+    const n = teamCfg.roles.length + 1;
+    if (val === '__custom__') {
+      teamCfg.roles.push({
+        id: `role-${n}`,
+        mention: `role-${n}`,
+        name: `协作者 ${n}`,
+        color: '#059669',
+        host: 'codex',
+        harness: 'auto',
+        model: '',
+        effort: 'high',
+        permission_mode: 'write',
+        can_delegate: false,
+        review_gate: false,
+        pause_after: false,
+        prompt: '',
+      });
+    } else {
+      const picked = cloneTeamData(lib[Number(val)]);
+      if (teamCfg.roles.some((r) => r.mention.toLowerCase() === picked.mention.toLowerCase())) {
+        picked.mention = `${picked.mention}-${n}`;
+        picked.id = `${picked.id}-${n}`;
+      }
+      teamCfg.roles.push(picked);
+    }
+    onUpdate();
+  });
+  addWrap.append(addSel);
+  const tip = document.createElement('span');
+  tip.textContent = '此次调整仅作用于当前会话，不改动全局预设；发送后可在输入框用 @角色 直接点名。';
+  foot.append(addWrap, tip);
+  wrap.append(foot);
+
+  return wrap;
+}
+
+// ----- Session Upgrade & Mid-Conversation Roster Modal ------------------------------------------------------
+
+let activeTeamModal = null;
+
+function closeSessionTeamModal() {
+  if (activeTeamModal) {
+    activeTeamModal.remove();
+    activeTeamModal = null;
+  }
+}
+
+async function openSessionTeamModal(sessionId) {
+  await loadTeamCatalog();
+  const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+  if (!task) return;
+  closeSessionTeamModal();
+
+  const isAlreadyTeam = !!task.team?.enabled;
+  const workingCfg = isAlreadyTeam
+    ? cloneTeamData({
+      id: task.team.preset_id || 'session-team',
+      name: task.team.name || '当前协同编队',
+      mode: task.team.mode || 'pipeline',
+      coordinator_role: task.team.coordinator_role || '',
+      max_hops: task.team.max_hops || 6,
+      max_revisions: task.team.max_revisions ?? 2,
+      roles: task.team.roles || [],
+    })
+    : cloneTeamData(teamCatalog.presets[0] || defaultFallbackTeamConfig());
+
+  let bindRoleId = workingCfg.roles.find((r) => r.host === task.provider)?.id || workingCfg.roles[0]?.id || '';
+  let trustFolder = false;
+  let immediatePrompt = '';
+  let errText = '';
+  let submitting = false;
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'team-modal-backdrop';
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeSessionTeamModal(); });
+  activeTeamModal = backdrop;
+
+  const renderModal = () => {
+    const dialog = document.createElement('div');
+    dialog.className = 'team-modal-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+
+    const head = document.createElement('div');
+    head.className = 'team-modal-head';
+    const h3 = document.createElement('h3');
+    h3.textContent = isAlreadyTeam ? '调整当前多 Agent 协同编队' : '开启多 Agent 协作（无感升级当前会话）';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'subtle-button';
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', closeSessionTeamModal);
+    head.append(h3, closeBtn);
+
+    const sub = document.createElement('p');
+    sub.className = 'team-modal-sub';
+    sub.textContent = isAlreadyTeam
+      ? '随时拉入新角色、调整角色的模型/通道或切换协作模式，所有成员自动共享当前会话上下文账本。'
+      : '当前单模型会话的历史记录将自动导入中央共享账本，左侧会话列表保持同一条不分裂，新角色立即无缝接手。';
+    dialog.append(head, sub);
+
+    dialog.append(buildCompactTeamEditor(workingCfg, () => {
+      if (!workingCfg.roles.some((r) => r.id === bindRoleId)) bindRoleId = workingCfg.roles[0]?.id || '';
+      renderModal();
+    }));
+
+    if (!isAlreadyTeam) {
+      const bindWrap = document.createElement('label');
+      bindWrap.className = 'tm-field';
+      const bindLabel = document.createElement('span');
+      bindLabel.className = 'tm-field-label';
+      bindLabel.textContent = `将当前已有对话（${providerName(task.provider)}）纳管为哪个角色的原生子会话：`;
+      const bindSel = document.createElement('select');
+      bindSel.className = 'draft-role-select';
+      for (const r of workingCfg.roles) {
+        const o = new Option(`${r.name} (@${r.mention} · ${r.host})`, r.id);
+        o.selected = r.id === bindRoleId;
+        bindSel.append(o);
+      }
+      bindSel.addEventListener('change', () => { bindRoleId = bindSel.value; });
+      bindWrap.append(bindLabel, bindSel);
+      dialog.append(bindWrap);
+
+      const promptWrap = document.createElement('label');
+      promptWrap.className = 'tm-field';
+      const pLabel = document.createElement('span');
+      pLabel.className = 'tm-field-label';
+      pLabel.textContent = '开启后立即执行的指令（选填，例如：@code-reviewer 帮我审查刚才改完的代码）：';
+      const pIn = document.createElement('input');
+      pIn.type = 'text';
+      pIn.className = 'draft-role-input';
+      pIn.value = immediatePrompt;
+      pIn.placeholder = '留空则仅开启协同模式，稍后在下方输入框自由发言…';
+      pIn.addEventListener('input', () => { immediatePrompt = pIn.value; });
+      promptWrap.append(pLabel, pIn);
+      dialog.append(promptWrap);
+    }
+
+    if (teamUsesClaude(workingCfg)) {
+      const trustLbl = document.createElement('label');
+      trustLbl.className = 'tm-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = trustFolder;
+      cb.addEventListener('change', () => { trustFolder = cb.checked; });
+      trustLbl.append(cb, document.createTextNode('若项目目录尚未被 Claude 信任，允许信任此工作区以便 Claude 角色执行'));
+      dialog.append(trustLbl);
+    }
+
+    if (errText) {
+      const errNode = document.createElement('div');
+      errNode.className = 'modal-error';
+      errNode.textContent = errText;
+      dialog.append(errNode);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'team-modal-actions';
+    const cancelB = document.createElement('button');
+    cancelB.type = 'button';
+    cancelB.className = 'subtle-button';
+    cancelB.textContent = '取消';
+    cancelB.addEventListener('click', closeSessionTeamModal);
+
+    const submitB = document.createElement('button');
+    submitB.type = 'button';
+    submitB.className = 'send';
+    submitB.disabled = submitting;
+    submitB.textContent = submitting ? '正在保存…' : (isAlreadyTeam ? '保存编队变更' : '立即开启多 Agent 协作');
+    submitB.addEventListener('click', async () => {
+      submitting = true;
+      errText = '';
+      renderModal();
+      try {
+        const res = await fetch('/api/sessions/' + sessionId + '/team', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            action: isAlreadyTeam ? 'update' : 'enable',
+            team: workingCfg,
+            bind_role_id: bindRoleId,
+            trustFolder,
+            prompt: isAlreadyTeam ? '' : immediatePrompt.trim(),
+          }),
+        });
+        const data = await readJson(res);
+        if (!res.ok) throw Error(data.error || '操作失败');
+        closeSessionTeamModal();
+        shownRevision = -1;
+        fullReload = true;
+        if (typeof refresh === 'function') await refresh();
+      } catch (err) {
+        errText = err.message;
+        submitting = false;
+        renderModal();
+      }
+    });
+    actions.append(cancelB, submitB);
+    dialog.append(actions);
+
+    backdrop.replaceChildren(dialog);
+  };
+
+  renderModal();
+  document.body.append(backdrop);
+}
+
+async function continueTeamCheckpoint(sessionId, note = '') {
+  if (!sessionId) return;
+  try {
+    const res = await fetch('/api/sessions/' + sessionId + '/team', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'continue_checkpoint', note}),
+    });
+    const data = await readJson(res);
+    if (!res.ok) throw Error(data.error || '继续执行失败');
+    if (typeof refresh === 'function') await refresh();
+  } catch (err) {
+    followup = {...(followup || {}), notice: '继续下一阶段失败：' + err.message};
+    if (typeof showTask === 'function') showTask();
+  }
+}
+
+// ----- Timeline Rendering for Team Events & Role Replies ----------------------------------------------------
+
+function renderChangedFilesBar(files, sessionId) {
+  if (!Array.isArray(files) || !files.length) return null;
+  const bar = document.createElement('div');
+  bar.className = 'team-files-bar';
+  bar.append(document.createTextNode('工作区变更：'));
+  for (const rawFile of files.slice(0, 12)) {
+    const cleanPath = String(rawFile).replace(/\s*\(已删除\/还原\)$/, '');
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'team-file-chip';
+    chip.textContent = rawFile;
+    chip.addEventListener('click', () => {
+      const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+      if (typeof openFilePreview === 'function' && task?.cwd && !String(rawFile).includes('已删除')) {
+        openFilePreview(sessionId, cleanPath, task.cwd);
+      }
+    });
+    bar.append(chip);
+  }
+  return bar;
+}
+
+function renderTeamEventCard(item, sessionId) {
+  const tm = item.team_meta || {};
+  if (tm.kind === 'checkpoint') {
+    const card = document.createElement('section');
+    card.className = 'team-checkpoint-card';
+    const textWrap = document.createElement('div');
+    textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
+    const act = document.createElement('div');
+    act.className = 'team-checkpoint-actions';
+    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+    if (task?.team?.status === 'paused_checkpoint') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'send';
+      btn.textContent = `确认并交由 @${tm.next_role_mention || '下一角色'} 继续`;
+      btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+      act.append(btn);
+    }
+    card.append(textWrap, act);
+    return card;
+  }
+
+  // Handoff card
+  const card = document.createElement('section');
+  card.className = 'team-handoff-card' + (tm.verdict === 'REVISE' ? ' is-revise' : '');
+  const head = document.createElement('div');
+  head.className = 'team-handoff-head';
+  if (tm.from_host) head.append(hostIcon(tm.from_host));
+  const fromSpan = document.createElement('span');
+  fromSpan.textContent = `${tm.from_role || tm.from_mention || '上游'} (@${tm.from_mention || ''})`;
+  const arrow = document.createElement('span');
+  arrow.className = 'team-handoff-arrow';
+  arrow.textContent = tm.verdict === 'REVISE' ? '↺ 打回返修 →' : '──▶ 交接给';
+  head.append(fromSpan, arrow);
+  if (tm.to_host) head.append(hostIcon(tm.to_host));
+  const toSpan = document.createElement('span');
+  toSpan.textContent = `${tm.to_role || tm.to_mention || '下游'} (@${tm.to_mention || ''})`;
+  head.append(toSpan);
+  if (tm.verdict) {
+    const v = document.createElement('span');
+    v.className = 'msg-verdict-badge ' + (tm.verdict === 'REVISE' ? 'is-revise' : 'is-pass');
+    v.textContent = tm.verdict === 'REVISE' ? '需返修' : '评审通过';
+    head.append(v);
+  }
+  const desc = document.createElement('div');
+  desc.className = 'team-handoff-desc';
+  desc.textContent = item.text || '';
+  card.append(head, desc);
+  const fbar = renderChangedFilesBar(tm.changed_files, sessionId);
+  if (fbar) card.append(fbar);
+  return card;
+}
+
+function decorateTeamAssistantHead(head, label, item, process) {
+  const tm = item.team_meta;
+  if (!tm) return false;
+  label.className = 'host-label';
+  const pill = document.createElement('span');
+  pill.className = 'msg-team-role-pill';
+  if (tm.color) pill.dataset.tone = tm.color;
+  pill.append(
+    hostIcon(tm.host || 'codex'),
+    document.createTextNode(`${tm.role_name || tm.mention || '协作者'} @${tm.mention || tm.role_id || ''}` + (process ? ' · 过程记录' : '')),
+  );
+  label.replaceChildren(pill);
+
+  const hostModelText = [
+    providerName(tm.host || 'codex'),
+    tm.harness === 'app' ? '桌面原生' : tm.harness === 'cli' ? 'CLI' : '',
+    tm.model || '',
+  ].filter(Boolean).join(' · ');
+  if (hostModelText) {
+    const mtag = document.createElement('span');
+    mtag.className = 'msg-team-model-tag';
+    mtag.textContent = hostModelText;
+    head.append(mtag);
+  }
+  if (tm.verdict && !process) {
+    const v = document.createElement('span');
+    v.className = 'msg-verdict-badge ' + (tm.verdict === 'REVISE' ? 'is-revise' : 'is-pass');
+    v.textContent = tm.verdict === 'REVISE' ? '打回返修' : '通过';
+    head.append(v);
+  }
+  return true;
+}
+
+// ----- Composer @Role Quick Mention Bar ---------------------------------------------------------------------
+
+function renderTeamMentionBar(task) {
+  let bar = $('team-mention-menu');
+  const card = $('composer-card');
+  if (!card) return;
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'team-mention-menu';
+    bar.className = 'team-mention-menu';
+    bar.hidden = true;
+    card.insertBefore(bar, $('form'));
+  }
+  if (!task?.team?.enabled || !Array.isArray(task.team.roles) || !task.team.roles.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const hint = document.createElement('span');
+  hint.className = 'team-mention-hint';
+  hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（点击可单独 @点名追问）：' : '协同成员（点击可直接 @点名）：';
+  bar.replaceChildren(hint);
+
+  for (const r of task.team.roles) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'team-mention-item';
+    chip.title = `${r.name} · ${providerName(r.host)}${r.model ? ' / ' + r.model : ''}\n${r.prompt || ''}`;
+    chip.append(hostIcon(r.host), document.createTextNode(`@${r.mention} ${r.name}`));
+    chip.addEventListener('click', () => {
+      const input = $('prompt');
+      if (!input || input.disabled) return;
+      const prefix = `@${r.mention} `;
+      const cur = input.value;
+      input.value = cur.replace(/^\s*@[a-zA-Z0-9_\u4e00-\u9fff-]*\s*/, '') ? prefix + cur.replace(/^\s*@[a-zA-Z0-9_\u4e00-\u9fff-]*\s*/, '') : prefix;
+      if (typeof schedulePromptResize === 'function') schedulePromptResize();
+      input.focus();
+    });
+    bar.append(chip);
+  }
+}
+
+function teamStateSummaryText(task) {
+  const tm = task?.team;
+  if (!tm?.enabled) return '';
+  if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
+    return `阶段「${tm.checkpoint.completed_role_name}」已完成，可点击上方「确认并继续」交由 @${tm.checkpoint.next_role_mention}，或在下方补充说明。`;
+  }
+  if (task.status === 'running' || tm.status === 'running') {
+    const stepPart = tm.stage_index && tm.total_stages ? `（第 ${tm.stage_index}/${tm.total_stages} 步）` : '';
+    return `正在执行协同任务${stepPart}：当前由「${tm.active_role_name || '成员'}」（${providerName(tm.active_role_host || 'codex')}）处理中…`;
+  }
+  if (tm.last_error) {
+    return `上次协同执行异常：${tm.last_error}`;
+  }
+  return `多 Agent 协同已开启（${tm.name} · ${tm.mode === 'pipeline' ? '顺序流水线' : '智能主控'}）：直接发送走编队流程，或点击角色胶囊单独 @点名。`;
+}
 // One row of the task list: status, icon and times.
 
 function initialCustomTitleDraft(task){
@@ -9693,8 +11922,12 @@ function compactRowUsage(task){
 function taskStatusLabel(task,detail=false){
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
+  if(task?.team?.status==='paused_checkpoint')return '待确认阶段';
   if(task?.status_pending)return uiText('status.pendingCheck','状态待核对');
-  if(task?.status==='running')return detail&&task.needs_input?uiText('status.waitingInput','等待你处理'):uiText('status.running','正在执行');
+  if(task?.status==='running'){
+    if(task?.team?.enabled&&task.team.active_role_name)return '正在执行 · '+task.team.active_role_name;
+    return detail&&task.needs_input?uiText('status.waitingInput','等待你处理'):uiText('status.running','正在执行')
+  }
   if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
 }
@@ -9753,7 +11986,14 @@ function taskRow(task){
   const proj=document.createElement('span');
   proj.className='proj-tag';
   proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
-  hostProj.append(hostIcon(task.provider),proj);
+  hostProj.append(hostIcon(task.team?.enabled?'team':task.provider),proj);
+  if(task.team?.enabled){
+    const ttag=document.createElement('span');
+    ttag.className='team-row-tag';
+    ttag.textContent='协同 '+(task.team.roles?.length||0);
+    ttag.title=task.team.name||'多 Agent 协同会话';
+    hostProj.append(ttag)
+  }
   const sep=document.createElement('span');
   sep.className='task-sep';
   sep.textContent='·';
@@ -10695,6 +12935,7 @@ function emptyListNode(){
 }
 
 function renderList(restoring=false,force=false){
+  if(typeof Tatai!=='undefined'&&Tatai.tabBadge)Tatai.tabBadge.syncFromTasks(tasks);
   if(rowTitleEditSessionId&&!tasks.some(t=>t.session_id===rowTitleEditSessionId)){
     rowTitleEditRequestId++;
     rowTitleEditSessionId=null;
@@ -10703,7 +12944,7 @@ function renderList(restoring=false,force=false){
     rowTitleEditError=''
   }
   if(!force&&isRowTitleEditMounted())return;
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   if(!force&&signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
@@ -10890,6 +13131,14 @@ function showTask(){
   }
   const searchBtn=$('chat-search-toggle');
   if(searchBtn)searchBtn.hidden=!task;
+  const teamBtn=$('team-mode-btn');
+  if(teamBtn){
+    const isTeam=!!task?.team?.enabled;
+    teamBtn.hidden=!task||task.provider==='trae';
+    teamBtn.setAttribute('aria-pressed',String(isTeam));
+    teamBtn.textContent=isTeam?('协同编队 ('+(task.team.roles?.length||0)+')'):'开启多 Agent';
+    teamBtn.title=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':'将当前单模型会话无感升级为跨宿主多 Agent 协同会话'
+  }
   if($('final-only-btn'))$('final-only-btn').hidden=false;
   if($('detail-more-wrap'))$('detail-more-wrap').hidden=false;
   if($('detail-archive-btn')){
@@ -11066,19 +13315,20 @@ async function cancelQueued(){
 
 function renderComposer(task){
   if(draft&&!selected){renderDraftComposer();return}
-  const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity';
+  const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
+  if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
   const appLink=claude?claudeAppLink(task):'';
-  $('open-app').hidden=trae||agy||(claude&&!appLink);
+  $('open-app').hidden=isTeam||trae||agy||(claude&&!appLink);
   $('open-app').textContent=claude?'在 Claude 中打开 ↗':'在 Codex 中打开 ↗';
   if(claude&&appLink)$('open-app').href=appLink;
   const resumeCmd=localBoard()?(task?.resume_command||''):'';
   const copyScreenBtn=$('copy-screen');
-  copyScreenBtn.hidden=!resumeCmd;
+  copyScreenBtn.hidden=isTeam||!resumeCmd;
   if(resumeCmd){
     copyScreenBtn.dataset.cmd=resumeCmd;
     copyScreenBtn.title='复制本机终端续写命令：'+resumeCmd
   }
-  $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
+  $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const cliRunning=['starting','running','needs_approval'].includes(followup?.status);
   const running=task?.status==='running'||cliRunning;
@@ -11107,8 +13357,19 @@ function renderComposer(task){
   $('approval-error').textContent=attempt?.error||'';
   $('approve').title='';
   renderSettings(task);
-  renderAntigravityTransportControl(agy);
-  if(trae){
+  renderAntigravityTransportControl(agy&&!isTeam);
+  if(isTeam){
+    $('settings-panel').hidden=true;
+    $('settings-toggle').hidden=true;
+    $('relay-state').textContent='协同编队 · '+((task.team.hosts||[]).map(h=>providerName(h)).join(' + ')||'就绪');
+    $('relay-state').title='多 Agent 跨宿主协同就绪：点击右上角「协同编队」可随时增删角色或切换模型';
+    $('relay-state').className='relay-state connected';
+    $('channel-dot')?.classList?.toggle?.('disconnected',false);
+    state.className='followup-state';
+    state.classList.toggle('error',!!task.team.last_error||isFollowupError);
+    state.textContent=stopNotice||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
+    renderClaudeComposer(task,action);
+  }else if(trae){
     const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
@@ -11196,7 +13457,7 @@ function renderComposer(task){
 async function interruptCurrent(){
   const id=selected,current=tasks.find(x=>x.session_id===id),turnId=current?.turn_id;
   if(!id||interruptBusy||busy)return;
-  if(!turnId&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){interruptNotice='请刷新看板，获取当前运行轮次后再停止。';showTask();return}
+  if(!turnId&&!current?.team?.enabled&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){interruptNotice='请刷新看板，获取当前运行轮次后再停止。';showTask();return}
   interruptBusy=true;
   interruptNotice='';
   showTask();
@@ -11475,16 +13736,22 @@ function processEntry(item,entryKey=''){
 }
 
 function messageNode(item,msgKey=''){
+  const sid=typeof selected!=='undefined'&&selected?selected:'';
+  if((item.team_meta?.kind==='handoff'||item.team_meta?.kind==='checkpoint')&&typeof renderTeamEventCard==='function'){
+    return renderTeamEventCard(item,sid)
+  }
   const process=item.role==='assistant'&&item.phase!=='final_answer';
   const section=document.createElement('section');
   section.className='message '+item.role+(process?' process':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
   const head=document.createElement('div');
   head.className='message-head';
   const label=document.createElement('strong');
-  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');else assistantLabel(label,selectedProvider(),process);
-  head.append(label);
+  const hasTeamHead=item.role==='assistant'&&item.team_meta&&typeof decorateTeamAssistantHead==='function'&&decorateTeamAssistantHead(head,label,item,process);
+  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
+  else if(!hasTeamHead)assistantLabel(label,selectedProvider(),process);
+  if(hasTeamHead)head.prepend(label);else head.append(label);
   const replySource=item.role==='assistant'?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null;
-  if(item.role==='assistant'){
+  if(item.role==='assistant'&&!hasTeamHead){
     const badge=document.createElement('span');
     badge.className='message-context reply-badge '+(replySource==='cli'?'cli-badge':'app-badge');
     badge.textContent=replySource==='cli'?uiText('conversation.replyCli','CLI'):uiText('conversation.replyApp','App');
@@ -11509,7 +13776,6 @@ function messageNode(item,msgKey=''){
   if(!process)head.append(quoteButton(item),copyButton(item));
   const body=document.createElement('div');
   body.className='bubble markdown';
-  const sid=typeof selected!=='undefined'&&selected?selected:'';
   const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
   if(process){
     const details=document.createElement('details');
@@ -11565,6 +13831,10 @@ function messageNode(item,msgKey=''){
     const content=document.createElement('div');
     renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
+    if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
+      const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);
+      if(fbar)body.append(fbar)
+    }
   }
   if(item.images?.length){
     const attachments=document.createElement('div');
@@ -12098,9 +14368,10 @@ function renderConversation(){
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,item] of serverMessages.entries()){
-    const process=item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,last=groups.at(-1);
-    if(process&&last?.process&&last.replySource===replySource)last.items.push(item);
-    else groups.push({key:'server-'+index,start:index,process,replySource,items:[item]});
+    const tmKind=item.team_meta?.kind,isTeamCard=tmKind==='handoff'||tmKind==='checkpoint';
+    const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
+    if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey)last.items.push(item);
+    else groups.push({key:'server-'+index,start:index,process,replySource,teamRoleKey,items:[item]});
   }
   const lastServerGroup=groups.at(-1);
   const sessionRunning=currentTask?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
@@ -12174,6 +14445,7 @@ async function markRead(id){
   }
   const current=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   if(ok){
+    if(typeof broadcastSessionRead==='function')broadcastSessionRead(id,stamp);
     if(current&&current.unread&&(!stamp||current.content_stamp===stamp)){
       current.unread=false;
       if(typeof renderList==='function')renderList()
@@ -12312,6 +14584,35 @@ async function refreshQuestions(){
 }
 // Pushed change events and the fallback poll.
 
+let lastHiddenKickAt=0,readSyncChannel=null;
+
+function ensureReadSyncChannel(){
+  if(readSyncChannel||typeof BroadcastChannel!=='function')return readSyncChannel;
+  try{
+    const ch=new BroadcastChannel('tatai.read-sync');
+    if(typeof ch.unref==='function')ch.unref();
+    ch.onmessage=e=>{
+      const msg=e?.data;
+      if(!msg||msg.type!=='session-read'||typeof msg.sessionId!=='string')return;
+      const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===msg.sessionId):null;
+      if(task&&task.unread&&(!msg.stamp||!task.content_stamp||task.content_stamp===msg.stamp)){
+        task.unread=false;
+        if(typeof renderList==='function')renderList()
+      }
+      kick()
+    };
+    readSyncChannel=ch
+  }catch(e){readSyncChannel=null}
+  return readSyncChannel
+}
+
+function broadcastSessionRead(sessionId,stamp){
+  if(!sessionId)return;
+  try{
+    ensureReadSyncChannel()?.postMessage({type:'session-read',sessionId,stamp:stamp||null})
+  }catch(e){}
+}
+
 // Changes are pushed while the stream is up (then a slow safety poll); without it, poll quickly as before.
 function schedulePoll(){
   clearTimeout(pollTimer);
@@ -12322,10 +14623,19 @@ function kick(){
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
+  if(typeof document!=='undefined'&&document.visibilityState==='hidden'){
+    const now=Date.now();
+    if(now-lastHiddenKickAt>=250){
+      lastHiddenKickAt=now;
+      refresh();
+      return
+    }
+  }
   kickTimer=setTimeout(()=>{refresh()},120)
 }
 
 function connectEvents(){
+  ensureReadSyncChannel();
   if(!Tatai.net.canStream())return;
   try{
     eventSource?.close();
@@ -13172,6 +15482,7 @@ $('detail-archive-btn')?.addEventListener('click',async event=>{
 });
 
 $('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('team-mode-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionTeamModal==='function')openSessionTeamModal(selected)});
 $('detail-title')?.addEventListener('dblclick',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
 $('detail-rename-btn')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
 $('detail-title-save')?.addEventListener('click',()=>{if(typeof submitTitleEdit==='function')submitTitleEdit()});
@@ -13208,7 +15519,7 @@ function renderHostChoice(){
     button.setAttribute('aria-pressed',String(button.dataset.host===newTaskHost));
     if(!button.querySelector('.host-icon'))button.prepend(hostIcon(button.dataset.host))
   }
-  $('new-task-note').textContent=newTaskHost==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续；结构化提问与审批均会在看板展示。':newTaskHost==='antigravity'?(antigravityUsesCli()?'Antigravity 会话通过本机 agy CLI 直接启动并流式同步到看板，结构化提问也会在看板展示。':'Antigravity 会话通过官方 Sidecar (agentapi) 直接在桌面端创建原会话，沿用桌面端账号与订阅额度（可在设置中切换本机 Turbo CLI）。'):'Codex 会话通过本机 App Server 直接启动并同步到看板，可在对话草稿中自选初始模型与思考深度。'
+  $('new-task-note').textContent=newTaskHost==='team'?'多 Agent 跨宿主协同模式：可自由组合 Antigravity（Carbon/Neon）、ChatGPT（GPT + Computer Use）与 Claude 角色，共享同一份工作区与上下文账本。':newTaskHost==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续；结构化提问与审批均会在看板展示。':newTaskHost==='antigravity'?(antigravityUsesCli()?'Antigravity 会话通过本机 agy CLI 直接启动并流式同步到看板，结构化提问也会在看板展示。':'Antigravity 会话通过官方 Sidecar (agentapi) 直接在桌面端创建原会话，沿用桌面端账号与订阅额度（可在设置中切换本机 Turbo CLI）。'):'Codex 会话通过本机 App Server 直接启动并同步到看板，可在对话草稿中自选初始模型与思考深度。'
 }
 
 async function loadNewTaskProjects(){
@@ -13347,7 +15658,8 @@ function newDraftId(){
 function startDraft(preset){
   saveListScroll();
   select(null);
-  draft={host:['claude','antigravity'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',trusted:null,trust:!!preset.target?.trustFolder,model:'',effort:''};
+  draft={host:['claude','antigravity','team'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',trusted:null,trust:!!preset.target?.trustFolder,model:'',effort:'',team:null};
+  if(draft.host==='team'&&typeof loadTeamCatalog==='function'){loadTeamCatalog();ensureDraftTeamConfig(draft)}
   document.body.classList.add('drafting');
   $('shell').classList.add('mobile-detail');
   $('prompt').value=promptDrafts.load('new:'+draft.root);
@@ -13381,7 +15693,7 @@ function renderDraftIntro(){
   hosts.className='host-choice draft-hosts';
   hosts.setAttribute('role','group');
   hosts.setAttribute('aria-label','在哪个应用里新建');
-  for(const [host,label] of [['codex','ChatGPT'],['claude','Claude'],['antigravity','Antigravity']]){
+  for(const [host,label] of [['codex','ChatGPT'],['claude','Claude'],['antigravity','Antigravity'],['team','多 Agent 协同']]){
     const b=document.createElement('button');
     b.type='button';
     b.dataset.host=host;
@@ -13392,6 +15704,7 @@ function renderDraftIntro(){
       draft.host=host;
       draft.model='';
       draft.effort='';
+      if(host==='team'&&typeof ensureDraftTeamConfig==='function'){loadTeamCatalog();ensureDraftTeamConfig(draft)}
       for(const id of ['model-select','effort-select'])delete $(id).dataset.draft;
       if(draft.target?.projectId)draft.target=null;
       renderDraftIntro();
@@ -13401,6 +15714,27 @@ function renderDraftIntro(){
   }
   const options=document.createElement('div');
   options.className='draft-options';
+  if(draft.host==='team'&&typeof buildCompactTeamEditor==='function'){
+    const tcfg=ensureDraftTeamConfig(draft);
+    options.append(buildCompactTeamEditor(tcfg,()=>{renderDraftIntro();renderDraftComposer()}));
+    if(teamUsesClaude(tcfg)){
+      const d=draft;
+      if(d.trusted===false&&!d.target?.trustFolder){
+        const trust=document.createElement('label');
+        trust.className='draft-trust';
+        const cb=document.createElement('input');
+        cb.type='checkbox';
+        cb.checked=d.trust;
+        cb.addEventListener('change',()=>{
+          d.trust=cb.checked;
+          if(cb.checked&&d.error){d.error='';renderDraftComposer()}
+        });
+        trust.append(cb,document.createTextNode('当前编队含 Claude 角色：我信任这个文件夹以便 Claude 读取与执行'));
+        options.append(trust)
+      }
+      if(d.trusted===null)checkDraftTrust(d)
+    }
+  }
   if(draft.host==='claude'){
     const d=draft;
     if(d.trusted===false&&!d.target?.trustFolder){
@@ -13420,7 +15754,7 @@ function renderDraftIntro(){
   }
   const note=document.createElement('p');
   note.className='draft-note';
-  note.textContent=draft.host==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续。在下方输入第一条消息，可以添加或直接粘贴图片。':draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行（可在右上角选择初始模型）。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
+  note.textContent=draft.host==='team'?'选定上方协同编队并在下方输入任务目标，各专职角色将通过中央上下文账本与同一本地工作区自动接力完成（左侧列表仅占一条）。':draft.host==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续。在下方输入第一条消息，可以添加或直接粘贴图片。':draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行（可在右上角选择初始模型）。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
   box.append(title,path,hosts,options,note);
   const permHint=typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.getDraftPermissionHint==='function'?Tatai.approvals.getDraftPermissionHint(draft,{antigravityUsesCli:antigravityUsesCli()}):'';
   if(permHint){
@@ -13469,10 +15803,11 @@ async function sendDraft(){
       if(!uploaded.ok)throw Error(result.error||'图片上传失败');
       imageIds.push(result.image_id)
     }
-    if(d.host==='claude'&&d.trusted===false&&!d.trust&&!d.target?.trustFolder)throw Error('Claude 还没信任过这个文件夹，请先勾选上方的"我信任这个文件夹"');
+    if((d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&d.trusted===false&&!d.trust&&!d.target?.trustFolder)throw Error('Claude 还没信任过这个文件夹，请先勾选上方的"我信任这个文件夹"');
     const target={...(d.target||await draftTarget(d))};
-    if(d.host==='claude'&&target.folderPath&&d.trust)target.trustFolder=true;
+    if((d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&target.folderPath&&d.trust)target.trustFolder=true;
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
+    if(d.host==='team'&&d.team)body.team=d.team;
     if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){
       if(d.model)body.model=d.model;
       if(d.effort)body.effort=d.effort
@@ -13505,10 +15840,12 @@ function renderDraft(){
   if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
-  $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
+  $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='team'?'多 Agent 协同':draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
   $('detail-usage').textContent='';
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
+  if($('team-mode-btn'))$('team-mode-btn').hidden=true;
+  if($('team-mention-menu'))$('team-mention-menu').hidden=true;
   if($('final-only-btn'))$('final-only-btn').hidden=true;
   if($('detail-more-wrap'))$('detail-more-wrap').hidden=true;
   renderDraftComposer()
@@ -13579,7 +15916,8 @@ function renderDraftComposer(){
   const state=$('followup-state');
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
-  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
+  if(draft.host==='team'&&typeof Tatai!=='undefined'&&Tatai.approvals?.hidePermissionControl)Tatai.approvals.hidePermissionControl();
+  else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()
 }
 // Overlays above the conversation: the settings panel and the image lightbox.
@@ -14723,6 +17061,7 @@ refresh();
 schedulePoll();
 connectEvents();
 loadModels();
+if(typeof loadTeamCatalog==='function')loadTeamCatalog();
 loadUsageLimits();
 loadClaudeUsage();
 loadAntigravityUsage();

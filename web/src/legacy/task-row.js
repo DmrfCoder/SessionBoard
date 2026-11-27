@@ -70,8 +70,12 @@ function compactRowUsage(task){
 function taskStatusLabel(task,detail=false){
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
+  if(task?.team?.status==='paused_checkpoint')return '待确认阶段';
   if(task?.status_pending)return uiText('status.pendingCheck','状态待核对');
-  if(task?.status==='running')return detail&&task.needs_input?uiText('status.waitingInput','等待你处理'):uiText('status.running','正在执行');
+  if(task?.status==='running'){
+    if(task?.team?.enabled&&task.team.active_role_name)return '正在执行 · '+task.team.active_role_name;
+    return detail&&task.needs_input?uiText('status.waitingInput','等待你处理'):uiText('status.running','正在执行')
+  }
   if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
 }
@@ -130,7 +134,14 @@ function taskRow(task){
   const proj=document.createElement('span');
   proj.className='proj-tag';
   proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
-  hostProj.append(hostIcon(task.provider),proj);
+  hostProj.append(hostIcon(task.team?.enabled?'team':task.provider),proj);
+  if(task.team?.enabled){
+    const ttag=document.createElement('span');
+    ttag.className='team-row-tag';
+    ttag.textContent='协同 '+(task.team.roles?.length||0);
+    ttag.title=task.team.name||'多 Agent 协同会话';
+    hostProj.append(ttag)
+  }
   const sep=document.createElement('span');
   sep.className='task-sep';
   sep.textContent='·';

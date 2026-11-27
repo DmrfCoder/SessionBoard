@@ -125,6 +125,11 @@ def main():
     parent = os.getppid()
     explicit = arg_event(sys.argv[1:])
     event_name = explicit
+    if os.environ.get('TOWER_IGNORE_SESSION') == '1' or os.environ.get('SESSION_BOARD_IGNORE') == '1':
+        if os.getppid() == parent:
+            sys.stdout.write(json.dumps(default_output(event_name), ensure_ascii=False))
+            sys.stdout.flush()
+        return 0
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     output = None
     payload = None
@@ -146,6 +151,14 @@ def main():
         root_session = os.environ.get('SESSION_BOARD_ROOT_SESSION')
         if root_session and 'rootSessionId' not in payload:
             payload['rootSessionId'] = root_session
+        ls_addr = os.environ.get('ANTIGRAVITY_LS_ADDRESS') or ''
+        if ':' in ls_addr and 'lsHttpPort' not in payload:
+            try:
+                ls_port = int(ls_addr.rsplit(':', 1)[1].strip())
+                if 1 <= ls_port <= 65535:
+                    payload['lsHttpPort'] = ls_port
+            except ValueError:
+                pass
         from service_control import ensure_server
         if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
             token = (DATA_DIR / 'token').read_text().strip()

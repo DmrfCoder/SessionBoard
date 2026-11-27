@@ -152,6 +152,8 @@
 .cn-sas-meta{display:flex;flex-direction:column;gap:3px}
 .cn-sas-device{font-size:14.5px;color:#1a2b3c}
 .cn-sas-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:800;letter-spacing:.18em;color:#9a3412;background:#fff;border:1px dashed #e6b566;border-radius:9px;padding:10px 14px;text-align:center;user-select:all}
+.cn-bind-code-box{padding:14px 16px;border-radius:11px;border:1px solid #bfd9f4;background:#f4f9ff;display:flex;flex-direction:column;gap:10px}
+.cn-bind-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:800;letter-spacing:.2em;color:#1d4ed8;background:#fff;border:1px dashed #93c5fd;border-radius:9px;padding:10px 14px;text-align:center;user-select:all}
 
 /* Health Panel */
 .cn-health-row.cn-health-error{border-left:4px solid #dc2626}

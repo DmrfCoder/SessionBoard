@@ -28,6 +28,51 @@ NUMBER_FIELDS = {'created_at', 'updated_at', 'last_activity_at', 'last_turn_toke
 BOOL_FIELDS = {'created_by_board', 'app_unread', 'status_pending', 'needs_input', 'idle_receive_capable'}
 PLACEHOLDER_MODELS = frozenset({'synthetic', 'unknown', 'none', 'null', 'n/a', 'undefined'})
 
+_IGNORED_BG_TITLE_RE = re.compile(
+    r'^[<\[\s/]*(?:'
+    r'(?:larkai|session[-_]board|tower)-(?:[a-z0-9_-]*-)?(?:extractor|probe|summarizer|summary|archiver)(?:-[a-z0-9_-]+)*'
+    r'|TowerDirectVerify'
+    r')[>\]\s/]*$',
+    re.IGNORECASE,
+)
+_IGNORED_BG_PROMPT_RE = re.compile(
+    r'(?:'
+    r'^\s*(?:你是|You\s+are\s+(?:an?\s+)?)(?:问题档案|issue[- ]archive|problem[- ]archive)(?:的)?(?:整理器|提取器|总结器|归档器|extractor|summarizer)(?:[。，,:\s]|$)'
+    r'|<\s*/?\s*(?:larkai|session[-_]board|tower)-(?:[a-z0-9_-]*-)?(?:extractor|probe|summarizer|summary|archiver)(?:-[a-z0-9_-]+)*\s*>'
+    r'|<session-tag>\s*(?:larkai|session[-_]board|tower)-[^<]*(?:extractor|probe|summarizer|archiver)'
+    r')',
+    re.IGNORECASE,
+)
+
+
+def is_ignored_background_session(row=None, *, title=None, extra_titles=(), prompt=None, created_by_board=False):
+    """True for headless background archive-extractor / probe / summarizer jobs that should not pollute the board."""
+    if created_by_board:
+        return False
+    if isinstance(row, dict):
+        if row.get('created_by_board') or row.get('launch_id'):
+            return False
+    candidates_title = []
+    candidates_prompt = []
+    title_sources = [title, *(extra_titles or ()), (row or {}).get('title') if isinstance(row, dict) else None]
+    for raw in title_sources:
+        if isinstance(raw, str) and raw.strip():
+            first = raw.strip().splitlines()[0].strip()
+            candidates_title.append(first)
+            candidates_prompt.append(raw.strip())
+    for raw in (prompt, (row or {}).get('last_user_input') if isinstance(row, dict) else None):
+        if isinstance(raw, str) and raw.strip():
+            first = raw.strip().splitlines()[0].strip()
+            candidates_title.append(first)
+            candidates_prompt.append(raw.strip())
+    for t in candidates_title:
+        if _IGNORED_BG_TITLE_RE.fullmatch(t):
+            return True
+    for p in candidates_prompt:
+        if _IGNORED_BG_PROMPT_RE.search(p):
+            return True
+    return False
+
 
 def clean_model_name(value):
     """Return a real model identifier, or None for empty / synthetic placeholders."""

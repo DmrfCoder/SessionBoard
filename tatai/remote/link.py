@@ -132,6 +132,7 @@ class RelayEndpoint:
         self.secure = secure
         self.base_path = trimmed_path
         self.agent_url = '%s://%s%s/v1/agent' % (ws_scheme, authority, trimmed_path)
+        self.feishu_agent_url = '%s://%s%s/v1/feishu-agent' % (ws_scheme, authority, trimmed_path)
         self.pair_origin = '%s://%s%s' % ('https' if secure else 'http', authority, trimmed_path)
 
     def access_url(self, slug):

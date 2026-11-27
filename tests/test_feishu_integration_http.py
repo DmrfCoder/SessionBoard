@@ -506,17 +506,18 @@ class FeishuHttpManagementTests(_FeishuBoardFixture):
         self.assertEqual(self.secret_store.get(APP_ID), APP_SECRET)
         self.assertNotIn(APP_SECRET.encode('utf-8'), raw)
 
-        # Remote principal is refused with 403 on all /api/feishu/* endpoints.
-        for method, path, body in (
-            ('GET', '/api/feishu/settings', None),
-            ('PUT', '/api/feishu/settings', {'enabled': False}),
-            ('GET', '/api/feishu/status', None),
-            ('POST', '/api/feishu/test-token', {}),
-            ('POST', '/api/feishu/test-card', {}),
-            ('POST', '/api/feishu/reconnect', {}),
-        ):
-            st, _, _ = self.api(method, path, body, remote=True)
-            self.assertEqual(st, 403, '%s %s should return 403 for remote' % (method, path))
+        # Authenticated remote principal CAN access /api/feishu/* over E2EE without ever exposing app_secret.
+        st_r, got_r, raw_r = self.api('GET', '/api/feishu/settings', None, remote=True)
+        self.assertEqual(st_r, 200)
+        self.assertNotIn('app_secret', got_r)
+        self.assertNotIn(APP_SECRET.encode('utf-8'), raw_r)
+        st_rs, _, raw_rs = self.api('GET', '/api/feishu/status', None, remote=True)
+        self.assertEqual(st_rs, 200)
+        self.assertNotIn(APP_SECRET.encode('utf-8'), raw_rs)
+
+        # Unauthenticated request without cookie or remote token is rejected with 401.
+        st_unauth, _, _ = self.raw_call('GET', '/api/feishu/settings')
+        self.assertEqual(st_unauth, 401)
 
         # Write without Origin fails with 403.
         st, _, _ = self.api('PUT', '/api/feishu/settings', {'enabled': False}, origin=False)

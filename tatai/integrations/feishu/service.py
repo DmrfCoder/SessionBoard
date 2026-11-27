@@ -31,6 +31,7 @@ import antigravity_followups as antigravity_queue
 from app_server_bridge import BridgeError
 import claude_followups as claude_queue
 import cli_continuations
+import observed_sessions
 
 from tatai import paths, storage
 from tatai.core.approvals import store as approval_store
@@ -47,8 +48,10 @@ from .channel import FeishuChannel, action_from_event, callback_response
 from .config import DOMAINS
 from .errors import FeishuConfigError, FeishuError, FeishuUnavailable, scrub
 from .longconn import LongConnectionClient, websockets_available
+from .relay_channel import RelayFeishuChannel
 from .settings import (
     CATEGORIES,
+    MODES,
     PERSISTED_KEYS,
     UPDATE_KEYS,
     FeishuStorageError,
@@ -59,6 +62,7 @@ from .settings import (
     default_secret_store,
     is_operator_allowed,
     load_feishu_settings,
+    normalize_recipient,
     public_feishu_settings,
     save_feishu_settings,
     should_notify,
@@ -127,7 +131,12 @@ def session_url(board, session_id):
                         authority = host_fmt
                     else:
                         authority = '%s:%d' % (host_fmt, port)
-                    return '%s://%s/?task=%s' % (web_scheme, authority, sid_q)
+                    raw_path = (parts.path or '').rstrip('/')
+                    if raw_path.endswith('/v1/agent'):
+                        raw_path = raw_path[:-len('/v1/agent')]
+                    slug = str(relay.get('custom_slug') or '').strip().strip('/')
+                    subpath = ('%s/%s' % (raw_path, slug)) if slug else raw_path
+                    return '%s://%s%s/?task=%s' % (web_scheme, authority, subpath, sid_q)
     port = getattr(board, 'server_port', None) or paths.PORT
     return 'http://%s:%s/?task=%s' % (paths.HOST, port, sid_q)
 
@@ -385,6 +394,57 @@ class FeishuService:
                 kwargs[opt_key] = opts[opt_key]
         return LongConnectionClient(config, **kwargs)
 
+    def _has_custom_shared_channel(self):
+        return callable(self._runtime_options.get('shared_channel_factory'))
+
+    def _shared_relay_params(self):
+        from tatai.remote import settings as remote_settings
+        opts = self._runtime_options
+        allow_loopback = bool(opts.get('shared_allow_insecure_loopback'))
+        override_url = str(opts.get('shared_relay_url') or '').strip()
+        try:
+            rcfg = remote_settings.load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=allow_loopback)
+        except Exception:
+            rcfg = remote_settings.default_remote_settings()
+        relay_url = override_url or str(rcfg.get('relay_url') or '').strip() or remote_settings.DEFAULT_RELAY_URL
+        agent_name = str(rcfg.get('agent_name') or '').strip() or remote_settings.default_agent_name()
+        return relay_url, agent_name, allow_loopback
+
+    def _make_shared_channel(self, *, relay_url, identity, agent_name):
+        opts = self._runtime_options
+        factory = opts.get('shared_channel_factory')
+        if callable(factory):
+            return factory(
+                relay_url=relay_url,
+                identity=identity,
+                agent_name=agent_name,
+                on_card_action=self._on_raw_card_action,
+                on_binding_change=self._on_shared_binding_change,
+                on_state=self._on_longconn_state,
+            )
+        kwargs = {
+            'relay_url': relay_url,
+            'identity': identity,
+            'agent_name': agent_name,
+            'on_card_action': self._on_raw_card_action,
+            'on_binding_change': self._on_shared_binding_change,
+            'on_state': self._on_longconn_state,
+            'allow_insecure_loopback': bool(opts.get('shared_allow_insecure_loopback')),
+            'ssl_context': opts.get('shared_ssl_context'),
+        }
+        if opts.get('reconnect_base') is not None:
+            kwargs['reconnect_base'] = float(opts['reconnect_base'])
+        return RelayFeishuChannel(**kwargs)
+
+    def _ready_channel(self):
+        """Return self._channel only when ready to deliver outbound messages (bound in shared mode)."""
+        ch = self._channel
+        if ch is None:
+            return None
+        if isinstance(ch, RelayFeishuChannel) and not ch.bound:
+            return None
+        return ch
+
     # -- persistent direct_state (inside storage feishu_state table) --------------------------
 
     def _default_state(self):
@@ -418,7 +478,18 @@ class FeishuService:
         if isinstance(saved.get('active_sessions'), list):
             merged['active_sessions'] = [s for s in saved['active_sessions'] if isinstance(s, str)]
         if isinstance(saved.get('completion_cards'), dict):
-            merged['completion_cards'] = dict(saved['completion_cards'])
+            cleaned_cards = {}
+            pruned_sids = set()
+            for c_sid, c_info in saved['completion_cards'].items():
+                if isinstance(c_info, dict) and observed_sessions.is_ignored_background_session(
+                    title=c_info.get('title'),
+                ):
+                    pruned_sids.add(c_sid)
+                    continue
+                cleaned_cards[c_sid] = c_info
+            merged['completion_cards'] = cleaned_cards
+            if pruned_sids:
+                merged['active_sessions'] = [s for s in merged['active_sessions'] if s not in pruned_sids]
         if isinstance(saved.get('approvals'), dict):
             merged['approvals'] = dict(saved['approvals'])
         return merged
@@ -481,15 +552,18 @@ class FeishuService:
         return public_feishu_settings(settings, app_secret_set=self._secret_is_set(settings.get('app_id')))
 
     def direct_enabled(self):
-        """True when new direct Feishu channel is enabled and has an app_id (no keychain call)."""
+        """True when new Feishu channel (shared or custom) is enabled (no keychain call)."""
         with self._lock:
-            if self._running and self._settings.get('enabled') and self._settings.get('app_id'):
-                return True
+            if self._running and self._settings.get('enabled'):
+                mode = self._settings.get('mode') or ('custom' if self._settings.get('app_id') else 'shared')
+                if mode == 'shared' or self._settings.get('app_id'):
+                    return True
         try:
             cfg = load_feishu_settings(paths.DATA_DIR)
         except Exception:
             return False
-        return bool(cfg.get('enabled') and cfg.get('app_id'))
+        mode = cfg.get('mode') or ('custom' if cfg.get('app_id') else 'shared')
+        return bool(cfg.get('enabled') and (mode == 'shared' or cfg.get('app_id')))
 
     def update_settings(self, payload):
         """Validate, persist settings & write-only secret, and hot-reload/reconnect the service."""
@@ -623,10 +697,15 @@ class FeishuService:
         settings = self.load_settings()
         if not settings.get('enabled'):
             raise FeishuConfigError('enabled', '飞书通知未启用')
-        if not settings.get('app_id') or not self._secret_is_set(settings['app_id']):
-            raise FeishuConfigError('app_secret', '飞书凭据未配置完整')
-        if not self._has_custom_longconn() and not websockets_available():
-            raise FeishuUnavailable()
+        mode = settings.get('mode') or ('custom' if settings.get('app_id') else 'shared')
+        if mode == 'custom':
+            if not settings.get('app_id') or not self._secret_is_set(settings['app_id']):
+                raise FeishuConfigError('app_secret', '飞书凭据未配置完整')
+            if not self._has_custom_longconn() and not websockets_available():
+                raise FeishuUnavailable()
+        else:
+            if not self._has_custom_shared_channel() and not websockets_available():
+                raise FeishuUnavailable()
         self._apply_settings(settings, force_reconnect=True)
         self.board.bump_event_seq()
         return self.status()
@@ -656,6 +735,10 @@ class FeishuService:
             self.stop()
             return False
 
+        mode = settings.get('mode') or ('custom' if settings.get('app_id') else 'shared')
+        if mode == 'shared':
+            return self._apply_shared_settings(settings, force_reconnect=force_reconnect)
+
         app_id = settings.get('app_id') or ''
         secret = self._secret_store().get(app_id) if app_id else None
         if not app_id or not secret:
@@ -676,6 +759,7 @@ class FeishuService:
             return False
 
         conn_key = (
+            'custom',
             settings['domain'],
             settings['open_base'],
             settings['accounts_base'],
@@ -769,6 +853,134 @@ class FeishuService:
 
         return True
 
+    def _apply_shared_settings(self, settings, *, force_reconnect=False):
+        from tatai.remote.identity_store import IdentityStore
+        try:
+            relay_url, agent_name, _ = self._shared_relay_params()
+            identity = IdentityStore(paths.DATA_DIR).load_or_create()
+        except Exception as exc:
+            with self._lock:
+                self._settings = dict(settings)
+                self._last_error = scrub(exc, 240)
+            self.stop()
+            return False
+
+        conn_key = ('shared', relay_url, identity.public_raw)
+        old_longconn = None
+        need_new_conn = False
+        with self._lock:
+            merged_settings = dict(settings)
+            self._settings_error = ''
+            self._last_error = ''
+            self._unavailable_reason = ''
+            same_conn = (
+                not force_reconnect
+                and self._conn_key == conn_key
+                and isinstance(self._longconn, RelayFeishuChannel)
+                and self._longconn.state not in ('stopped', 'failed')
+            )
+            if same_conn:
+                self._longconn.agent_name = agent_name
+                if self._longconn.bound and self._longconn.open_id:
+                    merged_settings['recipient'] = {'type': 'open_id', 'id': self._longconn.open_id}
+                self._channel = self._longconn
+                self._api = None
+            else:
+                old_longconn = self._longconn
+                self._longconn = None
+                self._channel = None
+                self._api = None
+                self._conn_key = conn_key
+                need_new_conn = True
+            self._settings = merged_settings
+
+            if self._worker is None:
+                self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='feishu-sync')
+            if self._unsubscribe_approvals is None and getattr(self.board, 'approvals', None) is not None:
+                self._unsubscribe_approvals = self.board.approvals.subscribe(self._on_approval_event)
+            self._stop_event.clear()
+            self._running = True
+            should_seed = not self._seeded
+
+        if old_longconn is not None:
+            try:
+                old_longconn.stop()
+            except Exception:
+                pass
+
+        if need_new_conn:
+            if self._has_custom_shared_channel() or websockets_available():
+                try:
+                    new_ch = self._make_shared_channel(
+                        relay_url=relay_url,
+                        identity=identity,
+                        agent_name=agent_name,
+                    )
+                    new_ch.start()
+                    with self._lock:
+                        if self._running:
+                            self._longconn = new_ch
+                            self._channel = new_ch
+                        else:
+                            new_ch.stop()
+                except FeishuUnavailable as exc:
+                    with self._lock:
+                        self._unavailable_reason = scrub(exc, 240)
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = scrub(exc, 240)
+            else:
+                with self._lock:
+                    self._unavailable_reason = FeishuUnavailable().args[0]
+
+        if should_seed:
+            self.seed_existing()
+            self._submit_work(self._reconcile_persisted_approvals)
+
+        with self._lock:
+            if self._running and (self._scanner is None or not self._scanner.is_alive()):
+                self._scanner = threading.Thread(target=self._scan_loop, name='feishu-scanner', daemon=True)
+                self._scanner.start()
+
+        stop_legacy = getattr(self.board, 'stop_legacy_feishu', None)
+        if callable(stop_legacy):
+            try:
+                stop_legacy()
+            except Exception:
+                pass
+        return True
+
+    def _on_shared_binding_change(self, info):
+        if not isinstance(info, dict):
+            return
+        bound = bool(info.get('bound'))
+        open_id = str(info.get('open_id') or '').strip()
+        target_rec = {'type': 'open_id', 'id': open_id} if (bound and _OPEN_ID_RE.match(open_id)) else None
+
+        changed_in_mem = False
+        with self._lock:
+            mode = self._settings.get('mode') or ('custom' if self._settings.get('app_id') else 'shared')
+            if mode == 'shared' and self._settings.get('recipient') != target_rec:
+                self._settings['recipient'] = target_rec
+                changed_in_mem = True
+
+        if changed_in_mem:
+            try:
+                disk_cfg = load_feishu_settings(paths.DATA_DIR)
+                disk_mode = disk_cfg.get('mode') or ('custom' if disk_cfg.get('app_id') else 'shared')
+                if disk_mode == 'shared' and disk_cfg.get('recipient') != target_rec:
+                    disk_cfg['recipient'] = target_rec
+                    save_feishu_settings(disk_cfg, paths.DATA_DIR)
+            except Exception as exc:
+                log.debug('shared feishu recipient sync skipped: %s', scrub(exc, 120))
+            if target_rec is not None:
+                self._scan_wakeup.set()
+
+        try:
+            self.board.bump_event_seq()
+        except Exception:
+            pass
+
     def _on_longconn_state(self, state, error):
         with self._lock:
             if error:
@@ -791,14 +1003,13 @@ class FeishuService:
             settings = default_feishu_settings()
             storage_err = scrub(exc, 240)
 
+        mode = settings.get('mode') if settings.get('mode') in MODES else ('custom' if settings.get('app_id') else 'shared')
         app_id = settings.get('app_id') or ''
         app_secret_set = self._secret_is_set(app_id)
-        credentials_set = bool(app_id and app_secret_set)
         recipient = settings.get('recipient')
         recipient_set = isinstance(recipient, dict) and bool(recipient.get('type') and recipient.get('id'))
-        configured = bool(credentials_set and recipient_set)
         ws_ok = websockets_available()
-        has_custom_lc = self._has_custom_longconn()
+        has_custom_lc = self._has_custom_longconn() or self._has_custom_shared_channel()
 
         with self._lock:
             lc = self._longconn
@@ -820,21 +1031,61 @@ class FeishuService:
             connections = 0
 
         enabled = bool(settings.get('enabled'))
-        available = bool(enabled and configured and not storage_err)
-        actions = bool(enabled and credentials_set and (ws_ok or has_custom_lc) and conn_state != 'failed')
-        reason = ''
-        if storage_err:
-            reason = storage_err
-        elif not enabled:
-            reason = '飞书通知尚未启用'
-        elif not credentials_set:
-            reason = '尚未填写完整的 App ID 和 App Secret'
-        elif not ws_ok and not has_custom_lc:
-            reason = unavail or FeishuUnavailable().args[0]
-        elif conn_state == 'failed':
-            reason = '卡片按钮长连接已停止：' + (last_error or '未知错误')
-        elif not recipient_set:
-            reason = '长连接已就绪，请设置通知接收者以开启卡片推送'
+        shared_bound = False
+        shared_open_id = ''
+        shared_bot_name = 'Tower'
+        shared_bot_state = 'idle'
+        pending_bind_code = None
+        bind_code_expires_at = None
+
+        if mode == 'shared':
+            if isinstance(lc_snap, dict) and 'bound' in lc_snap:
+                shared_bound = bool(lc_snap.get('bound'))
+                shared_open_id = str(lc_snap.get('open_id') or '') if shared_bound else ''
+                shared_bot_name = str(lc_snap.get('bot_name') or 'Tower')
+                shared_bot_state = str(lc_snap.get('bot_longconn_state') or 'idle')
+                pending_bind_code = lc_snap.get('pending_code')
+                bind_code_expires_at = lc_snap.get('code_expires_at')
+            elif recipient_set and recipient.get('type') == 'open_id':
+                shared_bound = True
+                shared_open_id = recipient['id']
+
+            credentials_set = True
+            recipient_set = shared_bound
+            if shared_bound and shared_open_id:
+                recipient = {'type': 'open_id', 'id': shared_open_id}
+            configured = shared_bound
+            available = bool(enabled and configured and not storage_err)
+            actions = bool(enabled and (ws_ok or has_custom_lc) and conn_state != 'failed')
+            reason = ''
+            if storage_err:
+                reason = storage_err
+            elif not enabled:
+                reason = '飞书通知尚未启用（点击生成绑定码即可一键开启）'
+            elif not ws_ok and not has_custom_lc:
+                reason = unavail or FeishuUnavailable().args[0]
+            elif conn_state == 'failed':
+                reason = '飞书共享通道连接失败：' + (last_error or '未知错误')
+            elif not shared_bound:
+                reason = '已连接官方 Tower 机器人，请生成 6 位绑定码发送给飞书机器人完成绑定'
+        else:
+            credentials_set = bool(app_id and app_secret_set)
+            configured = bool(credentials_set and recipient_set)
+            available = bool(enabled and configured and not storage_err)
+            actions = bool(enabled and credentials_set and (ws_ok or has_custom_lc) and conn_state != 'failed')
+            reason = ''
+            if storage_err:
+                reason = storage_err
+            elif not enabled:
+                reason = '飞书通知尚未启用'
+            elif not credentials_set:
+                reason = '尚未填写完整的 App ID 和 App Secret'
+            elif not ws_ok and not has_custom_lc:
+                reason = unavail or FeishuUnavailable().args[0]
+            elif conn_state == 'failed':
+                reason = '卡片按钮长连接已停止：' + (last_error or '未知错误')
+            elif not recipient_set:
+                reason = '长连接已就绪，请设置通知接收者以开启卡片推送'
 
         with self._state_lock:
             detected_open_id = self._state.get('detected_open_id')
@@ -855,6 +1106,7 @@ class FeishuService:
 
         return {
             'enabled': enabled,
+            'mode': mode,
             'configured': configured,
             'credentials_set': credentials_set,
             'recipient_set': recipient_set,
@@ -869,12 +1121,18 @@ class FeishuService:
             'connections': connections,
             'domain': domain,
             'console_url': DOMAINS.get(domain, DOMAINS['feishu'])['console'],
-            'recipient': ({'type': recipient['type'], 'id': recipient['id']} if recipient_set else None),
+            'recipient': ({'type': recipient['type'], 'id': recipient['id']} if recipient_set and isinstance(recipient, dict) else None),
             'detected_open_id': detected_open_id,
             'detected_at': detected_at,
             'last_test_card': last_test,
+            'shared_bound': shared_bound,
+            'shared_open_id': shared_open_id,
+            'shared_bot_name': shared_bot_name,
+            'shared_bot_state': shared_bot_state,
+            'pending_bind_code': pending_bind_code,
+            'bind_code_expires_at': bind_code_expires_at,
             'legacy_bridge_detected': legacy_present,
-            'legacy_bridge_active': bool(legacy_present and not (enabled and app_id)),
+            'legacy_bridge_active': bool(legacy_present and not (enabled and (mode == 'shared' or app_id))),
             'setup_steps': steps,
         }
 
@@ -883,9 +1141,14 @@ class FeishuService:
         with self._lock:
             settings = self._settings
             enabled = bool(settings.get('enabled'))
+            mode = settings.get('mode') or ('custom' if settings.get('app_id') else 'shared')
             app_id = bool(settings.get('app_id'))
             rec = settings.get('recipient')
-            configured = bool(enabled and app_id and self._api is not None and isinstance(rec, dict))
+            ready_ch = self._ready_channel()
+            if mode == 'shared':
+                configured = bool(enabled and ready_ch is not None)
+            else:
+                configured = bool(enabled and app_id and self._api is not None and isinstance(rec, dict))
             lc = self._longconn
             lc_state = lc.state if lc is not None else ('idle' if enabled else 'disabled')
             last_err = self._settings_error or self._last_error
@@ -897,10 +1160,11 @@ class FeishuService:
                 state = 'disabled'
             else:
                 state = lc_state
-            available = bool(enabled and self._channel is not None and not self._settings_error)
+            available = bool(enabled and ready_ch is not None and not self._settings_error)
             actions = bool(enabled and lc is not None and lc_state != 'failed' and not self._unavailable_reason)
         return {
             'enabled': enabled,
+            'mode': mode,
             'configured': configured,
             'state': state,
             'available': available,
@@ -963,10 +1227,142 @@ class FeishuService:
             'status': self.status(),
         }
 
+    def _ensure_shared_active_channel(self):
+        """Ensure shared mode is enabled and return the active RelayFeishuChannel."""
+        try:
+            saved = load_feishu_settings(paths.DATA_DIR)
+        except (FeishuStorageError, FeishuConfigError):
+            saved = default_feishu_settings()
+        saved_mode = saved.get('mode') or ('custom' if saved.get('app_id') else 'shared')
+        if not saved.get('enabled') or saved_mode != 'shared':
+            self.update_settings({'enabled': True, 'mode': 'shared'})
+        else:
+            self.ensure_connected()
+        with self._lock:
+            ch = self._longconn
+            unavail = self._unavailable_reason
+            last_err = self._last_error
+        if not isinstance(ch, RelayFeishuChannel):
+            if unavail:
+                raise FeishuUnavailable()
+            raise FeishuConfigError('mode', last_err or '无法启动官方 Tower 飞书通道')
+        return ch
+
+    def request_shared_bind_code(self):
+        """Request a 6-digit binding code from the official Tower Feishu gateway."""
+        ch = self._ensure_shared_active_channel()
+        _, agent_name, _ = self._shared_relay_params()
+        res = ch.request_bind_code(agent_name=agent_name)
+        self.board.bump_event_seq()
+        return {
+            'ok': True,
+            'code': res['code'],
+            'expires_at': res['expires_at'],
+            'bot_name': res['bot_name'],
+            'status': self.status(),
+        }
+
+    def bind_shared_target(self, payload=None):
+        """Send a one-click binding confirmation card via email or open_id using the shared Tower bot."""
+        payload = dict(payload or {})
+        raw_rec = payload.get('recipient') if isinstance(payload.get('recipient'), dict) else payload
+        rec = normalize_recipient(raw_rec)
+        if not rec or rec['type'] not in ('email', 'open_id'):
+            raise FeishuConfigError('recipient', '请填写有效的飞书邮箱（email）或个人 open_id（ou_ 开头）')
+        ch = self._ensure_shared_active_channel()
+        _, agent_name, _ = self._shared_relay_params()
+        res = ch.bind_by_identifier(rec['type'], rec['id'], agent_name=agent_name)
+        self.board.bump_event_seq()
+        return {
+            'ok': True,
+            'message_id': res.get('message_id'),
+            'recipient': dict(rec),
+            'status': self.status(),
+        }
+
+    def unbind_shared(self):
+        """Unbind this desktop from its Feishu open_id on the shared Tower gateway."""
+        with self._lock:
+            ch = self._longconn if isinstance(self._longconn, RelayFeishuChannel) else None
+        if ch is not None:
+            try:
+                ch.unbind()
+            except Exception as exc:
+                log.warning('shared feishu remote unbind warning: %s', scrub(exc, 160))
+        try:
+            saved = load_feishu_settings(paths.DATA_DIR)
+            saved_mode = saved.get('mode') or ('custom' if saved.get('app_id') else 'shared')
+            if saved_mode == 'shared' and saved.get('recipient') is not None:
+                saved['recipient'] = None
+                save_feishu_settings(saved, paths.DATA_DIR)
+        except Exception:
+            pass
+        with self._lock:
+            if (self._settings.get('mode') or 'shared') == 'shared':
+                self._settings['recipient'] = None
+        self.board.bump_event_seq()
+        return {'ok': True, 'status': self.status()}
+
     def send_test_card(self, overrides=None):
         """Send an interactive test (or email ``确认是我`` bind) card."""
         overrides = dict(overrides or {})
         saved = load_feishu_settings(paths.DATA_DIR)
+        saved_mode = saved.get('mode') or ('custom' if saved.get('app_id') else 'shared')
+        if saved_mode == 'shared' and not overrides.get('app_id'):
+            if 'recipient' in overrides and isinstance(overrides['recipient'], dict):
+                ch_now = self._longconn
+                if not (isinstance(ch_now, RelayFeishuChannel) and ch_now.bound):
+                    return self.bind_shared_target({'recipient': overrides['recipient']})
+            ch = self._ensure_shared_active_channel()
+            if not ch.bound:
+                ch._connected_event.wait(timeout=3.0)
+            if not ch.bound or not ch.open_id:
+                raise FeishuConfigError('recipient', '请先通过 6 位绑定码或飞书邮箱完成绑定后再发送测试卡片')
+            rec = {'type': 'open_id', 'id': ch.open_id}
+            request_id = 'test_' + secrets.token_hex(8)
+            card_data = {
+                'request_id': request_id,
+                'title': 'Tower 飞书连接测试',
+                'host': 'Tower',
+                'project': '连接测试',
+                'question': '这是 Tower 发送的交互测试卡片。点击下方按钮验证双向回传（不会执行任何本机操作）。',
+                'options': [{'id': 'confirm_ok', 'label': '确认收到'}],
+                'state': 'pending',
+            }
+            delivery = ch.deliver(Notice('question', card_data), idempotency_key=request_id)
+            now = self._clock()
+            record = {
+                'request_id': request_id,
+                'message_id': delivery.message_id,
+                'mode': 'test',
+                'auto_bind': False,
+                'recipient': dict(rec),
+                'card_data': card_data,
+                'created_at': now,
+                'clicked': False,
+                'operator': '',
+                'clicked_at': None,
+            }
+            with self._state_lock:
+                self._test_cards[request_id] = record
+                self._last_test_card = {
+                    'request_id': request_id,
+                    'message_id': delivery.message_id,
+                    'mode': 'test',
+                    'clicked': False,
+                    'operator': '',
+                    'clicked_at': None,
+                }
+            self.board.bump_event_seq()
+            return {
+                'ok': True,
+                'request_id': request_id,
+                'message_id': delivery.message_id,
+                'mode': 'test',
+                'recipient': dict(rec),
+                'status': self.status(),
+            }
+
         app_id = saved.get('app_id') or ''
         secret = self._secret_store().get(app_id) if app_id else ''
 
@@ -1110,10 +1506,17 @@ class FeishuService:
 
     def _sync_approval_created(self, ticket):
         with self._lock:
-            channel = self._channel
+            channel = self._ready_channel()
             settings = dict(self._settings)
         if channel is None:
             return
+        sid = ticket.get('session_id') or ''
+        if sid:
+            with self.board.lock:
+                excluded = sid in getattr(self.board, 'excluded_sessions', ())
+                t_row = self.board.sessions.get(sid)
+            if excluded or (isinstance(t_row, dict) and observed_sessions.is_ignored_background_session(t_row)):
+                return
         ctx = self._ticket_context(ticket)
         if not should_notify(
             settings,
@@ -1149,7 +1552,7 @@ class FeishuService:
         if not message_id:
             return
         with self._lock:
-            channel = self._channel
+            channel = self._ready_channel()
         if channel is None:
             return
         sid = ticket.get('session_id') or entry.get('session_id') or ''
@@ -1376,9 +1779,12 @@ class FeishuService:
             child_ids = set()
         with self.board.lock:
             rollout_paths = getattr(self.board, 'rollout_paths', {})
+            excluded_ids = getattr(self.board, 'excluded_sessions', ())
             items = []
             for sid, task in list(getattr(self.board, 'sessions', {}).items()):
-                if not isinstance(task, dict) or sid in child_ids:
+                if not isinstance(task, dict) or sid in child_ids or sid in excluded_ids:
+                    continue
+                if observed_sessions.is_ignored_background_session(task):
                     continue
                 provider = task.get('provider') or 'codex'
                 visible = (
@@ -1457,7 +1863,7 @@ class FeishuService:
             with self._lock:
                 if not self._running or not self._settings.get('enabled'):
                     return
-                channel = self._channel
+                channel = self._ready_channel()
                 settings = dict(self._settings)
             if channel is None:
                 return
@@ -1746,6 +2152,14 @@ class FeishuService:
             'duration': _duration_text(task.get('last_turn_duration_ms')),
             'note': note,
         }
+        with self.board.lock:
+            live_task = getattr(self.board, 'sessions', {}).get(sid)
+            if (
+                sid in getattr(self.board, 'excluded_sessions', ())
+                or (isinstance(live_task, dict) and observed_sessions.is_ignored_background_session(live_task))
+                or observed_sessions.is_ignored_background_session(task)
+            ):
+                return
         try:
             delivery = channel.deliver(Notice('completion', card_data), idempotency_key='done:%s:%s' % (sid, key[:24]))
         except Exception as exc:

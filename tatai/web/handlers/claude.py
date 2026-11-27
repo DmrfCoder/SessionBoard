@@ -395,6 +395,9 @@ class ClaudeHandlers:
             waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
             if not cli_runner and not event['injected_prompt']:
                 delta = cli_continuations.consume_unsynced_for_app(root_sid)
+                if not delta:
+                    from tatai.core import teams
+                    delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
                 if delta:
                     return (
                         {
@@ -515,6 +518,12 @@ class ClaudeHandlers:
                     if not person_prompt:
                         return
                     prompt = (event.get('prompt') or '').strip()
+                    if observed_sessions.is_ignored_background_session(
+                        title=event.get('session_title') or prompt,
+                        prompt=prompt,
+                    ):
+                        self.server.excluded_sessions.add(sid)
+                        return
                     current = {'session_id': sid, 'created_at': now,
                                'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
                     self.server.sessions[sid] = current

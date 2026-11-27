@@ -973,13 +973,13 @@ class WhitelistTest(unittest.TestCase):
         self.assertNoQuery('PUT', S + '/permission', 'application/json', 10)
 
     def test_explicitly_not_forwarded(self):
-        """11.3: /, /tasks/*, /assets/*, /health, /auth/*, /api/hosts, /api/hook, /internal/*, /api/claude-launch/*, /api/feishu/*, admin /api/remote/*, every HEAD."""
+        """11.3: /, /tasks/*, /assets/*, /health, /auth/*, /api/hosts, /api/hook, /internal/*, /api/claude-launch/*, admin /api/remote/*, every HEAD."""
         dev_id = 'A' * 43
         for target in ('/', '/tasks/' + SID, '/tasks/x/y', '/assets/vendor/app.js', '/assets/dashboard.html',
                        '/health', '/health?scope=runtime', '/auth/bootstrap', '/auth/bootstrap?ticket=abc',
                        '/api/hosts', '/api/hosts?probe=0', '/api/hook', '/internal/feishu', '/internal/x/y',
                        '/internal/service/activity', '/internal/auth/bootstrap-ticket',
-                       '/api/claude-launch/' + SID, '/api/feishu/status', '/api/feishu/settings',
+                       '/api/claude-launch/' + SID,
                        '/api/remote/status', '/api/remote/settings',
                        '/api/remote/pairing', '/api/remote/pairing/cancel', '/api/remote/devices',
                        '/api/remote/devices/%s/rename' % dev_id, '/api/remote/devices/%s/revoke' % dev_id,
@@ -1030,6 +1030,9 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/approvals', ('session_id', 'state'), None, 0, None),
             ('GET', '/api/approvals/' + t, (), None, 0, None),
             ('GET', '/api/remote/pairing/requests', (), None, 0, None),
+            ('GET', '/api/feishu/status', (), None, 0, None),
+            ('GET', '/api/feishu/settings', (), None, 0, None),
+            ('GET', '/api/teams/catalog', (), None, 0, None),
             ('GET', s + '/messages', ('since',), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
@@ -1042,14 +1045,23 @@ class WhitelistTest(unittest.TestCase):
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/reject', (), j, k, None),
+            ('POST', '/api/feishu/bind-code', (), j, k, None),
+            ('POST', '/api/feishu/bind-target', (), j, 4 * k, None),
+            ('POST', '/api/feishu/unbind', (), j, k, None),
+            ('POST', '/api/feishu/test-token', (), j, 8 * k, None),
+            ('POST', '/api/feishu/test-card', (), j, 4 * k, None),
+            ('POST', '/api/feishu/reconnect', (), j, k, None),
             ('POST', s + '/followup', (), j, 256 * k, None), ('POST', s + '/questions', (), j, 32 * k, None),
             ('POST', s + '/approval', (), j, k, None), ('POST', s + '/interrupt', (), j, k, None),
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
             ('POST', s + '/title', (), j, k, None),
+            ('POST', s + '/team', (), j, 256 * k, None),
             ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
             ('PUT', '/api/permissions', (), j, 16 * k, routes.GLOBAL_SETTINGS),
+            ('PUT', '/api/feishu/settings', (), j, 16 * k, None),
+            ('PUT', '/api/teams/catalog', (), j, 256 * k, None),
             ('PUT', s + '/confirmation', (), j, k, None),
             ('PUT', s + '/permission', (), j, k, None),
         ])

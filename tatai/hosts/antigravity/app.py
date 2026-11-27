@@ -753,3 +753,119 @@ def expire_stale_sidecar_jobs(board, now=None):
         )
         failed += 1
     return failed
+
+
+_bg_archive_lock = threading.Lock()
+_ARCHIVED_BG_CONVERSATIONS = {}
+_ARCHIVING_BG_INFLIGHT = {}
+_MAX_ARCHIVED_BG_CACHE = 512
+
+
+def _discover_all_daemon_hubs(*, gemini_home=None, home=None, preferred_port=None):
+    """Discover live Antigravity Language Server HTTP hubs across desktop/IDE/CLI daemon dirs."""
+    if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
+        return []
+    g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
+    found = []
+    seen_ports = set()
+    for app_name in ('antigravity', 'antigravity-ide', 'antigravity-cli'):
+        daemon_dir = g_home / app_name / 'daemon'
+        try:
+            if not daemon_dir.is_dir() or daemon_dir.is_symlink():
+                continue
+            hub_files = sorted(daemon_dir.glob('hub_*.json'))
+        except OSError:
+            continue
+        for path in hub_files:
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                st = path.stat()
+                payload = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            pid = payload.get('pid')
+            http_port = payload.get('httpPort')
+            csrf_token = payload.get('csrfToken')
+            if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1
+                    or not isinstance(http_port, int) or isinstance(http_port, bool) or not (1 <= http_port <= 65535)
+                    or not isinstance(csrf_token, str) or not csrf_token.strip()):
+                continue
+            if http_port in seen_ports or not _pid_is_alive(pid):
+                continue
+            seen_ports.add(http_port)
+            found.append({
+                'http_port': http_port,
+                'csrf_token': csrf_token.strip(),
+                'mtime': float(st.st_mtime),
+            })
+    found.sort(key=lambda h: (0 if preferred_port and h['http_port'] == preferred_port else 1, -h['mtime']))
+    return found
+
+
+def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=None, timeout=1.5):
+    """Archive a headless background extractor/probe conversation in Antigravity so it stays out of the sidebar."""
+    if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+        return False
+    from urllib import request as urllib_request
+    now = time.monotonic()
+    with _bg_archive_lock:
+        if native_id in _ARCHIVED_BG_CONVERSATIONS:
+            return True
+        inflight_at = _ARCHIVING_BG_INFLIGHT.get(native_id, 0.0)
+        if now - inflight_at < 0.3:
+            return False
+        _ARCHIVING_BG_INFLIGHT[native_id] = now
+
+    try:
+        hubs = _discover_all_daemon_hubs(gemini_home=gemini_home, preferred_port=preferred_port)
+        if not hubs:
+            return False
+        body = json.dumps({
+            'conversationId': native_id,
+            'annotations': {'archived': True},
+        }).encode('utf-8')
+        for hub in hubs:
+            req = urllib_request.Request(
+                f"http://127.0.0.1:{hub['http_port']}/product.v1.ConversationService/UpdateConversation",
+                data=body,
+                headers={
+                    'Content-Type': 'application/json',
+                    'Connect-Protocol-Version': '1',
+                    'x-antigravity-csrf-token': hub['csrf_token'],
+                },
+                method='POST',
+            )
+            try:
+                with urllib_request.urlopen(req, timeout=timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        with _bg_archive_lock:
+                            if len(_ARCHIVED_BG_CONVERSATIONS) >= _MAX_ARCHIVED_BG_CACHE:
+                                _ARCHIVED_BG_CONVERSATIONS.pop(next(iter(_ARCHIVED_BG_CONVERSATIONS)), None)
+                            _ARCHIVED_BG_CONVERSATIONS[native_id] = True
+                        return True
+            except Exception:
+                continue
+        return False
+    finally:
+        with _bg_archive_lock:
+            _ARCHIVING_BG_INFLIGHT.pop(native_id, None)
+
+
+def schedule_hide_background_conversation(native_id, *, preferred_port=None, gemini_home=None):
+    """Non-blocking wrapper to archive an ignored background conversation on Antigravity's local LS."""
+    if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
+        return
+    with _bg_archive_lock:
+        if native_id in _ARCHIVED_BG_CONVERSATIONS:
+            return
+        if time.monotonic() - _ARCHIVING_BG_INFLIGHT.get(native_id, 0.0) < 0.3:
+            return
+    threading.Thread(
+        target=hide_background_conversation,
+        args=(native_id,),
+        kwargs={'preferred_port': preferred_port, 'gemini_home': gemini_home},
+        daemon=True,
+    ).start()

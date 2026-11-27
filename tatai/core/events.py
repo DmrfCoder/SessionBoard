@@ -24,6 +24,18 @@ from tatai.hosts.claude.state import claude_waits
 def content_stamp(board, task):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
+    from tatai.core import teams
+    if session_id and teams.is_team_session(session_id):
+        tstamp = teams.ledger_stamp(session_id)
+        tinfo = teams.get_team_session(session_id)
+        wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
+        wpart = ''
+        if wsid and wsid != session_id:
+            wtask = getattr(board, 'sessions', {}).get(wsid)
+            if isinstance(wtask, dict) and not teams.is_team_session(wsid):
+                wpart = ':' + content_stamp(board, wtask)
+        outbox_part = followup_outbox.session_stamp(session_id)
+        return f"{tstamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     provider = task.get('provider', 'codex')
     paths = []
     if provider == 'claude':
@@ -74,11 +86,16 @@ def board_signature(board):
     """Everything a watching browser should react to at once: conversations, states, waits."""
     with board.lock:
         custom_titles = getattr(board, 'custom_titles', None) or {}
+        read_markers = getattr(board, 'read_markers', None) or {}
+        archived_sessions = getattr(board, 'archived_sessions', None) or {}
         rows = sorted([
             sid,
             task.get('status'),
             task.get('endpoint'),
             task.get('last_activity_at'),
+            bool(task.get('app_unread')),
+            read_markers.get(sid, 0),
+            archived_sessions.get(sid),
             custom_titles.get(sid),
             content_stamp(board, task),
             (getattr(board, 'followups', {}).get(sid) or {}).get('status'),

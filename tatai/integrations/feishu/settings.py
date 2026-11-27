@@ -43,9 +43,11 @@ KEYCHAIN_TIMEOUT = 3.0
 MAX_SETTINGS_BYTES = 65536
 
 CATEGORIES = ('completion', 'approval', 'question', 'error')
+MODES = ('shared', 'custom')
 
 PERSISTED_KEYS = frozenset({
     'enabled',
+    'mode',
     'domain',
     'open_base',
     'accounts_base',
@@ -447,6 +449,7 @@ def default_categories():
 def default_feishu_settings():
     return {
         'enabled': False,
+        'mode': 'shared',
         'domain': 'feishu',
         'open_base': '',
         'accounts_base': '',
@@ -617,6 +620,22 @@ def validate_feishu_settings(raw, *, base=None, has_secret=None):
     if app_id and not _APP_ID.match(app_id):
         raise FeishuConfigError('app_id', 'App ID 格式不对（在开发者后台「凭证与基础信息」里复制）')
 
+    if 'mode' in raw and raw['mode'] is not None:
+        mode = raw['mode']
+        if not isinstance(mode, str) or mode not in MODES:
+            raise FeishuConfigError('mode', 'mode 只能是 shared（官方共享机器人）或 custom（企业自建机器人）')
+    elif 'app_id' in raw and isinstance(raw.get('app_id'), str) and raw['app_id'].strip():
+        if isinstance(base, dict) and base.get('mode') == 'shared' and raw['app_id'].strip() == (base.get('app_id') or ''):
+            mode = 'shared'
+        else:
+            mode = 'custom'
+    elif isinstance(base, dict) and base.get('mode') in MODES:
+        mode = base['mode']
+    elif app_id:
+        mode = 'custom'
+    else:
+        mode = 'shared'
+
     recipient = normalize_recipient(merged.get('recipient'))
     allowed_operators = _normalize_allowed_operators(merged.get('allowed_operators'))
     base_cats = (base or {}).get('categories') if isinstance(base, dict) else None
@@ -625,14 +644,15 @@ def validate_feishu_settings(raw, *, base=None, has_secret=None):
     endpoints = _normalize_endpoints(merged.get('endpoints'))
     projects = _normalize_projects(merged.get('projects'))
 
-    if enabled:
+    if enabled and mode == 'custom':
         if not app_id:
-            raise FeishuConfigError('app_id', '启用飞书通知前请先填写有效的 App ID')
+            raise FeishuConfigError('app_id', '启用自建飞书通知前请先填写有效的 App ID')
         if has_secret is False:
-            raise FeishuConfigError('app_secret', '启用飞书通知前请先填写有效的 App Secret')
+            raise FeishuConfigError('app_secret', '启用自建飞书通知前请先填写有效的 App Secret')
 
     return {
         'enabled': enabled,
+        'mode': mode,
         'domain': domain,
         'open_base': open_base,
         'accounts_base': accounts_base,
@@ -649,8 +669,10 @@ def validate_feishu_settings(raw, *, base=None, has_secret=None):
 def public_feishu_settings(settings, *, app_secret_set):
     """Sanitized settings dictionary for HTTP responses (never contains ``app_secret``)."""
     rec = settings.get('recipient')
+    mode = settings.get('mode') if settings.get('mode') in MODES else ('custom' if settings.get('app_id') else 'shared')
     return {
         'enabled': bool(settings.get('enabled')),
+        'mode': mode,
         'domain': settings.get('domain') or 'feishu',
         'open_base': settings.get('open_base') or '',
         'accounts_base': settings.get('accounts_base') or '',

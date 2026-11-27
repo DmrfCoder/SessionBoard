@@ -9,12 +9,14 @@ import {createHostsTab} from './hosts-tab.js';
 import {createPermissionsTab} from './permissions-tab.js';
 import {createRemoteTab} from './remote-tab.js';
 import {createStorageTab} from './storage-tab.js';
+import {createTeamsTab} from './teams-tab.js';
 
 export const SETTINGS_TABS = [
   {id: 'hosts', label: '宿主接入', localOnly: false},
+  {id: 'teams', label: '多 Agent 编队', localOnly: false},
   {id: 'permissions', label: '权限默认值', localOnly: false},
   {id: 'remote', label: '远程访问与设备', localOnly: false},
-  {id: 'feishu', label: '通知与集成', localOnly: true},
+  {id: 'feishu', label: '通知与集成', localOnly: false},
   {id: 'storage', label: '数据与存储', localOnly: true},
   {id: 'about', label: '关于与更新', localOnly: false},
 ];
@@ -41,6 +43,7 @@ export function createSettings({
   let activeController = null;
   let isOpen = false;
   let keydownHandler = null;
+  let lastAutoRefreshAt = 0;
 
   const hooks = {
     onNotify,
@@ -69,6 +72,8 @@ export function createSettings({
     switch (tabId) {
       case 'hosts':
         return createHostsTab({...common, onHealthChanged: (h) => hooks.onHealthChanged?.(h)});
+      case 'teams':
+        return createTeamsTab(common);
       case 'permissions':
         return createPermissionsTab({...common, onPermissionsSaved: (s) => hooks.onPermissionsSaved?.(s)});
       case 'remote':
@@ -80,7 +85,12 @@ export function createSettings({
           onPairingCountChanged: (n) => hooks.onPairingCountChanged?.(n),
         });
       case 'feishu':
-        return createFeishuTab(common);
+        return createFeishuTab({
+          ...common,
+          setIntervalFn,
+          clearIntervalFn,
+          copyText,
+        });
       case 'storage':
         return createStorageTab({...common, onDataCleared: (d) => hooks.onDataCleared?.(d)});
       case 'about':
@@ -159,7 +169,7 @@ export function createSettings({
     const remoteBanner = isRelay
       ? noticeBox(
           doc,
-          '当前为远程连接，宿主插件、飞书密钥与数据清理请在电脑端设置；以下为当前会话与权限信息。',
+          '当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知与会话权限可直接在此配置。',
           'info',
         )
       : null;
@@ -244,7 +254,12 @@ export function createSettings({
     isOpen: () => isOpen,
     activeTab: () => activeTabId,
     refreshActive() {
-      return isOpen && activeController?.refresh ? activeController.refresh() : Promise.resolve();
+      if (!isOpen || !activeController?.refresh) return Promise.resolve();
+      const now = Date.now();
+      if (now - lastAutoRefreshAt < 2500) return Promise.resolve();
+      lastAutoRefreshAt = now;
+      if (activeTabId === 'permissions' || activeTabId === 'feishu') return Promise.resolve();
+      return activeController.refresh();
     },
   };
 }
