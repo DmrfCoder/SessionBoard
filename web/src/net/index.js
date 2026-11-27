@@ -2,3 +2,4 @@
 // implementation in direct.js.
 export {CONNECTING, OPEN, CLOSED, createNet} from './transport.js';
 export {boardPath, pageBase, createDirectTransport} from './direct.js';
+export {ImageCache, createIdbImageStore, isPersistableImagePath} from './images.js';

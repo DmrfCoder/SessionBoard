@@ -38,5 +38,6 @@ def mark_claude_stopped(task, now=None):
         return
     now = time.time() if now is None else now
     task.pop('turn_started_at', None)
+    task.pop('active_subagents', None)
     task.update(status='completed', status_pending=False, needs_input=False,
                 updated_at=now, last_activity_at=now, last_event='board_stopped')

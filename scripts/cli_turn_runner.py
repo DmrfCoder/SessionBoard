@@ -39,6 +39,24 @@ UUID_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.IGNORE
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
+_DISK_ERROR_PATTERNS = (
+    'disk i/o error',
+    'database or disk is full',
+    'no space left on device',
+)
+
+
+def _friendly_turn_error(err):
+    if not isinstance(err, str):
+        return err
+    text = err.strip()
+    if not text or '磁盘空间不足或读写异常' in text:
+        return err
+    lower = text.lower()
+    if any(pattern in lower for pattern in _DISK_ERROR_PATTERNS):
+        return '磁盘空间不足或读写异常（' + text + '），请清理本机磁盘空间后重试'
+    return err
+
 CLAUDE_TIER_PERMISSION_MODES = {
     apolicy.ASK: 'default',
     apolicy.AUTO_EDIT: 'acceptEdits',
@@ -1029,7 +1047,7 @@ class CliTurnRunner:
                 stderr_tail = ''.join(stderr_chunks).strip()[-600:]
                 reason = self.stream_error or stderr_tail or f'{self.provider} CLI 异常退出（code {rc}）'
                 if self.root_session_id:
-                    self.on_change(self.root_session_id, status='failed', error=reason[:800])
+                    self.on_change(self.root_session_id, status='failed', error=_friendly_turn_error(reason)[:800])
         except Exception as exc:
             self._supersede_open_approvals(CLAUDE_PROCESS_GONE_REASON, state=amodel.CANCELLED)
             self._cancel_open_questions()
@@ -1037,7 +1055,10 @@ class CliTurnRunner:
             self.session_ready.set()
             self._finished.set()
             if self.root_session_id:
-                self.on_change(self.root_session_id, status='failed', error=str(exc)[:800])
+                try:
+                    self.on_change(self.root_session_id, status='failed', error=_friendly_turn_error(str(exc))[:800])
+                except Exception:
+                    pass
         finally:
             self._finished.set()
             self.session_ready.set()

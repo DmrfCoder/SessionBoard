@@ -20,17 +20,19 @@ import session_hosts
 from tatai import paths
 from tatai.core.dispatch import launch_cli_followup_spec
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
+from tatai.core.outbox import build_session_outbox
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.transcripts import read_transcript
-from tatai.core.uploads import uploaded_image_path
+from tatai.core.uploads import MAX_MESSAGE_IMAGES, uploaded_image_path
 from tatai.hosts.antigravity.app import (
     direct_bridge_available,
     dispatch_antigravity_sidecar_followup,
     start_direct_antigravity_send,
     wake_antigravity_app,
+    wake_antigravity_app_async,
 )
-from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, effective_antigravity_transport
-from tatai.hosts.claude.state import claude_stops
+from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, effective_antigravity_transport, restore_antigravity_followup
+from tatai.hosts.claude.state import claude_stops, restore_claude_followup
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
@@ -81,6 +83,34 @@ def _normalize_question_answers_payload(payload):
 
 class FollowupHandlers:
     """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
+
+    def _session_followup_payload(self, sid, *, messages=None):
+        """Return `(public_followup, outbox_items, known)` for `sid` without redundant transcript reads."""
+        with self.server.lock:
+            state = self.server.followups.get(sid)
+            provider = (self.server.sessions.get(sid) or {}).get('provider')
+            if provider == 'claude':
+                state = restore_claude_followup(self.server, sid)
+            elif provider == 'antigravity':
+                state = restore_antigravity_followup(self.server, sid)
+            if state is None:
+                pending = pending_board_request(sid)
+                if pending and pending.get('phase') == 'awaiting':
+                    state = {'status': 'completed', 'confirmation_stage': 'restating',
+                             'confirmation_pending': True, 'original_prompt': editable_prompt(pending['prompt'])}
+                    self.server.followups[sid] = state
+            known = sid in self.server.sessions
+            state_snap = dict(state) if isinstance(state, dict) else None
+            public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state else None
+        if not known:
+            return None, [], False
+        owner_provider = session_hosts.owner(sid)['provider']
+        if owner_provider == 'claude':
+            public = self.claude_public_followup(sid, public)
+        elif owner_provider == 'antigravity':
+            public = self.antigravity_public_followup(sid, public)
+        outbox = build_session_outbox(self.server, sid, state_snap, messages=messages)
+        return public, outbox, True
 
     def handle_question_answer(self, session_id):
         from tatai.core import teams
@@ -296,7 +326,7 @@ class FollowupHandlers:
         try:
             prompt = payload.get('prompt')
             image_ids = payload.get('image_ids', [])
-            if not isinstance(image_ids, list) or len(image_ids) > 4 or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
+            if not isinstance(image_ids, list) or len(image_ids) > MAX_MESSAGE_IMAGES or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
                 raise ValueError('image_ids')
             image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
             if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > MAX_PROMPT_CHARS:
@@ -336,9 +366,19 @@ class FollowupHandlers:
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
+                state_snap = dict(state) if isinstance(state, dict) else None
                 public = {k: v for (k, v) in state.items() if k not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
-                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public})
-                return
+                dup = True
+            else:
+                dup = False
+        if dup:
+            if provider == 'claude':
+                public = self.claude_public_followup(session_id, public)
+            elif provider == 'antigravity':
+                public = self.antigravity_public_followup(session_id, public)
+            outbox = build_session_outbox(self.server, session_id, state_snap, messages=messages)
+            self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'outbox': outbox})
+            return
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
         baseline_count = len(messages)
@@ -355,7 +395,11 @@ class FollowupHandlers:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
                 public = {k: v for (k, v) in state.items() if k not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
-                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public})
+                if provider == 'claude':
+                    public = self.claude_public_followup(session_id, public)
+                elif provider == 'antigravity':
+                    public = self.antigravity_public_followup(session_id, public)
+                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'outbox': followup_outbox.list_unlanded(session_id)})
                 return
             task = self.server.sessions.get(session_id)
             if not task:
@@ -530,7 +574,7 @@ class FollowupHandlers:
                         now=now,
                     )
                     if not sidecar_connected:
-                        wake_antigravity_app()
+                        wake_antigravity_app_async()
             else:
                 try:
                     launch_cli_followup_spec(self.server, session_id, spec)
@@ -540,7 +584,14 @@ class FollowupHandlers:
                     self.server.update_followup(session_id, status='failed', error=str(exc)[:300])
                     self.send_json(503, {'error': f'启动 {host_label} CLI 失败：{str(exc)[:300]}'})
                     return
-        self.send_json(202, {'ok': True, 'client_request_id': request_id, 'queued': not launch_now})
+        public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+        self.send_json(202, {
+            'ok': True,
+            'client_request_id': request_id,
+            'queued': not launch_now,
+            'followup': public_followup,
+            'outbox': outbox_items,
+        })
 
     def handle_followup(self, session_id):
         from tatai.core import team_orchestrator, teams
@@ -623,7 +674,7 @@ class FollowupHandlers:
         try:
             prompt = payload.get('prompt')
             image_ids = payload.get('image_ids', [])
-            if not isinstance(image_ids, list) or len(image_ids) > 4 or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
+            if not isinstance(image_ids, list) or len(image_ids) > MAX_MESSAGE_IMAGES or any((not isinstance(item, str) for item in image_ids)) or (len(set(image_ids)) != len(image_ids)):
                 raise ValueError('image_ids')
             image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
             if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > MAX_PROMPT_CHARS:
@@ -657,9 +708,15 @@ class FollowupHandlers:
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
+                state_snap = dict(state) if isinstance(state, dict) else None
                 public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state and state.get('client_request_id') == request_id else None
-                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'delivery_uncertain': public is None})
-                return
+                dup = True
+            else:
+                dup = False
+        if dup:
+            outbox = build_session_outbox(self.server, session_id, state_snap, messages=messages)
+            self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'delivery_uncertain': public is None, 'outbox': outbox})
+            return
         host = session_hosts.owner(session_id)
         if host['provider'] == 'trae' and (model or effort):
             self.send_json(400, {'error': '请在 TRAE 中选择模型和思考深度；看板沿用原对话设置'})
@@ -737,7 +794,13 @@ class FollowupHandlers:
                     now=now,
                 )
             bridge.start()
-            self.send_json(202, {'ok': True, 'client_request_id': request_id})
+            public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+            self.send_json(202, {
+                'ok': True,
+                'client_request_id': request_id,
+                'followup': public_followup,
+                'outbox': outbox_items,
+            })
             return
 
         launch_now = False
@@ -832,7 +895,14 @@ class FollowupHandlers:
                 self.server.update_followup(session_id, status='failed', error=str(exc)[:300])
                 self.send_json(503, {'error': f'启动 Codex 追问失败：{str(exc)[:300]}'})
                 return
-        self.send_json(202, {'ok': True, 'client_request_id': request_id, 'queued': not launch_now})
+        public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+        self.send_json(202, {
+            'ok': True,
+            'client_request_id': request_id,
+            'queued': not launch_now,
+            'followup': public_followup,
+            'outbox': outbox_items,
+        })
 
     def handle_confirmation_resolve(self, session_id):
         try:

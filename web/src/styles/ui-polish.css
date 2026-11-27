@@ -42,14 +42,14 @@
 .chat-search-nav,.chat-search-close{padding:4px 8px;min-width:28px;font-size:12px;line-height:1.2}
 .chat-search-hit{background:#ffe58f;color:#1f2a35;border-radius:2px;padding:0 1px}
 .chat-search-hit.is-active{background:#ff9f2e;color:#fff;box-shadow:0 0 0 1px #d97706}
-.code-block-wrap{margin:.7em 0 1em;border-radius:8px;overflow:hidden;border:1px solid #26384d;background:#172535}
+.code-block-wrap{max-width:100%;min-width:0;margin:.7em 0 1em;border-radius:8px;overflow:hidden;border:1px solid #26384d;background:#172535}
 .process-content .code-block-wrap{margin:.35em 0 .45em}
 .code-block-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:#1e3044;border-bottom:1px solid #2b4057;color:#a9bfd6;font-size:11px}
 .code-block-lang{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:650;text-transform:lowercase;letter-spacing:.02em}
 .code-copy-btn{border:1px solid #3c546e;background:#263b52;color:#dce8f5;border-radius:5px;padding:2px 8px;font-size:11px;font-weight:650;cursor:pointer}
 .code-copy-btn:hover{background:#324c68;color:#fff}
 .code-copy-btn.copied{border-color:#2f9e5b;background:#1f6f43;color:#fff}
-.code-block-wrap pre{margin:0;border-radius:0;border:0}
+.code-block-wrap pre{max-width:100%;overflow-x:auto;margin:0;border-radius:0;border:0}
 .code-block-wrap.is-collapsed pre{max-height:22em;overflow:hidden;position:relative}
 .code-block-wrap.is-collapsed pre:after{content:"";position:absolute;left:0;right:0;bottom:0;height:44px;background:linear-gradient(to bottom,#17253500,#172535f2);pointer-events:none}
 .fold-toggle{display:inline-flex;align-items:center;justify-content:center;gap:4px;border:1px solid #d0dde8;background:#f4f8fb;color:#27537a;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:650;cursor:pointer;margin-top:6px}

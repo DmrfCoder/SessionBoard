@@ -1,4 +1,5 @@
 """Exercise authenticated subpath forwarding against an actual local upstream."""
+import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
@@ -34,8 +35,20 @@ class Upstream(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.send_response(200)
         if self.path.startswith("/api/"):
-            content = json.dumps(dict(path=self.path, body=body.decode(), origin=self.headers.get("Origin"))).encode()
+            raw_json = json.dumps(dict(
+                path=self.path,
+                body=body.decode(),
+                origin=self.headers.get("Origin"),
+                accept_encoding=self.headers.get("Accept-Encoding"),
+                pad="x" * 2048 if "big=1" in self.path else "",
+            )).encode()
             self.send_header("Content-Type", "application/json")
+            self.send_header("Vary", "Accept-Encoding")
+            if "gzip" in (self.headers.get("Accept-Encoding") or "").lower() and len(raw_json) >= 1024:
+                content = gzip.compress(raw_json, compresslevel=5)
+                self.send_header("Content-Encoding", "gzip")
+            else:
+                content = raw_json
         else:
             content = b'<html><head></head><script src="/assets/vendor/marked.umd.js"></script></html>'
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -70,12 +83,14 @@ class GatewaySubpathTest(unittest.TestCase):
             server.server_close()
         cls.temp.cleanup()
 
-    def exchange(self, path, method="GET", body=None, cookie=True, origin=None, host="jofun.net"):
+    def exchange(self, path, method="GET", body=None, cookie=True, origin=None, host="jofun.net", extra_headers=None):
         headers = {"Host": host}
         if cookie:
             headers["Cookie"] = "board_access=" + TOKEN
         if origin:
             headers.update(Origin=origin, **{"Content-Type": "application/json"})
+        if extra_headers:
+            headers.update(extra_headers)
         client = http.client.HTTPConnection("127.0.0.1", self.gateway.server_port, timeout=3)
         client.request(method, path, body=body, headers=headers)
         response = client.getresponse()
@@ -140,6 +155,24 @@ class GatewaySubpathTest(unittest.TestCase):
         self.assertEqual(response.read(), b"\ndata: 2\n\n")
         client.close()
         self.assertEqual(self.exchange("/condex/api/events", cookie=False)[0], 403)
+
+    def test_gateway_forwards_accept_encoding_and_relays_gzip_response(self):
+        status, headers, raw = self.exchange(
+            "/condex/api/sessions?big=1",
+            extra_headers={"Accept-Encoding": "gzip, deflate"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Encoding"), "gzip")
+        self.assertIn("Accept-Encoding", headers.get("Vary", ""))
+        decoded = json.loads(gzip.decompress(raw))
+        self.assertEqual(decoded["path"], "/api/sessions?big=1")
+        self.assertIn("gzip", (decoded.get("accept_encoding") or "").lower())
+        self.assertEqual(len(decoded["pad"]), 2048)
+
+        st2, hdr2, raw2 = self.exchange("/condex/api/sessions?big=1")
+        self.assertEqual(st2, 200)
+        self.assertIsNone(hdr2.get("Content-Encoding"))
+        self.assertEqual(len(json.loads(raw2)["pad"]), 2048)
 
 
 if __name__ == "__main__":

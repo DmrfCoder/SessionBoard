@@ -93,6 +93,8 @@ def board_signature(board):
             task.get('status'),
             task.get('endpoint'),
             task.get('last_activity_at'),
+            task.get('subagent_activity_at'),
+            task.get('active_subagents'),
             bool(task.get('app_unread')),
             read_markers.get(sid, 0),
             archived_sessions.get(sid),

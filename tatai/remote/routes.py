@@ -58,6 +58,20 @@ def _absolute_path(value):
     )
 
 
+def _preview_base_path(value):
+    """``base=<encoded absolute or ~/ path>``: percent-encoded base directory for preview routes without NUL or CR/LF."""
+    if not re.fullmatch("[A-Za-z0-9._~!*'()%/+-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
+        return False
+    decoded = unquote(value, errors='strict')
+    return (
+        (decoded.startswith('/') or decoded == '~' or decoded.startswith('~/'))
+        and '\x00' not in decoded
+        and '\r' not in decoded
+        and '\n' not in decoded
+        and len(decoded) <= 4096
+    )
+
+
 def _file_ref(value):
     """``path=<encoded file ref>``: percent-encoded file path or file:// URI without NUL or CR/LF."""
     if not re.fullmatch("[A-Za-z0-9._~!*'()%/+:@,-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
@@ -125,10 +139,10 @@ ROUTES = (
     Route('GET', S + '/messages', params=[Param('since', NUMBER)]),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
     Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
-    Route('GET', S + '/file', params=[Param('path', _file_ref), Param('base', _absolute_path)],
+    Route('GET', S + '/file', params=[Param('path', _file_ref), Param('base', _preview_base_path)],
           note='会话内文件预览'),
     Route('GET', S + '/file-raw',
-          params=[Param('path', _file_ref), Param('base', _absolute_path), Param('download', '1|true|yes')],
+          params=[Param('path', _file_ref), Param('base', _preview_base_path), Param('download', '1|true|yes')],
           note='会话内文件原始字节与下载'),
     Route('GET', S + '/followup'),
     Route('GET', S + '/questions'),

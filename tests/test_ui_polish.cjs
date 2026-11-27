@@ -854,3 +854,55 @@ test('page HTML includes search box, pin toggle, and in-chat search bar without 
   }
   assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'must not contain inline event handlers');
 });
+
+test('compiled CSS in assets/dashboard.html enforces horizontal containment on bubbles, code blocks, and detail panes', () => {
+  const styleMatch = /<style>([\s\S]*?)<\/style>/.exec(builtHtml);
+  assert.ok(styleMatch, 'built assets/dashboard.html must contain an inline <style> block');
+  // Strip @media blocks so assertions strictly verify top-level desktop rules.
+  const css = styleMatch[1].replace(/@media[^{]*\{(?:[^{}]*\{[^}]*\})*[^}]*\}/g, '');
+
+  const ruleBody = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, 'g');
+    const bodies = [];
+    let m;
+    while ((m = re.exec(css))) bodies.push(m[1]);
+    assert.ok(bodies.length > 0, `compiled CSS must define top-level rule for ${selector}`);
+    return bodies.join(';');
+  };
+  const hasDecl = (body, prop, value) => {
+    const p = prop.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const v = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|;)\\s*${p}\\s*:\\s*${v}\\s*(?:;|$)`).test(body);
+  };
+
+  assert.ok(hasDecl(ruleBody('.detail'), 'overflow-x', 'hidden'), '.detail must enforce overflow-x:hidden');
+  assert.ok(hasDecl(ruleBody('.conversation'), 'overflow-x', 'hidden'), '.conversation must enforce overflow-x:hidden');
+
+  const innerBody = ruleBody('.conversation-inner');
+  assert.ok(hasDecl(innerBody, 'width', '100%'), '.conversation-inner must enforce width:100%');
+  assert.ok(hasDecl(innerBody, 'min-width', '0'), '.conversation-inner must enforce min-width:0');
+
+  const userMsgBody = ruleBody('.message.user');
+  assert.ok(hasDecl(userMsgBody, 'min-width', '0'), '.message.user must enforce min-width:0');
+
+  const userBubbleBody = ruleBody('.message.user .bubble');
+  assert.ok(hasDecl(userBubbleBody, 'max-width', '100%'), '.message.user .bubble must enforce max-width:100%');
+  assert.ok(hasDecl(userBubbleBody, 'min-width', '0'), '.message.user .bubble must enforce min-width:0');
+
+  const assistantBubbleBody = ruleBody('.message.assistant:not(.process) .bubble');
+  assert.ok(hasDecl(assistantBubbleBody, 'max-width', '100%'), '.message.assistant:not(.process) .bubble must enforce max-width:100%');
+  assert.ok(hasDecl(assistantBubbleBody, 'min-width', '0'), '.message.assistant:not(.process) .bubble must enforce min-width:0');
+
+  const preBody = ruleBody('.markdown pre,.process-content pre');
+  assert.ok(hasDecl(preBody, 'max-width', '100%'), '.markdown pre,.process-content pre must enforce max-width:100%');
+  assert.ok(hasDecl(preBody, 'overflow-x', 'auto'), '.markdown pre,.process-content pre must enforce overflow-x:auto');
+
+  const codeWrapBody = ruleBody('.code-block-wrap');
+  assert.ok(hasDecl(codeWrapBody, 'max-width', '100%'), '.code-block-wrap must enforce max-width:100%');
+  assert.ok(hasDecl(codeWrapBody, 'min-width', '0'), '.code-block-wrap must enforce min-width:0');
+
+  const codeWrapPreBody = ruleBody('.code-block-wrap pre');
+  assert.ok(hasDecl(codeWrapPreBody, 'max-width', '100%'), '.code-block-wrap pre must enforce max-width:100%');
+  assert.ok(hasDecl(codeWrapPreBody, 'overflow-x', 'auto'), '.code-block-wrap pre must enforce overflow-x:auto');
+});

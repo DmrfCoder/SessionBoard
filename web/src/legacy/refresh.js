@@ -10,13 +10,24 @@ function refresh(){
   return refreshBusy
 }
 
+let lastSelectedSyncSig='';
+
 async function refreshOnce(){
   try{
     const data=await fetchBoardJson('/api/sessions');
     tasks=data.sessions;
+    const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
       for(const t of tasks)if(readingIds.has(t.session_id)&&t.status==='completed')t.unread=false
+    }
+    if(typeof markedReadStamps!=='undefined'&&markedReadStamps.size){
+      for(const t of tasks){
+        const readStamp=markedReadStamps.get(t.session_id);
+        if(!readStamp)continue;
+        if(t.status==='completed'&&t.content_stamp===readStamp)t.unread=false;
+        else markedReadStamps.delete(t.session_id)
+      }
     }
     antigravityStatus=data.antigravity||null;
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
@@ -31,9 +42,19 @@ async function refreshOnce(){
     }else{
       renderList();
       showTask();
-      const current=tasks.find(x=>x.session_id===selected),behind=!current?.content_stamp||current.content_stamp!==shownStamp||syncFailed||Date.now()-lastMessagesAt>10000;
-      const curRunKey=selected?(selected+':'+(current?.status==='running')):'';
-      if(selected&&serverMessages.length&&typeof lastSelectedRunning!=='undefined'&&lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)renderConversation();
+      const current=tasks.find(x=>x.session_id===selected);
+      const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
+      const syncSigChanged=!!(selected&&!draft&&lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig);
+      lastSelectedSyncSig=curSyncSig;
+      const cachedSel=selected&&typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(selected):null;
+      const cachedBehind=!!(cachedSel?.stamp&&current?.content_stamp&&cachedSel.stamp!==current.content_stamp);
+      const behind=!current?.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      const staleMin=current&&typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(current,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(current):0)/60):0;
+      const subSig=(current?.status==='running'&&Array.isArray(current?.active_subagents)?current.active_subagents:[]).map(s=>(s?.id||'')+':'+(s?.name||'')+':'+(s?.summary||'')+':'+Math.floor(Number(s?.updated_at||0))).join('|');
+      const curRunKey=selected?(selected+':'+(current?.status==='running')+':'+staleMin+':'+subSig):'';
+      if(selected&&!draft&&outboxChanged)renderConversation();
+      else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
       await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
       showSync();

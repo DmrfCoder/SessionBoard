@@ -66,6 +66,69 @@ function configurePreviewDownloadLink(linkEl,downloadUrl,filename){
   }
 }
 
+function configurePreviewCopyContent(data){
+  const btn=$('file-preview-copy-content');
+  if(!btn)return;
+  clearTimeout(btn.resetTimer);
+  btn.disabled=false;
+  delete btn.dataset.copiedState;
+  btn.textContent=uiText('filePreview.copyContent','复制全文');
+  btn.hidden=!(data&&(data.kind==='text'||data.kind==='markdown')&&typeof data.content==='string');
+}
+
+async function copyPreviewContent(){
+  const btn=$('file-preview-copy-content'),cur=previewCurrent?.data;
+  if(!btn||!cur||(cur.kind!=='text'&&cur.kind!=='markdown')||typeof copyText!=='function')return false;
+  const resetAfter=()=>{
+    clearTimeout(btn.resetTimer);
+    btn.resetTimer=setTimeout(()=>{
+      delete btn.dataset.copiedState;
+      btn.textContent=uiText('filePreview.copyContent','复制全文');
+    },1600);
+  };
+  const fullUrl=cur.raw_url||cur.download_url;
+  if(cur.truncated===true&&fullUrl&&typeof cur._fullContent!=='string'){
+    if(btn.disabled)return false;
+    clearTimeout(btn.resetTimer);
+    btn.disabled=true;
+    delete btn.dataset.copiedState;
+    btn.textContent=uiText('filePreview.copyingFull','读取全文中…');
+    try{
+      const resp=await Tatai.net.request(fullUrl,{cache:'no-store',...(previewAbort?.signal?{signal:previewAbort.signal}:{})});
+      if(!resp.ok)throw Error('无法读取全文（HTTP '+resp.status+'）');
+      const fullText=await resp.text();
+      if(!filePreviewOpen||previewCurrent?.data!==cur)return false;
+      cur._fullContent=fullText;
+      btn.disabled=false;
+      const ok=await copyText(fullText);
+      if(!filePreviewOpen||previewCurrent?.data!==cur)return false;
+      if(ok){
+        btn.textContent=uiText('filePreview.copiedContent','已复制全文');
+        btn.dataset.copiedState='ok';
+        resetAfter();
+      }else{
+        delete btn.dataset.copiedState;
+        btn.textContent=uiText('filePreview.tapToFinishCopy','点此完成复制');
+      }
+      return ok;
+    }catch(err){
+      if(!filePreviewOpen||previewCurrent?.data!==cur)return false;
+      btn.disabled=false;
+      btn.textContent=uiText('filePreview.copyFailed','复制失败');
+      btn.dataset.copiedState='err';
+      resetAfter();
+      return false;
+    }
+  }
+  const text=typeof cur._fullContent==='string'?cur._fullContent:String(cur.content??'');
+  const ok=await copyText(text);
+  if(!filePreviewOpen||previewCurrent?.data!==cur)return false;
+  btn.textContent=ok?uiText('filePreview.copiedContent','已复制全文'):uiText('filePreview.copyFailed','复制失败');
+  btn.dataset.copiedState=ok?'ok':'err';
+  resetAfter();
+  return ok;
+}
+
 function renderFilePreview(data,sid){
   revokePreviewBlobs();
   const titleEl=$('file-preview-title'),pathEl=$('file-preview-path'),dl=$('file-preview-download'),body=$('file-preview-body'),back=$('file-preview-back');
@@ -74,6 +137,7 @@ function renderFilePreview(data,sid){
   if(pathEl){pathEl.textContent=(data.path||'')+anchor;pathEl.title=(data.path||'')+anchor}
   if(back)back.title=previewStack.length?'返回上一级预览':'关闭预览';
   configurePreviewDownloadLink(dl,data.kind!=='directory'?data.download_url:null,data.name);
+  configurePreviewCopyContent(data);
   if(!body)return;
   body.replaceChildren();
   if(data.kind==='markdown'){
@@ -85,27 +149,60 @@ function renderFilePreview(data,sid){
   }
   if(data.kind==='directory'){
     const entries=Array.isArray(data.entries)?data.entries:[];
+    const parentDir=typeof data.parent_dir==='string'&&data.parent_dir.trim()?data.parent_dir.trim():'';
     if(data.truncated){const n=document.createElement('div');n.className='preview-notice';n.textContent='目录内容较多，仅显示前 '+entries.length+' 项（共 '+data.total+' 项）。';body.append(n)}
-    if(!entries.length){const e=document.createElement('div');e.className='preview-loading';e.textContent='这个文件夹是空的。';body.append(e);return}
+    const makeParentRow=()=>{
+      const row=document.createElement('button');row.type='button';row.className='preview-dir-row preview-dir-parent';row.title=parentDir;
+      const icon=document.createElement('span');icon.textContent='⤴';
+      const name=document.createElement('span');name.className='preview-dir-name';name.textContent='..（返回上级目录）';
+      const meta=document.createElement('span');meta.className='preview-dir-meta';meta.textContent=parentDir;
+      row.append(icon,name,meta);
+      row.addEventListener('click',()=>openFilePreview(parentDir,{sessionId:sid,push:true}));
+      return row;
+    };
+    if(!entries.length){
+      if(parentDir){
+        const listWrap=document.createElement('div');listWrap.className='preview-dir-list';
+        listWrap.append(makeParentRow());
+        body.append(listWrap);
+      }
+      const e=document.createElement('div');e.className='preview-loading';e.textContent='这个文件夹是空的。';body.append(e);
+      return;
+    }
     const images=entries.filter(item=>item.is_image&&item.raw_url);
     if(images.length){
       const gallery=document.createElement('div');gallery.className='preview-gallery';
+      const thumbItems=[];
       for(const item of images){
         const card=document.createElement('button');card.type='button';card.className='preview-thumb';card.title=item.name;
-        const img=document.createElement('img');img.alt=item.name;img.loading='lazy';
-        Tatai.net.image(item.raw_url,url=>{img.src=url});
+        const img=document.createElement('img');img.alt=item.name;img.decoding='async';
         const cap=document.createElement('span');cap.className='preview-thumb-name';cap.textContent=item.name;
         card.append(img,cap);
+        if(typeof attachManagedImage==='function')attachManagedImage(img,card,item.raw_url,{lazy:true});
+        else{img.loading='lazy';Tatai.net.image(item.raw_url,url=>{img.src=url})}
+        thumbItems.push({item,img});
         card.addEventListener('click',()=>{
+          const openWithGallery=shownUrl=>{
+            const list=[];
+            let clickedIdx=0;
+            for(const entry of thumbItems){
+              const u=entry.img===img?shownUrl:(entry.img.currentSrc||entry.img.src);
+              if(!u)continue;
+              if(entry.img===img)clickedIdx=list.length;
+              list.push({src:u,alt:entry.item.name||'图片'});
+            }
+            openLightbox(shownUrl,item.name,list.length>1?list:null,clickedIdx);
+          };
           const shown=img.currentSrc||img.src;
-          if(shown)openLightbox(shown,item.name);
-          else Tatai.net.image(item.raw_url,url=>openLightbox(url,item.name));
+          if(shown)openWithGallery(shown);
+          else Tatai.net.image(item.raw_url,url=>openWithGallery(url));
         });
         gallery.append(card);
       }
       body.append(gallery);
     }
     const listWrap=document.createElement('div');listWrap.className='preview-dir-list';
+    if(parentDir)listWrap.append(makeParentRow());
     for(const item of entries){
       const row=document.createElement('button');row.type='button';row.className='preview-dir-row';row.title=item.path;
       const icon=document.createElement('span');icon.textContent=item.is_dir?'📁':item.is_image?'🖼️':'📄';
@@ -120,8 +217,9 @@ function renderFilePreview(data,sid){
   }
   if(data.kind==='image'){
     const wrap=document.createElement('div');wrap.className='preview-image-wrap';
-    const img=document.createElement('img');img.alt=data.name||'图片';
-    Tatai.net.image(data.raw_url,url=>{img.src=url});
+    const img=document.createElement('img');img.alt=data.name||'图片';img.decoding='async';
+    if(typeof attachManagedImage==='function')attachManagedImage(img,wrap,data.raw_url,{lazy:false});
+    else Tatai.net.image(data.raw_url,url=>{img.src=url});
     img.addEventListener('click',()=>{
       const shown=img.currentSrc||img.src;
       if(shown)openLightbox(shown,data.name||'图片');
@@ -257,6 +355,7 @@ async function openFilePreview(rawRef,opts={}){
   if(titleEl)titleEl.textContent=displayRef.split('/').filter(Boolean).pop()||'文件预览';
   if(pathEl){pathEl.textContent=displayRef;pathEl.title=displayRef}
   configurePreviewDownloadLink(dl,null,null);
+  configurePreviewCopyContent(null);
   if(body){const loading=document.createElement('div');loading.className='preview-loading';loading.textContent='正在读取预览…';body.replaceChildren(loading)}
   previewAbort?.abort?.();
   const controller=typeof AbortController==='function'?new AbortController():null;
@@ -272,6 +371,7 @@ async function openFilePreview(rawRef,opts={}){
     return data;
   }catch(err){
     if(err?.name==='AbortError'||previewAbort!==controller||!filePreviewOpen)return null;
+    configurePreviewCopyContent(null);
     if(body){const box=document.createElement('div');box.className='preview-error';box.textContent=err?.message||'无法加载文件预览';body.replaceChildren(box)}
     return null;
   }
@@ -293,5 +393,6 @@ function closeFilePreview(fromHistory=false){
   const modal=$('file-preview-modal');if(modal)modal.hidden=true;
   const body=$('file-preview-body');if(body)body.replaceChildren();
   configurePreviewDownloadLink($('file-preview-download'),null,null);
+  configurePreviewCopyContent(null);
   if(!fromHistory&&history.state?.sbFilePreview&&history.length>1)history.back();
 }

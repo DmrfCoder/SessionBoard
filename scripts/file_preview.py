@@ -5,6 +5,7 @@ Antigravity brain artifact paths for an observed session while strictly
 enforcing an allowlist of session/workspace roots plus a hard denylist for
 credentials, keys, and board secrets.
 """
+from collections import deque
 import os
 from pathlib import Path
 import re
@@ -29,7 +30,28 @@ SENSITIVE_DIR_PARTS_LOWER = frozenset({'.ssh', '.gnupg', '.aws', '.kube'})
 SENSITIVE_KEY_NAMES = frozenset({'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa'})
 SENSITIVE_KEY_PREFIXES = ('id_rsa.', 'id_ed25519.', 'id_ecdsa.', 'id_dsa.')
 SENSITIVE_CREDENTIAL_NAMES = frozenset({'.netrc', '.npmrc', '.pypirc', '.git-credentials'})
+SENSITIVE_HISTORY_NAMES = frozenset({
+    '.zsh_history',
+    '.bash_history',
+    '.sh_history',
+    '.python_history',
+    '.psql_history',
+    '.mysql_history',
+})
 SENSITIVE_KEY_EXTS = frozenset({'.pem', '.key', '.p12', '.pfx', '.p8', '.jks', '.keystore', '.mobileprovision'})
+HOME_SENSITIVE_REL_PREFIXES = (
+    ('.codex', 'auth.json'),
+    ('.claude', '.credentials.json'),
+    ('.docker', 'config.json'),
+    ('library', 'mail'),
+    ('library', 'messages'),
+    ('library', 'safari'),
+    ('library', 'accounts'),
+    ('library', 'identityservices'),
+    ('library', 'application support', 'google', 'chrome'),
+    ('library', 'application support', 'firefox'),
+    ('library', 'application support', 'arc'),
+)
 BOARD_SECRET_FILES = frozenset({
     'token',
     'connector-token',
@@ -95,8 +117,8 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024        # 20 MB
 MAX_PDF_BYTES = 25 * 1024 * 1024          # 25 MB
 MAX_RAW_BYTES = 25 * 1024 * 1024          # 25 MB
 MAX_DIR_ENTRIES = 200
-WALK_MAX_DEPTH = 4
-WALK_MAX_ENTRIES = 1500
+WALK_MAX_DEPTH = 6
+WALK_MAX_ENTRIES = 4000
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 
 
@@ -149,7 +171,7 @@ def parse_file_ref(raw_ref, *, home=None):
         text = FILE_URI_PREFIX_RE.sub('', text, count=1)
         text = text.split('#', 1)[0].split('?', 1)[0]
         text = unquote(text)
-        if not text.startswith('/'):
+        if not (text.startswith('/') or text == '~' or text.startswith('~/')):
             raise ValueError('无效的 file:// 路径')
 
     if text == '~' or text.startswith('~/'):
@@ -164,14 +186,10 @@ def parse_file_ref(raw_ref, *, home=None):
 
 
 def safe_user_prefixes(*, home=None):
-    """Standard safe workspace & temporary prefixes permitted for file previews."""
+    """Standard safe user-home & temporary prefixes permitted for file previews."""
     home_path = Path(home) if home else Path.home()
     candidates = [
-        home_path / 'cdProjects',
-        home_path / 'Projects',
-        home_path / 'Desktop',
-        home_path / 'Documents',
-        home_path / 'Downloads',
+        home_path,
         Path('/tmp'),
         Path('/private/tmp'),
         Path('/var/folders'),
@@ -215,7 +233,7 @@ def _board_data_dirs(*, data_dir=None, home=None):
 
 
 def _is_hard_denied(resolved, *, data_dir=None, home=None):
-    """Return True if `resolved` touches any sensitive directory, credential, key, or board secret."""
+    """Return True if `resolved` touches any sensitive directory, credential, key, privacy vault, or board secret."""
     parts = resolved.parts
     for part in parts:
         if part in SENSITIVE_DIR_PARTS or part.lower() in SENSITIVE_DIR_PARTS_LOWER:
@@ -225,12 +243,24 @@ def _is_hard_denied(resolved, *, data_dir=None, home=None):
 
     name = resolved.name
     lower = name.lower()
-    if lower.startswith('.env') or lower.startswith('.local-credentials') or lower in SENSITIVE_CREDENTIAL_NAMES:
+    if (
+        lower.startswith('.env')
+        or lower.startswith('.local-credentials')
+        or lower in SENSITIVE_CREDENTIAL_NAMES
+        or lower in SENSITIVE_HISTORY_NAMES
+    ):
         return True
     if lower in SENSITIVE_KEY_NAMES or any(lower.startswith(prefix) for prefix in SENSITIVE_KEY_PREFIXES):
         return True
     if resolved.suffix.lower() in SENSITIVE_KEY_EXTS:
         return True
+
+    resolved_home = _resolve_safe(Path(home) if home else Path.home())
+    if _is_relative_to(resolved, resolved_home):
+        rel_parts_lower = tuple(part.lower() for part in resolved.relative_to(resolved_home).parts)
+        for prefix in HOME_SENSITIVE_REL_PREFIXES:
+            if rel_parts_lower[:len(prefix)] == prefix:
+                return True
 
     for bdir in _board_data_dirs(data_dir=data_dir, home=home):
         rbdir = _resolve_safe(bdir)
@@ -242,11 +272,34 @@ def _is_hard_denied(resolved, *, data_dir=None, home=None):
             return True
         if resolved.parent == rbdir and (
             lower in BOARD_SECRET_FILES
+            or (lower.startswith('feishu-') and lower.endswith('.json'))
             or lower.startswith('tunnel-ed25519')
             or lower.endswith(BOARD_DB_EXTS)
         ):
             return True
     return False
+
+
+def _within_same_base_prefix(base_dir, cand, prefixes, *, home=None):
+    """Check whether relative `..` traversal from `base_dir` to `cand` stays in the same containment scope.
+
+    When the most specific matching prefix is `$HOME`, scope containment to `base_dir`'s
+    top-level child folder under `$HOME` so relative `..` cannot jump across unrelated
+    top-level folders (e.g. `~/cdProjects/demo -> ../../Documents/...`).
+    """
+    if base_dir is None:
+        return False
+    matching = [p for p in prefixes if _is_relative_to(base_dir, p)]
+    if not matching:
+        return False
+    best_prefix = max(matching, key=lambda p: len(p.parts))
+    resolved_home = _resolve_safe(Path(home) if home else Path.home())
+    if best_prefix == resolved_home:
+        rel_parts = base_dir.relative_to(resolved_home).parts
+        if not rel_parts:
+            return False
+        return _is_relative_to(cand, resolved_home / rel_parts[0])
+    return _is_relative_to(cand, best_prefix)
 
 
 def is_allowed_preview_path(resolved_path, allowed_roots, *, safe_prefixes=None, data_dir=None, home=None):
@@ -259,10 +312,55 @@ def is_allowed_preview_path(resolved_path, allowed_roots, *, safe_prefixes=None,
     return any(_is_relative_to(resolved, root) for root in (*roots, *prefixes))
 
 
-def session_roots(task, *, child_native_ids=(), gemini_home=None, uploads_dir=None, home=None):
-    """Collect session-owned search & allowlist roots `(cwd, brain_dirs, upload_dirs)`."""
+def _find_repo_root(cwd_root, *, prefixes, home=None, data_dir=None):
+    """Walk up from `cwd_root` to find the nearest enclosing `.git`/`.hg` repository root.
+
+    Never returns `cwd_root` itself, `$HOME`, `/`, `/Users`, `/tmp`, or any hard-denied
+    or out-of-prefix directory.
+    """
+    if cwd_root is None:
+        return None
+    resolved_cwd = _resolve_safe(cwd_root)
+    resolved_home = _resolve_safe(Path(home) if home else Path.home())
+    resolved_prefixes = [_resolve_safe(p) for p in (prefixes or ())]
+    stop_roots = {
+        resolved_home,
+        _resolve_safe(Path('/')),
+        _resolve_safe(Path('/Users')),
+        _resolve_safe(Path('/tmp')),
+        _resolve_safe(Path('/private/tmp')),
+        *resolved_prefixes,
+    }
+    for cand in (resolved_cwd, *resolved_cwd.parents):
+        if cand == cand.parent or cand in stop_roots:
+            break
+        if not any(_is_relative_to(cand, p) for p in resolved_prefixes):
+            break
+        if _is_hard_denied(cand, data_dir=data_dir, home=home):
+            continue
+        try:
+            has_vcs = (cand / '.git').exists() or (cand / '.hg').is_dir()
+        except OSError:
+            has_vcs = False
+        if has_vcs:
+            return cand if cand != resolved_cwd else None
+    return None
+
+
+def session_roots(
+    task,
+    *,
+    child_native_ids=(),
+    gemini_home=None,
+    uploads_dir=None,
+    home=None,
+    safe_prefixes=None,
+    data_dir=None,
+):
+    """Collect session-owned search & allowlist roots `(cwd, project_root, brain_dirs, upload_dirs)`."""
     home_path = Path(home) if home else Path.home()
     gemini_base = Path(gemini_home) if gemini_home else (home_path / '.gemini')
+    prefixes = safe_user_prefixes(home=home) if safe_prefixes is None else [_resolve_safe(p) for p in safe_prefixes]
 
     cwd_root = None
     raw_cwd = task.get('cwd') if isinstance(task, dict) else None
@@ -270,6 +368,12 @@ def session_roots(task, *, child_native_ids=(), gemini_home=None, uploads_dir=No
         cand = _resolve_safe(raw_cwd)
         if cand.is_dir():
             cwd_root = cand
+
+    project_root = (
+        _find_repo_root(cwd_root, prefixes=prefixes, home=home, data_dir=data_dir)
+        if cwd_root is not None
+        else None
+    )
 
     brain_dirs = []
     seen_uids = []
@@ -297,11 +401,12 @@ def session_roots(task, *, child_native_ids=(), gemini_home=None, uploads_dir=No
                     upload_dirs.append(cand)
 
     allowed = []
-    for item in ([cwd_root] if cwd_root else []) + brain_dirs + upload_dirs:
-        if item not in allowed:
+    for item in ([cwd_root, project_root] + brain_dirs + upload_dirs):
+        if item is not None and item not in allowed:
             allowed.append(item)
     return {
         'cwd': cwd_root,
+        'project_root': project_root,
         'brain_dirs': brain_dirs,
         'upload_dirs': upload_dirs,
         'allowed_roots': allowed,
@@ -324,9 +429,9 @@ def _bounded_bare_search(filename, roots, allowed_roots, *, safe_prefixes, data_
     for root in roots:
         if root is None or not root.is_dir():
             continue
-        stack = [(root, 0)]
-        while stack and visited < WALK_MAX_ENTRIES:
-            current_dir, depth = stack.pop()
+        queue = deque([(root, 0)])
+        while queue and visited < WALK_MAX_ENTRIES:
+            current_dir, depth = queue.popleft()
             rdir = _resolve_safe(current_dir)
             if rdir in seen_dirs:
                 continue
@@ -358,8 +463,8 @@ def _bounded_bare_search(filename, roots, allowed_roots, *, safe_prefixes, data_
                         except OSError:
                             mtime = 0.0
                         matches.append((mtime, resolved))
-                if is_dir and depth < WALK_MAX_DEPTH:
-                    stack.append((Path(entry.path), depth + 1))
+                if is_dir and depth < WALK_MAX_DEPTH and not _is_hard_denied(rdir / name, data_dir=data_dir, home=home):
+                    queue.append((Path(entry.path), depth + 1))
 
     if not matches:
         return None
@@ -385,24 +490,64 @@ def resolve_preview_path(
     Raises `ValueError` (400), `PermissionError` (403), or `FileNotFoundError` (404).
     """
     clean_ref, line_start, line_end, _ = parse_file_ref(raw_ref, home=home)
+    prefixes = safe_user_prefixes(home=home) if safe_prefixes is None else [_resolve_safe(p) for p in safe_prefixes]
     roots_info = session_roots(
         task,
         child_native_ids=child_native_ids,
         gemini_home=gemini_home,
         uploads_dir=uploads_dir,
         home=home,
+        safe_prefixes=prefixes,
+        data_dir=data_dir,
     )
     allowed_roots = roots_info['allowed_roots']
-    prefixes = safe_user_prefixes(home=home) if safe_prefixes is None else [_resolve_safe(p) for p in safe_prefixes]
+    cwd_root = roots_info['cwd']
+    cwd_allows_scoped_parent = (
+        cwd_root is not None
+        and roots_info.get('project_root') is None
+        and not any(
+            _is_relative_to(cwd_root, _resolve_safe(bd))
+            for bd in _board_data_dirs(data_dir=data_dir, home=home)
+        )
+    )
 
     base_dir = None
     if isinstance(base, str) and base.strip():
         clean_base, _, _, _ = parse_file_ref(base, home=home)
-        resolved_base = _resolve_safe(clean_base)
-        if not is_allowed_preview_path(resolved_base, allowed_roots, safe_prefixes=prefixes, data_dir=data_dir, home=home):
-            raise PermissionError('不允许预览此目录')
-        if resolved_base.is_dir():
-            base_dir = resolved_base
+        if os.path.isabs(clean_base):
+            resolved_base = _resolve_safe(clean_base)
+            if not is_allowed_preview_path(resolved_base, allowed_roots, safe_prefixes=prefixes, data_dir=data_dir, home=home):
+                raise PermissionError('不允许预览此目录')
+            if resolved_base.is_dir():
+                base_dir = resolved_base
+        else:
+            if '\x00' in clean_base or clean_base.startswith('\\'):
+                raise PermissionError('不允许预览此目录')
+            base_has_parent = '..' in Path(clean_base.replace('\\', '/')).parts
+            base_denied = False
+            for root in allowed_roots:
+                cand_base = _resolve_safe(root / clean_base)
+                if _is_hard_denied(cand_base, data_dir=data_dir, home=home):
+                    base_denied = True
+                    continue
+                if base_has_parent:
+                    same_cwd_prefix = (
+                        cwd_allows_scoped_parent
+                        and root == cwd_root
+                        and _within_same_base_prefix(root, cand_base, prefixes, home=home)
+                    )
+                    in_session_bounds = any(_is_relative_to(cand_base, ar) for ar in allowed_roots)
+                    if not (in_session_bounds or same_cwd_prefix):
+                        base_denied = True
+                        continue
+                if not is_allowed_preview_path(cand_base, allowed_roots, safe_prefixes=prefixes, data_dir=data_dir, home=home):
+                    base_denied = True
+                    continue
+                if cand_base.is_dir():
+                    base_dir = cand_base
+                    break
+            if base_dir is None and base_denied:
+                raise PermissionError('不允许预览此目录')
 
     # Case 1: Absolute path
     if os.path.isabs(clean_ref):
@@ -458,10 +603,13 @@ def resolve_preview_path(
                 continue
             if rel_has_parent:
                 # Relative `..` may stay inside the root, inside session-owned allowed_roots,
-                # or within the same safe prefix that `base_dir` came from.
+                # or within the same scoped prefix for `base_dir` or a non-Git custom folder `cwd`.
                 same_base_prefix = (
-                    base_dir is not None
-                    and any(_is_relative_to(base_dir, p) and _is_relative_to(cand, p) for p in prefixes)
+                    (
+                        (base_dir is not None and root == base_dir)
+                        or (cwd_allows_scoped_parent and root == cwd_root)
+                    )
+                    and _within_same_base_prefix(root, cand, prefixes, home=home)
                 )
                 in_session_bounds = _is_relative_to(cand, root) or any(_is_relative_to(cand, ar) for ar in allowed_roots)
                 if not (in_session_bounds or same_base_prefix):
@@ -481,7 +629,10 @@ def resolve_preview_path(
         # Deny bare sensitive filenames immediately even before walking
         if _is_hard_denied(search_roots[0] / clean_ref, data_dir=data_dir, home=home):
             raise PermissionError('不允许预览此路径')
-        walk_roots = [r for r in ([base_dir, roots_info['cwd']] + roots_info['brain_dirs']) if r is not None]
+        walk_roots = []
+        for r in ([base_dir, roots_info['cwd'], roots_info.get('project_root')] + roots_info['brain_dirs']):
+            if r is not None and r not in walk_roots:
+                walk_roots.append(r)
         found = _bounded_bare_search(
             clean_ref,
             walk_roots,
@@ -550,6 +701,19 @@ def build_preview_payload(
     """Build the JSON preview payload for an already-authorized `resolved_path`."""
     resolved = _resolve_safe(resolved_path)
     prefixes = safe_user_prefixes(home=home) if safe_prefixes is None else [_resolve_safe(p) for p in safe_prefixes]
+    resolved_home = _resolve_safe(Path(home) if home else Path.home())
+    parent_cand = resolved.parent if resolved != resolved.parent and resolved != resolved_home else None
+    parent_allowed = (
+        parent_cand is not None
+        and is_allowed_preview_path(
+            parent_cand,
+            allowed_roots,
+            safe_prefixes=prefixes,
+            data_dir=data_dir,
+            home=home,
+        )
+    )
+    parent_dir = str(parent_cand) if parent_allowed else None
 
     st = resolved.stat()
     if stat.S_ISDIR(st.st_mode):
@@ -595,6 +759,7 @@ def build_preview_payload(
             'name': resolved.name or str(resolved),
             'path': str(resolved),
             'dir': str(resolved),
+            'parent_dir': parent_dir,
             'entries': raw_entries[:MAX_DIR_ENTRIES],
             'total': total,
             'truncated': total > MAX_DIR_ENTRIES,
@@ -617,10 +782,11 @@ def build_preview_payload(
             'kind': 'markdown',
             'name': resolved.name,
             'path': str(resolved),
-            'dir': str(resolved.parent),
+            'dir': parent_dir,
             'size': size,
             'content': text,
             'truncated': truncated,
+            'raw_url': raw_url,
             'download_url': download_url,
         }
         if line_start is not None:
@@ -633,7 +799,7 @@ def build_preview_payload(
             'kind': 'image',
             'name': resolved.name,
             'path': str(resolved),
-            'dir': str(resolved.parent),
+            'dir': parent_dir,
             'size': size,
             'raw_url': raw_url,
             'download_url': download_url,
@@ -644,7 +810,7 @@ def build_preview_payload(
             'kind': 'pdf',
             'name': resolved.name,
             'path': str(resolved),
-            'dir': str(resolved.parent),
+            'dir': parent_dir,
             'size': size,
             'raw_url': raw_url,
             'download_url': download_url,
@@ -664,7 +830,7 @@ def build_preview_payload(
             'kind': 'text',
             'name': resolved.name,
             'path': str(resolved),
-            'dir': str(resolved.parent),
+            'dir': parent_dir,
             'size': size,
             'language': LANGUAGE_BY_EXT.get(ext, 'text'),
             'content': text,
@@ -672,6 +838,7 @@ def build_preview_payload(
             'line_start': line_start,
             'line_end': line_end,
             'truncated': truncated,
+            'raw_url': raw_url,
             'download_url': download_url,
         }
 
@@ -679,7 +846,7 @@ def build_preview_payload(
         'kind': 'binary',
         'name': resolved.name,
         'path': str(resolved),
-        'dir': str(resolved.parent),
+        'dir': parent_dir,
         'size': size,
         'download_url': download_url,
     }

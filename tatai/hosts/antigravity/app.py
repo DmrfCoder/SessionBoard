@@ -103,6 +103,19 @@ def wake_antigravity_app(now=None, *, force=False):
         return False
 
 
+def wake_antigravity_app_async(*, force=False):
+    """Trigger `wake_antigravity_app` on a daemon thread without blocking HTTP responses."""
+    if not ANTIGRAVITY_WAKE_ENABLED or sys.platform != 'darwin':
+        return False
+    threading.Thread(
+        target=wake_antigravity_app,
+        kwargs={'force': force} if force else {},
+        daemon=True,
+        name='agy-wake',
+    ).start()
+    return True
+
+
 def _pid_is_alive(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
@@ -725,7 +738,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
         now=now,
     )
     if not connected:
-        wake_antigravity_app()
+        wake_antigravity_app_async()
     return job
 
 

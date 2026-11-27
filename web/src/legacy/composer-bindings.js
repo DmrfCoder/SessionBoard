@@ -38,6 +38,7 @@ $('form').addEventListener('submit',event=>{
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   pendingPhotos=[];
+  if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.clear(id,{revoke:false});
   $('photo-input').value='';
   renderPendingPhotos();
   $('prompt').value='';

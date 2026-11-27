@@ -55,7 +55,7 @@ function nextStepNode(step){
   box.append(ask);
   const row=document.createElement('div');
   row.className='next-step-actions';
-  const pending=optimisticItems(selected).some(x=>!['failed','canceled'].includes(x.state));
+  const pending=optimisticItems(selected).some(x=>!['failed','canceled','uncertain','moved'].includes(x.state));
   let appOnly=false;
   for(const [index,action] of step.actions.entries()){
     const button=document.createElement('button');
@@ -102,17 +102,26 @@ async function dismissOutbox(item){
   if(!id||item.dismissing)return;
   item.dismissing=true;
   try{
-    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dismiss:item.requestId})});
-    if(!response.ok&&response.status!==404){
-      const data=await readJson(response).catch(()=>({}));
-      throw Error(data.error||'移除失败')
+    let postOk=true;
+    try{
+      const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dismiss:item.requestId})});
+      if(!response.ok&&response.status!==404){
+        const data=await readJson(response).catch(()=>({}));
+        throw Error(data.error||'移除失败')
+      }
+    }catch(err){
+      if(item.fromServer)throw err;
+      postOk=false
     }
     const list=optimisticItems(id),idx=list.findIndex(x=>x.requestId===item.requestId);
     if(idx>=0){
       for(const photo of list[idx].photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
       list.splice(idx,1)
     }
-    if(selected===id){renderConversation();await refreshFollowup()}
+    if(selected===id){
+      renderConversation();
+      if(postOk&&typeof refreshFollowup==='function')await refreshFollowup()
+    }
   }catch(e){
     item.dismissing=false;
     if(selected===id){
@@ -133,6 +142,14 @@ function optimisticNode(item){
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
   state.textContent=item.state==='sending'?'发送中…':item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
   head.append(label,state);
+  if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9&&typeof dateTime!=='undefined'&&typeof dateTime?.format==='function'){
+    const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);
+    if(!Number.isNaN(d.getTime())){
+      const when=document.createElement('span');
+      when.textContent=dateTime.format(d);
+      head.append(when)
+    }
+  }
   if(item.state==='moved'&&item.movedTo){
     const target=item.movedTo;
     state.classList.add('moved-link');
@@ -152,12 +169,12 @@ function optimisticNode(item){
     });
     head.append(retry)
   }
-  if(item.state==='failed'||item.state==='canceled'){
+  if(item.state==='failed'||item.state==='canceled'||item.state==='uncertain'){
     const dismiss=document.createElement('button');
     dismiss.className='dismiss-button';
     dismiss.type='button';
     dismiss.textContent='移除';
-    dismiss.title='从所有设备移除这条未执行的追问记录';
+    dismiss.title=item.state==='uncertain'?'移除这条待核对记录':'从所有设备移除这条未执行的追问记录';
     dismiss.addEventListener('click',()=>dismissOutbox(item));
     head.append(dismiss)
   }
@@ -194,13 +211,17 @@ function optimisticNode(item){
     for(const img of item.images){
       const link=document.createElement('a');
       link.className='attachment';
-      Tatai.net.image(img.url,url=>link.href=url);
       link.target='_blank';
       link.rel='noopener noreferrer';
       const preview=document.createElement('img');
-      Tatai.net.image(img.url,url=>preview.src=url);
       preview.alt=img.alt||'图片';
-      preview.loading='lazy';
+      preview.decoding='async';
+      if(typeof attachManagedImage==='function'){
+        attachManagedImage(preview,link,img.url,{onUrl:url=>{link.href=url}});
+      }else{
+        Tatai.net.image(img.url,url=>{link.href=url;preview.src=url});
+        if(!/^(?:blob|data):/i.test(preview.getAttribute?.('src')||preview.src||''))preview.loading='lazy';
+      }
       const caption=document.createElement('span');
       caption.textContent=img.alt||'图片';
       link.append(preview,caption);

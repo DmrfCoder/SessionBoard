@@ -12,6 +12,7 @@ import re
 import sqlite3
 import stat
 import threading
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 from antigravity_followups import BOARD_MARKER, BOARD_QUESTION_GUIDANCE
@@ -45,10 +46,21 @@ IMAGE_TYPES = {
 }
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TEMPORARY_ROOTS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
+BACKGROUND_TASK_RE = re.compile(r'background task with task id:\s*([0-9a-fA-F-]+/task-\d+)')
+_BG_TASK_TAIL_BYTES = 512 * 1024
+_BG_TASK_MAX_AGE_SECONDS = 7200
 
 _paths = {}
 _annotation_cache = {}
 _unarchived_bg_ids = set()
+_background_task_cache = {}
+_BACKGROUND_TASK_CACHE_MAX = 512
+_subagent_step_cache = {}
+_SUBAGENT_STEP_CACHE_MAX = 128
+_SUBAGENT_STEP_TAIL_BYTES = 48 * 1024
+_subagent_parent_cache = {}
+_SUBAGENT_PARENT_CACHE_TTL = 10.0
+_SUBAGENT_PARENT_CACHE_MAX = 64
 _lock = threading.Lock()
 
 
@@ -117,6 +129,10 @@ def _decode_arg(value):
     if not isinstance(value, str):
         return value
     text = value.strip()
+    if text == 'true':
+        return True
+    if text == 'false':
+        return False
     if len(text) >= 2 and ((text[0] == '"' and text[-1] == '"')
                            or (text[0] == '[' and text[-1] == ']')
                            or (text[0] == '{' and text[-1] == '}')):
@@ -197,6 +213,37 @@ def _summarize_tool_calls(tool_calls):
     if len(order) > 6:
         parts.append(f'另有 {len(order) - 6} 项调用')
     return ' · '.join(parts)
+
+
+def _clean_single_line(text, limit=100):
+    if not isinstance(text, str):
+        return ''
+    first = next((line.strip() for line in text.splitlines() if line.strip()), '')
+    compact = ' '.join(first.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit - 1].rstrip() + '…'
+
+
+def summarize_tool_activity(tool_name, tool_args=None):
+    """Format a concise plain-text 1-line summary (<= 100 chars) for a live tool call."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return ''
+    raw = _summarize_one_tool({
+        'name': tool_name.strip(),
+        'args': tool_args if isinstance(tool_args, dict) else {},
+    })
+    if not raw:
+        return ''
+    return _clean_single_line(raw.replace('`', ''), 100)
+
+
+def _is_monitor_agent(name):
+    """Return True for Swarm's standing `monitor` watchdog worker."""
+    if not isinstance(name, str):
+        return False
+    low = name.strip().lower()
+    return low == 'monitor' or low.startswith('monitor-')
 
 
 def extract_board_followup(raw_content, request_id=None):
@@ -774,15 +821,175 @@ def _open_readonly_sqlite(path):
     return None
 
 
-def desktop_summaries(gemini_home=None):
+def _read_tail_records(chosen, tail_bytes=64 * 1024):
+    """Read complete JSONL dict records from the tail of `chosen` (oldest-to-newest)."""
+    try:
+        with chosen.open('rb') as stream:
+            stream.seek(0, 2)
+            size = stream.tell()
+            if size == 0:
+                return [], 0, size
+            offset = max(0, size - tail_bytes)
+            stream.seek(offset)
+            data = stream.read()
+    except OSError:
+        return [], 0, 0
+    last_nl = data.rfind(b'\n')
+    if last_nl >= 0:
+        chunk = data[:last_nl + 1]
+    elif offset == 0:
+        chunk = data
+    else:
+        return [], offset, size
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    records = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records, offset, size
+
+
+def _is_daemon_tool_call(call):
+    if not isinstance(call, dict) or call.get('name') not in {'run_command', 'schedule'}:
+        return False
+    args = _decode_arg(call.get('args'))
+    if not isinstance(args, dict):
+        return False
+    return _decode_arg(args.get('IsDaemon')) is True
+
+
+def _killed_task_ids(tool_calls):
+    killed = []
+    if not isinstance(tool_calls, list):
+        return killed
+    for call in tool_calls:
+        if not isinstance(call, dict) or call.get('name') != 'manage_task':
+            continue
+        args = _decode_arg(call.get('args'))
+        if not isinstance(args, dict):
+            continue
+        if _decode_arg(args.get('Action')) == 'kill':
+            tid = _decode_arg(args.get('TaskId'))
+            if isinstance(tid, str) and tid:
+                killed.append(tid)
+    return killed
+
+
+def _parse_active_background_tasks(resolved):
+    """Scan tail of transcript and return {task_id: created_ts} for unfinished non-daemon tasks."""
+    records, _offset, _size = _read_tail_records(resolved, tail_bytes=_BG_TASK_TAIL_BYTES)
+    active_tasks = {}  # task_id -> (created_ts, record_idx)
+    pending_calls = []
+    generic_idx = 0
+    last_text_reply_idx = -1
+    last_planner_is_swarm_wait = False
+    last_swarm_wait_idx = -1
+
+    for idx, record in enumerate(records):
+        step_type = record.get('type')
+        if step_type == 'USER_INPUT':
+            last_planner_is_swarm_wait = False
+        elif step_type == 'PLANNER_RESPONSE':
+            raw_calls = record.get('tool_calls')
+            pending_calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
+            generic_idx = 0
+            for tid in _killed_task_ids(pending_calls):
+                active_tasks.pop(tid, None)
+            if pending_calls:
+                last_planner_is_swarm_wait = any(tc.get('name') == 'swarm_wait' for tc in pending_calls)
+                if last_planner_is_swarm_wait:
+                    last_swarm_wait_idx = idx
+            else:
+                last_planner_is_swarm_wait = False
+                content = record.get('content')
+                if record.get('source') in {'MODEL', None} and isinstance(content, str) and content.strip():
+                    last_text_reply_idx = idx
+        elif step_type == 'GENERIC':
+            matched_call = pending_calls[generic_idx] if generic_idx < len(pending_calls) else None
+            generic_idx += 1
+            if record.get('status') == 'RUNNING':
+                content = record.get('content')
+                if isinstance(content, str):
+                    match = BACKGROUND_TASK_RE.search(content)
+                    if match:
+                        if matched_call is not None and matched_call.get('name') in {'run_command', 'schedule'}:
+                            is_daemon = _is_daemon_tool_call(matched_call)
+                        else:
+                            has_daemon = any(_is_daemon_tool_call(tc) for tc in pending_calls)
+                            has_non_daemon_bg = any(
+                                tc.get('name') in {'run_command', 'schedule'} and not _is_daemon_tool_call(tc)
+                                for tc in pending_calls
+                            )
+                            is_daemon = has_daemon and not has_non_daemon_bg
+                        if not is_daemon:
+                            active_tasks[match.group(1)] = (_parse_timestamp(record.get('created_at')) or 0.0, idx)
+        elif step_type == 'SYSTEM_MESSAGE':
+            content = record.get('content')
+            if isinstance(content, str) and active_tasks:
+                for tid in list(active_tasks):
+                    if f'sender={tid}' in content or f'Task id "{tid}"' in content:
+                        active_tasks.pop(tid, None)
+
+    if last_planner_is_swarm_wait and last_text_reply_idx >= 0 and last_swarm_wait_idx > last_text_reply_idx:
+        for tid, (_ts, started_idx) in list(active_tasks.items()):
+            if started_idx < last_text_reply_idx:
+                active_tasks.pop(tid, None)
+
+    return {tid: ts for tid, (ts, _idx) in active_tasks.items()}
+
+
+def has_active_background_task(path, *, now=None):
+    """Return True if the transcript has an unfinished non-daemon background task."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return False
+    try:
+        resolved = chosen.resolve()
+        st = resolved.stat()
+    except OSError:
+        return False
+    cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
+    with _lock:
+        cached = _background_task_cache.get(cache_key)
+    if cached is None:
+        parsed = _parse_active_background_tasks(resolved)
+        with _lock:
+            if len(_background_task_cache) >= _BACKGROUND_TASK_CACHE_MAX:
+                _background_task_cache.clear()
+            _background_task_cache[cache_key] = dict(parsed)
+        active = parsed
+    else:
+        active = cached
+    if not active:
+        return False
+    effective_now = time.time() if now is None else now
+    for ts in active.values():
+        if effective_now and ts and (effective_now - ts) > _BG_TASK_MAX_AGE_SECONDS:
+            continue
+        return True
+    return False
+
+
+def _scan_desktop_summaries(gemini_home=None):
     """Read Antigravity's conversation_summaries.db across app data dirs (read only).
 
-    Returns `(summaries_by_id, subagent_ids)`. Subagents (nested, named agents,
-    child conversations, or killed/non-user cascades) are collected in
-    `subagent_ids` and never included in `summaries_by_id`.
+    Returns `(summaries_by_id, subagent_ids, children_map)`. Subagents (nested,
+    named agents, child conversations, or killed/non-user cascades) are
+    collected in `subagent_ids` and never included in `summaries_by_id`.
+    Non-killed child rows are indexed in `children_map` by `parent_conversation_id`.
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
     summaries, subagents = {}, set()
+    parent_by_child = {}
+    child_rows = {}
     for app in APP_DIRS:
         db_path = base / app / 'conversation_summaries.db'
         try:
@@ -796,13 +1003,22 @@ def desktop_summaries(gemini_home=None):
             continue
         try:
             try:
-                for row in conn.execute('SELECT conversation_id FROM conversation_parents'):
-                    cid = row[0]
+                for row in conn.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
+                    cid, parent_id = row[0], row[1]
                     if isinstance(cid, str) and UUID_RE.fullmatch(cid):
                         subagents.add(cid)
                         summaries.pop(cid, None)
+                        if isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id) and parent_id != cid:
+                            parent_by_child[cid] = parent_id
             except sqlite3.Error:
-                pass
+                try:
+                    for row in conn.execute('SELECT conversation_id FROM conversation_parents'):
+                        cid = row[0]
+                        if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+                            subagents.add(cid)
+                            summaries.pop(cid, None)
+                except sqlite3.Error:
+                    pass
             rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
         except sqlite3.Error:
             rows = []
@@ -813,33 +1029,398 @@ def desktop_summaries(gemini_home=None):
             cid = data.get('conversation_id')
             if not isinstance(cid, str) or not UUID_RE.fullmatch(cid):
                 continue
-            if (cid in subagents
-                    or bool(data.get('parent_conversation_id'))
-                    or (isinstance(data.get('nesting_depth'), int) and data['nesting_depth'] > 0)
-                    or bool(data.get('agent_name'))):
+            status = data.get('status') or ''
+            not_idle = bool(data.get('not_fully_idle'))
+            killed = bool(data.get('killed'))
+            updated_at = _parse_timestamp(data.get('last_modified_time')) or 0.0
+            raw_parent = data.get('parent_conversation_id')
+            parent_id = (raw_parent if isinstance(raw_parent, str) and UUID_RE.fullmatch(raw_parent) and raw_parent != cid
+                         else parent_by_child.get(cid))
+            is_subagent = (
+                cid in subagents
+                or bool(raw_parent)
+                or (isinstance(data.get('nesting_depth'), int) and data['nesting_depth'] > 0)
+                or bool(data.get('agent_name'))
+            )
+            if is_subagent:
+                if parent_id:
+                    prev_child = child_rows.get(cid)
+                    replace = (
+                        prev_child is None
+                        or updated_at > prev_child['updated_at']
+                        or (
+                            updated_at == prev_child['updated_at']
+                            and not killed
+                            and (
+                                prev_child['killed']
+                                or (status == 'CASCADE_RUN_STATUS_RUNNING' and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
+                                or (not_idle and not prev_child['not_fully_idle'] and prev_child['status'] != 'CASCADE_RUN_STATUS_RUNNING')
+                            )
+                        )
+                    )
+                    if replace:
+                        raw_agent = data.get('agent_name')
+                        agent_name = raw_agent.strip()[:80] if isinstance(raw_agent, str) else ''
+                        raw_child_title = data.get('title')
+                        child_title = raw_child_title.strip()[:120] if isinstance(raw_child_title, str) else ''
+                        child_rows[cid] = {
+                            'cid': cid,
+                            'parent_id': parent_id,
+                            'status': status,
+                            'not_fully_idle': not_idle,
+                            'killed': killed,
+                            'app': app,
+                            'agent_name': agent_name,
+                            'title': child_title,
+                            'updated_at': updated_at,
+                        }
                 subagents.add(cid)
                 summaries.pop(cid, None)
                 continue
-            if data.get('killed'):
+            if killed:
                 continue
-            updated_at = _parse_timestamp(data.get('last_modified_time')) or 0.0
             previous = summaries.get(cid)
             if previous and previous.get('updated_at', 0.0) > updated_at:
                 continue
             raw_title = data.get('title')
             title = raw_title.strip()[:500] if isinstance(raw_title, str) and raw_title.strip() else None
-            status = data.get('status') or ''
-            not_idle = bool(data.get('not_fully_idle'))
             summaries[cid] = {
                 'native_session_id': cid,
                 'summary_title': title,
                 'cwd': _workspace_cwd(data.get('workspace_uris')) or (previous or {}).get('cwd'),
                 'updated_at': updated_at,
                 'prompt_at': _parse_timestamp(data.get('last_user_input_time')),
+                'status': status,
+                'not_fully_idle': not_idle,
                 'running': status == 'CASCADE_RUN_STATUS_RUNNING' or not_idle,
                 'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
                 'app_dir': app,
             }
+
+    children_map = {}
+    for info in child_rows.values():
+        if info['killed']:
+            continue
+        children_map.setdefault(info['parent_id'], []).append({
+            'cid': info['cid'],
+            'status': info['status'],
+            'not_fully_idle': info['not_fully_idle'],
+            'app': info['app'],
+            'agent_name': info['agent_name'],
+            'title': info['title'],
+            'updated_at': info['updated_at'],
+        })
+    return summaries, subagents, children_map
+
+
+def _descendant_transcript(cid, app, gemini_home=None):
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    if app:
+        logs = base / app / 'brain' / cid / '.system_generated' / 'logs'
+        chosen = preferred_transcript(logs / 'transcript.jsonl') or preferred_transcript(logs / 'transcript_full.jsonl')
+        if chosen is not None:
+            return chosen
+    return find_transcript(cid, gemini_home=base)
+
+
+def _collect_descendants(cid, children_map):
+    descendants = []
+    if cid and children_map:
+        visited = {cid}
+        queue = list(children_map.get(cid) or [])
+        while queue:
+            child = queue.pop(0)
+            child_cid = child.get('cid')
+            if not child_cid or child_cid in visited:
+                continue
+            visited.add(child_cid)
+            descendants.append(child)
+            if child_cid in children_map:
+                queue.extend(children_map[child_cid])
+    return descendants
+
+
+def _latest_subagent_step(desc_path):
+    """Return (summary, step_ts) from the latest MODEL PLANNER_RESPONSE in the tail (cached)."""
+    if desc_path is None:
+        return '', 0.0
+    try:
+        resolved = Path(desc_path).resolve()
+        st = resolved.stat()
+    except OSError:
+        return '', 0.0
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _lock:
+        cached = _subagent_step_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    records, _offset, _size = _read_tail_records(resolved, tail_bytes=_SUBAGENT_STEP_TAIL_BYTES)
+    summary = ''
+    step_ts = 0.0
+    for record in reversed(records):
+        if not isinstance(record, dict):
+            continue
+        if record.get('type') != 'PLANNER_RESPONSE':
+            continue
+        if record.get('source') not in {'MODEL', None}:
+            continue
+        ts = _parse_timestamp(record.get('created_at')) or 0.0
+        tool_calls = record.get('tool_calls')
+        if isinstance(tool_calls, list) and tool_calls:
+            raw = _summarize_tool_calls(tool_calls)
+            if raw:
+                summary = _clean_single_line(raw.replace('`', ''), 100)
+                step_ts = ts
+                break
+        content = record.get('content')
+        if isinstance(content, str) and content.strip():
+            summary = _clean_single_line(content, 100)
+            step_ts = ts
+            break
+
+    result = (summary, step_ts)
+    with _lock:
+        if len(_subagent_step_cache) >= _SUBAGENT_STEP_CACHE_MAX:
+            _subagent_step_cache.clear()
+        _subagent_step_cache[cache_key] = result
+    return result
+
+
+def _load_parent_index(base):
+    """Build {cid: parent_id}, {cid: agent_name}, {cid: title} from conversation_summaries.db with TTL + stat cache."""
+    fingerprint = []
+    db_paths = []
+    for app in APP_DIRS:
+        db_path = base / app / 'conversation_summaries.db'
+        try:
+            info = db_path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                fingerprint.append((app, info.st_mtime_ns, info.st_size))
+                db_paths.append(db_path)
+        except OSError:
+            continue
+    key = (str(base), tuple(fingerprint))
+    now = time.monotonic()
+    with _lock:
+        cached = _subagent_parent_cache.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+    parents = {}
+    names = {}
+    titles = {}
+    for db_path in db_paths:
+        conn = _open_readonly_sqlite(db_path)
+        if conn is None:
+            continue
+        try:
+            try:
+                for row in conn.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
+                    cid, parent_id = row[0], row[1]
+                    if (isinstance(cid, str) and UUID_RE.fullmatch(cid)
+                            and isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id)
+                            and parent_id != cid):
+                        parents[cid] = parent_id
+            except sqlite3.Error:
+                pass
+            try:
+                rows = conn.execute(
+                    'SELECT conversation_id, parent_conversation_id, agent_name, title FROM conversation_summaries'
+                ).fetchall()
+            except sqlite3.Error:
+                try:
+                    rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
+                except sqlite3.Error:
+                    rows = []
+            for row in rows:
+                data = dict(row)
+                cid = data.get('conversation_id')
+                if not isinstance(cid, str) or not UUID_RE.fullmatch(cid):
+                    continue
+                raw_parent = data.get('parent_conversation_id')
+                if isinstance(raw_parent, str) and UUID_RE.fullmatch(raw_parent) and raw_parent != cid:
+                    parents[cid] = raw_parent
+                raw_agent = data.get('agent_name')
+                if isinstance(raw_agent, str) and raw_agent.strip():
+                    names[cid] = raw_agent.strip()[:80]
+                raw_title = data.get('title')
+                if isinstance(raw_title, str) and raw_title.strip():
+                    titles[cid] = raw_title.strip()[:120]
+        finally:
+            conn.close()
+
+    index = (parents, names, titles)
+    with _lock:
+        if len(_subagent_parent_cache) >= _SUBAGENT_PARENT_CACHE_MAX:
+            _subagent_parent_cache.clear()
+        _subagent_parent_cache[key] = (now + _SUBAGENT_PARENT_CACHE_TTL, index)
+    return index
+
+
+def subagent_parent_info(native_id, gemini_home=None):
+    """Walk parent links in conversation_summaries.db up to the root human conversation.
+
+    Returns `(root_native_id, agent_name)` or `(None, '')` when unknown.
+    """
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
+        return None, ''
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    parents, names, titles = _load_parent_index(base)
+    cur = native_id
+    seen = {cur}
+    root = None
+    for _ in range(16):
+        nxt = parents.get(cur)
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        root = nxt
+        cur = nxt
+    if not root:
+        return None, ''
+    return root, (names.get(native_id) or titles.get(native_id) or '')
+
+
+def _has_active_background_work(cid, children_map, transcripts=None, now=None, *, gemini_home=None, root_transcript=None):
+    """Return True if `cid` has a running descendant or unfinished non-daemon background task."""
+    descendants = _collect_descendants(cid, children_map)
+
+    for child in descendants:
+        if child.get('status') == 'CASCADE_RUN_STATUS_RUNNING':
+            return True
+
+    root_path = preferred_transcript(root_transcript) if root_transcript else None
+    if root_path is None and transcripts and cid in transcripts:
+        entry = transcripts[cid]
+        cand = entry[0] if isinstance(entry, tuple) else entry
+        root_path = preferred_transcript(cand)
+    if root_path is None and cid:
+        root_path = find_transcript(cid, gemini_home=gemini_home)
+    if root_path is not None and has_active_background_task(root_path, now=now):
+        return True
+
+    for child in descendants:
+        if not child.get('not_fully_idle'):
+            continue
+        desc_path = _descendant_transcript(child['cid'], child.get('app'), gemini_home=gemini_home)
+        if desc_path is not None and has_active_background_task(desc_path, now=now):
+            return True
+
+    return False
+
+
+def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=None, gemini_home=None):
+    status = summary.pop('status', '') or ''
+    not_idle = bool(summary.pop('not_fully_idle', False))
+    if status == 'CASCADE_RUN_STATUS_RUNNING':
+        summary['running'] = True
+        summary['idle'] = False
+    elif status == 'CASCADE_RUN_STATUS_IDLE':
+        if not not_idle:
+            summary['running'] = False
+            summary['idle'] = True
+        else:
+            active = _has_active_background_work(
+                cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
+            )
+            summary['running'] = active
+            summary['idle'] = not active
+    else:
+        if not not_idle:
+            summary['running'] = False
+            summary['idle'] = False
+        else:
+            active = _has_active_background_work(
+                cid, children_map, transcripts=transcripts, now=now, gemini_home=gemini_home,
+            )
+            summary['running'] = active
+            summary['idle'] = False
+
+    parent_running = bool(summary.get('running'))
+    subagent_activity_at = 0.0
+    active_subagents = []
+    for child in _collect_descendants(cid, children_map):
+        agent_name = child.get('agent_name') or ''
+        if _is_monitor_agent(agent_name):
+            continue
+        desc_updated_at = float(child.get('updated_at') or 0.0)
+        child_running = child.get('status') == 'CASCADE_RUN_STATUS_RUNNING'
+        child_not_idle = bool(child.get('not_fully_idle'))
+        desc_path = None
+        if child_running or child_not_idle or parent_running:
+            desc_path = _descendant_transcript(child['cid'], child.get('app'), gemini_home=gemini_home)
+            if desc_path is not None:
+                try:
+                    desc_mtime = desc_path.stat().st_mtime
+                except OSError:
+                    desc_mtime = 0.0
+                if desc_mtime > desc_updated_at:
+                    desc_updated_at = desc_mtime
+        if desc_updated_at > subagent_activity_at:
+            subagent_activity_at = desc_updated_at
+
+        is_active = child_running or (
+            child_not_idle
+            and desc_path is not None
+            and has_active_background_task(desc_path, now=now)
+        )
+        if is_active:
+            step_summary, step_ts = _latest_subagent_step(desc_path) if desc_path is not None else ('', 0.0)
+            if step_ts > desc_updated_at:
+                desc_updated_at = step_ts
+            if desc_updated_at > subagent_activity_at:
+                subagent_activity_at = desc_updated_at
+            active_subagents.append({
+                'id': child['cid'][:8],
+                'name': agent_name or child.get('title') or '子代理',
+                'summary': step_summary,
+                'updated_at': desc_updated_at,
+            })
+
+    if subagent_activity_at > 0:
+        summary['subagent_activity_at'] = subagent_activity_at
+    if parent_running and active_subagents:
+        active_subagents.sort(key=lambda s: (s.get('updated_at') or 0.0, s.get('name') or ''), reverse=True)
+        summary['active_subagents'] = active_subagents[:6]
+    else:
+        summary['active_subagents'] = []
+
+
+def conversation_has_active_background_work(native_session_id, transcript_path=None, gemini_home=None, *, now=None):
+    """Return True if a Stop(fullyIdle=False) conversation still has real active background work."""
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    valid_id = isinstance(native_session_id, str) and bool(UUID_RE.fullmatch(native_session_id))
+    chosen = preferred_transcript(transcript_path) if transcript_path else None
+    if chosen is None and valid_id:
+        chosen = find_transcript(native_session_id, gemini_home=base)
+    summaries, _subagents, children_map = _scan_desktop_summaries(base) if valid_id else ({}, set(), {})
+    in_db = valid_id and (native_session_id in summaries or native_session_id in children_map)
+    if chosen is None and not in_db:
+        return True
+    effective_now = time.time() if now is None else now
+    return _has_active_background_work(
+        native_session_id if valid_id else None,
+        children_map,
+        transcripts={native_session_id: (chosen, 0.0)} if (valid_id and chosen is not None) else None,
+        now=effective_now,
+        gemini_home=base,
+        root_transcript=chosen,
+    )
+
+
+def desktop_summaries(gemini_home=None):
+    """Read Antigravity's conversation_summaries.db across app data dirs (read only).
+
+    Returns `(summaries_by_id, subagent_ids)`. Subagents (nested, named agents,
+    child conversations, or killed/non-user cascades) are collected in
+    `subagent_ids` and never included in `summaries_by_id`.
+    """
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    summaries, subagents, children_map = _scan_desktop_summaries(base)
+    now = time.time()
+    for cid, summary in summaries.items():
+        _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=now, gemini_home=base)
     return summaries, subagents
 
 
@@ -897,7 +1478,7 @@ def discover_sessions(gemini_home=None):
     proven to belong to subagents.
     """
     base = Path(gemini_home) if gemini_home else GEMINI_HOME
-    summaries, subagents = desktop_summaries(base)
+    summaries, subagents, children_map = _scan_desktop_summaries(base)
     view_times = _annotation_view_times(base)
     transcripts = {}
     for app in APP_DIRS:
@@ -928,6 +1509,10 @@ def discover_sessions(gemini_home=None):
                 transcripts[cid] = (chosen, mtime)
                 with _lock:
                     _paths[cid] = chosen
+
+    now = time.time()
+    for cid, summary in summaries.items():
+        _resolve_summary_activity(cid, summary, children_map, transcripts=transcripts, now=now, gemini_home=base)
 
     sessions = []
     for cid in sorted(set(summaries) | set(transcripts)):
@@ -969,6 +1554,10 @@ def discover_sessions(gemini_home=None):
             'app_dir': next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir'),
             **stats,
         }
+        sub_act = summary.get('subagent_activity_at') or 0.0
+        if sub_act > 0:
+            item['subagent_activity_at'] = sub_act
+        item['active_subagents'] = list(summary.get('active_subagents') or []) if item['running'] else []
         sessions.append(item)
     sessions.sort(key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
     return sessions, subagents

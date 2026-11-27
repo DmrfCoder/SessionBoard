@@ -195,6 +195,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/remote/devices', False),
         ('/api/feishu/status', True),
         ('/api/feishu/settings', True),
+        ('/api/teams/catalog', True),
         ('/api/admin/health', False),
         ('/api/admin/storage', False),
         ('/api/admin/app-prefs', False),
@@ -224,6 +225,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/archive', True),
         (f'/api/sessions/{SID}/pin', True),
         (f'/api/sessions/{SID}/title', True),
+        (f'/api/sessions/{SID}/team', True),
         ('/api/remote/pairing', False),
         ('/api/remote/pairing/cancel', False),
         (f'/api/remote/pairing/requests/{ATTEMPT_HEX}/confirm', True),
@@ -251,6 +253,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/confirmation', True),
         ('/api/remote/settings', False),
         ('/api/feishu/settings', True),
+        ('/api/teams/catalog', True),
         ('/api/admin/app-prefs', False),
     ],
 }

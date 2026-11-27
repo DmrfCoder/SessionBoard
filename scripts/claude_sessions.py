@@ -31,7 +31,8 @@ PROMISED_QUESTION_CARD_RE = re.compile(
     r'|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$'
 )
 HIDDEN_USER_PREFIXES = ('<task-notification>', '<local-command', '<command-name>', '<command-message>',
-                        '<system-reminder>', '<session-board-app-sync>', '[Request interrupted by user', '[Image: source:')
+                        '<system-reminder>', '<session-board-app-sync>', '[Request interrupted by user', '[Image: source:',
+                        'This session is being continued from a previous conversation that ran out of context.')
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 _cache_lock = threading.Lock()
@@ -105,7 +106,13 @@ def _human(record):
     origin at all (turnOrigin 'sdk'). Other origins (channels, host-injected
     notices) and meta lines are never the person's words.
     """
-    if record.get('isSidechain') or record.get('type') != 'user' or record.get('isMeta'):
+    if (
+        record.get('isSidechain')
+        or record.get('type') != 'user'
+        or record.get('isMeta')
+        or record.get('isCompactSummary')
+        or record.get('isVisibleInTranscriptOnly')
+    ):
         return False
     return (record.get('origin') or {}).get('kind') in {None, 'human'}
 
@@ -221,7 +228,12 @@ def parse_line(record):
 
     Returned images are (part_index, media_type) pairs; the caller assigns URLs.
     """
-    if not isinstance(record, dict) or record.get('isSidechain'):
+    if (
+        not isinstance(record, dict)
+        or record.get('isSidechain')
+        or record.get('isCompactSummary')
+        or record.get('isVisibleInTranscriptOnly')
+    ):
         return None
     kind = record.get('type')
     message = record.get('message')

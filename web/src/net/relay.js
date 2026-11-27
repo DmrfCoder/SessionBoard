@@ -13,7 +13,7 @@
 
 import { REQUEST_HEADERS } from '../relay/constants.js';
 import { RelayEventSource } from './events.js';
-import { ImageCache } from './images.js';
+import { ImageCache, createIdbImageStore } from './images.js';
 import { RelayFetchResponse, abortError, networkError } from './response.js';
 import { openStream } from './streams.js';
 
@@ -94,6 +94,7 @@ export function createRelayTransport({connection, images = null, document = glob
   const cache = images ?? new ImageCache({
     fetchImage: (path) => relayFetch(connection, path, {headers: {accept: 'image/*'}}),
     document,
+    store: createIdbImageStore(),
   });
   return {
     name: 'relay',

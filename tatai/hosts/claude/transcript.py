@@ -9,7 +9,12 @@ import session_hosts
 
 from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
-from tatai.core.transcript_cache import _transcript_lock, transcript_revision
+from tatai.core.transcript_cache import (
+    _transcript_lock,
+    get_formatted_transcript,
+    put_formatted_transcript,
+    transcript_revision,
+)
 from tatai.hosts.origins import apply_session_origin
 
 _MAX_TOOL_SUMMARY = 160
@@ -126,22 +131,23 @@ def _extract_claude_tool_steps(parts):
     return steps
 
 
-def _read_claude_file_items(board, cache_key, path):
-    """Incrementally parse raw Claude message items (including tool_use steps) from a single JSONL file."""
+def _sync_claude_file_entry(board, cache_key, path):
+    """Incrementally parse raw Claude message items (including tool_use steps) into the file cache entry."""
     if path is None:
-        return []
+        return None
     file_caches = getattr(board, '_claude_file_caches', None)
     if file_caches is None:
         file_caches = board._claude_file_caches = {}
     entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'last_entrypoint': None, 'can_attach_ask': False}
+        entry = {'path': path, 'offset': 0, 'items': [], 'last_entrypoint': None, 'can_attach_ask': False, 'gen': 1, 'first_entrypoint': None}
         file_caches[cache_key] = entry
     try:
         if path.stat().st_size < entry['offset']:
-            entry.update(offset=0, items=[], last_entrypoint=None, can_attach_ask=False)
+            entry.update(offset=0, items=[], last_entrypoint=None, can_attach_ask=False, first_entrypoint=None)
+            entry['gen'] = entry.get('gen', 0) + 1
     except OSError:
-        return _copy_claude_items(entry['items'], path)
+        return entry
     prev_offset = entry['offset']
     prev_entrypoint = entry.get('last_entrypoint')
     new_items, new_offset = claude_sessions.read_messages(
@@ -149,6 +155,7 @@ def _read_claude_file_items(board, cache_key, path):
     )
     entry['offset'] = new_offset
     if new_offset > prev_offset:
+        entry['gen'] = entry.get('gen', 0) + 1
         try:
             with path.open('rb') as stream:
                 stream.seek(prev_offset)
@@ -227,7 +234,18 @@ def _read_claude_file_items(board, cache_key, path):
         except OSError:
             entry['items'].extend(new_items)
     elif new_items:
+        entry['gen'] = entry.get('gen', 0) + 1
         entry['items'].extend(new_items)
+    if entry.get('first_entrypoint') is None:
+        entry['first_entrypoint'] = next((item.get('entrypoint') for item in entry['items'] if item.get('entrypoint')), None)
+    return entry
+
+
+def _read_claude_file_items(board, cache_key, path):
+    """Incrementally parse raw Claude message items (including tool_use steps) from a single JSONL file."""
+    entry = _sync_claude_file_entry(board, cache_key, path)
+    if entry is None:
+        return []
     return _copy_claude_items(entry['items'], path)
 
 
@@ -241,28 +259,39 @@ def _copy_claude_items(items, path):
     return out
 
 
+def _compute_claude_phased(formatted, open_turn):
+    messages = claude_sessions.with_phases(formatted, open_turn)
+    for m in messages:
+        tool_only = bool(m.pop('tool_only', False))
+        if tool_only and not m.get('text'):
+            m['phase'] = 'commentary'
+    tool_total = sum(int(step.get('count') or 1) for m in messages for step in (m.get('tool_steps') or ()))
+    return messages, transcript_revision(messages, open_turn) + tool_total * 2
+
+
 def read_claude_transcript(board, session_id):
     """Read and splice the root Claude transcript with any forked board CLI continuations."""
     with board.lock:
         task = dict(board.sessions.get(session_id) or {})
         hints = dict(getattr(board, 'claude_transcripts', {}))
     native = task.get('native_session_id')
-    open_turn = task.get('status') == 'running'
+    open_turn = bool(task.get('status') == 'running')
     root_path = claude_sessions.find_transcript(native, hints.get(session_id)) if native else None
     cont = cli_continuations.get(session_id)
     chain = (cont or {}).get('cli_chain') or []
     if root_path is None and not chain:
         return {'messages': [], 'revision': 0, 'source': 'claude_transcript'}
     with _transcript_lock(board):
-        root_items = _read_claude_file_items(board, f'claude:{session_id}:root', root_path) if root_path else []
-        first_ep = next((item.get('entrypoint') for item in root_items if item.get('entrypoint')), None)
+        root_entry = _sync_claude_file_entry(board, f'claude:{session_id}:root', root_path) if root_path else None
+        first_ep = root_entry.get('first_entrypoint') if root_entry else None
         if first_ep:
             with board.lock:
                 live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
                 if live_task is not None:
                     apply_session_origin(live_task, entrypoint=first_ep)
-        segment_pairs = []
-        for idx, seg in enumerate(chain):
+        resolved_segs = []
+        seg_sigs = []
+        for seg in chain:
             cli_id = seg.get('cli_id')
             if not cli_id:
                 continue
@@ -270,9 +299,54 @@ def read_claude_transcript(board, session_id):
             child_path = claude_sessions.find_transcript(cli_id, hints.get(child_sid))
             if child_path is None:
                 continue
-            child_items = _read_claude_file_items(board, f'claude:{cli_id}', child_path)
+            child_entry = _sync_claude_file_entry(board, f'claude:{cli_id}', child_path)
             start = max(0, int(seg.get('fork_msg_count') or 0))
             end = seg.get('child_end_msg')
+            anchor = int(seg.get('app_anchor_count') or 0)
+            seg_sigs.append((
+                str(child_path),
+                child_sid,
+                child_entry['offset'],
+                len(child_entry['items']),
+                child_entry.get('gen', 0),
+                start,
+                end,
+                anchor,
+            ))
+            resolved_segs.append((seg, child_entry, child_path, start, end))
+        root_sig = (
+            str(root_path) if root_path else '',
+            root_entry['offset'] if root_entry else 0,
+            len(root_entry['items']) if root_entry else 0,
+            root_entry.get('gen', 0) if root_entry else 0,
+        )
+        cache_key = (
+            'claude',
+            root_sig,
+            tuple(seg_sigs),
+            str(task.get('cwd') or ''),
+            str(paths.DATA_DIR),
+            str(Path.home()),
+            bool(task.get('created_by_board')),
+            str(task.get('desktop_local_id') or ''),
+        )
+        cached = get_formatted_transcript(board, session_id, cache_key)
+        if cached is not None:
+            if session_id not in board.transcripts or board.transcripts[session_id].get('images') is not cached['images_map']:
+                board.transcripts[session_id] = {
+                    'path': root_path, 'offset': 0, 'messages': cached['formatted'], 'images': cached['images_map'],
+                }
+            phased = cached['phased_by_open'].get(open_turn)
+            if phased is None:
+                phased = _compute_claude_phased(cached['formatted'], open_turn)
+                cached['phased_by_open'][open_turn] = phased
+            messages, revision = phased
+            return {'messages': list(messages), 'revision': revision, 'source': 'claude_transcript'}
+
+        root_items = _copy_claude_items(root_entry['items'], root_path) if root_entry else []
+        segment_pairs = []
+        for seg, child_entry, child_path, start, end in resolved_segs:
+            child_items = _copy_claude_items(child_entry['items'], child_path)
             sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
             segment_pairs.append((seg, sliced))
         merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
@@ -289,7 +363,7 @@ def read_claude_transcript(board, session_id):
             if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
-            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), paths.DATA_DIR)
+            (inline_images, locations) = capture_images(text, session_id, item['timestamp'], message_index, len(images), paths.DATA_DIR, cwd=task.get('cwd'))
             images_map.update(locations)
             msg = {
                 'role': item['role'],
@@ -321,14 +395,14 @@ def read_claude_transcript(board, session_id):
                 msg['request_id'] = item['request_id']
             formatted.append(msg)
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
-        messages = claude_sessions.with_phases(formatted, open_turn)
-        for m in messages:
-            tool_only = bool(m.pop('tool_only', False))
-            if tool_only and not m.get('text'):
-                m['phase'] = 'commentary'
-        tool_total = sum(int(step.get('count') or 1) for m in messages for step in (m.get('tool_steps') or ()))
+        messages, revision = _compute_claude_phased(formatted, open_turn)
+        put_formatted_transcript(board, session_id, cache_key, {
+            'formatted': formatted,
+            'images_map': images_map,
+            'phased_by_open': {open_turn: (messages, revision)},
+        })
         return {
-            'messages': messages,
-            'revision': transcript_revision(messages, open_turn) + tool_total * 2,
+            'messages': list(messages),
+            'revision': revision,
             'source': 'claude_transcript',
         }

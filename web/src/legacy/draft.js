@@ -12,6 +12,7 @@ function startDraft(preset){
   document.body.classList.add('drafting');
   $('shell').classList.add('mobile-detail');
   $('prompt').value=promptDrafts.load('new:'+draft.root);
+  if(typeof switchPendingPhotos==='function')switchPendingPhotos(null,'new:'+(draft.root||''));
   renderDraftIntro();
   showTask();
   schedulePromptResize();
@@ -26,6 +27,7 @@ function endDraft(){
   if($('settings-backdrop'))$('settings-backdrop').hidden=true;
   document.body.classList.remove('draft-claude');
   promptDrafts.save('new:'+draft.root,$('prompt').value);
+  if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.stash('new:'+(draft.root||''),pendingPhotos);
   draft=null;
   document.body.classList.remove('drafting')
 }
@@ -146,11 +148,15 @@ async function sendDraft(){
   renderDraftComposer();
   try{
     const imageIds=[];
-    for(const photo of pendingPhotos){
-      const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);
-      const result=await readJson(uploaded);
-      if(!uploaded.ok)throw Error(result.error||'图片上传失败');
-      imageIds.push(result.image_id)
+    if(typeof uploadPhotosConcurrently==='function'){
+      await uploadPhotosConcurrently(pendingPhotos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4)
+    }else{
+      for(const photo of pendingPhotos){
+        const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);
+        const result=await readJson(uploaded);
+        if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        imageIds.push(result.image_id)
+      }
     }
     if((d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&d.trusted===false&&!d.trust&&!d.target?.trustFolder)throw Error('Claude 还没信任过这个文件夹，请先勾选上方的"我信任这个文件夹"');
     const target={...(d.target||await draftTarget(d))};
@@ -170,6 +176,7 @@ async function sendDraft(){
     $('send').textContent='正在启动…';
     await awaitNewSession(data);
     promptDrafts.save('new:'+d.root,'');
+    if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.clear('new:'+(d.root||''),{revoke:draft!==d});
     if(draft!==d)return;
     $('prompt').value='';
     clearPendingPhotos();

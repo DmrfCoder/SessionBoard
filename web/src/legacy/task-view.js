@@ -146,8 +146,34 @@ function showTask(){
   syncTitleEditorUI(task);
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
-  $('detail-status').textContent=pendingCount>0?uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingCount}):taskStatusLabel(task,true);
-  $('detail-status').className='status '+(task?.needs_approval||pendingCount>0||task?.awaiting?'approval':task?.status==='running'?'running':'');
+  const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];
+  const staleSec=typeof runningStaleSeconds==='function'?runningStaleSeconds(task,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(task):0):0;
+  const isStalled=staleSec>=(typeof STALE_RUNNING_SECONDS==='number'?STALE_RUNNING_SECONDS:180);
+  const statusEl=$('detail-status');
+  const formatSubLines=list=>list.map(s=>s.name+(s.summary?'：'+s.summary:'')).join('\n');
+  if(pendingCount>0){
+    statusEl.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingCount});
+    statusEl.className='status approval';
+    statusEl.title=''
+  }else if(isStalled){
+    const fullDuration=typeof staleWaitDuration==='function'?staleWaitDuration(staleSec):Math.floor(staleSec/60)+'分钟';
+    statusEl.textContent=uiText('status.stalledDetail','正在执行 · 已等待 {duration}无新输出',{duration:fullDuration});
+    statusEl.className='status running stalled';
+    const baseTip=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗');
+    statusEl.title=subs.length?baseTip+'\n'+formatSubLines(subs):baseTip
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length===1){
+    statusEl.textContent=uiText('status.runningSubagentOne','正在执行 · 子代理 {name}',{name:subs[0].name});
+    statusEl.className='status running';
+    statusEl.title=subs[0].name+(subs[0].summary?'：'+subs[0].summary:'')
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length>1){
+    statusEl.textContent=uiText('status.runningSubagentMany','正在执行 · 子代理 {name} 等 {count} 个',{name:subs[0].name,count:subs.length});
+    statusEl.className='status running';
+    statusEl.title=formatSubLines(subs)
+  }else{
+    statusEl.textContent=taskStatusLabel(task,true);
+    statusEl.className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
+    statusEl.title=''
+  }
   $('detail-usage').textContent=usageText(task);
   const pinSupported=typeof Tatai==='undefined'||!Tatai.capabilities||Tatai.capabilities.get().pin!==false;
   const pinBtn=$('pin-task');

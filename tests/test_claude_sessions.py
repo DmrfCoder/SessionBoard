@@ -48,6 +48,38 @@ class ParseLineTests(unittest.TestCase):
         for record in hidden:
             self.assertIsNone(cs.parse_line(record), record)
 
+    def test_compaction_summary_and_transcript_only_records_are_hidden(self):
+        compaction_text = (
+            'This session is being continued from a previous conversation that ran out of context. '
+            'The summary below covers the earlier portion of the conversation.\n\n<system-reminder>summary</system-reminder>'
+        )
+        synthetic_records = [
+            {
+                'type': 'user',
+                'isCompactSummary': True,
+                'isVisibleInTranscriptOnly': True,
+                'message': {'role': 'user', 'content': compaction_text},
+                'timestamp': '2026-11-10T00:00:02Z',
+            },
+            human('Compaction with human origin', isCompactSummary=True),
+            human('Visible only in transcript', isVisibleInTranscriptOnly=True),
+            {
+                'type': 'assistant',
+                'isVisibleInTranscriptOnly': True,
+                'message': {'role': 'assistant', 'id': 'msg_hidden', 'content': [{'type': 'text', 'text': 'internal'}]},
+            },
+            {
+                'type': 'user',
+                'message': {'role': 'user', 'content': compaction_text},
+            },
+            human([{'type': 'text', 'text': compaction_text}]),
+        ]
+        for record in synthetic_records:
+            self.assertIsNone(cs.parse_line(record), record)
+            self.assertFalse(cs._person_prompt(record), record)
+        for record in synthetic_records[:3]:
+            self.assertFalse(cs._human(record), record)
+
     def test_print_mode_prompt_without_origin_is_the_persons(self):
         record = {'type': 'user', 'turnOrigin': 'sdk', 'promptSource': 'sdk',
                   'message': {'role': 'user', 'content': '只回复 OK'}}
@@ -115,6 +147,57 @@ class FileTests(unittest.TestCase):
                    assistant([{'type': 'thinking'}], 'm1', usage), assistant([{'type': 'text', 'text': 'b'}], 'm1', usage),
                    assistant([{'type': 'text', 'text': 'c'}], 'm2', usage, model='claude-sonnet-5-5'))
         self.assertEqual(cs.turn_stats(self.path), {'model': 'claude-sonnet-5-5', 'last_turn_tokens': 232})
+
+    def test_mid_turn_compaction_preserves_commentary_phase_and_turn_stats(self):
+        compaction_flagged = {
+            'type': 'user',
+            'isCompactSummary': True,
+            'isVisibleInTranscriptOnly': True,
+            'message': {
+                'role': 'user',
+                'content': (
+                    'This session is being continued from a previous conversation that ran out of context. '
+                    'The summary below covers the earlier portion of the conversation.\n\n'
+                    + 'A' * 400
+                ),
+            },
+            'timestamp': '2026-11-10T00:00:02Z',
+        }
+        compaction_prefix_only = {
+            'type': 'user',
+            'message': {
+                'role': 'user',
+                'content': 'This session is being continued from a previous conversation that ran out of context. Legacy summary.',
+            },
+            'timestamp': '2026-11-10T00:00:03Z',
+        }
+        pre_usage = {'input_tokens': 100, 'cache_read_input_tokens': 50, 'output_tokens': 20}
+        post_usage = {'input_tokens': 30, 'cache_creation_input_tokens': 10, 'output_tokens': 40}
+        self.write(
+            human('审查亲友点菜功能的表现'),
+            assistant([{'type': 'text', 'text': 'Building TestFlight 138.'}], 'm_pre', pre_usage, model='claude-opus-5-5'),
+            compaction_flagged,
+            compaction_prefix_only,
+            assistant([{'type': 'text', 'text': 'TestFlight 138 上传完成，结论如下。'}], 'm_post', post_usage, model='claude-opus-5-5'),
+        )
+        messages, _ = cs.read_messages(self.path)
+        self.assertEqual(
+            [(m['role'], m['text']) for m in messages],
+            [
+                ('user', '审查亲友点菜功能的表现'),
+                ('assistant', 'Building TestFlight 138.'),
+                ('assistant', 'TestFlight 138 上传完成，结论如下。'),
+            ],
+        )
+        phased = cs.with_phases(messages)
+        self.assertEqual(
+            [(m['role'], m['phase']) for m in phased],
+            [('user', None), ('assistant', 'commentary'), ('assistant', 'final_answer')],
+        )
+        self.assertEqual(
+            cs.turn_stats(self.path),
+            {'model': 'claude-opus-5-5', 'last_turn_tokens': 250},
+        )
 
     def test_turn_stats_report_the_effort_the_session_actually_ran_at(self):
         usage = {'input_tokens': 1, 'output_tokens': 1}

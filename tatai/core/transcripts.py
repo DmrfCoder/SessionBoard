@@ -83,7 +83,8 @@ def read_transcript(board, session_id):
         result = read_antigravity_transcript(board, session_id)
     else:
         result = _read_codex_transcript(board, session_id)
-    followup_outbox.reconcile(session_id, result.get('messages') or [])
+    if followup_outbox.has_unlanded(session_id):
+        followup_outbox.reconcile(session_id, result.get('messages') or [])
     return result
 
 

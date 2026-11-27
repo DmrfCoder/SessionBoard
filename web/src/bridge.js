@@ -13,13 +13,26 @@ import {createApprovals} from './approvals/index.js';
 import {createCapabilities} from './capabilities.js';
 import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
-import {createNet, createDirectTransport, pageBase} from './net/index.js';
+import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, createIdbImageStore} from './net/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
 import {createTabBadge} from './tab-badge.js';
 
 const capabilities = createCapabilities({isRelay: false});
-const net = createNet(createDirectTransport({base: pageBase()}));
+const base = pageBase();
+const canCacheImages = typeof globalThis.indexedDB === 'object' && globalThis.indexedDB !== null
+  && typeof globalThis.indexedDB.open === 'function'
+  && typeof globalThis.URL?.createObjectURL === 'function'
+  && typeof globalThis.Blob === 'function';
+const directFetch = globalThis.fetch.bind(globalThis);
+const directImages = canCacheImages ? new ImageCache({
+  fetchImage: path => directFetch(boardPath(base, path), {headers: {Accept: 'image/*'}}),
+  store: createIdbImageStore(),
+}) : null;
+const net = createNet(createDirectTransport({base, fetch: directFetch, images: directImages}));
+if (directImages && typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener('pagehide', event => { if (!event.persisted) directImages.dispose(); });
+}
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities});
 const settings = createSettings({net, i18n, isRelay: false});

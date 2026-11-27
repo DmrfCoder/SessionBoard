@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
@@ -15,6 +16,7 @@ from app_questions import QuestionService
 from app_server_bridge import query_app_server
 import claude_sessions
 import cli_continuations
+from cli_turn_runner import _friendly_turn_error
 from confirmation_gate import bind_board_turn, cancel_board_request, finish_board_execution, finish_board_restatement, pending_board_request
 import followup_outbox
 import observed_sessions
@@ -321,6 +323,8 @@ class Board(ThreadingHTTPServer):
             cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
             if cleaned_model:
                 values['model'] = cleaned_model
+        if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
+            values['error'] = _friendly_turn_error(values['error'])
         with self.lock:
             state = self.followups.get(session_id)
             if state is None:
@@ -347,7 +351,10 @@ class Board(ThreadingHTTPServer):
                 elif values.get('status') == 'completed':
                     task.pop('last_error', None)
                 stats_provider = task.get('provider')
-                active_native = cli_continuations.active_native_id(session_id, task.get('native_session_id'))
+                try:
+                    active_native = cli_continuations.active_native_id(session_id, task.get('native_session_id'))
+                except (sqlite3.Error, OSError):
+                    active_native = task.get('native_session_id')
                 if stats_provider == 'claude' and active_native:
                     stats_path = claude_sessions.find_transcript(active_native)
                 elif stats_provider == 'antigravity' and active_native:
@@ -363,13 +370,16 @@ class Board(ThreadingHTTPServer):
                 or (getattr(bridge_obj, 'interrupt_requested', None) and bridge_obj.interrupt_requested.is_set())
             )
         if outbox_req_id and not (stop_pending and outbox_status in {'starting', 'running'}):
-            followup_outbox.sync_from_followup(
-                session_id,
-                outbox_req_id,
-                status=outbox_status,
-                stopped=outbox_stopped,
-                error=outbox_error,
-            )
+            try:
+                followup_outbox.sync_from_followup(
+                    session_id,
+                    outbox_req_id,
+                    status=outbox_status,
+                    stopped=outbox_stopped,
+                    error=outbox_error,
+                )
+            except (sqlite3.Error, OSError):
+                pass
         if stats_path:
             stats = dict(claude_sessions.turn_stats(stats_path) if stats_provider == 'claude' else antigravity_sessions.turn_stats(stats_path))
             if 'model' in stats:
@@ -393,7 +403,10 @@ class Board(ThreadingHTTPServer):
             elif confirmation_stage == 'executing':
                 finish_board_execution(session_id)
         elif values.get('status') == 'failed' and confirmation_stage in {'restating', 'executing'}:
-            cancel_board_request(session_id)
+            try:
+                cancel_board_request(session_id)
+            except (sqlite3.Error, OSError):
+                pass
 
         persist_observed(self)
         if values.get('status') in {'completed', 'failed'}:
@@ -402,7 +415,7 @@ class Board(ThreadingHTTPServer):
     def available_models(self):
         with self.lock:
             cached = self.models.copy()
-            fresh = time.time() - self.models_updated_at < 300
+            fresh = bool(cached) and (time.time() - self.models_updated_at < 300)
         if fresh:
             return cached
         result = query_app_server([('model/list', {'limit': 100, 'includeHidden': False})])[0]

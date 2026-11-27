@@ -85,6 +85,30 @@
   .keyboard-open .question-panel{max-height:calc(var(--board-viewport-height,100dvh) * .42)}
 
   .file-preview-modal{padding:0}.file-preview-sheet{width:100%;height:100%;max-height:100%;border-radius:0}.file-preview-body{padding:14px}.file-preview-head{padding:10px;gap:6px}.preview-gallery{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
+  #messages .markdown img:not(.inline-code-image-thumb):not(.attachments img),#messages .process-content img:not(.inline-code-image-thumb):not(.attachments img){max-width:min(168px,100%);max-height:144px}
+  .attachments{grid-template-columns:repeat(auto-fill,minmax(72px,82px));gap:6px}
+  .message.user:has(.attachments .attachment:nth-child(2)){min-width:min(200px,88%)}
+  .message.user:has(.attachments .attachment:nth-child(3)){min-width:min(288px,88%)}
+  .message.user:has(.attachments .attachment:nth-child(4)){min-width:min(376px,88%)}
+  .message.user:has(.attachments .attachment:nth-child(5)){min-width:min(376px,88%)}
+  .attachment img,#messages .attachments .attachment img{height:74px}
+  .attachment span{padding:2px 4px;font-size:10px}
+  .inline-code-image-card{max-width:min(108px,100%)}
+  .inline-code-image-card .inline-code-image-thumb{max-width:100px;max-height:116px}
+  .markdown td:has(.inline-code-image-card:not(.is-fallback)),.process-content td:has(.inline-code-image-card:not(.is-fallback)){width:96px;min-width:88px;padding:6px 7px}
+  .markdown td .inline-code-image-card:not(.is-fallback),.process-content td .inline-code-image-card:not(.is-fallback){max-width:88px;margin:0}
+  .markdown td .inline-code-image-thumb,.process-content td .inline-code-image-thumb{max-width:84px;max-height:112px}
+  .lightbox{padding:56px 12px 64px}
+  .lightbox-nav{width:38px;height:38px;font-size:24px;background:rgba(15,23,42,.46)}
+  .lightbox-prev{left:8px}
+  .lightbox-next{right:8px}
 }
 @media(max-width:760px){.detail-title-input,.row-title-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
+@media(max-width:600px){
+  .file-preview-head{gap:6px;padding:8px 10px;flex-wrap:wrap}
+  .file-preview-heading{min-width:110px}
+  .file-preview-back,.file-preview-actions .subtle-button{padding:5px 8px;font-size:11.5px;white-space:nowrap}
+  .file-preview-actions{gap:4px;margin-left:auto}
+  .file-preview-close{width:28px;height:28px;font-size:14px}
+}
 @media(prefers-reduced-motion:reduce){.settings-toggle .chevron,.chip,.settings-toggle,.task{transition:none}}

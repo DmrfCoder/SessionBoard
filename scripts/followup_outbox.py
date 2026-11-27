@@ -44,7 +44,7 @@ CREATE INDEX IF NOT EXISTS idx_board_outbox_session
 
 _cache_lock = threading.Lock()
 _write_gen = 0
-_stamp_cache = {'fp': None, 'by_session': {}}
+_stamp_cache = {'fp': None, 'by_session': {}, 'items_by_session': {}, 'raw_by_session': {}}
 
 
 def _writable_db():
@@ -58,6 +58,9 @@ def _bump_cache():
     with _cache_lock:
         _write_gen += 1
         _stamp_cache['fp'] = None
+        _stamp_cache['by_session'] = {}
+        _stamp_cache['items_by_session'] = {}
+        _stamp_cache['raw_by_session'] = {}
 
 
 def _file_sig(path):
@@ -66,6 +69,18 @@ def _file_sig(path):
         return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
+
+
+_SQLITE_IO_ERRORS = (
+    'disk i/o error',
+    'database or disk is full',
+    'unable to open database',
+)
+
+
+def _is_sqlite_io_error(exc):
+    msg = str(exc).lower()
+    return any(token in msg for token in _SQLITE_IO_ERRORS)
 
 
 def _readonly_rows(sql, params=()):
@@ -78,8 +93,17 @@ def _readonly_rows(sql, params=()):
             db.execute('PRAGMA query_only=ON')
             return [dict(r) for r in db.execute(sql, params).fetchall()]
     except sqlite3.OperationalError as exc:
-        if 'no such table' in str(exc).lower():
+        msg = str(exc).lower()
+        if 'no such table' in msg:
             return []
+        if _is_sqlite_io_error(exc):
+            try:
+                uri = f'{path.resolve().as_uri()}?mode=ro&immutable=1'
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                    db.row_factory = sqlite3.Row
+                    return [dict(r) for r in db.execute(sql, params).fetchall()]
+            except (sqlite3.Error, OSError):
+                return []
         raise
 
 
@@ -92,26 +116,39 @@ def _parse_json(raw, default):
         return default
 
 
-def _unlanded_stamps():
+def _clone_public(item):
+    cloned = dict(item)
+    if isinstance(cloned.get('imageIds'), list):
+        cloned['imageIds'] = list(cloned['imageIds'])
+    if isinstance(cloned.get('images'), list):
+        cloned['images'] = [dict(img) for img in cloned['images']]
+    if isinstance(cloned.get('quote'), dict):
+        cloned['quote'] = dict(cloned['quote'])
+    return cloned
+
+
+def _unlanded_snapshot():
     path = session_hosts.DB
     if not path.is_file():
         with _cache_lock:
-            _stamp_cache.update(fp=None, by_session={})
-        return {}
+            _stamp_cache.update(fp=None, by_session={}, items_by_session={}, raw_by_session={})
+        return {}, {}, {}
     wal = Path(str(path) + '-wal')
     with _cache_lock:
         fp = (str(path), _file_sig(path), _file_sig(wal), _write_gen)
         if _stamp_cache['fp'] == fp:
-            return _stamp_cache['by_session']
+            return _stamp_cache['by_session'], _stamp_cache['items_by_session'], _stamp_cache['raw_by_session']
     rows = _readonly_rows(
-        'SELECT session_id, request_id, state, stopped, error, updated_at '
-        'FROM board_outbox WHERE landed=0 ORDER BY session_id, created_at, request_id'
+        'SELECT * FROM board_outbox WHERE landed=0 ORDER BY session_id, created_at, request_id'
     )
-    grouped = {}
+    raw_by_session = {}
+    items_by_session = {}
     for row in rows:
-        grouped.setdefault(row['session_id'], []).append(row)
+        sid = row['session_id']
+        raw_by_session.setdefault(sid, []).append(row)
+        items_by_session.setdefault(sid, []).append(format_public(row))
     by_session = {}
-    for sid, items in grouped.items():
+    for sid, items in raw_by_session.items():
         max_upd = max(float(item['updated_at'] or 0.0) for item in items)
         parts = [
             f"{item['request_id']}:{item['state']}:{int(item['stopped'] or 0)}:{item['error'] or ''}:{float(item['updated_at'] or 0.0):.6f}"
@@ -121,8 +158,17 @@ def _unlanded_stamps():
         by_session[sid] = (len(items), max_upd, digest)
     with _cache_lock:
         if _write_gen == fp[3]:
-            _stamp_cache.update(fp=fp, by_session=by_session)
-    return by_session
+            _stamp_cache.update(
+                fp=fp,
+                by_session=by_session,
+                items_by_session=items_by_session,
+                raw_by_session=raw_by_session,
+            )
+    return by_session, items_by_session, raw_by_session
+
+
+def _unlanded_stamps():
+    return _unlanded_snapshot()[0]
 
 
 def session_stamp(session_id):
@@ -300,29 +346,36 @@ def update_state(request_id, session_id, *, state, stopped=False, error=None, no
     """Update an existing unlanded outbox row; no-op without DB creation if absent or unchanged."""
     if not request_id or not session_id or state not in ALL_STATES:
         return None
-    rows = _readonly_rows(
-        'SELECT state, stopped, error, landed FROM board_outbox WHERE request_id=? AND session_id=?',
-        (request_id, session_id),
-    )
-    if not rows:
-        return None
-    row = rows[0]
-    if int(row['landed'] or 0) != 0:
-        return None
-    stopped_int = 1 if stopped else 0
-    err = str(error)[:800] if error else None
-    if (row['state'], int(row['stopped'] or 0), row['error']) == (state, stopped_int, err):
-        return False
-    ts = time.time() if now is None else float(now)
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
-        cur = db.execute(
-            'UPDATE board_outbox SET state=?, stopped=?, error=?, updated_at=? '
-            'WHERE request_id=? AND session_id=? AND landed=0',
-            (state, stopped_int, err, ts, request_id, session_id),
+    try:
+        rows = _readonly_rows(
+            'SELECT state, stopped, error, landed FROM board_outbox WHERE request_id=? AND session_id=?',
+            (request_id, session_id),
         )
-        db.commit()
-        changed = cur.rowcount > 0
+        if not rows:
+            return None
+        row = rows[0]
+        if int(row['landed'] or 0) != 0:
+            return None
+        stopped_int = 1 if stopped else 0
+        err = str(error)[:800] if error else None
+        if (row['state'], int(row['stopped'] or 0), row['error']) == (state, stopped_int, err):
+            return False
+        ts = time.time() if now is None else float(now)
+        with closing(_writable_db()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            cur = db.execute(
+                'UPDATE board_outbox SET state=?, stopped=?, error=?, updated_at=? '
+                'WHERE request_id=? AND session_id=? AND landed=0',
+                (state, stopped_int, err, ts, request_id, session_id),
+            )
+            db.commit()
+            changed = cur.rowcount > 0
+    except sqlite3.OperationalError as exc:
+        if _is_sqlite_io_error(exc):
+            return False
+        raise
+    except OSError:
+        return False
     if changed:
         _bump_cache()
     return changed
@@ -372,25 +425,30 @@ def dismiss(session_id, request_id, *, now=None):
 
 
 def list_unlanded(session_id):
-    """List unlanded outbox rows for `session_id` ordered by `created_at` (read-only)."""
-    if not has_unlanded(session_id):
+    """List unlanded outbox rows for `session_id` ordered by `created_at` (read-only, memory-cached)."""
+    if not session_id:
         return []
-    rows = _readonly_rows(
-        'SELECT * FROM board_outbox WHERE session_id=? AND landed=0 ORDER BY created_at, request_id',
-        (session_id,),
-    )
-    return [format_public(r) for r in rows]
+    items = _unlanded_snapshot()[1].get(session_id)
+    if not items:
+        return []
+    return [_clone_public(item) for item in items]
+
+
+def list_unlanded_by_session():
+    """Return `{session_id: [public_outbox_item, ...]}` across all sessions (read-only, memory-cached)."""
+    items_by_session = _unlanded_snapshot()[1]
+    return {
+        sid: [_clone_public(item) for item in items]
+        for sid, items in items_by_session.items()
+        if items
+    }
 
 
 def reconcile(session_id, messages, *, now=None):
     """Auto-mark unlanded outbox rows as landed once their user message appears in `messages`."""
-    if not session_id or not messages or not has_unlanded(session_id):
+    if not session_id or not messages:
         return 0
-    rows = _readonly_rows(
-        'SELECT request_id, text, image_ids_json, state, baseline_matches '
-        'FROM board_outbox WHERE session_id=? AND landed=0 ORDER BY created_at, request_id',
-        (session_id,),
-    )
+    rows = _unlanded_snapshot()[2].get(session_id)
     if not rows:
         return 0
     exact_ids = {
@@ -415,17 +473,24 @@ def reconcile(session_id, messages, *, now=None):
     if not to_land:
         return 0
     ts = time.time() if now is None else float(now)
-    with closing(_writable_db()) as db:
-        db.execute('BEGIN IMMEDIATE')
-        landed = 0
-        for rid in to_land:
-            cur = db.execute(
-                'UPDATE board_outbox SET landed=1, updated_at=? '
-                'WHERE request_id=? AND session_id=? AND landed=0',
-                (ts, rid, session_id),
-            )
-            landed += cur.rowcount
-        db.commit()
+    try:
+        with closing(_writable_db()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            landed = 0
+            for rid in to_land:
+                cur = db.execute(
+                    'UPDATE board_outbox SET landed=1, updated_at=? '
+                    'WHERE request_id=? AND session_id=? AND landed=0',
+                    (ts, rid, session_id),
+                )
+                landed += cur.rowcount
+            db.commit()
+    except sqlite3.OperationalError as exc:
+        if _is_sqlite_io_error(exc):
+            return 0
+        raise
+    except OSError:
+        return 0
     if landed:
         _bump_cache()
     return landed

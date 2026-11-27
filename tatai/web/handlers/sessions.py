@@ -20,7 +20,7 @@ import followup_outbox
 
 from tatai import paths
 from tatai.core.outbox import _synthetic_followup_id
-from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, prune_drafts
+from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGES, prune_drafts
 from tatai.core.workspace import chat_folder
 
 PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
@@ -271,8 +271,8 @@ class SessionHandlers:
             prune_drafts()
         directory = (paths.DRAFTS_DIR if draft else paths.UPLOADS_DIR) / session_id
         directory.mkdir(mode=448, parents=True, exist_ok=True)
-        if draft and len(list(directory.iterdir())) >= 8:
-            self.send_json(413, {'error': '一次最多附 4 张图片'})
+        if draft and len(list(directory.iterdir())) >= MAX_MESSAGE_IMAGES * 2:
+            self.send_json(413, {'error': f'一次最多附 {MAX_MESSAGE_IMAGES} 张图片'})
             return
         image_id = secrets.token_urlsafe(18) + '.' + ('jpg' if extension == 'heic' else extension)
         image_path = directory / image_id
@@ -520,4 +520,7 @@ class SessionHandlers:
         except OSError as exc:
             self.send_json(500, {'error': f'读取文件失败：{str(exc)[:200]}'})
             return
-        self.send_bytes(200, data, content_type, extra_headers=extra_headers)
+        if not download and content_type.startswith('image/'):
+            self.send_cached_bytes(data, content_type, cache='private, max-age=0, must-revalidate', extra_headers=extra_headers)
+        else:
+            self.send_bytes(200, data, content_type, extra_headers=extra_headers)

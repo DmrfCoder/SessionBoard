@@ -1,7 +1,7 @@
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
 function applyCachedConversation(id,entry){
-  if(!entry||selected!==id||shownRevision>=0)return false;
+  if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
   serverMessages=entry.messages;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
@@ -9,12 +9,16 @@ function applyCachedConversation(id,entry){
   return true
 }
 
-async function showCachedConversation(id){
-  const generation=selectionGeneration;
-  if(applyCachedConversation(id,messageCache.peek(id)))return;
-  messages.replaceChildren(empty('正在读取对话…'));
-  const entry=await Promise.race([messageCache.load(id),new Promise(resolve=>setTimeout(()=>resolve(null),400))]);
-  if(generation===selectionGeneration)applyCachedConversation(id,entry)
+async function showCachedConversation(id,generation=selectionGeneration){
+  const peeked=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
+  if(applyCachedConversation(id,peeked))return;
+  if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
+  else messages.replaceChildren(empty('正在读取对话…'));
+  const entry=await Promise.race([
+    typeof messageCache!=='undefined'&&typeof messageCache?.load==='function'?messageCache.load(id):Promise.resolve(null),
+    new Promise(resolve=>setTimeout(()=>resolve(null),400)),
+  ]);
+  if(generation===selectionGeneration&&serverMessages.length===0&&shownRevision<0)applyCachedConversation(id,entry)
 }
 
 function renderConversation(){
@@ -33,28 +37,89 @@ function renderConversation(){
   }
   const lastServerGroup=groups.at(-1);
   const sessionRunning=currentTask?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
-  // A canceled follow-up stays where it was sent; ones still on their way stay last.
+  const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
+  const parseMsgTimeSec=ts=>{
+    if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;
+    if(ts instanceof Date){const ms=ts.getTime();return Number.isFinite(ms)&&ms>0?ms/1000:0}
+    if(typeof ts==='string'){
+      const raw=ts.trim();
+      if(!raw)return 0;
+      if(/^\d+(?:\.\d+)?$/.test(raw)){
+        const num=Number(raw);
+        return Number.isFinite(num)&&num>0?(num>1e11?num/1000:num):0
+      }
+      const ms=Date.parse(raw);
+      return Number.isFinite(ms)&&ms>0?ms/1000:0
+    }
+    return 0
+  };
+  let nextRealServerTime=0;
+  for(let i=groups.length-1;i>=0;i--){
+    let t=0;
+    for(const m of groups[i].items||[]){
+      t=parseMsgTimeSec(m?.timestamp);
+      if(t>0)break
+    }
+    groups[i].time=t;
+    groups[i].nextRealTime=t>=1e9?t:nextRealServerTime;
+    if(t>=1e9)nextRealServerTime=t
+  }
+  // Settled follow-ups stay at their chronological position; active in-flight ones stay at the end.
   for(const item of optimisticItems(selected)){
     const group={key:'pending-'+item.requestId,optimistic:item};
-    if(item.state!=='canceled'){groups.push(group);continue}
-    const at=groups.findIndex(other=>other.start!==undefined&&other.start>=item.baselineCount);
+    const itemTime=parseMsgTimeSec(item.createdAt);
+    if(!SETTLED_STATES.has(item.state)){
+      const at=itemTime>0?groups.findIndex(other=>other.optimistic&&!SETTLED_STATES.has(other.optimistic.state)&&parseMsgTimeSec(other.optimistic.createdAt)>itemTime):-1;
+      groups.splice(at<0?groups.length:at,0,group);
+      continue
+    }
+    const base=Number.isInteger(item.baselineCount)?item.baselineCount:null;
+    const at=groups.findIndex(other=>{
+      if(other.optimistic){
+        const otherTime=parseMsgTimeSec(other.optimistic.createdAt);
+        if(!SETTLED_STATES.has(other.optimistic.state)){
+          if(itemTime>=1e9&&otherTime>=1e9&&otherTime<itemTime)return false;
+          return true
+        }
+        if(otherTime>0&&itemTime>0&&otherTime!==itemTime)return otherTime>itemTime;
+        const otherBase=Number.isInteger(other.optimistic.baselineCount)?other.optimistic.baselineCount:Infinity;
+        return otherBase>(base===null?Infinity:base)
+      }
+      if(other.start!==undefined){
+        const gTime=other.time||0;
+        if(itemTime>=1e9&&gTime>=1e9){
+          if(Math.abs(gTime-itemTime)<=1)return base!==null?other.start>=base:gTime>itemTime;
+          return gTime>itemTime
+        }
+        if(itemTime>=1e9&&other.nextRealTime>=1e9&&other.nextRealTime<itemTime-1)return false;
+        return base!==null&&other.start>=base
+      }
+      return false
+    });
     groups.splice(at<0?groups.length:at,0,group)
   }
   const nodes=[],keep=new Set();
+  const extraLastMs=typeof latestServerMessageMs==='function'?latestServerMessageMs(currentTask):0;
+  const liveStaleSec=sessionRunning&&typeof runningStaleSeconds==='function'?runningStaleSeconds(currentTask,Date.now(),extraLastMs):0;
+  const liveSubagents=sessionRunning&&typeof activeSubagentsOf==='function'?activeSubagentsOf(currentTask):[];
+  let attachedLiveSubagents=false;
   for(const group of groups){
     keep.add(group.key);
     const isLive=!!(group.process&&sessionRunning&&group===lastServerGroup);
+    const staleSec=isLive?liveStaleSec:0;
+    const groupSubs=isLive?liveSubagents:[];
+    if(isLive&&groupSubs.length)attachedLiveSubagents=true;
     const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>key==='file'?undefined:value));
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
-      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive);
+      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs);
       nodes.push(cached.node);
       continue
     }
     if(cached&&group.process&&cached.signatures.length<=signatures.length&&cached.signatures.every((sig,index)=>sig===signatures[index])){
       const entries=cached.node.querySelector('.process-list');
       for(const [offset,item] of group.items.slice(cached.signatures.length).entries())entries.append(processEntry(item,group.key+'-'+(cached.signatures.length+offset)));
-      updateProcessSummary(cached.node,group.items,group.replySource,isLive);
+      updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs);
       cached.signatures=signatures;
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
@@ -62,13 +127,29 @@ function renderConversation(){
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
-        updateProcessSummary(node,group.items,group.replySource,isLive)
+        updateProcessSummary(node,group.items,group.replySource,isLive,staleSec,groupSubs)
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};
       messageNodes.set(group.key,cached);
     }
     nodes.push(cached.node);
+  }
+  if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){
+    const subKey='live-subagents';
+    keep.add(subKey);
+    const subSig=JSON.stringify(liveSubagents);
+    let cached=messageNodes.get(subKey);
+    if(cached&&cached.signatures===subSig){
+      nodes.push(cached.node)
+    }else{
+      const node=cached?.node||subagentLiveCardNode(liveSubagents);
+      if(cached?.node&&typeof syncSubagentLiveList==='function')syncSubagentLiveList(node.querySelector?.('.bubble')||node,liveSubagents);
+      node.dataset.scrollKey=subKey;
+      cached={node,signatures:subSig};
+      messageNodes.set(subKey,cached);
+      nodes.push(node)
+    }
   }
   if(!nodes.length)nodes.push(empty(uiText('conversation.empty','还没有可显示的文字消息。')));
   // Retain existing nodes and loaded images; only insert/remove changed groups.
@@ -82,6 +163,8 @@ function renderConversation(){
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
 }
+
+const markedReadStamps=new Map();
 
 async function markRead(id){
   if(!id)return;
@@ -103,6 +186,7 @@ async function markRead(id){
   }
   const current=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   if(ok){
+    if(stamp)markedReadStamps.set(id,stamp);
     if(typeof broadcastSessionRead==='function')broadcastSessionRead(id,stamp);
     if(current&&current.unread&&(!stamp||current.content_stamp===stamp)){
       current.unread=false;
