@@ -80,7 +80,15 @@
 .folder-trust input{margin-top:2px;accent-color:var(--accent-ink)}
 .folder-hint{font-size:11px;color:var(--text-tertiary);margin-top:6px;overflow-wrap:anywhere}
 
-.lightbox{position:fixed;inset:0;z-index:60;background:rgba(13,24,34,.9);display:flex;align-items:center;justify-content:center;padding:24px;overflow:auto;overscroll-behavior:contain}
-.lightbox img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 18px 50px #0008;background:#fff;cursor:zoom-in}
+.lightbox{position:fixed;inset:0;z-index:60;background:rgba(13,24,34,.9);display:flex;align-items:center;justify-content:center;padding:24px;overflow:hidden;overscroll-behavior:contain;touch-action:none;user-select:none;-webkit-user-select:none}
+.lightbox img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 18px 50px #0008;background:#fff;cursor:zoom-out;transform-origin:center center;will-change:transform;user-select:none;-webkit-user-drag:none}
+.lightbox.is-zoomed img{cursor:grab}.lightbox.is-zoomed.is-panning img{cursor:grabbing}
 .lightbox.actual{align-items:flex-start;justify-content:flex-start}.lightbox.actual img{max-width:none;max-height:none;margin:auto;cursor:zoom-out}
-.lightbox-close{position:fixed;top:14px;right:16px;z-index:1;width:40px;height:40px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:24px;line-height:1;cursor:pointer}.lightbox-close:hover{background:rgba(255,255,255,.28)}
+.lightbox-close{position:fixed;top:14px;right:16px;z-index:3;width:40px;height:40px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:24px;line-height:1;cursor:pointer}.lightbox-close:hover{background:rgba(255,255,255,.28)}
+.lightbox-nav{position:fixed;top:50%;transform:translateY(-50%);z-index:2;width:44px;height:44px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:28px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.lightbox-nav[hidden]{display:none}
+.lightbox-nav:hover{background:rgba(255,255,255,.28)}
+.lightbox-prev{left:14px}
+.lightbox-next{right:14px}
+.lightbox-caption{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:2;max-width:min(90vw,560px);padding:6px 14px;border-radius:999px;background:rgba(15,23,42,.72);color:#F8FAFC;font-size:12.5px;font-weight:560;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.lightbox-caption[hidden]{display:none}

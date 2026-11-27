@@ -70,6 +70,18 @@ def _invalidate_cache():
         _cache['mtime'] = None
 
 
+_SQLITE_IO_ERRORS = (
+    'disk i/o error',
+    'database or disk is full',
+    'unable to open database',
+)
+
+
+def _is_sqlite_io_error(exc):
+    msg = str(exc).lower()
+    return any(token in msg for token in _SQLITE_IO_ERRORS)
+
+
 def _readonly_rows(sql, params=()):
     path = session_hosts.DB
     if not path.is_file():
@@ -80,8 +92,17 @@ def _readonly_rows(sql, params=()):
             db.execute('PRAGMA query_only=ON')
             return [dict(r) for r in db.execute(sql, params).fetchall()]
     except sqlite3.OperationalError as exc:
-        if 'no such table' in str(exc).lower():
+        msg = str(exc).lower()
+        if 'no such table' in msg:
             return []
+        if _is_sqlite_io_error(exc):
+            try:
+                uri = f'{path.resolve().as_uri()}?mode=ro&immutable=1'
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                    db.row_factory = sqlite3.Row
+                    return [dict(r) for r in db.execute(sql, params).fetchall()]
+            except (sqlite3.Error, OSError):
+                return []
         raise
 
 

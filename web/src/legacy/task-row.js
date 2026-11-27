@@ -66,6 +66,73 @@ function compactRowUsage(task){
   return bits.join(' · ')
 }
 
+const STALE_RUNNING_SECONDS=180;
+
+function staleWaitDuration(elapsedSec,compact=false){
+  const mins=Math.max(1,Math.floor(Math.max(0,Number(elapsedSec)||0)/60));
+  if(mins<60)return mins+(compact?'分':'分钟');
+  const h=Math.floor(mins/60),m=mins%60;
+  return h+'小时'+(m?m+'分':'')
+}
+
+function parseMessageTimeMs(ts){
+  if(typeof ts==='number'&&Number.isFinite(ts)&&ts>0)return ts<1e12?ts*1000:ts;
+  if(typeof ts==='string'&&ts.trim()){
+    const ms=Date.parse(ts);
+    if(Number.isFinite(ms)&&ms>0)return ms
+  }
+  return 0
+}
+
+function latestServerMessageMs(task){
+  if(!task||typeof selected==='undefined'||!selected||task.session_id!==selected)return 0;
+  if(typeof serverMessages==='undefined'||!Array.isArray(serverMessages)||!serverMessages.length)return 0;
+  let latest=0;
+  for(let i=serverMessages.length-1;i>=0;i--){
+    const ms=parseMessageTimeMs(serverMessages[i]?.timestamp);
+    if(ms>latest)latest=ms;
+    if(latest>0&&serverMessages.length-i>=8)break
+  }
+  return latest
+}
+
+function activeSubagentsOf(task){
+  if(!task||task.status!=='running'||!Array.isArray(task.active_subagents)||!task.active_subagents.length)return [];
+  const out=[];
+  for(const raw of task.active_subagents){
+    if(!raw||typeof raw!=='object')continue;
+    const name=String(raw.name||'').trim()||uiText('status.subagentFallback','子代理');
+    const summary=String(raw.summary||'').trim();
+    const updatedAt=Number(raw.updated_at||0)||0;
+    const id=String(raw.id||name);
+    out.push({id,name,summary,updated_at:updatedAt})
+  }
+  return out
+}
+
+function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
+  if(!task||task.status!=='running')return 0;
+  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||task.needs_input||task.status_pending)return 0;
+  let subMaxSec=Number(task.subagent_activity_at||0)||0;
+  for(const s of activeSubagentsOf(task)){
+    if(s.updated_at>subMaxSec)subMaxSec=s.updated_at
+  }
+  const lastActSec=Math.max(
+    Number(task.last_activity_at||0)||0,
+    Number(task.updated_at||0)||0,
+    Number(task.turn_started_at||0)||0,
+    subMaxSec
+  );
+  if(!(lastActSec>0))return 0;
+  const extra=Number(extraLastMs||0)||0;
+  const lastMs=Math.max(lastActSec*1000,extra>0?extra:0);
+  const now=Number(nowMs);
+  if(!Number.isFinite(now))return 0;
+  if(now>=1e12&&lastMs<1e12)return 0;
+  const elapsedSec=Math.floor((now-lastMs)/1000);
+  return elapsedSec>=STALE_RUNNING_SECONDS?elapsedSec:0
+}
+
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
@@ -86,6 +153,8 @@ function statusIcon(task){
 }
 
 function taskRow(task){
+  const staleSec=runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
+  const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const a=document.createElement('a');
   a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
   a.href=boardPath('/?task='+encodeURIComponent(task.session_id));
@@ -99,7 +168,7 @@ function taskRow(task){
     top.append(ind)
   }else if(task.status==='running'){
     const ind=document.createElement('span');
-    ind.className='spin-dot';
+    ind.className='spin-dot'+(isStalled?' stalled':'');
     ind.setAttribute('aria-hidden','true');
     top.append(ind)
   }else if(task.unread){
@@ -122,8 +191,15 @@ function taskRow(task){
   const compactMeta=compactRowUsage(task);
   const isActionState=!!(task.needs_approval||pendingApprovals>0||task.awaiting||task.status_pending||task.status==='running');
   const status=document.createElement('span');
-  status.className='state-tag'+(task.needs_approval||pendingApprovals>0||task.awaiting?' approval':task.status==='running'?' running':compactMeta?' done-with-meta':'');
-  status.textContent=pendingApprovals>0&&task.awaiting==='question'?uiText('status.awaitingQuestion','待回答'):taskStatusLabel(task);
+  status.className='state-tag'+(task.needs_approval||pendingApprovals>0||task.awaiting?' approval':task.status==='running'?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
+  if(pendingApprovals>0&&task.awaiting==='question'){
+    status.textContent=uiText('status.awaitingQuestion','待回答')
+  }else if(isStalled){
+    status.textContent=uiText('status.stalledCompact','已等待 {duration}',{duration:staleWaitDuration(staleSec,true)});
+    status.title=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗')
+  }else{
+    status.textContent=taskStatusLabel(task)
+  }
   if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
   const hostProj=document.createElement('span');
   hostProj.className='task-host-proj';

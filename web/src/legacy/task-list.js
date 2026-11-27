@@ -905,7 +905,7 @@ function renderList(restoring=false,force=false){
     rowTitleEditError=''
   }
   if(!force&&isRowTitleEditMounted())return;
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   if(!force&&signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();

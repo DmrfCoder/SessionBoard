@@ -10,7 +10,11 @@ from inline_images import capture_images
 
 from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
-from tatai.core.transcript_cache import _transcript_lock
+from tatai.core.transcript_cache import (
+    _transcript_lock,
+    get_formatted_transcript,
+    put_formatted_transcript,
+)
 from tatai.hosts.origins import apply_session_origin
 
 _MAX_TOOL_SUMMARY = 160
@@ -219,27 +223,40 @@ _CODEX_CLI_USER_MARKERS = (
 )
 
 
-def _read_codex_file_items(board, cache_key, path):
-    """Incrementally parse raw Codex rollout items from a single JSONL file."""
+def _copy_codex_items(entry):
+    file_source = entry.get('file_source')
+    out = []
+    for item in entry['items']:
+        copied = dict(item, _file_source=file_source)
+        if item.get('tool_steps'):
+            copied['tool_steps'] = [dict(step) for step in item['tool_steps']]
+        out.append(copied)
+    return out
+
+
+def _sync_codex_file_entry(board, cache_key, path):
+    """Incrementally parse raw Codex rollout items into the file cache entry."""
     if path is None:
-        return []
+        return None
     file_caches = getattr(board, '_codex_file_caches', None)
     if file_caches is None:
         file_caches = board._codex_file_caches = {}
     entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None, 'originator': None, 'source': None}
+        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None, 'originator': None, 'source': None, 'gen': 1}
         file_caches[cache_key] = entry
     try:
         size = path.stat().st_size
         if size < entry['offset']:
             entry.update(offset=0, items=[], file_source=None, turn_source=None, originator=None, source=None)
+            entry['gen'] = entry.get('gen', 0) + 1
         if size > entry['offset']:
             with path.open('rb') as stream:
                 stream.seek(entry['offset'])
                 data = stream.read()
             last_newline = data.rfind(b'\n')
             if last_newline >= 0:
+                entry['gen'] = entry.get('gen', 0) + 1
                 line_offset = entry['offset']
                 for raw in data[:last_newline + 1].splitlines(keepends=True):
                     current_offset = line_offset
@@ -349,14 +366,15 @@ def _read_codex_file_items(board, cache_key, path):
                 entry['offset'] += last_newline + 1
     except OSError:
         pass
-    file_source = entry.get('file_source')
-    out = []
-    for item in entry['items']:
-        copied = dict(item, _file_source=file_source)
-        if item.get('tool_steps'):
-            copied['tool_steps'] = [dict(step) for step in item['tool_steps']]
-        out.append(copied)
-    return out
+    return entry
+
+
+def _read_codex_file_items(board, cache_key, path):
+    """Incrementally parse raw Codex rollout items from a single JSONL file."""
+    entry = _sync_codex_file_entry(board, cache_key, path)
+    if entry is None:
+        return []
+    return _copy_codex_items(entry)
 
 
 def _find_codex_rollout(board, thread_id):
@@ -379,14 +397,14 @@ def _read_codex_transcript(board, session_id):
     if root_path is None and not chain:
         return {'messages': [], 'revision': 0}
     with _transcript_lock(board):
-        root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
-        root_entry = (getattr(board, '_codex_file_caches', None) or {}).get(f'codex:{session_id}:root') or {}
-        if root_entry.get('originator') is not None or root_entry.get('source') is not None:
+        root_entry = _sync_codex_file_entry(board, f'codex:{session_id}:root', root_path) if root_path else None
+        if root_entry and (root_entry.get('originator') is not None or root_entry.get('source') is not None):
             with board.lock:
                 live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
                 if live_task is not None:
                     apply_session_origin(live_task, originator=root_entry.get('originator'), source=root_entry.get('source'))
-        segment_pairs = []
+        resolved_segs = []
+        seg_sigs = []
         for seg in chain:
             cli_id = seg.get('cli_id')
             if not cli_id:
@@ -394,9 +412,48 @@ def _read_codex_transcript(board, session_id):
             child_path = _find_codex_rollout(board, cli_id)
             if child_path is None:
                 continue
-            child_items = _read_codex_file_items(board, f'codex:{cli_id}', child_path)
+            child_entry = _sync_codex_file_entry(board, f'codex:{cli_id}', child_path)
             start = max(0, int(seg.get('fork_msg_count') or 0))
             end = seg.get('child_end_msg')
+            anchor = int(seg.get('app_anchor_count') or 0)
+            seg_sigs.append((
+                str(child_path),
+                cli_id,
+                child_entry['offset'],
+                len(child_entry['items']),
+                child_entry.get('gen', 0),
+                start,
+                end,
+                anchor,
+            ))
+            resolved_segs.append((seg, child_entry, start, end))
+        root_sig = (
+            str(root_path) if root_path else '',
+            root_entry['offset'] if root_entry else 0,
+            len(root_entry['items']) if root_entry else 0,
+            root_entry.get('gen', 0) if root_entry else 0,
+        )
+        cache_key = (
+            'codex',
+            root_sig,
+            tuple(seg_sigs),
+            str(task.get('cwd') or ''),
+            str(paths.DATA_DIR),
+            str(Path.home()),
+            bool(task.get('created_by_board')),
+        )
+        cached = get_formatted_transcript(board, session_id, cache_key)
+        if cached is not None:
+            if session_id not in board.transcripts or board.transcripts[session_id].get('images') is not cached['images_map']:
+                board.transcripts[session_id] = {
+                    'path': root_path, 'offset': 0, 'messages': cached['formatted'], 'images': cached['images_map'],
+                }
+            return {'messages': list(cached['formatted']), 'revision': cached['revision']}
+
+        root_items = _copy_codex_items(root_entry) if root_entry else []
+        segment_pairs = []
+        for seg, child_entry, start, end in resolved_segs:
+            child_items = _copy_codex_items(child_entry)
             sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
             segment_pairs.append((seg, sliced))
         merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
@@ -432,7 +489,7 @@ def _read_codex_transcript(board, session_id):
             tool_steps = [dict(step) for step in (item.get('tool_steps') or ())]
             if not content and not images and not tool_steps:
                 continue
-            (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), paths.DATA_DIR)
+            (inline_images, locations) = capture_images(content, session_id, item.get('timestamp'), message_index, len(images), paths.DATA_DIR, cwd=task.get('cwd'))
             images_map.update(locations)
             msg = {
                 'role': role,
@@ -457,4 +514,10 @@ def _read_codex_transcript(board, session_id):
             formatted.append(msg)
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
         tool_total = sum(int(step.get('count') or 1) for m in formatted for step in (m.get('tool_steps') or ()))
-        return {'messages': formatted.copy(), 'revision': len(formatted) + tool_total}
+        revision = len(formatted) + tool_total
+        put_formatted_transcript(board, session_id, cache_key, {
+            'formatted': formatted,
+            'images_map': images_map,
+            'revision': revision,
+        })
+        return {'messages': list(formatted), 'revision': revision}

@@ -14,19 +14,157 @@
 // Failures are not cached, so the next render tries again.
 
 const API_PATH = /^\/api\//;
+const PERSISTABLE_IMAGE_PATH = /^\/api\/(?:sessions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:images\/\d+\/\d+|uploads\/[A-Za-z0-9_-]+\.(?:jpg|png|webp|gif))|host-icons\/[a-z0-9_-]+\.png)$/;
+const MAX_PERSIST_BYTES = 16 * 1024 * 1024;
+const IDB_STORE = 'images';
+
+export function isPersistableImagePath(path) {
+  return typeof path === 'string' && PERSISTABLE_IMAGE_PATH.test(path);
+}
+
+// Persistent IndexedDB blob store for immutable session images, uploads, and host icons.
+// Stores raw Uint8Array bytes (not Blob instances) for Safari/WebKit and VM compatibility.
+export function createIdbImageStore({
+  indexedDB: idb = globalThis.indexedDB,
+  dbName = 'session-board-images',
+  maxEntries = 180,
+  maxBytes = 120 * 1024 * 1024,
+  now = () => Date.now(),
+} = {}) {
+  if (!idb || typeof idb.open !== 'function') return null;
+  let opening = null;
+  const openDb = () => {
+    if (opening) return opening;
+    opening = new Promise((resolve, reject) => {
+      try {
+        const req = idb.open(dbName, 1);
+        req.onupgradeneeded = () => {
+          const res = req.result;
+          if (!res.objectStoreNames.contains(IDB_STORE)) res.createObjectStore(IDB_STORE);
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            opening = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          opening = null;
+          reject(req.error || new Error('IndexedDB open failed'));
+        };
+      } catch (err) {
+        opening = null;
+        reject(err);
+      }
+    });
+    return opening;
+  };
+  const run = (mode, work) => openDb().then((db) => new Promise((resolve, reject) => {
+    let settled = false;
+    let result;
+    const done = (value) => { result = value; };
+    const finish = () => { if (!settled) { settled = true; resolve(result); } };
+    const fail = (err) => { if (!settled) { settled = true; reject(err); } };
+    try {
+      const tx = db.transaction(IDB_STORE, mode);
+      const store = tx.objectStore(IDB_STORE);
+      tx.oncomplete = finish;
+      tx.onerror = () => fail(tx.error);
+      tx.onabort = () => fail(tx.error || new Error('IndexedDB transaction aborted'));
+      work(store, done, fail);
+    } catch (err) {
+      fail(err);
+    }
+  }));
+  return {
+    async get(path) {
+      if (typeof path !== 'string' || !path || typeof Blob !== 'function') return null;
+      try {
+        const record = await run('readonly', (store, done, fail) => {
+          const req = store.get(path);
+          req.onsuccess = () => done(req.result ?? null);
+          req.onerror = () => fail(req.error);
+        });
+        const raw = record?.bytes;
+        const isBuffer = raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === '[object ArrayBuffer]';
+        const len = isBuffer ? raw.byteLength : (ArrayBuffer.isView(raw) ? raw.byteLength : 0);
+        if (!len) return null;
+        return new Blob([raw], {type: record.type || 'image/png'});
+      } catch {
+        return null;
+      }
+    },
+    async put(path, blob) {
+      if (typeof path !== 'string' || !path) return;
+      if (typeof Blob !== 'function' || !(blob instanceof Blob) || blob.size <= 0 || blob.size > MAX_PERSIST_BYTES) return;
+      try {
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        if (!bytes.byteLength || bytes.byteLength > MAX_PERSIST_BYTES) return;
+        const record = {bytes, type: blob.type || 'image/png', size: bytes.byteLength, savedAt: now()};
+        await run('readwrite', (store, _done, fail) => {
+          const putReq = store.put(record, path);
+          putReq.onerror = () => fail(putReq.error);
+          if (typeof store.openCursor === 'function') {
+            putReq.onsuccess = () => {
+              try {
+                const curReq = store.openCursor();
+                const seen = [];
+                curReq.onerror = () => {};
+                curReq.onsuccess = () => {
+                  const cursor = curReq.result;
+                  if (cursor) {
+                    const val = cursor.value;
+                    seen.push({
+                      key: cursor.key,
+                      savedAt: Number(val?.savedAt || 0),
+                      size: Number(val?.size || val?.bytes?.byteLength || 0),
+                    });
+                    cursor.continue();
+                    return;
+                  }
+                  let count = seen.length;
+                  let total = seen.reduce((sum, item) => sum + item.size, 0);
+                  if (count <= maxEntries && total <= maxBytes) return;
+                  seen.sort((a, b) => {
+                    if (a.savedAt !== b.savedAt) return a.savedAt - b.savedAt;
+                    if (a.key === path) return 1;
+                    if (b.key === path) return -1;
+                    return 0;
+                  });
+                  for (const item of seen) {
+                    if (count <= maxEntries && total <= maxBytes) break;
+                    if (item.key === path) continue;
+                    store.delete(item.key);
+                    count--;
+                    total -= item.size;
+                  }
+                };
+              } catch {}
+            };
+          }
+        });
+      } catch {}
+    },
+  };
+}
 
 export class ImageCache {
-  #fetchImage; #URL; #now; #limits; #document; #entries = new Map(); #broken = null; #observer = null;
+  #fetchImage; #URL; #now; #limits; #document; #store; #entries = new Map(); #broken = null; #observer = null;
   #sweepTimer = null; #timers;
 
   constructor({
     fetchImage, URL: urlApi = globalThis.URL, now = () => Date.now(), document = globalThis.document,
-    maxEntries = 160, maxBytes = 48 * 1024 * 1024, idleMs = 120000, timers = globalThis, observe = true,
+    maxEntries = 240, maxBytes = 96 * 1024 * 1024, idleMs = 1800000, timers = globalThis, observe = true,
+    store = null,
   }) {
     this.#fetchImage = fetchImage;
     this.#URL = urlApi;
     this.#now = now;
     this.#document = document;
+    this.#store = store;
     this.#timers = timers;
     this.#limits = {maxEntries, maxBytes, idleMs};
     if (observe && document && typeof globalThis.MutationObserver === 'function') {
@@ -40,6 +178,14 @@ export class ImageCache {
 
   get size() { return [...this.#entries.values()].filter((e) => e.url).length; }
   get bytes() { return [...this.#entries.values()].reduce((sum, e) => sum + (e.size || 0), 0); }
+
+  hasUrl(url) {
+    if (typeof url !== 'string' || !url) return false;
+    for (const entry of this.#entries.values()) {
+      if (entry.url === url) return true;
+    }
+    return false;
+  }
 
   // The empty image used for every failure; one per cache, revoked on dispose().
   broken() {
@@ -67,6 +213,23 @@ export class ImageCache {
 
   async #load(path, entry) {
     try {
+      const persistable = Boolean(this.#store) && isPersistableImagePath(path);
+      if (persistable) {
+        let cachedBlob = null;
+        try {
+          cachedBlob = await this.#store.get(path);
+        } catch {
+          cachedBlob = null;
+        }
+        if (cachedBlob && cachedBlob.size > 0) {
+          if (this.#entries.get(path) !== entry) return this.broken();
+          entry.url = this.#URL.createObjectURL(cachedBlob);
+          entry.size = cachedBlob.size;
+          entry.pending = null;
+          this.scheduleSweep();
+          return entry.url;
+        }
+      }
       const response = await this.#fetchImage(path);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const blob = await response.blob();
@@ -74,6 +237,9 @@ export class ImageCache {
       entry.url = this.#URL.createObjectURL(blob);
       entry.size = blob.size;
       entry.pending = null;
+      if (persistable && blob.size > 0 && blob.size <= MAX_PERSIST_BYTES) {
+        Promise.resolve(this.#store.put(path, blob)).catch(() => {});
+      }
       this.scheduleSweep();
       return entry.url;
     } catch {

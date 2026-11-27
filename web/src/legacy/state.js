@@ -1,6 +1,6 @@
 // Shared page state. The legacy files read and write these bindings directly.
 
-const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map();
+const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map(),sessionNodeCaches=new Map(),SESSION_NODE_CACHE_LIMIT=8;
 let selectionGeneration=0;
 const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,busy=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
@@ -10,6 +10,9 @@ let finalOnly=false;
 let draftStorage=null;
 try{draftStorage=window.localStorage}catch(e){}
 const promptDrafts=createDraftStore(draftStorage,'codex-session-board-draft:');
+let photoDraftStorage=null;
+try{if(typeof idbPhotoDraftStore==='function')photoDraftStorage=idbPhotoDraftStore()}catch(e){}
+const photoDrafts=typeof createPhotoDraftStore==='function'?createPhotoDraftStore(photoDraftStorage):null;
 let conversationStore=null;
 try{conversationStore=idbConversationStore()}catch(e){}
 const messageCache=createMessageCache(conversationStore,30);

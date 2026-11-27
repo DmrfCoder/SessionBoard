@@ -6,7 +6,7 @@ import re
 from app_questions import answer_display
 import antigravity_sessions
 
-from tatai.core.uploads import uploaded_image_path
+from tatai.core.uploads import MAX_MESSAGE_IMAGES, uploaded_image_path
 
 BOARD_IMAGES_MARKER = '\n\n<codex-board-images>\n'
 REPLY_LANGUAGE_NOTE = '\n\n<board-reply-language>请使用与上面用户追问相同的语言回复，过程中的进度说明也一样。</board-reply-language>'
@@ -78,7 +78,7 @@ def presented_prompt(content):
             match = re.search('\\n(\\{"images":.*\\})\\n</codex-board-images>$', attachment)
             if match:
                 try:
-                    for item in json.loads(match.group(1)).get('images', [])[:4]:
+                    for item in json.loads(match.group(1)).get('images', [])[:MAX_MESSAGE_IMAGES]:
                         path = Path(item['path'])
                         session_id = path.parent.name
                         if path == uploaded_image_path(session_id, item['id']):

@@ -49,15 +49,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body=b"", headers=()):
         self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
+        if not any(name.lower() == "cache-control" for name, _ in headers):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD" and status != 304:
             self.wfile.write(body)
 
     def valid_token(self, token):
@@ -139,12 +141,23 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length) if length else None
             connection = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=25)
             headers = {"Host": urlsplit(BOARD_ORIGIN).netloc, "Accept": self.headers.get("Accept", "*/*")}
+            if (ae := self.headers.get("Accept-Encoding")):
+                clean_ae = ae.replace("\r", "").replace("\n", "").strip()[:256]
+                if clean_ae:
+                    headers["Accept-Encoding"] = clean_ae
+            if self.command in {"GET", "HEAD"} and (inm := self.headers.get("If-None-Match")):
+                clean_inm = inm.replace("\r", "").replace("\n", "")[:512]
+                if clean_inm:
+                    headers["If-None-Match"] = clean_inm
             if self.command in {"POST", "PUT"}:
                 headers.update({"Origin": BOARD_ORIGIN, "Content-Type": content_type})
             connection.request(self.command, upstream_path, body=body, headers=headers)
             response = connection.getresponse()
             content = response.read()
-            if BASE_PATH and response.getheader("Content-Type", "").startswith("text/html"):
+            if response.status == 304:
+                content = b""
+            content_encoding = response.getheader("Content-Encoding")
+            if BASE_PATH and response.status != 304 and not content_encoding and response.getheader("Content-Type", "").startswith("text/html"):
                 content = content.replace(b"<head>", ("<head><meta name=\"board-base-path\" content=\"" + BASE_PATH + "\">").encode(), 1)
                 content = content.replace(b'src="/assets/', ('src="' + BASE_PATH + '/assets/').encode())
             response_headers = []
@@ -154,6 +167,26 @@ class Handler(BaseHTTPRequestHandler):
                     if name == "Location" and value.startswith("/") and not value.startswith("//"):
                         value = BASE_PATH + value
                     response_headers.append((name, value))
+            if content_encoding:
+                clean_ce = content_encoding.replace("\r", "").replace("\n", "").strip()[:64]
+                if clean_ce:
+                    response_headers.append(("Content-Encoding", clean_ce))
+            vary = response.getheader("Vary")
+            if vary:
+                clean_vary = vary.replace("\r", "").replace("\n", "").strip()[:128]
+                if clean_vary:
+                    response_headers.append(("Vary", clean_vary))
+            if self.command in {"GET", "HEAD"} and response.status in {200, 304}:
+                etag = response.getheader("ETag")
+                if etag:
+                    clean_etag = etag.replace("\r", "").replace("\n", "").strip()[:256]
+                    if clean_etag:
+                        response_headers.append(("ETag", clean_etag))
+                cache_control = response.getheader("Cache-Control")
+                if cache_control:
+                    clean_cc = cache_control.replace("\r", "").replace("\n", "").strip()[:256]
+                    if clean_cc.lower().startswith(("private", "no-store", "no-cache")):
+                        response_headers.append(("Cache-Control", clean_cc))
             self.reply(response.status, content, response_headers)
             connection.close()
         except (OSError, ValueError, http.client.HTTPException):

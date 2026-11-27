@@ -30,7 +30,7 @@ from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
-from tatai.core.outbox import build_session_outbox
+from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
@@ -129,6 +129,7 @@ def get_sessions(self, path, match):
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
+    pending_outbox_map = list_unlanded_by_session()
     with self.server.lock:
         for cid in child_ids:
             self.server.sessions.pop(cid, None)
@@ -187,6 +188,9 @@ def get_sessions(self, path, match):
                 task['pinned_at'] = pinned_at
             task.pop('app_unread', None)
             task['content_stamp'] = content_stamp(self.server, task)
+            pending_outbox = pending_outbox_map.get(sid)
+            if pending_outbox:
+                task['pending_outbox'] = pending_outbox
             cont = cli_continuations.get(sid)
             task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
             if is_local:
@@ -322,7 +326,7 @@ def get_host_icon(self, path, match):
     if icon is None:
         self.send_error(404)
     else:
-        self.send_bytes(200, icon, 'image/png', cache='private, max-age=86400')
+        self.send_cached_bytes(icon, 'image/png', cache='private, max-age=86400')
 
 
 _INITIAL_CLAUDE_USAGE_PATH = paths.CLAUDE_USAGE_PATH
@@ -421,9 +425,12 @@ def get_messages(self, path, match):
     with self.server.lock:
         # Taken before reading: if the transcript grows meanwhile, the list's newer stamp asks again.
         stamp = content_stamp(self.server, dict(self.server.sessions[session_id]))
-    data = transcript_since(read_transcript(self.server, session_id),
-                            parse_qs(urlsplit(self.path).query).get('since', [''])[0])
-    self.send_json(200, dict(data, stamp=stamp))
+    raw = read_transcript(self.server, session_id)
+    data = transcript_since(raw, parse_qs(urlsplit(self.path).query).get('since', [''])[0])
+    public_followup, outbox_items, _ = self._session_followup_payload(
+        session_id, messages=raw.get('messages') or []
+    )
+    self.send_json(200, dict(data, stamp=stamp, followup=public_followup, outbox=outbox_items))
 
 
 def get_transcript_image(self, path, match):
@@ -437,7 +444,7 @@ def get_transcript_image(self, path, match):
     if image is None:
         self.send_error(404)
         return
-    self.send_bytes(200, image[1], image[0])
+    self.send_cached_bytes(image[1], image[0], cache='private, max-age=604800')
 
 
 def get_uploaded_image(self, path, match):
@@ -458,36 +465,15 @@ def get_uploaded_image(self, path, match):
         self.send_error(404)
         return
     content_type = {'jpg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}[image_id.rsplit('.', 1)[1]]
-    self.send_bytes(200, image, content_type)
+    self.send_cached_bytes(image, content_type, cache='private, max-age=31536000, immutable')
 
 
 def get_followup(self, path, match):
     sid = match.group(1)
-    with self.server.lock:
-        state = self.server.followups.get(sid)
-        provider = (self.server.sessions.get(sid) or {}).get('provider')
-        if provider == 'claude':
-            state = restore_claude_followup(self.server, sid)
-        elif provider == 'antigravity':
-            state = restore_antigravity_followup(self.server, sid)
-        if state is None:
-            pending = pending_board_request(sid)
-            if pending and pending.get('phase') == 'awaiting':
-                state = {'status': 'completed', 'confirmation_stage': 'restating',
-                         'confirmation_pending': True, 'original_prompt': editable_prompt(pending['prompt'])}
-                self.server.followups[sid] = state
-        known = sid in self.server.sessions
-        state_snap = dict(state) if isinstance(state, dict) else None
-        public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state else None
+    public, outbox, known = self._session_followup_payload(sid)
     if not known:
         self.send_json(404, {'error': 'task not observed'})
         return
-    owner_provider = session_hosts.owner(sid)['provider']
-    if owner_provider == 'claude':
-        public = self.claude_public_followup(sid, public)
-    elif owner_provider == 'antigravity':
-        public = self.antigravity_public_followup(sid, public)
-    outbox = build_session_outbox(self.server, sid, state_snap)
     self.send_json(200, {'followup': public, 'outbox': outbox})
 
 

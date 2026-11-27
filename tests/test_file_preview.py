@@ -130,6 +130,10 @@ class FilePreviewHttpTests(unittest.TestCase):
         self.assertEqual(data['line_end'], 20)
         self.assertEqual(data['total_lines'], 30)
         self.assertIn('line_15 = 15', data['content'])
+        self.assertIn('/file-raw?path=', data['raw_url'])
+        st, _, raw_code = self.get(data['raw_url'])
+        self.assertEqual(st, 200)
+        self.assertIn(b'line_30 = 30', raw_code)
 
         # 2) Workspace-relative markdown path docs/foo.md
         md_file = self.workspace / 'docs' / 'foo.md'
@@ -142,6 +146,10 @@ class FilePreviewHttpTests(unittest.TestCase):
         self.assertEqual(data['dir'], str(md_file.parent))
         self.assertFalse(data['truncated'])
         self.assertIn('# Design Doc', data['content'])
+        self.assertIn('/file-raw?path=', data['raw_url'])
+        st, _, raw_md = self.get(data['raw_url'])
+        self.assertEqual(st, 200)
+        self.assertIn(b'# Design Doc', raw_md)
 
         # 3) Bare CLI filename nested under research/shots/01-cover.png (newest mtime wins)
         older = self.workspace / 'archive' / '01-cover.png'
@@ -304,9 +312,15 @@ class FilePreviewHttpTests(unittest.TestCase):
             home=self.home,
         ))
 
-        # Direct allowlist check: arbitrary file directly under $HOME outside safe prefixes is denied
+        # Direct allowlist check: current user's custom folders/files under $HOME are allowed,
+        # while other users' homes, system dirs, and privacy/credential denylists are blocked.
         fake_home = Path('/Users/alice')
-        self.assertFalse(file_preview.is_allowed_preview_path(
+        self.assertTrue(file_preview.is_allowed_preview_path(
+            fake_home / 'v2rayN-jp-configs' / 'v2rayN-mac-jp-antigravity-v3.json',
+            allowed_roots=[fake_home / 'cdProjects' / 'demo'],
+            home=fake_home,
+        ))
+        self.assertTrue(file_preview.is_allowed_preview_path(
             fake_home / 'private-notes.txt',
             allowed_roots=[fake_home / 'cdProjects' / 'demo'],
             home=fake_home,
@@ -316,6 +330,48 @@ class FilePreviewHttpTests(unittest.TestCase):
             allowed_roots=[fake_home / 'cdProjects' / 'demo'],
             home=fake_home,
         ))
+        self.assertTrue(file_preview.is_allowed_preview_path(
+            fake_home / '.gemini' / 'config' / 'skills' / 'demo' / 'SKILL.md',
+            allowed_roots=[fake_home / 'cdProjects' / 'demo'],
+            home=fake_home,
+        ))
+        self.assertTrue(file_preview.is_allowed_preview_path(
+            fake_home / '.claude' / 'CLAUDE.md',
+            allowed_roots=[fake_home / 'cdProjects' / 'demo'],
+            home=fake_home,
+        ))
+        self.assertTrue(file_preview.is_allowed_preview_path(
+            fake_home / 'Library' / 'Logs' / 'app.log',
+            allowed_roots=[fake_home / 'cdProjects' / 'demo'],
+            home=fake_home,
+        ))
+        for denied_path in (
+            Path('/Users/otheruser/notes.txt'),
+            Path('/Users/alice2/notes.txt'),
+            Path('/etc/hosts'),
+            Path('/System/Library/CoreServices/SystemVersion.plist'),
+            Path('/Library/Preferences/com.apple.loginwindow.plist'),
+            fake_home / '.zsh_history',
+            fake_home / '.docker' / 'config.json',
+            fake_home / '.Docker' / 'Config.json',
+            fake_home / 'Library' / 'Safari' / 'Bookmarks.plist',
+            fake_home / 'library' / 'SAFARI' / 'Bookmarks.plist',
+            fake_home / 'Library' / 'Messages' / 'chat.db',
+            fake_home / 'Library' / 'Mail' / 'V10' / 'Envelope',
+            fake_home / 'Library' / 'Accounts' / 'Accounts4.sqlite',
+            fake_home / 'Library' / 'IdentityServices' / 'ids.db',
+            fake_home / 'Library' / 'Application Support' / 'Google' / 'Chrome' / 'Default' / 'Login Data',
+            fake_home / 'Library' / 'Application Support' / 'Firefox' / 'Profiles' / 'default' / 'logins.json',
+            fake_home / 'Library' / 'Application Support' / 'Arc' / 'User Data' / 'Default' / 'History',
+        ):
+            self.assertFalse(
+                file_preview.is_allowed_preview_path(
+                    denied_path,
+                    allowed_roots=[fake_home / 'cdProjects' / 'demo'],
+                    home=fake_home,
+                ),
+                f'expected {denied_path} to be denied',
+            )
 
         # Malicious `base` pointing to ~/.ssh must also return 403
         st_base, _, _ = self.get(
@@ -326,6 +382,463 @@ class FilePreviewHttpTests(unittest.TestCase):
         # Missing regular file in allowed dir returns 404 (not 403)
         st_404, _, _ = self.get(f'/api/sessions/{self.sid}/file?path={quote("does-not-exist.md", safe="")}')
         self.assertEqual(st_404, 404)
+
+    def test_allows_custom_home_folders_skills_and_scoped_relative_parent(self):
+        # Custom folder directly under ~/ (exact user bug report case)
+        cfg_dir = self.home / 'v2rayN-jp-configs'
+        cfg_docs = cfg_dir / 'docs'
+        cfg_docs.mkdir(parents=True)
+        cfg_file = cfg_dir / 'v2rayN-mac-jp-antigravity-v3.json'
+        cfg_file.write_text('{"outbounds": [{"tag": "jp-v3"}]}\n', encoding='utf-8')
+        (cfg_dir / '.env').write_text('SECRET=1\n', encoding='utf-8')
+        (cfg_dir / 'priv.pem').write_text('PRIVATE', encoding='utf-8')
+
+        # Verify allowance comes from home_path itself in safe_user_prefixes (not tempdir /var/folders)
+        temp_roots = {Path('/tmp').resolve(), Path('/private/tmp').resolve(), Path('/var/folders').resolve()}
+        home_only_prefixes = [p for p in file_preview.safe_user_prefixes(home=self.home) if p not in temp_roots]
+        self.assertIn(self.home.resolve(), home_only_prefixes)
+        resolved_cfg, _, _ = file_preview.resolve_preview_path(
+            str(cfg_file),
+            {'cwd': str(self.workspace), 'native_session_id': self.native},
+            home=self.home,
+            data_dir=self.data,
+            safe_prefixes=home_only_prefixes,
+        )
+        self.assertEqual(resolved_cfg, cfg_file.resolve())
+
+        for ref in (
+            str(cfg_file),
+            '~/v2rayN-jp-configs/v2rayN-mac-jp-antigravity-v3.json',
+            f'file://{cfg_file}',
+        ):
+            st, _, data = self.get(f'/api/sessions/{self.sid}/file?path={quote(ref, safe="")}')
+            self.assertEqual(st, 200, f'expected 200 for {ref!r}, got {st}: {data}')
+            self.assertEqual(data['kind'], 'text')
+            self.assertEqual(data['language'], 'json')
+            self.assertIn('jp-v3', data['content'])
+
+        # Directory listing on ~/v2rayN-jp-configs works and filters sensitive entries
+        st, _, dir_data = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(cfg_dir), safe="")}')
+        self.assertEqual(st, 200, dir_data)
+        self.assertEqual(dir_data['kind'], 'directory')
+        names = [e['name'] for e in dir_data['entries']]
+        self.assertIn('v2rayN-mac-jp-antigravity-v3.json', names)
+        self.assertIn('docs', names)
+        self.assertNotIn('.env', names)
+        self.assertNotIn('priv.pem', names)
+
+        # Relative `..` within the same top-level folder under ~/ is allowed
+        st, _, rel_data = self.get(
+            f'/api/sessions/{self.sid}/file?path={quote("../v2rayN-mac-jp-antigravity-v3.json", safe="")}'
+            f'&base={quote(str(cfg_docs), safe="")}'
+        )
+        self.assertEqual(st, 200, rel_data)
+        self.assertEqual(rel_data['kind'], 'text')
+        self.assertEqual(rel_data['language'], 'json')
+
+        # Files under ~/.gemini/config/skills/demo/SKILL.md, ~/.claude, and ~/Library/Logs preview cleanly
+        skill_md = self.gemini / 'config' / 'skills' / 'demo' / 'SKILL.md'
+        skill_md.parent.mkdir(parents=True)
+        skill_md.write_text('# Demo Skill\n', encoding='utf-8')
+        st, _, skill_data = self.get(f'/api/sessions/{self.sid}/file?path={quote("~/.gemini/config/skills/demo/SKILL.md", safe="")}')
+        self.assertEqual(st, 200, skill_data)
+        self.assertEqual(skill_data['kind'], 'markdown')
+        self.assertIn('# Demo Skill', skill_data['content'])
+
+        claude_md = self.home / '.claude' / 'CLAUDE.md'
+        claude_md.parent.mkdir(parents=True)
+        claude_md.write_text('# Claude Notes\n', encoding='utf-8')
+        st, _, claude_data = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(claude_md), safe="")}')
+        self.assertEqual(st, 200, claude_data)
+        self.assertEqual(claude_data['kind'], 'markdown')
+
+        lib_log = self.home / 'Library' / 'Logs' / 'demo.log'
+        lib_log.parent.mkdir(parents=True)
+        lib_log.write_text('ok line\n', encoding='utf-8')
+        st, _, log_data = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(lib_log), safe="")}')
+        self.assertEqual(st, 200, log_data)
+        self.assertEqual(log_data['kind'], 'text')
+
+    def test_hardened_denylist_relative_escape_and_fifo_nonblocking(self):
+        docs_dir = self.home / 'Documents'
+        docs_dir.mkdir(parents=True)
+        (docs_dir / 'outside-secret.txt').write_text('OUTSIDE', encoding='utf-8')
+
+        cfg_docs = self.home / 'v2rayN-jp-configs' / 'docs'
+        cfg_docs.mkdir(parents=True)
+
+        # Shell histories & docker auth config
+        history_files = [
+            self.home / '.zsh_history',
+            self.home / '.bash_history',
+            self.home / '.sh_history',
+            self.home / '.python_history',
+            self.home / '.psql_history',
+            self.home / '.mysql_history',
+        ]
+        for hf in history_files:
+            hf.write_text('export SECRET=1\n', encoding='utf-8')
+
+        docker_cfg = self.home / '.docker' / 'config.json'
+        docker_cfg.parent.mkdir(parents=True)
+        docker_cfg.write_text('{"auths": {}}\n', encoding='utf-8')
+
+        # macOS privacy vaults under ~/Library
+        privacy_files = [
+            self.home / 'Library' / 'Mail' / 'V10' / 'Envelope',
+            self.home / 'Library' / 'Messages' / 'chat.db',
+            self.home / 'Library' / 'Safari' / 'Bookmarks.plist',
+            self.home / 'Library' / 'Accounts' / 'Accounts4.sqlite',
+            self.home / 'Library' / 'IdentityServices' / 'ids.db',
+            self.home / 'Library' / 'Application Support' / 'Google' / 'Chrome' / 'Default' / 'Login Data',
+            self.home / 'Library' / 'Application Support' / 'Firefox' / 'Profiles' / 'p1' / 'logins.json',
+            self.home / 'Library' / 'Application Support' / 'Arc' / 'User Data' / 'Default' / 'History',
+        ]
+        for pf in privacy_files:
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            pf.write_text('PRIVATE', encoding='utf-8')
+
+        # Board secrets & relay files
+        relay_dir = self.data / 'relay'
+        relay_dir.mkdir(parents=True)
+        board_secrets = [
+            self.data / 'connector-token',
+            self.data / 'feishu-secret.json',
+            self.data / 'feishu-oauth.json',
+            self.data / 'remote-settings.json',
+            self.data / 'auth-settings.json',
+            self.data / 'permissions.json',
+            self.data / 'approvals.json',
+            self.data / 'board-state.sqlite3',
+            relay_dir / 'devices.json',
+        ]
+        for bs in board_secrets:
+            bs.write_text('SECRET', encoding='utf-8')
+
+        blocked_refs = (
+            [str(p) for p in history_files]
+            + ['~/.zsh_history', '~/.docker/config.json', str(docker_cfg)]
+            + [str(p) for p in privacy_files]
+            + [str(self.home / 'Library' / 'Safari'), str(self.home / 'Library' / 'Messages')]
+            + [str(p) for p in board_secrets]
+            + [
+                '/Users/otheruser/notes.txt',
+                '/etc/hosts',
+                '../../Documents/outside-secret.txt',
+                '%2e%2e/%2e%2e/Documents/outside-secret.txt',
+                '%2e%2e%2f%2e%2e%2fDocuments%2foutside-secret.txt',
+            ]
+        )
+        for ref in blocked_refs:
+            st, _, body = self.get(f'/api/sessions/{self.sid}/file?path={quote(ref, safe="")}')
+            self.assertEqual(st, 403, f'/file should block {ref!r} with 403, got {st}: {body}')
+            st_raw, _, body_raw = self.get(f'/api/sessions/{self.sid}/file-raw?path={quote(ref, safe="")}')
+            self.assertEqual(st_raw, 403, f'/file-raw should block {ref!r} with 403, got {st_raw}: {body_raw}')
+
+        # Relative `..` jumping across unrelated top-level folders under ~/ via `base` stays blocked
+        for base_dir in (self.workspace, cfg_docs):
+            st, _, body = self.get(
+                f'/api/sessions/{self.sid}/file?path={quote("../../Documents/outside-secret.txt", safe="")}'
+                f'&base={quote(str(base_dir), safe="")}'
+            )
+            self.assertEqual(st, 403, f'base={base_dir} traversal should be 403, got {st}: {body}')
+
+        # FIFO named pipe inside workspace must return 403 immediately (never hang!)
+        fifo_path = self.workspace / 'hang.pipe'
+        os.mkfifo(str(fifo_path))
+        t0 = time.monotonic()
+        st_fifo, _, _ = self.get(f'/api/sessions/{self.sid}/file?path=hang.pipe')
+        st_fifo_raw, _, _ = self.get(f'/api/sessions/{self.sid}/file-raw?path=hang.pipe')
+        elapsed = time.monotonic() - t0
+        self.assertEqual(st_fifo, 403)
+        self.assertEqual(st_fifo_raw, 403)
+        self.assertLess(elapsed, 1.5, 'FIFO preview blocked server thread')
+
+        st_dir, _, dir_data = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(self.workspace), safe="")}')
+        self.assertEqual(st_dir, 200)
+        self.assertNotIn('hang.pipe', [e['name'] for e in dir_data['entries']])
+
+    def test_codex_visualizations_allowed_while_host_auth_credentials_blocked(self):
+        vis_file = (
+            self.home / '.codex' / 'visualizations' / '2026' / '11' / '19'
+            / '01a1f2a9-6aa5-7902-bb70-677d87bff29d' / 'recipe-cover-comparison.html'
+        )
+        vis_file.parent.mkdir(parents=True)
+        vis_html = b'<section><h3>Comparison</h3><img src="data:image/png;base64,AA=="></section>'
+        vis_file.write_bytes(vis_html)
+
+        codex_auth = self.home / '.codex' / 'auth.json'
+        codex_auth.write_text('{"tokens": {"access_token": "secret"}}\n', encoding='utf-8')
+        claude_creds = self.home / '.claude' / '.credentials.json'
+        claude_creds.parent.mkdir(parents=True, exist_ok=True)
+        claude_creds.write_text('{"claudeAiOauth": {"accessToken": "secret"}}\n', encoding='utf-8')
+
+        st_meta, _, meta = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(vis_file), safe="")}')
+        self.assertEqual(st_meta, 200, meta)
+        self.assertEqual(meta['kind'], 'text')
+
+        st_raw, hdrs_raw, raw = self.get(f'/api/sessions/{self.sid}/file-raw?path={quote(str(vis_file), safe="")}')
+        self.assertEqual(st_raw, 200, raw)
+        self.assertEqual(raw, vis_html)
+        self.assertEqual(hdrs_raw.get('content-type'), 'application/octet-stream')
+        self.assertIn('sandbox', hdrs_raw.get('content-security-policy', ''))
+
+        for blocked in (str(codex_auth), '~/.codex/auth.json', str(claude_creds), '~/.claude/.credentials.json'):
+            st, _, body = self.get(f'/api/sessions/{self.sid}/file?path={quote(blocked, safe="")}')
+            self.assertEqual(st, 403, f'/file should block {blocked!r} with 403, got {st}: {body}')
+            st_r, _, body_r = self.get(f'/api/sessions/{self.sid}/file-raw?path={quote(blocked, safe="")}')
+            self.assertEqual(st_r, 403, f'/file-raw should block {blocked!r} with 403, got {st_r}: {body_r}')
+
+    def test_resolves_enclosing_git_repo_root_and_deep_bare_search_while_blocking_home_root_and_secrets(self):
+        # Real-world scenario: session cwd is in a nested subdirectory of a Git repo,
+        # while Claude writes screenshots under a sibling repo-root-relative folder.
+        repo = self.home / 'cdProjects' / 'jofun-eat'
+        (repo / '.git').mkdir(parents=True)
+        sub_cwd = repo / 'research' / '2026-11-21'
+        sub_cwd.mkdir(parents=True)
+
+        shots = repo / 'research' / '2026-11-25' / 'eat-me-tab-demo' / 'shots'
+        shots.mkdir(parents=True)
+        shot_names = [
+            'd01-chef-me.png',
+            'd02-chef-me-scrolled.png',
+            'd03-member-me.png',
+            'd04-member-me-scrolled.png',
+            'd05-solo-me.png',
+            'd06-solo-me-scrolled.png',
+        ]
+        for name in shot_names:
+            (shots / name).write_bytes(PNG_BYTES)
+
+        # 6 subdirectories deep under repo root (tests WALK_MAX_DEPTH = 6)
+        deep_file = repo / 'a' / 'b' / 'c' / 'd' / 'e' / 'f' / 'deep-shot.png'
+        deep_file.parent.mkdir(parents=True)
+        deep_file.write_bytes(PNG_BYTES)
+
+        # Sensitive files inside repo & outside under $HOME
+        (repo / '.env').write_text('SECRET=1\n', encoding='utf-8')
+        ssh_dir = self.home / '.ssh'
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        (ssh_dir / 'id_rsa').write_text('PRIVATE', encoding='utf-8')
+        docs_dir = self.home / 'Documents'
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        (docs_dir / 'outside.txt').write_text('OUTSIDE', encoding='utf-8')
+
+        sub_native = '342fc12a-eab2-5916-8296-fc15724443f6'
+        sub_sid = session_hosts.register('claude', sub_native, str(sub_cwd))
+        with self.board.lock:
+            self.board.sessions[sub_sid] = {
+                'session_id': sub_sid,
+                'provider': 'claude',
+                'native_session_id': sub_native,
+                'cwd': str(sub_cwd),
+                'project_name': '2026-11-21',
+                'title': 'eat · 审查亲友点菜功能的表现',
+                'status': 'completed',
+                'observed_by_board': True,
+                'created_at': time.time(),
+                'updated_at': time.time(),
+                'last_activity_at': time.time(),
+            }
+
+        # 1) session_roots discovers project_root right after cwd
+        roots = file_preview.session_roots({'cwd': str(sub_cwd)}, home=self.home)
+        self.assertEqual(roots['cwd'], sub_cwd.resolve())
+        self.assertEqual(roots['project_root'], repo.resolve())
+        self.assertEqual(roots['allowed_roots'][:2], [sub_cwd.resolve(), repo.resolve()])
+
+        # 2) Relative directory path from repo root resolves cleanly (directory gallery)
+        rel_dir = 'research/2026-11-25/eat-me-tab-demo/shots/'
+        st, _, dir_data = self.get(f'/api/sessions/{sub_sid}/file?path={quote(rel_dir, safe="")}')
+        self.assertEqual(st, 200, dir_data)
+        self.assertEqual(dir_data['kind'], 'directory')
+        self.assertEqual([e['name'] for e in dir_data['entries']], shot_names)
+
+        # 3) Repo-relative image path via /file-raw returns exact PNG bytes
+        rel_img = 'research/2026-11-25/eat-me-tab-demo/shots/d01-chef-me.png'
+        st, hdrs, raw = self.get(f'/api/sessions/{sub_sid}/file-raw?path={quote(rel_img, safe="")}')
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs['content-type'], 'image/png')
+        self.assertEqual(raw, PNG_BYTES)
+
+        # 4) Bare filename resolves via repo-root bounded walk (5 levels deep and 6 subdirs deep)
+        st, _, img_data = self.get(f'/api/sessions/{sub_sid}/file?path={quote("d01-chef-me.png", safe="")}')
+        self.assertEqual(st, 200, img_data)
+        self.assertEqual(img_data['kind'], 'image')
+        self.assertEqual(img_data['path'], str((shots / 'd01-chef-me.png').resolve()))
+
+        st, _, raw_bare = self.get(f'/api/sessions/{sub_sid}/file-raw?path={quote("d01-chef-me.png", safe="")}')
+        self.assertEqual(st, 200)
+        self.assertEqual(raw_bare, PNG_BYTES)
+
+        st, _, deep_data = self.get(f'/api/sessions/{sub_sid}/file?path={quote("deep-shot.png", safe="")}')
+        self.assertEqual(st, 200, deep_data)
+        self.assertEqual(deep_data['path'], str(deep_file.resolve()))
+
+        # 5) Relative `base` resolves locally against session/repo roots
+        resolved_rel_base, _, _ = file_preview.resolve_preview_path(
+            'd02-chef-me-scrolled.png',
+            {'cwd': str(sub_cwd)},
+            base=rel_dir,
+            home=self.home,
+            data_dir=self.data,
+        )
+        self.assertEqual(resolved_rel_base, (shots / 'd02-chef-me-scrolled.png').resolve())
+
+        # 6) Git worktree (.git as a regular file) is also recognized as a repo root
+        wt_repo = self.home / 'cdProjects' / 'jofun-wt'
+        wt_sub = wt_repo / 'research' / 'day1'
+        wt_sub.mkdir(parents=True)
+        (wt_repo / '.git').write_text('gitdir: /tmp/worktrees/jofun-wt\n', encoding='utf-8')
+        wt_roots = file_preview.session_roots({'cwd': str(wt_sub)}, home=self.home)
+        self.assertEqual(wt_roots['project_root'], wt_repo.resolve())
+
+        # 7) Security: $HOME itself is NEVER treated as a repo root even if ~/.git exists!
+        (self.home / '.git').mkdir(exist_ok=True)
+        notes_dir = self.home / 'Documents' / 'notes'
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        home_roots = file_preview.session_roots({'cwd': str(notes_dir)}, home=self.home)
+        self.assertIsNone(home_roots['project_root'])
+
+        # 8) Security: .env, .ssh, and escaping outside repo remain 403 denied
+        for blocked in ('.env', '../../.env', '../../../../.ssh/id_rsa', '../../../../Documents/outside.txt'):
+            st, _, body = self.get(f'/api/sessions/{sub_sid}/file?path={quote(blocked, safe="")}')
+            self.assertEqual(st, 403, f'expected 403 for {blocked!r}, got {st}: {body}')
+            st_r, _, body_r = self.get(f'/api/sessions/{sub_sid}/file-raw?path={quote(blocked, safe="")}')
+            self.assertEqual(st_r, 403, f'expected 403 on file-raw for {blocked!r}, got {st_r}: {body_r}')
+
+    def test_home_root_parent_dir_file_tilde_uri_and_custom_folder_cwd_parent_resolution(self):
+        # Populate ~/ with custom folders, ordinary files, and sensitive files
+        cfg_dir = self.home / 'v2rayN-jp-configs'
+        cfg_docs = cfg_dir / 'docs'
+        cfg_docs.mkdir(parents=True)
+        cfg_file = cfg_dir / 'v2rayN-mac-jp-antigravity-v3.json'
+        cfg_file.write_text('{"tag": "jp-v3"}\n{"line": 2}\n', encoding='utf-8')
+        (cfg_docs / 'readme.md').write_text('# Docs\n', encoding='utf-8')
+        home_note = self.home / 'notes.txt'
+        home_note.write_text('plain home note\n', encoding='utf-8')
+
+        # Sensitive items in ~/ that must never appear in ~/ listing
+        (self.home / '.env').write_text('SECRET=1\n', encoding='utf-8')
+        (self.home / '.zsh_history').write_text('secret cmd\n', encoding='utf-8')
+        (self.home / '.local-credentials').write_text('token=1\n', encoding='utf-8')
+        (self.home / 'priv.pem').write_text('PRIVATE KEY\n', encoding='utf-8')
+        ssh_dir = self.home / '.ssh'
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        (ssh_dir / 'id_rsa').write_text('PRIVATE', encoding='utf-8')
+
+        docs_outside = self.home / 'Documents'
+        docs_outside.mkdir(parents=True, exist_ok=True)
+        (docs_outside / 'outside.txt').write_text('OUTSIDE', encoding='utf-8')
+
+        # 1) Previewing '~' and '~/' returns 200 directory with parent_dir=None and filters sensitive items
+        for home_ref in ('~', '~/'):
+            st, _, data = self.get(f'/api/sessions/{self.sid}/file?path={quote(home_ref, safe="")}')
+            self.assertEqual(st, 200, f'{home_ref!r} should return 200, got {st}: {data}')
+            self.assertEqual(data['kind'], 'directory')
+            self.assertEqual(data['path'], str(self.home.resolve()))
+            self.assertIsNone(data['parent_dir'], f'{home_ref!r} must stop cleanly with parent_dir=None')
+            names = [e['name'] for e in data['entries']]
+            self.assertIn('v2rayN-jp-configs', names)
+            self.assertIn('notes.txt', names)
+            for forbidden in ('.env', '.ssh', '.zsh_history', '.local-credentials', 'priv.pem'):
+                self.assertNotIn(forbidden, names)
+
+        # 2) Subfolder directory payloads expose parent_dir walking cleanly up to ~/
+        st_cfg, _, cfg_dir_data = self.get(f'/api/sessions/{self.sid}/file?path={quote("~/v2rayN-jp-configs", safe="")}')
+        self.assertEqual(st_cfg, 200, cfg_dir_data)
+        self.assertEqual(cfg_dir_data['parent_dir'], str(self.home.resolve()))
+
+        st_docs, _, docs_dir_data = self.get(f'/api/sessions/{self.sid}/file?path={quote("~/v2rayN-jp-configs/docs", safe="")}')
+        self.assertEqual(st_docs, 200, docs_dir_data)
+        self.assertEqual(docs_dir_data['parent_dir'], str(cfg_dir.resolve()))
+
+        # 3) file://~/... URI (including line anchor #L1) and file://~/ resolve cleanly
+        tilde_uri = 'file://~/v2rayN-jp-configs/v2rayN-mac-jp-antigravity-v3.json#L1'
+        st_uri, _, uri_data = self.get(f'/api/sessions/{self.sid}/file?path={quote(tilde_uri, safe="")}')
+        self.assertEqual(st_uri, 200, uri_data)
+        self.assertEqual(uri_data['kind'], 'text')
+        self.assertEqual(uri_data['path'], str(cfg_file.resolve()))
+        self.assertEqual(uri_data['dir'], str(cfg_dir.resolve()))
+        self.assertEqual(uri_data['line_start'], 1)
+        self.assertEqual(uri_data['line_end'], 1)
+
+        st_home_uri, _, home_uri_data = self.get(f'/api/sessions/{self.sid}/file?path={quote("file://~/", safe="")}')
+        self.assertEqual(st_home_uri, 200, home_uri_data)
+        self.assertEqual(home_uri_data['kind'], 'directory')
+        self.assertIsNone(home_uri_data['parent_dir'])
+
+        # Reject file://~otheruser/... with 400
+        st_bad_uri, _, _ = self.get(f'/api/sessions/{self.sid}/file?path={quote("file://~otheruser/secret.txt", safe="")}')
+        self.assertEqual(st_bad_uri, 400)
+
+        # 4) Session with non-Git custom folder cwd=~/v2rayN-jp-configs/docs resolves ../ sibling without base,
+        #    and relative base='..', while ../../Documents/outside.txt remains 403!
+        custom_native = '77777777-1111-4222-8333-444444444444'
+        custom_sid = session_hosts.register('codex', custom_native, str(cfg_docs))
+        with self.board.lock:
+            self.board.sessions[custom_sid] = {
+                'session_id': custom_sid,
+                'provider': 'codex',
+                'native_session_id': custom_native,
+                'cwd': str(cfg_docs),
+                'project_name': 'docs',
+                'title': 'Custom Folder Session',
+                'status': 'completed',
+                'observed_by_board': True,
+                'created_at': time.time(),
+                'updated_at': time.time(),
+                'last_activity_at': time.time(),
+            }
+
+        st_rel, _, rel_data = self.get(
+            f'/api/sessions/{custom_sid}/file?path={quote("../v2rayN-mac-jp-antigravity-v3.json", safe="")}'
+        )
+        self.assertEqual(st_rel, 200, rel_data)
+        self.assertEqual(rel_data['path'], str(cfg_file.resolve()))
+
+        # Relative base='..' inside the same custom top-level folder also works
+        st_rel_base, _, rel_base_data = self.get(
+            f'/api/sessions/{custom_sid}/file?path={quote("v2rayN-mac-jp-antigravity-v3.json", safe="")}'
+            f'&base={quote("..", safe="")}'
+        )
+        self.assertEqual(st_rel_base, 200, rel_base_data)
+        self.assertEqual(rel_base_data['path'], str(cfg_file.resolve()))
+
+        # Crossing out of ~/v2rayN-jp-configs into ~/Documents stays 403 (with or without base)
+        st_esc, _, esc_body = self.get(
+            f'/api/sessions/{custom_sid}/file?path={quote("../../Documents/outside.txt", safe="")}'
+        )
+        self.assertEqual(st_esc, 403, esc_body)
+        st_esc_base, _, esc_base_body = self.get(
+            f'/api/sessions/{custom_sid}/file?path=outside.txt&base={quote("../../Documents", safe="")}'
+        )
+        self.assertEqual(st_esc_base, 403, esc_base_body)
+
+        # 5) Pure-chat session under DATA_DIR/chat MUST NOT escape via .. into DATA_DIR
+        chat_dir = self.data / 'chat'
+        chat_dir.mkdir(parents=True, exist_ok=True)
+        (self.data / 'board-note.txt').write_text('INTERNAL', encoding='utf-8')
+        chat_native = '88888888-1111-4222-8333-444444444444'
+        chat_sid = session_hosts.register('codex', chat_native, str(chat_dir))
+        with self.board.lock:
+            self.board.sessions[chat_sid] = {
+                'session_id': chat_sid,
+                'provider': 'codex',
+                'native_session_id': chat_native,
+                'cwd': str(chat_dir),
+                'project_name': 'chat',
+                'title': 'Pure Chat Session',
+                'status': 'completed',
+                'observed_by_board': True,
+                'created_at': time.time(),
+                'updated_at': time.time(),
+                'last_activity_at': time.time(),
+            }
+        st_chat_esc, _, chat_esc_body = self.get(
+            f'/api/sessions/{chat_sid}/file?path={quote("../board-note.txt", safe="")}'
+        )
+        self.assertEqual(st_chat_esc, 403, chat_esc_body)
 
 
 if __name__ == '__main__':

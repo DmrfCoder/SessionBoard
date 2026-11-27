@@ -59,11 +59,12 @@ function reconcileOutbox(id,outbox){
         if(Number.isFinite(row.createdAt))existing.createdAt=row.createdAt;
         if(Number.isFinite(row.updatedAt))existing.updatedAt=row.updatedAt;
         existing.fromServer=true;
+        existing.fromOutbox=true;
         if(row.state==='failed')existing.retryFreshId=true
       }
       next.push(existing)
     }else{
-      next.push({sessionId:id,requestId:row.requestId,text:row.text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,retryFreshId:row.state==='failed'})
+      next.push({sessionId:id,requestId:row.requestId,text:row.text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed'})
     }
   }
   for(const item of list){
@@ -76,31 +77,79 @@ function reconcileOutbox(id,outbox){
   return snap(list)!==before
 }
 
+function itemAppearsInMessages(item,msgs){
+  if(!Array.isArray(msgs)||!msgs.length)return false;
+  if(msgs.some(m=>m.role==='user'&&m.request_id&&m.request_id===item.requestId))return true;
+  const matches=m=>m.role==='user'&&typeof m.text==='string'&&(item.text?(m.text===item.text||m.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&m.images?.length));
+  if(item.baselineMatches!==undefined)return msgs.filter(matches).length>item.baselineMatches;
+  return msgs.slice(item.baselineCount||0).some(matches)
+}
+
+function reconcileTasksPendingOutbox(sessionList){
+  let selectedChanged=false;
+  if(!Array.isArray(sessionList))return false;
+  for(const task of sessionList){
+    const sid=task?.session_id;
+    if(!sid)continue;
+    if(Array.isArray(task.pending_outbox)&&task.pending_outbox.length){
+      const changed=reconcileOutbox(sid,task.pending_outbox);
+      if(sid===selected&&changed)selectedChanged=true
+    }else if(optimisticBySession.has(sid)){
+      const list=optimisticBySession.get(sid);
+      const cached=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(sid):null;
+      if(cached&&cached.stamp&&cached.stamp===task.content_stamp){
+        for(let idx=list.length-1;idx>=0;idx--){
+          const item=list[idx];
+          if(item.state==='sending'||item.state==='failed'||!(item.fromOutbox||item.fromServer))continue;
+          if(itemAppearsInMessages(item,cached.messages)){
+            for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
+            list.splice(idx,1);
+            if(sid===selected)selectedChanged=true
+          }
+        }
+      }
+    }
+  }
+  return selectedChanged
+}
+
 async function sendFollowup(item){
   const id=item.sessionId,provider=tasks.find(task=>task.session_id===id)?.provider,queuedHost=hookQueuedProvider(provider);
   if(busy||item.state==='sending'||(queuedHost&&!['pending','failed'].includes(item.state)))return;
   if(selected!==id)return;
-  const prevRequestId=item.requestId;
+  const prevRequestId=item.requestId,prevCreatedAt=item.createdAt,prevBaselineCount=item.baselineCount,prevBaselineMatches=item.baselineMatches;
+  let retried=false;
   if(item.retryFreshId){
+    retried=true;
     if(!item.retryOf)item.retryOf=item.requestId;
     item.requestId=typeof newRequestId==='function'?newRequestId():item.requestId+'_r';
-    item.retryFreshId=false
+    item.retryFreshId=false;
+    item.createdAt=Date.now()/1000;
+    if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
+      item.baselineCount=serverMessages.length;
+      if(typeof landedCount==='function')item.baselineMatches=landedCount(item)
+    }
   }
   interruptNotice='';
   busy=true;
   item.state='sending';
   item.error='';
-  let requestPending=false,postedFollowup=false;
+  let requestPending=false,postedFollowup=false,clientRejected=false;
   renderConversation();
+  if(retried&&typeof conversationScroller!=='undefined'&&conversationScroller?.latest)conversationScroller.latest();
   showTask();
   try{
     if(!item.imageIds)item.imageIds=[];
-    for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){
-      const photo=item.photos[i];
-      const uploaded=await Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type);
-      const result=await readJson(uploaded);
-      if(!uploaded.ok)throw Error(result.error||'图片上传失败');
-      item.imageIds.push(result.image_id)
+    if(typeof uploadPhotosConcurrently==='function'){
+      await uploadPhotosConcurrently(item.photos||[],item.imageIds,photo=>Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type),4)
+    }else{
+      for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){
+        const photo=item.photos[i];
+        const uploaded=await Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type);
+        const result=await readJson(uploaded);
+        if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        item.imageIds.push(result.image_id)
+      }
     }
     const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
     if(item.quote)body.quote=item.quote;
@@ -110,34 +159,54 @@ async function sendFollowup(item){
     postedFollowup=true;
     requestPending=true;
     const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    clientRejected=typeof response?.status==='number'&&response.status>=400&&response.status<500;
+    if(clientRejected)requestPending=false;
     const data=await readJson(response);
     requestPending=false;
     if(!response.ok){
       if(typeof response.status==='number'&&response.status<500&&prevRequestId!==item.requestId){
         item.requestId=prevRequestId;
         item.retryOf='';
-        item.retryFreshId=true
+        item.retryFreshId=true;
+        item.createdAt=prevCreatedAt;
+        item.baselineCount=prevBaselineCount;
+        item.baselineMatches=prevBaselineMatches
       }
       throw Error(data.error||'提交失败')
     }
     if(data.delivery_uncertain&&!queuedHost)throw Error('上次请求可能已送达，未再次发送。请核查任务消息后决定是否重新发起。');
     item.fromServer=true;
+    item.fromOutbox=true;
     item.retryOf='';
     const defaultStatus=data.queued?'waiting_session':'starting';
-    followup=data.followup||{status:defaultStatus,client_request_id:item.requestId};
+    const nextFollowup=('followup' in data)?(data.followup||null):{status:defaultStatus,client_request_id:item.requestId};
+    if(selected===id)followup=nextFollowup;
     if(queuedHost){
-      if(data.delivery_uncertain)followup={status:'failed',delivery_uncertain:true,client_request_id:item.requestId,error:'上次请求可能已送达，请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'};
-      updateClaudeDelivery(item,followup,provider)
+      if(data.delivery_uncertain){
+        const uncertain={status:'failed',delivery_uncertain:true,client_request_id:item.requestId,error:'上次请求可能已送达，请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'};
+        if(selected===id)followup=uncertain;
+        updateClaudeDelivery(item,uncertain,provider)
+      }else{
+        updateClaudeDelivery(item,nextFollowup||{status:defaultStatus,client_request_id:item.requestId},provider)
+      }
     }else item.state=data.queued?'queued':'sent';
     chosenModel='';
     chosenEffort='';
     settingsSignature='';
-    await refreshFollowup()
+    if(Array.isArray(data.outbox)&&!data.delivery_uncertain){
+      reconcileOutbox(id,data.outbox);
+      if(typeof refresh==='function')refresh()
+    }else{
+      await refreshFollowup()
+    }
   }catch(e){
-    if(!postedFollowup&&prevRequestId!==item.requestId){
+    if((!postedFollowup||clientRejected)&&prevRequestId!==item.requestId){
       item.requestId=prevRequestId;
       item.retryOf='';
-      item.retryFreshId=true
+      item.retryFreshId=true;
+      item.createdAt=prevCreatedAt;
+      item.baselineCount=prevBaselineCount;
+      item.baselineMatches=prevBaselineMatches
     }
     item.state=queuedHost&&requestPending?'uncertain':'failed';
     item.error=(e.message||'网络状态不确定')+(item.state==='uncertain'?'。请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送':'');

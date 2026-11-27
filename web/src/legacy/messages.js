@@ -25,11 +25,88 @@ function countTextLines(text){
 }
 
 function formatFileUri(uri){
-  const m=/^file:\/\/(?:localhost)?(\/[^#?\s]*)(?:#L(\d+)(?:-L?(\d+))?)?$/i.exec(uri||'');
+  const m=/^file:\/\/(?:localhost)?(\/[^#?\s]*|~(?:\/[^#?\s]*)?)(?:#L(\d+)(?:-L?(\d+))?)?$/i.exec(uri||'');
   if(!m)return null;
   let p=m[1];
   try{p=decodeURIComponent(p)}catch{}
   return p+(m[2]?':'+m[2]+(m[3]?'-'+m[3]:''):'')
+}
+
+function attachManagedImage(img,container,rawPath,opts={}){
+  if(!img||!rawPath)return null;
+  let syncDone=false,settled=false,slot=container||null;
+  const resolveContainer=()=>{
+    if(!slot&&typeof opts.ensureContainer==='function')slot=opts.ensureContainer()||null;
+    return slot
+  };
+  const setLoading=on=>{
+    const host=on?resolveContainer():slot;
+    if(on){
+      host?.classList?.remove?.('is-img-error');
+      host?.classList?.add?.('is-img-loading');
+      if(img.dataset)img.dataset.imgPending='1'
+    }else{
+      host?.classList?.remove?.('is-img-loading');
+      if(img.dataset)delete img.dataset.imgPending
+    }
+  };
+  const cleanup=()=>{
+    img.removeEventListener?.('load',onLoad);
+    img.removeEventListener?.('error',onError)
+  };
+  const finishLoad=()=>{
+    if(settled)return;
+    settled=true;
+    cleanup();
+    setLoading(false);
+    slot?.classList?.remove?.('is-img-error');
+    opts.onLoad?.()
+  };
+  const finishError=()=>{
+    if(settled)return;
+    settled=true;
+    cleanup();
+    setLoading(false);
+    if(opts.onError)opts.onError();
+    else resolveContainer()?.classList?.add?.('is-img-error')
+  };
+  function onLoad(){
+    const cur=img.currentSrc||img.getAttribute?.('src')||img.src||'';
+    if(img.naturalWidth===0&&/^blob:/i.test(cur)){finishError();return}
+    finishLoad()
+  }
+  function onError(){finishError()}
+  img.addEventListener?.('load',onLoad);
+  img.addEventListener?.('error',onError);
+  let instantCached=false;
+  const applyUrl=url=>{
+    if(settled)return;
+    if(!url){finishError();return}
+    if(opts.onUrl&&opts.onUrl(url)===false){settled=true;cleanup();return}
+    if(syncDone&&/^(?:blob|data):/i.test(url)&&img.loading==='lazy'){
+      img.loading='eager';
+      img.removeAttribute?.('loading')
+    }
+    if(opts.useAttr)img.setAttribute?.('src',url);
+    else img.src=url;
+    if(!syncDone&&/^(?:blob|data):/i.test(url)&&img.complete&&img.naturalWidth>0){
+      instantCached=true;
+      finishLoad();
+      return
+    }
+    if(img.complete&&img.naturalWidth>0)finishLoad()
+  };
+  const req=Tatai.net.image(rawPath,applyUrl);
+  syncDone=true;
+  if(opts.lazy!==false&&!/^(?:blob|data):/i.test(img.getAttribute?.('src')||img.src||''))img.loading='lazy';
+  if(!settled&&!instantCached){
+    if(img.complete&&img.naturalWidth>0)finishLoad();
+    else setLoading(true)
+  }
+  if(req&&typeof req.then==='function'){
+    req.then(url=>{if(!url)finishError()}).catch(()=>{finishError()})
+  }
+  return req
 }
 
 function setQuote(item){
@@ -75,22 +152,135 @@ function quoteButton(item){
 }
 
 function processSnippet(text){
-  const clean=String(text||'').replace(/```[\s\S]*?```/g,' ').replace(/[#*_`>\[\]]/g,' ').replace(/\s+/g,' ').trim();
+  const clean=String(text||'').replace(/```[\s\S]*?```/g,' ').replace(/[#*`>\[\]]/g,' ').replace(/(^|\s)_+|_+(\s|$)/g,'$1$2').replace(/\s+/g,' ').trim();
   return clean.length>52?clean.slice(0,51)+'…':clean
 }
 
-function updateProcessSummary(node,items,replySource,isLive=false){
+function formatSubagentTime(ts){
+  const ms=typeof parseMessageTimeMs==='function'
+    ?parseMessageTimeMs(ts)
+    :(Number(ts)>0?(Number(ts)<1e12?Number(ts)*1000:Number(ts)):0);
+  if(!ms)return '[--:--]';
+  const d=new Date(ms);
+  return Number.isNaN(d.getTime())?'[--:--]':'['+dateTime.format(d)+']'
+}
+
+function subagentLiveRow(sub){
+  const row=document.createElement('div');
+  row.className='subagent-live-row';
+  if(sub?.id)row.dataset.subagentId=String(sub.id);
+  const stamp=document.createElement('span');
+  stamp.className='subagent-live-time';
+  stamp.textContent=formatSubagentTime(sub?.updated_at);
+  const body=document.createElement('div');
+  body.className='subagent-live-body';
+  const dot=document.createElement('span');
+  dot.className='spin-dot subagent-live-dot';
+  dot.setAttribute('aria-hidden','true');
+  const badge=document.createElement('span');
+  badge.className='subagent-live-name';
+  const nameText=String(sub?.name||'').trim()||uiText('status.subagentFallback','子代理');
+  badge.textContent=uiText('status.subagentRowBadge','子代理 · {name}',{name:nameText});
+  badge.title=nameText;
+  const desc=document.createElement('span');
+  desc.className='subagent-live-summary';
+  const summaryText=String(sub?.summary||'').trim()||uiText('status.subagentWorking','正在执行任务…');
+  desc.textContent=summaryText;
+  desc.title=summaryText;
+  body.append(dot,badge,desc);
+  row.append(stamp,body);
+  return row
+}
+
+function syncSubagentLiveList(container,subs){
+  if(!container)return;
+  let listEl=container.querySelector?.('.subagent-live-list');
+  if(!Array.isArray(subs)||!subs.length){
+    if(listEl)listEl.remove();
+    return
+  }
+  if(!listEl&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+    listEl=document.createElement('div');
+    listEl.className='subagent-live-list';
+    listEl.setAttribute('aria-live','polite');
+    container.append(listEl)
+  }
+  if(!listEl)return;
+  const rows=subs.map(subagentLiveRow);
+  if(typeof listEl.replaceChildren==='function')listEl.replaceChildren(...rows);
+  else{
+    listEl.innerHTML='';
+    for(const r of rows)listEl.append(r)
+  }
+}
+
+function subagentLiveCardNode(subs){
+  const section=document.createElement('section');
+  section.className='message assistant process subagent-live-card';
+  section.dataset.live='1';
+  const body=document.createElement('div');
+  body.className='bubble';
+  syncSubagentLiveList(body,subs);
+  section.append(body);
+  return section
+}
+
+function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,activeSubagents=[]){
   const count=items.length;
   const lastItem=items[count-1];
   const rawSnippet=lastItem?.text||(Array.isArray(lastItem?.tool_steps)&&lastItem.tool_steps.length?formatToolStepsCopy(lastItem.tool_steps):'');
   const snippet=processSnippet(rawSnippet);
+  const subs=isLive&&Array.isArray(activeSubagents)?activeSubagents:[];
   const textEl=node.querySelector?.('.process-summary-text');
-  if(textEl)textEl.textContent=(isLive?'正在执行第 '+count+' 步':'已执行 '+count+' 步工具调用')+(snippet?' · '+snippet:'');
+  if(textEl){
+    if(isLive&&subs.length>0){
+      const lead=subs[0];
+      const subSnip=lead?.summary?processSnippet(lead.summary):'';
+      const more=subs.length>1?'（共 '+subs.length+' 个）':'';
+      textEl.textContent='正在执行第 '+count+' 步 · 子代理 '+(lead?.name||uiText('status.subagentFallback','子代理'))+(subSnip?'：'+subSnip:'')+more
+    }else{
+      textEl.textContent=(isLive?'正在执行第 '+count+' 步':'已执行 '+count+' 步工具调用')+(snippet?' · '+snippet:'')
+    }
+  }
   const srcEl=node.querySelector?.('.process-pill-src');
   if(srcEl){
     srcEl.textContent=replySource==='cli'?'CLI':'App';
     srcEl.className='process-pill-src'+(replySource==='cli'?' cli':'')
   }
+  const threshold=typeof STALE_RUNNING_SECONDS==='number'?STALE_RUNNING_SECONDS:180;
+  const sec=Number(staleSec||0)||0;
+  const isStalled=!!(isLive&&sec>=threshold);
+  let stalledEl=node.querySelector?.('.process-pill-stalled');
+  if(!stalledEl&&isStalled){
+    const summaryEl=node.querySelector?.('.process-summary');
+    if(summaryEl&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+      stalledEl=document.createElement('span');
+      stalledEl.className='process-pill-stalled';
+      if(srcEl&&srcEl.parentNode===summaryEl&&typeof summaryEl.insertBefore==='function')summaryEl.insertBefore(stalledEl,srcEl);
+      else summaryEl.append(stalledEl)
+    }
+  }
+  if(isStalled){
+    const mins=Math.max(1,Math.floor(sec/60));
+    const fullDuration=typeof staleWaitDuration==='function'
+      ?staleWaitDuration(sec)
+      :(mins<60?mins+'分钟':(Math.floor(mins/60)+'小时'+(mins%60?(mins%60)+'分':'')));
+    node.dataset.stalled='1';
+    if(stalledEl){
+      stalledEl.textContent=uiText('status.stalledPill','已等待 {duration}无新输出',{duration:fullDuration});
+      stalledEl.title=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗');
+      stalledEl.hidden=false
+    }
+  }else{
+    delete node.dataset.stalled;
+    if(stalledEl){
+      stalledEl.textContent='';
+      stalledEl.title='';
+      stalledEl.hidden=true
+    }
+  }
+  const detailsEl=node.querySelector?.('.process-details');
+  if(detailsEl)syncSubagentLiveList(detailsEl,subs);
   if(isLive)node.dataset.live='1';else delete node.dataset.live
 }
 
@@ -286,6 +476,9 @@ function messageNode(item,msgKey=''){
     icon.innerHTML='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 2 8 4 10"/><polyline points="12 6 14 8 12 10"/><line x1="9.5" y1="4" x2="6.5" y2="12"/></svg>';
     const sumText=document.createElement('span');
     sumText.className='process-summary-text';
+    const stalled=document.createElement('span');
+    stalled.className='process-pill-stalled';
+    stalled.hidden=true;
     const src=document.createElement('span');
     src.className='process-pill-src'+(replySource==='cli'?' cli':'');
     src.textContent=replySource==='cli'?'CLI':'App';
@@ -293,7 +486,7 @@ function messageNode(item,msgKey=''){
     chev.className='process-pill-chev';
     chev.setAttribute('aria-hidden','true');
     chev.textContent='▸';
-    summary.append(icon,sumText,src,chev);
+    summary.append(icon,sumText,stalled,src,chev);
     const entries=document.createElement('div');
     entries.className='process-list';
     entries.append(processEntry(item,msgKey+'-0'));
@@ -332,13 +525,12 @@ function messageNode(item,msgKey=''){
     for(const image of item.images){
       const link=document.createElement('a');
       link.className='attachment';
-      Tatai.net.image(image.url,url=>link.href=url);
       link.target='_blank';
       link.rel='noopener noreferrer';
       const preview=document.createElement('img');
-      Tatai.net.image(image.url,url=>preview.src=url);
       preview.alt=image.alt;
-      preview.loading='lazy';
+      preview.decoding='async';
+      attachManagedImage(preview,link,image.url,{onUrl:url=>{link.href=url}});
       const caption=document.createElement('span');
       caption.textContent=image.alt;
       link.append(preview,caption);

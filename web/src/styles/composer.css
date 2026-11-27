@@ -50,7 +50,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .quote-preview button{border:0;background:none;color:var(--text-tertiary);cursor:pointer;font-size:11.5px;white-space:nowrap}
 .quote-preview button:hover{color:var(--text-primary)}
 .pending-photos{display:flex;gap:8px;overflow-x:auto;padding:9px 10px 0}
-.pending-photo{position:relative;flex:none;width:72px;height:72px;border:1px solid var(--border-default);border-radius:9px;overflow:hidden;background:var(--bg-canvas)}
+.pending-photo{position:relative;flex:none;width:62px;height:62px;border:1px solid var(--border-default);border-radius:8px;overflow:hidden;background:var(--bg-canvas)}
 .pending-photo img{width:100%;height:100%;object-fit:cover}
 .pending-photo button{position:absolute;top:3px;right:3px;border:0;border-radius:50%;width:20px;height:20px;background:rgba(17,24,39,.78);color:#fff;cursor:pointer;font-size:13px;line-height:1;display:grid;place-items:center}
 .photo-error{font-size:12px;color:var(--status-err);padding:6px 12px 0}.photo-error:empty{display:none}

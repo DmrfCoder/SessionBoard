@@ -35,6 +35,33 @@ import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.limits import MAX_PROMPT_CHARS
 
 
+def _notify_claude_events(board):
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+
+
+def _summarize_claude_tool(tool_name, tool_input):
+    """Format a concise 1-line tool summary (<= 100 chars) for Claude subagent hooks."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return ''
+    name = tool_name.strip()
+    args = tool_input if isinstance(tool_input, dict) else {}
+    detail = ''
+    for key in ('description', 'file_path', 'path', 'pattern', 'query', 'url', 'command', 'prompt'):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip().splitlines()[0]
+            if key in {'file_path', 'path'} and '/' in raw:
+                raw = Path(raw).name
+            detail = ' '.join(raw.split())[:80]
+            break
+    text = f'调用 {name}' + (f'：{detail}' if detail else '')
+    return text[:99].rstrip() + '…' if len(text) > 100 else text
+
+
 class ClaudeHandlers:
     """Claude: new sessions, answers, stop and settings, approvals and follow-ups, and the hooks of the Claude plugin."""
 
@@ -352,6 +379,7 @@ class ClaudeHandlers:
                 self.record_claude_activity(event, continuing=continuing, standby_until=standby_until)
                 if event.get('board_stopped'):
                     mark_claude_stopped(self.server.sessions.get(root_sid))
+                    getattr(self.server, '_claude_active_subagents', {}).pop(root_sid, None)
                 dispatch_pending = (
                     not is_child
                     and not event.get('cli_runner')
@@ -467,6 +495,7 @@ class ClaudeHandlers:
             elif kind in {'permission', 'question'} and claude_stops(self.server).pop(sid, None) is not None:
                 output, done = claude_stop_output('PermissionRequest' if kind == 'permission' else 'PreToolUse'), True
                 mark_claude_stopped(task, now)
+                getattr(self.server, '_claude_active_subagents', {}).pop(sid, None)
             elif ticket['result'] is not None:
                 result = ticket['result']
                 output = (claude_queue.permission_output(result) if kind == 'permission'
@@ -484,9 +513,61 @@ class ClaudeHandlers:
         root_sid = event.get('root_board_sid') or sid
         is_child = bool(event.get('is_child_continuation'))
         cli_runner = bool(event.get('cli_runner')) or is_child
-        if event['subagent']:
-            return
         now = time.time()
+        if event['subagent']:
+            sub_changed = False
+            with self.server.lock:
+                target_sid = root_sid
+                current = self.server.sessions.get(target_sid)
+                if current is None:
+                    mapped = cli_continuations.root_for_child(sid, 'claude')
+                    if mapped:
+                        target_sid = mapped
+                        current = self.server.sessions.get(target_sid)
+                if (current is not None
+                        and current.get('status') == 'running'
+                        and target_sid not in self.server.excluded_sessions):
+                    current['subagent_activity_at'] = max(float(current.get('subagent_activity_at') or 0.0), now)
+                    current['last_activity_at'] = max(float(current.get('last_activity_at') or 0.0), now)
+                    sub_changed = True
+                    sub_map = getattr(self.server, '_claude_active_subagents', None)
+                    if sub_map is None:
+                        sub_map = self.server._claude_active_subagents = {}
+                    bucket = sub_map.setdefault(target_sid, {})
+                    agent_id = event.get('agent_id')
+                    if name == 'SubagentStop':
+                        if agent_id:
+                            bucket.pop(agent_id, None)
+                    elif name in {'PreToolUse', 'PostToolUse'} and agent_id:
+                        summary = _summarize_claude_tool(event.get('tool_name'), event.get('tool_input'))
+                        prev_entry = bucket.get(agent_id) or {}
+                        agent_name = (
+                            (event.get('agent_type') or '').strip()[:80]
+                            or prev_entry.get('name')
+                            or f'子代理 {agent_id[:6]}'
+                        )
+                        bucket[agent_id] = {
+                            'id': agent_id[:8],
+                            'name': agent_name,
+                            'summary': summary or prev_entry.get('summary') or '',
+                            'updated_at': now,
+                        }
+                    for aid in list(bucket):
+                        if now - float(bucket[aid].get('updated_at') or 0.0) > 600:
+                            bucket.pop(aid, None)
+                    if bucket:
+                        ordered = sorted(
+                            bucket.values(),
+                            key=lambda x: (float(x.get('updated_at') or 0.0), x.get('name') or ''),
+                            reverse=True,
+                        )[:6]
+                        current['active_subagents'] = [dict(x) for x in ordered]
+                    else:
+                        sub_map.pop(target_sid, None)
+                        current.pop('active_subagents', None)
+            if sub_changed:
+                _notify_claude_events(self.server)
+            return
         changed = False
         stats_path = None
         with self.server.lock:
@@ -553,6 +634,8 @@ class ClaudeHandlers:
                     started = current.pop('turn_started_at', None)
                     turn_end = name in {'Stop', 'StopFailure'}
                     current.pop('standby_until', None)
+                    current.pop('active_subagents', None)
+                    getattr(self.server, '_claude_active_subagents', {}).pop(sid, None)
                     current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
                                    last_activity_at=now, last_event=name, app_unread=turn_end)
                     if event.get('prompt_id') and name == 'Stop':

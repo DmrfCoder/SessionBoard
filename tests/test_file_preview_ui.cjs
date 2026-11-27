@@ -398,7 +398,7 @@ const flushMicrotasks = async () => {
 
 const TASK_ID = '332da222-1111-4222-8333-444444444444';
 
-function createPreviewHarness({fetchMap = {}, tatai = undefined, urlApi = URL} = {}) {
+function createPreviewHarness({fetchMap = {}, tatai = undefined, urlApi = URL, copyText: customCopyText = undefined} = {}) {
   const hist = makeHistory('/?task=' + TASK_ID, {sbNav: 'detail', fromList: true, taskId: TASK_ID});
   const controls = new Map();
   const docListeners = new Map();
@@ -409,7 +409,7 @@ function createPreviewHarness({fetchMap = {}, tatai = undefined, urlApi = URL} =
   const getEl = id => {
     if (!controls.has(id)) {
       const el = makeEl('div', {id});
-      if (['lightbox', 'file-preview-modal', 'new-task-modal', 'settings-panel', 'folder-trust-wrap', 'file-preview-download'].includes(id)) {
+      if (['lightbox', 'file-preview-modal', 'new-task-modal', 'settings-panel', 'folder-trust-wrap', 'file-preview-download', 'file-preview-copy-content'].includes(id)) {
         el.hidden = true;
       }
       controls.set(id, el);
@@ -420,7 +420,7 @@ function createPreviewHarness({fetchMap = {}, tatai = undefined, urlApi = URL} =
   for (const id of [
     'shell', 'list', 'messages', 'lightbox', 'lightbox-image', 'lightbox-close',
     'file-preview-modal', 'file-preview-title', 'file-preview-path', 'file-preview-body',
-    'file-preview-back', 'file-preview-close', 'file-preview-copy', 'file-preview-download',
+    'file-preview-back', 'file-preview-close', 'file-preview-copy-content', 'file-preview-copy', 'file-preview-download',
     'new-task-modal', 'settings-panel', 'settings-toggle', 'cancel-new-task', 'create-new-task',
     'project-select', 'folder-trust', 'folder-trust-wrap', 'new-task-error',
   ]) {
@@ -455,7 +455,7 @@ function createPreviewHarness({fetchMap = {}, tatai = undefined, urlApi = URL} =
       },
     },
     matchMedia: () => ({matches: true}),
-    copyText: async text => { copied.push(text); return true; },
+    copyText: customCopyText || (async text => { copied.push(text); return true; }),
     closeSettings: () => { getEl('settings-panel').hidden = true; },
     select(id) { scope.selected = id; },
     refresh() {},
@@ -475,6 +475,13 @@ function createPreviewHarness({fetchMap = {}, tatai = undefined, urlApi = URL} =
           status: entry.status ?? 200,
           blob: async () => entry.blob,
           text: async () => '',
+        };
+      }
+      if (entry.rawText !== undefined) {
+        return {
+          ok: entry.status === undefined || (entry.status >= 200 && entry.status < 300),
+          status: entry.status ?? 200,
+          text: async () => entry.rawText,
         };
       }
       return {
@@ -786,6 +793,229 @@ test('Relay transport routes image, SVG, PDF, and downloads through Tatai.net an
   assert.deepEqual(revokedBlobs.sort(), ['blob:relay-preview-1', 'blob:relay-preview-2']);
 });
 
+test('file preview header markup & CSS include #file-preview-copy-content before #file-preview-copy with mobile rules', () => {
+  const actionsMatch = /<div class="file-preview-actions">([\s\S]*?)<\/div>/.exec(html);
+  assert.ok(actionsMatch, '.file-preview-actions must exist in markup');
+  const actionsHtml = actionsMatch[1];
+  const copyContentIdx = actionsHtml.indexOf('id="file-preview-copy-content"');
+  const copyPathIdx = actionsHtml.indexOf('id="file-preview-copy"');
+  assert.ok(copyContentIdx >= 0 && copyPathIdx > copyContentIdx, '#file-preview-copy-content must appear before #file-preview-copy');
+  assert.match(actionsHtml, /<button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文<\/button>/);
+  assert.match(html, /\.subtle-button\.file-preview-copy-content\{/);
+  assert.match(html, /\.subtle-button\.file-preview-copy-content\[data-copied-state="ok"\]\{/);
+  assert.match(html, /\.subtle-button\.file-preview-copy-content\[data-copied-state="err"\]\{/);
+  assert.match(html, /@media\s*\(max-width:\s*600px\)/);
+});
+
+test('copy full content button shows for text/markdown, copies exact source without line numbers, handles truncated fetch+cache+retry, and hides for non-text kinds', async () => {
+  const jsonContent = '{\n  "log": {\n    "loglevel": "warning"\n  },\n  "inbounds": [\n    { "port": 8443 }\n  ]\n}\n';
+  const mdContent = '# Config Guide\n\n> [!TIP]\n> Copy raw markdown directly.\n\n```json\n{"ok":true}\n```\n';
+  const truncatedPreview = 'line 1\nline 2\n';
+  const fullLargeText = 'line 1\nline 2\nline 3\nline 4\nfull-tail-content\n';
+  const largeRawUrl = `/api/sessions/${TASK_ID}/file-raw?path=%2Fwork%2Flarge.json`;
+
+  let failCopyOnce = false;
+  const copied = [];
+  const h = createPreviewHarness({
+    copyText: async text => {
+      if (failCopyOnce) {
+        failCopyOnce = false;
+        return false;
+      }
+      copied.push(text);
+      return true;
+    },
+    fetchMap: url => {
+      if (url.includes('v2rayN-mac-jp-antigravity-8443.json')) {
+        return {
+          kind: 'text',
+          name: 'v2rayN-mac-jp-antigravity-8443.json',
+          path: '/Users/jingang/v2rayN-jp-configs/v2rayN-mac-jp-antigravity-8443.json',
+          dir: '/Users/jingang/v2rayN-jp-configs',
+          size: jsonContent.length,
+          language: 'json',
+          content: jsonContent,
+          total_lines: 8,
+          truncated: false,
+          raw_url: `/api/sessions/${TASK_ID}/file-raw?path=v2rayN-mac-jp-antigravity-8443.json`,
+          download_url: `/api/sessions/${TASK_ID}/file-raw?path=v2rayN-mac-jp-antigravity-8443.json&download=1`,
+        };
+      }
+      if (url.includes('guide.md')) {
+        return {
+          kind: 'markdown',
+          name: 'guide.md',
+          path: '/work/guide.md',
+          dir: '/work',
+          size: mdContent.length,
+          content: mdContent,
+          truncated: false,
+          raw_url: `/api/sessions/${TASK_ID}/file-raw?path=guide.md`,
+          download_url: `/api/sessions/${TASK_ID}/file-raw?path=guide.md&download=1`,
+        };
+      }
+      if (url.includes('/file?path=large.json')) {
+        return {
+          kind: 'text',
+          name: 'large.json',
+          path: '/work/large.json',
+          dir: '/work',
+          size: 700000,
+          language: 'json',
+          content: truncatedPreview,
+          total_lines: 2,
+          truncated: true,
+          raw_url: largeRawUrl,
+          download_url: `${largeRawUrl}&download=1`,
+        };
+      }
+      if (url === largeRawUrl) {
+        return {status: 200, rawText: fullLargeText};
+      }
+      if (url.includes('/file?path=legacy-large.json')) {
+        return {
+          kind: 'text',
+          name: 'legacy-large.json',
+          path: '/work/legacy-large.json',
+          dir: '/work',
+          size: 700000,
+          language: 'json',
+          content: truncatedPreview,
+          total_lines: 2,
+          truncated: true,
+          download_url: `${largeRawUrl}&download=1`,
+        };
+      }
+      if (url === `${largeRawUrl}&download=1`) {
+        return {status: 200, rawText: fullLargeText};
+      }
+      if (url.includes('/file?path=broken-large.txt')) {
+        return {
+          kind: 'text',
+          name: 'broken-large.txt',
+          path: '/work/broken-large.txt',
+          dir: '/work',
+          size: 700000,
+          language: 'text',
+          content: 'partial',
+          truncated: true,
+          raw_url: `/api/sessions/${TASK_ID}/file-raw?path=broken-large.txt`,
+          download_url: `/api/sessions/${TASK_ID}/file-raw?path=broken-large.txt&download=1`,
+        };
+      }
+      if (url === `/api/sessions/${TASK_ID}/file-raw?path=broken-large.txt`) {
+        return {status: 500, rawText: 'server error'};
+      }
+      if (url.includes('path=shots')) {
+        return {kind: 'directory', name: 'shots', path: '/work/shots', dir: '/work/shots', entries: [], total: 0, truncated: false};
+      }
+      if (url.includes('path=cover.png')) {
+        return {kind: 'image', name: 'cover.png', path: '/work/cover.png', dir: '/work', size: 1200, raw_url: '/api/raw/cover.png', download_url: '/api/raw/cover.png?download=1'};
+      }
+      if (url.includes('path=doc.pdf')) {
+        return {kind: 'pdf', name: 'doc.pdf', path: '/work/doc.pdf', dir: '/work', size: 2048, raw_url: '/api/raw/doc.pdf', download_url: '/api/raw/doc.pdf?download=1'};
+      }
+      if (url.includes('path=blob.bin')) {
+        return {kind: 'binary', name: 'blob.bin', path: '/work/blob.bin', dir: '/work', size: 512, download_url: '/api/raw/blob.bin?download=1'};
+      }
+      return null;
+    },
+  });
+
+  const copyBtn = h.getEl('file-preview-copy-content');
+  assert.equal(copyBtn.hidden, true, 'hidden initially before any file opens');
+
+  // 1) Text (.json) file shows button and copies exact multi-line content WITHOUT line numbers
+  await h.scope.openFilePreview('v2rayN-mac-jp-antigravity-8443.json');
+  assert.equal(copyBtn.hidden, false);
+  assert.equal(copyBtn.textContent, '复制全文');
+  const ev = copyBtn.dispatch('click');
+  assert.equal(ev.propagationStopped, true);
+  await flushMicrotasks();
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0], jsonContent);
+  assert.equal(copyBtn.textContent, '已复制全文');
+  assert.equal(copyBtn.dataset.copiedState, 'ok');
+
+  // 2) Markdown (.md) file shows button (resets prior copied state) and copies raw Markdown source
+  await h.scope.openFilePreview('guide.md');
+  assert.equal(copyBtn.hidden, false);
+  assert.equal(copyBtn.textContent, '复制全文');
+  assert.equal(copyBtn.dataset.copiedState, undefined);
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(copied.length, 2);
+  assert.equal(copied[1], mdContent);
+  assert.equal(copyBtn.textContent, '已复制全文');
+  assert.equal(copyBtn.dataset.copiedState, 'ok');
+
+  // 3) Truncated text file fetches raw_url on click, copies full untruncated text, and caches _fullContent
+  await h.scope.openFilePreview('large.json');
+  assert.equal(copyBtn.hidden, false);
+  const rawFetchesBefore = h.fetchCalls.filter(u => u === largeRawUrl).length;
+  assert.equal(rawFetchesBefore, 0);
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.fetchCalls.filter(u => u === largeRawUrl).length, 1);
+  assert.equal(copied[2], fullLargeText);
+  assert.equal(copyBtn.textContent, '已复制全文');
+  assert.equal(copyBtn.dataset.copiedState, 'ok');
+  assert.equal(copyBtn.disabled, false);
+
+  // Second click hits cached _fullContent with ZERO extra raw_url fetches
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.fetchCalls.filter(u => u === largeRawUrl).length, 1, 'second click must use cached _fullContent');
+  assert.equal(copied[3], fullLargeText);
+
+  // 3b) Safari gesture-expiry fallback: async copy fails -> shows 点此完成复制 -> next tap succeeds synchronously from cache
+  await h.scope.openFilePreview('large.json');
+  failCopyOnce = true;
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.fetchCalls.filter(u => u === largeRawUrl).length, 2);
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(copyBtn.textContent, '点此完成复制');
+  assert.equal(copyBtn.dataset.copiedState, undefined);
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.fetchCalls.filter(u => u === largeRawUrl).length, 2, 'tap-to-finish uses cached _fullContent');
+  assert.equal(copied[4], fullLargeText);
+  assert.equal(copyBtn.textContent, '已复制全文');
+  assert.equal(copyBtn.dataset.copiedState, 'ok');
+
+  // 3c) Truncated payload without raw_url falls back to download_url
+  await h.scope.openFilePreview('legacy-large.json');
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.fetchCalls.filter(u => u === `${largeRawUrl}&download=1`).length, 1);
+  assert.equal(copied[5], fullLargeText);
+  assert.equal(copyBtn.textContent, '已复制全文');
+  assert.equal(copyBtn.dataset.copiedState, 'ok');
+
+  // 3d) Truncated fetch failure shows error state and re-enables button
+  await h.scope.openFilePreview('broken-large.txt');
+  copyBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(copyBtn.disabled, false);
+  assert.equal(copyBtn.textContent, '复制失败');
+  assert.equal(copyBtn.dataset.copiedState, 'err');
+
+  // 4) Non-text kinds (directory, image, pdf, binary) + error + close keep button hidden
+  for (const nonTextRef of ['shots', 'cover.png', 'doc.pdf', 'blob.bin']) {
+    await h.scope.openFilePreview(nonTextRef);
+    assert.equal(copyBtn.hidden, true, `copy full content must be hidden for ${nonTextRef}`);
+  }
+  await h.scope.openFilePreview('missing-file.txt');
+  assert.equal(copyBtn.hidden, true, 'copy full content must stay hidden on preview error');
+
+  await h.scope.openFilePreview('guide.md');
+  assert.equal(copyBtn.hidden, false);
+  h.scope.closeFilePreview(true);
+  assert.equal(copyBtn.hidden, true, 'closeFilePreview must hide and reset copy button');
+  clearTimeout(copyBtn.resetTimer);
+});
+
 test('isStaleFollowup suppresses superseded old followup banners and stops never use red .error class', () => {
   const controls = new Map();
   const makeCtrl = () => {
@@ -853,4 +1083,166 @@ test('isStaleFollowup suppresses superseded old followup banners and stops never
   // 4) confirmation_pending is NEVER considered stale
   scope.followup = {status: 'completed', confirmation_pending: true, updated_at: 1000};
   assert.equal(scope.isStaleFollowup(task, scope.followup), false);
+});
+
+test('inline ~/ and ~ plus config/code extensions and chat local Markdown links open preview cleanly', () => {
+  const h = createPreviewHarness();
+  const opened = [];
+  h.scope.openFilePreview = (ref, opts) => { opened.push([ref, opts]); };
+
+  // formatFileUri supports file://~ and file://~/...#L1-L3
+  assert.equal(h.scope.formatFileUri('file://~/v2rayN-jp-configs/a.json#L1-L3'), '~/v2rayN-jp-configs/a.json:1-3');
+  assert.equal(h.scope.formatFileUri('file://~/'), '~/');
+  assert.equal(h.scope.formatFileUri('file://~'), '~');
+  assert.equal(h.scope.formatFileUri('file://~other/a.json'), null);
+
+  const container = makeEl('div');
+  const md = [
+    '目录：`~/`、`~`；配置：`nginx.conf`、`Info.plist`、`settings.ini`、`app.cfg`、`build.xcconfig`、`doc.mdx`。',
+    '敏感文件保持普通行内代码：`.env`、`cert.pem`、`priv.key`、`auth.p8`。',
+    '链接：[配置](~/v2rayN-jp-configs/a.json)、[主目录](~/)、[说明](/Users/demo/notes.md)、[设计](../docs/spec.md)、[本地](./README.md)、[带行号](file://~/v2rayN-jp-configs/a.json#L1)。',
+    '非本地链接：[外链](https://example.com/a.md)、[锚点](#top)、[接口](/api/sessions)、[资源](/assets/app.js)。',
+    '<a class="attachment" href="./photo.png">附件</a>',
+  ].join('\n\n');
+
+  h.scope.renderMarkdown(container, md);
+
+  // 1) Inline code refs include ~/, ~, and new config/code extensions, while sensitive extensions stay plain
+  const codeRefs = container.querySelectorAll('code.file-code-ref');
+  assert.deepEqual(
+    codeRefs.map(c => c.textContent),
+    ['~/', '~', 'nginx.conf', 'Info.plist', 'settings.ini', 'app.cfg', 'build.xcconfig', 'doc.mdx'],
+  );
+  assert.equal(h.scope.isDirectoryCodeRef('~/'), true);
+  assert.equal(h.scope.isDirectoryCodeRef('~'), true);
+  codeRefs[0].dispatch('click');
+  codeRefs[1].dispatch('keydown', {key: 'Enter'});
+  codeRefs[2].dispatch('click');
+  assert.deepEqual(opened.slice(0, 3).map(x => x[0]), ['~/', '~', 'nginx.conf']);
+
+  const plainCodes = container.querySelectorAll('code').filter(c => !c.classList.contains('file-code-ref'));
+  for (const sensitive of ['.env', 'cert.pem', 'priv.key', 'auth.p8']) {
+    assert.ok(plainCodes.some(c => c.textContent === sensitive), `expected plain <code> for ${sensitive}`);
+  }
+
+  // 2) file://~/... link binds via data-file-uri
+  const fileUriLinks = container.querySelectorAll('a[data-file-uri]');
+  assert.equal(fileUriLinks.length, 1);
+  fileUriLinks[0].dispatch('click');
+  assert.equal(opened[3][0], 'file://~/v2rayN-jp-configs/a.json#L1');
+
+  // 3) Chat local Markdown links without file:// intercept click via data-preview-rel
+  const relLinks = container.querySelectorAll('a[data-preview-rel]');
+  assert.deepEqual(
+    relLinks.map(a => a.getAttribute('data-preview-rel')),
+    ['~/v2rayN-jp-configs/a.json', '~/', '/Users/demo/notes.md', '../docs/spec.md', './README.md'],
+  );
+  for (const link of relLinks) {
+    const ev = link.dispatch('click');
+    assert.equal(ev.defaultPrevented, true, `local link ${link.getAttribute('data-preview-rel')} must preventDefault`);
+  }
+  assert.deepEqual(
+    opened.slice(4, 9).map(x => x[0]),
+    ['~/v2rayN-jp-configs/a.json', '~/', '/Users/demo/notes.md', '../docs/spec.md', './README.md'],
+  );
+  assert.equal(opened[4][1].push, undefined);
+  assert.equal(opened[4][1].sessionId, TASK_ID);
+
+  // 4) External https://, #anchor, /api/, /assets/, and a.attachment are NOT intercepted as data-preview-rel
+  const allLinks = container.querySelectorAll('a');
+  const extLink = allLinks.find(a => a.getAttribute('href') === 'https://example.com/a.md');
+  assert.ok(extLink);
+  assert.equal(extLink.getAttribute('data-preview-rel'), null);
+  assert.equal(extLink.target, '_blank');
+
+  for (const ignoredHref of ['#top', '/api/sessions', '/assets/app.js']) {
+    const a = allLinks.find(el => el.getAttribute('href') === ignoredHref);
+    assert.ok(a, `missing link ${ignoredHref}`);
+    assert.equal(a.getAttribute('data-preview-rel'), null);
+  }
+
+  const attLink = allLinks.find(a => a.classList.contains('attachment'));
+  assert.ok(attLink);
+  assert.equal(attLink.getAttribute('data-preview-rel'), null);
+  assert.equal(attLink.classList.contains('file-ref'), false);
+});
+
+test('directory preview renders upward parent_dir row (including empty subfolders) and stops cleanly at ~/', async () => {
+  const h = createPreviewHarness({
+    fetchMap: url => {
+      if (url.includes('path=%2FUsers%2Fdemo%2Fv2rayN-jp-configs%2Fempty')) {
+        return {
+          kind: 'directory',
+          name: 'empty',
+          path: '/Users/demo/v2rayN-jp-configs/empty',
+          dir: '/Users/demo/v2rayN-jp-configs/empty',
+          parent_dir: '/Users/demo/v2rayN-jp-configs',
+          entries: [],
+          total: 0,
+          truncated: false,
+        };
+      }
+      if (url.includes('path=%2FUsers%2Fdemo%2Fv2rayN-jp-configs')) {
+        return {
+          kind: 'directory',
+          name: 'v2rayN-jp-configs',
+          path: '/Users/demo/v2rayN-jp-configs',
+          dir: '/Users/demo/v2rayN-jp-configs',
+          parent_dir: '/Users/demo',
+          entries: [
+            {name: 'v3.json', path: '/Users/demo/v2rayN-jp-configs/v3.json', is_dir: false, size: 128, is_image: false, raw_url: null},
+          ],
+          total: 1,
+          truncated: false,
+        };
+      }
+      if (url.includes('path=%2FUsers%2Fdemo')) {
+        return {
+          kind: 'directory',
+          name: 'demo',
+          path: '/Users/demo',
+          dir: '/Users/demo',
+          parent_dir: null,
+          entries: [
+            {name: 'v2rayN-jp-configs', path: '/Users/demo/v2rayN-jp-configs', is_dir: true, size: 0, is_image: false, raw_url: null},
+          ],
+          total: 1,
+          truncated: false,
+        };
+      }
+      return null;
+    },
+  });
+
+  const body = h.getEl('file-preview-body');
+
+  // 1) Empty subfolder still renders .preview-dir-parent row above empty notice
+  await h.scope.openFilePreview('/Users/demo/v2rayN-jp-configs/empty');
+  const emptyParentRow = body.querySelector('.preview-dir-row.preview-dir-parent');
+  assert.ok(emptyParentRow, 'empty subfolder must still show parent directory row');
+  assert.equal(emptyParentRow.querySelector('.preview-dir-name').textContent, '..（返回上级目录）');
+  assert.equal(emptyParentRow.querySelector('.preview-dir-meta').textContent, '/Users/demo/v2rayN-jp-configs');
+  assert.ok(body.querySelector('.preview-loading')?.textContent.includes('这个文件夹是空的'));
+
+  // 2) Clicking parent row navigates up to /Users/demo/v2rayN-jp-configs with push:true
+  emptyParentRow.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.getEl('file-preview-title').textContent, '📁 v2rayN-jp-configs');
+  const rows = body.querySelectorAll('.preview-dir-row');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].classList.contains('preview-dir-parent'), true);
+  assert.equal(rows[0].querySelector('.preview-dir-meta').textContent, '/Users/demo');
+  assert.equal(rows[1].querySelector('.preview-dir-name').textContent, 'v3.json');
+
+  // 3) Clicking parent row again navigates up to ~/ (/Users/demo) where parent_dir=null stops cleanly
+  rows[0].dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.getEl('file-preview-title').textContent, '📁 demo');
+  assert.equal(body.querySelector('.preview-dir-parent'), null, 'home root with parent_dir=null must not show parent row');
+  assert.equal(body.querySelectorAll('.preview-dir-row').length, 1);
+
+  // Header back button pops stack cleanly back to v2rayN-jp-configs
+  h.getEl('file-preview-back').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(h.getEl('file-preview-title').textContent, '📁 v2rayN-jp-configs');
 });

@@ -1,0 +1,538 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {test} = require('node:test');
+const {legacy} = require('./harness/frontend.cjs');
+
+const SID_A = '11111111-1111-4111-8111-111111111111';
+const SID_B = '22222222-2222-4222-8222-222222222222';
+const SID_C = '33333333-3333-4333-8333-333333333333';
+const SID_D = '44444444-4444-4444-8444-444444444444';
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add(...names) { for (const n of names) set.add(n); },
+    remove(...names) { for (const n of names) set.delete(n); },
+    toggle(name, force) {
+      if (force === undefined) {
+        if (set.has(name)) { set.delete(name); return false; }
+        set.add(name); return true;
+      }
+      if (force) set.add(name); else set.delete(name);
+      return !!force;
+    },
+    contains(name) { return set.has(name); },
+  };
+}
+
+function makeEl(id = '', classes = []) {
+  return {
+    id,
+    tag: 'div',
+    hidden: false,
+    checked: false,
+    disabled: false,
+    value: '',
+    textContent: '',
+    title: '',
+    className: '',
+    scrollTop: 0,
+    dataset: {},
+    children: [],
+    classList: makeClassList(classes),
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    addEventListener() {},
+    setAttribute() {},
+    focus() {},
+  };
+}
+
+function createFullBoardFixture({
+  initialTasks = [],
+  mobile = true,
+  store = null,
+  fetchHandler,
+  EventSourceCtor = null,
+} = {}) {
+  const els = new Map();
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, makeEl(id));
+    return els.get(id);
+  };
+  const docListeners = {};
+  const winListeners = {};
+  const requests = [];
+  const renderSnapshots = [];
+
+  const scope = {
+    AbortController, setTimeout, clearTimeout, Date, Math, Number, String, Array, JSON, Map, Set, Object, Promise, Error,
+    URLSearchParams, encodeURIComponent,
+    crypto: {randomUUID: () => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'},
+    URL: {revokeObjectURL() {}},
+    boardBase: '',
+    boardPath: (p) => p,
+    idPattern: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    $: getEl,
+    list: getEl('list'),
+    messages: getEl('messages'),
+    location: {pathname: '/', search: ''},
+    history: {
+      state: null,
+      length: 1,
+      replaceState(st, _t, url) {
+        this.state = st;
+        const [p, q = ''] = String(url || '/').split('?');
+        scope.location.pathname = p;
+        scope.location.search = q ? '?' + q : '';
+      },
+      pushState(st, _t, url) {
+        this.length++;
+        this.replaceState(st, _t, url);
+      },
+    },
+    matchMedia: (query) => {
+      if (query.includes('max-width:760px')) return {matches: mobile};
+      if (query.includes('min-width:761px')) return {matches: !mobile};
+      return {matches: false};
+    },
+    isMobileLayout: () => mobile,
+    isListVisible: () => !mobile || !getEl('shell').classList.contains('mobile-detail'),
+    savedListScrollTop: 0,
+    listScrollFrame: 0,
+    restoringListScroll: false,
+    saveListScroll() {},
+    cancelAnimationFrame() {},
+    requestAnimationFrame: () => 0,
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    document: {
+      visibilityState: 'visible',
+      body: makeEl('body'),
+      createElement: (tag) => Object.assign(makeEl(), {tag}),
+      createTextNode: (text) => ({tag: '#text', textContent: text}),
+      addEventListener(name, fn) { docListeners[name] = fn; },
+    },
+    addEventListener(name, fn) { winListeners[name] = fn; },
+    conversationScroller: {reset() {}, beforeRender() {}, afterRender() {}},
+    messageNodes: new Map(),
+    promptDrafts: {load: () => '', save() {}},
+    optimisticBySession: new Map(),
+    clearPendingPhotos() { scope.pendingPhotos = []; },
+    schedulePromptResize() {},
+    empty: (text) => ({text}),
+    selectedProvider: () => scope.tasks.find((x) => x.session_id === scope.selected)?.provider || 'codex',
+    renderList() {},
+    showTask() { scope.showTaskCalls++; },
+    showTaskCalls: 0,
+    renderQuestions() {},
+    renderDraftComposer() {},
+    hostIcon: () => makeEl('span'),
+    antigravityUsesCli: () => false,
+    awaitNewSession: async () => {},
+    refreshQuestions: async () => {},
+    refreshConfirmation: async () => {},
+    newRequestId: () => 'req-new-1',
+    selectionGeneration: 0,
+    tasks: initialTasks,
+    selected: null,
+    shownRevision: -1,
+    renderedCount: 0,
+    lastWasProcess: false,
+    lastSelectedRunning: null,
+    listSignature: '',
+    followup: null,
+    busy: false,
+    pendingRead: false,
+    antigravityStatus: null,
+    transportSwitching: false,
+    serverMessages: [],
+    quote: null,
+    interruptBusy: false,
+    interruptNotice: '',
+    confirmationBySession: new Map(),
+    pendingPhotos: [],
+    readingIds: new Set(),
+    finalOnlyKey: 'codex-session-board-final-only:',
+    finalOnly: false,
+    shownStamp: null,
+    messagesAbort: null,
+    messagesBusy: null,
+    messagesAgain: false,
+    fullReload: false,
+    syncFailed: false,
+    staleSince: 0,
+    lastMessagesAt: 0,
+    refreshBusy: null,
+    refreshAgain: false,
+    liveEvents: false,
+    pollTimer: null,
+    kickTimer: null,
+    eventSource: null,
+    prefetching: false,
+    chosenModel: '',
+    chosenEffort: '',
+    settingsSignature: '',
+    questionGroups: [],
+    questionSignature: '',
+    questionConnected: false,
+    questionLoading: false,
+    draft: null,
+    backPending: false,
+    backFallbackTimer: 0,
+    fetch: async (url, options = {}) => {
+      const method = (options.method || 'GET').toUpperCase();
+      requests.push({method, url, options, at: Date.now()});
+      return await fetchHandler(url, options);
+    },
+  };
+  if (EventSourceCtor) scope.EventSource = EventSourceCtor;
+
+  vm.createContext(scope);
+  vm.runInContext(legacy(
+    'api.js',
+    'message-cache.js',
+    'hosts.js',
+    'outbox.js',
+    'conversation.js',
+    'sync.js',
+    'live-updates.js',
+    'live-updates-bindings.js',
+    'followups.js',
+    'refresh.js',
+    'draft.js',
+    'navigation.js',
+  ), scope);
+  scope.messageCache = scope.createMessageCache(store, 30);
+  scope.renderConversation = () => {
+    renderSnapshots.push({
+      at: Date.now(),
+      selected: scope.selected,
+      serverCount: scope.serverMessages.length,
+      optimistic: scope.selected ? scope.optimisticItems(scope.selected).map((x) => ({
+        requestId: x.requestId, text: x.text, state: x.state,
+      })) : [],
+    });
+  };
+  return {scope, requests, renderSnapshots, docListeners, winListeners, getEl};
+}
+
+test('sendFollowup uploads up to 4 photos concurrently preserving index order and consumes POST 202 outbox without GET /followup', async () => {
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const delays = [50, 10, 40, 5, 30, 15];
+  let postedBody = null;
+  let followupGetCount = 0;
+  let refreshStarted = false;
+
+  const h = createFullBoardFixture({
+    initialTasks: [{session_id: SID_A, provider: 'antigravity', status: 'completed', content_stamp: '10:completed'}],
+    fetchHandler: async (url, options = {}) => {
+      if (url === `/api/sessions/${SID_A}/uploads`) {
+        const idx = Number(options.body.index);
+        inFlight++;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, delays[idx]));
+        inFlight--;
+        return {ok: true, status: 201, text: async () => JSON.stringify({image_id: `img-${idx}.png`})};
+      }
+      if (url === `/api/sessions/${SID_A}/followup` && options.method === 'POST') {
+        postedBody = JSON.parse(options.body);
+        return {
+          ok: true,
+          status: 202,
+          text: async () => JSON.stringify({
+            ok: true,
+            client_request_id: postedBody.client_request_id,
+            queued: false,
+            followup: {status: 'running', client_request_id: postedBody.client_request_id},
+            outbox: [{
+              requestId: postedBody.client_request_id,
+              text: postedBody.prompt,
+              imageIds: postedBody.image_ids,
+              images: postedBody.image_ids.map((id, i) => ({url: `/api/sessions/${SID_A}/uploads/${id}`, alt: `图片 ${i + 1}`})),
+              quote: null, model: '', effort: '',
+              state: 'delivered', stopped: false, error: '',
+              baselineCount: 0, baselineMatches: 0, createdAt: 1000, updatedAt: 1000,
+            }],
+          }),
+        };
+      }
+      if (url === `/api/sessions/${SID_A}/followup` && (!options.method || options.method === 'GET')) {
+        followupGetCount++;
+        // Would block for 1s if sendFollowup mistakenly awaited refreshFollowup()
+        await new Promise((r) => setTimeout(r, 1000));
+        return {ok: true, status: 200, text: async () => JSON.stringify({followup: null, outbox: []})};
+      }
+      if (url === '/api/sessions') {
+        refreshStarted = true;
+        // Slow refresh must NOT block sendFollowup clearing busy=false
+        await new Promise((r) => setTimeout(r, 200));
+        return {ok: true, status: 200, text: async () => JSON.stringify({sessions: h.scope.tasks})};
+      }
+      return {ok: true, status: 200, text: async () => '{}'};
+    },
+  });
+
+  h.scope.selected = SID_A;
+  const photos = delays.map((_, index) => ({file: {index, name: `p${index}.png`}, type: 'image/png', url: `blob:${index}`}));
+  const item = {
+    sessionId: SID_A,
+    requestId: 'req-fast-send-1',
+    text: '六张图并发上传',
+    photos,
+    imageIds: [],
+    state: 'pending',
+    error: '',
+    baselineCount: 0,
+    baselineMatches: 0,
+  };
+  h.scope.optimisticItems(SID_A).push(item);
+
+  const t0 = Date.now();
+  await h.scope.sendFollowup(item);
+  const elapsed = Date.now() - t0;
+
+  assert.equal(peakInFlight, 4, `expected bounded concurrency of 4, saw peak ${peakInFlight}`);
+  assert.deepEqual(Array.from(postedBody.image_ids), ['img-0.png', 'img-1.png', 'img-2.png', 'img-3.png', 'img-4.png', 'img-5.png']);
+  assert.equal(followupGetCount, 0, 'sendFollowup must consume POST 202 outbox without blocking GET /followup');
+  assert.equal(h.scope.busy, false, 'busy must clear immediately after POST 202');
+  assert.equal(item.state, 'delivered', 'item state must immediately reconcile from POST 202 outbox');
+  assert.equal(refreshStarted, true, 'sendFollowup should trigger background refresh()');
+  assert.ok(elapsed < 180, `sendFollowup must not block on slow refresh() or GET /followup (took ${elapsed}ms)`);
+});
+
+test('sendDraft uploads photos with bounded concurrency 4 preserving index order', async () => {
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const delays = [45, 10, 35, 5, 25];
+  let createdBody = null;
+
+  const h = createFullBoardFixture({
+    fetchHandler: async (url, options = {}) => {
+      if (url.includes('/api/drafts/') && url.endsWith('/uploads')) {
+        const idx = Number(options.body.index);
+        inFlight++;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, delays[idx]));
+        inFlight--;
+        return {ok: true, status: 201, text: async () => JSON.stringify({image_id: `d-${idx}.png`})};
+      }
+      if (url === '/api/threads') {
+        createdBody = JSON.parse(options.body);
+        return {ok: true, status: 200, text: async () => JSON.stringify({threadId: SID_A, pending: false})};
+      }
+      if (url === '/api/sessions') {
+        return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'codex', status: 'running', content_stamp: '1:running'}]})};
+      }
+      return {ok: true, status: 200, text: async () => JSON.stringify({messages: [], revision: 0, stamp: '1:running'})};
+    },
+  });
+
+  h.scope.draft = {host: 'codex', root: '/work/demo', name: 'demo', target: {folderPath: '/work/demo'}, id: 'draft-1', sending: false, error: '', trusted: true, trust: false, model: '', effort: ''};
+  h.getEl('prompt').value = '新建带图任务';
+  h.scope.pendingPhotos = delays.map((_, index) => ({file: {index, name: `d${index}.png`}, type: 'image/png', url: `blob:d${index}`}));
+
+  await h.scope.sendDraft();
+  assert.equal(peakInFlight, 4, `draft upload expected concurrency 4, saw ${peakInFlight}`);
+  assert.deepEqual(Array.from(createdBody.image_ids), ['d-0.png', 'd-1.png', 'd-2.png', 'd-3.png', 'd-4.png']);
+});
+
+test('Mobile cross-device flow: pending_outbox renders at 0ms on select, non-unread running sessions prefetch (up to 3), and slow IndexedDB does not delay /messages', async () => {
+  const desktopPending = [{
+    requestId: 'req-desktop-1',
+    text: '桌面端刚发的指令',
+    imageIds: [],
+    images: [],
+    quote: null, model: '', effort: '',
+    state: 'delivered', stopped: false, error: '',
+    baselineCount: 2, baselineMatches: 0, createdAt: 2000, updatedAt: 2000,
+  }];
+  const tasksPayload = [
+    {session_id: SID_A, provider: 'antigravity', status: 'running', unread: false, last_activity_at: 3000, content_stamp: '200:running:o1', pending_outbox: desktopPending},
+    {session_id: SID_B, provider: 'claude', status: 'running', unread: false, last_activity_at: 2900, content_stamp: '150:running'},
+    {session_id: SID_C, provider: 'codex', status: 'completed', unread: true, last_activity_at: 2800, content_stamp: '120:completed'},
+    {session_id: SID_D, provider: 'codex', status: 'completed', unread: false, last_activity_at: 2700, content_stamp: '110:completed'},
+  ];
+
+  const fastIdb = new Map([
+    [SID_A, {messages: [{role: 'user', text: '旧消息'}, {role: 'assistant', text: '旧回复', phase: 'final_answer'}], revision: 2, stamp: '100:completed', savedAt: 1000}],
+  ]);
+  const fastStore = {
+    async get(id) { return fastIdb.get(id) || null; },
+    async put(id, entry) { fastIdb.set(id, entry); },
+  };
+  const slowStore = {
+    async get(id) {
+      await new Promise((r) => setTimeout(r, 300));
+      return fastIdb.get(id) || null;
+    },
+    async put(id, entry) { fastIdb.set(id, entry); },
+  };
+
+  let sidAMessagesDelay = 20;
+  let sidAMessagesBody = {
+    messages: [
+      {role: 'user', text: '旧消息'},
+      {role: 'assistant', text: '旧回复', phase: 'final_answer'},
+      {role: 'user', text: '桌面端刚发的指令', request_id: 'req-desktop-1'},
+    ],
+    revision: 5,
+    stamp: '200:running',
+    followup: {status: 'running', client_request_id: 'req-desktop-1'},
+    outbox: [],
+  };
+
+  const h = createFullBoardFixture({
+    mobile: true,
+    store: fastStore,
+    fetchHandler: async (url) => {
+      if (url === '/api/sessions') {
+        return {ok: true, status: 200, text: async () => JSON.stringify({sessions: tasksPayload})};
+      }
+      if (url.startsWith(`/api/sessions/${SID_A}/messages`)) {
+        await new Promise((r) => setTimeout(r, sidAMessagesDelay));
+        return {ok: true, status: 200, text: async () => JSON.stringify(sidAMessagesBody)};
+      }
+      if (url.includes('/messages')) {
+        const sid = url.split('/')[3];
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            messages: [{role: 'user', text: `msg-${sid}`}],
+            revision: 2,
+            stamp: tasksPayload.find((t) => t.session_id === sid)?.content_stamp,
+            outbox: sid === SID_B ? [{
+              requestId: 'req-b-1', text: 'B 排队消息', imageIds: [], images: [],
+              quote: null, model: '', effort: '', state: 'queued', stopped: false, error: '',
+              baselineCount: 1, baselineMatches: 0, createdAt: 2100, updatedAt: 2100,
+            }] : [],
+          }),
+        };
+      }
+      return {ok: true, status: 200, text: async () => JSON.stringify({followup: null, outbox: []})};
+    },
+  });
+
+  // 1) Mobile refreshOnce() hydrates pending_outbox in memory BEFORE tapping in
+  await h.scope.refreshOnce();
+  assert.equal(h.scope.optimisticItems(SID_A).length, 1, 'refreshOnce must populate optimisticBySession from task.pending_outbox');
+  assert.equal(h.scope.optimisticItems(SID_A)[0].text, '桌面端刚发的指令');
+
+  // 2) Prefetch runs on non-unread running/pending sessions too (up to 3 per cycle!)
+  await new Promise((r) => setTimeout(r, 80));
+  const prefetchedSids = h.requests
+    .filter((r) => r.url.includes('/messages'))
+    .map((r) => r.url.split('/')[3]);
+  assert.equal(prefetchedSids.length, 3, `prefetchConversations must prefetch up to 3 stale sessions, got ${JSON.stringify(prefetchedSids)}`);
+  assert.ok(prefetchedSids.includes(SID_A), 'must prefetch running/pending_outbox session even when unread===false');
+  assert.ok(prefetchedSids.includes(SID_B), 'must prefetch running session even when unread===false');
+  assert.ok(prefetchedSids.includes(SID_C), 'must prefetch unread session');
+  assert.equal(h.scope.optimisticItems(SID_B).length, 1, 'prefetched /messages data.outbox must reconcile optimistic items');
+
+  // Verify reconcileTasksPendingOutbox prunes landed fromOutbox items when pending_outbox clears and cached stamp matches
+  h.scope.messageCache.save(SID_B, [{role: 'user', text: 'msg-b'}, {role: 'user', text: 'B 排队消息'}], 3, '151:completed');
+  h.scope.reconcileTasksPendingOutbox([{session_id: SID_B, status: 'completed', content_stamp: '151:completed'}]);
+  assert.equal(h.scope.optimisticItems(SID_B).length, 0, 'landed fromOutbox item must be pruned against matching cached stamp');
+
+  // 3) Cold select(SID_A) with RAM cache empty & slow 300ms IndexedDB:
+  //    - Desktop pending_outbox renders synchronously at 0ms
+  //    - /messages starts IMMEDIATELY in parallel without waiting 300ms on IndexedDB!
+  //    - Fresh network /messages (20ms) wins and late IndexedDB (300ms) never overwrites it!
+  fastIdb.set(SID_A, {messages: [{role: 'user', text: '旧消息'}, {role: 'assistant', text: '旧回复', phase: 'final_answer'}], revision: 2, stamp: '100:completed', savedAt: 1000});
+  h.scope.messageCache = h.scope.createMessageCache(slowStore, 30); // empty RAM, slow IDB
+  h.scope.optimisticBySession.clear();
+  h.requests.length = 0;
+  h.renderSnapshots.length = 0;
+
+  const tapAt = Date.now();
+  h.scope.select(SID_A, true);
+
+  // Immediately after synchronous select(): Desktop's unlanded message is ALREADY rendered!
+  assert.ok(h.renderSnapshots.length >= 1, 'select() with pending_outbox must render synchronously at 0ms');
+  assert.equal(h.renderSnapshots[0].optimistic[0]?.text, '桌面端刚发的指令');
+
+  // /messages MUST already be requested synchronously (0ms, NOT waiting 300ms on IndexedDB!)
+  const firstMsgReq = h.requests.find((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`));
+  assert.ok(firstMsgReq, 'select() must start refreshMessages() immediately without waiting on IndexedDB');
+  assert.ok(firstMsgReq.at - tapAt < 50, `refreshMessages() delayed by ${firstMsgReq.at - tapAt}ms`);
+
+  // Wait for fast network (20ms) AND slow IndexedDB (300ms) to both settle
+  await h.scope.messagesBusy;
+  assert.equal(h.scope.serverMessages.length, 3);
+  assert.equal(h.scope.optimisticItems(SID_A).length, 0, 'landed message reconciled & pruned in single /messages RTT');
+  assert.equal(h.scope.followup?.client_request_id, 'req-desktop-1', 'loadMessages must apply data.followup');
+  await new Promise((r) => setTimeout(r, 340));
+  assert.equal(h.scope.serverMessages.length, 3, 'late IndexedDB resolution must NEVER overwrite fresh network messages');
+
+  // 4) Tapping already-selected session via navigateToTask(SID_A) still triggers refreshMessages & refreshFollowup!
+  h.requests.length = 0;
+  h.scope.navigateToTask(SID_A, true);
+  assert.ok(h.requests.some((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`)), 'navigateToTask on already-selected session must refresh messages');
+  assert.ok(h.requests.some((r) => r.url === `/api/sessions/${SID_A}/followup`), 'navigateToTask on already-selected session must refresh followup');
+});
+
+test('resume() refreshes sessions and open conversation immediately (no 120ms delay), coalesces bursts, and reconnects zombie SSE (>20s without ping)', async () => {
+  const createdSources = [];
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = false;
+      this.listeners = new Map();
+      createdSources.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    close() { this.closed = true; this.readyState = 2; }
+  }
+
+  let fakeNow = 100_000;
+  const h = createFullBoardFixture({
+    initialTasks: [{session_id: SID_A, provider: 'codex', status: 'completed', content_stamp: '50:completed'}],
+    EventSourceCtor: FakeEventSource,
+    fetchHandler: async (url) => {
+      if (url === '/api/sessions') return {ok: true, status: 200, text: async () => JSON.stringify({sessions: h.scope.tasks})};
+      if (url.includes('/messages')) return {ok: true, status: 200, text: async () => JSON.stringify({messages: [{role: 'user', text: 'hi'}], revision: 1, stamp: '50:completed'})};
+      return {ok: true, status: 200, text: async () => JSON.stringify({followup: null, outbox: []})};
+    },
+  });
+  h.scope.Date = Object.assign(function (...a) { return new Date(...a); }, {now: () => fakeNow});
+  h.scope.selected = SID_A;
+
+  h.scope.connectEvents();
+  assert.equal(createdSources.length, 1);
+  const src1 = createdSources[0];
+
+  // Ping event refreshes lastEventAt so a live connection is NOT needlessly reconnected
+  fakeNow += 15_000;
+  src1.emit('ping', {data: '{}'});
+  fakeNow += 10_000; // only 10s since last ping (< 20s)
+  h.requests.length = 0;
+
+  // Burst visibilitychange + focus + pageshow -> immediate 0ms microtask refresh (no 120ms wait!) and coalesced to 1
+  h.docListeners.visibilitychange();
+  h.winListeners.focus();
+  h.winListeners.pageshow();
+  await new Promise((r) => setTimeout(r, 20)); // well under 120ms!
+  assert.equal(createdSources.length, 1, 'healthy SSE receiving ping within 20s must not reconnect');
+  assert.equal(h.requests.filter((r) => r.url === '/api/sessions').length, 1, 'resume burst must refresh /api/sessions once immediately');
+  assert.ok(h.requests.some((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`)), 'resume must immediately refresh open session messages');
+  assert.ok(h.requests.some((r) => r.url === `/api/sessions/${SID_A}/followup`), 'resume must immediately refresh open session followup');
+
+  // Now simulate mobile background sleep > 20s with half-open zombie EventSource (readyState still 1!)
+  fakeNow += 25_000;
+  assert.equal(src1.readyState, 1);
+  h.scope.resume();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(createdSources.length, 2, 'zombie SSE silent for >20s must reconnect on resume()');
+  assert.equal(src1.closed, true, 'old zombie EventSource must be closed before reconnecting');
+  vm.runInContext('clearTimeout(pollTimer);clearTimeout(kickTimer);', h.scope);
+});

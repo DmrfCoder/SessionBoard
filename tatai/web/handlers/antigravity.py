@@ -47,6 +47,50 @@ from tatai.web.limits import MAX_PROMPT_CHARS
 SIDECAR_NEW_TIMEOUT = 12.0
 
 
+def _notify_antigravity_events(board):
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+
+
+def _record_antigravity_subagent_hook(parent_task, native_id, agent_name, event):
+    """Apply a real-time Antigravity subagent hook onto its running parent session."""
+    now = time.time()
+    name = event.get('hook_event_name')
+    tool_name = event.get('tool_name')
+    sub_id = (native_id or '')[:8]
+    display_name = (agent_name or '').strip()[:80] or '子代理'
+    parent_task['subagent_activity_at'] = max(float(parent_task.get('subagent_activity_at') or 0.0), now)
+    parent_task['last_activity_at'] = max(float(parent_task.get('last_activity_at') or 0.0), now)
+    subs = [dict(x) for x in (parent_task.get('active_subagents') or []) if isinstance(x, dict)]
+    if name in {'PreToolUse', 'PostToolUse', 'PreInvocation'}:
+        if tool_name == 'swarm_wait':
+            subs = [x for x in subs if x.get('id') != sub_id]
+        else:
+            prev = next((x for x in subs if x.get('id') == sub_id), None)
+            summary = (
+                antigravity_sessions.summarize_tool_activity(tool_name, event.get('tool_input'))
+                if tool_name else ((prev or {}).get('summary') or '')
+            )
+            subs = [x for x in subs if x.get('id') != sub_id]
+            subs.insert(0, {
+                'id': sub_id,
+                'name': display_name,
+                'summary': summary,
+                'updated_at': now,
+            })
+            subs = subs[:6]
+    elif name == 'Stop' and event.get('fully_idle', True):
+        subs = [x for x in subs if x.get('id') != sub_id]
+    if subs:
+        parent_task['active_subagents'] = subs
+    else:
+        parent_task.pop('active_subagents', None)
+    return True
+
+
 class AntigravityHandlers:
     """Antigravity: new sessions, the transport switch, the desktop Sidecar's job queue, answers, stop and settings, approvals and follow-ups, and the hooks of the Antigravity plugin."""
 
@@ -602,10 +646,29 @@ class AntigravityHandlers:
                 name = event['hook_event_name']
                 default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
                     antigravity_queue.allow_stop_output() if name == 'Stop' else {})
+                native_id = event.get('native_session_id')
+                root_native_id, agent_name = (
+                    antigravity_sessions.subagent_parent_info(native_id)
+                    if native_id else (None, '')
+                )
+                parent_changed = False
                 with self.server.lock:
                     self.server.excluded_sessions.add(sid)
                     self.server.sessions.pop(sid, None)
                     self.server.followups.pop(sid, None)
+                    if root_native_id and not antigravity_sessions._is_monitor_agent(agent_name):
+                        parent_sid = session_hosts.canonical('antigravity', root_native_id)
+                        parent_task = self.server.sessions.get(parent_sid)
+                        if parent_task is None:
+                            mapped_root = cli_continuations.root_for_child(parent_sid, 'antigravity')
+                            if mapped_root:
+                                parent_task = self.server.sessions.get(mapped_root)
+                        if parent_task is not None and parent_task.get('status') == 'running':
+                            parent_changed = _record_antigravity_subagent_hook(
+                                parent_task, native_id, agent_name, event
+                            )
+                if parent_changed:
+                    _notify_antigravity_events(self.server)
                 self.send_json(200, {'output': default_out, 'wait': None, 'session_id': sid})
                 return
             launch_id = event.get('launch_id')
@@ -921,6 +984,7 @@ class AntigravityHandlers:
                         started = current.pop('turn_started_at', None)
                         current.pop('desktop_awaiting_question', None)
                         current.pop('standby_until', None)
+                        current.pop('active_subagents', None)
                         current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
                                        last_activity_at=now, last_event=name, app_unread=not event.get('user_canceled'))
                         if event.get('error'):

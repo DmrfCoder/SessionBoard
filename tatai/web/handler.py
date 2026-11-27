@@ -3,8 +3,11 @@ Handler, which combines it with the per-domain handlers of tatai.web.handlers.
 
 do_GET, do_POST and do_PUT check the Host header and look the path up in the route tables of
 tatai.web.routes."""
+import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
+import math
 import time
 from urllib.parse import urlsplit
 
@@ -26,6 +29,57 @@ from tatai.web.routes import GET_ROUTES, POST_ROUTES, PUT_ROUTES, route
 
 EVENT_PING = 15
 EVENT_STREAM_SECONDS = 300
+GZIP_MIN_BYTES = 1024
+
+
+def _accepts_gzip(headers):
+    """True only when incoming Accept-Encoding explicitly allows gzip with q > 0."""
+    if headers is None:
+        return False
+    raw_values = headers.get_all('Accept-Encoding') if hasattr(headers, 'get_all') else None
+    if raw_values:
+        raw = ','.join(str(v) for v in raw_values if isinstance(v, str) and v)
+    else:
+        single = headers.get('Accept-Encoding') if hasattr(headers, 'get') else None
+        raw = single if isinstance(single, str) else ''
+    if not raw:
+        return False
+    gzip_q = None
+    for part in raw.split(','):
+        token = part.strip()
+        if not token:
+            continue
+        segments = [seg.strip() for seg in token.split(';')]
+        encoding = segments[0].lower()
+        if encoding != 'gzip':
+            continue
+        q = 1.0
+        for param in segments[1:]:
+            if param.lower().startswith('q='):
+                try:
+                    q = float(param[2:].strip())
+                    if math.isnan(q):
+                        q = 0.0
+                except ValueError:
+                    q = 0.0
+                break
+        gzip_q = q
+    return gzip_q is not None and gzip_q > 0.0
+
+
+def _etag_matches(if_none_match, etag):
+    if not if_none_match or not etag:
+        return False
+    target = etag[2:] if etag.startswith(('W/', 'w/')) else etag
+    for raw_tag in if_none_match.split(','):
+        tag = raw_tag.strip()
+        if tag == '*':
+            return True
+        if tag.startswith(('W/', 'w/')):
+            tag = tag[2:]
+        if tag == target:
+            return True
+    return False
 
 
 class BaseHandler(BaseHTTPRequestHandler):
@@ -44,6 +98,30 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_header(header_name, header_value)
         self.end_headers()
         self.wfile.write(data)
+
+    def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None):
+        tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+        inm = self.headers.get('If-None-Match') if getattr(self, 'headers', None) is not None else None
+        if getattr(self, 'command', 'GET') in {'GET', 'HEAD'} and _etag_matches(inm, tag):
+            self.send_response(304)
+            self.send_header('Cache-Control', cache)
+            self.send_header('ETag', tag)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            for header_name, header_value in (extra_headers or {}).items():
+                self.send_header(header_name, header_value)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', cache)
+        self.send_header('ETag', tag)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        for header_name, header_value in (extra_headers or {}).items():
+            self.send_header(header_name, header_value)
+        self.end_headers()
+        if getattr(self, 'command', 'GET') != 'HEAD':
+            self.wfile.write(data)
 
     def stream_events(self):
         """Server-sent events: one tiny message whenever the board changes; the browser then fetches.
@@ -74,13 +152,22 @@ class BaseHandler(BaseHTTPRequestHandler):
                     seen = current
                     self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
                 else:
-                    self.wfile.write(b': ping\n\n')
+                    self.wfile.write(b': ping\n\nevent: ping\ndata: {}\n\n')
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
     def send_json(self, status, value):
-        self.send_bytes(status, json.dumps(value, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
+        encoded = json.dumps(value, ensure_ascii=False).encode('utf-8')
+        extra = {'Vary': 'Accept-Encoding'}
+        if (
+            len(encoded) >= GZIP_MIN_BYTES
+            and getattr(self, 'command', 'GET') != 'HEAD'
+            and _accepts_gzip(getattr(self, 'headers', None))
+        ):
+            encoded = gzip.compress(encoded, compresslevel=5)
+            extra['Content-Encoding'] = 'gzip'
+        self.send_bytes(status, encoded, 'application/json; charset=utf-8', extra_headers=extra)
 
     def _allowed_ports(self):
         ports = {paths.PORT}

@@ -10,15 +10,15 @@ from tatai import paths
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
-from tatai.hosts.codex.transcript import _find_codex_rollout, _read_codex_file_items
+from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_entry
 
 
 def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt, read_only, request_id, stage):
     """Start a board follow-up turn on a Codex session through the official app-server (Turbo)."""
     root_path = _find_codex_rollout(board, session_id)
     with _transcript_lock(board):
-        root_items = _read_codex_file_items(board, f'codex:{session_id}:root', root_path) if root_path else []
-    current_app_count = len(root_items)
+        root_entry = _sync_codex_file_entry(board, f'codex:{session_id}:root', root_path) if root_path else None
+        current_app_count = len(root_entry['items']) if root_entry else 0
     cont = cli_continuations.get(session_id)
     effective_prompt = prompt
     if cont and cont.get('active_cli_id'):
@@ -32,7 +32,8 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
             target_thread_id = cont['active_cli_id']
             child_path = _find_codex_rollout(board, target_thread_id)
             with _transcript_lock(board):
-                fork_base_count = len(_read_codex_file_items(board, f'codex:{target_thread_id}', child_path)) if child_path else 0
+                child_entry = _sync_codex_file_entry(board, f'codex:{target_thread_id}', child_path) if child_path else None
+                fork_base_count = len(child_entry['items']) if child_entry else 0
     else:
         target_thread_id = session_id
         fork_base_count = current_app_count
@@ -62,7 +63,8 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         else:
             latest_path = _find_codex_rollout(board, session_id)
             with _transcript_lock(board):
-                new_count = len(_read_codex_file_items(board, f'codex:{session_id}:root', latest_path)) if latest_path else current_app_count
+                latest_entry = _sync_codex_file_entry(board, f'codex:{session_id}:root', latest_path) if latest_path else None
+                new_count = len(latest_entry['items']) if latest_entry else current_app_count
             cli_continuations.advance_synced_app_count(session_id, 'codex', new_count)
 
     perms = board_permissions(board)

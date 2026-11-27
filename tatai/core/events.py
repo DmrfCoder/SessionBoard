@@ -79,6 +79,8 @@ def board_signature(board):
             task.get('status'),
             task.get('endpoint'),
             task.get('last_activity_at'),
+            task.get('subagent_activity_at'),
+            task.get('active_subagents'),
             custom_titles.get(sid),
             content_stamp(board, task),
             (getattr(board, 'followups', {}).get(sid) or {}).get('status'),

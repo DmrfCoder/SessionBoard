@@ -30,3 +30,31 @@ function responseProblem(status){
   if(status===502||status===503||status===504)return '暂时连不上这台 Mac 上的看板，请稍后重试';
   return status>=200&&status<300?'看板返回了无法识别的内容，请刷新后重试':'请求失败（HTTP '+status+'），请稍后重试'
 }
+
+async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=4){
+  const start=existingIds.length,total=(photos?.length||0)-start;
+  if(total<=0)return existingIds;
+  const results=new Array(total);
+  let next=0,firstError=null;
+  const workerCount=Math.min(Math.max(1,concurrency),total);
+  async function worker(){
+    while(!firstError){
+      const slot=next++;
+      if(slot>=total)return;
+      const photo=photos[start+slot];
+      try{
+        const uploaded=await uploadFn(photo);
+        const result=await readJson(uploaded);
+        if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        results[slot]=result.image_id
+      }catch(err){
+        if(!firstError)firstError=err;
+        return
+      }
+    }
+  }
+  await Promise.all(Array.from({length:workerCount},worker));
+  for(let i=0;i<total&&results[i];i++)existingIds.push(results[i]);
+  if(firstError)throw firstError;
+  return existingIds
+}

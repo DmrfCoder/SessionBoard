@@ -20,6 +20,61 @@ from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, an
 from tatai.hosts.origins import apply_session_origin
 
 
+def _sync_subagent_fields(target, item):
+    """Sync subagent_activity_at and active_subagents onto an observed session dict.
+
+    Advances `last_activity_at` ONLY while `target['status'] == 'running'` so completed
+    sessions never disturb read/unread markers. Returns True if any field changed.
+    """
+    changed = False
+    sub_act = item.get('subagent_activity_at') or 0.0
+    if sub_act > (target.get('subagent_activity_at') or 0.0):
+        target['subagent_activity_at'] = sub_act
+        changed = True
+    if target.get('status') == 'running':
+        effective_sub = target.get('subagent_activity_at') or 0.0
+        if effective_sub > (target.get('last_activity_at') or 0.0):
+            target['last_activity_at'] = effective_sub
+            changed = True
+        incoming = [dict(s) for s in (item.get('active_subagents') or []) if isinstance(s, dict)]
+        existing_by_id = {
+            s.get('id'): s for s in (target.get('active_subagents') or [])
+            if isinstance(s, dict) and s.get('id')
+        }
+        now_ts = time.time()
+        merged = []
+        for sub in incoming:
+            prev = existing_by_id.get(sub.get('id'))
+            if (prev is not None
+                    and float(prev.get('updated_at') or 0) > float(sub.get('updated_at') or 0) + 0.5
+                    and (now_ts - float(prev.get('updated_at') or 0)) <= 15.0):
+                merged.append(dict(prev))
+            else:
+                merged.append(sub)
+        merged.sort(key=lambda s: (float(s.get('updated_at') or 0.0), s.get('name') or ''), reverse=True)
+        merged = merged[:6]
+        if merged:
+            if target.get('active_subagents') != merged:
+                target['active_subagents'] = merged
+                changed = True
+        elif 'active_subagents' in target:
+            target.pop('active_subagents', None)
+            changed = True
+    else:
+        if 'active_subagents' in target:
+            target.pop('active_subagents', None)
+            changed = True
+    return changed
+
+
+def _notify_events(board):
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+
+
 def sync_antigravity_sessions(board, gemini_home=None):
     """Discover existing and active Antigravity human conversations and sync summary metadata.
 
@@ -64,6 +119,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         root_task['last_activity_at'] = item['updated_at']
                         root_task['updated_at'] = max(root_task.get('updated_at', 0), item['updated_at'])
                         changed = True
+                    if root_task.get('status') == 'running' and _sync_subagent_fields(root_task, item):
+                        changed = True
                 continue
             waits = antigravity_waits(board)
             active_hook = bool(waits.pending(sid, 'question'))
@@ -97,6 +154,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if isinstance(item.get('last_turn_tokens'), int):
                     row['last_turn_tokens'] = item['last_turn_tokens']
                 apply_session_origin(row, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir'))
+                _sync_subagent_fields(row, item)
                 board.sessions[sid] = row
                 changed = True
                 continue
@@ -137,6 +195,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                 if sid in pending_cli_followups(board):
                     dispatch_queued.append(sid)
+            if _sync_subagent_fields(current, item):
+                changed = True
     for sid, native_id, tpath, stage in sidecar_idle_completions:
         if stage == 'restating' and (pending_board_request(sid) or {}).get('phase') == 'restating':
             restatement = _latest_antigravity_assistant_text(board, sid, native_id=native_id, transcript_hint=tpath)
@@ -146,4 +206,5 @@ def sync_antigravity_sessions(board, gemini_home=None):
             board.update_followup(sid, status='completed')
     if changed:
         persist_observed(board)
+        _notify_events(board)
     return changed, dispatch_queued

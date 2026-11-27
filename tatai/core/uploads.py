@@ -13,6 +13,7 @@ from tatai.core.ids import UUID_TEXT
 UPLOADED_IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads/([A-Za-z0-9_-]{24}\\.(?:jpg|png|webp|gif))$')
 DRAFT_KEEP_SECONDS = 24 * 60 * 60
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_MESSAGE_IMAGES = 8
 IMAGE_FORMATS = {'image/jpeg': ('jpg', lambda data: data.startswith(b'\xff\xd8\xff')), 'image/png': ('png', lambda data: data.startswith(b'\x89PNG\r\n\x1a\n')), 'image/webp': ('webp', lambda data: data.startswith(b'RIFF') and data[8:12] == b'WEBP'), 'image/gif': ('gif', lambda data: data.startswith((b'GIF87a', b'GIF89a'))), 'image/heic': ('heic', lambda data: data[4:8] == b'ftyp' and data[8:12] in (b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1')), 'image/heif': ('heic', lambda data: data[4:8] == b'ftyp' and data[8:12] in (b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1'))}
 
 
@@ -70,7 +71,7 @@ def draft_images(draft_id, image_ids):
     if image_ids in (None, []):
         return []
     if (not isinstance(draft_id, str) or not UUID_TEXT.fullmatch(draft_id) or not isinstance(image_ids, list)
-            or len(image_ids) > 4 or len(set(image_ids)) != len(image_ids)):
+            or len(image_ids) > MAX_MESSAGE_IMAGES or len(set(image_ids)) != len(image_ids)):
         raise ValueError('images')
     paths = []
     for image_id in image_ids:

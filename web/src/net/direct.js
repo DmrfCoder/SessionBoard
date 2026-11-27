@@ -20,14 +20,17 @@ export function createDirectTransport({
   base = '',
   fetch = globalThis.fetch.bind(globalThis),
   eventSource = () => globalThis.EventSource,
+  images = null,
 } = {}) {
   const at = path => boardPath(base, path);
   return {
     name: 'direct',
+    images,
     request: (path, init) => fetch(at(path), init),
     upload: (path, body, type) => fetch(at(path), {method: 'POST', headers: {'Content-Type': type}, body}),
     canStream: () => typeof eventSource() === 'function',
     events: path => new (eventSource())(at(path)),
-    image: path => at(path),
+    image: path => (images && typeof path === 'string' && /^\/api\//.test(path) ? images.get(path) : at(path)),
+    dispose: () => images?.dispose(),
   };
 }

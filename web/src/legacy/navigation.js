@@ -7,6 +7,7 @@ function pathSelection(){
 }
 
 function select(id,markAsRead=false){
+  const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
   cancelAnimationFrame(listScrollFrame);
@@ -23,13 +24,42 @@ function select(id,markAsRead=false){
   shownStamp=null;
   fullReload=false;
   conversationScroller.reset();
+  if(selected&&selected!==id&&typeof sessionNodeCaches!=='undefined'&&messageNodes.size){
+    sessionNodeCaches.delete(selected);
+    sessionNodeCaches.set(selected,{entries:new Map(messageNodes),labelProvider:messageNodes.labelProvider});
+    const limit=typeof SESSION_NODE_CACHE_LIMIT==='number'?SESSION_NODE_CACHE_LIMIT:8;
+    while(sessionNodeCaches.size>limit)sessionNodeCaches.delete(sessionNodeCaches.keys().next().value)
+  }
   messageNodes.clear();
+  delete messageNodes.labelProvider;
+  if(id&&typeof sessionNodeCaches!=='undefined'&&sessionNodeCaches.has(id)){
+    const saved=sessionNodeCaches.get(id);
+    sessionNodeCaches.delete(id);
+    sessionNodeCaches.set(id,saved);
+    const imgCache=typeof Tatai!=='undefined'?Tatai.net?.transport?.images:null;
+    const checkBlob=typeof imgCache?.hasUrl==='function';
+    for(const [k,v] of saved.entries){
+      if(checkBlob&&typeof v?.node?.querySelectorAll==='function'){
+        let stale=false;
+        for(const img of v.node.querySelectorAll('img[src^="blob:"]')){
+          const u=img.getAttribute?.('src')||img.src||'';
+          if(u&&!imgCache.hasUrl(u)){stale=true;break}
+        }
+        if(stale)continue
+      }
+      messageNodes.set(k,v)
+    }
+    if(saved.labelProvider)messageNodes.labelProvider=saved.labelProvider
+  }
   if(selected!==id){
-    clearPendingPhotos();
     if(selected)promptDrafts.save(selected,$('prompt').value);
     $('prompt').value=id?promptDrafts.load(id):''
   }
   selected=id;
+  if(prevPhotoKey!==id){
+    if(typeof switchPendingPhotos==='function')switchPendingPhotos(prevPhotoKey,id);
+    else clearPendingPhotos()
+  }
   finalOnly=!!id&&localStorage.getItem(finalOnlyKey+id)==='true';
   $('final-only').checked=finalOnly;
   const foBtn=$('final-only-btn');
@@ -72,13 +102,16 @@ function select(id,markAsRead=false){
     })
   }
   if(id){
-    const ready=showCachedConversation(id);
+    const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
+    if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
+    const gen=selectionGeneration;
+    showCachedConversation(id,gen);
     showTask();
-    ready.then(()=>{if(selected===id)refreshMessages()});
+    refreshMessages();
     refreshFollowup();
     refreshQuestions();
     refreshConfirmation();
-    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,tasks.find(x=>x.session_id===id)||null);
+    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
     messages.replaceChildren(empty('请选择左侧任务'));showTask()
@@ -103,10 +136,15 @@ function navigateToTask(id,markAsRead=true){
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
+    const task=tasks.find(x=>x.session_id===id);
+    if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function'){
+      if(reconcileOutbox(id,task.pending_outbox)&&typeof renderConversation==='function')renderConversation()
+    }
     if(markAsRead){
-      const task=tasks.find(x=>x.session_id===id);
       if(task?.unread&&task.status==='completed')markRead(id)
     }
+    if(typeof refreshMessages==='function')refreshMessages();
+    if(typeof refreshFollowup==='function')refreshFollowup();
     return
   }
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);

@@ -15,7 +15,7 @@ from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.claude.state import claude_stops, claude_waits
-from tatai.hosts.claude.transcript import _read_claude_file_items
+from tatai.hosts.claude.transcript import _sync_claude_file_entry
 
 
 def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task):
@@ -24,8 +24,8 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         hints = dict(getattr(board, 'claude_transcripts', {}))
     root_path = claude_sessions.find_transcript(native, hints.get(session_id)) if native else None
     with _transcript_lock(board):
-        root_items = _read_claude_file_items(board, f'claude:{session_id}:root', root_path) if root_path else []
-    current_app_count = len(root_items)
+        root_entry = _sync_claude_file_entry(board, f'claude:{session_id}:root', root_path) if root_path else None
+        current_app_count = len(root_entry['items']) if root_entry else 0
     cont = cli_continuations.get(session_id)
     effective_prompt = prompt
     if task.get('created_by_board') and not task.get('desktop_local_id') and not (cont and cont.get('active_cli_id')):

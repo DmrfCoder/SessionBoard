@@ -1,9 +1,57 @@
 """Follow-ups the browser still shows as sending or failed (the cross-device outbox), reconciled with the transcript."""
+from datetime import datetime
+import math
 from pathlib import Path
+import re
 
 import followup_outbox
 
 from tatai.core.transcripts import read_transcript
+
+_ISO_FRAC_RE = re.compile(r'\.(\d+)(?=(?:[+-]\d{2}:?\d{2})?$)')
+_ISO_TZ_NO_COLON_RE = re.compile(r'([+-]\d{2})(\d{2})$')
+
+
+def _parse_message_time_sec(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = float(value)
+        if math.isfinite(num) and num > 0:
+            return num / 1000.0 if num > 1e11 else num
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            num = float(raw)
+        except ValueError:
+            num = None
+        if num is not None:
+            if math.isfinite(num) and num > 0:
+                return num / 1000.0 if num > 1e11 else num
+            return None
+        iso = raw[:-1] + '+00:00' if raw.endswith(('Z', 'z')) else raw
+        iso = _ISO_TZ_NO_COLON_RE.sub(r'\1:\2', iso)
+        iso = _ISO_FRAC_RE.sub(lambda m: '.' + m.group(1)[:6].ljust(6, '0'), iso)
+        try:
+            parsed = datetime.fromisoformat(iso).timestamp()
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) and parsed > 0 else None
+    return None
+
+
+def _baseline_count_at(messages, ts):
+    msgs = messages or []
+    if not msgs or not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts) or ts < 1e9:
+        return len(msgs)
+    for idx, msg in enumerate(msgs):
+        if not isinstance(msg, dict):
+            continue
+        msg_ts = _parse_message_time_sec(msg.get('timestamp'))
+        if msg_ts is not None and msg_ts >= 1e9 and msg_ts > ts + 0.5:
+            return idx
+    return len(msgs)
 
 
 def _synthetic_followup_id(session_id, state):
@@ -14,7 +62,15 @@ def _synthetic_followup_id(session_id, state):
     return f'mem_{session_id[:8]}_{ts}'
 
 
-def build_session_outbox(board, session_id, state_snap=None):
+def has_unlanded(session_id):
+    return followup_outbox.has_unlanded(session_id)
+
+
+def list_unlanded_by_session():
+    return followup_outbox.list_unlanded_by_session()
+
+
+def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
     """Return reconciled cross-device unlanded outbox items for `session_id`."""
     has_db_unlanded = followup_outbox.has_unlanded(session_id)
     synth_candidate = None
@@ -27,8 +83,7 @@ def build_session_outbox(board, session_id, state_snap=None):
         req_id = _synthetic_followup_id(session_id, state_snap)
         if not followup_outbox.has_request(session_id, req_id):
             synth_candidate = (req_id, state_snap)
-    messages = None
-    if has_db_unlanded or synth_candidate is not None:
+    if messages is None and (has_db_unlanded or synth_candidate is not None):
         messages = read_transcript(board, session_id).get('messages') or []
     items = followup_outbox.list_unlanded(session_id)
     if synth_candidate is not None:
@@ -69,7 +124,7 @@ def build_session_outbox(board, session_id, state_snap=None):
                         'state': m_state,
                         'stopped': m_stopped,
                         'error': m_error or '',
-                        'baselineCount': len(messages or []),
+                        'baselineCount': _baseline_count_at(messages, ts),
                         'baselineMatches': 0,
                         'createdAt': ts,
                         'updatedAt': upd,

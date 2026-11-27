@@ -17,6 +17,7 @@
 .unread-dot{width:6.5px;height:6.5px;border-radius:50%;background:var(--status-run);flex:none}
 .ask-dot{width:6.5px;height:6.5px;border-radius:50%;background:var(--status-ask);flex:none}
 .spin-dot{width:11px;height:11px;border-radius:50%;border:1.8px solid #BFDBFE;border-top-color:var(--status-run);flex:none;animation:status-spin .8s linear infinite}
+.spin-dot.stalled{border-color:#FDE68A;border-top-color:#D97706;animation-duration:2s}
 .task-title{flex:1;min-width:0;font-size:13.5px;font-weight:560;line-height:1.35;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-.01em}
 .task.unread .task-title,.task.selected .task-title{font-weight:650}
 .task-time{flex:none;font-size:11px;color:var(--text-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -27,6 +28,7 @@
 .task-sep{order:2;opacity:.45;flex:none}
 .state-tag{order:3;flex:none;font-weight:550;white-space:nowrap}
 .state-tag.running{color:var(--status-run)}
+.state-tag.stalled{color:#B45309;background:#FFFBEB;border:1px solid #FDE68A;padding:0 5.5px;border-radius:4px;font-size:10.5px;font-weight:650}
 .state-tag.approval{color:var(--status-ask);background:var(--amber-50);padding:0 5.5px;border-radius:4px;font-size:10.5px;font-weight:650}
 .state-tag.done-with-meta{display:none}
 .task-meta-info{order:4;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
@@ -80,4 +82,4 @@
 .status-icon.approval:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--status-ask)}
 .status-icon.running{box-sizing:border-box;border:2px solid #BFDBFE;border-top-color:var(--status-run);border-radius:50%;animation:status-spin .8s linear infinite}
 @keyframes status-spin{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){.status-icon.running,.spin-dot{animation-duration:2.4s}}
+@media(prefers-reduced-motion:reduce){.status-icon.running,.spin-dot,.spin-dot.stalled{animation-duration:2.4s}}

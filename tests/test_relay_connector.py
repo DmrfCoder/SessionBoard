@@ -876,17 +876,25 @@ class WhitelistTest(unittest.TestCase):
     def test_row_get_session_file_and_file_raw(self):
         self.assertOnly('GET', S + '/file?path=docs%2Ffoo.md')
         self.assertEqual(decide('GET', S + '/file?path=file%3A%2F%2F%2FUsers%2Fme%2Fapp.py%23L10-L20'), 200)
+        self.assertEqual(decide('GET', S + '/file?path=file%3A%2F%2F%7E%2Fv2rayN-jp-configs%2Fa.json%23L1'), 200)
         self.assertEqual(decide('GET', S + '/file?path=foo.py:10&base=%2FUsers%2Fme%2Fproj'), 200)
+        self.assertEqual(decide('GET', S + '/file?path=a.json&base=%7E%2Fv2rayN-jp-configs'), 200)
+        self.assertEqual(decide('GET', S + '/file?path=a.json&base=%7E'), 200)
+        self.assertEqual(decide('GET', S + '/file?path=a.json&base=%7E%2F'), 200)
         for bad in ('?path=%2Fa%00b', '?path=a%00', '?path=%20%20', '?path=%ZZ', '?path=%FF',
-                    '?path=a.md&base=relative', '?path=a.md&base=%2Fdir%00', '?path=a.md&download=1',
+                    '?path=a.md&base=relative', '?path=a.md&base=%7Eother%2Fdir', '?path=a.md&base=%2Fdir%00',
+                    '?path=a.md&base=%7E%2Fdir%0d%0a', '?path=a.md&download=1',
                     '?path=a.md&path=b.md'):
             self.assertEqual(decide('GET', S + '/file' + bad), 400, bad)
         self.assertOnly('GET', S + '/file-raw?path=docs%2Fshot.png')
         for dl in ('1', 'true', 'yes'):
             self.assertEqual(decide('GET', S + '/file-raw?path=docs%2Fshot.png&base=%2FUsers%2Fme&download=' + dl), 200)
+            self.assertEqual(decide('GET', S + '/file-raw?path=a.png&base=%7E%2Fv2rayN-jp-configs&download=' + dl), 200)
         for bad in ('?path=%00', '?path=a.png&download=0', '?path=a.png&download=2', '?path=a.png&base=rel',
-                    '?path=a.png&extra=1'):
+                    '?path=a.png&base=%7Eother', '?path=a.png&extra=1'):
             self.assertEqual(decide('GET', S + '/file-raw' + bad), 400, bad)
+        # /api/folders keeps strict _absolute_path (does not accept ~/)
+        self.assertEqual(decide('GET', '/api/folders?path=%7E%2Fv2rayN-jp-configs'), 400)
 
     def test_row_get_messages(self):
         self.assertOnly('GET', S + '/messages')

@@ -24,6 +24,22 @@ function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBu
   return messagesBusy
 }
 
+function pruneOptimisticForSelected(id){
+  const optimistic=optimisticItems(id);
+  let removed=false;
+  for(let index=optimistic.length-1;index>=0;index--){
+    const item=optimistic[index];
+    if(item.state==='failed')continue;
+    const appears=serverMessages.some(message=>message.role==='user'&&message.request_id&&message.request_id===item.requestId)||item.baselineMatches!==undefined&&landedCount(item)>item.baselineMatches||item.baselineMatches===undefined&&serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length)));
+    if(appears){
+      for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);
+      optimistic.splice(index,1);
+      removed=true
+    }
+  }
+  return removed
+}
+
 async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
@@ -37,10 +53,16 @@ async function loadMessages(){
     syncFailed=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
+    let outboxChanged=false;
+    if('followup' in data){followup=data.followup||null}
+    if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox)}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
     if(data.revision===shownRevision&&merged.length===serverMessages.length){
+      const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
+      if(outboxChanged||pruned)renderConversation();
+      if('followup' in data&&typeof showTask==='function')showTask();
       showSync();
       maybeMarkSelectedRead(true);
       return
@@ -48,17 +70,9 @@ async function loadMessages(){
     shownRevision=data.revision;
     serverMessages=merged;
     messageCache.save(id,serverMessages,data.revision,shownStamp);
-    const optimistic=optimisticItems(id);
-    for(let index=optimistic.length-1;index>=0;index--){
-      const item=optimistic[index];
-      if(item.state==='failed')continue;
-      const appears=serverMessages.some(message=>message.role==='user'&&message.request_id&&message.request_id===item.requestId)||item.baselineMatches!==undefined&&landedCount(item)>item.baselineMatches||item.baselineMatches===undefined&&serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length)));
-      if(appears){
-        for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);
-        optimistic.splice(index,1)
-      }
-    }
+    pruneOptimisticForSelected(id);
     renderConversation();
+    if('followup' in data&&typeof showTask==='function')showTask();
     showSync();
     maybeMarkSelectedRead(true)
   }catch(e){
@@ -87,18 +101,41 @@ function showSync(){
   el.classList.toggle('error',syncFailed&&!!text)
 }
 
-// Unread sessions that changed are fetched in the background, so opening one shows its latest turn at once.
+// Unread sessions that changed (plus running, pending-outbox, and recently active ones) are fetched in the background, so opening one shows its latest turn at once.
 async function prefetchConversations(){
   if(prefetching||document.visibilityState==='hidden')return;
   prefetching=true;
   try{
-    for(const task of tasks.filter(t=>t.session_id!==selected&&t.unread&&!t.board_archived&&t.content_stamp).slice(0,8)){
-      const id=task.session_id,cached=await messageCache.load(id);
+    const candidates=tasks
+      .filter(t=>t&&t.session_id&&t.session_id!==selected&&!t.board_archived&&t.content_stamp)
+      .sort((a,b)=>{
+        const aHot=(Array.isArray(a.pending_outbox)&&a.pending_outbox.length>0)||a.status==='running'||a.status==='launching'?1:0;
+        const bHot=(Array.isArray(b.pending_outbox)&&b.pending_outbox.length>0)||b.status==='running'||b.status==='launching'?1:0;
+        if(aHot!==bHot)return bHot-aHot;
+        const aUnread=a.unread?1:0,bUnread=b.unread?1:0;
+        if(aUnread!==bUnread)return bUnread-aUnread;
+        return Number(b.last_activity_at||b.updated_at||0)-Number(a.last_activity_at||a.updated_at||0)
+      })
+      .slice(0,12);
+    let fetched=0;
+    for(const task of candidates){
+      if(document.visibilityState==='hidden')break;
+      const id=task.session_id;
+      if(id===selected)continue;
+      const cached=await messageCache.load(id);
       if(cached?.stamp===task.content_stamp)continue;
       const old=cached?.messages||[];
-      const data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(old.length?'?since='+old.length:'')),merged=mergeMessages(old,data);
-      if(merged&&id!==selected)messageCache.save(id,merged,data.revision,data.stamp??null);
-      return
+      let data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(old.length?'?since='+old.length:'')),merged=mergeMessages(old,data);
+      if(merged===null&&old.length){
+        data=await fetchBoardJson('/api/sessions/'+id+'/messages');
+        merged=mergeMessages([],data)
+      }
+      if(merged&&id!==selected){
+        messageCache.save(id,merged,data.revision,data.stamp??null);
+        if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
+      }
+      fetched++;
+      if(fetched>=3)break
     }
   }catch(e){}finally{prefetching=false}
 }

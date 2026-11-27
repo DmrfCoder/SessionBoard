@@ -78,6 +78,7 @@ def normalize(raw):
         'error': error,
         'last_assistant_message': _text(raw.get('last_assistant_message'), 16000),
         'agent_id': agent_id,
+        'agent_type': _text(raw.get('agent_type'), 100),
         'subagent': agent_id is not None or name == 'SubagentStop',
         'cli_runner': raw.get('cliRunner') is True,
         'root_session_id': root_sid,

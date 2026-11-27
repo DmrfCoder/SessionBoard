@@ -11,6 +11,10 @@ $('file-preview-download')?.addEventListener('click',event=>{
     triggerPreviewDownload(dl.dataset.relayDownload,dl.dataset.relayDownloadName);
   }
 });
+$('file-preview-copy-content')?.addEventListener('click',event=>{
+  event.stopPropagation();
+  copyPreviewContent();
+});
 $('file-preview-copy')?.addEventListener('click',async event=>{
   event.stopPropagation();
   const btn=event.currentTarget,text=$('file-preview-path')?.textContent||'';

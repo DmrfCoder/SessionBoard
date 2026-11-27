@@ -1,7 +1,9 @@
 """Cross-device chat history synchronization tests (outbox + prefix_sig)."""
+import gzip
 import http.client
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -27,6 +29,7 @@ from tatai.core import transcripts as core_transcripts
 from tatai.hosts.codex import turns as codex_turns
 from tatai.hosts.antigravity import app as antigravity_app
 from tatai.core import events
+from tatai.core import outbox as core_outbox
 from tatai.core import transcripts
 from tatai import paths
 import session_hosts
@@ -80,6 +83,26 @@ class _BoardHarness:
             except ValueError:
                 parsed = data.decode('utf-8', 'replace')
             return resp.status, parsed
+        finally:
+            conn.close()
+
+    def request_raw(self, method, path, body=None, content_type='application/json', headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            hdrs = {'Origin': self.origin, 'User-Agent': 'Mozilla/5.0'}
+            if headers:
+                hdrs.update(headers)
+            raw = None
+            if body is not None:
+                if content_type == 'application/json' and not isinstance(body, (bytes, bytearray)):
+                    raw = json.dumps(body).encode('utf-8')
+                else:
+                    raw = body
+                hdrs['Content-Type'] = content_type
+            conn.request(method, path, body=raw, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, dict(resp.getheaders()), data
         finally:
             conn.close()
 
@@ -590,6 +613,533 @@ class CrossDeviceSyncTests(unittest.TestCase):
         full = core_transcripts.transcript_since({'messages': spliced, 'revision': 8}, '')
         self.assertNotIn('start', full)
         self.assertNotIn('prefix_sig', full)
+
+    def test_formatted_transcript_cache_hits_and_invalidates_across_all_hosts(self):
+        from tatai.hosts.antigravity import transcript as agy_transcript
+        from tatai.hosts.claude import transcript as claude_transcript
+        from tatai.hosts.codex import transcript as codex_transcript
+
+        board = self.harness.board
+        now = time.time()
+
+        # 1) Claude transcript cache hit + open_turn flip + append invalidation + continuation invalidation
+        c_native = '11111111-2222-4333-8444-555555555555'
+        c_sid = session_hosts.register('claude', c_native, str(self.workspace))
+        c_path = self.claude_projects / f'{c_native}.jsonl'
+        c_rows = [
+            {'type': 'user', 'entrypoint': 'claude-desktop', 'timestamp': '2026-11-26T00:00:01Z',
+             'message': {'role': 'user', 'content': '第一轮 Claude 提问'}},
+            {'type': 'assistant', 'entrypoint': 'claude-desktop', 'timestamp': '2026-11-26T00:00:02Z',
+             'message': {'role': 'assistant', 'id': 'cm1', 'content': [{'type': 'text', 'text': '第一轮 Claude 回复'}]}},
+        ]
+        c_path.write_text(''.join(json.dumps(r) + '\n' for r in c_rows), encoding='utf-8')
+        with board.lock:
+            board.sessions[c_sid] = {
+                'session_id': c_sid, 'provider': 'claude', 'native_session_id': c_native,
+                'cwd': str(self.workspace), 'status': 'completed', 'created_at': now, 'updated_at': now,
+                'last_activity_at': now, 'observed_by_board': True,
+            }
+            board.claude_transcripts[c_sid] = c_path
+
+        with patch.object(claude_transcript, 'capture_images', wraps=claude_transcript.capture_images) as cap_spy, \
+                patch.object(claude_sessions, 'with_phases', wraps=claude_sessions.with_phases) as ph_spy:
+            first = claude_transcript.read_claude_transcript(board, c_sid)
+            self.assertEqual(len(first['messages']), 2)
+            self.assertEqual(cap_spy.call_count, 2)
+            self.assertEqual(ph_spy.call_count, 1)
+
+            second = claude_transcript.read_claude_transcript(board, c_sid)
+            self.assertEqual(second, first)
+            self.assertEqual(cap_spy.call_count, 2, 'warm Claude transcript read must hit formatted cache')
+            self.assertEqual(ph_spy.call_count, 1, 'warm Claude transcript read must reuse phased cache')
+
+            with board.lock:
+                board.sessions[c_sid]['status'] = 'running'
+            running_res = claude_transcript.read_claude_transcript(board, c_sid)
+            self.assertEqual(cap_spy.call_count, 2, 'open_turn flip must NOT re-format messages')
+            self.assertEqual(ph_spy.call_count, 2)
+            self.assertEqual(running_res['messages'][-1]['phase'], 'commentary')
+            claude_transcript.read_claude_transcript(board, c_sid)
+            self.assertEqual(ph_spy.call_count, 2)
+
+            with c_path.open('a', encoding='utf-8') as out:
+                out.write(json.dumps({
+                    'type': 'user', 'entrypoint': 'claude-desktop', 'timestamp': '2026-11-26T00:00:05Z',
+                    'message': {'role': 'user', 'content': '第二轮追加'},
+                }) + '\n')
+            after_append = claude_transcript.read_claude_transcript(board, c_sid)
+            self.assertEqual(len(after_append['messages']), 3)
+            self.assertEqual(after_append['messages'][-1]['text'], '第二轮追加')
+
+            child_cli = '66666666-2222-4333-8444-555555555555'
+            child_dir = self.claude_projects / 'proj'
+            child_dir.mkdir(parents=True, exist_ok=True)
+            child_path = child_dir / f'{child_cli}.jsonl'
+            child_path.write_text(json.dumps({
+                'type': 'user', 'entrypoint': 'cli', 'timestamp': '2026-11-26T00:00:06Z',
+                'message': {'role': 'user', 'content': 'CLI 续写内容'},
+            }) + '\n', encoding='utf-8')
+            cli_continuations.bind_child(c_sid, 'claude', child_cli, fork_msg_count=0, app_anchor_count=2, cwd=str(self.workspace))
+            with_cont = claude_transcript.read_claude_transcript(board, c_sid)
+            self.assertEqual(len(with_cont['messages']), 4)
+            self.assertTrue(any(m['text'] == 'CLI 续写内容' for m in with_cont['messages']))
+
+        # 2) Antigravity transcript cache hit + append invalidation
+        agy_sid, agy_native, agy_path = self._seed_agy_session('a1b2c3d4-0000-4000-8000-000000000099')
+        with patch.object(agy_transcript, 'capture_images', wraps=agy_transcript.capture_images) as cap_spy, \
+                patch.object(antigravity_sessions, 'with_phases', wraps=antigravity_sessions.with_phases) as ph_spy:
+            a1 = agy_transcript.read_antigravity_transcript(board, agy_sid)
+            self.assertEqual(len(a1['messages']), 2)
+            self.assertEqual(cap_spy.call_count, 2)
+            self.assertEqual(ph_spy.call_count, 1)
+            a2 = agy_transcript.read_antigravity_transcript(board, agy_sid)
+            self.assertEqual(a2, a1)
+            self.assertEqual(cap_spy.call_count, 2, 'warm Antigravity transcript read must hit formatted cache')
+            self.assertEqual(ph_spy.call_count, 1)
+            with agy_path.open('a', encoding='utf-8') as out:
+                out.write(json.dumps({
+                    'step_index': 2, 'status': 'DONE', 'created_at': '2026-11-26T00:00:10Z',
+                    'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': 'AGY 新消息',
+                }) + '\n')
+            a3 = agy_transcript.read_antigravity_transcript(board, agy_sid)
+            self.assertEqual(len(a3['messages']), 3)
+            self.assertEqual(a3['messages'][-1]['text'], 'AGY 新消息')
+
+        # 3) Codex transcript cache hit + inline image registration + append invalidation
+        codex_sid = '01a13466-d540-77d1-aa45-31a91ffb6799'
+        shot = self.workspace / 'shot.png'
+        shot.write_bytes(PNG_BYTES)
+        codex_path = self.root / 'codex_rollout.jsonl'
+        codex_path.write_text(''.join(json.dumps(r) + '\n' for r in [
+            {'type': 'response_item', 'timestamp': '2026-11-26T00:00:01Z',
+             'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '看图'}]}},
+            {'type': 'response_item', 'timestamp': '2026-11-26T00:00:02Z',
+             'payload': {'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+                         'content': [{'type': 'output_text', 'text': '图在这里 ![s](shot.png)'}]}},
+        ]), encoding='utf-8')
+        with board.lock:
+            board.sessions[codex_sid] = {
+                'session_id': codex_sid, 'provider': 'codex', 'cwd': str(self.workspace),
+                'status': 'completed', 'created_at': now, 'updated_at': now, 'last_activity_at': now,
+                'observed_by_board': True,
+            }
+            board.rollout_paths[codex_sid] = codex_path
+        with patch.object(codex_transcript, 'capture_images', wraps=codex_transcript.capture_images) as cap_spy:
+            x1 = codex_transcript._read_codex_transcript(board, codex_sid)
+            self.assertEqual(len(x1['messages']), 2)
+            self.assertEqual(cap_spy.call_count, 2)
+            board.transcripts.pop(codex_sid, None)
+            x2 = codex_transcript._read_codex_transcript(board, codex_sid)
+            self.assertEqual(x2, x1)
+            self.assertEqual(cap_spy.call_count, 2, 'warm Codex transcript read must hit formatted cache')
+            self.assertEqual(core_transcripts.read_transcript_image(board, codex_sid, 1, 0), ('image/png', PNG_BYTES))
+            with codex_path.open('a', encoding='utf-8') as out:
+                out.write(json.dumps({
+                    'type': 'response_item', 'timestamp': '2026-11-26T00:00:03Z',
+                    'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '继续 Codex'}]},
+                }) + '\n')
+            x3 = codex_transcript._read_codex_transcript(board, codex_sid)
+            self.assertEqual(len(x3['messages']), 3)
+            self.assertEqual(x3['messages'][-1]['text'], '继续 Codex')
+
+    def test_outbox_unlanded_cache_and_read_transcript_skip(self):
+        sid, _, _ = self._seed_agy_session('a1b2c3d4-0000-4000-8000-000000000088')
+        with patch.object(followup_outbox, 'reconcile', wraps=followup_outbox.reconcile) as rec_spy:
+            core_transcripts.read_transcript(self.harness.board, sid)
+            self.assertEqual(rec_spy.call_count, 0, 'read_transcript must skip reconcile when session has no unlanded outbox')
+
+        followup_outbox.upsert('req-cache-1', sid, 'antigravity', '缓存测试消息', state='delivered', now=1000.0)
+        self.assertTrue(followup_outbox.has_unlanded(sid))
+
+        first_map = followup_outbox.list_unlanded_by_session()
+        self.assertIn(sid, first_map)
+        self.assertEqual(first_map[sid][0]['requestId'], 'req-cache-1')
+        with patch.object(followup_outbox, '_readonly_rows', wraps=followup_outbox._readonly_rows) as sql_spy:
+            second_map = followup_outbox.list_unlanded_by_session()
+            listed = followup_outbox.list_unlanded(sid)
+            self.assertEqual(sql_spy.call_count, 0, 'warm unlanded outbox lookups must avoid SQLite queries')
+            self.assertEqual(second_map[sid][0]['text'], '缓存测试消息')
+            self.assertEqual(listed[0]['requestId'], 'req-cache-1')
+
+        with sqlite3.connect(str(session_hosts.DB)) as db:
+            db.execute("UPDATE board_outbox SET state='failed', error='ext err', updated_at=1005.0 WHERE request_id='req-cache-1'")
+            db.commit()
+        refreshed = followup_outbox.list_unlanded_by_session()
+        self.assertEqual(refreshed[sid][0]['state'], 'failed')
+        self.assertEqual(refreshed[sid][0]['error'], 'ext err')
+
+        self.assertEqual(followup_outbox.dismiss(sid, 'req-cache-1'), 'dismissed')
+        self.assertFalse(followup_outbox.has_unlanded(sid))
+        self.assertNotIn(sid, followup_outbox.list_unlanded_by_session())
+
+    def test_instant_send_and_sync_payloads_and_sse_ping(self):
+        antigravity_state.set_antigravity_transport_mode('cli', self.data)
+        sid, _, path = self._seed_agy_session('a1b2c3d4-0000-4000-8000-000000000077')
+
+        class FakeCliRunner:
+            def __init__(self, provider, **kwargs):
+                self.provider = provider
+                self.native_session_id = None
+                self.stop_requested = threading.Event()
+            def start(self):
+                pass
+            def interrupt(self):
+                self.stop_requested.set()
+                return True
+
+        with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['agy', '-p', 'x']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeCliRunner):
+            st, res = self.harness.request('POST', f'/api/sessions/{sid}/followup', {
+                'prompt': '桌面端刚发的即时消息',
+                'client_request_id': 'req-instant-sync-001',
+            })
+        self.assertEqual(st, 202, res)
+        self.assertIn('followup', res)
+        self.assertIn('outbox', res)
+        self.assertEqual(res['followup']['client_request_id'], 'req-instant-sync-001')
+        self.assertEqual(len(res['outbox']), 1)
+        self.assertEqual(res['outbox'][0]['text'], '桌面端刚发的即时消息')
+
+        st_s, s_body = self.harness.request('GET', '/api/sessions')
+        self.assertEqual(st_s, 200)
+        row = next(x for x in s_body['sessions'] if x['session_id'] == sid)
+        self.assertIn('pending_outbox', row)
+        self.assertEqual(len(row['pending_outbox']), 1)
+        self.assertEqual(row['pending_outbox'][0]['requestId'], 'req-instant-sync-001')
+
+        st_m, m_body = self.harness.request('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(st_m, 200)
+        self.assertIn('followup', m_body)
+        self.assertIn('outbox', m_body)
+        self.assertEqual(m_body['followup']['client_request_id'], 'req-instant-sync-001')
+        self.assertEqual(len(m_body['outbox']), 1)
+
+        with path.open('a', encoding='utf-8') as out:
+            out.write(json.dumps({
+                'step_index': 2, 'status': 'DONE', 'created_at': '2026-11-26T00:00:20Z',
+                'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '桌面端刚发的即时消息',
+            }) + '\n')
+        st_m2, m_body2 = self.harness.request('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(st_m2, 200)
+        self.assertEqual(m_body2['outbox'], [])
+        st_s2, s_body2 = self.harness.request('GET', '/api/sessions')
+        self.assertEqual(st_s2, 200)
+        row2 = next(x for x in s_body2['sessions'] if x['session_id'] == sid)
+        self.assertNotIn('pending_outbox', row2)
+
+        with patch.object(web_handler, 'EVENT_STREAM_SECONDS', 0.6), patch.object(web_handler, 'EVENT_PING', 0.15):
+            st_ev, _, ev_raw = self.harness.request_raw('GET', '/api/events')
+        self.assertEqual(st_ev, 200)
+        ev_text = ev_raw.decode('utf-8')
+        self.assertIn(': ping\n\n', ev_text)
+        self.assertIn('event: ping\ndata: {}\n\n', ev_text)
+
+    def test_dispatch_antigravity_sidecar_wakes_app_asynchronously(self):
+        sid, _, _ = self._seed_agy_session('a1b2c3d4-0000-4000-8000-000000000066')
+        wake_started = threading.Event()
+        wake_finished = threading.Event()
+
+        def slow_wake(*args, **kwargs):
+            wake_started.set()
+            time.sleep(0.35)
+            wake_finished.set()
+            return True
+
+        spec = {
+            'provider': 'antigravity',
+            'transport': 'app_sidecar',
+            'request_id': 'req-async-wake-1',
+            'prompt': 'hi',
+            'clean_prompt': 'hi',
+            'image_paths': [],
+        }
+        with patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', True), \
+                patch.object(antigravity_app, 'direct_bridge_available', return_value=False), \
+                patch.object(antigravity_app, 'wake_antigravity_app', side_effect=slow_wake):
+            t0 = time.monotonic()
+            antigravity_app.dispatch_antigravity_sidecar_followup(self.harness.board, sid, spec)
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.2, f'dispatch must not block on wake_antigravity_app (took {elapsed:.3f}s)')
+        self.assertTrue(wake_started.wait(1.0), 'wake_antigravity_app must be launched on background thread')
+        self.assertTrue(wake_finished.wait(1.5))
+
+    def test_conditional_http_gzip_on_send_json(self):
+        sid, _, path = self._seed_agy_session('a1b2c3d4-0000-4000-8000-000000000055')
+        with path.open('a', encoding='utf-8') as out:
+            out.write(json.dumps({
+                'step_index': 2, 'status': 'DONE', 'created_at': '2026-11-26T00:00:30Z',
+                'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'content': '测试压缩内容 ' * 400,
+            }, ensure_ascii=False) + '\n')
+
+        st, hdrs, raw = self.harness.request_raw('GET', f'/api/sessions/{sid}/messages', headers={'Accept-Encoding': 'gzip, deflate'})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get('Content-Encoding'), 'gzip')
+        self.assertIn('Accept-Encoding', hdrs.get('Vary', ''))
+        decompressed = json.loads(gzip.decompress(raw))
+        self.assertEqual(len(decompressed['messages']), 3)
+        self.assertLess(len(raw), len(json.dumps(decompressed, ensure_ascii=False).encode('utf-8')))
+
+        st_q, hdrs_q, raw_q = self.harness.request_raw('GET', f'/api/sessions/{sid}/messages', headers={'Accept-Encoding': 'br, gzip;q=0.5'})
+        self.assertEqual(st_q, 200)
+        self.assertEqual(hdrs_q.get('Content-Encoding'), 'gzip')
+        self.assertEqual(len(json.loads(gzip.decompress(raw_q))['messages']), 3)
+
+        for ae in ('identity', 'gzip;q=0', 'deflate, br'):
+            st_u, hdrs_u, raw_u = self.harness.request_raw('GET', f'/api/sessions/{sid}/messages', headers={'Accept-Encoding': ae})
+            self.assertEqual(st_u, 200)
+            self.assertIsNone(hdrs_u.get('Content-Encoding'), f'must not gzip for Accept-Encoding={ae!r}')
+            self.assertIn('Accept-Encoding', hdrs_u.get('Vary', ''))
+            self.assertEqual(len(json.loads(raw_u)['messages']), 3)
+
+        st_sm, hdrs_sm, raw_sm = self.harness.request_raw('GET', f'/api/sessions/{sid}/followup', headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual(st_sm, 200)
+        self.assertIsNone(hdrs_sm.get('Content-Encoding'))
+        self.assertIn('Accept-Encoding', hdrs_sm.get('Vary', ''))
+        self.assertIn('outbox', json.loads(raw_sm))
+
+    def test_synthetic_outbox_baseline_count_uses_submitted_at_timestamp(self):
+        sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6c9'
+        ts = 1775037720.0  # 2026-04-01T10:02:00Z
+        state_snap = {
+            'provider': 'codex',
+            'status': 'failed',
+            'client_request_id': 'req-synth-ts-1',
+            'original_prompt': '早前的失败追问',
+            'error': 'app-server exited',
+            'submitted_at': ts,
+            'updated_at': ts + 2.0,
+        }
+        messages_with_newer = [
+            {'role': 'user', 'text': 'turn 1', 'timestamp': '2026-04-01T10:00:00.123456789Z'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': 'reply 1', 'timestamp': '2026-04-01T10:02:00.300Z'},
+            {'role': 'user', 'text': 'turn 2', 'timestamp': '2026-04-01T10:02:00.800Z'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': 'reply 2', 'timestamp': '2026-04-01T10:06:00Z'},
+        ]
+        items = core_outbox.build_session_outbox(
+            self.harness.board, sid, state_snap, messages=messages_with_newer
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['baselineCount'], 2)
+
+        # All messages before submitted_at -> full length
+        items_all_before = core_outbox.build_session_outbox(
+            self.harness.board, sid, state_snap, messages=messages_with_newer[:2]
+        )
+        self.assertEqual(items_all_before[0]['baselineCount'], 2)
+
+        # Messages without timestamps -> fallback to len(messages)
+        no_ts_messages = [
+            {'role': 'user', 'text': 'turn 1'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': 'reply 1'},
+            {'role': 'user', 'text': 'turn 2'},
+        ]
+        items_no_ts = core_outbox.build_session_outbox(
+            self.harness.board, sid, state_snap, messages=no_ts_messages
+        )
+        self.assertEqual(items_no_ts[0]['baselineCount'], 3)
+
+    def test_readonly_rows_disk_io_error_falls_back_to_immutable_and_empty(self):
+        sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6d0'
+        child_native = '22222222-2222-4222-8222-222222222222'
+        followup_outbox.upsert(
+            'req-disk-ro-1',
+            sid,
+            'claude',
+            '检查磁盘异常只读回退',
+            state='delivered',
+            now=1700000100.0,
+        )
+        cli_continuations.bind_child(
+            sid,
+            'claude',
+            child_native,
+            fork_msg_count=2,
+            app_anchor_count=2,
+            cwd=str(self.workspace),
+        )
+        # Checkpoint WAL into the main SQLite file so immutable mode sees committed rows.
+        with sqlite3.connect(str(session_hosts.DB)) as db:
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+        real_connect = sqlite3.connect
+        uri_calls = []
+
+        def fail_normal_allow_immutable(target, *args, **kwargs):
+            if kwargs.get('uri') and 'mode=ro&immutable=1' in str(target):
+                uri_calls.append(str(target))
+                return real_connect(target, *args, **kwargs)
+            raise sqlite3.OperationalError('disk I/O error')
+
+        with patch.object(followup_outbox.sqlite3, 'connect', side_effect=fail_normal_allow_immutable):
+            outbox_rows = followup_outbox._readonly_rows(
+                'SELECT request_id, state FROM board_outbox WHERE request_id=?',
+                ('req-disk-ro-1',),
+            )
+        self.assertEqual(len(outbox_rows), 1)
+        self.assertEqual(outbox_rows[0]['request_id'], 'req-disk-ro-1')
+
+        with patch.object(cli_continuations.sqlite3, 'connect', side_effect=fail_normal_allow_immutable):
+            cont_rows = cli_continuations._readonly_rows(
+                'SELECT root_session_id, active_cli_id FROM cli_continuations WHERE root_session_id=?',
+                (sid,),
+            )
+        self.assertEqual(len(cont_rows), 1)
+        self.assertEqual(cont_rows[0]['active_cli_id'], child_native)
+        self.assertEqual(len(uri_calls), 2)
+        self.assertTrue(all('mode=ro&immutable=1' in u for u in uri_calls))
+
+        # When both normal connect and immutable retry fail, return [] gracefully without raising.
+        for err in (
+            sqlite3.OperationalError('disk I/O error'),
+            sqlite3.OperationalError('database or disk is full'),
+            sqlite3.OperationalError('unable to open database file'),
+        ):
+            with patch.object(followup_outbox.sqlite3, 'connect', side_effect=err):
+                self.assertEqual(
+                    followup_outbox._readonly_rows('SELECT * FROM board_outbox'),
+                    [],
+                )
+            with patch.object(cli_continuations.sqlite3, 'connect', side_effect=err):
+                self.assertEqual(
+                    cli_continuations._readonly_rows('SELECT * FROM cli_continuations'),
+                    [],
+                )
+
+        # Immutable fallback raising OSError also degrades to [].
+        def fail_normal_oserror_immutable(target, *args, **kwargs):
+            if kwargs.get('uri'):
+                raise OSError(28, 'No space left on device')
+            raise sqlite3.OperationalError('disk I/O error')
+
+        with patch.object(followup_outbox.sqlite3, 'connect', side_effect=fail_normal_oserror_immutable):
+            self.assertEqual(followup_outbox._readonly_rows('SELECT * FROM board_outbox'), [])
+        with patch.object(cli_continuations.sqlite3, 'connect', side_effect=fail_normal_oserror_immutable):
+            self.assertEqual(cli_continuations._readonly_rows('SELECT * FROM cli_continuations'), [])
+
+        # Non-I/O OperationalError (e.g. bad SQL) still raises rather than being swallowed.
+        with self.assertRaises(sqlite3.OperationalError):
+            followup_outbox._readonly_rows('SELECT nonexistent_col FROM board_outbox')
+        with self.assertRaises(sqlite3.OperationalError):
+            cli_continuations._readonly_rows('SELECT nonexistent_col FROM cli_continuations')
+
+        # Best-effort outbox sync returns False instead of crashing when disk writes fail.
+        for write_err in (
+            sqlite3.OperationalError('disk I/O error'),
+            sqlite3.OperationalError('database or disk is full'),
+            OSError(28, 'No space left on device'),
+        ):
+            with patch.object(followup_outbox, '_writable_db', side_effect=write_err):
+                res = followup_outbox.sync_from_followup(
+                    sid, 'req-disk-ro-1', status='failed', error='disk I/O error'
+                )
+                self.assertIs(res, False)
+
+    def test_update_followup_survives_sqlite_disk_io_error_and_formats_friendly_error(self):
+        sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6d1'
+        native_id = '33333333-3333-4333-8333-333333333333'
+        board = self.harness.board
+        with board.lock:
+            board.sessions[sid] = {
+                'session_id': sid,
+                'provider': 'claude',
+                'native_session_id': native_id,
+                'title': '低磁盘恢复测试',
+                'cwd': str(self.workspace),
+                'status': 'running',
+                'updated_at': time.time(),
+            }
+            board.followups[sid] = {
+                'session_id': sid,
+                'provider': 'claude',
+                'status': 'running',
+                'client_request_id': 'req-disk-fail-1',
+                'original_prompt': '跑完测试',
+                'submitted_at': time.time(),
+                'updated_at': time.time(),
+            }
+
+        with (
+            patch.object(
+                followup_outbox,
+                'sync_from_followup',
+                side_effect=sqlite3.OperationalError('disk I/O error'),
+            ),
+            patch.object(
+                cli_continuations,
+                'active_native_id',
+                side_effect=sqlite3.OperationalError('disk I/O error'),
+            ),
+        ):
+            board.update_followup(sid, status='failed', error='disk I/O error')
+
+        expected = '磁盘空间不足或读写异常（disk I/O error），请清理本机磁盘空间后重试'
+        self.assertEqual(board.followups[sid]['status'], 'failed')
+        self.assertEqual(board.followups[sid]['error'], expected)
+        self.assertIn('磁盘空间不足', board.followups[sid]['error'])
+        self.assertEqual(board.sessions[sid]['last_error'], expected)
+        self.assertIn('磁盘空间不足', board.sessions[sid]['last_error'])
+
+        # Friendly formatting covers database/disk full and ENOSPC, and is idempotent.
+        self.assertEqual(
+            cli_turn_runner._friendly_turn_error('database or disk is full'),
+            '磁盘空间不足或读写异常（database or disk is full），请清理本机磁盘空间后重试',
+        )
+        self.assertEqual(
+            cli_turn_runner._friendly_turn_error('[Errno 28] No space left on device'),
+            '磁盘空间不足或读写异常（[Errno 28] No space left on device），请清理本机磁盘空间后重试',
+        )
+        self.assertEqual(cli_turn_runner._friendly_turn_error(expected), expected)
+        self.assertEqual(cli_turn_runner._friendly_turn_error('plain error'), 'plain error')
+
+        # Reproducing the CliTurnRunner production crash: Popen/on_change failure with disk I/O error
+        # must never leave an uncaught exception in CliTurnRunner.run().
+        runner = cli_turn_runner.CliTurnRunner(
+            'claude',
+            root_session_id=sid,
+            cwd=str(self.workspace),
+            command=['claude', '-p', '--', 'hi'],
+            on_change=board.update_followup,
+            popen=lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')),
+        )
+        with (
+            patch.object(
+                followup_outbox,
+                'sync_from_followup',
+                side_effect=sqlite3.OperationalError('disk I/O error'),
+            ),
+            patch.object(
+                cli_continuations,
+                'active_native_id',
+                side_effect=sqlite3.OperationalError('disk I/O error'),
+            ),
+        ):
+            runner.run()
+        self.assertTrue(runner.completed)
+        self.assertEqual(board.followups[sid]['error'], expected)
+
+        # Even if on_change itself raises inside the except handler, CliTurnRunner never crashes.
+        always_fail_runner = cli_turn_runner.CliTurnRunner(
+            'claude',
+            root_session_id=sid,
+            cwd=str(self.workspace),
+            command=['claude', '-p', '--', 'hi'],
+            on_change=lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')),
+            popen=lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')),
+        )
+        always_fail_runner.run()
+        self.assertTrue(always_fail_runner.completed)
+
+        # persist_observed in Tatai also survives SQLite disk I/O errors during update_followup.
+        with patch.object(
+            board,
+            'save_observed_sessions',
+            side_effect=sqlite3.OperationalError('disk I/O error'),
+        ):
+            board.update_followup(sid, status='failed', error='database or disk is full')
+        self.assertEqual(
+            board.followups[sid]['error'],
+            '磁盘空间不足或读写异常（database or disk is full），请清理本机磁盘空间后重试',
+        )
 
 
 if __name__ == '__main__':
