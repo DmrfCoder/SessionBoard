@@ -148,7 +148,11 @@ def _sync_antigravity_file_entry(board, cache_key, path):
         file_caches[cache_key] = entry
     try:
         if path.stat().st_size < entry['offset']:
-            entry.update(offset=0, items=[], pending_questions=None)
+            entry.update(
+                offset=0, items=[], pending_questions=None,
+                daemon_task_ids=set(), last_step_ts=0.0, last_reply_tool_less=False,
+                pending_calls=[], generic_idx=0,
+            )
             entry['gen'] = entry.get('gen', 0) + 1
     except OSError:
         return entry
@@ -304,6 +308,7 @@ def read_antigravity_transcript(board, session_id):
                 'via_cli': bool(item.get('via_cli')),
                 'tool_only': item.get('tool_only', False),
                 'asks_question': bool(item.get('asks_question')),
+                'turn_end': bool(item.get('turn_end')),
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]
