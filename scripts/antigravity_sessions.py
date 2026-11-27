@@ -48,6 +48,18 @@ IMAGE_TYPES = {
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TEMPORARY_ROOTS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
 BACKGROUND_TASK_RE = re.compile(r'background task with task id:\s*([0-9a-fA-F-]+/task-\d+)')
+TIMER_DESC_RE = re.compile(r'Task Description:\s*Timer:\s*((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)', re.IGNORECASE)
+_DURATION_PART_RE = re.compile(r'(\d+(?:\.\d+)?)\s*(ms|h|m|s)', re.IGNORECASE)
+CRON_DESC_RE = re.compile(r'Task Description:\s*Cron:', re.IGNORECASE)
+TASK_MSG_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bsender=([0-9a-fA-F-]+/task-\d+)\b[^\n]*?\bcontent=')
+NO_BG_TASKS_RE = re.compile(
+    r'^(?:No background tasks are currently running|You have 0 background task\(s\) currently running)\b',
+    re.IGNORECASE,
+)
+MANAGE_TASK_LIST_RE = re.compile(
+    r'^You have\s+(\d+)\s+background task\(s\)\s+currently running:\s*(\[.*)',
+    re.DOTALL | re.IGNORECASE,
+)
 _BG_TASK_TAIL_BYTES = 512 * 1024
 _BG_TASK_MAX_AGE_SECONDS = 7200
 
@@ -534,13 +546,52 @@ def parse_line(record, pending_questions=None):
     return None
 
 
+def _mark_prev_assistant_turn_end(messages, state):
+    """Mark `turn_end = True` on the most recent non-tool-only assistant item before a scheduled wakeup."""
+    prev_items = state.get('items') if isinstance(state, dict) and isinstance(state.get('items'), list) else ()
+    for bucket in (messages, prev_items):
+        for prev in reversed(bucket):
+            role = prev.get('role')
+            if role == 'user':
+                return
+            if role == 'assistant' and not prev.get('tool_only'):
+                prev['turn_end'] = True
+                return
+
+
 def read_messages(path, offset=0, state=None):
     """Parse complete lines from offset. Returns (messages, new_offset)."""
     messages = []
+    reset_state = (offset == 0)
     pending_questions = (
         list(state['pending_questions'])
-        if isinstance(state, dict) and isinstance(state.get('pending_questions'), list)
+        if (not reset_state and isinstance(state, dict) and isinstance(state.get('pending_questions'), list))
         else None
+    )
+    daemon_task_ids = (
+        set(state['daemon_task_ids'])
+        if (not reset_state and isinstance(state, dict) and isinstance(state.get('daemon_task_ids'), (set, list)))
+        else set()
+    )
+    last_step_ts = (
+        float(state['last_step_ts'])
+        if (not reset_state and isinstance(state, dict) and isinstance(state.get('last_step_ts'), (int, float)))
+        else 0.0
+    )
+    last_reply_tool_less = (
+        bool(state.get('last_reply_tool_less'))
+        if (not reset_state and isinstance(state, dict))
+        else False
+    )
+    pending_calls = (
+        list(state['pending_calls'])
+        if (not reset_state and isinstance(state, dict) and isinstance(state.get('pending_calls'), list))
+        else []
+    )
+    generic_idx = (
+        int(state.get('generic_idx') or 0)
+        if (not reset_state and isinstance(state, dict))
+        else 0
     )
     path = Path(path)
     try:
@@ -548,8 +599,18 @@ def read_messages(path, offset=0, state=None):
         if size < offset:
             offset = 0
             pending_questions = None
+            daemon_task_ids = set()
+            last_step_ts = 0.0
+            last_reply_tool_less = False
+            pending_calls = []
+            generic_idx = 0
             if isinstance(state, dict):
                 state['pending_questions'] = None
+                state['daemon_task_ids'] = set()
+                state['last_step_ts'] = 0.0
+                state['last_reply_tool_less'] = False
+                state['pending_calls'] = []
+                state['generic_idx'] = 0
         if size == offset:
             return messages, offset
         with path.open('rb') as stream:
@@ -568,25 +629,85 @@ def read_messages(path, offset=0, state=None):
             record = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
+        if isinstance(record, dict) and _is_scheduled_turn_wakeup(
+            record, daemon_task_ids, last_step_ts, last_reply_tool_less,
+        ):
+            _mark_prev_assistant_turn_end(messages, state)
+            last_reply_tool_less = False
+            pending_questions = None
         item = parse_line(record, pending_questions=pending_questions)
         if isinstance(record, dict):
             step_type = record.get('type')
             if step_type == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
-                q_texts = _ask_question_texts(record.get('tool_calls'))
+                raw_calls = record.get('tool_calls')
+                pending_calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
+                generic_idx = 0
+                q_texts = _ask_question_texts(pending_calls)
                 pending_questions = q_texts if q_texts else None
+                if pending_calls:
+                    last_reply_tool_less = False
+                else:
+                    content = record.get('content')
+                    if isinstance(content, str) and content.strip():
+                        last_reply_tool_less = True
             elif step_type == 'USER_INPUT' and not _is_auto_nudge_content(record.get('content')):
                 pending_questions = None
+                last_reply_tool_less = False
             elif (step_type == 'SYSTEM_MESSAGE'
                   and not _is_auto_nudge_content(record.get('content'))
                   and extract_board_followup(record.get('content'))[0] is not None):
                 pending_questions = None
-            elif step_type == 'GENERIC' and item is not None and item.get('role') == 'user':
-                pending_questions = None
+                last_reply_tool_less = False
+            elif step_type == 'GENERIC':
+                matched_call = pending_calls[generic_idx] if generic_idx < len(pending_calls) else None
+                generic_idx += 1
+                if item is not None and item.get('role') == 'user':
+                    pending_questions = None
+                    last_reply_tool_less = False
+                content = record.get('content')
+                if record.get('status') == 'RUNNING' and isinstance(content, str):
+                    bg_match = BACKGROUND_TASK_RE.search(content)
+                    if bg_match:
+                        if matched_call is not None and matched_call.get('name') in {'run_command', 'schedule'}:
+                            is_daemon_or_cron = _is_daemon_tool_call(matched_call) or _is_cron_schedule_call(matched_call)
+                        else:
+                            has_daemon_or_cron = any(
+                                _is_daemon_tool_call(tc) or _is_cron_schedule_call(tc) for tc in pending_calls
+                            )
+                            has_other_bg = any(
+                                tc.get('name') in {'run_command', 'schedule'}
+                                and not (_is_daemon_tool_call(tc) or _is_cron_schedule_call(tc))
+                                for tc in pending_calls
+                            )
+                            is_daemon_or_cron = has_daemon_or_cron and not has_other_bg
+                        if is_daemon_or_cron or CRON_DESC_RE.search(content):
+                            daemon_task_ids.add(bg_match.group(1))
+                elif record.get('status') == 'DONE' and isinstance(content, str):
+                    allow_task_list = (
+                        matched_call is None
+                        or _is_manage_task_list_call(matched_call)
+                        or any(_is_manage_task_list_call(tc) for tc in pending_calls)
+                    )
+                    if allow_task_list:
+                        listed = _parse_manage_task_list_content(content)
+                        if listed is not None:
+                            for entry in listed:
+                                tid = entry.get('taskId')
+                                if isinstance(tid, str) and _is_list_entry_daemon_cron(entry):
+                                    daemon_task_ids.add(tid)
+            rec_ts = _parse_timestamp(record.get('created_at'))
+            if rec_ts is not None and rec_ts > 0:
+                last_step_ts = rec_ts
         if item:
             item['line'] = (start, len(raw))
             messages.append(item)
     if isinstance(state, dict):
         state['pending_questions'] = pending_questions
+        state['daemon_task_ids'] = daemon_task_ids
+        state['last_step_ts'] = last_step_ts
+        state['last_reply_tool_less'] = last_reply_tool_less
+        state['pending_calls'] = pending_calls
+        state['generic_idx'] = generic_idx
     return messages, offset + last_newline + 1
 
 
@@ -595,14 +716,15 @@ def with_phases(messages, open_turn=False):
 
     Tool-only steps stay in commentary (collapsible process log). Formal replies
     calling `ask_question`, preceding a tool-only `ask_question`, promising a
-    question card, before the next user message, or at turn completion are
-    marked `final_answer`.
+    question card, ending a turn before a scheduled wakeup, before the next user
+    message, or at turn completion are marked `final_answer`.
     """
     result = []
     for index, original in enumerate(messages):
         item = dict(original)
         tool_only = bool(item.pop('tool_only', False))
         asks_question = bool(item.pop('asks_question', False))
+        turn_end = bool(item.pop('turn_end', False))
         if item['role'] == 'assistant':
             if tool_only:
                 item['phase'] = 'commentary'
@@ -622,6 +744,7 @@ def with_phases(messages, open_turn=False):
                 is_final = (
                     asks_question
                     or followed_by_tool_ask
+                    or turn_end
                     or later_real == 'user'
                     or (later_real is None and (not open_turn or promised_uncalled_question_card(item.get('text') or '')))
                 )
@@ -806,6 +929,22 @@ def _open_readonly_sqlite(path):
     return None
 
 
+def _parse_positive_number(value):
+    val = _decode_arg(value)
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        try:
+            num = float(val.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return num if num > 0 and num == num and num != float('inf') else None
+
+
 def _is_daemon_tool_call(call):
     if not isinstance(call, dict) or call.get('name') not in {'run_command', 'schedule'}:
         return False
@@ -813,6 +952,125 @@ def _is_daemon_tool_call(call):
     if not isinstance(args, dict):
         return False
     return _decode_arg(args.get('IsDaemon')) is True
+
+
+def _is_cron_schedule_call(call):
+    if not isinstance(call, dict) or call.get('name') != 'schedule':
+        return False
+    args = _decode_arg(call.get('args'))
+    if not isinstance(args, dict):
+        return False
+    cron = _decode_arg(args.get('CronExpression'))
+    return isinstance(cron, str) and bool(cron.strip())
+
+
+def _is_manage_task_list_call(call):
+    if not isinstance(call, dict) or call.get('name') != 'manage_task':
+        return False
+    args = _decode_arg(call.get('args'))
+    if not isinstance(args, dict):
+        return False
+    return _decode_arg(args.get('Action')) == 'list'
+
+
+def _strip_step_meta_prefix(content):
+    if not isinstance(content, str):
+        return ''
+    lines = content.splitlines()
+    start = 0
+    while start < len(lines) and (not lines[start].strip() or STEP_META_LINE_RE.match(lines[start])):
+        start += 1
+    return '\n'.join(lines[start:]).lstrip()
+
+
+def _timer_duration_seconds(matched_call, content):
+    if isinstance(matched_call, dict) and matched_call.get('name') == 'schedule':
+        args = _decode_arg(matched_call.get('args'))
+        if isinstance(args, dict):
+            cron = _decode_arg(args.get('CronExpression'))
+            if not (isinstance(cron, str) and cron.strip()):
+                dur = _parse_positive_number(args.get('DurationSeconds'))
+                if dur is not None:
+                    return dur
+    if isinstance(content, str):
+        match = TIMER_DESC_RE.search(content)
+        if match:
+            total = 0.0
+            mults = {'ms': 0.001, 's': 1.0, 'm': 60.0, 'h': 3600.0}
+            for num_s, unit in _DURATION_PART_RE.findall(match.group(1)):
+                total += float(num_s) * mults.get(unit.lower(), 0.0)
+            if total > 0:
+                return total
+    return None
+
+
+def _parse_manage_task_list_content(content):
+    """Return list[dict] for a `manage_task(Action='list')` DONE response, or None."""
+    body = _strip_step_meta_prefix(content)
+    if not body:
+        return None
+    if NO_BG_TASKS_RE.match(body):
+        return []
+    match = MANAGE_TASK_LIST_RE.match(body)
+    if not match:
+        return None
+    if int(match.group(1)) == 0:
+        return []
+    try:
+        items, _end = json.JSONDecoder().raw_decode(match.group(2).lstrip())
+    except ValueError:
+        return None
+    if not isinstance(items, list):
+        return None
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _is_list_entry_daemon_cron(entry):
+    if not isinstance(entry, dict) or entry.get('toolName') != 'schedule':
+        return False
+    summary = str(entry.get('toolSummary') or '').lower()
+    desc = str(entry.get('description') or '').lstrip()
+    return 'cron' in summary or desc.startswith('Cron:')
+
+
+def _extract_scheduled_task_message(record):
+    """Extract `(sender_task_id, msg_content)` from a scheduled task SYSTEM_MESSAGE, or `(None, None)`."""
+    if not isinstance(record, dict) or record.get('type') != 'SYSTEM_MESSAGE':
+        return None, None
+    raw = record.get('content')
+    if not isinstance(raw, str) or not raw:
+        return None, None
+    if _is_auto_nudge_content(raw) or extract_board_followup(raw)[0] is not None:
+        return None, None
+    blocks = [m.group(1).strip() for m in SYSTEM_WRAPPER_RE.finditer(raw)]
+    if not blocks:
+        blocks = [raw.strip()]
+    for block in blocks:
+        header = TASK_MSG_HEADER_RE.match(block)
+        if not header:
+            continue
+        sender_tid = header.group(1)
+        body = block[header.end():]
+        if body.startswith('Task id "'):
+            continue
+        return sender_tid, body
+    return None, None
+
+
+def _is_scheduled_turn_wakeup(record, daemon_task_ids, last_step_ts, last_reply_tool_less):
+    """Return True if `record` is a scheduled/cron SYSTEM_MESSAGE initiating a new turn."""
+    sender_tid, _body = _extract_scheduled_task_message(record)
+    if not sender_tid:
+        return False
+    if daemon_task_ids and sender_tid in daemon_task_ids:
+        return True
+    cur_ts = _parse_timestamp(record.get('created_at')) or 0.0
+    return bool(
+        last_reply_tool_less
+        and cur_ts > 0
+        and last_step_ts > 0
+        and (cur_ts - last_step_ts) >= 300
+    )
 
 
 def _killed_task_ids(tool_calls):
@@ -832,20 +1090,35 @@ def _killed_task_ids(tool_calls):
     return killed
 
 
-def _parse_active_background_tasks(resolved):
-    """Scan tail of transcript and return {task_id: created_ts} for unfinished non-daemon tasks."""
+def _parse_active_background_tasks(resolved, *, is_subagent=False):
+    """Scan tail of transcript and return {task_id: (created_ts, max_end_ts)} for unfinished non-daemon tasks."""
     records, _offset, _size = _read_tail_records(resolved, tail_bytes=_BG_TASK_TAIL_BYTES)
-    active_tasks = {}  # task_id -> (created_ts, record_idx)
+    active_tasks = {}  # task_id -> (created_ts, record_idx, max_end_ts)
+    daemon_task_ids = set()
     pending_calls = []
     generic_idx = 0
     last_text_reply_idx = -1
+    last_tool_less_reply_idx = -1
+    last_send_message_idx = -1
+    last_turn_start_idx = -1
     last_planner_is_swarm_wait = False
     last_swarm_wait_idx = -1
+    prev_step_ts = 0.0
 
     for idx, record in enumerate(records):
         step_type = record.get('type')
+        step_ts = _parse_timestamp(record.get('created_at')) or 0.0
+        if step_ts > 0 and active_tasks:
+            for tid, (_ts, _sidx, max_end_ts) in list(active_tasks.items()):
+                if max_end_ts is not None and step_ts > max_end_ts:
+                    active_tasks.pop(tid, None)
+
         if step_type == 'USER_INPUT':
             last_planner_is_swarm_wait = False
+            raw_content = record.get('content')
+            if not _is_auto_nudge_content(raw_content):
+                if record.get('source') == 'USER_EXPLICIT' or _record_board_followup(record)[0] is not None:
+                    last_turn_start_idx = idx
         elif step_type == 'PLANNER_RESPONSE':
             raw_calls = record.get('tool_calls')
             pending_calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
@@ -856,46 +1129,101 @@ def _parse_active_background_tasks(resolved):
                 last_planner_is_swarm_wait = any(tc.get('name') == 'swarm_wait' for tc in pending_calls)
                 if last_planner_is_swarm_wait:
                     last_swarm_wait_idx = idx
+                if any(tc.get('name') == 'send_message' for tc in pending_calls):
+                    last_send_message_idx = idx
             else:
                 last_planner_is_swarm_wait = False
-                content = record.get('content')
-                if record.get('source') in {'MODEL', None} and isinstance(content, str) and content.strip():
-                    last_text_reply_idx = idx
+                if record.get('source') in {'MODEL', None} and record.get('status') != 'ERROR':
+                    last_tool_less_reply_idx = idx
+                    content = record.get('content')
+                    if isinstance(content, str) and content.strip():
+                        last_text_reply_idx = idx
+                        if last_turn_start_idx >= 0 and active_tasks:
+                            for tid, (_ts, started_idx, _max_end) in list(active_tasks.items()):
+                                if started_idx < last_turn_start_idx:
+                                    active_tasks.pop(tid, None)
         elif step_type == 'GENERIC':
             matched_call = pending_calls[generic_idx] if generic_idx < len(pending_calls) else None
             generic_idx += 1
-            if record.get('status') == 'RUNNING':
-                content = record.get('content')
-                if isinstance(content, str):
-                    match = BACKGROUND_TASK_RE.search(content)
-                    if match:
-                        if matched_call is not None and matched_call.get('name') in {'run_command', 'schedule'}:
-                            is_daemon = _is_daemon_tool_call(matched_call)
-                        else:
-                            has_daemon = any(_is_daemon_tool_call(tc) for tc in pending_calls)
-                            has_non_daemon_bg = any(
-                                tc.get('name') in {'run_command', 'schedule'} and not _is_daemon_tool_call(tc)
-                                for tc in pending_calls
-                            )
-                            is_daemon = has_daemon and not has_non_daemon_bg
-                        if not is_daemon:
-                            active_tasks[match.group(1)] = (_parse_timestamp(record.get('created_at')) or 0.0, idx)
+            status = record.get('status')
+            content = record.get('content')
+            if status == 'RUNNING' and isinstance(content, str):
+                match = BACKGROUND_TASK_RE.search(content)
+                if match:
+                    tid = match.group(1)
+                    if matched_call is not None and matched_call.get('name') in {'run_command', 'schedule'}:
+                        is_daemon = _is_daemon_tool_call(matched_call)
+                        is_cron = _is_cron_schedule_call(matched_call)
+                    else:
+                        has_daemon = any(_is_daemon_tool_call(tc) for tc in pending_calls)
+                        has_non_daemon_bg = any(
+                            tc.get('name') in {'run_command', 'schedule'} and not _is_daemon_tool_call(tc)
+                            for tc in pending_calls
+                        )
+                        is_daemon = has_daemon and not has_non_daemon_bg
+                        is_cron = any(_is_cron_schedule_call(tc) for tc in pending_calls)
+                    if is_daemon or is_cron or CRON_DESC_RE.search(content):
+                        daemon_task_ids.add(tid)
+                    if not is_daemon:
+                        dur = _timer_duration_seconds(matched_call, content)
+                        max_end_ts = (step_ts + dur + 30.0) if (step_ts > 0 and dur is not None and dur > 0) else None
+                        active_tasks[tid] = (step_ts, idx, max_end_ts)
+            elif status == 'DONE' and isinstance(content, str):
+                allow_task_list = (
+                    matched_call is None
+                    or _is_manage_task_list_call(matched_call)
+                    or any(_is_manage_task_list_call(tc) for tc in pending_calls)
+                )
+                if allow_task_list:
+                    listed = _parse_manage_task_list_content(content)
+                    if listed is not None:
+                        live_non_daemon_ids = set()
+                        for entry in listed:
+                            tid = entry.get('taskId')
+                            if not isinstance(tid, str):
+                                continue
+                            if _is_list_entry_daemon_cron(entry):
+                                daemon_task_ids.add(tid)
+                            else:
+                                live_non_daemon_ids.add(tid)
+                        for tid in list(active_tasks):
+                            if tid not in live_non_daemon_ids:
+                                active_tasks.pop(tid, None)
         elif step_type == 'SYSTEM_MESSAGE':
             content = record.get('content')
-            if isinstance(content, str) and active_tasks:
-                for tid in list(active_tasks):
-                    if f'sender={tid}' in content or f'Task id "{tid}"' in content:
-                        active_tasks.pop(tid, None)
+            if isinstance(content, str):
+                if active_tasks:
+                    for tid in list(active_tasks):
+                        if f'sender={tid}' in content or f'Task id "{tid}"' in content:
+                            active_tasks.pop(tid, None)
+                if not _is_auto_nudge_content(content):
+                    if _record_board_followup(record)[0] is not None:
+                        last_turn_start_idx = idx
+                    else:
+                        sender_tid, _body = _extract_scheduled_task_message(record)
+                        if sender_tid and (
+                            sender_tid in daemon_task_ids
+                            or (step_ts > 0 and prev_step_ts > 0 and (step_ts - prev_step_ts) >= 300)
+                        ):
+                            last_turn_start_idx = idx
+
+        if step_ts > 0:
+            prev_step_ts = step_ts
 
     if last_planner_is_swarm_wait and last_text_reply_idx >= 0 and last_swarm_wait_idx > last_text_reply_idx:
-        for tid, (_ts, started_idx) in list(active_tasks.items()):
+        for tid, (_ts, started_idx, _max_end) in list(active_tasks.items()):
             if started_idx < last_text_reply_idx:
                 active_tasks.pop(tid, None)
 
-    return {tid: ts for tid, (ts, _idx) in active_tasks.items()}
+    if is_subagent and last_send_message_idx >= 0 and last_tool_less_reply_idx >= last_send_message_idx:
+        for tid, (_ts, started_idx, _max_end) in list(active_tasks.items()):
+            if started_idx < last_send_message_idx:
+                active_tasks.pop(tid, None)
+
+    return {tid: (ts, max_end_ts) for tid, (ts, _idx, max_end_ts) in active_tasks.items()}
 
 
-def has_active_background_task(path, *, now=None):
+def has_active_background_task(path, *, now=None, is_subagent=False):
     """Return True if the transcript has an unfinished non-daemon background task."""
     chosen = preferred_transcript(path)
     if chosen is None:
@@ -905,11 +1233,11 @@ def has_active_background_task(path, *, now=None):
         st = resolved.stat()
     except OSError:
         return False
-    cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
+    cache_key = (str(resolved), st.st_size, st.st_mtime_ns, bool(is_subagent))
     with _lock:
         cached = _background_task_cache.get(cache_key)
     if cached is None:
-        parsed = _parse_active_background_tasks(resolved)
+        parsed = _parse_active_background_tasks(resolved, is_subagent=bool(is_subagent))
         with _lock:
             if len(_background_task_cache) >= _BACKGROUND_TASK_CACHE_MAX:
                 _background_task_cache.clear()
@@ -920,7 +1248,9 @@ def has_active_background_task(path, *, now=None):
     if not active:
         return False
     effective_now = time.time() if now is None else now
-    for ts in active.values():
+    for ts, max_end_ts in active.values():
+        if effective_now and max_end_ts is not None and max_end_ts <= effective_now:
+            continue
         if effective_now and ts and (effective_now - ts) > _BG_TASK_MAX_AGE_SECONDS:
             continue
         return True
@@ -1043,6 +1373,7 @@ def _scan_desktop_summaries(gemini_home=None):
                 'not_fully_idle': not_idle,
                 'running': status == 'CASCADE_RUN_STATUS_RUNNING' or not_idle,
                 'idle': status == 'CASCADE_RUN_STATUS_IDLE' and not not_idle,
+                'app_dir': app,
             }
 
     children_map = {}
@@ -1252,7 +1583,7 @@ def _has_active_background_work(cid, children_map, transcripts=None, now=None, *
         if not child.get('not_fully_idle'):
             continue
         desc_path = _descendant_transcript(child['cid'], child.get('app'), gemini_home=gemini_home)
-        if desc_path is not None and has_active_background_task(desc_path, now=now):
+        if desc_path is not None and has_active_background_task(desc_path, now=now, is_subagent=True):
             return True
 
     return False
@@ -1311,7 +1642,7 @@ def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=
         is_active = child_running or (
             child_not_idle
             and desc_path is not None
-            and has_active_background_task(desc_path, now=now)
+            and has_active_background_task(desc_path, now=now, is_subagent=True)
         )
         if is_active:
             step_summary, step_ts = _latest_subagent_step(desc_path) if desc_path is not None else ('', 0.0)
@@ -1442,6 +1773,7 @@ def discover_sessions(gemini_home=None):
             'running': bool(summary.get('running')),
             'idle': bool(summary.get('idle')) if summary else True,
             'transcript_path': str(chosen) if chosen else None,
+            'app_dir': next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir'),
             **stats,
         }
         sub_act = summary.get('subagent_activity_at') or 0.0
@@ -1738,12 +2070,13 @@ def known_projects(config_dir=None):
         for res in resources if isinstance(resources, list) else []:
             if not isinstance(res, dict):
                 continue
-            uri = None
-            for kind in ('gitFolder', 'localFolder', 'folder'):
-                block = res.get(kind)
-                if isinstance(block, dict) and isinstance(block.get('folderUri'), str):
-                    uri = block['folderUri']
-                    break
+            uri = res.get('folderUri') if isinstance(res.get('folderUri'), str) else None
+            if not uri:
+                for kind in ('gitFolder', 'localFolder', 'folder'):
+                    block = res.get(kind)
+                    if isinstance(block, dict) and isinstance(block.get('folderUri'), str):
+                        uri = block['folderUri']
+                        break
             if not uri:
                 continue
             folder = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri

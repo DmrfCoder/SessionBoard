@@ -378,6 +378,277 @@ class AntigravityBackgroundIdleUnitTests(unittest.TestCase):
             unknown_id, transcript_path=None, gemini_home=self.gemini,
         ))
 
+    def test_f73f8573_scheduled_cron_expired_timer_manage_task_list_and_completed_subagent_orphan_settles_idle(self):
+        root_id = '2b308c41-334c-4771-b7be-4c08d82f864d'
+        sub_id = 'c118ead3-b323-43ea-a2fc-f5a63e9cb324'
+        root_path = self._transcript_path(root_id)
+        sub_path = self._transcript_path(sub_id)
+
+        _write_jsonl(root_path, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-23T01:20:00Z',
+             'content': '<USER_REQUEST>\n建立每日巡检任务\n</USER_REQUEST>'},
+            {'step_index': 858, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-23T01:27:40Z',
+             'tool_calls': [{'name': 'schedule', 'args': {
+                 'CronExpression': '30 23 * * *', 'IsDaemon': True, 'Prompt': '每日巡检',
+             }}]},
+            {'step_index': 860, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-23T01:28:19Z',
+             'content': (
+                 'Created At: 2026-11-22T17:28:19-08:00\n'
+                 f'Tool is running as a background task with task id: {root_id}/task-860\n'
+                 'Task Description: Cron: 30 23 * * *, Prompt: 每日巡检'
+             )},
+            {'step_index': 1332, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:35:58Z',
+             'tool_calls': [{'name': 'schedule', 'args': {
+                 'DurationSeconds': 180, 'Prompt': 'Subagent completion check', 'TimerCondition': 'any',
+             }}]},
+            {'step_index': 1333, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-26T07:37:56Z',
+             'content': (
+                 'Created At: 2026-11-25T23:37:56-08:00\n'
+                 f'Tool is running as a background task with task id: {root_id}/task-1333\n'
+                 'Task Description: Timer: 3m, Prompt: Subagent completion check'
+             )},
+            {'step_index': 1376, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:56:46Z',
+             'content': '2026-11-26 巡检报告已完成。'},
+            {'step_index': 1377, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:30:22Z',
+             'content': (
+                 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+                 '<SYSTEM_MESSAGE>\n'
+                 f'[Message] timestamp=2026-11-27T07:30:22Z sender={root_id}/task-860 '
+                 'priority=MESSAGE_PRIORITY_HIGH content=【每日 15:30 北京时间 · 例行增长巡检】\n'
+                 '</SYSTEM_MESSAGE>'
+             )},
+            {'step_index': 1383, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:34:54Z',
+             'tool_calls': [{'name': 'schedule', 'args': {
+                 'DurationSeconds': 180, 'Prompt': 'Subagent completion check', 'TimerCondition': 'any',
+             }}]},
+            {'step_index': 1384, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-27T07:35:23Z',
+             'content': (
+                 'Created At: 2026-11-26T23:35:23-08:00\n'
+                 f'Tool is running as a background task with task id: {root_id}/task-1384\n'
+                 'Task Description: Timer: 3m, Prompt: Subagent completion check'
+             )},
+            {'step_index': 1425, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:45:33Z',
+             'tool_calls': [{'name': 'manage_task', 'args': {'Action': 'list'}}]},
+            {'step_index': 1427, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+             'created_at': '2026-11-27T07:45:47Z',
+             'content': (
+                 'Created At: 2026-11-26T23:45:47-08:00\n'
+                 'Completed At: 2026-11-26T23:45:51-08:00\n'
+                 'You have 1 background task(s) currently running:\n'
+                 + json.dumps([{
+                     'taskId': f'{root_id}/task-860',
+                     'toolName': 'schedule',
+                     'toolSummary': 'cron (daily at 23:30)',
+                     'description': 'Cron: 30 23 * * *, Prompt: 每日巡检',
+                 }], ensure_ascii=False)
+             )},
+            {'step_index': 1428, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:45:51Z',
+             'content': '已完成 2026-11-27 例行增长运营巡检与内容上新。'},
+        ])
+
+        _write_jsonl(sub_path, [
+            {'step_index': 0, 'source': 'SYSTEM', 'type': 'USER_INPUT',
+             'created_at': '2026-11-27T07:31:00Z', 'content': 'Collect daily telemetry'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:36:07Z',
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'find /Users/jingang -name python3'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-27T07:36:12Z',
+             'content': (
+                 'Created At: 2026-11-26T23:36:12-08:00\n'
+                 f'Tool is running as a background task with task id: {sub_id}/task-29\n'
+                 'Task Description: find /Users/jingang -name python3'
+             )},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:40:53Z',
+             'tool_calls': [{'name': 'send_message', 'args': {'Message': 'Completed telemetry collection'}}]},
+            {'step_index': 6, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+             'created_at': '2026-11-27T07:41:07Z',
+             'content': f'Created At: 2026-11-26T23:41:07-08:00\nMessage sent to "{root_id}".'},
+            {'step_index': 7, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-27T07:41:09Z',
+             'content': 'Completed the read-only daily growth telemetry collection.'},
+        ])
+
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, 'eat · 运营推广', '', 1429, '2026-11-27 07:45:51+00:00', self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, '2026-11-23 01:20:00+00:00', 0),
+            (sub_id, 'Telemetry', '', 8, '2026-11-27 07:41:09+00:00', self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', 'self', root_id, 1, 1, 0, '0001-01-01 00:00:00+00:00', -1),
+        ])
+
+        now = agy_sessions._parse_timestamp('2026-11-27T07:52:00Z')
+        self.assertFalse(agy_sessions.has_active_background_task(root_path, now=now))
+        self.assertFalse(agy_sessions.has_active_background_task(sub_path, now=now, is_subagent=True))
+        self.assertFalse(agy_sessions.conversation_has_active_background_work(
+            root_id, transcript_path=root_path, gemini_home=self.gemini, now=now,
+        ))
+        with patch.object(agy_sessions.time, 'time', return_value=now):
+            sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        by_id = {s['native_session_id']: s for s in sessions}
+        self.assertFalse(by_id[root_id]['running'])
+        self.assertTrue(by_id[root_id]['idle'])
+        self.assertEqual(by_id[root_id]['active_subagents'], [])
+
+    def test_one_shot_timer_expiry_manage_task_list_and_cross_turn_pruning(self):
+        root_id = '66666666-6666-4666-8666-666666666666'
+        tpath = self._transcript_path(root_id)
+        t0_iso = '2026-11-27T07:00:00Z'
+        t0 = agy_sessions._parse_timestamp(t0_iso)
+
+        # 1. One-shot timer expires after duration + 30s grace even without SYSTEM_MESSAGE
+        _write_jsonl(tpath, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': t0_iso,
+             'content': '<USER_REQUEST>\nWait 3m\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': t0_iso,
+             'tool_calls': [{'name': 'schedule', 'args': {'DurationSeconds': 180, 'Prompt': 'check', 'TimerCondition': 'any'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': t0_iso,
+             'content': f'Tool is running as a background task with task id: {root_id}/task-1\nTask Description: Timer: 3m, Prompt: check'},
+        ])
+        self.assertTrue(agy_sessions.has_active_background_task(tpath, now=t0 + 120))
+        self.assertFalse(agy_sessions.has_active_background_task(tpath, now=t0 + 211))
+
+        # 2. Timer description alone (when PLANNER_RESPONSE scrolled off) also expires by Timer: 3m
+        _write_jsonl(tpath, [
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': t0_iso,
+             'content': f'Tool is running as a background task with task id: {root_id}/task-2\nTask Description: Timer: 3m, Prompt: check'},
+        ])
+        self.assertTrue(agy_sessions.has_active_background_task(tpath, now=t0 + 60))
+        self.assertFalse(agy_sessions.has_active_background_task(tpath, now=t0 + 211))
+
+        # 3. manage_task(Action='list') reconciles stale tasks while keeping live non-daemon tasks
+        _write_jsonl(tpath, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': t0_iso,
+             'content': '<USER_REQUEST>\nRun two jobs\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': t0_iso,
+             'tool_calls': [
+                 {'name': 'run_command', 'args': {'CommandLine': '"job1"'}},
+                 {'name': 'run_command', 'args': {'CommandLine': '"job2"'}},
+             ]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': t0_iso,
+             'content': f'Tool is running as a background task with task id: {root_id}/task-10'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': t0_iso,
+             'content': f'Tool is running as a background task with task id: {root_id}/task-11'},
+            {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T07:01:00Z',
+             'tool_calls': [{'name': 'manage_task', 'args': {'Action': '"list"'}}]},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'created_at': '2026-11-27T07:01:01Z',
+             'content': (
+                 'Created At: 2026-11-26T23:01:01-08:00\n'
+                 'You have 2 background task(s) currently running:\n'
+                 + json.dumps([
+                     {'taskId': f'{root_id}/task-11', 'toolName': 'run_command', 'toolSummary': 'job2'},
+                     {'taskId': f'{root_id}/task-99', 'toolName': 'schedule', 'toolSummary': 'cron (daily at 23:30)', 'description': 'Cron: 30 23 * * *'},
+                 ])
+             )},
+        ])
+        self.assertTrue(agy_sessions.has_active_background_task(tpath, now=t0 + 90))
+        # Now task-11 finishes -> task-10 was already pruned by manage_task(list), so False!
+        rows = [json.loads(line) for line in tpath.read_text(encoding='utf-8').splitlines()]
+        rows.append({
+            'step_index': 6, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'created_at': '2026-11-27T07:02:00Z',
+            'content': f'<SYSTEM_MESSAGE>\n[Message] sender={root_id}/task-11 content=Task id "{root_id}/task-11" exited 0\n</SYSTEM_MESSAGE>',
+        })
+        _write_jsonl(tpath, rows)
+        self.assertFalse(agy_sessions.has_active_background_task(tpath, now=t0 + 150))
+
+        # 4. manage_task(Action='list') returning 0 clears all active tasks
+        _write_jsonl(tpath, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': t0_iso,
+             'content': '<USER_REQUEST>\nRun job\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': t0_iso,
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': '"job"'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': t0_iso,
+             'content': f'Tool is running as a background task with task id: {root_id}/task-12'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T07:01:00Z',
+             'tool_calls': [{'name': 'manage_task', 'args': {'Action': 'list'}}]},
+            {'step_index': 4, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'created_at': '2026-11-27T07:01:01Z',
+             'content': 'No background tasks are currently running.'},
+        ])
+        self.assertFalse(agy_sessions.has_active_background_task(tpath, now=t0 + 90))
+
+        # 5. Cross-turn orphan: Turn 1's unfinished task is pruned once Turn 2 completes with a text reply
+        _write_jsonl(tpath, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': t0_iso,
+             'content': '<USER_REQUEST>\nTurn 1\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': t0_iso,
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': '"hung_cmd"'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': t0_iso,
+             'content': f'Tool is running as a background task with task id: {root_id}/task-20'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T07:01:00Z',
+             'content': 'Turn 1 done without waiting.'},
+            {'step_index': 4, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': '2026-11-27T07:05:00Z',
+             'content': '<USER_REQUEST>\nTurn 2\n</USER_REQUEST>'},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T07:05:10Z',
+             'content': 'Turn 2 answer.'},
+        ])
+        self.assertFalse(agy_sessions.has_active_background_task(tpath, now=t0 + 360))
+
+    def test_subagent_bg_task_after_or_without_send_message_keeps_root_running_and_active(self):
+        root_id = '77777777-7777-4777-8777-777777777777'
+        sub_after_id = '77777777-7777-4777-8777-777777777778'
+        sub_no_send_id = '77777777-7777-4777-8777-777777777779'
+        t0_iso = '2026-11-27T08:00:00Z'
+        now = agy_sessions._parse_timestamp('2026-11-27T08:02:00Z')
+
+        _write_jsonl(self._transcript_path(root_id), [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'created_at': t0_iso,
+             'content': '<USER_REQUEST>\nDelegate work\n</USER_REQUEST>'},
+        ])
+        # Subagent A: sent an interim send_message, THEN launched a background run_command and parked
+        sub_after_path = self._transcript_path(sub_after_id)
+        _write_jsonl(sub_after_path, [
+            {'step_index': 0, 'source': 'SYSTEM', 'type': 'USER_INPUT', 'created_at': t0_iso, 'content': 'Worker'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': t0_iso,
+             'tool_calls': [{'name': 'send_message', 'args': {'Message': 'Starting build'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'created_at': t0_iso,
+             'content': f'Message sent to "{root_id}".'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T08:00:30Z',
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': '"xcodebuild test"'}}]},
+            {'step_index': 4, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': '2026-11-27T08:00:35Z',
+             'content': f'Tool is running as a background task with task id: {sub_after_id}/task-4'},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T08:00:36Z',
+             'content': 'Waiting for xcodebuild test to finish.'},
+        ])
+        # Subagent B: launched a background run_command WITHOUT ever calling send_message
+        sub_no_send_path = self._transcript_path(sub_no_send_id)
+        _write_jsonl(sub_no_send_path, [
+            {'step_index': 0, 'source': 'SYSTEM', 'type': 'USER_INPUT', 'created_at': t0_iso, 'content': 'Worker 2'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T08:00:40Z',
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': '"pytest"'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': '2026-11-27T08:00:45Z',
+             'content': f'Tool is running as a background task with task id: {sub_no_send_id}/task-2'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'created_at': '2026-11-27T08:00:46Z',
+             'content': 'Waiting for pytest.'},
+        ])
+
+        for cid, name, path in (
+            (sub_after_id, 'builder', sub_after_path),
+            (sub_no_send_id, 'tester', sub_no_send_path),
+        ):
+            _create_summaries_db(self.gemini, 'antigravity', [
+                (root_id, 'Delegate work', '', 2, '2026-11-27 08:01:00+00:00', self.ws_json,
+                 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, '2026-11-27 08:00:00+00:00', 0),
+                (cid, name, '', 6, '2026-11-27 08:01:00+00:00', self.ws_json,
+                 'CASCADE_RUN_STATUS_IDLE', name, root_id, 1, 1, 0, '0001-01-01 00:00:00+00:00', -1),
+            ])
+            self.assertTrue(agy_sessions.has_active_background_task(path, now=now, is_subagent=True))
+            with patch.object(agy_sessions.time, 'time', return_value=now):
+                sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+            by_id = {s['native_session_id']: s for s in sessions}
+            self.assertTrue(by_id[root_id]['running'], f'Expected running=True for {name}')
+            self.assertEqual([s['name'] for s in by_id[root_id]['active_subagents']], [name])
+
 
 class AntigravityBackgroundIdleHttpTests(unittest.TestCase):
     def setUp(self):
@@ -614,6 +885,82 @@ class AntigravityBackgroundIdleHttpTests(unittest.TestCase):
             self.hook('Stop', root_id, executionNum=1, terminationReason='NO_TOOL_CALL',
                       fullyIdle=False, transcriptPath=str(tpath))
             self.assertTrue(started.wait(timeout=2.0))
+
+    def test_incremental_read_antigravity_transcript_preserves_multi_day_cron_final_answers(self):
+        root_id = 'ffff1111-bbbb-4ccc-8ddd-eeeeeeee0001'
+        tpath = self._transcript_path(root_id)
+        day1_rows = [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-25T07:00:00Z', 'content': '<USER_REQUEST>\n每日增长巡检\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-25T07:01:00Z',
+             'tool_calls': [{'name': 'schedule', 'args': {
+                 'CronExpression': '30 23 * * *', 'IsDaemon': True, 'Prompt': '每日巡检',
+             }}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-25T07:01:05Z',
+             'content': f'Tool is running as a background task with task id: {root_id}/task-860\nTask Description: Cron: 30 23 * * *, Prompt: 每日巡检'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-25T07:10:00Z', 'content': 'Day 1 巡检报告已完成。'},
+        ]
+        _write_jsonl(tpath, day1_rows)
+        sid = self.hook('PreInvocation', root_id, invocationNum=1, transcriptPath=str(tpath))['session_id']
+        self.hook('Stop', root_id, executionNum=1, terminationReason='NO_TOOL_CALL',
+                  fullyIdle=False, transcriptPath=str(tpath))
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+
+        # Incremental Read 1: Day 1 complete
+        status, body1 = self.browser('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(status, 200)
+        self.assertEqual([m['phase'] for m in body1['messages']], [None, 'commentary', 'final_answer'])
+        self.assertTrue(all('turn_end' not in m for m in body1['messages']))
+
+        # Day 2 cron wakes up and runs tool calls (session is running / open_turn=True)
+        day2_running_rows = day1_rows + [
+            {'step_index': 4, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:30:22Z',
+             'content': (
+                 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+                 '<SYSTEM_MESSAGE>\n'
+                 f'[Message] timestamp=2026-11-26T07:30:22Z sender={root_id}/task-860 '
+                 'priority=MESSAGE_PRIORITY_HIGH content=【每日巡检】\n'
+                 '</SYSTEM_MESSAGE>'
+             )},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:31:00Z',
+             'tool_calls': [{'name': 'run_command', 'args': {'toolSummary': '"Fetch metrics"'}}]},
+        ]
+        _write_jsonl(tpath, day2_running_rows)
+        self.hook('PreInvocation', root_id, invocationNum=2, transcriptPath=str(tpath))
+        self.assertEqual(self.board.sessions[sid]['status'], 'running')
+
+        # Incremental Read 2 while Day 2 is running: Day 1 MUST remain final_answer!
+        status, body2 = self.browser('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(status, 200)
+        self.assertEqual([m['phase'] for m in body2['messages']], [None, 'commentary', 'final_answer', 'commentary'])
+        self.assertEqual(body2['messages'][2]['text'], 'Day 1 巡检报告已完成。')
+        self.assertTrue(all('turn_end' not in m for m in body2['messages']))
+
+        # Day 2 finishes with its final report
+        day2_done_rows = day2_running_rows + [
+            {'step_index': 6, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:45:00Z', 'content': 'Day 2 巡检报告已完成。'},
+        ]
+        _write_jsonl(tpath, day2_done_rows)
+        self.hook('Stop', root_id, executionNum=2, terminationReason='NO_TOOL_CALL',
+                  fullyIdle=False, transcriptPath=str(tpath))
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+
+        # Incremental Read 3: BOTH Day 1 and Day 2 reports are final_answer!
+        status, body3 = self.browser('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [m['phase'] for m in body3['messages']],
+            [None, 'commentary', 'final_answer', 'commentary', 'final_answer'],
+        )
+        self.assertEqual(body3['messages'][2]['text'], 'Day 1 巡检报告已完成。')
+        self.assertEqual(body3['messages'][4]['text'], 'Day 2 巡检报告已完成。')
+        self.assertTrue(all('turn_end' not in m for m in body3['messages']))
 
 
 if __name__ == '__main__':
