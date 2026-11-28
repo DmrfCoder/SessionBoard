@@ -129,7 +129,7 @@ function makeMiniNode(tag, doc) {
 function matchesSimple(el, sel) {
   if (!el || el.nodeType !== 1) return false;
   if (sel.startsWith('#')) return el.id === sel.slice(1);
-  if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+  if (sel.startsWith('.')) return sel.slice(1).split('.').every((c) => el.classList.contains(c));
   if (sel.includes('.')) {
     const [tag, cls] = sel.split('.');
     return el.tagName.toLowerCase() === tag.toLowerCase() && el.classList.contains(cls);
@@ -442,18 +442,39 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   };
 
   const ui = mountComputerSwitcher({ manager, doc, win });
-  const trigger = doc.getElementById('computer-switcher-btn');
-  assert.ok(trigger, 'trigger pill must render in #computer-switcher-slot');
-  assert.ok(trigger.querySelector('.computer-other-pip'), 'other computer activity pip should appear');
+  const tabs = doc.querySelectorAll('.computer-tab');
+  assert.equal(tabs.length, 2, 'all computers must render inline horizontally for one-click switching');
+  assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+  assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
+  assert.ok(tabs[1].querySelector('.computer-tab-badge.is-running'), 'running badge should render directly on peer tab');
 
-  // Keyboard ⌘⇧M opens popover
+  // Direct one-click switching on horizontal tab without opening any dropdown
+  tabs[1].click();
+  assert.deepEqual(calls.switched, ['peer-2']);
+  assert.equal(activeId, 'peer-2');
+  assert.equal(doc.getElementById('computer-popover'), null, 'direct tab switch must not open dropdown popover');
+
+  // Switch back to 1st computer with one click
+  doc.querySelectorAll('.computer-tab')[0].click();
+  assert.equal(activeId, 'local');
+
+  const trigger = doc.getElementById('computer-switcher-btn');
+  assert.ok(trigger, 'manage menu button must render in #computer-switcher-slot');
+
+  // Keyboard ⌘⇧M opens management popover
   win.dispatchKey({ key: 'm', metaKey: true, shiftKey: true });
   assert.ok(doc.getElementById('computer-popover'), '⌘⇧M should open popover');
 
   // Keyboard ⌥2 switches directly to 2nd computer
   win.dispatchKey({ code: 'Digit2', altKey: true });
-  assert.deepEqual(calls.switched, ['peer-2']);
   assert.equal(activeId, 'peer-2');
+
+  // Quick "+" button opens bind modal directly
+  const quickAdd = doc.getElementById('computer-quick-add');
+  assert.ok(quickAdd, 'quick bind button should render in horizontal strip');
+  quickAdd.click();
+  assert.ok(doc.getElementById('computer-bind-backdrop'), 'quick add button opens bind modal directly');
+  ui.closeBindModal();
 
   // Offline banner renders when active remote peer goes offline
   items = items.map((x) => (x.id === 'peer-2' ? { ...x, state: 'offline', reason: 'offline' } : x));

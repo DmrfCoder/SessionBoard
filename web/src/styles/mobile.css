@@ -8,12 +8,12 @@
   .shell.mobile-detail .sidebar{display:none}
   .shell.mobile-detail .detail{display:flex}
 
-  /* Sidebar List View: compact 3-row header freeing ~160px for sessions */
-  .brand{display:flex;align-items:center;gap:8px;padding:10px 14px 6px;background:var(--bg-surface)}
+  /* Sidebar List View: compact header; multi-computer horizontal strip gets its own full-width row */
+  .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px;padding:10px 14px 6px;background:var(--bg-surface)}
   .brand-row{display:contents}
   .mark.brand-icon{order:1;width:28px;height:28px;border-radius:8px;flex:none}
   .brand-title-wrap{order:2;flex:1;min-width:0}
-  .brand:has(#computer-switcher-slot:not([hidden])) .brand-title-wrap{display:none}
+  .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap{display:none}
   .brand-row h1{font-size:16.5px;letter-spacing:-.025em}
   .new-task-button{order:4;height:32px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:620}
   .listlabel{flex-direction:row;align-items:center;gap:8px;padding:2px 14px 6px;background:var(--bg-surface);border-bottom:0}

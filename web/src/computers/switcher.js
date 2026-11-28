@@ -4,7 +4,7 @@
 
 const LAPTOP_SVG = '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.25" width="13" height="9" rx="1.75"/><path d="M1.25 14.5h15.5"/></svg>';
 const PLUS_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>';
-const CHEV_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>';
+const MORE_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>';
 const CHECK_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 5"/></svg>';
 const EDIT_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/></svg>';
 const REFRESH_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.4"/><path d="M13 2.75v2.75h-2.75"/></svg>';
@@ -214,46 +214,146 @@ export function mountComputerSwitcher({
   }
 
   function renderTrigger() {
-    const items = manager.list();
-    const active = manager.active() || items[0] || {id: 'local', kind: 'local', name: '本机电脑', state: 'connected'};
-    const tone = stateTone(active.state);
-    const otherActive = items.some(
-      (c) => c.id !== active.id && ((c.runningCount || 0) > 0 || (c.unreadCount || 0) > 0 || (c.pendingCount || 0) > 0),
-    );
-    const multiCount = items.length;
-    const kindLabel = active.kind === 'local' ? '本机' : '远程';
+    const rawItems = manager.list();
+    const items = rawItems.length
+      ? rawItems
+      : [manager.active() || {id: 'local', kind: 'local', name: '本机电脑', state: 'connected'}];
+    const active = manager.active() || items[0];
+    const activeId = active?.id || manager.activeId();
+    const isMulti = items.length > 1;
+    slot.classList?.toggle?.('has-multi', isMulti);
 
-    const btn = makeEl(
-      doc,
-      'button',
-      {
-        type: 'button',
-        id: 'computer-switcher-btn',
-        class: `computer-switcher-btn${popoverOpen ? ' is-open' : ''}${active.kind === 'remote' ? ' is-remote' : ''}`,
-        'aria-haspopup': 'menu',
-        'aria-expanded': String(popoverOpen),
-        title: `当前电脑：${active.name}（${stateLabel(active)}）· 点击切换或绑定多台电脑（⌘⇧M）`,
-        onclick: (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          togglePopover();
+    const tabsEl = makeEl(doc, 'div', {
+      class: 'computer-tabs',
+      role: 'tablist',
+      'aria-label': '切换电脑',
+      dataset: {count: String(items.length)},
+    });
+
+    let activeTabNode = null;
+    items.forEach((comp, idx) => {
+      const isCurrent = comp.id === activeId;
+      const tone = stateTone(comp.state);
+      const kindLabel = comp.kind === 'local' ? '本机' : '远程';
+      const shortcutTip = idx < 9 ? ` · ⌥${idx + 1} 快切` : '';
+
+      let badgeNode = null;
+      if ((comp.pendingCount || 0) > 0) {
+        badgeNode = makeEl(doc, 'span', {
+          class: 'computer-tab-badge is-pending',
+          text: String(comp.pendingCount),
+          title: `${comp.pendingCount} 个待处理`,
+        });
+      } else if ((comp.runningCount || 0) > 0) {
+        badgeNode = makeEl(doc, 'span', {
+          class: 'computer-tab-badge is-running',
+          text: String(comp.runningCount),
+          title: `${comp.runningCount} 个运行中`,
+        });
+      } else if ((comp.unreadCount || 0) > 0) {
+        badgeNode = makeEl(doc, 'span', {
+          class: 'computer-tab-badge is-unread',
+          text: String(comp.unreadCount),
+          title: `${comp.unreadCount} 个未读`,
+        });
+      }
+
+      const tabBtn = makeEl(
+        doc,
+        'button',
+        {
+          type: 'button',
+          class: `computer-tab${isCurrent ? ' is-active' : ''}${comp.kind === 'remote' ? ' is-remote' : ''}${tone === 'offline' || tone === 'revoked' ? ` is-${tone}` : ''}`,
+          role: 'tab',
+          'aria-selected': String(isCurrent),
+          dataset: {computerId: comp.id},
+          title: `${comp.name || '我的电脑'}（${kindLabel} · ${stateLabel(comp)}）${shortcutTip}`,
+          onclick: (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (isCurrent) {
+              if (!isMulti) {
+                togglePopover();
+              } else if (comp.kind === 'remote' && (comp.state === 'offline' || comp.state === 'waiting')) {
+                manager.reconnect?.(comp.id);
+                showToast(`正在重连「${comp.name}」…`);
+              }
+              return;
+            }
+            selectComputer(comp.id);
+          },
         },
+        makeEl(doc, 'span', {class: `computer-dot is-${tone}`, 'aria-hidden': 'true'}),
+        !isMulti ? makeEl(doc, 'span', {class: 'computer-switcher-icon', html: LAPTOP_SVG}) : null,
+        makeEl(doc, 'span', {class: 'computer-tab-name', text: comp.name || '我的电脑'}),
+        badgeNode,
+      );
+      if (isCurrent) activeTabNode = tabBtn;
+      tabsEl.append(tabBtn);
+    });
+
+    const addBtn = isMulti
+      ? makeEl(doc, 'button', {
+          type: 'button',
+          id: 'computer-quick-add',
+          class: 'computer-strip-act',
+          title: '绑定另一台电脑',
+          'aria-label': '绑定另一台电脑',
+          html: PLUS_SVG,
+          onclick: (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openBindModal();
+          },
+        })
+      : makeEl(
+          doc,
+          'button',
+          {
+            type: 'button',
+            id: 'computer-quick-add',
+            class: 'computer-add-pill',
+            title: '绑定另一台电脑，一键横向切换',
+            onclick: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              openBindModal();
+            },
+          },
+          makeEl(doc, 'span', {class: 'computer-add-pill-icon', html: PLUS_SVG}),
+          makeEl(doc, 'span', {text: '绑定电脑'}),
+        );
+
+    const manageBtn = makeEl(doc, 'button', {
+      type: 'button',
+      id: 'computer-switcher-btn',
+      class: `computer-strip-act computer-manage-btn${popoverOpen ? ' is-open' : ''}`,
+      'aria-haspopup': 'menu',
+      'aria-expanded': String(popoverOpen),
+      'aria-label': '管理已绑定电脑',
+      title: '管理电脑（改备注 / 解绑 / 本机远程入口 · ⌘⇧M）',
+      html: MORE_SVG,
+      onclick: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        togglePopover();
       },
-      makeEl(doc, 'span', {class: `computer-dot is-${tone}`, 'aria-hidden': 'true'}),
-      makeEl(doc, 'span', {class: 'computer-switcher-icon', html: LAPTOP_SVG}),
-      makeEl(doc, 'span', {class: 'computer-switcher-name', text: active.name || '我的电脑'}),
-      multiCount > 1 || active.kind === 'remote'
-        ? makeEl(doc, 'span', {class: `computer-kind-pill is-${active.kind}`, text: kindLabel})
-        : null,
-      otherActive
-        ? makeEl(doc, 'span', {class: 'computer-other-pip', title: '其他绑定的电脑有正在运行或未读任务'})
-        : null,
-      makeEl(doc, 'span', {class: 'computer-switcher-chev', html: CHEV_SVG}),
+    });
+
+    const strip = makeEl(
+      doc,
+      'div',
+      {class: `computer-strip${isMulti ? ' is-multi' : ' is-single'}`},
+      tabsEl,
+      makeEl(doc, 'div', {class: 'computer-strip-actions'}, addBtn, manageBtn),
     );
 
-    triggerBtn = btn;
-    slot.replaceChildren(btn);
+    triggerBtn = manageBtn;
+    slot.replaceChildren(strip);
     slot.hidden = false;
+    if (isMulti && activeTabNode?.scrollIntoView) {
+      try { activeTabNode.scrollIntoView({block: 'nearest', inline: 'nearest'}); } catch {}
+    }
   }
 
   function renderPopover() {
@@ -541,9 +641,10 @@ export function mountComputerSwitcher({
     );
     doc.body?.append(popoverBackdrop);
 
-    // Anchor nicely below trigger button on desktop viewports.
-    if (triggerBtn?.getBoundingClientRect && win.innerWidth > 760) {
-      const rect = triggerBtn.getBoundingClientRect();
+    // Anchor nicely below the computer switcher strip on desktop viewports.
+    const anchorEl = slot || triggerBtn;
+    if (anchorEl?.getBoundingClientRect && win.innerWidth > 760) {
+      const rect = anchorEl.getBoundingClientRect();
       if (rect && rect.height > 0) {
         popoverEl.style.top = `${Math.round(rect.bottom + 8)}px`;
         popoverEl.style.left = `${Math.max(12, Math.round(rect.left))}px`;

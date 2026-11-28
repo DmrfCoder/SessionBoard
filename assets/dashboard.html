@@ -671,12 +671,12 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .shell.mobile-detail .sidebar{display:none}
   .shell.mobile-detail .detail{display:flex}
 
-  /* Sidebar List View: compact 3-row header freeing ~160px for sessions */
-  .brand{display:flex;align-items:center;gap:8px;padding:10px 14px 6px;background:var(--bg-surface)}
+  /* Sidebar List View: compact header; multi-computer horizontal strip gets its own full-width row */
+  .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px;padding:10px 14px 6px;background:var(--bg-surface)}
   .brand-row{display:contents}
   .mark.brand-icon{order:1;width:28px;height:28px;border-radius:8px;flex:none}
   .brand-title-wrap{order:2;flex:1;min-width:0}
-  .brand:has(#computer-switcher-slot:not([hidden])) .brand-title-wrap{display:none}
+  .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap{display:none}
   .brand-row h1{font-size:16.5px;letter-spacing:-.025em}
   .new-task-button{order:4;height:32px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:620}
   .listlabel{flex-direction:row;align-items:center;gap:8px;padding:2px 14px 6px;background:var(--bg-surface);border-bottom:0}
@@ -1596,20 +1596,35 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .shell.is-computer-switching::before{content:"";position:fixed;top:0;left:0;width:40%;height:2px;z-index:2000;background:linear-gradient(90deg,transparent,var(--status-run),#60A5FA,transparent);animation:computer-progress .9s cubic-bezier(.4,0,.2,1) infinite;pointer-events:none}
 .shell.is-computer-switching .task-list,.shell.is-computer-switching .conversation{opacity:.72;transition:opacity .15s ease}
 
-/* Trigger Pill inside Sidebar Brand Header */
+/* Inline Horizontal One-Click Computer Switcher Strip inside Sidebar Brand Header */
 .computer-switcher-slot{margin-top:9px}
-.computer-switcher-btn{width:100%;display:flex;align-items:center;gap:7px;height:34px;padding:0 9px 0 10px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--bg-surface);color:var(--text-primary);font-size:12.5px;font-weight:600;cursor:pointer;text-align:left;box-shadow:0 1px 2px rgba(15,23,42,.03);transition:border-color .14s ease,background .14s ease,box-shadow .14s ease}
-.computer-switcher-btn:hover{border-color:var(--border-strong);background:var(--bg-surface);box-shadow:0 2px 6px rgba(15,23,42,.05)}
-.computer-switcher-btn.is-open{border-color:var(--accent-ink);box-shadow:0 0 0 3px rgba(24,24,27,.07)}
-.computer-switcher-btn.is-remote{background:linear-gradient(180deg,#FFFFFF 0%,#F8FAFF 100%);border-color:#DBEAFE}
-.computer-switcher-btn.is-remote:hover{border-color:#93C5FD}
-.computer-switcher-btn:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
-.computer-switcher-icon{display:inline-flex;width:15px;height:15px;color:var(--text-secondary);flex:none}
+.computer-strip{display:flex;align-items:center;gap:4px;padding:3px;border:1px solid var(--border-subtle);border-radius:11px;background:var(--bg-muted);min-width:0}
+.computer-tabs{flex:1;min-width:0;display:flex;align-items:center;gap:3px;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.computer-tabs::-webkit-scrollbar{display:none}
+.computer-tab{flex:0 0 auto;max-width:142px;min-width:0;height:29px;padding:0 9px;border:0;border-radius:8px;background:transparent;color:var(--text-secondary);font-size:12.5px;font-weight:560;display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;transition:background .14s ease,color .14s ease,box-shadow .14s ease,transform .1s ease}
+.computer-tabs[data-count="1"] .computer-tab{flex:1 1 auto;max-width:none;justify-content:flex-start}
+.computer-tabs[data-count="2"] .computer-tab,.computer-tabs[data-count="3"] .computer-tab{flex:1 1 0;max-width:none;justify-content:center}
+.computer-tab:hover:not(.is-active){background:rgba(255,255,255,.58);color:var(--text-primary)}
+.computer-tab:active{transform:scale(.98)}
+.computer-tab.is-active{background:var(--bg-surface);color:var(--text-primary);font-weight:660;box-shadow:0 1px 3px rgba(15,23,42,.08),0 0 0 .5px rgba(15,23,42,.06)}
+.computer-tab.is-offline:not(.is-active),.computer-tab.is-revoked:not(.is-active){opacity:.72}
+.computer-tab:focus-visible,.computer-strip-act:focus-visible,.computer-add-pill:focus-visible{outline:2px solid var(--status-run);outline-offset:1px}
+.computer-switcher-icon{display:inline-flex;width:14px;height:14px;color:var(--text-secondary);flex:none}
 .computer-switcher-icon svg{width:100%;height:100%;display:block}
-.computer-switcher-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-.01em}
-.computer-switcher-chev{display:inline-flex;width:14px;height:14px;color:var(--text-tertiary);flex:none;transition:transform .16s ease}
-.computer-switcher-chev svg{width:100%;height:100%;display:block}
-.computer-switcher-btn.is-open .computer-switcher-chev{transform:rotate(180deg);color:var(--text-primary)}
+.computer-tab-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-.01em}
+.computer-tab-badge{flex:none;min-width:16px;height:16px;padding:0 4.5px;border-radius:999px;font-size:10px;font-weight:700;line-height:1;display:inline-flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
+.computer-tab-badge.is-running{background:#DBEAFE;color:#1D4ED8}
+.computer-tab-badge.is-pending{background:#FEF3C7;color:#B45309}
+.computer-tab-badge.is-unread{background:#DCFCE7;color:#15803D}
+.computer-strip-actions{display:flex;align-items:center;gap:2px;flex:none;padding-left:2px;border-left:1px solid rgba(15,23,42,.07)}
+.computer-strip.is-single .computer-strip-actions{border-left:0;padding-left:0}
+.computer-strip-act{width:27px;height:27px;padding:0;border:0;border-radius:7.5px;background:transparent;color:var(--text-tertiary);display:inline-grid;place-items:center;cursor:pointer;flex:none;transition:background .12s ease,color .12s ease}
+.computer-strip-act:hover,.computer-strip-act.is-open{background:var(--bg-surface);color:var(--text-primary);box-shadow:0 1px 2px rgba(15,23,42,.06)}
+.computer-strip-act svg{width:14px;height:14px;display:block}
+.computer-add-pill{display:inline-flex;align-items:center;gap:3.5px;height:26px;padding:0 8px;border:1px solid var(--border-default);border-radius:7px;background:var(--bg-surface);color:var(--text-secondary);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.computer-add-pill:hover{background:var(--bg-surface);border-color:var(--border-strong);color:var(--text-primary)}
+.computer-add-pill-icon{display:inline-flex;width:12px;height:12px}
+.computer-add-pill-icon svg{width:100%;height:100%;display:block}
 
 .computer-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#9CA3AF}
 .computer-dot.is-online{background:#16A34A;box-shadow:0 0 0 2.5px rgba(22,163,74,.14)}
@@ -1619,7 +1634,6 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 
 .computer-kind-pill{flex:none;display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;font-size:10px;font-weight:650;letter-spacing:.01em;background:var(--bg-muted);color:var(--text-secondary)}
 .computer-kind-pill.is-remote{background:var(--blue-50);color:#1D4ED8;border:1px solid #DBEAFE}
-.computer-other-pip{width:7px;height:7px;border-radius:50%;background:var(--status-run);box-shadow:0 0 0 2px #DBEAFE;flex:none}
 
 /* Floating Popover */
 .computer-popover-backdrop{position:fixed;inset:0;z-index:1100;background:transparent}
@@ -1723,10 +1737,13 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 
 @media(max-width:760px){
   .computer-switcher-slot{order:2;flex:1;min-width:0;margin-top:0}
-  .computer-switcher-btn{height:32px;border-radius:999px;padding:0 10px;gap:6px;font-size:13px;background:#F4F4F5;border-color:transparent;box-shadow:none}
-  .computer-switcher-btn.is-remote{background:#F4F4F5;border-color:transparent}
-  .computer-switcher-btn:active{background:#E4E4E7}
-  .computer-switcher-btn .computer-kind-pill{display:none}
+  .computer-switcher-slot.has-multi{order:5;flex:1 0 100%;margin-top:6px}
+  .computer-strip{padding:2.5px;border-radius:11px;background:#F4F4F5;border-color:transparent}
+  .computer-strip.is-single{border-radius:999px;padding:2px 4px 2px 3px}
+  .computer-strip.is-single .computer-tab{height:28px;border-radius:999px;padding:0 8px;background:transparent;box-shadow:none}
+  .computer-strip.is-single .computer-add-pill{display:none}
+  .computer-tab{height:31px;padding:0 10px;border-radius:9px;font-size:13px}
+  .computer-strip-act{width:30px;height:30px;border-radius:8px}
   .computer-status-banner{padding:8px 14px;gap:8px;font-size:12px}
   .computer-popover-backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(2px)}
   .computer-popover{top:auto!important;left:0!important;right:0;bottom:0;width:100%;max-height:78dvh;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
@@ -4248,7 +4265,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   // web/src/computers/switcher.js
   var LAPTOP_SVG = '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.25" width="13" height="9" rx="1.75"/><path d="M1.25 14.5h15.5"/></svg>';
   var PLUS_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>';
-  var CHEV_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>';
+  var MORE_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>';
   var CHECK_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 5"/></svg>';
   var EDIT_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/></svg>';
   var REFRESH_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.4"/><path d="M13 2.75v2.75h-2.75"/></svg>';
@@ -4444,40 +4461,137 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       if (popoverOpen) renderPopover();
     }
     function renderTrigger() {
-      const items = manager.list();
-      const active = manager.active() || items[0] || { id: "local", kind: "local", name: "本机电脑", state: "connected" };
-      const tone = stateTone(active.state);
-      const otherActive = items.some(
-        (c) => c.id !== active.id && ((c.runningCount || 0) > 0 || (c.unreadCount || 0) > 0 || (c.pendingCount || 0) > 0)
-      );
-      const multiCount = items.length;
-      const kindLabel = active.kind === "local" ? "本机" : "远程";
-      const btn = makeEl3(
+      const rawItems = manager.list();
+      const items = rawItems.length ? rawItems : [manager.active() || { id: "local", kind: "local", name: "本机电脑", state: "connected" }];
+      const active = manager.active() || items[0];
+      const activeId = active?.id || manager.activeId();
+      const isMulti = items.length > 1;
+      slot.classList?.toggle?.("has-multi", isMulti);
+      const tabsEl = makeEl3(doc2, "div", {
+        class: "computer-tabs",
+        role: "tablist",
+        "aria-label": "切换电脑",
+        dataset: { count: String(items.length) }
+      });
+      let activeTabNode = null;
+      items.forEach((comp, idx) => {
+        const isCurrent = comp.id === activeId;
+        const tone = stateTone(comp.state);
+        const kindLabel = comp.kind === "local" ? "本机" : "远程";
+        const shortcutTip = idx < 9 ? ` · ⌥${idx + 1} 快切` : "";
+        let badgeNode = null;
+        if ((comp.pendingCount || 0) > 0) {
+          badgeNode = makeEl3(doc2, "span", {
+            class: "computer-tab-badge is-pending",
+            text: String(comp.pendingCount),
+            title: `${comp.pendingCount} 个待处理`
+          });
+        } else if ((comp.runningCount || 0) > 0) {
+          badgeNode = makeEl3(doc2, "span", {
+            class: "computer-tab-badge is-running",
+            text: String(comp.runningCount),
+            title: `${comp.runningCount} 个运行中`
+          });
+        } else if ((comp.unreadCount || 0) > 0) {
+          badgeNode = makeEl3(doc2, "span", {
+            class: "computer-tab-badge is-unread",
+            text: String(comp.unreadCount),
+            title: `${comp.unreadCount} 个未读`
+          });
+        }
+        const tabBtn = makeEl3(
+          doc2,
+          "button",
+          {
+            type: "button",
+            class: `computer-tab${isCurrent ? " is-active" : ""}${comp.kind === "remote" ? " is-remote" : ""}${tone === "offline" || tone === "revoked" ? ` is-${tone}` : ""}`,
+            role: "tab",
+            "aria-selected": String(isCurrent),
+            dataset: { computerId: comp.id },
+            title: `${comp.name || "我的电脑"}（${kindLabel} · ${stateLabel(comp)}）${shortcutTip}`,
+            onclick: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (isCurrent) {
+                if (!isMulti) {
+                  togglePopover();
+                } else if (comp.kind === "remote" && (comp.state === "offline" || comp.state === "waiting")) {
+                  manager.reconnect?.(comp.id);
+                  showToast(`正在重连「${comp.name}」…`);
+                }
+                return;
+              }
+              selectComputer(comp.id);
+            }
+          },
+          makeEl3(doc2, "span", { class: `computer-dot is-${tone}`, "aria-hidden": "true" }),
+          !isMulti ? makeEl3(doc2, "span", { class: "computer-switcher-icon", html: LAPTOP_SVG }) : null,
+          makeEl3(doc2, "span", { class: "computer-tab-name", text: comp.name || "我的电脑" }),
+          badgeNode
+        );
+        if (isCurrent) activeTabNode = tabBtn;
+        tabsEl.append(tabBtn);
+      });
+      const addBtn = isMulti ? makeEl3(doc2, "button", {
+        type: "button",
+        id: "computer-quick-add",
+        class: "computer-strip-act",
+        title: "绑定另一台电脑",
+        "aria-label": "绑定另一台电脑",
+        html: PLUS_SVG,
+        onclick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openBindModal();
+        }
+      }) : makeEl3(
         doc2,
         "button",
         {
           type: "button",
-          id: "computer-switcher-btn",
-          class: `computer-switcher-btn${popoverOpen ? " is-open" : ""}${active.kind === "remote" ? " is-remote" : ""}`,
-          "aria-haspopup": "menu",
-          "aria-expanded": String(popoverOpen),
-          title: `当前电脑：${active.name}（${stateLabel(active)}）· 点击切换或绑定多台电脑（⌘⇧M）`,
+          id: "computer-quick-add",
+          class: "computer-add-pill",
+          title: "绑定另一台电脑，一键横向切换",
           onclick: (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
-            togglePopover();
+            openBindModal();
           }
         },
-        makeEl3(doc2, "span", { class: `computer-dot is-${tone}`, "aria-hidden": "true" }),
-        makeEl3(doc2, "span", { class: "computer-switcher-icon", html: LAPTOP_SVG }),
-        makeEl3(doc2, "span", { class: "computer-switcher-name", text: active.name || "我的电脑" }),
-        multiCount > 1 || active.kind === "remote" ? makeEl3(doc2, "span", { class: `computer-kind-pill is-${active.kind}`, text: kindLabel }) : null,
-        otherActive ? makeEl3(doc2, "span", { class: "computer-other-pip", title: "其他绑定的电脑有正在运行或未读任务" }) : null,
-        makeEl3(doc2, "span", { class: "computer-switcher-chev", html: CHEV_SVG })
+        makeEl3(doc2, "span", { class: "computer-add-pill-icon", html: PLUS_SVG }),
+        makeEl3(doc2, "span", { text: "绑定电脑" })
       );
-      triggerBtn = btn;
-      slot.replaceChildren(btn);
+      const manageBtn = makeEl3(doc2, "button", {
+        type: "button",
+        id: "computer-switcher-btn",
+        class: `computer-strip-act computer-manage-btn${popoverOpen ? " is-open" : ""}`,
+        "aria-haspopup": "menu",
+        "aria-expanded": String(popoverOpen),
+        "aria-label": "管理已绑定电脑",
+        title: "管理电脑（改备注 / 解绑 / 本机远程入口 · ⌘⇧M）",
+        html: MORE_SVG,
+        onclick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          togglePopover();
+        }
+      });
+      const strip = makeEl3(
+        doc2,
+        "div",
+        { class: `computer-strip${isMulti ? " is-multi" : " is-single"}` },
+        tabsEl,
+        makeEl3(doc2, "div", { class: "computer-strip-actions" }, addBtn, manageBtn)
+      );
+      triggerBtn = manageBtn;
+      slot.replaceChildren(strip);
       slot.hidden = false;
+      if (isMulti && activeTabNode?.scrollIntoView) {
+        try {
+          activeTabNode.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } catch {
+        }
+      }
     }
     function renderPopover() {
       if (!popoverOpen) return;
@@ -4756,8 +4870,9 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         popoverEl
       );
       doc2.body?.append(popoverBackdrop);
-      if (triggerBtn?.getBoundingClientRect && win.innerWidth > 760) {
-        const rect = triggerBtn.getBoundingClientRect();
+      const anchorEl = slot || triggerBtn;
+      if (anchorEl?.getBoundingClientRect && win.innerWidth > 760) {
+        const rect = anchorEl.getBoundingClientRect();
         if (rect && rect.height > 0) {
           popoverEl.style.top = `${Math.round(rect.bottom + 8)}px`;
           popoverEl.style.left = `${Math.max(12, Math.round(rect.left))}px`;
