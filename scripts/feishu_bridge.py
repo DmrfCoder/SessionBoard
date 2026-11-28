@@ -21,15 +21,16 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
+from tatai import paths as _board_paths
 from tatai import storage as _board_storage
 
 
-DATA_DIR = Path(os.environ.get("BOARD_DATA_DIR") or Path.home() / ".codex/session-board-ui")
+DATA_DIR = _board_paths.DATA_DIR
 CONFIG_PATH = DATA_DIR / "feishu-config.json"
 STATE_PATH = DATA_DIR / "feishu-state.json"
 _INITIAL_STATE_PATH = STATE_PATH
 REMOTE_URL_PATH = DATA_DIR / "remote-personal-url"
-BOARD = "http://127.0.0.1:" + os.environ.get("BOARD_PORT", "50544")
+BOARD = f"http://{_board_paths.HOST}:{_board_paths.PORT}"
 CLI_ENV = {**os.environ, "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
            "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1"}
 

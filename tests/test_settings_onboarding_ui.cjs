@@ -114,7 +114,23 @@ class MockElement {
     if (this.disabled) return;
     this.dispatchEvent({type: 'click', target: this});
   }
-  focus() { this.focused = true; }
+  focus() {
+    this.focused = true;
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur() {
+    this.focused = false;
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = null;
+    }
+  }
+  contains(node) {
+    if (!node) return false;
+    for (const el of this.walk()) {
+      if (el === node) return true;
+    }
+    return false;
+  }
   append(...nodes) {
     for (const n of nodes) {
       if (n === null || n === undefined) continue;
@@ -177,6 +193,7 @@ function createMockDocument() {
   const doc = {
     body: null,
     documentElement: null,
+    activeElement: null,
     createElement: (tag) => new MockElement(doc, tag),
     createElementNS: (ns, tag) => new MockElement(doc, tag, ns),
     createTextNode: (t) => new MockText(t),
@@ -1169,5 +1186,136 @@ test('Teams settings tab supports interactive editing/saving and never flickers 
   assert.equal(savedPayloads.length, 1);
   assert.equal(savedPayloads[0].presets[0].roles.length, 2);
   assert.match(doc.body.textContent, /编队配置已保存/);
+  settings.close();
+});
+
+test('Remote settings tab never resets unsaved enable toggle/slug/PIN on SSE refresh, in-flight race, or live status poll', async () => {
+  const {createSettings} = await importWebModule('settings/index.js');
+  const {doc} = createMockDocument();
+
+  let serverSettings = {
+    enabled: false,
+    relay_url: 'https://jofun.net/tower',
+    custom_slug: '',
+    access_pin: '',
+    agent_name: 'JinGangs-Mac-Mini.local',
+    allow_folder_browse: true,
+    allow_global_settings: false,
+    confirmation_timeout: 120,
+  };
+  let serverStatus = {enabled: false, state: 'disabled', message: ''};
+  let serverDevices = [];
+  let holdNextSettingsFetch = false;
+  let releaseHeldSettingsFetch = null;
+  const pollCallbacks = [];
+
+  const net = makeFakeNet({
+    'GET /api/remote/status': () => ({...serverStatus}),
+    'GET /api/remote/settings': async () => {
+      if (holdNextSettingsFetch) {
+        holdNextSettingsFetch = false;
+        await new Promise((resolve) => { releaseHeldSettingsFetch = resolve; });
+      }
+      return {...serverSettings};
+    },
+    'PUT /api/remote/settings': ({body}) => {
+      serverSettings = {...serverSettings, ...body};
+      serverStatus = {
+        enabled: body.enabled,
+        state: body.enabled ? 'connecting' : 'disabled',
+        slug_status: 'ok',
+        access_url: body.custom_slug ? `https://jofun.net/tower/${body.custom_slug}` : '',
+      };
+      return {ok: true, settings: {...serverSettings}, status: {...serverStatus}};
+    },
+    'GET /api/remote/devices': () => ({devices: serverDevices}),
+    'GET /api/remote/pairing/requests': () => ({requests: []}),
+    'GET /api/shares': () => ({shares: []}),
+  });
+
+  const settings = createSettings({
+    net,
+    isRelay: false,
+    document: doc,
+    setIntervalFn: (fn) => {
+      pollCallbacks.push(fn);
+      return pollCallbacks.length;
+    },
+    clearIntervalFn: () => {},
+  });
+
+  await settings.open('remote');
+  const enableBox0 = doc.querySelector('[data-field="remote-enabled"]');
+  assert.equal(enableBox0.checked, false);
+  assert.equal(doc.querySelector('[data-field="custom-slug"]').value, '');
+
+  // 1. In-flight refresh race: SSE refresh begins while form is clean; user toggles enable BEFORE fetch returns
+  holdNextSettingsFetch = true;
+  const inFlightRefresh = settings.refreshActive();
+  const enableBox1 = doc.querySelector('[data-field="remote-enabled"]');
+  enableBox1.checked = true;
+  enableBox1.dispatchEvent({type: 'change', target: enableBox1});
+  assert.equal(doc.querySelector('[data-field="remote-enabled"]').checked, true);
+  const generatedSlug = doc.querySelector('[data-field="custom-slug"]').value;
+  assert.ok(generatedSlug.length >= 2, 'checking enable should keep generated default slug');
+  assert.equal(typeof releaseHeldSettingsFetch, 'function');
+  releaseHeldSettingsFetch();
+  await inFlightRefresh;
+  assert.equal(doc.querySelector('[data-field="remote-enabled"]').checked, true, 'in-flight SSE refresh must not uncheck remote-enabled');
+  assert.equal(doc.querySelector('[data-field="custom-slug"]').value, generatedSlug, 'in-flight SSE refresh must not wipe custom-slug');
+
+  // 2. User clears generated slug (even while unfocused) -> SSE refresh must still preserve checked state and empty slug
+  const slugInput = doc.querySelector('[data-field="custom-slug"]');
+  slugInput.value = '';
+  slugInput.dispatchEvent({type: 'input', target: slugInput});
+  assert.match(doc.body.textContent, /完整地址：https:\/\/jofun\.net\/tower\/<你的后缀>/);
+  await settings.open('remote');
+  assert.equal(doc.querySelector('[data-field="remote-enabled"]').checked, true, 'SSE refresh must keep remote-enabled checked even before slug is filled');
+  assert.equal(doc.querySelector('[data-field="custom-slug"]').value, '', 'SSE refresh must preserve user-cleared slug');
+
+  // 2b. User focuses slug input, types custom slug and PIN, then another SSE refresh arrives
+  slugInput.focus();
+  slugInput.value = 'my-mini';
+  slugInput.dispatchEvent({type: 'input', target: slugInput});
+  assert.match(doc.body.textContent, /完整地址：https:\/\/jofun\.net\/tower\/my-mini/);
+  const pinInput = doc.querySelector('[data-field="access-pin"]');
+  pinInput.value = '168888';
+  pinInput.dispatchEvent({type: 'input', target: pinInput});
+
+  // Explicit controller refresh (same path as SSE refreshActive after throttle window)
+  await settings.open('remote');
+  assert.equal(doc.querySelector('[data-field="remote-enabled"]').checked, true, 'SSE refresh must keep remote-enabled checked');
+  assert.equal(doc.querySelector('[data-field="custom-slug"]'), slugInput, 'SSE refresh must not rebuild DOM or steal focus while typing');
+  assert.equal(doc.querySelector('[data-field="custom-slug"]').value, 'my-mini');
+  assert.equal(doc.querySelector('[data-field="access-pin"]').value, '168888');
+
+  // 3. Even when live status changes while input is focused, 4s poll must not destroy the focused input mid-typing
+  serverStatus = {enabled: false, state: 'offline', message: '状态变化'};
+  assert.ok(pollCallbacks.length > 0);
+  await pollCallbacks[pollCallbacks.length - 1]();
+  assert.equal(doc.querySelector('[data-field="custom-slug"]'), slugInput, '4s status poll must not blur active input');
+  assert.equal(doc.querySelector('[data-field="remote-enabled"]').checked, true);
+
+  // Blur input -> next poll flushes the deferred live status update while preserving unsaved form edits
+  slugInput.blur();
+  await pollCallbacks[pollCallbacks.length - 1]();
+  assert.match(doc.body.textContent, /连接断开/);
+  assert.equal(doc.querySelector('[data-field="remote-enabled"]').checked, true);
+  assert.equal(doc.querySelector('[data-field="custom-slug"]').value, 'my-mini');
+  assert.equal(doc.querySelector('[data-field="access-pin"]').value, '168888');
+
+  // 4. Saving persists user edits, and subsequent server status/device updates render normally
+  doc.querySelector('[data-action="save-remote-settings"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(serverSettings.enabled, true);
+  assert.equal(serverSettings.custom_slug, 'my-mini');
+  assert.equal(serverSettings.access_pin, '168888');
+
+  serverStatus = {enabled: true, state: 'online', slug_status: 'ok', access_url: 'https://jofun.net/tower/my-mini'};
+  serverDevices = [{device_id: 'dev-9', name: 'iPhone 17', paired_at: 1700000000, last_seen: 1700000100, online: true}];
+  await settings.open('remote');
+  assert.match(doc.body.textContent, /已连接中继/);
+  assert.match(doc.body.textContent, /iPhone 17/);
+
   settings.close();
 });

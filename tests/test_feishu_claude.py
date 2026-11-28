@@ -53,6 +53,12 @@ class FeishuClaudeTests(unittest.TestCase):
     def test_codex_wording_is_unchanged(self):
         self.assertTrue(fb.reminder({'session_id': SID, 'title': 'x'}).startswith('Codex 会话已完成'))
 
+    def test_feishu_bridge_uses_identity_paths_data_dir(self):
+        from tatai import paths
+        self.assertEqual(fb.DATA_DIR, paths.DATA_DIR)
+        self.assertEqual(fb.CONFIG_PATH, paths.DATA_DIR / 'feishu-config.json')
+        self.assertEqual(fb.BOARD, f'http://{paths.HOST}:{paths.PORT}')
+
 
 class FeishuCardTests(unittest.TestCase):
     def setUp(self):

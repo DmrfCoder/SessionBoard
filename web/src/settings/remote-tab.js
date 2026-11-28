@@ -105,9 +105,65 @@ export function createRemoteTab({
   let showPin = false;
   let showCustomRelay = false;
   let loading = false;
+  let refreshing = false;
   let busy = false;
   let feedback = null;
   let pollTimer = null;
+  let formEditSeq = 0;
+  let pendingSilentRender = false;
+
+  function buildFormFromSettings(cfg) {
+    const relayUrl = cfg?.relay_url || DEFAULT_OFFICIAL_RELAY_URL;
+    return {
+      enabled: Boolean(cfg?.enabled),
+      relay_url: relayUrl,
+      custom_slug: cfg?.custom_slug || '',
+      access_pin: cfg?.access_pin || '',
+      agent_name: cfg?.agent_name || '',
+      allow_folder_browse: cfg?.allow_folder_browse !== false,
+      allow_global_settings: Boolean(cfg?.allow_global_settings),
+      confirmation_timeout: Number(cfg?.confirmation_timeout) || 120,
+    };
+  }
+
+  function isFormDirty() {
+    if (!form || !settings) return false;
+    const saved = buildFormFromSettings(settings);
+    return (
+      form.enabled !== saved.enabled
+      || form.relay_url !== saved.relay_url
+      || form.custom_slug !== saved.custom_slug
+      || form.access_pin !== saved.access_pin
+      || form.agent_name !== saved.agent_name
+      || form.allow_folder_browse !== saved.allow_folder_browse
+      || form.allow_global_settings !== saved.allow_global_settings
+      || form.confirmation_timeout !== saved.confirmation_timeout
+    );
+  }
+
+  function hasActiveFocus() {
+    if (!root || !doc?.activeElement) return false;
+    const active = doc.activeElement;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return false;
+    return typeof root.contains === 'function' ? root.contains(active) : false;
+  }
+
+  function statusKey(s) {
+    return `${s?.enabled ?? ''}:${s?.state ?? ''}:${s?.slug_status ?? ''}:${s?.slug_error ?? ''}:${s?.access_url ?? ''}:${s?.message ?? ''}:${s?.sessions ?? ''}:${s?.devices ?? ''}`;
+  }
+
+  function renderOrDefer(silent) {
+    if (!silent) {
+      render();
+      return;
+    }
+    if (hasActiveFocus() || renamingDeviceId !== null) {
+      pendingSilentRender = true;
+      return;
+    }
+    render();
+  }
 
   function stopTimers() {
     if (pollTimer !== null) {
@@ -120,22 +176,24 @@ export function createRemoteTab({
     stopTimers();
     pollTimer = setIntervalFn(() => {
       if (isRelay) {
-        refreshPairingRequests().catch(() => {});
-      } else {
-        refreshLiveStatus().catch(() => {});
+        return refreshPairingRequests().catch(() => {});
       }
+      return refreshLiveStatus().catch(() => {});
     }, 4000);
   }
 
-  async function refreshShares() {
+  async function refreshShares({shouldRender = true} = {}) {
     const res = await fetchShares(net);
+    if (!root) return false;
     if (res.ok) {
       const next = Array.isArray(res.data?.shares) ? res.data.shares : [];
       if (JSON.stringify(next) !== JSON.stringify(shares)) {
         shares = next;
-        render();
+        if (shouldRender) renderOrDefer(true);
+        return true;
       }
     }
+    return false;
   }
 
   async function handleRevokeShare(shareId, label) {
@@ -161,55 +219,75 @@ export function createRemoteTab({
   }
 
   async function refreshLiveStatus() {
-    if (isRelay || busy) return;
-    const [sRes, devRes, shRes] = await Promise.all([
-      fetchRemoteStatus(net),
-      fetchRemoteDevices(net),
-      fetchShares(net),
-    ]);
-    let changed = false;
-    if (sRes.ok) {
-      const prevKey = `${status?.state}:${status?.slug_status}:${status?.sessions}:${status?.devices}`;
-      const nextKey = `${sRes.data?.state}:${sRes.data?.slug_status}:${sRes.data?.sessions}:${sRes.data?.devices}`;
-      status = sRes.data;
-      if (prevKey !== nextKey) changed = true;
-    }
-    if (devRes.ok) {
-      const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
-      if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
-        devices = nextDevs;
-        changed = true;
+    if (isRelay || busy || loading || refreshing) return;
+    refreshing = true;
+    try {
+      const [sRes, devRes, shRes] = await Promise.all([
+        fetchRemoteStatus(net),
+        fetchRemoteDevices(net),
+        fetchShares(net),
+      ]);
+      if (!root) return;
+      let changed = false;
+      if (sRes.ok) {
+        const prevKey = statusKey(status);
+        const nextKey = statusKey(sRes.data);
+        status = sRes.data;
+        if (prevKey !== nextKey) changed = true;
       }
-    }
-    if (shRes.ok) {
-      const nextShares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
-      if (JSON.stringify(nextShares) !== JSON.stringify(shares)) {
-        shares = nextShares;
-        changed = true;
+      if (devRes.ok) {
+        const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+        if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
+          devices = nextDevs;
+          changed = true;
+        }
       }
+      if (shRes.ok) {
+        const nextShares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
+        if (JSON.stringify(nextShares) !== JSON.stringify(shares)) {
+          shares = nextShares;
+          changed = true;
+        }
+      }
+      if (changed || pendingSilentRender) renderOrDefer(true);
+    } finally {
+      refreshing = false;
     }
-    if (changed) render();
   }
 
-  async function refreshPairingRequests() {
+  async function refreshPairingRequests({shouldRender = true} = {}) {
     const res = await fetchPairingRequests(net);
+    if (!root) return false;
     if (res.ok) {
       const next = Array.isArray(res.data?.requests) ? res.data.requests : [];
       const changed = JSON.stringify(next) !== JSON.stringify(pairingRequests);
       pairingRequests = next;
       if (typeof onPairingCountChanged === 'function') onPairingCountChanged(pairingRequests.length);
-      if (changed) render();
+      if (changed && shouldRender) renderOrDefer(true);
+      return changed;
     }
+    return false;
   }
 
-  async function load() {
-    loading = true;
-    render();
+  async function load({silent = false, preserveForm = true} = {}) {
+    if (silent && (loading || refreshing || busy)) return;
+    const dirtyBefore = isFormDirty();
+    const editSeqBefore = formEditSeq;
+    if (silent) {
+      refreshing = true;
+    } else {
+      loading = true;
+      if (!form) render();
+    }
+    let changed = false;
     try {
       if (isRelay) {
-        await Promise.all([refreshPairingRequests(), refreshShares()]);
-        loading = false;
-        render();
+        const [reqChanged, shChanged] = await Promise.all([
+          refreshPairingRequests({shouldRender: false}),
+          refreshShares({shouldRender: false}),
+        ]);
+        if (!root) return;
+        changed = Boolean(reqChanged || shChanged);
         return;
       }
       const [sRes, cfgRes, devRes, reqRes, shRes] = await Promise.all([
@@ -219,33 +297,66 @@ export function createRemoteTab({
         fetchPairingRequests(net),
         fetchShares(net),
       ]);
-      if (sRes.ok) status = sRes.data;
-      if (cfgRes.ok) {
-        settings = cfgRes.data;
-        const relayUrl = settings.relay_url || DEFAULT_OFFICIAL_RELAY_URL;
-        if (relayUrl !== DEFAULT_OFFICIAL_RELAY_URL) showCustomRelay = true;
-        form = {
-          enabled: Boolean(settings.enabled),
-          relay_url: relayUrl,
-          custom_slug: settings.custom_slug || '',
-          access_pin: settings.access_pin || '',
-          agent_name: settings.agent_name || '',
-          allow_folder_browse: settings.allow_folder_browse !== false,
-          allow_global_settings: Boolean(settings.allow_global_settings),
-          confirmation_timeout: Number(settings.confirmation_timeout) || 120,
-        };
+      if (!root) return;
+      if (sRes.ok) {
+        if (statusKey(status) !== statusKey(sRes.data)) changed = true;
+        status = sRes.data;
       }
-      if (devRes.ok) devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
-      if (shRes.ok) shares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
+      if (cfgRes.ok) {
+        const prevSettingsSig = JSON.stringify(settings);
+        const nextSettingsSig = JSON.stringify(cfgRes.data);
+        settings = cfgRes.data;
+        const nextForm = buildFormFromSettings(settings);
+        if (nextForm.relay_url !== DEFAULT_OFFICIAL_RELAY_URL) showCustomRelay = true;
+        const keepForm = preserveForm && Boolean(form) && (
+          dirtyBefore || isFormDirty() || formEditSeq !== editSeqBefore || hasActiveFocus()
+        );
+        if (!form || !keepForm) {
+          if (!form || JSON.stringify(form) !== JSON.stringify(nextForm)) changed = true;
+          form = nextForm;
+        }
+        if (prevSettingsSig !== nextSettingsSig) changed = true;
+      }
+      if (devRes.ok) {
+        const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+        if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
+          devices = nextDevs;
+          changed = true;
+        }
+      }
+      if (shRes.ok) {
+        const nextShares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
+        if (JSON.stringify(nextShares) !== JSON.stringify(shares)) {
+          shares = nextShares;
+          changed = true;
+        }
+      }
       if (reqRes.ok) {
-        pairingRequests = Array.isArray(reqRes.data?.requests) ? reqRes.data.requests : [];
+        const nextReqs = Array.isArray(reqRes.data?.requests) ? reqRes.data.requests : [];
+        if (JSON.stringify(nextReqs) !== JSON.stringify(pairingRequests)) {
+          pairingRequests = nextReqs;
+          changed = true;
+        }
         if (typeof onPairingCountChanged === 'function') onPairingCountChanged(pairingRequests.length);
       }
     } catch {
-      feedback = {text: '读取远程访问状态失败', tone: 'error'};
+      if (!silent) {
+        feedback = {text: '读取远程访问状态失败', tone: 'error'};
+        changed = true;
+      }
     } finally {
-      loading = false;
-      render();
+      if (silent) {
+        refreshing = false;
+      } else {
+        loading = false;
+      }
+      if (root) {
+        if (!silent) {
+          renderOrDefer(false);
+        } else if (changed || pendingSilentRender) {
+          renderOrDefer(true);
+        }
+      }
     }
   }
 
@@ -298,9 +409,15 @@ export function createRemoteTab({
       };
       const res = await saveRemoteSettings(net, payload);
       if (res.ok) {
-        settings = res.data.settings || payload;
-        form.custom_slug = settings.custom_slug || cleanSlug;
-        form.access_pin = settings.access_pin || cleanPin;
+        const nextSettings = res.data.settings || payload;
+        settings = {
+          ...payload,
+          ...nextSettings,
+          custom_slug: nextSettings.custom_slug ?? cleanSlug,
+          access_pin: nextSettings.access_pin ?? cleanPin,
+        };
+        form = buildFormFromSettings(settings);
+        if (form.relay_url !== DEFAULT_OFFICIAL_RELAY_URL) showCustomRelay = true;
         status = res.data.status || status;
         const devRes = await fetchRemoteDevices(net);
         if (devRes.ok) devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
@@ -780,6 +897,7 @@ export function createRemoteTab({
 
   function render() {
     if (!root) return;
+    pendingSilentRender = false;
     clear(root);
     if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
 
@@ -799,6 +917,8 @@ export function createRemoteTab({
 
     const stMeta = RELAY_STATE_META[status?.state] || {label: status?.state || '未知', tone: 'neutral'};
     const originPrefix = `${relayWebOrigin(form?.relay_url)}/`;
+    const formatSlugLabel = (slug) => `自定义专属链接后缀（完整地址：${originPrefix}${slug || '<你的后缀>'}）`;
+    const slugLabel = form ? el(doc, 'label', {className: 'cn-field-label', text: formatSlugLabel(form.custom_slug)}) : null;
 
     if (pairingRequests.length > 0) {
       root.append(renderPendingRequestsSection());
@@ -850,6 +970,7 @@ export function createRemoteTab({
                 dataset: {field: 'remote-enabled'},
                 on: {
                   change: (e) => {
+                    formEditSeq += 1;
                     form.enabled = Boolean(e.target.checked);
                     if (form.enabled && !form.custom_slug) form.custom_slug = randomSlugSuffix();
                     render();
@@ -866,7 +987,7 @@ export function createRemoteTab({
                 doc,
                 'div',
                 {className: 'cn-card-head'},
-                el(doc, 'label', {className: 'cn-field-label', text: `自定义专属链接后缀（完整地址：${originPrefix}${form.custom_slug || '<你的后缀>'}）`}),
+                slugLabel,
                 el(doc, 'button', {
                   type: 'button',
                   className: 'cn-btn cn-btn-secondary',
@@ -875,6 +996,7 @@ export function createRemoteTab({
                   dataset: {action: 'random-slug'},
                   on: {
                     click: () => {
+                      formEditSeq += 1;
                       form.custom_slug = randomSlugSuffix();
                       render();
                     },
@@ -890,8 +1012,10 @@ export function createRemoteTab({
                 dataset: {field: 'custom-slug'},
                 on: {
                   input: (e) => {
+                    formEditSeq += 1;
                     form.custom_slug = String(e.target.value || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
                     if (e.target.value !== form.custom_slug) e.target.value = form.custom_slug;
+                    if (slugLabel) slugLabel.textContent = formatSlugLabel(form.custom_slug);
                   },
                 },
               }),
@@ -925,6 +1049,7 @@ export function createRemoteTab({
                     dataset: {action: 'random-pin'},
                     on: {
                       click: () => {
+                        formEditSeq += 1;
                         form.access_pin = randomDigits(6);
                         showPin = true;
                         render();
@@ -944,6 +1069,7 @@ export function createRemoteTab({
                 dataset: {field: 'access-pin'},
                 on: {
                   input: (e) => {
+                    formEditSeq += 1;
                     const clean = String(e.target.value || '').replace(/\D+/g, '').slice(0, 6);
                     form.access_pin = clean;
                     if (e.target.value !== clean) e.target.value = clean;
@@ -963,7 +1089,7 @@ export function createRemoteTab({
                 placeholder: '例如：MacBook Pro',
                 disabled: busy,
                 dataset: {field: 'agent-name'},
-                on: {input: (e) => { form.agent_name = e.target.value; }},
+                on: {input: (e) => { formEditSeq += 1; form.agent_name = e.target.value; }},
               }),
             ),
             el(
@@ -1001,7 +1127,7 @@ export function createRemoteTab({
                       placeholder: DEFAULT_OFFICIAL_RELAY_URL,
                       disabled: busy,
                       dataset: {field: 'relay-url'},
-                      on: {input: (e) => { form.relay_url = e.target.value; }},
+                      on: {input: (e) => { formEditSeq += 1; form.relay_url = e.target.value; }},
                     }),
                     form.relay_url !== DEFAULT_OFFICIAL_RELAY_URL
                       ? el(doc, 'button', {
@@ -1011,6 +1137,7 @@ export function createRemoteTab({
                           text: '恢复官方默认',
                           on: {
                             click: () => {
+                              formEditSeq += 1;
                               form.relay_url = DEFAULT_OFFICIAL_RELAY_URL;
                               render();
                             },
@@ -1033,7 +1160,7 @@ export function createRemoteTab({
                   checked: form.allow_folder_browse,
                   disabled: busy,
                   dataset: {field: 'allow-folder-browse'},
-                  on: {change: (e) => { form.allow_folder_browse = Boolean(e.target.checked); }},
+                  on: {change: (e) => { formEditSeq += 1; form.allow_folder_browse = Boolean(e.target.checked); }},
                 }),
                 el(doc, 'span', {text: '允许远程设备浏览目录树以新建会话'}),
               ),
@@ -1046,7 +1173,7 @@ export function createRemoteTab({
                   checked: form.allow_global_settings,
                   disabled: busy,
                   dataset: {field: 'allow-global-settings'},
-                  on: {change: (e) => { form.allow_global_settings = Boolean(e.target.checked); }},
+                  on: {change: (e) => { formEditSeq += 1; form.allow_global_settings = Boolean(e.target.checked); }},
                 }),
                 el(doc, 'span', {text: '允许远程设备修改全局权限默认值'}),
               ),
@@ -1120,13 +1247,14 @@ export function createRemoteTab({
       root = container;
       render();
       startTimers();
-      return load();
+      return load({silent: false, preserveForm: false});
     },
     refresh() {
-      return load();
+      return load({silent: true, preserveForm: true});
     },
     destroy() {
       stopTimers();
+      pendingSilentRender = false;
       root = null;
     },
   };
