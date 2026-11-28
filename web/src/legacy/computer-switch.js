@@ -122,6 +122,14 @@ function handleComputerSwitched(detail){
     if(searchInput)searchInput.value=taskSearchQuery;
     const clearBtn=$('task-search-clear');
     if(clearBtn)clearBtn.hidden=!taskSearchQuery.trim();
+    const searchWrap=$('sidebar-search');
+    if(searchWrap)searchWrap.hidden=!taskSearchQuery.trim();
+    const searchToggle=$('task-search-toggle');
+    if(searchToggle){
+      searchToggle.setAttribute('aria-expanded',String(!!taskSearchQuery.trim()));
+      searchToggle.classList?.toggle?.('is-open',!!taskSearchQuery.trim());
+      searchToggle.classList?.toggle?.('has-query',!!taskSearchQuery.trim());
+    }
     selected=null;
     listSignature='';
     renderList();
@@ -144,6 +152,13 @@ function handleComputerSwitched(detail){
     if(searchInput)searchInput.value='';
     const clearBtn=$('task-search-clear');
     if(clearBtn)clearBtn.hidden=true;
+    const searchWrap=$('sidebar-search');
+    if(searchWrap)searchWrap.hidden=true;
+    const searchToggle=$('task-search-toggle');
+    if(searchToggle){
+      searchToggle.setAttribute('aria-expanded','false');
+      searchToggle.classList?.remove?.('is-open','has-query');
+    }
     select(null,false);
     renderComputerLoadingSkeleton();
     const targetName=detail.next?.name||'远程电脑';

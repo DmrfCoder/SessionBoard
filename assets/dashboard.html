@@ -671,20 +671,21 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .shell.mobile-detail .sidebar{display:none}
   .shell.mobile-detail .detail{display:flex}
 
-  /* Sidebar List View: native iOS polish, generous tap targets, zero zoom on search */
-  .brand{padding:12px 16px 8px;background:var(--bg-surface)}
-  .brand-row{gap:9px}
-  .mark.brand-icon{width:28px;height:28px;border-radius:8px}
-  .brand-row h1{font-size:17px;letter-spacing:-.025em}
-  .new-task-button{height:32px;padding:0 13px;border-radius:999px;font-size:13px;font-weight:620}
-  .computer-switcher-slot{margin-top:10px}
-  .computer-switcher-btn{height:38px;border-radius:11px;padding:0 11px;font-size:13.5px;background:var(--bg-canvas);border-color:var(--border-subtle);box-shadow:none}
-  .computer-switcher-btn:active{background:var(--bg-hover)}
-  .listlabel{padding:0 16px 8px;gap:8px;background:var(--bg-surface);border-bottom:1px solid var(--border-subtle)}
-  .list-mode{border-radius:9px;padding:2.5px}
-  .list-mode button{padding:4px 11px;font-size:12px;border-radius:7px}
+  /* Sidebar List View: compact 3-row header freeing ~160px for sessions */
+  .brand{display:flex;align-items:center;gap:8px;padding:10px 14px 6px;background:var(--bg-surface)}
+  .brand-row{display:contents}
+  .mark.brand-icon{order:1;width:28px;height:28px;border-radius:8px;flex:none}
+  .brand-title-wrap{order:2;flex:1;min-width:0}
+  .brand:has(#computer-switcher-slot:not([hidden])) .brand-title-wrap{display:none}
+  .brand-row h1{font-size:16.5px;letter-spacing:-.025em}
+  .new-task-button{order:4;height:32px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:620}
+  .listlabel{flex-direction:row;align-items:center;gap:8px;padding:2px 14px 6px;background:var(--bg-surface);border-bottom:0}
+  .view-bar{flex:none;gap:6px}
+  .host-filters-slot{flex:1;min-width:0}
+  .list-mode{border-radius:9px;padding:2px}
+  .list-mode button{padding:3.5px 9px;font-size:11.5px;border-radius:7px}
   .host-filters{gap:5px;padding-bottom:1px}
-  .host-filter{height:28px;padding:0 10px;font-size:12px}
+  .host-filter{height:27px;padding:0 9px;font-size:11.5px}
   .task-list{padding:2px 0 18px}
   .sidebar-footer{padding:9px 14px calc(10px + env(safe-area-inset-bottom));background:rgba(255,255,255,.94);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid var(--border-subtle);gap:8px}
   .quota-strip{padding:4px 6px;border-radius:11px;min-height:36px}
@@ -835,6 +836,12 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 }
 @media(prefers-reduced-motion:reduce){.settings-toggle .chevron,.chip,.settings-toggle,.task{transition:none}}
 /* M4-6 UI polish: sidebar search, status filters, pinned group, unified tool steps, code copy/fold, in-chat search. */
+.sidebar-search-toggle{flex:none;width:29px;height:29px;padding:0;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-surface);color:var(--text-secondary);display:inline-grid;place-items:center;cursor:pointer;box-shadow:var(--shadow-xs);transition:background .12s ease,border-color .12s ease,color .12s ease,transform .1s ease}
+.sidebar-search-toggle svg{width:14px;height:14px;display:block}
+.sidebar-search-toggle:hover{background:var(--bg-hover);border-color:var(--border-default);color:var(--text-primary)}
+.sidebar-search-toggle:active{transform:scale(.96)}
+.sidebar-search-toggle.is-open,.sidebar-search-toggle.has-query{background:var(--accent-ink);border-color:var(--accent-ink);color:#fff}
+.sidebar-search-toggle:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
 .sidebar-search{position:relative;display:flex;align-items:center;padding:2px 13px 8px}
 .sidebar-search-icon{position:absolute;left:23px;color:var(--text-tertiary);font-size:13.5px;pointer-events:none;line-height:1}
 .sidebar-search input{width:100%;height:31px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--bg-surface);color:var(--text-primary);font:inherit;font-size:12px;padding:0 36px 0 27px;outline:none;box-shadow:var(--shadow-xs);transition:border-color .15s,box-shadow .15s}
@@ -929,15 +936,18 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .row-pin{opacity:1}
 }
 @media(max-width:760px){
-  .sidebar-search{padding:4px 16px 8px}
-  .sidebar-search-icon{left:27px;font-size:15px}
+  .sidebar-search-toggle{order:3;width:32px;height:32px;border-radius:999px;border-color:transparent;background:#F4F4F5;box-shadow:none}
+  .sidebar-search-toggle svg{width:15px;height:15px}
+  .sidebar-search-toggle.is-open,.sidebar-search-toggle.has-query{background:var(--accent-ink);color:#fff}
+  .sidebar-search{padding:2px 14px 8px}
+  .sidebar-search-icon{left:25px;font-size:15px}
   .sidebar-search input{height:36px;border-radius:11px;border-color:transparent;background:#F3F4F6;font-size:16px;padding:0 36px 0 32px;box-shadow:none}
   .sidebar-search input:focus{background:var(--bg-surface);border-color:var(--accent-ink)}
-  .sidebar-search-clear{right:23px;width:20px;height:20px;font-size:13px}
+  .sidebar-search-clear{right:21px;width:20px;height:20px;font-size:13px}
   .sidebar-search-kbd{display:none}
-  .status-filters{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding:2px 16px 8px;gap:6px}
+  .status-filters{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding:2px 14px 8px;gap:5px;border-bottom:1px solid var(--border-subtle)}
   .status-filters::-webkit-scrollbar{display:none}
-  .status-filter{flex:none;height:28px;padding:0 10px;font-size:12px}
+  .status-filter{flex:none;height:27px;padding:0 9.5px;font-size:11.5px}
   .detail-actions{flex:1;min-width:0;display:flex;flex-wrap:nowrap;align-items:center;gap:5px;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding:2px 0}
   .detail-actions::-webkit-scrollbar{display:none}
   .detail-actions .more-menu-wrap{position:static;margin-left:auto;flex:none}
@@ -1712,9 +1722,11 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .computer-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:1500;padding:8px 16px;border-radius:999px;background:rgba(24,24,27,.92);color:#fff;font-size:12.5px;font-weight:580;box-shadow:0 10px 30px rgba(15,23,42,.22);backdrop-filter:blur(8px);pointer-events:none;animation:computer-pop-in .16s ease}
 
 @media(max-width:760px){
-  .computer-switcher-slot{margin-top:10px}
-  .computer-switcher-btn{height:38px;border-radius:11px;padding:0 11px;font-size:13.5px;background:var(--bg-canvas);border-color:var(--border-subtle);box-shadow:none}
-  .computer-switcher-btn:active{background:var(--bg-hover)}
+  .computer-switcher-slot{order:2;flex:1;min-width:0;margin-top:0}
+  .computer-switcher-btn{height:32px;border-radius:999px;padding:0 10px;gap:6px;font-size:13px;background:#F4F4F5;border-color:transparent;box-shadow:none}
+  .computer-switcher-btn.is-remote{background:#F4F4F5;border-color:transparent}
+  .computer-switcher-btn:active{background:#E4E4E7}
+  .computer-switcher-btn .computer-kind-pill{display:none}
   .computer-status-banner{padding:8px 14px;gap:8px;font-size:12px}
   .computer-popover-backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(2px)}
   .computer-popover{top:auto!important;left:0!important;right:0;bottom:0;width:100%;max-height:78dvh;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
@@ -1731,7 +1743,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav><footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap"><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></footer></aside>
+  <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav><footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap"><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></footer></aside>
   <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="share-session-btn" type="button" title="生成端到端加密单会话分享链接">分享</button><button class="pill-toggle" id="team-mode-btn" type="button" aria-pressed="false" title="开启或配置多 Agent 跨宿主协同编队">协同编队</button><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="回到底部"><span class="scroll-bottom-arrow" aria-hidden="true">↓</span><span id="scroll-bottom-label">回到底部</span></button>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
@@ -15598,8 +15610,16 @@ function setTaskSearch(query){
   if(next===taskSearchQuery)return;
   cancelRowTitleEdit(false);
   taskSearchQuery=next;
+  const hasQuery=!!taskSearchQuery.trim();
   const clearBtn=typeof $==='function'?$('task-search-clear'):null;
-  if(clearBtn)clearBtn.hidden=!taskSearchQuery.trim();
+  if(clearBtn)clearBtn.hidden=!hasQuery;
+  const toggleBtn=typeof $==='function'?$('task-search-toggle'):null;
+  if(toggleBtn)toggleBtn.classList?.toggle?.('has-query',hasQuery);
+  if(hasQuery){
+    const wrap=typeof $==='function'?$('sidebar-search'):null;
+    if(wrap)wrap.hidden=false;
+    if(toggleBtn){toggleBtn.setAttribute('aria-expanded','true');toggleBtn.classList?.add?.('is-open')}
+  }
   listSignature='';
   renderList()
 }
@@ -21954,17 +21974,68 @@ function resetChatSearchForSession(nextId){
 // Event wiring for sidebar search, detail pin toggle, in-conversation search, and keyboard shortcuts.
 
 {
-  const taskSearchInput=$('task-search'),taskSearchClear=$('task-search-clear');
+  const taskSearchWrap=$('sidebar-search'),taskSearchToggle=$('task-search-toggle'),taskSearchInput=$('task-search'),taskSearchClear=$('task-search-clear');
+  let taskSearchBlurTimer=0;
+  function syncTaskSearchVisibility(open){
+    if(taskSearchWrap)taskSearchWrap.hidden=!open;
+    if(taskSearchToggle){
+      taskSearchToggle.setAttribute('aria-expanded',String(!!open));
+      taskSearchToggle.classList?.toggle?.('is-open',!!open);
+    }
+  }
+  function openTaskSearch(selectText=true){
+    clearTimeout(taskSearchBlurTimer);
+    syncTaskSearchVisibility(true);
+    if(taskSearchInput){
+      taskSearchInput.focus?.();
+      if(selectText)taskSearchInput.select?.();
+    }
+  }
+  function closeTaskSearch({clear=false}={}){
+    clearTimeout(taskSearchBlurTimer);
+    if(clear&&taskSearchInput&&taskSearchInput.value){
+      taskSearchInput.value='';
+      setTaskSearch('');
+    }
+    if(!taskSearchInput?.value?.trim()){
+      syncTaskSearchVisibility(false);
+    }
+  }
+  if(taskSearchToggle){
+    taskSearchToggle.addEventListener('click',()=>{
+      const isOpen=taskSearchWrap?!taskSearchWrap.hidden:false;
+      if(isOpen){
+        closeTaskSearch({clear:true});
+        taskSearchInput?.blur?.();
+      }else{
+        openTaskSearch(true);
+      }
+    });
+  }
   if(taskSearchInput){
     taskSearchInput.placeholder=uiText('sidebar.searchPlaceholder','搜索标题、项目、目录或 ID（/）');
-    taskSearchInput.addEventListener('input',()=>setTaskSearch(taskSearchInput.value));
+    taskSearchInput.addEventListener('input',()=>{
+      if(taskSearchInput.value)syncTaskSearchVisibility(true);
+      setTaskSearch(taskSearchInput.value);
+    });
+    taskSearchInput.addEventListener('blur',()=>{
+      if(!taskSearchInput.value.trim()){
+        clearTimeout(taskSearchBlurTimer);
+        taskSearchBlurTimer=setTimeout(()=>{
+          if(!taskSearchInput.value.trim())syncTaskSearchVisibility(false);
+        },140);
+      }
+    });
     taskSearchInput.addEventListener('keydown',event=>{
       if(event.key==='Escape'){
         if(taskSearchInput.value){
           event.preventDefault();
           taskSearchInput.value='';
           setTaskSearch('')
-        }else taskSearchInput.blur?.()
+        }else{
+          taskSearchInput.blur?.();
+          syncTaskSearchVisibility(false)
+        }
       }
     })
   }
@@ -22021,8 +22092,7 @@ function resetChatSearchForSession(nextId){
     if((event.metaKey||event.ctrlKey)&&!event.altKey&&key.toLowerCase()==='k'){
       if(taskSearchInput){
         event.preventDefault();
-        taskSearchInput.focus?.();
-        taskSearchInput.select?.()
+        openTaskSearch(true)
       }
       return
     }
@@ -22034,8 +22104,7 @@ function resetChatSearchForSession(nextId){
     if(key==='/'&&!event.metaKey&&!event.ctrlKey&&!event.altKey&&!isEditableTarget(event.target)){
       if(taskSearchInput){
         event.preventDefault();
-        taskSearchInput.focus?.();
-        taskSearchInput.select?.()
+        openTaskSearch(true)
       }
     }
   })
@@ -22367,6 +22436,14 @@ function handleComputerSwitched(detail){
     if(searchInput)searchInput.value=taskSearchQuery;
     const clearBtn=$('task-search-clear');
     if(clearBtn)clearBtn.hidden=!taskSearchQuery.trim();
+    const searchWrap=$('sidebar-search');
+    if(searchWrap)searchWrap.hidden=!taskSearchQuery.trim();
+    const searchToggle=$('task-search-toggle');
+    if(searchToggle){
+      searchToggle.setAttribute('aria-expanded',String(!!taskSearchQuery.trim()));
+      searchToggle.classList?.toggle?.('is-open',!!taskSearchQuery.trim());
+      searchToggle.classList?.toggle?.('has-query',!!taskSearchQuery.trim());
+    }
     selected=null;
     listSignature='';
     renderList();
@@ -22389,6 +22466,13 @@ function handleComputerSwitched(detail){
     if(searchInput)searchInput.value='';
     const clearBtn=$('task-search-clear');
     if(clearBtn)clearBtn.hidden=true;
+    const searchWrap=$('sidebar-search');
+    if(searchWrap)searchWrap.hidden=true;
+    const searchToggle=$('task-search-toggle');
+    if(searchToggle){
+      searchToggle.setAttribute('aria-expanded','false');
+      searchToggle.classList?.remove?.('is-open','has-query');
+    }
     select(null,false);
     renderComputerLoadingSkeleton();
     const targetName=detail.next?.name||'远程电脑';

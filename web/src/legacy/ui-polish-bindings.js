@@ -1,17 +1,68 @@
 // Event wiring for sidebar search, detail pin toggle, in-conversation search, and keyboard shortcuts.
 
 {
-  const taskSearchInput=$('task-search'),taskSearchClear=$('task-search-clear');
+  const taskSearchWrap=$('sidebar-search'),taskSearchToggle=$('task-search-toggle'),taskSearchInput=$('task-search'),taskSearchClear=$('task-search-clear');
+  let taskSearchBlurTimer=0;
+  function syncTaskSearchVisibility(open){
+    if(taskSearchWrap)taskSearchWrap.hidden=!open;
+    if(taskSearchToggle){
+      taskSearchToggle.setAttribute('aria-expanded',String(!!open));
+      taskSearchToggle.classList?.toggle?.('is-open',!!open);
+    }
+  }
+  function openTaskSearch(selectText=true){
+    clearTimeout(taskSearchBlurTimer);
+    syncTaskSearchVisibility(true);
+    if(taskSearchInput){
+      taskSearchInput.focus?.();
+      if(selectText)taskSearchInput.select?.();
+    }
+  }
+  function closeTaskSearch({clear=false}={}){
+    clearTimeout(taskSearchBlurTimer);
+    if(clear&&taskSearchInput&&taskSearchInput.value){
+      taskSearchInput.value='';
+      setTaskSearch('');
+    }
+    if(!taskSearchInput?.value?.trim()){
+      syncTaskSearchVisibility(false);
+    }
+  }
+  if(taskSearchToggle){
+    taskSearchToggle.addEventListener('click',()=>{
+      const isOpen=taskSearchWrap?!taskSearchWrap.hidden:false;
+      if(isOpen){
+        closeTaskSearch({clear:true});
+        taskSearchInput?.blur?.();
+      }else{
+        openTaskSearch(true);
+      }
+    });
+  }
   if(taskSearchInput){
     taskSearchInput.placeholder=uiText('sidebar.searchPlaceholder','搜索标题、项目、目录或 ID（/）');
-    taskSearchInput.addEventListener('input',()=>setTaskSearch(taskSearchInput.value));
+    taskSearchInput.addEventListener('input',()=>{
+      if(taskSearchInput.value)syncTaskSearchVisibility(true);
+      setTaskSearch(taskSearchInput.value);
+    });
+    taskSearchInput.addEventListener('blur',()=>{
+      if(!taskSearchInput.value.trim()){
+        clearTimeout(taskSearchBlurTimer);
+        taskSearchBlurTimer=setTimeout(()=>{
+          if(!taskSearchInput.value.trim())syncTaskSearchVisibility(false);
+        },140);
+      }
+    });
     taskSearchInput.addEventListener('keydown',event=>{
       if(event.key==='Escape'){
         if(taskSearchInput.value){
           event.preventDefault();
           taskSearchInput.value='';
           setTaskSearch('')
-        }else taskSearchInput.blur?.()
+        }else{
+          taskSearchInput.blur?.();
+          syncTaskSearchVisibility(false)
+        }
       }
     })
   }
@@ -68,8 +119,7 @@
     if((event.metaKey||event.ctrlKey)&&!event.altKey&&key.toLowerCase()==='k'){
       if(taskSearchInput){
         event.preventDefault();
-        taskSearchInput.focus?.();
-        taskSearchInput.select?.()
+        openTaskSearch(true)
       }
       return
     }
@@ -81,8 +131,7 @@
     if(key==='/'&&!event.metaKey&&!event.ctrlKey&&!event.altKey&&!isEditableTarget(event.target)){
       if(taskSearchInput){
         event.preventDefault();
-        taskSearchInput.focus?.();
-        taskSearchInput.select?.()
+        openTaskSearch(true)
       }
     }
   })

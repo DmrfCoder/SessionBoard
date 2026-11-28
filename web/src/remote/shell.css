@@ -22,6 +22,7 @@ body.tatai-overlay-open>.shell,body.tatai-overlay-open>.modal-backdrop,body.tata
 .tatai-others{display:flex;flex-direction:column;gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle,#ECEEF2)}
 .tatai-others p{margin:0;font-size:12px;color:var(--text-tertiary,#7D8696)}
 .tatai-relay{margin-top:10px;font-size:12px;color:var(--text-secondary,#4B5563)}
+.brand:has(#computer-switcher-slot:not([hidden])) .tatai-relay{display:none}
 .tatai-relay-line{cursor:pointer;list-style:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tatai-relay-line::-webkit-details-marker{display:none}
 .tatai-relay-line:before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;vertical-align:2px}

@@ -324,8 +324,16 @@ function setTaskSearch(query){
   if(next===taskSearchQuery)return;
   cancelRowTitleEdit(false);
   taskSearchQuery=next;
+  const hasQuery=!!taskSearchQuery.trim();
   const clearBtn=typeof $==='function'?$('task-search-clear'):null;
-  if(clearBtn)clearBtn.hidden=!taskSearchQuery.trim();
+  if(clearBtn)clearBtn.hidden=!hasQuery;
+  const toggleBtn=typeof $==='function'?$('task-search-toggle'):null;
+  if(toggleBtn)toggleBtn.classList?.toggle?.('has-query',hasQuery);
+  if(hasQuery){
+    const wrap=typeof $==='function'?$('sidebar-search'):null;
+    if(wrap)wrap.hidden=false;
+    if(toggleBtn){toggleBtn.setAttribute('aria-expanded','true');toggleBtn.classList?.add?.('is-open')}
+  }
   listSignature='';
   renderList()
 }

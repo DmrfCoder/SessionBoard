@@ -343,7 +343,7 @@ function createHarness({tasks = [], selected = null, withBindings = false} = {})
   const getEl = (id, tag = 'div') => {
     if (!elements.has(id)) {
       const el = makeEl(tag, {id});
-      if (['chat-search-bar', 'new-task-modal', 'file-preview-modal', 'lightbox', 'task-search-clear'].includes(id)) {
+      if (['chat-search-bar', 'new-task-modal', 'file-preview-modal', 'lightbox', 'task-search-clear', 'sidebar-search'].includes(id)) {
         el.hidden = true;
       }
       elements.set(id, el);
@@ -354,6 +354,8 @@ function createHarness({tasks = [], selected = null, withBindings = false} = {})
   const messagesEl = getEl('messages', 'div');
   const shellEl = getEl('shell', 'main');
   getEl('list-label', 'span');
+  getEl('sidebar-search', 'div');
+  getEl('task-search-toggle', 'button');
   getEl('task-search', 'input');
   getEl('task-search-clear', 'button');
   getEl('pin-task', 'button');
@@ -544,10 +546,24 @@ test('sidebar search matches title/project/cwd/id case-insensitively and keyboar
   assert.equal(evOnBody.defaultPrevented, true);
   assert.equal(input.focused, true);
 
-  // Cmd+K focuses #task-search
+  // Cmd+K expands #sidebar-search and focuses #task-search
+  h.getEl('sidebar-search').hidden = true;
   input.focused = false;
   const evCmdK = h.scope.dispatchWindow('keydown', {key: 'k', metaKey: true, target: h.getEl('prompt')});
   assert.equal(evCmdK.defaultPrevented, true);
+  assert.equal(h.getEl('sidebar-search').hidden, false);
+  assert.equal(input.focused, true);
+
+  // Clicking #task-search-toggle collapses #sidebar-search and clears query
+  input.value = 'UI';
+  input.dispatch('input');
+  h.getEl('task-search-toggle').dispatch('click');
+  assert.equal(h.getEl('sidebar-search').hidden, true);
+  assert.equal(input.value, '');
+  // Clicking again re-opens and focuses input
+  input.focused = false;
+  h.getEl('task-search-toggle').dispatch('click');
+  assert.equal(h.getEl('sidebar-search').hidden, false);
   assert.equal(input.focused, true);
 });
 
