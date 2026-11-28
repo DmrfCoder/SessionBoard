@@ -78,7 +78,7 @@ class FakePlatform:
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = do_PATCH = _handle
+            do_GET = do_POST = do_PATCH = do_DELETE = _handle
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.base = 'http://127.0.0.1:%d' % self.server.server_address[1]

@@ -24,6 +24,7 @@ log = logging.getLogger('tatai.integrations.feishu')
 TOKEN_PATH_INTERNAL = '/open-apis/auth/v3/tenant_access_token/internal'
 TOKEN_PATH_OAUTH = '/oauth/v3/token'
 MESSAGES_PATH = '/open-apis/im/v1/messages'
+CHATS_PATH = '/open-apis/im/v1/chats'
 
 CARD_LIMIT = 30 * 1024      # interactive / post request body limit
 TEXT_LIMIT = 150 * 1024     # text request body limit
@@ -228,12 +229,18 @@ class FeishuApiClient:
     # -- messages ------------------------------------------------------------------------------
 
     def send_text(self, receive_id_type, receive_id, text, idempotency_key=None):
+        return self.send_text_ex(receive_id_type, receive_id, text, idempotency_key)[0]
+
+    def send_text_ex(self, receive_id_type, receive_id, text, idempotency_key=None):
         content = json.dumps({'text': str(text)}, ensure_ascii=False)
-        return self._send(receive_id_type, receive_id, 'text', content, TEXT_LIMIT, idempotency_key)
+        return self._send_ex(receive_id_type, receive_id, 'text', content, TEXT_LIMIT, idempotency_key)
 
     def send_card(self, receive_id_type, receive_id, card, idempotency_key=None):
+        return self.send_card_ex(receive_id_type, receive_id, card, idempotency_key)[0]
+
+    def send_card_ex(self, receive_id_type, receive_id, card, idempotency_key=None):
         content = json.dumps(card, ensure_ascii=False, separators=(',', ':'))
-        return self._send(receive_id_type, receive_id, 'interactive', content, CARD_LIMIT, idempotency_key)
+        return self._send_ex(receive_id_type, receive_id, 'interactive', content, CARD_LIMIT, idempotency_key)
 
     def update_card(self, message_id, card):
         if not isinstance(message_id, str) or not re.match(r'^[A-Za-z0-9_\-]{1,128}$', message_id):
@@ -243,7 +250,52 @@ class FeishuApiClient:
         self._update_pacer.wait(message_id)
         self.call('PATCH', MESSAGES_PATH + '/' + quote(message_id, safe=''), body={'content': content})
 
+    def get_message_chat_id(self, message_id):
+        if not isinstance(message_id, str) or not re.match(r'^[A-Za-z0-9_\-]{1,128}$', message_id):
+            raise FeishuApiError('message_id 格式不对')
+        data = self.call('GET', MESSAGES_PATH + '/' + quote(message_id, safe=''))
+        items = data.get('items') if isinstance(data.get('items'), list) else []
+        if items and isinstance(items[0], dict):
+            chat_id = items[0].get('chat_id')
+            if isinstance(chat_id, str):
+                return chat_id.strip()
+        return ''
+
+    # -- chat tabs (pinned fixed entries on p2p / group chats) --------------------------------
+
+    def _validate_chat_id(self, chat_id):
+        if not isinstance(chat_id, str) or not re.match(r'^[A-Za-z0-9_\-]{1,128}$', chat_id):
+            raise FeishuApiError('chat_id 格式不对')
+        return quote(chat_id, safe='')
+
+    def list_chat_tabs(self, chat_id):
+        cid = self._validate_chat_id(chat_id)
+        data = self.call('GET', f'{CHATS_PATH}/{cid}/chat_tabs/list_tabs')
+        tabs = data.get('chat_tabs')
+        return list(tabs) if isinstance(tabs, list) else []
+
+    def create_chat_tabs(self, chat_id, chat_tabs):
+        cid = self._validate_chat_id(chat_id)
+        data = self.call('POST', f'{CHATS_PATH}/{cid}/chat_tabs', body={'chat_tabs': list(chat_tabs)})
+        tabs = data.get('chat_tabs')
+        return list(tabs) if isinstance(tabs, list) else []
+
+    def update_chat_tabs(self, chat_id, chat_tabs):
+        cid = self._validate_chat_id(chat_id)
+        data = self.call('POST', f'{CHATS_PATH}/{cid}/chat_tabs/update_tabs', body={'chat_tabs': list(chat_tabs)})
+        tabs = data.get('chat_tabs')
+        return list(tabs) if isinstance(tabs, list) else []
+
+    def delete_chat_tabs(self, chat_id, tab_ids):
+        cid = self._validate_chat_id(chat_id)
+        data = self.call('DELETE', f'{CHATS_PATH}/{cid}/chat_tabs/delete_tabs', body={'tab_ids': list(tab_ids)})
+        tabs = data.get('chat_tabs')
+        return list(tabs) if isinstance(tabs, list) else []
+
     def _send(self, receive_id_type, receive_id, msg_type, content, limit, idempotency_key):
+        return self._send_ex(receive_id_type, receive_id, msg_type, content, limit, idempotency_key)[0]
+
+    def _send_ex(self, receive_id_type, receive_id, msg_type, content, limit, idempotency_key):
         if receive_id_type not in RECEIVE_ID_TYPES:
             raise FeishuApiError('receive_id_type 不支持：%s' % receive_id_type)
         _check_size(content, limit)
@@ -254,7 +306,8 @@ class FeishuApiClient:
         message_id = data.get('message_id')
         if not isinstance(message_id, str) or not message_id:
             raise FeishuApiError('发送成功但响应里没有 message_id')
-        return message_id
+        chat_id = data.get('chat_id') if isinstance(data.get('chat_id'), str) else ''
+        return message_id, chat_id.strip()
 
 
 def _check_size(content, limit):

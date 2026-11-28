@@ -70,26 +70,43 @@ function attachManagedImage(img,container,rawPath,opts={}){
     if(opts.onError)opts.onError();
     else resolveContainer()?.classList?.add?.('is-img-error')
   };
+  let retriedSeeded=false;
   function onLoad(){
     const cur=img.currentSrc||img.getAttribute?.('src')||img.src||'';
     if(img.naturalWidth===0&&/^blob:/i.test(cur)){finishError();return}
     finishLoad()
   }
-  function onError(){finishError()}
+  function onError(){
+    if(!retriedSeeded&&typeof Tatai!=='undefined'&&Tatai.net?.isSeededImage?.(rawPath)){
+      retriedSeeded=true;
+      Tatai.net.evictImage?.(rawPath);
+      setLoading(true);
+      const retryReq=Tatai.net.image(rawPath,applyUrl);
+      if(retryReq&&typeof retryReq.then==='function'){
+        retryReq.then(url=>{if(!url)finishError()}).catch(()=>{finishError()})
+      }
+      return
+    }
+    finishError()
+  }
   img.addEventListener?.('load',onLoad);
   img.addEventListener?.('error',onError);
-  let instantCached=false;
+  let instantCached=false,syncLocalUrl=false;
   const applyUrl=url=>{
     if(settled)return;
     if(!url){finishError();return}
     if(opts.onUrl&&opts.onUrl(url)===false){settled=true;cleanup();return}
-    if(syncDone&&/^(?:blob|data):/i.test(url)&&img.loading==='lazy'){
-      img.loading='eager';
-      img.removeAttribute?.('loading')
+    const isLocalUrl=/^(?:blob|data):/i.test(url);
+    if(isLocalUrl){
+      if(!syncDone)syncLocalUrl=true;
+      if(img.loading==='lazy'){
+        img.loading='eager';
+        img.removeAttribute?.('loading')
+      }
     }
     if(opts.useAttr)img.setAttribute?.('src',url);
     else img.src=url;
-    if(!syncDone&&/^(?:blob|data):/i.test(url)&&img.complete&&img.naturalWidth>0){
+    if(!syncDone&&isLocalUrl&&img.complete&&img.naturalWidth>0){
       instantCached=true;
       finishLoad();
       return
@@ -101,7 +118,7 @@ function attachManagedImage(img,container,rawPath,opts={}){
   if(opts.lazy!==false&&!/^(?:blob|data):/i.test(img.getAttribute?.('src')||img.src||''))img.loading='lazy';
   if(!settled&&!instantCached){
     if(img.complete&&img.naturalWidth>0)finishLoad();
-    else setLoading(true)
+    else if(!syncLocalUrl)setLoading(true)
   }
   if(req&&typeof req.then==='function'){
     req.then(url=>{if(!url)finishError()}).catch(()=>{finishError()})

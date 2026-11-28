@@ -70,7 +70,10 @@ function reconcileOutbox(id,outbox){
   for(const item of list){
     if(serverIds.has(item.requestId))continue;
     const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
-    if(keepLocal)next.push(item);else for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url)
+    if(keepLocal)next.push(item);else{
+      if(typeof rememberSessionLocalPhotos==='function')rememberSessionLocalPhotos(id,item);
+      for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url)
+    }
   }
   next.sort((a,b)=>(a.createdAt||0)-(b.createdAt||0));
   list.splice(0,list.length,...next);
@@ -102,6 +105,7 @@ function reconcileTasksPendingOutbox(sessionList){
           const item=list[idx];
           if(item.state==='sending'||item.state==='failed'||!(item.fromOutbox||item.fromServer))continue;
           if(itemAppearsInMessages(item,cached.messages)){
+            if(typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,cached.messages);
             for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
             list.splice(idx,1);
             if(sid===selected)selectedChanged=true
@@ -136,7 +140,7 @@ async function sendFollowup(item){
   item.state='sending';
   item.error='';
   const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
-  const uploadTarget={targetKey:'session:'+id,compId:activeCompId};
+  const uploadTarget={targetKey:'session:'+id,compId:activeCompId,sessionId:id};
   const existingCount=item.imageIds?.length||0;
   const remainingPhotos=(item.photos||[]).slice(existingCount);
   const needsPhotoUpload=remainingPhotos.some(p=>!(p?.preUpload?.imageId&&p.preUpload.targetKey===uploadTarget.targetKey&&(p.preUpload.compId||'')===uploadTarget.compId));
@@ -166,6 +170,10 @@ async function sendFollowup(item){
         const uploaded=await Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        if(typeof seedLocalUploadedImage==='function'&&result.image_id){
+          const url=(typeof result.url==='string'&&result.url.startsWith('/api/'))?result.url:(typeof sessionUploadImagePath==='function'?sessionUploadImagePath(id,result.image_id):'');
+          seedLocalUploadedImage(url,photo.file)
+        }
         item.imageIds.push(result.image_id)
       }
     }

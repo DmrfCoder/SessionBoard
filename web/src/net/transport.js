@@ -66,5 +66,14 @@ export function createNet(initial) {
       }
       return Promise.resolve(address).then(url => { apply(url); return url; }, () => null);
     },
+    seedImage(path, blob) {
+      return transport.images?.seed?.(path, blob) ?? null;
+    },
+    evictImage(path) {
+      return transport.images?.evict?.(path) ?? false;
+    },
+    isSeededImage(path) {
+      return Boolean(transport.images?.isSeeded?.(path));
+    },
   };
 }

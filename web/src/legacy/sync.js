@@ -32,6 +32,7 @@ function pruneOptimisticForSelected(id){
     if(item.state==='failed')continue;
     const appears=serverMessages.some(message=>message.role==='user'&&message.request_id&&message.request_id===item.requestId)||item.baselineMatches!==undefined&&landedCount(item)>item.baselineMatches||item.baselineMatches===undefined&&serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length)));
     if(appears){
+      if(typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,serverMessages);
       for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);
       optimistic.splice(index,1);
       removed=true
@@ -76,6 +77,8 @@ async function loadMessages(){
     shownRevision=data.revision;
     serverMessages=merged;
     messageCache.save(id,serverMessages,data.revision,shownStamp);
+    if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
+    if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
     pruneOptimisticForSelected(id);
     renderConversation();
     if(typeof showTask==='function')showTask();

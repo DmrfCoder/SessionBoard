@@ -175,6 +175,22 @@ async function sendDraft(){
     const data=await readJson(response);
     if(!response.ok)throw Error(data.error||'创建失败');
     if(draft!==d)return;
+    if(data.threadId&&imageIds.length){
+      const draftBlobs=[];
+      for(let i=0;i<pendingPhotos.length;i++){
+        const p=pendingPhotos[i];
+        const blob=p?._uploadedBlob||p?.file||null;
+        if(blob){
+          draftBlobs.push(blob);
+          if(i<imageIds.length&&typeof seedLocalUploadedImage==='function'&&typeof sessionUploadImagePath==='function'){
+            seedLocalUploadedImage(sessionUploadImagePath(data.threadId,imageIds[i]),blob,p?._uploadTransport||null)
+          }
+        }
+      }
+      if(draftBlobs.length&&typeof rememberDraftPhotoBlobs==='function'){
+        rememberDraftPhotoBlobs(data.threadId,text,draftBlobs,pendingPhotos[0]?._uploadTransport||null)
+      }
+    }
     $('send').textContent='正在启动…';
     await awaitNewSession(data);
     promptDrafts.save('new:'+d.root,'');

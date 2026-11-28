@@ -589,6 +589,12 @@ class Board(ThreadingHTTPServer):
             new_service = self._build_relay_service(new_settings)
             self._relay_service = new_service
             started = new_service.start()
+            try:
+                fsvc = self.feishu_service()
+                if fsvc is not None and hasattr(fsvc, 'sync_remote_identity'):
+                    fsvc.sync_remote_identity()
+            except Exception:
+                pass
             self.bump_event_seq()
             return started
 

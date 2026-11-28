@@ -193,6 +193,52 @@ export class ImageCache {
     return this.#broken;
   }
 
+  // Seed the cache directly from a locally uploaded Blob/File so the transcript displays it
+  // immediately without re-downloading over the network or relay, and persist to IndexedDB.
+  seed(path, blob) {
+    if (typeof path !== 'string' || !API_PATH.test(path)) return null;
+    if (!blob || typeof blob !== 'object') return null;
+    const size = typeof blob.size === 'number' ? blob.size : 0;
+    if (size <= 0) return null;
+    const existing = this.#entries.get(path);
+    if (existing?.url) {
+      this.#entries.delete(path);
+      this.#entries.set(path, existing);
+      existing.used = this.#now();
+      return existing.url;
+    }
+    let url = null;
+    try {
+      url = this.#URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+    if (!url) return null;
+    const entry = {url, size, used: this.#now(), unreferencedSince: null, pending: null, seeded: true};
+    this.#entries.delete(path);
+    this.#entries.set(path, entry);
+    if (this.#store && isPersistableImagePath(path) && size <= MAX_PERSIST_BYTES) {
+      Promise.resolve(this.#store.put(path, blob)).catch(() => {});
+    }
+    this.scheduleSweep();
+    return url;
+  }
+
+  isSeeded(path) {
+    return typeof path === 'string' && Boolean(this.#entries.get(path)?.seeded);
+  }
+
+  evict(path) {
+    if (typeof path !== 'string') return false;
+    const entry = this.#entries.get(path);
+    if (!entry) return false;
+    this.#entries.delete(path);
+    if (entry.url) {
+      try { this.#URL.revokeObjectURL(entry.url); } catch {}
+    }
+    return true;
+  }
+
   // An address now (string) or later (promise of a string).
   get(path) {
     if (typeof path !== 'string') return this.broken();

@@ -657,3 +657,116 @@ test('Tier 2 built bundle: real browser globals wire direct ImageCache + Indexed
   assert.equal(fetchCalls.length, 1, 'second page load serves immutable session image from IndexedDB with 0 network fetches');
   net2.transport.dispose();
 });
+
+test('Local uploaded image seeding: ImageCache.seed serves instant RAM blob, persists to IndexedDB, and attachManagedImage never flashes spinner before decode', async () => {
+  const fakeIdb = new FakeIndexedDB();
+  const urlEnv = makeFakeUrlApi();
+  const fetched = [];
+  const fetchImage = async (p) => {
+    fetched.push(p);
+    return {ok: true, status: 200, blob: async () => new Blob([PNG_BYTES], {type: 'image/png'})};
+  };
+  const timers = {setTimeout: () => 1, clearTimeout() {}};
+  const doc = {querySelectorAll: () => []};
+
+  const store1 = imagesMod.createIdbImageStore({indexedDB: fakeIdb});
+  const cache1 = new imagesMod.ImageCache({
+    fetchImage,
+    URL: urlEnv.api,
+    document: doc,
+    timers,
+    observe: false,
+    store: store1,
+  });
+  const net1 = createNet(createDirectTransport({base: '', fetch: fetchImage, images: cache1}));
+  const uploadPath = `/api/sessions/${SID_A}/uploads/Ab3_-Ab3_-Ab3_-Ab3_-Zz09.png`;
+  const localBlob = new Blob([PNG_BYTES], {type: 'image/png'});
+
+  // Seed directly from locally uploaded blob -> synchronous hit, 0 network requests.
+  const seededUrl = net1.seedImage(uploadPath, localBlob);
+  assert.match(seededUrl, /^blob:cache-test\//);
+  assert.equal(net1.isSeededImage(uploadPath), true);
+
+  let appliedSync = null;
+  net1.image(uploadPath, (u) => { appliedSync = u; });
+  assert.equal(appliedSync, seededUrl, 'seeded local upload resolves synchronously without Promise delay');
+  assert.equal(fetched.length, 0, 'seeded local upload must never trigger a network download');
+
+  // Wait for async IndexedDB persist, then open a brand-new cache -> still 0 network fetches!
+  await new Promise((r) => setTimeout(r, 30));
+  cache1.dispose();
+
+  const store2 = imagesMod.createIdbImageStore({indexedDB: fakeIdb});
+  const cache2 = new imagesMod.ImageCache({
+    fetchImage,
+    URL: urlEnv.api,
+    document: doc,
+    timers,
+    observe: false,
+    store: store2,
+  });
+  const reloadedUrl = await cache2.get(uploadPath);
+  assert.match(reloadedUrl, /^blob:cache-test\//);
+  assert.equal(fetched.length, 0, 'seeded local upload persists to IndexedDB and survives reload with 0 network fetches');
+
+  // Evict seeded entry -> subsequent get() fetches from network cleanly.
+  cache2.seed(`/api/sessions/${SID_A}/images/3/0`, localBlob);
+  assert.equal(cache2.isSeeded(`/api/sessions/${SID_A}/images/3/0`), true);
+  assert.equal(cache2.evict(`/api/sessions/${SID_A}/images/3/0`), true);
+  assert.equal(cache2.isSeeded(`/api/sessions/${SID_A}/images/3/0`), false);
+  await cache2.get(`/api/sessions/${SID_A}/images/3/0`);
+  assert.equal(fetched.length, 1);
+  cache2.dispose();
+
+  // attachManagedImage with sync blob URL where img.complete is initially false (WebKit/WKWebView decode frame):
+  // MUST NOT add .is-img-loading spinner!
+  const listeners = new Map();
+  const loadingClasses = new Set();
+  const fakeContainer = {
+    classList: {
+      add(c) { loadingClasses.add(c); },
+      remove(c) { loadingClasses.delete(c); },
+      contains(c) { return loadingClasses.has(c); },
+    },
+  };
+  const fakeImg = {
+    src: '',
+    complete: false,
+    naturalWidth: 0,
+    loading: '',
+    decoding: 'async',
+    dataset: {},
+    getAttribute(k) { return k === 'src' ? this.src : null; },
+    removeAttribute(k) { if (k === 'loading') this.loading = ''; },
+    addEventListener(ev, fn) { listeners.set(ev, fn); },
+    removeEventListener(ev) { listeners.delete(ev); },
+  };
+  const scope = {
+    Tatai: {
+      net: {
+        image(_p, apply) {
+          apply(seededUrl);
+          return Promise.resolve(seededUrl);
+        },
+        isSeededImage: () => true,
+        evictImage: () => true,
+      },
+    },
+    URL: urlEnv.api,
+    Map,
+    Set,
+    Date,
+    Number,
+    String,
+    Array,
+    RegExp,
+    Promise,
+    uiText: (_k, d) => d,
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('messages.js'), scope);
+  scope.attachManagedImage(fakeImg, fakeContainer, uploadPath);
+  assert.equal(fakeImg.src, seededUrl);
+  assert.equal(fakeContainer.classList.contains('is-img-loading'), false, 'sync local blob URL must never show loading spinner while decoding');
+  assert.equal(fakeImg.dataset.imgPending, undefined);
+});

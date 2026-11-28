@@ -99,9 +99,8 @@ def _is_loopback_host(host):
         return False
 
 
-def session_url(board, session_id):
-    """Build a direct session URL: relay HTTPS web shell when enabled, else local loopback."""
-    sid_q = quote(str(session_id or ''), safe='')
+def board_home_url(board, *, allow_loopback=False):
+    """Build the Tower dashboard home URL (without ?task=) when remote relay is enabled."""
     relay = None
     relay_fn = getattr(board, 'relay_settings', None)
     if callable(relay_fn):
@@ -137,9 +136,18 @@ def session_url(board, session_id):
                         raw_path = raw_path[:-len('/v1/agent')]
                     slug = str(relay.get('custom_slug') or '').strip().strip('/')
                     subpath = ('%s/%s' % (raw_path, slug)) if slug else raw_path
-                    return '%s://%s%s/?task=%s' % (web_scheme, authority, subpath, sid_q)
-    port = getattr(board, 'server_port', None) or paths.PORT
-    return 'http://%s:%s/?task=%s' % (paths.HOST, port, sid_q)
+                    return '%s://%s%s/' % (web_scheme, authority, subpath)
+    if allow_loopback:
+        port = getattr(board, 'server_port', None) or paths.PORT
+        return 'http://%s:%s/' % (paths.HOST, port)
+    return ''
+
+
+def session_url(board, session_id):
+    """Build a direct session URL: relay HTTPS web shell when enabled, else local loopback."""
+    sid_q = quote(str(session_id or ''), safe='')
+    base = board_home_url(board, allow_loopback=True)
+    return '%s?task=%s' % (base, sid_q)
 
 
 def _plain_summary(text, limit=760):
@@ -427,7 +435,7 @@ class FeishuService:
         agent_name = str(rcfg.get('agent_name') or '').strip() or remote_settings.default_agent_name()
         return relay_url, agent_name, allow_loopback
 
-    def _make_shared_channel(self, *, relay_url, identity, agent_name):
+    def _make_shared_channel(self, *, relay_url, identity, agent_name, board_url=''):
         opts = self._runtime_options
         factory = opts.get('shared_channel_factory')
         if callable(factory):
@@ -443,6 +451,7 @@ class FeishuService:
             'relay_url': relay_url,
             'identity': identity,
             'agent_name': agent_name,
+            'board_url': board_url,
             'on_card_action': self._on_raw_card_action,
             'on_binding_change': self._on_shared_binding_change,
             'on_state': self._on_longconn_state,
@@ -452,6 +461,19 @@ class FeishuService:
         if opts.get('reconnect_base') is not None:
             kwargs['reconnect_base'] = float(opts['reconnect_base'])
         return RelayFeishuChannel(**kwargs)
+
+    def sync_remote_identity(self):
+        """Push updated agent_name / board_url to RelayFeishuHub after remote settings change."""
+        try:
+            _, agent_name, _ = self._shared_relay_params()
+            burl = board_home_url(self.board)
+        except Exception:
+            return False
+        with self._lock:
+            ch = self._longconn if isinstance(self._longconn, RelayFeishuChannel) else None
+        if ch is None:
+            return False
+        return ch.sync_agent_meta(agent_name=agent_name, board_url=burl)
 
     def _ready_channel(self):
         """Return self._channel only when ready to deliver outbound messages (bound in shared mode)."""
@@ -935,7 +957,7 @@ class FeishuService:
                 and self._longconn.state not in ('stopped', 'failed')
             )
             if same_conn:
-                self._longconn.agent_name = agent_name
+                self._longconn.sync_agent_meta(agent_name=agent_name, board_url=board_home_url(self.board))
                 if self._longconn.bound and self._longconn.open_id:
                     merged_settings['recipient'] = {'type': 'open_id', 'id': self._longconn.open_id}
                 self._channel = self._longconn
@@ -970,6 +992,7 @@ class FeishuService:
                         relay_url=relay_url,
                         identity=identity,
                         agent_name=agent_name,
+                        board_url=board_home_url(self.board),
                     )
                     new_ch.start()
                     with self._lock:

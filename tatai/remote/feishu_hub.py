@@ -8,6 +8,7 @@ WebSocket long connection (receiving both ``im.message.receive_v1`` for 6-digit 
 
 import asyncio
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -16,11 +17,12 @@ import re
 import secrets
 import threading
 import time
+from urllib.parse import urlsplit
 
 from tatai.integrations.feishu import cards
 from tatai.integrations.feishu.api import FeishuApiClient
 from tatai.integrations.feishu.config import FeishuConfig, Recipient, Secret
-from tatai.integrations.feishu.errors import FeishuError, scrub
+from tatai.integrations.feishu.errors import FeishuApiError, FeishuError, scrub
 from tatai.integrations.feishu.longconn import LongConnectionClient
 
 LOG = logging.getLogger('tower.relay.feishu')
@@ -31,9 +33,43 @@ ACTION_WAIT_TIMEOUT = 2.2
 MAX_TRACKED_MESSAGES = 4000
 MAX_SEEN_MSG_EVENTS = 1024
 MAX_WS_JSON_BYTES = 128 * 1024
+TABS_PERM_COOLDOWN = 300.0
+FEISHU_PERM_DENIED_CODE = 99991672
 
 _SIX_DIGIT_RE = re.compile(r'(?<!\d)(\d{3})\s*(\d{3})(?!\d)')
 _AT_MENTION_RE = re.compile(r'@_user_\d+\s*')
+_BOARD_ENTRY_COMMANDS = frozenset({
+    '看板', '首页', '看板首页', '会话', '会话列表', '列表', '设备', '入口', '打开看板',
+    'board', 'home', 'menu', 'devices', '/board', '/home', '/menu',
+})
+
+
+def _normalize_board_url(url):
+    raw = str(url or '').strip()
+    if not raw or len(raw) > 2000:
+        return ''
+    parts = urlsplit(raw)
+    if parts.scheme not in ('http', 'https') or not parts.netloc:
+        return ''
+    path = parts.path or '/'
+    if not path.endswith('/'):
+        path += '/'
+    return f'{parts.scheme}://{parts.netloc}{path}'
+
+
+def _board_url_prefix(url):
+    norm = _normalize_board_url(url)
+    if not norm:
+        return ''
+    parts = urlsplit(norm)
+    segs = [s for s in parts.path.split('/') if s]
+    if len(segs) >= 2:
+        prefix_path = '/' + '/'.join(segs[:-1]) + '/'
+    elif len(segs) == 1:
+        prefix_path = '/' + segs[0] + '/'
+    else:
+        prefix_path = '/'
+    return f'{parts.scheme}://{parts.netloc}{prefix_path}'
 
 
 def load_feishu_bot_config(path):
@@ -59,7 +95,7 @@ def load_feishu_bot_config(path):
     return config, bot_name
 
 
-def _simple_card(title, template, body_text, *, subtitle=None, button=None):
+def _simple_card(title, template, body_text, *, subtitle=None, button=None, buttons=None):
     header = {
         'title': {'tag': 'plain_text', 'content': cards.clip(title, 100)},
         'template': template,
@@ -69,18 +105,28 @@ def _simple_card(title, template, body_text, *, subtitle=None, button=None):
     elements = [
         {'tag': 'div', 'text': {'tag': 'plain_text', 'content': cards.clip(body_text, 800)}},
     ]
-    if button is not None:
+    btn_list = list(buttons) if buttons else ([button] if button is not None else [])
+    if btn_list:
         elements.append({
             'tag': 'column_set',
             'flex_mode': 'flow',
             'horizontal_spacing': 'small',
-            'columns': [{'tag': 'column', 'width': 'auto', 'elements': [button]}],
+            'columns': [{'tag': 'column', 'width': 'auto', 'elements': [b]} for b in btn_list],
         })
     return {
         'schema': '2.0',
         'config': {'update_multi': True, 'summary': {'content': cards.clip(title, 60)}},
         'header': header,
         'body': {'elements': elements},
+    }
+
+
+def _url_button(label, url, *, primary=False):
+    return {
+        'tag': 'button',
+        'type': 'primary_filled' if primary else 'default',
+        'text': {'tag': 'plain_text', 'content': cards.clip(label, 36)},
+        'behaviors': [{'type': 'open_url', 'default_url': url}],
     }
 
 
@@ -101,14 +147,43 @@ def _bind_confirm_card(agent_name, bind_token):
     )
 
 
-def _bind_done_card(agent_name):
+def _bind_done_card(agent_name, *, board_url=''):
     label = cards.clip(agent_name or '我的电脑', 48)
+    btns = [_url_button('打开看板首页', board_url, primary=True)] if board_url else None
     return _simple_card(
         'Tower 绑定成功',
         'green',
-        f'已成功绑定电脑端「{label}」。\n后续任务完成通知、权限审批与模型提问卡片将直接推送到这里（发送「状态」可查看连接，发送「解绑」可解除绑定）。',
+        f'已成功绑定电脑端「{label}」。\n后续任务完成通知、权限审批与模型提问卡片将直接推送到这里（发送「看板」可随时打开看板首页，发送「状态」查看连接，发送「解绑」解除绑定）。',
         subtitle=label,
+        buttons=btns,
     )
+
+
+def _dashboard_entry_card(devices, *, title='Tower 看板首页'):
+    """Build a quick-entry card with one direct Home button per bound device."""
+    if not devices:
+        return _simple_card(
+            '当前未绑定 Tower 看板',
+            'blue',
+            '请在电脑端打开 Tower → 设置 → 通知与集成（飞书），点击「生成 6 位绑定码」并发送到这里即可完成绑定。',
+        )
+    lines = []
+    buttons = []
+    multi = len(devices) > 1
+    for idx, dev in enumerate(devices):
+        name = cards.clip(dev.get('agent_name') or f'设备 {idx + 1}', 28)
+        status = '在线' if dev.get('online') else '离线'
+        url = dev.get('board_url') or ''
+        lines.append(f'• {name}（{status}）' + ('' if url else ' · 尚未配置远程入口'))
+        if url:
+            btn_label = f'打开 {name}' if multi else '打开看板首页'
+            buttons.append(_url_button(btn_label, url, primary=(idx == 0)))
+    body = '\n'.join(lines)
+    if buttons:
+        body += '\n\n点击下方按钮进入对应设备的看板首页，查看会话列表。'
+    else:
+        body += '\n\n请在电脑端打开 Tower → 设置 → 远程访问，启用远程访问并设置专属地址后再打开网页看板。'
+    return _simple_card(title, 'blue', body, buttons=buttons)
 
 
 class _AgentWsHandle:
@@ -142,6 +217,8 @@ class RelayFeishuHub:
         longconn_factory=None,
         clock=time.time,
         action_timeout=ACTION_WAIT_TIMEOUT,
+        board_url_resolver=None,
+        board_base_url='',
     ):
         self.config = config
         self.bot_name = bot_name
@@ -152,19 +229,56 @@ class RelayFeishuHub:
         self._longconn_factory = longconn_factory or (
             lambda **kw: LongConnectionClient(config, **kw)
         )
+        self._board_url_resolver = board_url_resolver
+        self._board_base_url = str(board_base_url or '').rstrip('/')
         self.longconn = None
         self._loop = None
+        self._tabs_executor = None
 
         self._lock = threading.RLock()
-        self._bindings = {}           # agent_id_hex -> {'open_id', 'bound_at', 'agent_name'}
+        self._bindings = {}           # agent_id_hex -> {'open_id', 'bound_at', 'agent_name', 'board_url'}
+        self._user_chats = {}         # open_id -> p2p chat_id ('oc_...')
         self._messages = OrderedDict()  # message_id -> {'agent_id', 'open_id', 'at'}
-        self._pending_codes = {}      # 6-digit str -> {'agent_id', 'agent_name', 'expires_at'}
-        self._pending_cards = {}      # token -> {'agent_id', 'agent_name', 'expected_open_id', 'expires_at'}
+        self._pending_codes = {}      # 6-digit str -> {'agent_id', 'agent_name', 'board_url', 'expires_at'}
+        self._pending_cards = {}      # token -> {'agent_id', 'agent_name', 'board_url', 'expected_open_id', 'expires_at'}
         self._seen_msg_events = OrderedDict()
         self._agents = {}             # agent_id_hex -> _AgentWsHandle
         self._pending_actions = {}    # req_id -> (threading.Event, list_box)
+        self._tabs_perm_blocked_until = 0.0
+        self._tabs_perm_logged = False
+        self._backfill_attempted = set()
+        self._tabs_inflight = set()
+        self._tabs_dirty = set()
+        self._loaded_message_open_ids = set()
 
         self._load_state()
+
+    def set_board_url_resolver(self, resolver, *, board_base_url=''):
+        with self._lock:
+            self._board_url_resolver = resolver
+            if board_base_url:
+                self._board_base_url = str(board_base_url).rstrip('/')
+
+    def on_agent_slug_updated(self, agent_id_hex, slug):
+        aid = str(agent_id_hex or '').strip().lower()
+        clean_slug = str(slug or '').strip().strip('/')
+        if not aid or not clean_slug:
+            return
+        with self._lock:
+            base = self._board_base_url
+            url = _normalize_board_url(f'{base}/{clean_slug}/') if base else ''
+            binding = self._bindings.get(aid)
+            if not isinstance(binding, dict):
+                return
+            open_id = binding.get('open_id') or ''
+            changed = False
+            if url and binding.get('board_url') != url:
+                binding['board_url'] = url
+                changed = True
+        if changed:
+            self._save_state()
+        if open_id:
+            self._schedule_chat_tabs_sync(open_id)
 
     def _load_state(self):
         if not self.state_file or not self.state_file.is_file():
@@ -176,11 +290,18 @@ class RelayFeishuHub:
             for aid, item in (doc.get('bindings') or {}).items():
                 if (isinstance(aid, str) and len(aid) == 64 and isinstance(item, dict)
                         and isinstance(item.get('open_id'), str) and item['open_id'].startswith('ou_')):
-                    self._bindings[aid] = {
+                    entry = {
                         'open_id': item['open_id'],
                         'bound_at': float(item.get('bound_at') or 0.0),
                         'agent_name': str(item.get('agent_name') or '我的电脑')[:64],
                     }
+                    burl = _normalize_board_url(item.get('board_url'))
+                    if burl:
+                        entry['board_url'] = burl
+                    self._bindings[aid] = entry
+            for oid, cid in (doc.get('user_chats') or {}).items():
+                if isinstance(oid, str) and oid.startswith('ou_') and isinstance(cid, str) and cid.startswith('oc_'):
+                    self._user_chats[oid] = cid
             for mid, item in (doc.get('messages') or {}).items():
                 if (isinstance(mid, str) and mid and isinstance(item, dict)
                         and isinstance(item.get('agent_id'), str) and isinstance(item.get('open_id'), str)):
@@ -189,6 +310,7 @@ class RelayFeishuHub:
                         'open_id': item['open_id'],
                         'at': float(item.get('at') or 0.0),
                     }
+                    self._loaded_message_open_ids.add(item['open_id'])
             while len(self._messages) > MAX_TRACKED_MESSAGES:
                 self._messages.popitem(last=False)
         except Exception:
@@ -202,7 +324,8 @@ class RelayFeishuHub:
                 self._messages.popitem(last=False)
             payload = {
                 'version': 1,
-                'bindings': dict(self._bindings),
+                'bindings': {aid: dict(info) for aid, info in self._bindings.items()},
+                'user_chats': dict(self._user_chats),
                 'messages': dict(self._messages),
             }
         try:
@@ -218,6 +341,8 @@ class RelayFeishuHub:
 
     def start(self, loop=None):
         self._loop = loop or asyncio.get_running_loop()
+        if self._tabs_executor is None:
+            self._tabs_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='feishu-tabs')
         if self.longconn is None:
             self.longconn = self._longconn_factory(
                 on_card_action=self._on_feishu_card_action,
@@ -225,6 +350,14 @@ class RelayFeishuHub:
                 on_state=self._on_longconn_state,
             )
             self.longconn.start()
+        with self._lock:
+            bound_open_ids = sorted({
+                info['open_id']
+                for info in self._bindings.values()
+                if info.get('open_id')
+            })
+        for oid in bound_open_ids:
+            self._schedule_chat_tabs_sync(oid, allow_backfill=True)
         return self
 
     async def stop(self):
@@ -232,6 +365,10 @@ class RelayFeishuHub:
         self.longconn = None
         if lc is not None:
             await asyncio.to_thread(lc.stop, 3.0)
+        ex = self._tabs_executor
+        self._tabs_executor = None
+        if ex is not None:
+            ex.shutdown(wait=False)
         with self._lock:
             handles = list(self._agents.values())
             self._agents.clear()
@@ -316,16 +453,258 @@ class RelayFeishuHub:
         for aid in targets:
             self._notify_agent_binding(aid)
 
-    def _complete_binding(self, agent_id_hex, open_id, agent_name='我的电脑'):
+    def _resolve_board_url_locked(self, agent_id_hex, binding=None):
+        stored = _normalize_board_url((binding or {}).get('board_url'))
+        if stored:
+            return stored
+        resolver = self._board_url_resolver
+        if callable(resolver):
+            try:
+                resolved = _normalize_board_url(resolver(agent_id_hex))
+                if resolved:
+                    return resolved
+            except Exception:
+                pass
+        return ''
+
+    def _devices_for_open_id(self, open_id):
+        with self._lock:
+            rows = [
+                (aid, dict(info), aid in self._agents, self._resolve_board_url_locked(aid, info))
+                for aid, info in self._bindings.items()
+                if info.get('open_id') == open_id
+            ]
+        rows.sort(key=lambda r: (float(r[1].get('bound_at') or 0.0), r[0]))
+        return [
+            {
+                'agent_id': aid,
+                'agent_name': info.get('agent_name') or '我的电脑',
+                'online': online,
+                'board_url': board_url,
+            }
+            for aid, info, online, board_url in rows
+        ]
+
+    def _record_user_chat(self, open_id, chat_id, *, trigger_sync=True):
+        oid = str(open_id or '').strip()
+        cid = str(chat_id or '').strip()
+        if not oid.startswith('ou_') or not cid.startswith('oc_'):
+            return False
+        changed = False
+        has_bindings = False
+        with self._lock:
+            if self._user_chats.get(oid) != cid:
+                self._user_chats[oid] = cid
+                changed = True
+            has_bindings = self._bound_device_count_for_open_id_locked(oid) > 0
+        if changed:
+            self._save_state()
+            if trigger_sync and has_bindings:
+                self._schedule_chat_tabs_sync(oid)
+        return changed
+
+    def _desired_chat_tabs_for_open_id(self, open_id):
+        devices = [d for d in self._devices_for_open_id(open_id) if d.get('board_url')]
+        if not devices:
+            return []
+        if len(devices) == 1:
+            return [('看板首页', devices[0]['board_url'])]
+        seen_names = {}
+        out = []
+        for idx, dev in enumerate(devices):
+            base_name = cards.clip(dev.get('agent_name') or f'设备 {idx + 1}', 20) or f'设备 {idx + 1}'
+            count = seen_names.get(base_name, 0) + 1
+            seen_names[base_name] = count
+            label = base_name if count == 1 else f'{cards.clip(base_name, 16)} {count}'
+            out.append((label, dev['board_url']))
+        return out[:18]
+
+    def _managed_tab_prefixes_for_open_id(self, open_id):
+        prefixes = set()
+        with self._lock:
+            if self._board_base_url:
+                prefixes.add(self._board_base_url.rstrip('/') + '/')
+            for aid, info in self._bindings.items():
+                if info.get('open_id') == open_id:
+                    burl = self._resolve_board_url_locked(aid, info)
+                    pref = _board_url_prefix(burl)
+                    if pref:
+                        prefixes.add(pref)
+        return prefixes
+
+    def _schedule_chat_tabs_sync(self, open_id, *, allow_backfill=False):
+        oid = str(open_id or '').strip()
+        if not oid.startswith('ou_'):
+            return
+        ex = self._tabs_executor
+        if ex is None:
+            return
+        with self._lock:
+            if oid in self._tabs_inflight:
+                self._tabs_dirty.add(oid)
+                return
+            self._tabs_inflight.add(oid)
+        try:
+            ex.submit(self._run_chat_tabs_sync, oid, allow_backfill)
+        except RuntimeError:
+            with self._lock:
+                self._tabs_inflight.discard(oid)
+
+    def _run_chat_tabs_sync(self, open_id, allow_backfill=False):
+        while True:
+            try:
+                self.sync_chat_tabs_for_open_id(open_id, allow_backfill=allow_backfill)
+            except Exception as exc:
+                LOG.debug('feishu chat tabs sync error for %s: %s', open_id, scrub(exc, 160))
+            with self._lock:
+                if open_id in self._tabs_dirty:
+                    self._tabs_dirty.discard(open_id)
+                    allow_backfill = False
+                    continue
+                self._tabs_inflight.discard(open_id)
+                return
+
+    def sync_chat_tabs_for_open_id(self, open_id, *, allow_backfill=False):
+        """Idempotently sync Tower dashboard-home chat tabs for a user's p2p bot chat."""
+        oid = str(open_id or '').strip()
+        if not oid.startswith('ou_'):
+            return False
+        now = self._clock()
+        with self._lock:
+            if now < self._tabs_perm_blocked_until:
+                return False
+            chat_id = self._user_chats.get(oid) or ''
+            backfill_mid = ''
+            if not chat_id and allow_backfill and oid in self._loaded_message_open_ids and oid not in self._backfill_attempted:
+                self._backfill_attempted.add(oid)
+                for mid, info in reversed(list(self._messages.items())):
+                    if info.get('open_id') == oid:
+                        backfill_mid = mid
+                        break
+        if not chat_id and backfill_mid:
+            try:
+                chat_id = self.api.get_message_chat_id(backfill_mid)
+            except FeishuError as exc:
+                LOG.debug('feishu chat_id backfill skipped for %s: %s', oid, scrub(exc, 120))
+                chat_id = ''
+            if chat_id:
+                self._record_user_chat(oid, chat_id, trigger_sync=False)
+        if not chat_id:
+            return False
+
+        desired = self._desired_chat_tabs_for_open_id(oid)
+        prefixes = self._managed_tab_prefixes_for_open_id(oid)
+        for _, url in desired:
+            pref = _board_url_prefix(url)
+            if pref:
+                prefixes.add(pref)
+        if not prefixes and not desired:
+            return False
+
+        try:
+            existing_tabs = self.api.list_chat_tabs(chat_id)
+        except FeishuApiError as exc:
+            if exc.code == FEISHU_PERM_DENIED_CODE:
+                with self._lock:
+                    self._tabs_perm_blocked_until = self._clock() + TABS_PERM_COOLDOWN
+                    should_log = not self._tabs_perm_logged
+                    self._tabs_perm_logged = True
+                if should_log:
+                    LOG.info(
+                        'feishu chat tabs sync paused: app lacks im:chat.tabs:read / im:chat.tabs:write_only (%s)',
+                        scrub(exc, 140),
+                    )
+                return False
+            LOG.warning('feishu list_chat_tabs failed for %s: %s', chat_id, scrub(exc, 160))
+            return False
+        except FeishuError as exc:
+            LOG.warning('feishu list_chat_tabs failed for %s: %s', chat_id, scrub(exc, 160))
+            return False
+
+        managed = []
+        for tab in existing_tabs:
+            if not isinstance(tab, dict) or tab.get('tab_type') != 'url':
+                continue
+            content = tab.get('tab_content') if isinstance(tab.get('tab_content'), dict) else {}
+            url = _normalize_board_url(content.get('url'))
+            if url and any(url.startswith(p) for p in prefixes):
+                managed.append({
+                    'tab_id': str(tab.get('tab_id') or ''),
+                    'tab_name': str(tab.get('tab_name') or ''),
+                    'url': url,
+                })
+
+        current_pairs = [(t['tab_name'], t['url']) for t in managed]
+        if current_pairs == desired:
+            return True
+
+        try:
+            to_update = []
+            shared_len = min(len(managed), len(desired))
+            for idx in range(shared_len):
+                cur = managed[idx]
+                want_name, want_url = desired[idx]
+                if cur['tab_id'] and (cur['tab_name'] != want_name or cur['url'] != want_url):
+                    to_update.append({
+                        'tab_id': cur['tab_id'],
+                        'tab_name': want_name,
+                        'tab_type': 'url',
+                        'tab_content': {'url': want_url},
+                    })
+            if to_update:
+                self.api.update_chat_tabs(chat_id, to_update)
+            if len(desired) > len(managed):
+                to_create = [
+                    {
+                        'tab_name': want_name,
+                        'tab_type': 'url',
+                        'tab_content': {'url': want_url},
+                    }
+                    for want_name, want_url in desired[len(managed):]
+                ]
+                self.api.create_chat_tabs(chat_id, to_create)
+            elif len(managed) > len(desired):
+                to_delete = [t['tab_id'] for t in managed[len(desired):] if t['tab_id']]
+                if to_delete:
+                    self.api.delete_chat_tabs(chat_id, to_delete)
+            return True
+        except FeishuApiError as exc:
+            if exc.code == FEISHU_PERM_DENIED_CODE:
+                with self._lock:
+                    self._tabs_perm_blocked_until = self._clock() + TABS_PERM_COOLDOWN
+                    should_log = not self._tabs_perm_logged
+                    self._tabs_perm_logged = True
+                if should_log:
+                    LOG.info(
+                        'feishu chat tabs write paused: app lacks im:chat.tabs:write_only (%s)',
+                        scrub(exc, 140),
+                    )
+                return False
+            LOG.warning('feishu chat tabs update failed for %s: %s', chat_id, scrub(exc, 160))
+            return False
+        except FeishuError as exc:
+            LOG.warning('feishu chat tabs update failed for %s: %s', chat_id, scrub(exc, 160))
+            return False
+
+    def _complete_binding(self, agent_id_hex, open_id, agent_name='我的电脑', *, board_url='', chat_id=''):
         now = self._clock()
         clean_name = cards.clip(agent_name or '我的电脑', 48) or '我的电脑'
+        clean_url = _normalize_board_url(board_url)
         with self._lock:
-            prev_open_id = (self._bindings.get(agent_id_hex) or {}).get('open_id') or ''
-            self._bindings[agent_id_hex] = {
+            prev_binding = self._bindings.get(agent_id_hex) or {}
+            prev_open_id = prev_binding.get('open_id') or ''
+            if not clean_url:
+                clean_url = self._resolve_board_url_locked(agent_id_hex, prev_binding)
+            entry = {
                 'open_id': open_id,
                 'bound_at': now,
                 'agent_name': clean_name,
             }
+            if clean_url:
+                entry['board_url'] = clean_url
+            self._bindings[agent_id_hex] = entry
+            if chat_id and str(chat_id).startswith('oc_'):
+                self._user_chats[open_id] = str(chat_id).strip()
             for code, info in list(self._pending_codes.items()):
                 if info['agent_id'] == agent_id_hex or info['expires_at'] <= now:
                     self._pending_codes.pop(code, None)
@@ -334,14 +713,21 @@ class RelayFeishuHub:
                     self._pending_cards.pop(tok, None)
         self._save_state()
         self._notify_open_id_bindings(open_id, extra_agent_ids=(agent_id_hex,))
+        self._schedule_chat_tabs_sync(open_id)
         if prev_open_id and prev_open_id != open_id:
             self._notify_open_id_bindings(prev_open_id)
-        return clean_name
+            self._schedule_chat_tabs_sync(prev_open_id)
+        return clean_name, clean_url
 
     # -- Feishu inbound events (worker threads of LongConnectionClient) ------------------------
 
     def _on_feishu_event(self, event_type, event):
-        if event_type != 'im.message.receive_v1' or not isinstance(event, dict):
+        if not isinstance(event, dict):
+            return
+        if event_type == 'application.bot.menu_v6':
+            self._on_bot_menu_event(event)
+            return
+        if event_type != 'im.message.receive_v1':
             return
         header = event.get('header') if isinstance(event.get('header'), dict) else {}
         event_id = str(header.get('event_id') or '')
@@ -363,6 +749,10 @@ class RelayFeishuHub:
             return
 
         message = body.get('message') if isinstance(body.get('message'), dict) else {}
+        chat_type = str(message.get('chat_type') or '').strip().lower()
+        chat_id = str(message.get('chat_id') or '').strip()
+        if chat_id.startswith('oc_') and chat_type in ('p2p', ''):
+            self._record_user_chat(open_id, chat_id)
         msg_type = str(message.get('message_type') or '')
         raw_content = str(message.get('content') or '')
         text = ''
@@ -389,12 +779,14 @@ class RelayFeishuHub:
                     matched_entry = dict(entry)
                     self._pending_codes.pop(code, None)
             if matched_entry is not None:
-                label = self._complete_binding(
+                label, board_url = self._complete_binding(
                     matched_entry['agent_id'],
                     open_id,
                     matched_entry.get('agent_name') or '我的电脑',
+                    board_url=matched_entry.get('board_url') or '',
+                    chat_id=chat_id if chat_type in ('p2p', '') else '',
                 )
-                self._safe_reply_card(open_id, _bind_done_card(label))
+                self._safe_reply_card(open_id, _bind_done_card(label, board_url=board_url))
             else:
                 self._safe_reply_card(
                     open_id,
@@ -417,6 +809,7 @@ class RelayFeishuHub:
                 self._save_state()
                 for aid in removed:
                     self._notify_agent_binding(aid)
+                self._schedule_chat_tabs_sync(open_id)
                 self._safe_reply_card(
                     open_id,
                     _simple_card('已解除绑定', 'grey', f'已解除 {len(removed)} 台 Tower 电脑的飞书通知绑定。'),
@@ -428,14 +821,15 @@ class RelayFeishuHub:
                 )
             return
 
+        if lower in _BOARD_ENTRY_COMMANDS:
+            devices = self._devices_for_open_id(open_id)
+            self._safe_reply_card(open_id, _dashboard_entry_card(devices))
+            self._schedule_chat_tabs_sync(open_id)
+            return
+
         if lower in ('状态', 'status', '/status'):
-            with self._lock:
-                mine = [
-                    (aid, info, aid in self._agents)
-                    for aid, info in self._bindings.items()
-                    if info.get('open_id') == open_id
-                ]
-            if not mine:
+            devices = self._devices_for_open_id(open_id)
+            if not devices:
                 self._safe_reply_card(
                     open_id,
                     _simple_card(
@@ -445,18 +839,11 @@ class RelayFeishuHub:
                     ),
                 )
             else:
-                lines = [
-                    f"• {info.get('agent_name') or '我的电脑'}（{'在线' if online else '离线'}）"
-                    for _, info, online in mine
-                ]
                 self._safe_reply_card(
                     open_id,
-                    _simple_card(
-                        f'已绑定 {len(mine)} 台 Tower 电脑',
-                        'green',
-                        '\n'.join(lines) + '\n\n如需解除绑定，可发送「解绑」。',
-                    ),
+                    _dashboard_entry_card(devices, title=f'已绑定 {len(devices)} 台 Tower 电脑'),
                 )
+                self._schedule_chat_tabs_sync(open_id)
             return
 
         self._safe_reply_card(
@@ -464,13 +851,38 @@ class RelayFeishuHub:
             _simple_card(
                 'Tower 飞书通知助手',
                 'blue',
-                '绑定步骤：\n1. 在电脑打开 Tower → 设置 → 通知与集成（飞书）\n2. 点击「生成 6 位绑定码」，将 6 位数字直接发送到这里即可绑定\n\n常用指令：发送「状态」查看已绑定电脑，发送「解绑」解除绑定。',
+                '绑定步骤：\n1. 在电脑打开 Tower → 设置 → 通知与集成（飞书）\n2. 点击「生成 6 位绑定码」，将 6 位数字直接发送到这里即可绑定\n\n常用指令：发送「看板」打开看板首页，发送「状态」查看已绑定电脑，发送「解绑」解除绑定。',
             ),
         )
 
+    def _on_bot_menu_event(self, event):
+        header = event.get('header') if isinstance(event.get('header'), dict) else {}
+        event_id = str(header.get('event_id') or '')
+        if event_id:
+            with self._lock:
+                if event_id in self._seen_msg_events:
+                    return
+                self._seen_msg_events[event_id] = True
+                while len(self._seen_msg_events) > MAX_SEEN_MSG_EVENTS:
+                    self._seen_msg_events.popitem(last=False)
+        body = event.get('event') if isinstance(event.get('event'), dict) else {}
+        operator = body.get('operator') if isinstance(body.get('operator'), dict) else {}
+        op_id = operator.get('operator_id') if isinstance(operator.get('operator_id'), dict) else {}
+        open_id = str(op_id.get('open_id') or operator.get('open_id') or '').strip()
+        if not open_id.startswith('ou_'):
+            return
+        devices = self._devices_for_open_id(open_id)
+        self._safe_reply_card(open_id, _dashboard_entry_card(devices))
+        self._schedule_chat_tabs_sync(open_id)
+
     def _safe_reply_card(self, open_id, card):
         try:
-            self.api.send_card('open_id', open_id, card)
+            if hasattr(self.api, 'send_card_ex'):
+                _, chat_id = self.api.send_card_ex('open_id', open_id, card)
+                if chat_id:
+                    self._record_user_chat(open_id, chat_id)
+            else:
+                self.api.send_card('open_id', open_id, card)
         except Exception as exc:
             LOG.warning('feishu hub reply card failed: %s', scrub(exc, 160))
 
@@ -489,6 +901,7 @@ class RelayFeishuHub:
         operator_open_id = str(operator.get('open_id') or '').strip()
         context = body.get('context') if isinstance(body.get('context'), dict) else {}
         message_id = str(context.get('open_message_id') or '').strip()
+        open_chat_id = str(context.get('open_chat_id') or '').strip()
 
         # 1. Shared-bot email / open_id confirmation card
         if isinstance(value, dict) and isinstance(value.get('tt_bind'), str):
@@ -505,10 +918,16 @@ class RelayFeishuHub:
                     entry = None
             if entry is None or not operator_open_id.startswith('ou_'):
                 return {'toast': {'type': 'warning', 'content': '该绑定确认卡已过期，请在电脑端重新发送'}}
-            label = self._complete_binding(entry['agent_id'], operator_open_id, entry.get('agent_name') or '我的电脑')
+            label, board_url = self._complete_binding(
+                entry['agent_id'],
+                operator_open_id,
+                entry.get('agent_name') or '我的电脑',
+                board_url=entry.get('board_url') or '',
+                chat_id=open_chat_id,
+            )
             return {
                 'toast': {'type': 'success', 'content': '已成功绑定 Tower 看板'},
-                'card': {'type': 'raw', 'data': _bind_done_card(label)},
+                'card': {'type': 'raw', 'data': _bind_done_card(label, board_url=board_url)},
             }
 
         # 2. Regular session approval / question / test card routed back to owning desktop agent
@@ -518,6 +937,8 @@ class RelayFeishuHub:
             return {'toast': {'type': 'warning', 'content': '卡片记录已过期，请打开网页看板处理'}}
         if operator_open_id != owner['open_id']:
             return {'toast': {'type': 'error', 'content': '仅绑定该看板的本人可操作此卡片'}}
+        if open_chat_id.startswith('oc_'):
+            self._record_user_chat(operator_open_id, open_chat_id)
 
         agent_id_hex = owner['agent_id']
         loop = self._loop
@@ -578,14 +999,16 @@ class RelayFeishuHub:
             'open_id': binding['open_id'] if binding else '',
             'bound_at': binding['bound_at'] if binding else None,
             'agent_name': binding.get('agent_name') if binding else '',
+            'board_url': self._resolve_board_url_locked(agent_id_hex, binding) if binding else '',
             'bound_device_count': device_count,
             'pending_code': pending_code,
             'code_expires_at': code_expires_at,
         }
 
-    def _generate_bind_code(self, agent_id_hex, agent_name):
+    def _generate_bind_code(self, agent_id_hex, agent_name, board_url=''):
         now = self._clock()
         clean_name = cards.clip(agent_name or '我的电脑', 48) or '我的电脑'
+        clean_url = _normalize_board_url(board_url)
         with self._lock:
             for old_code, info in list(self._pending_codes.items()):
                 if info['agent_id'] == agent_id_hex or info['expires_at'] <= now:
@@ -598,6 +1021,7 @@ class RelayFeishuHub:
             self._pending_codes[code] = {
                 'agent_id': agent_id_hex,
                 'agent_name': clean_name,
+                'board_url': clean_url,
                 'expires_at': expires_at,
             }
         return code, expires_at
@@ -638,7 +1062,11 @@ class RelayFeishuHub:
                         waiter[1].append(msg.get('response'))
                         waiter[0].set()
                 elif mtype == 'request_bind_code':
-                    code, exp = self._generate_bind_code(agent_id_hex, str(msg.get('agent_name') or ''))
+                    code, exp = self._generate_bind_code(
+                        agent_id_hex,
+                        str(msg.get('agent_name') or ''),
+                        board_url=str(msg.get('board_url') or ''),
+                    )
                     await handle.send_json({
                         'type': 'reply',
                         'req_id': req_id,
@@ -654,6 +1082,7 @@ class RelayFeishuHub:
                         str(msg.get('id_type') or ''),
                         str(msg.get('id') or ''),
                         str(msg.get('agent_name') or ''),
+                        str(msg.get('board_url') or ''),
                     )
                     reply.update({'type': 'reply', 'req_id': req_id})
                     await handle.send_json(reply)
@@ -663,21 +1092,32 @@ class RelayFeishuHub:
                     if old_binding is not None:
                         self._save_state()
                     await handle.send_json({'type': 'reply', 'req_id': req_id, 'ok': True, 'bound': False})
+                    old_open_id = (old_binding or {}).get('open_id') or ''
                     self._notify_open_id_bindings(
-                        (old_binding or {}).get('open_id') or '',
+                        old_open_id,
                         extra_agent_ids=(agent_id_hex,),
                     )
+                    if old_open_id:
+                        self._schedule_chat_tabs_sync(old_open_id)
                 elif mtype == 'update_agent_name':
                     clean_name = cards.clip(str(msg.get('agent_name') or ''), 48)
-                    changed_name = False
-                    if clean_name:
-                        with self._lock:
-                            b = self._bindings.get(agent_id_hex)
-                            if isinstance(b, dict) and b.get('agent_name') != clean_name:
+                    clean_url = _normalize_board_url(msg.get('board_url'))
+                    changed_meta = False
+                    owner_open_id = ''
+                    with self._lock:
+                        b = self._bindings.get(agent_id_hex)
+                        if isinstance(b, dict):
+                            owner_open_id = b.get('open_id') or ''
+                            if clean_name and b.get('agent_name') != clean_name:
                                 b['agent_name'] = clean_name
-                                changed_name = True
-                    if changed_name:
+                                changed_meta = True
+                            if clean_url and b.get('board_url') != clean_url:
+                                b['board_url'] = clean_url
+                                changed_meta = True
+                    if changed_meta:
                         self._save_state()
+                        if owner_open_id:
+                            self._schedule_chat_tabs_sync(owner_open_id)
                     if req_id:
                         await handle.send_json({'type': 'reply', 'req_id': req_id, 'ok': True})
                 elif mtype == 'send_message':
@@ -694,7 +1134,7 @@ class RelayFeishuHub:
                 if self._agents.get(agent_id_hex) is handle:
                     self._agents.pop(agent_id_hex, None)
 
-    def _do_bind_by_identifier(self, agent_id_hex, id_type, target_id, agent_name):
+    def _do_bind_by_identifier(self, agent_id_hex, id_type, target_id, agent_name, board_url=''):
         id_type = id_type.strip()
         target_id = target_id.strip()
         if id_type not in ('email', 'open_id'):
@@ -705,11 +1145,13 @@ class RelayFeishuHub:
             return {'ok': False, 'error': scrub(exc, 160)}
         tok = secrets.token_urlsafe(18)
         clean_name = cards.clip(agent_name or '我的电脑', 48) or '我的电脑'
+        clean_url = _normalize_board_url(board_url)
         now = self._clock()
         with self._lock:
             self._pending_cards[tok] = {
                 'agent_id': agent_id_hex,
                 'agent_name': clean_name,
+                'board_url': clean_url,
                 'expected_open_id': target_id if id_type == 'open_id' else '',
                 'expires_at': now + BIND_CARD_TTL,
             }
@@ -729,14 +1171,21 @@ class RelayFeishuHub:
         open_id = binding['open_id']
         msg_type = msg.get('msg_type')
         idem = msg.get('idempotency_key')
+        chat_id = ''
         try:
             if msg_type == 'text':
-                mid = self.api.send_text('open_id', open_id, str(msg.get('text') or ''), idem)
+                if hasattr(self.api, 'send_text_ex'):
+                    mid, chat_id = self.api.send_text_ex('open_id', open_id, str(msg.get('text') or ''), idem)
+                else:
+                    mid = self.api.send_text('open_id', open_id, str(msg.get('text') or ''), idem)
             else:
                 card = msg.get('card')
                 if not isinstance(card, dict):
                     return {'ok': False, 'error': '卡片内容格式无效'}
-                mid = self.api.send_card('open_id', open_id, card, idem)
+                if hasattr(self.api, 'send_card_ex'):
+                    mid, chat_id = self.api.send_card_ex('open_id', open_id, card, idem)
+                else:
+                    mid = self.api.send_card('open_id', open_id, card, idem)
         except FeishuError as exc:
             return {'ok': False, 'error': scrub(exc, 200)}
 
@@ -746,7 +1195,10 @@ class RelayFeishuHub:
             self._messages[mid] = {'agent_id': agent_id_hex, 'open_id': open_id, 'at': now}
             while len(self._messages) > MAX_TRACKED_MESSAGES:
                 self._messages.popitem(last=False)
-        self._save_state()
+        if chat_id:
+            self._record_user_chat(open_id, chat_id)
+        else:
+            self._save_state()
         return {'ok': True, 'message_id': mid}
 
     def _do_update_card(self, agent_id_hex, msg):

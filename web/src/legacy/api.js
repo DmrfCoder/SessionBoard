@@ -46,15 +46,25 @@ async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=
       if(slot>=total)return;
       const photo=photos[start+slot];
       try{
+        const uploadTransport=typeof Tatai!=='undefined'?Tatai.net?.transport:null;
+        const seedSessionUrl=(imageId,returnedUrl,blob)=>{
+          if(typeof seedLocalUploadedImage!=='function'||!blob||!imageId)return;
+          const path=(typeof returnedUrl==='string'&&returnedUrl.startsWith('/api/'))
+            ?returnedUrl
+            :(targetCtx?.sessionId&&typeof sessionUploadImagePath==='function'?sessionUploadImagePath(targetCtx.sessionId,imageId):'');
+          if(path)seedLocalUploadedImage(path,blob,photo?._uploadTransport||uploadTransport)
+        };
         const pre=photo?.preUpload;
         if(matchesTarget(pre)){
           if(pre.imageId){
+            seedSessionUrl(pre.imageId,pre.url,photo._uploadedBlob||photo.file);
             results[slot]=pre.imageId;
             continue
           }
           if(pre.promise){
             const preId=await pre.promise.catch(()=>null);
             if(preId){
+              seedSessionUrl(preId,pre.url,photo._uploadedBlob||photo.file);
               results[slot]=preId;
               continue
             }
@@ -70,6 +80,12 @@ async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=
         const uploaded=await uploadFn(uploadPhoto);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        if(photo){
+          photo._uploadedBlob=uploadPhoto.file;
+          photo._uploadedType=uploadPhoto.type;
+          photo._uploadTransport=uploadTransport
+        }
+        seedSessionUrl(result.image_id,result.url,uploadPhoto.file);
         results[slot]=result.image_id
       }catch(err){
         if(!firstError)firstError=err;

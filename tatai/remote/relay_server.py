@@ -155,6 +155,11 @@ class RelayServer:
         self.agents = {}
         self._slug_owners = {}
         self._load_state()
+        if self.feishu_hub is not None and hasattr(self.feishu_hub, 'set_board_url_resolver'):
+            self.feishu_hub.set_board_url_resolver(
+                self.board_url_for_agent,
+                board_base_url=self.public_board_base_url(),
+            )
         self._agent_ip_rate = _SlidingCounter(60.0)
         self._client_ip_rate = _SlidingCounter(60.0)
         self._ip_unready = defaultdict(int)
@@ -250,6 +255,28 @@ class RelayServer:
         except Exception:
             LOG.warning('failed to persist slug state file')
 
+    def public_board_base_url(self):
+        host = self.relay_hosts[0]
+        bare = host.rsplit(':', 1)[0].strip('[]') if ':' in host and not host.endswith(']') else host.strip('[]')
+        scheme = 'http' if bare in ('127.0.0.1', 'localhost', '::1') else 'https'
+        return f'{scheme}://{host}/tower'
+
+    def slug_for_agent(self, agent_id_hex):
+        target = str(agent_id_hex or '').strip().lower()
+        if not target:
+            return ''
+        for slug, info in self._slug_owners.items():
+            aid = info.get('agent_id')
+            if isinstance(aid, (bytes, bytearray)) and aid.hex() == target:
+                return slug
+        return ''
+
+    def board_url_for_agent(self, agent_id_hex):
+        slug = self.slug_for_agent(agent_id_hex)
+        if not slug:
+            return ''
+        return f'{self.public_board_base_url()}/{slug}/'
+
     def _register_agent_slug(self, slot, slug):
         now_wall = time.time()
         existing = self._slug_owners.get(slug)
@@ -269,6 +296,11 @@ class RelayServer:
         slot.slug = slug
         if changed:
             self._save_state()
+            if self.feishu_hub is not None and hasattr(self.feishu_hub, 'on_agent_slug_updated'):
+                try:
+                    self.feishu_hub.on_agent_slug_updated(slot.agent_id.hex(), slug)
+                except Exception:
+                    pass
         return ErrorCode.OK
 
     def _http_request(self, connection, request):

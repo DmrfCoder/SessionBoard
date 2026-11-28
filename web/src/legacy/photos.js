@@ -6,6 +6,128 @@ const PREUPLOAD_CONCURRENCY=4;
 let preUploadActive=0;
 const preUploadWaiters=[];
 const pendingPhotoTiles=new WeakMap();
+const recentDraftPhotoBlobs=new Map();
+const recentSessionPhotoBlobs=new Map();
+
+function rememberSessionLocalPhotos(sessionId,item){
+  if(!sessionId||!item||!Array.isArray(item.photos)||!item.photos.length)return;
+  const blobs=item.photos.map(p=>p?._uploadedBlob||p?.file||null);
+  if(!blobs.some(Boolean))return;
+  const list=recentSessionPhotoBlobs.get(sessionId)||[];
+  list.push({
+    requestId:item.requestId||'',
+    text:String(item.text||''),
+    baselineCount:Number.isInteger(item.baselineCount)?item.baselineCount:0,
+    blobs,
+    transport:item.photos[0]?._uploadTransport||(typeof Tatai!=='undefined'?Tatai.net?.transport:null),
+    at:Date.now(),
+  });
+  while(list.length>8)list.shift();
+  recentSessionPhotoBlobs.set(sessionId,list);
+  while(recentSessionPhotoBlobs.size>24){
+    const oldest=recentSessionPhotoBlobs.keys().next().value;
+    recentSessionPhotoBlobs.delete(oldest)
+  }
+}
+
+function applyRecentSessionPhotoBlobs(sessionId,msgs){
+  if(!sessionId||!recentSessionPhotoBlobs.has(sessionId)||!Array.isArray(msgs)||!msgs.length)return false;
+  const list=recentSessionPhotoBlobs.get(sessionId);
+  if(!Array.isArray(list)||!list.length){recentSessionPhotoBlobs.delete(sessionId);return false}
+  const now=Date.now();
+  let seededAny=false;
+  for(let idx=list.length-1;idx>=0;idx--){
+    const entry=list[idx];
+    if(!entry||now-entry.at>5*60*1000){list.splice(idx,1);continue}
+    const pseudo={
+      requestId:entry.requestId,
+      text:entry.text,
+      baselineCount:entry.baselineCount,
+      photos:entry.blobs.map(b=>({_uploadedBlob:b,_uploadTransport:entry.transport})),
+    };
+    if(seedMatchedServerMessageImages(pseudo,msgs)){
+      seededAny=true;
+      list.splice(idx,1)
+    }
+  }
+  if(!list.length)recentSessionPhotoBlobs.delete(sessionId);
+  return seededAny
+}
+
+function sessionUploadImagePath(sessionId,imageId){
+  if(!sessionId||!imageId)return '';
+  return ['','api','sessions',sessionId,'uploads',imageId].join('/')
+}
+
+function seedLocalUploadedImage(path,blob,transportOverride=null){
+  if(!path||typeof path!=='string'||!path.startsWith('/api/')||!blob)return null;
+  try{
+    if(transportOverride?.images?.seed)return transportOverride.images.seed(path,blob);
+    if(typeof Tatai!=='undefined'&&typeof Tatai.net?.seedImage==='function'){
+      return Tatai.net.seedImage(path,blob)
+    }
+  }catch(e){}
+  return null
+}
+
+function rememberDraftPhotoBlobs(threadId,text,blobs,transportOverride=null){
+  if(!threadId||!Array.isArray(blobs)||!blobs.length)return;
+  recentDraftPhotoBlobs.delete(threadId);
+  recentDraftPhotoBlobs.set(threadId,{
+    text:String(text||''),
+    blobs:blobs.slice(),
+    transport:transportOverride||(typeof Tatai!=='undefined'?Tatai.net?.transport:null),
+    at:Date.now(),
+  });
+  while(recentDraftPhotoBlobs.size>12){
+    const oldest=recentDraftPhotoBlobs.keys().next().value;
+    recentDraftPhotoBlobs.delete(oldest)
+  }
+}
+
+function applyDraftPhotoBlobsForSession(sessionId,msgs){
+  if(!sessionId||!recentDraftPhotoBlobs.has(sessionId)||!Array.isArray(msgs)||!msgs.length)return false;
+  const entry=recentDraftPhotoBlobs.get(sessionId);
+  if(!entry||Date.now()-entry.at>5*60*1000){
+    recentDraftPhotoBlobs.delete(sessionId);
+    return false
+  }
+  const matched=msgs.find(m=>m?.role==='user'&&Array.isArray(m.images)&&m.images.length===entry.blobs.length&&(!entry.text||m.text===entry.text||String(m.text||'').includes(entry.text)));
+  if(!matched)return false;
+  for(let i=0;i<entry.blobs.length;i++){
+    seedLocalUploadedImage(matched.images[i]?.url,entry.blobs[i],entry.transport)
+  }
+  recentDraftPhotoBlobs.delete(sessionId);
+  return true
+}
+
+function seedMatchedServerMessageImages(item,msgs){
+  if(!item||!Array.isArray(item.photos)||!item.photos.length||!Array.isArray(msgs)||!msgs.length)return false;
+  let matched=null;
+  if(item.requestId){
+    matched=msgs.find(m=>m?.role==='user'&&m.request_id&&m.request_id===item.requestId&&Array.isArray(m.images)&&m.images.length===item.photos.length)||null
+  }
+  if(!matched){
+    const minIdx=Number.isInteger(item.baselineCount)?Math.max(0,item.baselineCount):0;
+    for(let i=msgs.length-1;i>=minIdx;i--){
+      const m=msgs[i];
+      if(!m||m.role!=='user'||!Array.isArray(m.images)||m.images.length!==item.photos.length)continue;
+      if(!item.text||m.text===item.text||String(m.text||'').includes(item.text)){
+        matched=m;
+        break
+      }
+    }
+  }
+  if(!matched)return false;
+  let seeded=false;
+  for(let i=0;i<item.photos.length;i++){
+    const photo=item.photos[i];
+    const blob=photo?._uploadedBlob||photo?.file||null;
+    const url=matched.images[i]?.url;
+    if(url&&blob&&seedLocalUploadedImage(url,blob,photo?._uploadTransport||null))seeded=true
+  }
+  return seeded
+}
 
 function currentPhotoDraftKey(){
   if(typeof selected!=='undefined'&&selected)return selected;
@@ -103,7 +225,7 @@ function startPhotoPreUpload(photo){
   if(!target)return null;
   const cur=photo.preUpload;
   if(cur&&cur.targetKey===target.targetKey&&cur.compId===target.compId&&(cur.imageId||cur.inFlight))return cur.promise||null;
-  const state={targetKey:target.targetKey,compId:target.compId,inFlight:true,imageId:null,promise:null};
+  const state={targetKey:target.targetKey,compId:target.compId,inFlight:true,imageId:null,url:'',promise:null};
   photo.preUpload=state;
   pendingPhotoTiles.get(photo)?.classList?.add?.('is-uploading');
   const task=(async()=>{
@@ -114,6 +236,7 @@ function startPhotoPreUpload(photo){
       if(photo._removed)return null;
       const curComp=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
       if(curComp!==target.compId)return null;
+      const uploadTransport=typeof Tatai!=='undefined'?Tatai.net?.transport:null;
       const uploadType=prepared.type||photo.type;
       const res=target.kind==='draft'
         ?await Tatai.net.upload('/api/drafts/'+target.id+'/uploads',prepared.file,uploadType)
@@ -121,6 +244,14 @@ function startPhotoPreUpload(photo){
       const data=await readJson(res);
       if(!res.ok||!data?.image_id)return null;
       state.imageId=data.image_id;
+      state.url=typeof data.url==='string'?data.url:'';
+      photo._uploadedBlob=prepared.file;
+      photo._uploadedType=uploadType;
+      photo._uploadTransport=uploadTransport;
+      if(target.kind==='session'){
+        const sessionUploadUrl=state.url&&state.url.startsWith('/api/')?state.url:sessionUploadImagePath(target.id,data.image_id);
+        seedLocalUploadedImage(sessionUploadUrl,prepared.file,uploadTransport)
+      }
       return data.image_id
     }catch(e){
       return null

@@ -40,6 +40,7 @@ class RelayFeishuChannel(NotificationChannel):
         relay_url,
         identity,
         agent_name='我的电脑',
+        board_url='',
         on_card_action=None,
         on_binding_change=None,
         on_state=None,
@@ -50,6 +51,7 @@ class RelayFeishuChannel(NotificationChannel):
         self.endpoint = RelayEndpoint(relay_url, allow_insecure_loopback=allow_insecure_loopback)
         self.identity = identity
         self.agent_name = agent_name or '我的电脑'
+        self.board_url = str(board_url or '').strip()
         self._on_card_action = on_card_action
         self._on_binding_change = on_binding_change
         self._on_state = on_state
@@ -262,9 +264,16 @@ class RelayFeishuChannel(NotificationChannel):
                     self.connected_at = time.time()
                     self.conn_id = f'relay-{self.connections}'
                 self._apply_ready_or_binding(ready)
-                if self.bound and self.agent_name and ready.get('agent_name') != self.agent_name:
+                need_meta_sync = self.bound and (
+                    (self.agent_name and ready.get('agent_name') != self.agent_name)
+                    or (self.board_url and ready.get('board_url') != self.board_url)
+                )
+                if need_meta_sync:
                     try:
-                        self._send_raw({'type': 'update_agent_name', 'agent_name': self.agent_name})
+                        payload = {'type': 'update_agent_name', 'agent_name': self.agent_name}
+                        if self.board_url:
+                            payload['board_url'] = self.board_url
+                        self._send_raw(payload)
                     except Exception:
                         pass
                 self._set_state('connected', '')
@@ -386,11 +395,31 @@ class RelayFeishuChannel(NotificationChannel):
 
     # -- Binding RPCs ---------------------------------------------------------------------------
 
-    def request_bind_code(self, agent_name=None):
-        reply = self._rpc({
+    def sync_agent_meta(self, *, agent_name=None, board_url=None):
+        if agent_name is not None:
+            self.agent_name = str(agent_name or '').strip() or '我的电脑'
+        if board_url is not None:
+            self.board_url = str(board_url or '').strip()
+        if not self.bound or self.state != 'connected':
+            return False
+        payload = {'type': 'update_agent_name', 'agent_name': self.agent_name}
+        if self.board_url:
+            payload['board_url'] = self.board_url
+        try:
+            self._send_raw(payload)
+            return True
+        except Exception:
+            return False
+
+    def request_bind_code(self, agent_name=None, board_url=None):
+        payload = {
             'type': 'request_bind_code',
             'agent_name': agent_name or self.agent_name,
-        })
+        }
+        burl = str(board_url if board_url is not None else self.board_url).strip()
+        if burl:
+            payload['board_url'] = burl
+        reply = self._rpc(payload)
         code = str(reply.get('code') or '')
         exp = reply.get('expires_at')
         with self._lock:
@@ -404,13 +433,17 @@ class RelayFeishuChannel(NotificationChannel):
             'bot_name': self.bot_name,
         }
 
-    def bind_by_identifier(self, id_type, target_id, agent_name=None):
-        reply = self._rpc({
+    def bind_by_identifier(self, id_type, target_id, agent_name=None, board_url=None):
+        payload = {
             'type': 'bind_by_identifier',
             'id_type': id_type,
             'id': target_id,
             'agent_name': agent_name or self.agent_name,
-        })
+        }
+        burl = str(board_url if board_url is not None else self.board_url).strip()
+        if burl:
+            payload['board_url'] = burl
+        reply = self._rpc(payload)
         return {'ok': True, 'message_id': reply.get('message_id')}
 
     def unbind(self):

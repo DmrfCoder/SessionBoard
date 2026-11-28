@@ -496,6 +496,138 @@ class SharedFeishuHubTests(unittest.TestCase):
         mac2_ch.unbind()
         wait_until(lambda: self.board.feishu_status().get('shared_device_count') == 1)
 
+    def test_fixed_dashboard_entry_chat_tabs_and_bot_menu_multi_device(self):
+        chat_id = 'oc_p2p_alice_001'
+        tabs_store = [
+            {'tab_id': 'tab_msg', 'tab_name': '消息', 'tab_type': 'message', 'tab_content': {}},
+            {'tab_id': 'tab_user_doc', 'tab_name': '团队文档', 'tab_type': 'url', 'tab_content': {'url': 'https://docs.example.com/team'}},
+        ]
+        tab_seq = [0]
+
+        def _list_tabs(rec):
+            return 200, {'code': 0, 'msg': 'ok', 'data': {'chat_tabs': [dict(t) for t in tabs_store]}}
+
+        def _create_tabs(rec):
+            for t in (rec['json'] or {}).get('chat_tabs', []):
+                tab_seq[0] += 1
+                tabs_store.append({
+                    'tab_id': f'tab_tower_{tab_seq[0]}',
+                    'tab_name': t.get('tab_name', ''),
+                    'tab_type': t.get('tab_type', 'url'),
+                    'tab_content': dict(t.get('tab_content') or {}),
+                })
+            return 200, {'code': 0, 'msg': 'ok', 'data': {'chat_tabs': [dict(t) for t in tabs_store]}}
+
+        def _update_tabs(rec):
+            by_id = {t['tab_id']: t for t in tabs_store}
+            for upd in (rec['json'] or {}).get('chat_tabs', []):
+                cur = by_id.get(upd.get('tab_id'))
+                if cur is not None:
+                    cur['tab_name'] = upd.get('tab_name', cur['tab_name'])
+                    cur['tab_content'] = dict(upd.get('tab_content') or cur['tab_content'])
+            return 200, {'code': 0, 'msg': 'ok', 'data': {'chat_tabs': [dict(t) for t in tabs_store]}}
+
+        def _delete_tabs(rec):
+            drop = set((rec['json'] or {}).get('tab_ids', []))
+            tabs_store[:] = [t for t in tabs_store if t.get('tab_id') not in drop]
+            return 200, {'code': 0, 'msg': 'ok', 'data': {'chat_tabs': [dict(t) for t in tabs_store]}}
+
+        base_tabs = f'/open-apis/im/v1/chats/{chat_id}/chat_tabs'
+        self.platform.route('GET', f'{base_tabs}/list_tabs', _list_tabs)
+        self.platform.route('POST', base_tabs, _create_tabs)
+        self.platform.route('POST', f'{base_tabs}/update_tabs', _update_tabs)
+        self.platform.route('DELETE', f'{base_tabs}/delete_tabs', _delete_tabs)
+
+        # 1. Bind Board A ('Alice MacBook', slug='alice') via p2p message containing chat_id
+        st, bind_res, _ = self.api('POST', '/api/feishu/bind-code', {})
+        self.assertEqual(st, 200)
+        code_a = bind_res['code']
+        ev_bind_a = {
+            'schema': '2.0',
+            'header': {'event_id': 'ev_tab_bind_a', 'event_type': 'im.message.receive_v1', 'app_id': APP_ID},
+            'event': {
+                'sender': {'sender_type': 'user', 'sender_id': {'open_id': 'ou_alice01'}},
+                'message': {
+                    'message_id': 'om_in_tab_a',
+                    'chat_id': chat_id,
+                    'chat_type': 'p2p',
+                    'message_type': 'text',
+                    'content': json.dumps({'text': code_a}),
+                },
+            },
+        }
+        self.hub_conn.inbox.put(data_frame(json.dumps(ev_bind_a).encode('utf-8'), message_id='m_tab_a').encode())
+        decode_reply(self.hub_conn.frames(timeout=4.0))
+
+        # Single bound device -> 1 fixed tab named '看板首页' pointing to Alice's board home!
+        expected_a_url = f'http://{self.relay_host}/tower/alice/'
+        wait_until(lambda: any(
+            t.get('tab_name') == '看板首页' and (t.get('tab_content') or {}).get('url') == expected_a_url
+            for t in tabs_store
+        ))
+        # Non-Tower user tab is preserved untouched!
+        self.assertTrue(any(t.get('tab_id') == 'tab_user_doc' for t in tabs_store))
+
+        # 2. Bind 2nd device ('Mac Mini', url='.../tower/mini/') -> 2 fixed tabs (1 per device)!
+        from tatai.integrations.feishu.relay_channel import RelayFeishuChannel
+        mac2_identity = IdentityStore(self.data_b).load_or_create()
+        expected_b_url = f'http://{self.relay_host}/tower/mini/'
+        mac2_ch = RelayFeishuChannel(
+            relay_url=self.relay_url,
+            identity=mac2_identity,
+            agent_name='Mac Mini',
+            board_url=expected_b_url,
+            allow_insecure_loopback=True,
+        )
+        mac2_ch.start()
+        self.addCleanup(mac2_ch.stop)
+        wait_until(lambda: mac2_ch.state == 'connected')
+        code_b = mac2_ch.request_bind_code(agent_name='Mac Mini', board_url=expected_b_url)['code']
+        _push_text_message(self.hub_conn, code_b, open_id='ou_alice01', event_id='ev_tab_bind_b')
+
+        wait_until(lambda: [
+            (t['tab_name'], (t.get('tab_content') or {}).get('url'))
+            for t in tabs_store
+            if t.get('tab_id') not in ('tab_msg', 'tab_user_doc')
+        ] == [('Alice MacBook', expected_a_url), ('Mac Mini', expected_b_url)])
+        self.assertTrue(any(t.get('tab_id') == 'tab_user_doc' for t in tabs_store))
+
+        # 3. Clicking Feishu Bot Custom Menu (application.bot.menu_v6) sends a 2-button dashboard home card!
+        before_msgs = len(self.platform.calls('POST', MSG_PATH))
+        menu_ev = {
+            'schema': '2.0',
+            'header': {'event_id': 'ev_menu_1', 'event_type': 'application.bot.menu_v6', 'app_id': APP_ID},
+            'event': {
+                'operator': {'operator_id': {'open_id': 'ou_alice01'}},
+                'event_key': 'tower_open_board',
+            },
+        }
+        self.hub_conn.inbox.put(data_frame(json.dumps(menu_ev).encode('utf-8'), message_id='m_menu_1').encode())
+        ack_code, _ = decode_reply(self.hub_conn.frames(timeout=4.0))
+        self.assertEqual(ack_code, 200)
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == before_msgs + 1)
+        menu_card_raw = self.platform.calls('POST', MSG_PATH)[-1]['json']['content']
+        self.assertIn(expected_a_url, menu_card_raw)
+        self.assertIn(expected_b_url, menu_card_raw)
+        self.assertIn('打开 Alice MacBook', menu_card_raw)
+        self.assertIn('打开 Mac Mini', menu_card_raw)
+
+        # 4. Sending '看板' text command also replies with the multi-device home card!
+        before_msgs = len(self.platform.calls('POST', MSG_PATH))
+        _push_text_message(self.hub_conn, '看板', open_id='ou_alice01', event_id='ev_cmd_board')
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == before_msgs + 1)
+        cmd_card_raw = self.platform.calls('POST', MSG_PATH)[-1]['json']['content']
+        self.assertIn(expected_a_url, cmd_card_raw)
+        self.assertIn(expected_b_url, cmd_card_raw)
+
+        # 5. Unbind 2nd device -> collapses back to 1 fixed tab ('看板首页')!
+        mac2_ch.unbind()
+        wait_until(lambda: [
+            (t['tab_name'], (t.get('tab_content') or {}).get('url'))
+            for t in tabs_store
+            if t.get('tab_id') not in ('tab_msg', 'tab_user_doc')
+        ] == [('看板首页', expected_a_url)])
+
 
 if __name__ == '__main__':
     unittest.main()
