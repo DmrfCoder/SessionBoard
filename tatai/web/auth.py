@@ -41,11 +41,16 @@ HEADER_BOARD_TOKEN = 'X-Board-Token'
 HEADER_CONNECTOR_TOKEN = 'X-Tatai-Connector-Token'
 HEADER_REMOTE_PRINCIPAL = 'X-Tatai-Principal'
 HEADER_REMOTE_DEVICE_ID = 'X-Tatai-Device-Id'
+HEADER_SHARE_ID = 'X-Tatai-Share-Id'
+HEADER_GUEST_NAME = 'X-Tatai-Guest-Name'
 REMOTE_PRINCIPAL_VALUE = 'remote-device'
+SHARE_GUEST_PRINCIPAL_VALUE = 'share-guest'
 REMOTE_HEADER_PREFIX = 'x-tatai-'
 ALLOWED_REMOTE_HEADERS = frozenset({
     'x-tatai-principal',
     'x-tatai-device-id',
+    'x-tatai-share-id',
+    'x-tatai-guest-name',
     'x-tatai-connector-token',
 })
 
@@ -59,6 +64,11 @@ MAX_BOOTSTRAP_TICKETS = 64
 
 _HEX_RE = re.compile(r'^[0-9a-fA-F]+$')
 _B64URL_RE = re.compile(r'^[A-Za-z0-9_-]{43}$')
+_SHARE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{22}$')
+_GUEST_NAME_B64_RE = re.compile(r'^[A-Za-z0-9_-]{0,160}$')
+_SHARE_HOST_ICON_RE = re.compile(r'^/api/host-icons/(?:codex|claude|antigravity)\.png$')
+_SHARE_IMAGE_SUFFIX_RE = re.compile(r'^/images/[0-9]+/[0-9]+$')
+_SHARE_UPLOAD_GET_SUFFIX_RE = re.compile(r'^/uploads/[A-Za-z0-9_-]{24}\.(?:jpg|png|webp|gif)$')
 _COOKIE_NONCE_RE = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
 _COOKIE_MAC_RE = re.compile(r'^[0-9a-f]{64}$')
 _TASK_PAGE_RE = re.compile(r'^/tasks/[0-9a-f-]{36}$')
@@ -87,15 +97,29 @@ class Principal:
     via: str
     device_id: Optional[str] = None
     authenticated: bool = True
+    share_id: Optional[str] = None
+    share_session_id: Optional[str] = None
+    share_mode: Optional[str] = None
+    share_tool_policy: Optional[str] = None
+    share_guest_name: Optional[str] = None
 
     def to_dict(self):
-        return {
+        data = {
             'kind': self.kind,
             'is_local': self.is_local,
             'via': self.via,
             'device_id': self.device_id,
             'authenticated': self.authenticated,
         }
+        if self.share_id is not None:
+            data.update({
+                'share_id': self.share_id,
+                'share_session_id': self.share_session_id,
+                'share_mode': self.share_mode,
+                'share_tool_policy': self.share_tool_policy,
+                'share_guest_name': self.share_guest_name,
+            })
+        return data
 
 
 @dataclass(frozen=True)
@@ -304,11 +328,70 @@ def validate_next_path(next_path):
     return next_path
 
 
+def valid_share_id(value):
+    """Validate a canonical 16-byte unpadded base64url share_id (22 ASCII chars)."""
+    if not isinstance(value, str) or not _SHARE_ID_RE.fullmatch(value):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value + '==')
+    except ValueError:
+        return False
+    if len(raw) != 16:
+        return False
+    canonical = base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
+    return canonical == value
+
+
+def decode_guest_name_header(value):
+    """Decode base64url-encoded UTF-8 guest name carried on X-Tatai-Guest-Name."""
+    if not value:
+        return '访客'
+    if not isinstance(value, str) or not _GUEST_NAME_B64_RE.fullmatch(value):
+        return None
+    pad = '=' * (-len(value) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(value + pad)
+        text = raw.decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
+        return None
+    cleaned = ' '.join(text.split()).strip()
+    return (cleaned or '访客')[:32]
+
+
+def share_path_allowed(method, path, session_id, mode):
+    """Hard single-session defense-in-depth path policy for authenticated share guests."""
+    if not isinstance(path, str) or not isinstance(session_id, str) or not session_id:
+        return False
+    if method == 'GET':
+        if path in {'/api/share/session', '/api/events'}:
+            return True
+        if _SHARE_HOST_ICON_RE.fullmatch(path):
+            return True
+        prefix = f'/api/sessions/{session_id}'
+        if not path.startswith(prefix):
+            return False
+        rest = path[len(prefix):]
+        if rest in {'/messages', '/followup', '/questions'}:
+            return True
+        if _SHARE_IMAGE_SUFFIX_RE.fullmatch(rest) or _SHARE_UPLOAD_GET_SUFFIX_RE.fullmatch(rest):
+            return True
+        return False
+    if method == 'POST' and mode == 'chat':
+        prefix = f'/api/sessions/{session_id}'
+        if not path.startswith(prefix):
+            return False
+        rest = path[len(prefix):]
+        return rest in {'/followup', '/uploads', '/questions'}
+    return False
+
+
 def remote_path_allowed(path):
     """Defense-in-depth server-side path policy for authenticated remote devices (11.3 & 11.6)."""
     if not isinstance(path, str) or not path.startswith('/api/'):
         return False
-    if path == '/api/hook' or path.startswith('/api/claude-launch/'):
+    if path == '/api/hook' or path.startswith('/api/claude-launch/') or path == '/api/share/session':
         return False
     if path == '/api/admin' or path.startswith('/api/admin/'):
         return False
@@ -473,12 +556,12 @@ class AuthManager:
         return f'http://{actual_host}:{actual_port}/auth/bootstrap?ticket={ticket}'
 
 
-def resolve_principal(headers, board_token=None, connector_token=None, auth=None, enforce=None):
+def resolve_principal(headers, board_token=None, connector_token=None, auth=None, enforce=None, share_store=None):
     """Resolve the request's ``Principal`` from HTTP headers.
 
     Returns ``(principal, None)`` or ``(None, AuthError)``.
-    Any presence of ``X-Tatai-*`` headers forces strict remote-device authentication and
-    returns a 403 ``AuthError`` on any validation failure, regardless of ``enforce``.
+    Any presence of ``X-Tatai-*`` headers forces strict remote-device or share-guest authentication
+    and returns a 403 ``AuthError`` on any validation failure, regardless of ``enforce``.
     """
     actual_enforce = enforce if enforce is not None else (auth.enforce if auth is not None else read_auth_enforce())
     expected_board = board_token if board_token is not None else (auth._board_token if auth is not None else None)
@@ -486,7 +569,7 @@ def resolve_principal(headers, board_token=None, connector_token=None, auth=None
         connector_token if connector_token is not None else (auth._connector_token if auth is not None else None)
     )
 
-    # 1. Hard rule: any X-Tatai-* header must strictly authenticate as remote_device or fail with 403.
+    # 1. Hard rule: any X-Tatai-* header must strictly authenticate as remote_device or share_guest, else 403.
     remote_header_names = _header_names_with_prefix(headers, REMOTE_HEADER_PREFIX)
     if remote_header_names:
         if any(name not in ALLOWED_REMOTE_HEADERS for name in remote_header_names):
@@ -495,26 +578,60 @@ def resolve_principal(headers, board_token=None, connector_token=None, auth=None
             return (None, AuthError(403, 'invalid_remote_identity', '远程请求不得混用本机令牌'))
         token_vals = _header_values(headers, HEADER_CONNECTOR_TOKEN)
         principal_vals = _header_values(headers, HEADER_REMOTE_PRINCIPAL)
-        device_vals = _header_values(headers, HEADER_REMOTE_DEVICE_ID)
-        if len(token_vals) != 1 or len(principal_vals) != 1 or len(device_vals) != 1:
+        if len(token_vals) != 1 or len(principal_vals) != 1:
             return (None, AuthError(403, 'invalid_remote_identity', '远程设备身份头不完整或重复'))
         if not expected_connector or not _constant_time_equal(token_vals[0], expected_connector):
             return (None, AuthError(403, 'invalid_remote_identity', '连接器内部令牌校验失败'))
-        if principal_vals[0] != REMOTE_PRINCIPAL_VALUE:
-            return (None, AuthError(403, 'invalid_remote_identity', '远程主体标识无效'))
-        device_id = device_vals[0]
-        if not valid_device_id(device_id):
-            return (None, AuthError(403, 'invalid_remote_identity', '远程设备标识格式无效'))
-        return (
-            Principal(
-                kind='remote_device',
-                is_local=False,
-                via='remote',
-                device_id=device_id,
-                authenticated=True,
-            ),
-            None,
-        )
+        principal_kind = principal_vals[0]
+        if principal_kind == REMOTE_PRINCIPAL_VALUE:
+            device_vals = _header_values(headers, HEADER_REMOTE_DEVICE_ID)
+            if len(device_vals) != 1 or _header_values(headers, HEADER_SHARE_ID) or _header_values(headers, HEADER_GUEST_NAME):
+                return (None, AuthError(403, 'invalid_remote_identity', '远程设备身份头不完整或重复'))
+            device_id = device_vals[0]
+            if not valid_device_id(device_id):
+                return (None, AuthError(403, 'invalid_remote_identity', '远程设备标识格式无效'))
+            return (
+                Principal(
+                    kind='remote_device',
+                    is_local=False,
+                    via='remote',
+                    device_id=device_id,
+                    authenticated=True,
+                ),
+                None,
+            )
+        if principal_kind == SHARE_GUEST_PRINCIPAL_VALUE:
+            share_vals = _header_values(headers, HEADER_SHARE_ID)
+            guest_vals = _header_values(headers, HEADER_GUEST_NAME)
+            if len(share_vals) != 1 or len(guest_vals) > 1 or _header_values(headers, HEADER_REMOTE_DEVICE_ID):
+                return (None, AuthError(403, 'invalid_share_identity', '访客身份头不完整或格式无效'))
+            share_id_str = share_vals[0]
+            if not valid_share_id(share_id_str):
+                return (None, AuthError(403, 'invalid_share_identity', '分享标识格式无效'))
+            guest_name = decode_guest_name_header(guest_vals[0] if guest_vals else '')
+            if guest_name is None:
+                return (None, AuthError(403, 'invalid_share_identity', '访客昵称格式无效'))
+            if share_store is None:
+                return (None, AuthError(403, 'share_unavailable', '分享服务不可用'))
+            record = share_store.get_active_by_id_str(share_id_str)
+            if record is None:
+                return (None, AuthError(403, 'share_invalid', '该分享链接已失效或已被撤销'))
+            return (
+                Principal(
+                    kind='share_guest',
+                    is_local=False,
+                    via='share',
+                    device_id=None,
+                    authenticated=True,
+                    share_id=share_id_str,
+                    share_session_id=record.session_id,
+                    share_mode=record.mode,
+                    share_tool_policy=record.tool_policy,
+                    share_guest_name=guest_name,
+                ),
+                None,
+            )
+        return (None, AuthError(403, 'invalid_remote_identity', '远程主体标识无效'))
 
     # 2. Local tool / hook / menu bar app (X-Board-Token with no browser Origin header).
     board_token_vals = _header_values(headers, HEADER_BOARD_TOKEN)
@@ -558,6 +675,12 @@ def resolve_principal(headers, board_token=None, connector_token=None, auth=None
 
 def authorize_request(method, path, principal, enforce):
     """Check whether ``principal`` may access ``(method, path)``. Returns ``None`` or ``AuthError``."""
+    # Hard rule: share_guest is strictly isolated to its single shared session regardless of enforce.
+    if principal.kind == 'share_guest':
+        if not share_path_allowed(method, path, principal.share_session_id, principal.share_mode):
+            return AuthError(403, 'forbidden', '访客无权访问此接口')
+        return None
+
     # Hard rule: remote_device can never reach internal, hook, auth, health or non-API paths.
     if principal.kind == 'remote_device':
         if not remote_path_allowed(path):

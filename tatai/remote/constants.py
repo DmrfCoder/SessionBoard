@@ -14,6 +14,8 @@ AGENT_ID_LABEL = b'tatai-relay-v1 agent-id'
 DEVICE_ID_LABEL = b'tatai-relay-v1 device-id'
 PAIRING_ID_LABEL = b'tatai-relay-v1 pairing-id'
 PAIRING_CONTEXT = b'tatai-relay-v1 pairing'
+SHARE_ID_LABEL = b'tatai-relay-v1 share-id'
+SHARE_CONTEXT = b'tatai-relay-v1 share'
 HANDSHAKE_CONTEXT = b'tatai-relay-v1 handshake'
 RELAY_AUTH_LABEL = b'tatai-relay-v1 relay-auth'
 
@@ -24,6 +26,11 @@ ID_SIZE = 32                # agent_id, device_id
 NONCE_SIZE = 32             # handshake and relay challenge nonces
 PAIRING_SECRET_SIZE = 16    # 128-bit one-time pairing secret
 PAIRING_ID_SIZE = 16
+SHARE_SECRET_SIZE = 16      # 128-bit single-session share secret (fragment-only)
+SHARE_ID_SIZE = 16
+MAX_SHARE_PASSCODE_BYTES = 64
+SHARE_FLAG_PASSCODE = 0x01
+SHARE_FLAG_CHAT = 0x02
 KEY_SIZE = 32               # AES-256-GCM keys, finished keys
 IV_SIZE = 12
 TAG_SIZE = 16
@@ -88,7 +95,7 @@ PIN_DIGITS = 6
 MAX_PIN_FAILURES = 5
 PIN_LOCKOUT_SECONDS = 60
 RESERVED_SLUGS = frozenset({
-    'assets', 'licenses', 'v1', 'pair', 'tasks', 'api', 'healthz',
+    'assets', 'licenses', 'v1', 'pair', 'share', 'tasks', 'api', 'healthz',
     'index.html', 'sha256sums', 'files.json', 'static', 'favicon.ico',
 })
 
@@ -104,6 +111,9 @@ class InnerType:
     PIN_REPLY = 0x07
     PIN_AUTH = 0x08
     PIN_DONE = 0x09
+    SHARE_HELLO = 0x0A
+    SHARE_REPLY = 0x0B
+    SHARE_AUTH = 0x0C
     HELLO = 0x10
     HELLO_REPLY = 0x11
     AUTH = 0x12
@@ -185,6 +195,9 @@ class ErrorCode:
     QUOTA_EXCEEDED = 44
     SLUG_TAKEN = 45
     SLUG_NOT_FOUND = 46
+    SHARE_INVALID = 47
+    SHARE_EXPIRED = 48
+    SHARE_PASSCODE_REQUIRED = 49
     CANCELLED = 50
     REFUSED_STREAM = 51
     INTERNAL_ERROR = 53

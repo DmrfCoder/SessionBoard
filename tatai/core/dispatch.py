@@ -95,7 +95,8 @@ def launch_cli_followup_spec(board, session_id, spec):
     model = spec.get('model')
     effort = spec.get('effort')
     stage = spec.get('stage')
-    read_only = stage == 'restating'
+    guest_tool_policy = spec.get('guest_tool_policy')
+    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly')
     image_paths = spec.get('image_paths') or []
 
     with board.lock:
@@ -110,17 +111,20 @@ def launch_cli_followup_spec(board, session_id, spec):
     if provider == 'codex':
         return launch_codex_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
-            prompt=prompt, read_only=read_only, request_id=request_id, stage=stage)
+            prompt=prompt, read_only=read_only, request_id=request_id, stage=stage,
+            guest_tool_policy=guest_tool_policy)
 
     if provider == 'claude':
         return launch_claude_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
-            native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task)
+            native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
+            guest_tool_policy=guest_tool_policy)
 
     if provider == 'antigravity':
         return launch_antigravity_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
-            native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task)
+            native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
+            guest_tool_policy=guest_tool_policy)
 
     raise ValueError(f'unsupported CLI continuation provider: {provider}')
 

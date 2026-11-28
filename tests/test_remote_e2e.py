@@ -87,6 +87,7 @@ if DEPS:
 
 SID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 ATTEMPT_HEX = '0123456789abcdef'
+SHARE_ID_SAMPLE = 'B' * 22
 TICKET_SAMPLE = 'apr_' + '0123456789abcdef' * 2
 UPLOAD_SAMPLE = 'Ab3_-' * 4 + 'Zz09.png'
 DEVICE_ID_SAMPLE = 'A' * 43
@@ -145,6 +146,7 @@ _LOCAL_ONLY_API_PREFIXES = (
     '/api/hosts',
     '/api/hook',
     '/api/claude-launch/',
+    '/api/share/session',
     '/api/remote/status',
     '/api/remote/settings',
     '/api/remote/pairing',
@@ -193,6 +195,8 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/remote/pairing', False),
         ('/api/remote/pairing/requests', True),
         ('/api/remote/devices', False),
+        ('/api/shares', True),
+        ('/api/share/session', False),
         ('/api/feishu/status', True),
         ('/api/feishu/settings', True),
         ('/api/teams/catalog', True),
@@ -234,6 +238,8 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/remote/devices/{DEVICE_ID_SAMPLE}/revoke', False),
         ('/api/remote/identity/reset', False),
         ('/api/remote/reconnect', False),
+        (f'/api/sessions/{SID}/shares', True),
+        (f'/api/shares/{SHARE_ID_SAMPLE}/revoke', True),
         ('/api/feishu/test-token', True),
         ('/api/feishu/test-card', True),
         ('/api/feishu/reconnect', True),
@@ -263,6 +269,7 @@ def _sample_for_remote_route(route):
     sample = route.pattern
     sample = sample.replace(remote_routes.UUID, SID)
     sample = sample.replace(remote_routes.ATTEMPT_ID, ATTEMPT_HEX)
+    sample = sample.replace(remote_routes.SHARE_ID, SHARE_ID_SAMPLE)
     sample = sample.replace(remote_routes.TICKET_ID, TICKET_SAMPLE)
     sample = sample.replace('[0-9]+', '0')
     sample = sample.replace('[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', UPLOAD_SAMPLE)
@@ -344,6 +351,12 @@ def _reconstruct_js_api_target(expr):
         if '/decide' in arg0:
             return f'/api/approvals/{TICKET_SAMPLE}/decide'
         return f'/api/approvals/{TICKET_SAMPLE}'
+    if "'/api/shares/'+" in arg0 or "'/api/shares/' +" in arg0:
+        if '/revoke' in arg0:
+            return f'/api/shares/{SHARE_ID_SAMPLE}/revoke'
+        return f'/api/shares/{SHARE_ID_SAMPLE}'
+    if "'/api/shares?session_id='+" in arg0 or "'/api/shares?session_id=' +" in arg0:
+        return f'/api/shares?session_id={SID}'
     # Template literals like `/api/sessions/${id}/...` or `/api/approvals/${id}/decide`.
     tmpl_m = re.search(r'`(/api/[^`]+)`', arg0)
     if tmpl_m:
@@ -354,6 +367,8 @@ def _reconstruct_js_api_target(expr):
             raw = raw.replace(SID, TICKET_SAMPLE)
         if '/pairing/requests/' in raw:
             raw = raw.replace(SID, ATTEMPT_HEX)
+        if '/shares/' in raw:
+            raw = raw.replace(SID, SHARE_ID_SAMPLE)
         return raw if '?session_id=' in raw else raw.split('?', 1)[0]
     lit_m = re.search(r"""['"](/api/[A-Za-z0-9._/-]+(?:\?[A-Za-z0-9._=&%-]*)?)['"]""", arg0)
     if not lit_m:

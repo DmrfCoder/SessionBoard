@@ -465,6 +465,10 @@ class RemoteHandlers:
                 identity = IdentityStore(paths.DATA_DIR).reset()
                 registry = PersistentDeviceRegistry(paths.DATA_DIR).load()
                 registry.clear()
+                try:
+                    self.server.share_store().clear()
+                except Exception:
+                    pass
                 agent_id = b64url_encode(agent_id_for(identity.public_raw))
             except StorageError as exc:
                 self.send_json(503, {'error': str(exc)})

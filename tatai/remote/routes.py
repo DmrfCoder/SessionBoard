@@ -23,6 +23,7 @@ from urllib.parse import unquote
 UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
 ATTEMPT_ID = '[0-9a-f]{16}'
+SHARE_ID = '[A-Za-z0-9_-]{22}'
 TICKET_ID = 'apr_[0-9a-f]{32}'
 _APPROVAL_STATE_NAME = '(?:pending|approved|denied|expired|cancelled|superseded)'
 APPROVAL_STATE = _APPROVAL_STATE_NAME + '(?:(?:,|%2[Cc])' + _APPROVAL_STATE_NAME + ')*'
@@ -133,6 +134,8 @@ ROUTES = (
           note='审批票据列表'),
     Route('GET', '/api/approvals/' + TICKET_ID, note='单张审批票据详情'),
     Route('GET', '/api/remote/pairing/requests', note='已配对设备查看待确认配对请求（11.6）'),
+    Route('GET', '/api/shares', params=[Param('session_id', UUID), Param('include_inactive', '0|1|true|false')],
+          note='会话分享链接列表'),
     Route('GET', '/api/feishu/status', note='飞书通道与绑定状态'),
     Route('GET', '/api/feishu/settings', note='飞书通知配置（不含密钥）'),
     Route('GET', '/api/teams/catalog', note='多 Agent 协同编队与角色模板库'),
@@ -156,6 +159,8 @@ ROUTES = (
           note='已配对设备确认新设备配对（11.6）'),
     Route('POST', '/api/remote/pairing/requests/' + ATTEMPT_ID + '/reject', body=JSON, max_body=1 * KIB,
           note='已配对设备拒绝新设备配对（11.6）'),
+    Route('POST', S + '/shares', body=JSON, max_body=4 * KIB, note='创建单会话分享链接'),
+    Route('POST', '/api/shares/' + SHARE_ID + '/revoke', body=JSON, max_body=1 * KIB, note='撤销单会话分享链接'),
     Route('POST', '/api/feishu/bind-code', body=JSON, max_body=1 * KIB, note='生成官方机器人 6 位绑定码'),
     Route('POST', '/api/feishu/bind-target', body=JSON, max_body=4 * KIB, note='发送飞书绑定确认卡'),
     Route('POST', '/api/feishu/unbind', body=JSON, max_body=1 * KIB, note='解除飞书账号绑定'),
@@ -293,3 +298,42 @@ def check_request(method, target, headers, body_length, capabilities, routes=ROU
     if body_length > route.max_body:
         return _deny(413, 'too_large', route)
     return Decision(True, 0, 'ok', route)
+
+
+def share_routes_for(session_id, mode):
+    """Build the strict single-session route table for a share guest bound to ``session_id``."""
+    sid = re.escape(str(session_id or '').lower())
+    prefix = '/api/sessions/' + sid
+    allowed = [
+        Route('GET', '/api/share/session', note='访客获取单个分享会话元数据'),
+        Route('GET', '/api/events', note='事件流心跳唤醒'),
+        Route('GET', '/api/host-icons/(codex|claude|antigravity)\\.png'),
+        Route('GET', prefix + '/messages', params=[Param('since', NUMBER)]),
+        Route('GET', prefix + '/followup'),
+        Route('GET', prefix + '/questions'),
+        Route('GET', prefix + '/images/' + NUMBER + '/' + NUMBER),
+        Route('GET', prefix + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
+    ]
+    if mode == 'chat':
+        allowed.extend([
+            Route('POST', prefix + '/followup', body=JSON, max_body=256 * KIB),
+            Route('POST', prefix + '/uploads', body=IMAGE, max_body=8 * MIB),
+            Route('POST', prefix + '/questions', body=JSON, max_body=32 * KIB),
+        ])
+    return tuple(allowed)
+
+
+def check_share_request(method, target, headers, body_length, share_scope):
+    """Enforce single-session hard isolation on a share-guest connection."""
+    if share_scope is None or not getattr(share_scope, 'session_id', None):
+        return _deny(403, 'share_scope_missing')
+    if method not in ('GET', 'POST'):
+        return _deny(403, 'method')
+    return check_request(
+        method,
+        target,
+        headers,
+        body_length,
+        {},
+        routes=share_routes_for(share_scope.session_id, share_scope.mode),
+    )

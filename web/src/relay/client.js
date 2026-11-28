@@ -12,6 +12,7 @@ import { parseAlert, peekType } from './messages.js';
 import { DevicePairing, parsePairingLink } from './pairing.js';
 import { deviceIdFor, formatVerificationCode } from './schedule.js';
 import { SecureSession } from './session.js';
+import { GuestShareAuth, parseShareLink } from './share_auth.js';
 import { DevicePinUnlock } from './spake2.js';
 
 const encoder = new TextEncoder();
@@ -445,6 +446,28 @@ export class RelayClient {
         for (const payload of this.#inbox.splice(0)) await this.#onInner(payload);
       }).catch((err) => this.#fatal(err));
       return accepted;
+    });
+  }
+
+  // Handshake as an isolated single-session share guest (no persistent device key stored).
+  async connectShare(linkText, { passcode = '', nickname = '' } = {}) {
+    const link = typeof linkText === 'string' ? parseShareLink(linkText) : linkText;
+    if (this.phase === 'idle') await this.open(link.agentId);
+    if (this.phase !== 'open') throw new TypeError('link not ready for a share handshake');
+    this.phase = 'handshaking';
+    return this.#guard(async () => {
+      const flow = new GuestShareAuth(link, this.#randomness, { passcode, nickname, versions: this.#versions });
+      this.#sendInner(await flow.start());
+      this.#sendInner(await flow.receiveReply(await this.#expect(InnerType.SHARE_REPLY)));
+      this.#session = await SecureSession.create('device', flow.result.keys, flow.result.version, this.#clock());
+      const accepted = new Promise((resolve, reject) => { this.#accept = { resolve, reject }; });
+      this.#chain = this.#chain.then(async () => {
+        if (this.phase === 'closed') return;
+        this.phase = 'session';
+        for (const payload of this.#inbox.splice(0)) await this.#onInner(payload);
+      }).catch((err) => this.#fatal(err));
+      const info = await accepted;
+      return { ...info, canChat: flow.result.canChat, passcodeRequired: flow.result.passcodeRequired };
     });
   }
 

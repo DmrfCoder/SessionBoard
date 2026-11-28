@@ -7,13 +7,14 @@ import cli_continuations
 import followup_outbox
 
 from tatai import paths
+from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_entry
 
 
-def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt, read_only, request_id, stage):
+def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt, read_only, request_id, stage, guest_tool_policy=None):
     """Start a board follow-up turn on a Codex session through the official app-server (Turbo)."""
     root_path = _find_codex_rollout(board, session_id)
     with _transcript_lock(board):
@@ -50,7 +51,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         )
 
     def _on_codex_complete(active_bridge):
-        if active_bridge.read_only:
+        if stage == 'restating':
             return
         if active_bridge.task_id != session_id:
             cli_continuations.record_completed_cli_turn(
@@ -71,6 +72,9 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
     approvals = board_approvals(board)
     endpoint = effective_endpoint(board, session_id)
     tier = effective_tier(board, session_id, endpoint=endpoint)
+    effective_read_only = bool(read_only) or guest_tool_policy == 'readonly'
+    if guest_tool_policy == 'owner_approval':
+        tier = TIER_ASK
 
     bridge = AppServerBridge(
         target_thread_id,
@@ -80,7 +84,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         model=model,
         effort=effort,
         root_session_id=session_id,
-        read_only=read_only,
+        read_only=effective_read_only,
         cwd=cwd,
         on_fork=_on_codex_fork,
         on_complete=_on_codex_complete,

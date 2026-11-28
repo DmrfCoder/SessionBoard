@@ -148,7 +148,19 @@ function quoteButton(item){
   button.title=uiText('conversation.quoteButtonTitle','点击后才将此消息加入追问');
   button.setAttribute('aria-label',uiText('conversation.quoteButtonAria','点击引用此消息追问'));
   button.addEventListener('click',()=>setQuote(item));
+  if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode==='view'){
+    button.hidden=true;
+  }
   return button
+}
+
+const GUEST_MSG_PREFIX_RE=/^\[访客\s*·\s*([^\]]{1,40})\]\s*/;
+
+function parseGuestMessageText(rawText){
+  const text=String(rawText||'');
+  const m=GUEST_MSG_PREFIX_RE.exec(text);
+  if(!m)return null;
+  return {guestName:m[1].trim()||'访客',body:text.slice(m[0].length)};
 }
 
 function processSnippet(text){
@@ -225,7 +237,51 @@ function subagentLiveCardNode(subs){
   return section
 }
 
-function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,activeSubagents=[]){
+function turnMetricsBadgeNode(metrics){
+  if(!metrics||typeof metrics!=='object'||typeof document==='undefined'||typeof document.createElement!=='function')return null;
+  const text=typeof turnMetricsBadgeText==='function'?turnMetricsBadgeText(metrics):'';
+  if(!text)return null;
+  const badge=document.createElement('span');
+  badge.className='msg-turn-metrics';
+  badge.textContent=text;
+  const tip=typeof turnUsageTooltip==='function'?turnUsageTooltip(metrics):'';
+  if(tip)badge.title=tip;
+  return badge
+}
+
+function liveThinkingCardNode(metricsText,metricsTitle){
+  const section=document.createElement('section');
+  section.className='message assistant live-thinking-card';
+  section.dataset.live='1';
+  const row=document.createElement('div');
+  row.className='live-thinking-bar';
+  const dot=document.createElement('span');
+  dot.className='spin-dot live-thinking-dot';
+  dot.setAttribute('aria-hidden','true');
+  const label=document.createElement('span');
+  label.className='live-thinking-label';
+  label.textContent='正在处理当前消息';
+  const metric=document.createElement('span');
+  metric.className='live-thinking-metrics';
+  metric.id='live-thinking-metrics';
+  metric.textContent=metricsText||'';
+  metric.hidden=!metricsText;
+  if(metricsTitle)metric.title=metricsTitle;
+  row.append(dot,label,metric);
+  section.append(row);
+  return section
+}
+
+function updateLiveThinkingCard(node,metricsText,metricsTitle){
+  if(!node)return;
+  const metric=node.querySelector?.('.live-thinking-metrics');
+  if(!metric)return;
+  metric.textContent=metricsText||'';
+  metric.hidden=!metricsText;
+  metric.title=metricsTitle||''
+}
+
+function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,activeSubagents=[],liveMetricsText='',liveMetricsTitle=''){
   const count=items.length;
   const lastItem=items[count-1];
   const rawSnippet=lastItem?.text||(Array.isArray(lastItem?.tool_steps)&&lastItem.tool_steps.length?formatToolStepsCopy(lastItem.tool_steps):'');
@@ -246,6 +302,27 @@ function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,act
   if(srcEl){
     srcEl.textContent=replySource==='cli'?'CLI':'App';
     srcEl.className='process-pill-src'+(replySource==='cli'?' cli':'')
+  }
+  let metricsEl=node.querySelector?.('.process-pill-metrics');
+  if(!metricsEl&&isLive&&liveMetricsText){
+    const summaryEl=node.querySelector?.('.process-summary');
+    if(summaryEl&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+      metricsEl=document.createElement('span');
+      metricsEl.className='process-pill-metrics';
+      if(srcEl&&srcEl.parentNode===summaryEl&&typeof summaryEl.insertBefore==='function')summaryEl.insertBefore(metricsEl,srcEl);
+      else summaryEl.append(metricsEl)
+    }
+  }
+  if(metricsEl){
+    if(isLive&&liveMetricsText){
+      metricsEl.textContent=liveMetricsText;
+      metricsEl.title=liveMetricsTitle||'';
+      metricsEl.hidden=false
+    }else{
+      metricsEl.textContent='';
+      metricsEl.title='';
+      metricsEl.hidden=true
+    }
   }
   const threshold=typeof STALE_RUNNING_SECONDS==='number'?STALE_RUNNING_SECONDS:180;
   const sec=Number(staleSec||0)||0;
@@ -434,11 +511,22 @@ function messageNode(item,msgKey=''){
   section.className='message '+item.role+(process?' process':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
   const head=document.createElement('div');
   head.className='message-head';
+  const guestParsed=item.role==='user'?parseGuestMessageText(item.text):null;
   const label=document.createElement('strong');
   const hasTeamHead=item.role==='assistant'&&item.team_meta&&typeof decorateTeamAssistantHead==='function'&&decorateTeamAssistantHead(head,label,item,process);
-  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
+  if(item.role==='user'){
+    if(guestParsed)label.textContent=guestParsed.guestName;
+    else label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
+  }
   else if(!hasTeamHead)assistantLabel(label,selectedProvider(),process);
   if(hasTeamHead)head.prepend(label);else head.append(label);
+  if(guestParsed){
+    const gbadge=document.createElement('span');
+    gbadge.className='guest-msg-badge';
+    gbadge.textContent='访客';
+    gbadge.title='通过共享链接发送的访客消息';
+    head.append(gbadge);
+  }
   const replySource=item.role==='assistant'?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null;
   if(item.role==='assistant'&&!hasTeamHead){
     const badge=document.createElement('span');
@@ -461,6 +549,10 @@ function messageNode(item,msgKey=''){
       when.textContent=dateTime.format(d);
       head.append(when)
     }
+  }
+  if(item.role==='assistant'&&!process&&item.turn_metrics){
+    const mBadge=turnMetricsBadgeNode(item.turn_metrics);
+    if(mBadge)head.append(mBadge)
   }
   if(!process)head.append(quoteButton(item),copyButton(item));
   const body=document.createElement('div');
@@ -521,7 +613,8 @@ function messageNode(item,msgKey=''){
       body.append(fold)
     }
     const content=document.createElement('div');
-    renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
+    const displayBody=guestParsed?(guestParsed.body||item.text):item.text;
+    renderMarkdown(content,displayBody,item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
     if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
       const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);

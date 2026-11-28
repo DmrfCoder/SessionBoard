@@ -15,6 +15,7 @@ from tatai.core.transcript_cache import (
     put_formatted_transcript,
     transcript_revision,
 )
+from tatai.core.turn_metrics import attach_turn_metrics
 from tatai.hosts.origins import apply_session_origin
 
 _MAX_TOOL_SUMMARY = 160
@@ -195,8 +196,14 @@ def _sync_claude_file_entry(board, cache_key, path):
                 message = record.get('message')
                 if not isinstance(message, dict):
                     continue
+                rec_usage = claude_sessions._extract_claude_usage(message.get('usage'))
+                rec_mid = message.get('id')
                 steps = _extract_claude_tool_steps(message.get('content'))
                 if not steps:
+                    if rec_usage is not None and rec_mid and entry['items']:
+                        prev_a = entry['items'][-1]
+                        if prev_a.get('role') == 'assistant':
+                            prev_a.setdefault('_turn_usages', {})[rec_mid] = rec_usage
                     continue
                 ep = record.get('entrypoint')
                 ep = ep.strip() if isinstance(ep, str) and ep.strip() else current_ep
@@ -209,6 +216,11 @@ def _sync_claude_file_entry(board, cache_key, path):
                     and same_ep
                 ):
                     _merge_tool_steps(prev.setdefault('tool_steps', []), steps)
+                    if rec_usage is not None:
+                        if rec_mid:
+                            prev.setdefault('_turn_usages', {})[rec_mid] = rec_usage
+                        elif '_usage' not in prev:
+                            prev['_usage'] = rec_usage
                 else:
                     tool_item = {
                         'role': 'assistant',
@@ -216,12 +228,16 @@ def _sync_claude_file_entry(board, cache_key, path):
                         'timestamp': record.get('timestamp'),
                         'images': [],
                         'board': False,
-                        'message_id': message.get('id'),
+                        'message_id': rec_mid,
                         'next_step': None,
                         'line': (line_start, len(raw)),
                         'tool_steps': steps,
                         'tool_only': True,
                     }
+                    if rec_usage is not None:
+                        tool_item['_usage'] = rec_usage
+                        if rec_mid:
+                            tool_item['_usage_key'] = rec_mid
                     if claude_sessions._calls_ask_question(message.get('content')):
                         tool_item['asks_question'] = True
                     if ep:
@@ -255,18 +271,31 @@ def _copy_claude_items(items, path):
         copied = dict(item, _path=path)
         if item.get('tool_steps'):
             copied['tool_steps'] = [dict(step) for step in item['tool_steps']]
+        if isinstance(item.get('_turn_usages'), dict):
+            copied['_turn_usages'] = {k: dict(v) for k, v in item['_turn_usages'].items()}
+        if isinstance(item.get('_usage'), dict):
+            copied['_usage'] = dict(item['_usage'])
         out.append(copied)
     return out
 
 
-def _compute_claude_phased(formatted, open_turn):
+def _compute_claude_phased(formatted, open_turn, task=None):
     messages = claude_sessions.with_phases(formatted, open_turn)
     for m in messages:
         tool_only = bool(m.pop('tool_only', False))
         if tool_only and not m.get('text'):
             m['phase'] = 'commentary'
+    task = task or {}
+    cur_metrics, mrev = attach_turn_metrics(
+        messages,
+        open_turn=open_turn,
+        fallback_turn_started_at=task.get('turn_started_at') or task.get('prompt_at'),
+        fallback_last_duration_ms=task.get('last_turn_duration_ms'),
+        fallback_last_tokens=task.get('current_turn_tokens') if open_turn else task.get('last_turn_tokens'),
+        fallback_last_usage=task.get('current_turn_usage') if open_turn else task.get('last_turn_usage'),
+    )
     tool_total = sum(int(step.get('count') or 1) for m in messages for step in (m.get('tool_steps') or ()))
-    return messages, transcript_revision(messages, open_turn) + tool_total * 2
+    return messages, transcript_revision(messages, open_turn) + tool_total * 2 + mrev, cur_metrics
 
 
 def read_claude_transcript(board, session_id):
@@ -338,10 +367,13 @@ def read_claude_transcript(board, session_id):
                 }
             phased = cached['phased_by_open'].get(open_turn)
             if phased is None:
-                phased = _compute_claude_phased(cached['formatted'], open_turn)
+                phased = _compute_claude_phased(cached['formatted'], open_turn, task=task)
                 cached['phased_by_open'][open_turn] = phased
-            messages, revision = phased
-            return {'messages': list(messages), 'revision': revision, 'source': 'claude_transcript'}
+            messages, revision, cur_metrics = phased
+            res = {'messages': list(messages), 'revision': revision, 'source': 'claude_transcript'}
+            if cur_metrics:
+                res['current_turn_metrics'] = dict(cur_metrics)
+            return res
 
         root_items = _copy_claude_items(root_entry['items'], root_path) if root_entry else []
         segment_pairs = []
@@ -380,6 +412,12 @@ def read_claude_transcript(board, session_id):
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]
+            if isinstance(item.get('_usage'), dict):
+                msg['_usage'] = dict(item['_usage'])
+                if item.get('_usage_key') is not None:
+                    msg['_usage_key'] = item['_usage_key']
+            if isinstance(item.get('_turn_usages'), dict):
+                msg['_turn_usages'] = {k: dict(v) for k, v in item['_turn_usages'].items()}
             if item.get('tool_only'):
                 msg['tool_only'] = True
             if item['role'] == 'assistant':
@@ -395,14 +433,17 @@ def read_claude_transcript(board, session_id):
                 msg['request_id'] = item['request_id']
             formatted.append(msg)
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
-        messages, revision = _compute_claude_phased(formatted, open_turn)
+        messages, revision, cur_metrics = _compute_claude_phased(formatted, open_turn, task=task)
         put_formatted_transcript(board, session_id, cache_key, {
             'formatted': formatted,
             'images_map': images_map,
-            'phased_by_open': {open_turn: (messages, revision)},
+            'phased_by_open': {open_turn: (messages, revision, cur_metrics)},
         })
-        return {
+        res = {
             'messages': list(messages),
             'revision': revision,
             'source': 'claude_transcript',
         }
+        if cur_metrics:
+            res['current_turn_metrics'] = dict(cur_metrics)
+        return res

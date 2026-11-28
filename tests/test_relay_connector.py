@@ -854,6 +854,23 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('POST', decide_path, 'text/plain', 10), 415)
         self.assertNoQuery('POST', decide_path, 'application/json', 10)
 
+    def test_row_share_owner_routes(self):
+        share_id = 'B' * 22
+        self.assertOnly('GET', '/api/shares')
+        self.assertEqual(decide('GET', '/api/shares?session_id=' + SID), 200)
+        self.assertEqual(decide('GET', '/api/shares?session_id=%s&include_inactive=1' % SID), 200)
+        for bad in ('?session_id=bad', '?include_inactive=maybe', '?extra=1'):
+            self.assertEqual(decide('GET', '/api/shares' + bad), 400, bad)
+        create_path = S + '/shares'
+        self.assertOnly('POST', create_path, 'application/json', 4 * 1024)
+        self.assertEqual(decide('POST', create_path, 'application/json', 4 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', create_path, 'text/plain', 10), 415)
+        revoke_path = '/api/shares/%s/revoke' % share_id
+        self.assertOnly('POST', revoke_path, 'application/json', 1024)
+        self.assertEqual(decide('POST', revoke_path, 'application/json', 1025), 413)
+        self.assertEqual(decide('POST', '/api/shares/too-short/revoke', 'application/json', 2), 403)
+        self.assertEqual(decide('GET', '/api/share/session'), 403)
+
     def test_row_remote_pairing_confirmation_routes(self):
         attempt = '0123456789abcdef'
         self.assertOnly('GET', '/api/remote/pairing/requests')
@@ -1021,7 +1038,7 @@ class WhitelistTest(unittest.TestCase):
         table = [(r.method, r.pattern, tuple(sorted(r.params)), r.body, r.max_body, r.capability)
                  for r in routes.ROUTES]
         u, s = routes.UUID, '/api/sessions/' + routes.UUID
-        a, t = routes.ATTEMPT_ID, routes.TICKET_ID
+        a, t, sh = routes.ATTEMPT_ID, routes.TICKET_ID, routes.SHARE_ID
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
             ('GET', '/api/summary', (), None, 0, None),
@@ -1038,6 +1055,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/approvals', ('session_id', 'state'), None, 0, None),
             ('GET', '/api/approvals/' + t, (), None, 0, None),
             ('GET', '/api/remote/pairing/requests', (), None, 0, None),
+            ('GET', '/api/shares', ('include_inactive', 'session_id'), None, 0, None),
             ('GET', '/api/feishu/status', (), None, 0, None),
             ('GET', '/api/feishu/settings', (), None, 0, None),
             ('GET', '/api/teams/catalog', (), None, 0, None),
@@ -1053,6 +1071,8 @@ class WhitelistTest(unittest.TestCase):
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/reject', (), j, k, None),
+            ('POST', s + '/shares', (), j, 4 * k, None),
+            ('POST', '/api/shares/' + sh + '/revoke', (), j, k, None),
             ('POST', '/api/feishu/bind-code', (), j, k, None),
             ('POST', '/api/feishu/bind-target', (), j, 4 * k, None),
             ('POST', '/api/feishu/unbind', (), j, k, None),

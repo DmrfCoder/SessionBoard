@@ -2,7 +2,8 @@
 
 import {
   AGENT_ID_LABEL, DEVICE_ID_LABEL, ErrorCode, FINISHED_SIZE, HKDF_SALT, IV_SIZE, KEY_SIZE, LABEL_PREFIX,
-  MAX_VERSIONS, PAIRING_ID_LABEL, PAIRING_ID_SIZE, VERIFICATION_CODE_DIGITS, VERIFICATION_CODE_SIZE,
+  MAX_VERSIONS, PAIRING_ID_LABEL, PAIRING_ID_SIZE, SHARE_ID_LABEL, SHARE_ID_SIZE,
+  VERIFICATION_CODE_DIGITS, VERIFICATION_CODE_SIZE,
 } from './constants.js';
 import { asciiBytes, concat, toBytes, u32 } from './bytes.js';
 import { hkdfSha256, hmacSha256, sha256 } from './crypto.js';
@@ -11,6 +12,7 @@ import { RelayProtocolError } from './errors.js';
 export const agentIdFor = (publicRaw) => sha256(concat(AGENT_ID_LABEL, Uint8Array.of(0), publicRaw));
 export const deviceIdFor = (publicRaw) => sha256(concat(DEVICE_ID_LABEL, Uint8Array.of(0), publicRaw));
 export const pairingIdFor = (secret) => hkdfSha256(secret, HKDF_SALT, PAIRING_ID_LABEL, PAIRING_ID_SIZE);
+export const shareIdFor = (secret) => hkdfSha256(secret, HKDF_SALT, SHARE_ID_LABEL, SHARE_ID_SIZE);
 
 // Ordered entries; digest = SHA-256 over (u32 length || bytes) of each entry, starting with the context.
 export class Transcript {

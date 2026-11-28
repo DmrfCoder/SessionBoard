@@ -759,6 +759,7 @@ def _execute_role_step(
         cwd = root_task.get('cwd') or ''
 
     before_files = _snapshot_workspace_files(cwd)
+    step_started_at = time.time()
 
     teams.update_team_state(
         root_sid,
@@ -801,6 +802,23 @@ def _execute_role_step(
     changed_files = _diff_workspace_snapshots(before_files, after_files)
     verdict, verdict_reason = teams.parse_verdict(raw_reply) if expect_verdict else (None, '')
     delegations = teams.parse_delegations(raw_reply, team_cfg.get('roles') or []) if allow_delegation else []
+    step_duration_ms = max(0, int(round((time.time() - step_started_at) * 1000)))
+    step_turn_metrics = {'duration_ms': step_duration_ms}
+    if worker_sid:
+        with board.lock:
+            wtask = dict(board.sessions.get(worker_sid) or {})
+        w_usage = wtask.get('last_turn_usage')
+        w_tok = wtask.get('last_turn_tokens')
+        if isinstance(w_usage, dict) and isinstance(w_usage.get('total_tokens'), int):
+            step_turn_metrics['tokens'] = w_usage['total_tokens']
+            step_turn_metrics['input_tokens'] = int(w_usage.get('input_tokens') or 0)
+            step_turn_metrics['cache_read_tokens'] = int(w_usage.get('cache_read_tokens') or 0)
+            step_turn_metrics['cache_write_tokens'] = int(w_usage.get('cache_write_tokens') or 0)
+            step_turn_metrics['output_tokens'] = int(w_usage.get('output_tokens') or 0)
+            if int(w_usage.get('reasoning_tokens') or 0) > 0:
+                step_turn_metrics['reasoning_tokens'] = int(w_usage['reasoning_tokens'])
+        elif isinstance(w_tok, int) and w_tok >= 0:
+            step_turn_metrics['tokens'] = w_tok
 
     reply_meta = {
         'role_name': role['name'],
@@ -814,6 +832,7 @@ def _execute_role_step(
         'verdict': verdict,
         'step_index': step_index,
         'total_steps': total_steps,
+        'turn_metrics': step_turn_metrics,
     }
     seq = teams.append_ledger_entry(
         root_sid,
@@ -1195,6 +1214,11 @@ def start_team_turn(
             with board.lock:
                 task = board.sessions.get(root_session_id)
                 if task:
+                    started = task.pop('turn_started_at', None)
+                    task.pop('current_turn_tokens', None)
+                    task.pop('current_turn_usage', None)
+                    if isinstance(started, (int, float)):
+                        task['last_turn_duration_ms'] = max(0, round((done_at - started) * 1000))
                     task.update(
                         status='completed',
                         status_pending=False,
@@ -1311,7 +1335,7 @@ def read_team_transcript(board, root_session_id):
                 },
             })
         elif kind == 'role_reply':
-            messages.append({
+            reply_msg = {
                 'role': 'assistant',
                 'phase': 'final_answer',
                 'text': teams.clean_display_reply(e['text']),
@@ -1321,17 +1345,23 @@ def read_team_transcript(board, root_session_id):
                     'role_id': e['role_id'],
                     **meta,
                 },
-            })
+            }
+            if isinstance(meta.get('turn_metrics'), dict):
+                reply_msg['turn_metrics'] = dict(meta['turn_metrics'])
+            messages.append(reply_msg)
 
     # Append live streaming process/tool steps from the currently active worker!
     st = (info or {}).get('state') or {}
     active_worker_sid = st.get('active_worker_sid')
     active_role_id = st.get('active_role_id')
+    active_worker_metrics = None
     if st.get('status') == 'running' and active_worker_sid and active_worker_sid != root_session_id:
         roles = ((info or {}).get('config') or {}).get('roles') or []
         role = next((r for r in roles if r['id'] == active_role_id), None)
         try:
             wtr = read_transcript(board, active_worker_sid)
+            if isinstance(wtr.get('current_turn_metrics'), dict):
+                active_worker_metrics = dict(wtr['current_turn_metrics'])
             wmsgs = wtr.get('messages') or []
             last_user_idx = -1
             for idx in range(len(wmsgs) - 1, -1, -1):
@@ -1362,4 +1392,16 @@ def read_team_transcript(board, root_session_id):
 
     followup_outbox.reconcile(root_session_id, messages)
     revision = len(entries) * 100 + len(messages)
-    return {'messages': messages, 'revision': revision}
+    res = {'messages': messages, 'revision': revision}
+    with board.lock:
+        root_task = dict(board.sessions.get(root_session_id) or {})
+    if st.get('status') == 'running' or root_task.get('status') == 'running':
+        started_at = root_task.get('turn_started_at') or root_task.get('prompt_at')
+        cur_m = dict(active_worker_metrics or {})
+        if isinstance(started_at, (int, float)) and started_at > 0:
+            cur_m['started_at'] = float(started_at)
+            cur_m['duration_ms'] = max(0, int(round((time.time() - float(started_at)) * 1000)))
+        cur_m['active'] = True
+        if cur_m:
+            res['current_turn_metrics'] = cur_m
+    return res

@@ -11,6 +11,18 @@ function durationText(ms){
   return minutes<60?minutes+'分'+Math.round(seconds%60)+'秒':Math.floor(minutes/60)+'小时'+minutes%60+'分'
 }
 
+function durationTextLive(ms){
+  if(!Number.isFinite(ms))return '';
+  const totalSec=Math.max(0,Math.floor(ms/1000));
+  if(totalSec<60)return totalSec+'秒';
+  const minutes=Math.floor(totalSec/60);
+  const remSec=totalSec%60;
+  if(minutes<60)return minutes+'分'+(remSec<10?'0':'')+remSec+'秒';
+  const hours=Math.floor(minutes/60);
+  const remMin=minutes%60;
+  return hours+'小时'+(remMin?remMin+'分':'')
+}
+
 function compactTokens(n){
   if(!Number.isFinite(n))return '';
   if(n>=1e6)return (n/1e6).toFixed(1).replace(/\.0$/,'')+'M tok';
@@ -18,13 +30,158 @@ function compactTokens(n){
   return numberFormat.format(n)+' tok'
 }
 
-function usageText(task){
-  if(!task||task.status!=='completed')return '';
+function exactTokensText(n){
+  if(!Number.isFinite(n))return '';
+  return typeof numberFormat!=='undefined'&&numberFormat?.format?numberFormat.format(Math.round(n)):String(Math.round(n))
+}
+
+function normalizeEpochMs(val){
+  if(typeof val==='number'&&Number.isFinite(val)&&val>0)return val<1e12?val*1000:val;
+  if(typeof val==='string'&&val.trim()){
+    const num=Number(val.trim());
+    if(Number.isFinite(num)&&num>0)return num<1e12?num*1000:num;
+    const ms=Date.parse(val);
+    if(Number.isFinite(ms)&&ms>0)return ms
+  }
+  return 0
+}
+
+function selectedTurnMetrics(task){
+  if(!task||typeof selected==='undefined'||selected!==task.session_id)return null;
+  if(typeof currentTurnMetrics!=='undefined'&&currentTurnMetrics&&typeof currentTurnMetrics==='object')return currentTurnMetrics;
+  if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
+    for(let i=serverMessages.length-1;i>=0;i--){
+      const m=serverMessages[i];
+      if(m?.role==='assistant'&&m.turn_metrics&&typeof m.turn_metrics==='object')return m.turn_metrics;
+      if(m?.role==='user')break
+    }
+  }
+  return null
+}
+
+function liveTurnStartMs(task,liveMetrics){
+  const m=liveMetrics||selectedTurnMetrics(task);
+  const fromMetrics=normalizeEpochMs(m?.started_at);
+  if(fromMetrics>0)return fromMetrics;
+  const fromTurn=normalizeEpochMs(task?.turn_started_at);
+  if(fromTurn>0)return fromTurn;
+  const fromPrompt=normalizeEpochMs(task?.prompt_at);
+  if(fromPrompt>0)return fromPrompt;
+  if(task&&typeof selected!=='undefined'&&selected===task.session_id&&typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
+    for(let i=serverMessages.length-1;i>=0;i--){
+      if(serverMessages[i]?.role==='user'){
+        const ums=normalizeEpochMs(serverMessages[i]?.timestamp);
+        if(ums>0)return ums;
+        break
+      }
+    }
+  }
+  if(typeof followup!=='undefined'&&followup&&['starting','running'].includes(followup.status)){
+    const fms=normalizeEpochMs(followup.submitted_at);
+    if(fms>0)return fms
+  }
+  return 0
+}
+
+function turnUsageBreakdownLines(usage){
+  if(!usage||typeof usage!=='object')return [];
+  const total=Number.isFinite(usage.tokens)?usage.tokens:(Number.isFinite(usage.total_tokens)?usage.total_tokens:null);
+  if(total===null)return [];
+  const parts=[];
+  if(Number.isFinite(usage.input_tokens)&&usage.input_tokens>0)parts.push('输入 '+exactTokensText(usage.input_tokens));
+  if(Number.isFinite(usage.cache_read_tokens)&&usage.cache_read_tokens>0)parts.push('缓存命中 '+exactTokensText(usage.cache_read_tokens));
+  if(Number.isFinite(usage.cache_write_tokens)&&usage.cache_write_tokens>0)parts.push('缓存写入 '+exactTokensText(usage.cache_write_tokens));
+  if(Number.isFinite(usage.output_tokens)&&usage.output_tokens>0)parts.push('输出 '+exactTokensText(usage.output_tokens));
+  if(Number.isFinite(usage.reasoning_tokens)&&usage.reasoning_tokens>0)parts.push('推理 '+exactTokensText(usage.reasoning_tokens));
+  const lines=['Token 消耗：'+exactTokensText(total)+' tok'+(parts.length?'（'+parts.join(' · ')+'）':'')];
+  if(Number.isFinite(usage.steps)&&usage.steps>1)lines.push('模型调用：'+usage.steps+' 步');
+  return lines
+}
+
+function turnUsageTooltip(metrics,opts={}){
+  if(!metrics||typeof metrics!=='object')return '';
+  const lines=[];
+  const dur=Number.isFinite(opts.elapsedMs)?opts.elapsedMs:(Number.isFinite(metrics.duration_ms)?metrics.duration_ms:null);
+  if(dur!==null){
+    lines.push((opts.live?'当前处理耗时：':'处理耗时：')+(opts.live?durationTextLive(dur):durationText(dur)));
+  }
+  if(opts.live&&Number.isFinite(opts.startedMs)&&opts.startedMs>0){
+    try{lines.push('开始时间：'+new Date(opts.startedMs).toLocaleTimeString('zh-CN'))}catch{}
+  }
+  lines.push(...turnUsageBreakdownLines(metrics));
+  if(Number.isFinite(opts.sessionTotalTokens)&&opts.sessionTotalTokens>0){
+    lines.push('会话累计：'+exactTokensText(opts.sessionTotalTokens)+' tok');
+  }
+  return lines.join('\n')
+}
+
+function turnMetricsBadgeText(metrics){
+  if(!metrics||typeof metrics!=='object')return '';
+  const bits=[];
+  if(Number.isFinite(metrics.duration_ms))bits.push(durationText(metrics.duration_ms));
+  const tok=Number.isFinite(metrics.tokens)?metrics.tokens:(Number.isFinite(metrics.total_tokens)?metrics.total_tokens:null);
+  if(tok!==null)bits.push(compactTokens(tok));
+  return bits.join(' · ')
+}
+
+function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
+  if(!task)return null;
+  const running=task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
+  if(!running)return null;
+  const m=liveMetrics||selectedTurnMetrics(task);
+  const startedMs=liveTurnStartMs(task,m);
+  const elapsedMs=startedMs>0?Math.max(0,nowMs-startedMs):(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
+  let usageObj=null;
+  if(m&&Number.isFinite(m.tokens))usageObj=m;
+  else if(task.current_turn_usage&&Number.isFinite(task.current_turn_usage.total_tokens))usageObj=task.current_turn_usage;
+  else if(Number.isFinite(task.current_turn_tokens))usageObj={tokens:task.current_turn_tokens};
+  const tok=usageObj?(Number.isFinite(usageObj.tokens)?usageObj.tokens:usageObj.total_tokens):null;
+  const bits=[];
+  if(elapsedMs!==null)bits.push('已用时 '+durationTextLive(elapsedMs));
+  if(Number.isFinite(tok))bits.push(compactTokens(tok));
+  if(!bits.length)return null;
+  const tip=turnUsageTooltip(usageObj||{},{live:true,elapsedMs,startedMs,sessionTotalTokens:task.total_tokens});
+  return {text:bits.join(' · '),title:tip,elapsedMs,tokens:tok}
+}
+
+function usageText(task,nowMs=Date.now(),liveMetrics=null){
+  if(!task)return '';
+  if(task.status==='running'){
+    const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
+    return live?live.text:''
+  }
+  if(task.status!=='completed')return '';
+  const m=liveMetrics||selectedTurnMetrics(task);
   const bits=[];
   if(task.last_error)bits.push('上一轮出错结束：'+String(task.last_error).replace(/\s+/g,' ').slice(0,80));
-  if(Number.isFinite(task.last_turn_tokens))bits.push(compactTokens(task.last_turn_tokens));
-  if(Number.isFinite(task.last_turn_duration_ms))bits.push(durationText(task.last_turn_duration_ms));
+  const dur=Number.isFinite(task.last_turn_duration_ms)?task.last_turn_duration_ms:(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
+  const tok=Number.isFinite(task.last_turn_tokens)?task.last_turn_tokens:(Number.isFinite(m?.tokens)?m.tokens:null);
+  if(dur!==null)bits.push('耗时 '+durationText(dur));
+  if(tok!==null)bits.push(compactTokens(tok));
   return bits.length?bits.join(' · '):''
+}
+
+function usageTooltip(task,nowMs=Date.now(),liveMetrics=null){
+  if(!task)return '';
+  if(task.status==='running'){
+    const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
+    return live?live.title:''
+  }
+  if(task.status!=='completed')return '';
+  const m=liveMetrics||selectedTurnMetrics(task);
+  const dur=Number.isFinite(task.last_turn_duration_ms)?task.last_turn_duration_ms:(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
+  const usageSrc=(task.last_turn_usage&&Number.isFinite(task.last_turn_usage.total_tokens))?task.last_turn_usage:(m&&Number.isFinite(m.tokens)?m:(Number.isFinite(task.last_turn_tokens)?{tokens:task.last_turn_tokens}:null));
+  const merged=usageSrc?{...usageSrc,duration_ms:dur}:(dur!==null?{duration_ms:dur}:null);
+  return merged?turnUsageTooltip(merged,{sessionTotalTokens:task.total_tokens}):''
+}
+
+function renderDetailUsage(task,nowMs=Date.now()){
+  const el=typeof $==='function'?$('detail-usage'):null;
+  if(!el)return;
+  const text=usageText(task,nowMs);
+  el.textContent=text;
+  el.title=usageTooltip(task,nowMs);
+  el.classList?.toggle?.('is-live',!!(task&&task.status==='running'&&text))
 }
 
 function quotaWindowName(minutes){
@@ -94,6 +251,7 @@ function updateQuotaSummaryPill(host,windows,fallbackText=''){
 }
 
 async function loadClaudeUsage(force=false){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('claude-quota-windows');
   if(!container)return;
   const forced=force===true;
@@ -142,6 +300,7 @@ async function loadClaudeUsage(force=false){
 }
 
 async function loadUsageLimits(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('quota-windows');
   try{
     const response=await fetch('/api/usage-limits',{cache:'no-store'});
@@ -157,6 +316,7 @@ async function loadUsageLimits(){
 }
 
 async function loadAntigravityUsage(force=false){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('antigravity-quota-windows');
   if(!container)return;
   const forced=force===true;

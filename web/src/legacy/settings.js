@@ -1,6 +1,7 @@
 // Model, effort and Antigravity transport settings of the composer.
 
 async function loadModels(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   try{
     const response=await fetch('/api/models',{cache:'no-store'});
     if(!response.ok)throw Error('model list');

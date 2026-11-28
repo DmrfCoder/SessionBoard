@@ -79,6 +79,7 @@ function select(id,markAsRead=false){
   renderedCount=0;
   lastWasProcess=false;
   serverMessages=[];
+  if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
   quote=null;
   questionGroups=[];
@@ -110,8 +111,10 @@ function select(id,markAsRead=false){
     refreshMessages();
     refreshFollowup();
     refreshQuestions();
-    refreshConfirmation();
-    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
+    if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      refreshConfirmation();
+      if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
+    }
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
     messages.replaceChildren(empty('请选择左侧任务'));showTask()

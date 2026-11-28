@@ -74,6 +74,8 @@ REMOTE_PAIRING_CONFIRM_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-
 REMOTE_PAIRING_REJECT_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/reject$')
 REMOTE_DEVICE_RENAME_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/rename$')
 REMOTE_DEVICE_REVOKE_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/revoke$')
+SESSION_SHARES_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/shares$')
+SHARE_REVOKE_PATH_RE = re.compile('^/api/shares/([A-Za-z0-9_-]{22})/revoke$')
 ADMIN_HOST_INSTALL_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/install$')
 ADMIN_HOST_UNINSTALL_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/uninstall$')
 ADMIN_HOST_REPAIR_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/repair$')
@@ -812,6 +814,22 @@ def post_remote_reconnect(self, path, match):
     self.handle_remote_reconnect()
 
 
+def get_shares(self, path, match):
+    self.handle_list_shares()
+
+
+def post_session_shares(self, path, match):
+    self.handle_create_share(match.group(1))
+
+
+def post_share_revoke(self, path, match):
+    self.handle_revoke_share(match.group(1))
+
+
+def get_share_session(self, path, match):
+    self.handle_guest_share_session()
+
+
 def get_feishu_status(self, path, match):
     self.handle_feishu_status()
 
@@ -934,6 +952,8 @@ GET_ROUTES = [
     (lambda path: path == '/api/remote/pairing', get_remote_pairing),
     (lambda path: path == '/api/remote/pairing/requests', get_remote_pairing_requests),
     (lambda path: path == '/api/remote/devices', get_remote_devices),
+    (lambda path: path == '/api/shares', get_shares),
+    (lambda path: path == '/api/share/session', get_share_session),
     (lambda path: path == '/api/feishu/status', get_feishu_status),
     (lambda path: path == '/api/feishu/settings', get_feishu_settings),
     (lambda path: path == '/api/teams/catalog', get_teams_catalog),
@@ -977,6 +997,8 @@ POST_ROUTES = [
     (lambda path: REMOTE_DEVICE_REVOKE_RE.fullmatch(path), post_remote_device_revoke),
     (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
     (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
+    (lambda path: SESSION_SHARES_PATH_RE.fullmatch(path), post_session_shares),
+    (lambda path: SHARE_REVOKE_PATH_RE.fullmatch(path), post_share_revoke),
     (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
     (lambda path: path == '/api/feishu/test-card', post_feishu_test_card),
     (lambda path: path == '/api/feishu/reconnect', post_feishu_reconnect),

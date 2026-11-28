@@ -102,24 +102,29 @@ function renderConversation(){
   const extraLastMs=typeof latestServerMessageMs==='function'?latestServerMessageMs(currentTask):0;
   const liveStaleSec=sessionRunning&&typeof runningStaleSeconds==='function'?runningStaleSeconds(currentTask,Date.now(),extraLastMs):0;
   const liveSubagents=sessionRunning&&typeof activeSubagentsOf==='function'?activeSubagentsOf(currentTask):[];
+  const liveMetricsInfo=sessionRunning&&typeof liveTurnMetricsInfo==='function'?liveTurnMetricsInfo(currentTask,Date.now()):null;
+  const liveMetricsText=liveMetricsInfo?.text||'';
+  const liveMetricsTitle=liveMetricsInfo?.title||'';
   let attachedLiveSubagents=false;
+  let hasLiveProcess=false;
   for(const group of groups){
     keep.add(group.key);
     const isLive=!!(group.process&&sessionRunning&&group===lastServerGroup);
+    if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
     if(isLive&&groupSubs.length)attachedLiveSubagents=true;
     const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>key==='file'?undefined:value));
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
-      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs);
+      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       nodes.push(cached.node);
       continue
     }
     if(cached&&group.process&&cached.signatures.length<=signatures.length&&cached.signatures.every((sig,index)=>sig===signatures[index])){
       const entries=cached.node.querySelector('.process-list');
       for(const [offset,item] of group.items.slice(cached.signatures.length).entries())entries.append(processEntry(item,group.key+'-'+(cached.signatures.length+offset)));
-      updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs);
+      updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       cached.signatures=signatures;
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
@@ -127,7 +132,7 @@ function renderConversation(){
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
-        updateProcessSummary(node,group.items,group.replySource,isLive,staleSec,groupSubs)
+        updateProcessSummary(node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'')
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};
@@ -148,6 +153,21 @@ function renderConversation(){
       node.dataset.scrollKey=subKey;
       cached={node,signatures:subSig};
       messageNodes.set(subKey,cached);
+      nodes.push(node)
+    }
+  }
+  if(sessionRunning&&!hasLiveProcess&&!liveSubagents.length&&liveMetricsText&&typeof liveThinkingCardNode==='function'){
+    const thinkKey='live-thinking';
+    keep.add(thinkKey);
+    let cached=messageNodes.get(thinkKey);
+    if(cached?.node){
+      if(typeof updateLiveThinkingCard==='function')updateLiveThinkingCard(cached.node,liveMetricsText,liveMetricsTitle);
+      nodes.push(cached.node)
+    }else{
+      const node=liveThinkingCardNode(liveMetricsText,liveMetricsTitle);
+      node.dataset.scrollKey=thinkKey;
+      cached={node,signatures:thinkKey};
+      messageNodes.set(thinkKey,cached);
       nodes.push(node)
     }
   }

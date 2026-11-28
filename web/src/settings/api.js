@@ -135,6 +135,20 @@ export function reconnectRemote(net) {
   return requestJson(net, '/api/remote/reconnect', {method: 'POST', body: {}});
 }
 
+// ----- Single-Session Sharing (/api/shares/*) ------------------------------------------------------------
+
+export function fetchShares(net, {sessionId = null, includeInactive = false} = {}) {
+  const params = [];
+  if (sessionId) params.push(`session_id=${encodeURIComponent(sessionId)}`);
+  if (includeInactive) params.push('include_inactive=1');
+  const qs = params.length ? `?${params.join('&')}` : '';
+  return requestJson(net, `/api/shares${qs}`, {method: 'GET'});
+}
+
+export function revokeShare(net, shareId) {
+  return requestJson(net, `/api/shares/${encodeURIComponent(shareId)}/revoke`, {method: 'POST', body: {}});
+}
+
 // ----- Feishu Channel (/api/feishu/*) --------------------------------------------------------------------
 
 export function fetchFeishuStatus(net) {

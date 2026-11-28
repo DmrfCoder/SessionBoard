@@ -54,15 +54,21 @@ async function loadMessages(){
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
     let outboxChanged=false;
+    let metricsChanged=false;
     if('followup' in data){followup=data.followup||null}
+    if('current_turn_metrics' in data&&typeof currentTurnMetrics!=='undefined'){
+      const nextMetrics=data.current_turn_metrics||null;
+      if(JSON.stringify(currentTurnMetrics)!==JSON.stringify(nextMetrics))metricsChanged=true;
+      currentTurnMetrics=nextMetrics
+    }
     if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox)}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
     if(data.revision===shownRevision&&merged.length===serverMessages.length){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
-      if(outboxChanged||pruned)renderConversation();
-      if('followup' in data&&typeof showTask==='function')showTask();
+      if(outboxChanged||pruned||metricsChanged)renderConversation();
+      if(('followup' in data||metricsChanged)&&typeof showTask==='function')showTask();
       showSync();
       maybeMarkSelectedRead(true);
       return
@@ -72,7 +78,7 @@ async function loadMessages(){
     messageCache.save(id,serverMessages,data.revision,shownStamp);
     pruneOptimisticForSelected(id);
     renderConversation();
-    if('followup' in data&&typeof showTask==='function')showTask();
+    if(typeof showTask==='function')showTask();
     showSync();
     maybeMarkSelectedRead(true)
   }catch(e){

@@ -92,14 +92,22 @@ def watch_rollouts(board):
                             event = payload.get('type')
                             if event == 'task_started':
                                 stats['turn_baseline_tokens'] = stats.get('total_tokens', 0)
+                                stats['turn_baseline_usage'] = dict(stats.get('total_usage') or {})
                                 stats['turn_started_at'] = when
+                                stats.pop('current_turn_tokens', None)
+                                stats.pop('current_turn_usage', None)
                             elif event == 'token_count':
                                 usage = (payload.get('info') or {}).get('total_token_usage') or {}
                                 total = usage.get('total_tokens')
                                 if isinstance(total, int) and total >= 0:
                                     stats['total_tokens'] = total
+                                    stats['total_usage'] = dict(usage)
                                     if 'turn_baseline_tokens' in stats:
+                                        from tatai.core.turn_metrics import subtract_usage
                                         stats['current_turn_tokens'] = max(0, total - stats['turn_baseline_tokens'])
+                                        delta_u = subtract_usage(usage, stats.get('turn_baseline_usage'), codex_style=True)
+                                        if delta_u is not None:
+                                            stats['current_turn_usage'] = delta_u
                             elif event in {'task_complete', 'turn_aborted'}:
                                 duration = payload.get('duration_ms')
                                 if not isinstance(duration, (int, float)) and 'turn_started_at' in stats:
@@ -107,9 +115,13 @@ def watch_rollouts(board):
                                 if isinstance(duration, (int, float)) and duration >= 0:
                                     stats['last_turn_duration_ms'] = round(duration)
                                 stats['last_turn_tokens'] = stats.get('current_turn_tokens')
+                                if 'current_turn_usage' in stats:
+                                    stats['last_turn_usage'] = stats['current_turn_usage']
                                 stats.pop('turn_baseline_tokens', None)
+                                stats.pop('turn_baseline_usage', None)
                                 stats.pop('turn_started_at', None)
                                 stats.pop('current_turn_tokens', None)
+                                stats.pop('current_turn_usage', None)
                         if when < board.observed_since:
                             continue
                         latest_activity = max(latest_activity or 0, when)
@@ -129,9 +141,19 @@ def watch_rollouts(board):
                         target_sid = root_for_codex or session_id
                         task = board.sessions.get(target_sid)
                         if task:
-                            for key in ('cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens', 'last_turn_duration_ms'):
+                            for key in ('cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens', 'last_turn_usage', 'last_turn_duration_ms'):
                                 if key in stats and (key != 'cwd' or not task.get('cwd')):
                                     task[key] = stats[key]
+                            if task.get('status') == 'running':
+                                if 'turn_started_at' in stats:
+                                    task['turn_started_at'] = stats['turn_started_at']
+                                if isinstance(stats.get('current_turn_tokens'), int):
+                                    task['current_turn_tokens'] = stats['current_turn_tokens']
+                                if isinstance(stats.get('current_turn_usage'), dict):
+                                    task['current_turn_usage'] = dict(stats['current_turn_usage'])
+                            else:
+                                task.pop('current_turn_tokens', None)
+                                task.pop('current_turn_usage', None)
                             if not root_for_codex and ('originator' in stats or 'source' in stats):
                                 apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
                             if latest_activity is not None:

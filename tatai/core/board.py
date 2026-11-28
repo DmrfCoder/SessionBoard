@@ -165,6 +165,8 @@ class Board(ThreadingHTTPServer):
         self._relay_settings = None
         self._relay_settings_error = None
         self._relay_runtime_options = {}
+        self._share_store = None
+        self._share_store_dir = None
         self._feishu_lock = threading.RLock()
         self._feishu_service = None
         self._feishu_runtime_options = {}
@@ -274,7 +276,9 @@ class Board(ThreadingHTTPServer):
                 marks.pop(session_id, None)
             ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
             storage.set_archived_session(ar_dir, session_id, marks.get(session_id) if archived else None, extra_sources=ar_extra)
-        self.bump_event_seq()
+        bump = getattr(self, 'bump_event_seq', None)
+        if callable(bump):
+            bump()
         return True
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
@@ -481,6 +485,16 @@ class Board(ThreadingHTTPServer):
         """Read and validate current persisted remote settings (without mutating disk)."""
         return load_remote_settings(paths.DATA_DIR, allow_insecure_loopback=self._allow_insecure_loopback())
 
+    def share_store(self):
+        """Thread-safe single-session share store shared across AuthManager, HTTP handlers, and RelayService."""
+        from tatai.remote.share_store import ShareStore
+        with self._relay_lock:
+            target_dir = Path(paths.DATA_DIR)
+            if self._share_store is None or self._share_store_dir != target_dir:
+                self._share_store = ShareStore(target_dir).load()
+                self._share_store_dir = target_dir
+            return self._share_store
+
     def relay_service(self):
         with self._relay_lock:
             return self._relay_service
@@ -511,7 +525,11 @@ class Board(ThreadingHTTPServer):
             ssl_context=opts.get('ssl_context'),
             last_seen_interval=opts.get('last_seen_interval', 300.0),
         )
-        return RelayService(config, listener=self._on_relay_event)
+        try:
+            shares = self.share_store()
+        except RemoteStorageError:
+            shares = None
+        return RelayService(config, listener=self._on_relay_event, share_store=shares)
 
     def configure_relay(self, settings=None, *, persist=False, **runtime_options):
         """Apply new remote settings; hot-update capabilities when only switches changed, otherwise restart."""

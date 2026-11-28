@@ -13,6 +13,38 @@ function refresh(){
 let lastSelectedSyncSig='';
 
 async function refreshOnce(){
+  if(typeof isShareGuest==='function'&&isShareGuest()){
+    try{
+      const data=await fetchBoardJson('/api/share/session');
+      if(data.share&&typeof Tatai!=='undefined'&&Tatai.shareGuest?.updateShare){
+        Tatai.shareGuest.updateShare(data.share);
+      }
+      tasks=data.session?[data.session]:[];
+      const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
+      const current=tasks[0]||null;
+      if(!current){
+        selected=null;
+        showTask();
+        return;
+      }
+      if(selected!==current.session_id){
+        select(current.session_id,false);
+        return;
+      }
+      showTask();
+      const pendingSig=Array.isArray(current.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const curSyncSig=current.session_id+'|'+(current.content_stamp||'')+'|'+pendingSig;
+      const syncSigChanged=!!(lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(current.session_id+'|')&&lastSelectedSyncSig!==curSyncSig);
+      lastSelectedSyncSig=curSyncSig;
+      const cachedSel=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(current.session_id):null;
+      const cachedBehind=!!(cachedSel?.stamp&&current.content_stamp&&cachedSel.stamp!==current.content_stamp);
+      const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      if(outboxChanged)renderConversation();
+      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      showSync();
+    }catch(e){}
+    return
+  }
   try{
     const data=await fetchBoardJson('/api/sessions');
     tasks=data.sessions;

@@ -117,4 +117,66 @@ function startRunningStaleTicker(){
   return runningStaleTickTimer
 }
 
+let liveTurnTickTimer=null;
+
+function tickLiveTurnMetrics(){
+  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return false;
+  if(typeof selected==='undefined'||!selected||(typeof draft!=='undefined'&&draft)){
+    stopLiveTurnTimer();
+    return false
+  }
+  const current=Array.isArray(tasks)?tasks.find(t=>t&&t.session_id===selected):null;
+  const running=!!(current&&(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
+  if(!running){
+    stopLiveTurnTimer();
+    return false
+  }
+  const nowMs=Date.now();
+  if(typeof renderDetailUsage==='function')renderDetailUsage(current,nowMs);
+  if(typeof liveTurnMetricsInfo==='function'){
+    const info=liveTurnMetricsInfo(current,nowMs);
+    const txt=info?.text||'';
+    const tip=info?.title||'';
+    if(typeof messages!=='undefined'&&messages&&typeof messages.querySelector==='function'){
+      const procMetric=messages.querySelector('.message.process[data-live="1"] .process-pill-metrics');
+      if(procMetric&&txt){
+        procMetric.textContent=txt;
+        procMetric.title=tip;
+        procMetric.hidden=false
+      }
+      const thinkMetric=messages.querySelector('.live-thinking-metrics');
+      if(thinkMetric&&txt){
+        thinkMetric.textContent=txt;
+        thinkMetric.title=tip;
+        thinkMetric.hidden=false
+      }
+    }
+  }
+  return true
+}
+
+function stopLiveTurnTimer(){
+  if(liveTurnTickTimer){
+    clearInterval(liveTurnTickTimer);
+    liveTurnTickTimer=null
+  }
+}
+
+function syncLiveTurnTimer(){
+  if(typeof setInterval!=='function')return null;
+  const activeId=typeof selected!=='undefined'?selected:null;
+  const isDraft=typeof draft!=='undefined'&&!!draft;
+  const current=activeId&&!isDraft&&Array.isArray(tasks)?tasks.find(t=>t&&t.session_id===activeId):null;
+  const running=!!(current&&(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
+  if(!running){
+    stopLiveTurnTimer();
+    return null
+  }
+  if(!liveTurnTickTimer){
+    liveTurnTickTimer=setInterval(tickLiveTurnMetrics,1000);
+    liveTurnTickTimer?.unref?.()
+  }
+  return liveTurnTickTimer
+}
+
 startRunningStaleTicker();

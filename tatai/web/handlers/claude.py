@@ -626,6 +626,8 @@ class ClaudeHandlers:
                 elif name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
                     if name == 'UserPromptSubmit':
                         current['prompt_at'] = now
+                        current.pop('current_turn_tokens', None)
+                        current.pop('current_turn_usage', None)
                         if not event['injected_prompt'] and fstate.get('status') not in {'starting', 'running', 'waiting_session'}:
                             _clear_settled_followup(self.server, sid)
                     if name == 'UserPromptSubmit' and current.get('status') != 'running':
@@ -641,6 +643,8 @@ class ClaudeHandlers:
                     changed = True
                 elif name in {'Stop', 'StopFailure', 'SessionEnd'} and (name != 'SessionEnd' or current.get('status') == 'running'):
                     started = current.pop('turn_started_at', None)
+                    current.pop('current_turn_tokens', None)
+                    current.pop('current_turn_usage', None)
                     turn_end = name in {'Stop', 'StopFailure'}
                     current.pop('standby_until', None)
                     current.pop('active_subagents', None)
@@ -659,17 +663,23 @@ class ClaudeHandlers:
                     changed = True
         if stats_path:
             stats = dict(claude_sessions.turn_stats(stats_path))
+            detail = dict(claude_sessions.turn_metrics_summary(stats_path))
+            if 'last_turn_usage' in detail:
+                stats['last_turn_usage'] = detail['last_turn_usage']
+            fallback_dur = detail.get('last_turn_duration_ms')
             first_ep = read_claude_first_entrypoint(stats_path)
             if 'model' in stats:
                 cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
                 if cleaned_stat_model:
                     stats['model'] = cleaned_stat_model
-            if stats or first_ep:
+            if stats or first_ep or fallback_dur is not None:
                 with self.server.lock:
                     current = self.server.sessions.get(sid)
                     if current is not None:
                         if stats:
                             current.update(stats)
+                        if fallback_dur is not None and current.get('last_turn_duration_ms') is None:
+                            current['last_turn_duration_ms'] = fallback_dur
                         if first_ep and apply_session_origin(current, entrypoint=first_ep):
                             changed = True
         if changed:

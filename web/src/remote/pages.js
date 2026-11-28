@@ -219,3 +219,82 @@ export function pairingPage(layer, doc, flow, {defaultName, onDone, storageWarni
   flow.subscribe(render);
   render(flow.state, flow.view);
 }
+
+// Passcode + optional guest nickname gate for protected single-session share links.
+export function sharePasscodePage(layer, doc, {
+  initialNickname = '',
+  canChat = false,
+  errorText = '',
+  onSubmit = () => {},
+} = {}) {
+  let busy = false;
+  let passcodeVal = '';
+  let nicknameVal = initialNickname || '';
+  let errMsg = errorText || '';
+
+  const render = () => {
+    const passInput = h(doc, 'input', {
+      id: 'tatai-share-passcode',
+      class: 'tatai-input',
+      type: 'password',
+      maxlength: '64',
+      autocomplete: 'off',
+      placeholder: COPY.share.passcodePlaceholder,
+      value: passcodeVal,
+      disabled: busy ? 'disabled' : null,
+    });
+    const nickInput = canChat
+      ? h(doc, 'input', {
+          id: 'tatai-share-nickname',
+          class: 'tatai-input',
+          maxlength: '32',
+          autocomplete: 'off',
+          placeholder: COPY.share.nicknamePlaceholder,
+          value: nicknameVal,
+          disabled: busy ? 'disabled' : null,
+        })
+      : null;
+    const errorEl = h(doc, 'div', {class: 'modal-error', role: 'alert', text: errMsg});
+    const submitBtn = h(doc, 'button', {
+      class: 'send',
+      type: 'button',
+      text: busy ? COPY.share.enteringButton : COPY.share.enterButton,
+      disabled: busy ? 'disabled' : null,
+    });
+    const submit = () => {
+      if (busy) return;
+      passcodeVal = String(passInput.value || '').trim();
+      nicknameVal = nickInput ? String(nickInput.value || '').trim() : nicknameVal;
+      if (!passcodeVal) {
+        errMsg = '请输入访问口令';
+        render();
+        return;
+      }
+      busy = true;
+      errMsg = '';
+      render();
+      onSubmit({passcode: passcodeVal, nickname: nicknameVal});
+    };
+    passInput.addEventListener('input', (e) => { passcodeVal = e.target.value; });
+    passInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+    if (nickInput) {
+      nickInput.addEventListener('input', (e) => { nicknameVal = e.target.value; });
+      nickInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+    }
+    submitBtn.addEventListener('click', submit);
+
+    layer.show(
+      h(doc, 'h2', {text: COPY.share.passcodeTitle}),
+      h(doc, 'p', {text: COPY.share.passcodeIntro}),
+      h(doc, 'label', {class: 'tatai-field-label', for: 'tatai-share-passcode', text: COPY.share.passcodeLabel}),
+      passInput,
+      nickInput ? h(doc, 'label', {class: 'tatai-field-label', for: 'tatai-share-nickname', text: COPY.share.nicknameLabel}) : null,
+      nickInput,
+      errorEl,
+      h(doc, 'div', {class: 'modal-actions'}, submitBtn),
+    );
+    passInput.focus?.();
+  };
+
+  render();
+}

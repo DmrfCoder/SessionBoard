@@ -254,6 +254,11 @@ def parse_line(record):
             return None
         item = {'role': 'assistant', 'text': '\n\n'.join(texts), 'timestamp': timestamp, 'images': [],
                 'board': False, 'message_id': message.get('id'), 'next_step': step}
+        usage = _extract_claude_usage(message.get('usage'))
+        if usage is not None:
+            item['_usage'] = usage
+            if message.get('id'):
+                item['_usage_key'] = message['id']
         if asks_question:
             item['asks_question'] = True
         if entrypoint:
@@ -526,12 +531,43 @@ def read_image(path, line, part_index):
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
-def turn_stats(path):
-    """Model and token use of the latest turn (since the last human message).
+def _extract_claude_usage(raw):
+    """Normalize a Claude assistant `message.usage` dict, or None when absent."""
+    if not isinstance(raw, dict):
+        return None
+    keys = (
+        ('input_tokens', 'input_tokens'),
+        ('cache_read_input_tokens', 'cache_read_tokens'),
+        ('cache_creation_input_tokens', 'cache_write_tokens'),
+        ('output_tokens', 'output_tokens'),
+    )
+    vals = {}
+    has_any = False
+    for src, dst in keys:
+        v = raw.get(src)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            vals[dst] = v
+            has_any = True
+        else:
+            vals[dst] = 0
+    if not has_any:
+        return None
+    vals['total_tokens'] = vals['input_tokens'] + vals['cache_read_tokens'] + vals['cache_write_tokens'] + vals['output_tokens']
+    return vals
 
-    Tokens follow the board's Codex convention: the sum over model requests of
-    input (including cache reads/writes) plus output, each request counted once.
-    """
+
+def _parse_iso_ts(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(value.strip().replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
+
+
+def turn_metrics_summary(path):
+    """Detailed latest-turn metrics for Claude: tokens, breakdown, duration_ms, turn_started_at, model, effort."""
     try:
         with Path(path).open('rb') as stream:
             stream.seek(0, 2)
@@ -543,7 +579,8 @@ def turn_stats(path):
     lines = data.splitlines()
     if size > 4 * 1024 * 1024 and lines:
         lines = lines[1:]  # first line may be partial
-    usage_by_id, model, effort, total = {}, None, None, 0
+    usage_by_id, model, effort = {}, None, None
+    turn_start_ts, last_asst_ts = None, None
     for raw in lines:
         try:
             record = json.loads(raw)
@@ -551,30 +588,63 @@ def turn_stats(path):
             continue
         if _person_prompt(record):
             usage_by_id = {}
+            turn_start_ts = _parse_iso_ts(record.get('timestamp'))
+            last_asst_ts = None
             continue
         if record.get('type') != 'assistant' or record.get('isSidechain'):
             continue
+        ts = _parse_iso_ts(record.get('timestamp'))
+        if ts is not None and (last_asst_ts is None or ts >= last_asst_ts):
+            last_asst_ts = ts
         message = record.get('message') or {}
         cleaned_model = clean_model_name(message.get('model')) or clean_model_name(record.get('model'))
         if cleaned_model:
             model = cleaned_model
         if record.get('effort') in EFFORTS:
-            effort = record['effort']  # the level the CLI/App actually used for this request
-        usage = message.get('usage')
-        if isinstance(usage, dict) and message.get('id'):
-            usage_by_id[message['id']] = usage
-    for usage in usage_by_id.values():
-        for key in ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'):
-            value = usage.get(key)
-            if isinstance(value, int) and value >= 0:
-                total += value
+            effort = record['effort']
+        norm = _extract_claude_usage(message.get('usage'))
+        if norm is not None and message.get('id'):
+            usage_by_id[message['id']] = norm
     result = {}
     if model:
         result['model'] = model[:150]
     if effort:
         result['effort'] = effort
+    if isinstance(turn_start_ts, float) and turn_start_ts > 0:
+        result['turn_started_at'] = turn_start_ts
     if usage_by_id:
+        tot_in = sum(u['input_tokens'] for u in usage_by_id.values())
+        tot_cr = sum(u['cache_read_tokens'] for u in usage_by_id.values())
+        tot_cw = sum(u['cache_write_tokens'] for u in usage_by_id.values())
+        tot_out = sum(u['output_tokens'] for u in usage_by_id.values())
+        total = tot_in + tot_cr + tot_cw + tot_out
         result['last_turn_tokens'] = total
+        result['last_turn_usage'] = {
+            'total_tokens': total,
+            'input_tokens': tot_in,
+            'cache_read_tokens': tot_cr,
+            'cache_write_tokens': tot_cw,
+            'output_tokens': tot_out,
+            'steps': len(usage_by_id),
+        }
+    if isinstance(turn_start_ts, float) and isinstance(last_asst_ts, float) and last_asst_ts >= turn_start_ts:
+        delta_ms = round((last_asst_ts - turn_start_ts) * 1000)
+        if 0 <= delta_ms <= 24 * 3600 * 1000:
+            result['last_turn_duration_ms'] = int(delta_ms)
+    return result
+
+
+def turn_stats(path):
+    """Model and token use of the latest turn (since the last human message).
+
+    Tokens follow the board's Codex convention: the sum over model requests of
+    input (including cache reads/writes) plus output, each request counted once.
+    """
+    summary = turn_metrics_summary(path)
+    result = {}
+    for key in ('model', 'effort', 'last_turn_tokens'):
+        if key in summary:
+            result[key] = summary[key]
     return result
 
 

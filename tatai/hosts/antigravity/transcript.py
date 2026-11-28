@@ -15,6 +15,7 @@ from tatai.core.transcript_cache import (
     put_formatted_transcript,
     transcript_revision,
 )
+from tatai.core.turn_metrics import attach_turn_metrics
 
 _MAX_TOOL_SUMMARY = 160
 _MAX_TOOL_STEPS = 30
@@ -257,10 +258,21 @@ def read_antigravity_transcript(board, session_id):
             phased = cached['phased_by_open'].get(open_turn)
             if phased is None:
                 msgs = antigravity_sessions.with_phases(cached['formatted'], open_turn)
-                phased = (msgs, transcript_revision(msgs, open_turn))
+                cur_metrics, mrev = attach_turn_metrics(
+                    msgs,
+                    open_turn=open_turn,
+                    fallback_turn_started_at=task.get('turn_started_at') or task.get('prompt_at'),
+                    fallback_last_duration_ms=task.get('last_turn_duration_ms'),
+                    fallback_last_tokens=task.get('current_turn_tokens') if open_turn else task.get('last_turn_tokens'),
+                    fallback_last_usage=task.get('current_turn_usage') if open_turn else task.get('last_turn_usage'),
+                )
+                phased = (msgs, transcript_revision(msgs, open_turn) + mrev, cur_metrics)
                 cached['phased_by_open'][open_turn] = phased
-            messages, revision = phased
-            return {'messages': list(messages), 'revision': revision, 'source': 'antigravity_transcript'}
+            messages, revision, cur_metrics = phased
+            res = {'messages': list(messages), 'revision': revision, 'source': 'antigravity_transcript'}
+            if cur_metrics:
+                res['current_turn_metrics'] = dict(cur_metrics)
+            return res
 
         root_items = _copy_antigravity_items(root_entry['items'], root_path) if root_entry else []
         segment_pairs = []
@@ -307,6 +319,10 @@ def read_antigravity_transcript(board, session_id):
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]
+            if isinstance(item.get('_usage'), dict):
+                msg['_usage'] = dict(item['_usage'])
+                if item.get('_usage_key') is not None:
+                    msg['_usage_key'] = item['_usage_key']
             if item['role'] == 'assistant':
                 is_cli = (
                     bool(item.get('via_cli'))
@@ -325,10 +341,21 @@ def read_antigravity_transcript(board, session_id):
             formatted.append(msg)
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
         messages = antigravity_sessions.with_phases(formatted, open_turn)
-        revision = transcript_revision(messages, open_turn)
+        cur_metrics, mrev = attach_turn_metrics(
+            messages,
+            open_turn=open_turn,
+            fallback_turn_started_at=task.get('turn_started_at') or task.get('prompt_at'),
+            fallback_last_duration_ms=task.get('last_turn_duration_ms'),
+            fallback_last_tokens=task.get('current_turn_tokens') if open_turn else task.get('last_turn_tokens'),
+            fallback_last_usage=task.get('current_turn_usage') if open_turn else task.get('last_turn_usage'),
+        )
+        revision = transcript_revision(messages, open_turn) + mrev
         put_formatted_transcript(board, session_id, cache_key, {
             'formatted': formatted,
             'images_map': images_map,
-            'phased_by_open': {open_turn: (messages, revision)},
+            'phased_by_open': {open_turn: (messages, revision, cur_metrics)},
         })
-        return {'messages': list(messages), 'revision': revision, 'source': 'antigravity_transcript'}
+        res = {'messages': list(messages), 'revision': revision, 'source': 'antigravity_transcript'}
+        if cur_metrics:
+            res['current_turn_metrics'] = dict(cur_metrics)
+        return res

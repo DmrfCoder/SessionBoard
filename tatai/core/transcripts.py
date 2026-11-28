@@ -76,7 +76,21 @@ def read_transcript(board, session_id):
         return team_orchestrator.read_team_transcript(board, session_id)
     provider = session_hosts.owner(session_id)['provider']
     if provider == 'trae':
+        from tatai.core.turn_metrics import attach_turn_metrics
         result = session_hosts.transcript(session_id)
+        with board.lock:
+            task = dict(board.sessions.get(session_id) or {})
+        open_turn = bool(task.get('status') == 'running')
+        msgs = [dict(m) for m in (result.get('messages') or []) if isinstance(m, dict)]
+        cur_metrics, mrev = attach_turn_metrics(
+            msgs,
+            open_turn=open_turn,
+            fallback_turn_started_at=task.get('turn_started_at') or task.get('prompt_at'),
+            fallback_last_duration_ms=task.get('last_turn_duration_ms'),
+        )
+        result = dict(result, messages=msgs, revision=int(result.get('revision') or 0) + mrev)
+        if cur_metrics:
+            result['current_turn_metrics'] = cur_metrics
     elif provider == 'claude':
         result = read_claude_transcript(board, session_id)
     elif provider == 'antigravity':

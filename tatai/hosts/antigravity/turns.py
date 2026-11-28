@@ -12,6 +12,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
+from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.transcript_cache import _transcript_lock
@@ -29,7 +30,7 @@ def _use_legacy_agy_cli():
     )
 
 
-def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task):
+def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None):
     """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
@@ -117,7 +118,8 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             extra_dirs.append(handoff_file.parent)
 
     turn_id = f'agy-cli-{request_id[:16]}'
-    if read_only:
+    effective_read_only = bool(read_only) or guest_tool_policy == 'readonly'
+    if stage == 'restating':
         bind_board_turn(session_id, turn_id)
 
     def _on_agy_session(child_native_id, active_runner):
@@ -136,7 +138,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             )
 
     def _on_agy_complete(active_runner):
-        if not is_app_continuation or getattr(active_runner, 'read_only', False):
+        if not is_app_continuation or stage == 'restating':
             return
         summary = active_runner.latest_text
         if not summary and active_runner.native_session_id:
@@ -175,7 +177,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             env=env,
             target_native_id=target_native_id,
             clean_prompt=clean_prompt,
-            read_only=read_only,
+            read_only=effective_read_only,
             turn_id=turn_id,
             data_dir=paths.DATA_DIR,
             on_change=board.update_followup,
@@ -185,7 +187,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
     else:
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        acp_tier = perms.effective_tier_for('antigravity_cli', session_id)
+        acp_tier = TIER_ASK if guest_tool_policy == 'owner_approval' else perms.effective_tier_for('antigravity_cli', session_id)
         runner = agy_acp.AcpTurnRunner(
             root_session_id=session_id,
             cwd=cwd,
@@ -206,7 +208,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             on_session_id=_on_agy_session,
             on_complete=_on_agy_complete,
             clean_prompt=clean_prompt,
-            read_only=read_only,
+            read_only=effective_read_only,
         )
 
     now = time.time()

@@ -10,6 +10,7 @@ from .wire import Reader, u8, u16
 HELLO_FRAMING = 1
 
 REPLY_PLAINTEXT = {InnerType.PAIR_REPLY: PUBLIC_KEY_SIZE + SIGNATURE_SIZE + FINISHED_SIZE,
+                   InnerType.SHARE_REPLY: PUBLIC_KEY_SIZE + 1 + SIGNATURE_SIZE + FINISHED_SIZE,
                    InnerType.HELLO_REPLY: SIGNATURE_SIZE + FINISHED_SIZE}
 AUTH_PLAINTEXT = PUBLIC_KEY_SIZE + SIGNATURE_SIZE + FINISHED_SIZE
 
@@ -44,9 +45,9 @@ class Hello:
 
 
 def encode_hello(kind, versions, agent_id, ephemeral, nonce, pairing_id=None):
-    """kind is InnerType.PAIR_HELLO (carries pairing_id) or InnerType.HELLO."""
+    """kind is InnerType.PAIR_HELLO, InnerType.SHARE_HELLO (carry 16-byte handle) or InnerType.HELLO."""
     body = encode_versions(versions) + bytes(agent_id)
-    if kind == InnerType.PAIR_HELLO:
+    if kind in (InnerType.PAIR_HELLO, InnerType.SHARE_HELLO):
         body += bytes(pairing_id)
     return bytes([HELLO_FRAMING, kind]) + body + bytes(ephemeral) + bytes(nonce)
 
@@ -61,7 +62,7 @@ def parse_hello(data, kind):
     reader.take(2)
     versions = read_versions(reader)
     agent_id = reader.take(ID_SIZE)
-    pairing_id = reader.take(PAIRING_ID_SIZE) if kind == InnerType.PAIR_HELLO else None
+    pairing_id = reader.take(PAIRING_ID_SIZE) if kind in (InnerType.PAIR_HELLO, InnerType.SHARE_HELLO) else None
     ephemeral = reader.take(PUBLIC_KEY_SIZE)
     nonce = reader.take(NONCE_SIZE)
     reader.end()

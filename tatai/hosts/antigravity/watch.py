@@ -121,6 +121,25 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if isinstance(item.get('last_turn_tokens'), int) and root_task.get('last_turn_tokens') != item['last_turn_tokens']:
                         root_task['last_turn_tokens'] = item['last_turn_tokens']
                         changed = True
+                    if isinstance(item.get('last_turn_usage'), dict) and root_task.get('last_turn_usage') != item['last_turn_usage']:
+                        root_task['last_turn_usage'] = dict(item['last_turn_usage'])
+                        changed = True
+                    if isinstance(item.get('last_turn_duration_ms'), int) and root_task.get('status') != 'running' and root_task.get('last_turn_duration_ms') is None:
+                        root_task['last_turn_duration_ms'] = item['last_turn_duration_ms']
+                        changed = True
+                    if root_task.get('status') == 'running':
+                        if isinstance(item.get('last_turn_tokens'), int) and root_task.get('current_turn_tokens') != item['last_turn_tokens']:
+                            root_task['current_turn_tokens'] = item['last_turn_tokens']
+                            changed = True
+                        if isinstance(item.get('last_turn_usage'), dict) and root_task.get('current_turn_usage') != item['last_turn_usage']:
+                            root_task['current_turn_usage'] = dict(item['last_turn_usage'])
+                            changed = True
+                        if isinstance(item.get('turn_started_at'), (int, float)) and not root_task.get('turn_started_at'):
+                            root_task['turn_started_at'] = item['turn_started_at']
+                            changed = True
+                    else:
+                        root_task.pop('current_turn_tokens', None)
+                        root_task.pop('current_turn_usage', None)
                     if item.get('updated_at') and item['updated_at'] > root_task.get('last_activity_at', 0):
                         root_task['last_activity_at'] = item['updated_at']
                         root_task['updated_at'] = max(root_task.get('updated_at', 0), item['updated_at'])
@@ -161,6 +180,19 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     row['prompt_at'] = item['prompt_at']
                 if isinstance(item.get('last_turn_tokens'), int):
                     row['last_turn_tokens'] = item['last_turn_tokens']
+                if isinstance(item.get('last_turn_usage'), dict):
+                    row['last_turn_usage'] = dict(item['last_turn_usage'])
+                if isinstance(item.get('last_turn_duration_ms'), int):
+                    row['last_turn_duration_ms'] = item['last_turn_duration_ms']
+                if row['status'] == 'running':
+                    if isinstance(item.get('turn_started_at'), (int, float)):
+                        row['turn_started_at'] = item['turn_started_at']
+                    elif item.get('prompt_at'):
+                        row['turn_started_at'] = item['prompt_at']
+                    if isinstance(item.get('last_turn_tokens'), int):
+                        row['current_turn_tokens'] = item['last_turn_tokens']
+                    if isinstance(item.get('last_turn_usage'), dict):
+                        row['current_turn_usage'] = dict(item['last_turn_usage'])
                 apply_session_origin(row, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir'))
                 _sync_subagent_fields(row, item)
                 board.sessions[sid] = row
@@ -180,8 +212,19 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 current['cwd'] = cwd
                 current['project_name'] = Path(cwd).name
                 changed = True
+            tokens_changed = False
             if isinstance(item.get('last_turn_tokens'), int) and current.get('last_turn_tokens') != item['last_turn_tokens']:
                 current['last_turn_tokens'] = item['last_turn_tokens']
+                tokens_changed = True
+                changed = True
+            if isinstance(item.get('last_turn_usage'), dict) and current.get('last_turn_usage') != item['last_turn_usage']:
+                current['last_turn_usage'] = dict(item['last_turn_usage'])
+                changed = True
+            if isinstance(item.get('last_turn_duration_ms'), int) and (
+                current.get('last_turn_duration_ms') is None
+                or (tokens_changed and current.get('status') != 'running')
+            ):
+                current['last_turn_duration_ms'] = item['last_turn_duration_ms']
                 changed = True
             if item.get('prompt_at') and item['prompt_at'] > current.get('prompt_at', 0):
                 current['prompt_at'] = item['prompt_at']
@@ -192,14 +235,30 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 changed = True
             recent_stop = current.get('last_event') == 'Stop' and (now - (current.get('updated_at') or 0)) < 5
             if current.get('status_pending') and item.get('idle') and not active_hook and not active_bridge and not sidecar_running:
+                started = current.pop('turn_started_at', None)
+                if isinstance(item.get('last_turn_duration_ms'), int):
+                    current['last_turn_duration_ms'] = item['last_turn_duration_ms']
+                elif isinstance(started, (int, float)):
+                    current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                current.pop('current_turn_tokens', None)
+                current.pop('current_turn_usage', None)
                 current.update(status='completed', status_pending=False, last_event='host_idle_verified')
                 antigravity_stops(board).pop(sid, None)
                 changed = True
             elif current.get('status') == 'completed' and (item.get('running') or active_cli_bridge) and not recent_stop:
                 current.update(status='running', status_pending=False)
+                if not current.get('turn_started_at'):
+                    current['turn_started_at'] = item.get('turn_started_at') or item.get('prompt_at') or now
                 changed = True
             elif (current.get('status') == 'running' and item.get('idle') and not active_hook
                   and not active_bridge and now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)):
+                started = current.pop('turn_started_at', None)
+                if isinstance(item.get('last_turn_duration_ms'), int):
+                    current['last_turn_duration_ms'] = item['last_turn_duration_ms']
+                elif isinstance(started, (int, float)):
+                    current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                current.pop('current_turn_tokens', None)
+                current.pop('current_turn_usage', None)
                 current.update(status='completed', status_pending=False, app_unread=True)
                 antigravity_stops(board).pop(sid, None)
                 changed = True
@@ -207,6 +266,21 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                 if sid in pending_cli_followups(board):
                     dispatch_queued.append(sid)
+            if current.get('status') == 'running':
+                if isinstance(item.get('turn_started_at'), (int, float)) and (
+                    not current.get('turn_started_at') or item['turn_started_at'] > current['turn_started_at']
+                ):
+                    current['turn_started_at'] = item['turn_started_at']
+                    changed = True
+                if isinstance(item.get('last_turn_tokens'), int) and current.get('current_turn_tokens') != item['last_turn_tokens']:
+                    current['current_turn_tokens'] = item['last_turn_tokens']
+                    changed = True
+                if isinstance(item.get('last_turn_usage'), dict) and current.get('current_turn_usage') != item['last_turn_usage']:
+                    current['current_turn_usage'] = dict(item['last_turn_usage'])
+                    changed = True
+            else:
+                current.pop('current_turn_tokens', None)
+                current.pop('current_turn_usage', None)
             if _sync_subagent_fields(current, item):
                 changed = True
     if view_markers:

@@ -11,6 +11,9 @@ function renderDraft(){
   $('detail-status').className='status';
   $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='team'?'多 Agent 协同':draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
   $('detail-usage').textContent='';
+  $('detail-usage').title='';
+  $('detail-usage').classList?.remove?.('is-live');
+  if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
   if($('team-mode-btn'))$('team-mode-btn').hidden=true;

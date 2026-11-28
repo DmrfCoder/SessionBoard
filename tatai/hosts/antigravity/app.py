@@ -715,6 +715,8 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'model': None,
             'effort': None,
             'image_paths': saved_images,
+            **({'guest_tool_policy': spec['guest_tool_policy']} if spec.get('guest_tool_policy') else {}),
+            **({'guest_name': spec['guest_name']} if spec.get('guest_name') else {}),
         })
     followup_outbox.sync_from_followup(session_id, request_id, status=status)
     if direct:

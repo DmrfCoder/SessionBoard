@@ -163,7 +163,77 @@ async function cancelQueued(){
   }catch(e){followup={...followup,notice:e.message}}finally{busy=false;await refreshFollowup();showTask()}
 }
 
+function renderShareGuestComposer(task){
+  const info=typeof shareGuestInfo==='function'?shareGuestInfo():null;
+  const viewOnly=!info||info.mode!=='chat';
+  const card=$('composer-card'),ro=$('share-readonly-footer'),note=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
+  if($('open-app'))$('open-app').hidden=true;
+  if($('copy-screen'))$('copy-screen').hidden=true;
+  if($('settings-panel'))$('settings-panel').hidden=true;
+  if($('settings-toggle'))$('settings-toggle').hidden=true;
+  if($('permission-control'))$('permission-control').hidden=true;
+  if($('permission-panel'))$('permission-panel').hidden=true;
+  if($('permission-readonly-note'))$('permission-readonly-note').hidden=true;
+  if($('approval'))$('approval').hidden=true;
+  if($('confirmation-review'))$('confirmation-review').hidden=true;
+  $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
+  if(ro)ro.hidden=!viewOnly;
+  if(card)card.hidden=viewOnly;
+  if(note)note.hidden=viewOnly;
+  if(viewOnly){
+    syncQuestionReopenButton(null);
+    return;
+  }
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
+  const waiting=['waiting_relay','waiting_session'].includes(activeFollowup?.status);
+  const running=task?.status==='running'||['starting','running','needs_approval'].includes(activeFollowup?.status);
+  const polText=info.tool_policy==='trusted'?'协作模式':info.tool_policy==='owner_approval'?'敏感操作需机主审批':'只读问答';
+  $('relay-state').textContent='访客对话 · '+polText;
+  $('relay-state').className='relay-state connected';
+  $('relay-state').title='通过端到端加密共享链接在当前会话中协作对话';
+  $('channel-dot')?.classList?.toggle?.('disconnected',false);
+  const state=$('followup-state');
+  const isErr=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
+  state.className='followup-state';
+  state.classList.toggle('error',isErr);
+  if(Number(task?.pending_approvals)>0){
+    state.textContent='模型请求执行敏感操作，正在等待机主审批后继续…';
+  }else if(isErr){
+    state.textContent='上次发送失败：'+(activeFollowup.error||'请稍后重试');
+  }else if(waiting){
+    state.textContent='追问已排队，当前轮结束后自动执行…';
+  }else if(running){
+    state.textContent='模型正在回复中，请稍候…';
+  }else if(questionGroups.length){
+    state.textContent='模型正在等待回答，请在上方问题卡片中选择或填写。';
+  }else{
+    state.textContent='';
+  }
+  const nick=info.guest_name||'访客';
+  $('prompt').disabled=!task;
+  $('photo-picker').disabled=!task;
+  $('prompt').placeholder=running?'模型正在回复中，可先写好下一条消息…':'以「'+nick+'」身份向模型提问…';
+  const action=$('send');
+  action.dataset.mode='send';
+  action.classList.remove('stop-mode');
+  action.disabled=busy||!task||waiting||['starting','running','needs_approval'].includes(activeFollowup?.status);
+  action.textContent=busy?'发送中…':'发送';
+  action.title='';
+  const preview=$('quote-preview');
+  preview.hidden=!quote;
+  $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
+  syncQuestionReopenButton(task);
+}
+
 function renderComposer(task){
+  if(typeof isShareGuest==='function'&&isShareGuest()){
+    renderShareGuestComposer(task);
+    return;
+  }
+  if($('share-readonly-footer'))$('share-readonly-footer').hidden=true;
+  if($('composer-card'))$('composer-card').hidden=false;
+  const composeNoteEl=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
+  if(composeNoteEl)composeNoteEl.hidden=false;
   if(draft&&!selected){renderDraftComposer();return}
   const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
   if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);

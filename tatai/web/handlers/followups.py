@@ -39,6 +39,20 @@ from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHA
 
 CODEX_CLI_NATIVE_STOP_HINT = '该会话正在终端命令行中运行，无法通过桌面端通道中断，请在对应终端按 Ctrl+C 停止'
 CODEX_MISSING_OWNER_STOP_HINT = '未找到接管该会话的 Codex 桌面端客户端（若正在终端命令行中运行，请在对应终端按 Ctrl+C 停止）'
+_GUEST_READONLY_GUIDANCE = (
+    '<tower-guest-policy>\n'
+    '当前追问来自共享链接访客（只读问答模式）：请仅基于现有上下文回答和讨论，'
+    '不要修改任何文件、不要执行终端命令或调用变更工具。\n'
+    '</tower-guest-policy>\n'
+)
+
+
+def _decorate_guest_prompt(prompt, guest_name):
+    label = (guest_name or '访客').strip() or '访客'
+    prefix = f'[访客 · {label}]'
+    if prompt.startswith(prefix):
+        return prompt
+    return f'{prefix} {prompt}'
 
 
 def _is_missing_codex_app_owner(exc):
@@ -83,6 +97,18 @@ def _normalize_question_answers_payload(payload):
 
 class FollowupHandlers:
     """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
+
+    def _guest_followup_context(self, session_id):
+        principal = self.current_principal()
+        if principal.kind != 'share_guest':
+            return None
+        if principal.share_mode != 'chat' or principal.share_session_id != session_id:
+            return {'denied': True}
+        return {
+            'denied': False,
+            'guest_name': principal.share_guest_name or '访客',
+            'tool_policy': principal.share_tool_policy or 'readonly',
+        }
 
     def _session_followup_payload(self, sid, *, messages=None):
         """Return `(public_followup, outbox_items, known)` for `sid` without redundant transcript reads."""
@@ -317,11 +343,21 @@ class FollowupHandlers:
             and effective_antigravity_transport(task_snap, transcript_hint=agy_hint) == 'app'
         )
         if payload.get('cancel') is True:
+            if self._guest_followup_context(session_id) is not None:
+                self.send_json(403, {'error': '访客无权取消排队任务'})
+                return
             self._cancel_queued_cli_followup(session_id, provider)
             return
         if 'dismiss' in payload or 'dismiss_request_id' in payload:
+            if self._guest_followup_context(session_id) is not None:
+                self.send_json(403, {'error': '访客无权移除发件箱记录'})
+                return
             dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
             self._handle_dismiss_outbox(session_id, dismiss_id)
+            return
+        guest_ctx = self._guest_followup_context(session_id)
+        if guest_ctx and guest_ctx.get('denied'):
+            self.send_json(403, {'error': '该分享链接为仅查看模式，无法发送追问'})
             return
         try:
             prompt = payload.get('prompt')
@@ -332,8 +368,12 @@ class FollowupHandlers:
             if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > MAX_PROMPT_CHARS:
                 raise ValueError('prompt')
             prompt = prompt.strip()
+            if guest_ctx:
+                prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
             quote = payload.get('quote')
             question = with_reply_language(quoted_followup(image_prompt(prompt, image_paths, tool=image_tool), quote))
+            if guest_ctx and guest_ctx['tool_policy'] == 'readonly':
+                question = _GUEST_READONLY_GUIDANCE + question
             if len(question) > MAX_QUESTION_CHARS:
                 raise ValueError('quote')
             request_id = payload.get('client_request_id') or str(uuid.uuid4())
@@ -342,7 +382,7 @@ class FollowupHandlers:
             retry_of = payload.get('retry_of') or None
             if retry_of is not None and (not isinstance(retry_of, str) or not re.fullmatch('[A-Za-z0-9_.:-]{1,120}', retry_of)):
                 raise ValueError('retry_of')
-            if use_app_sidecar:
+            if use_app_sidecar or guest_ctx:
                 model = None
                 effort = None
             else:
@@ -411,7 +451,7 @@ class FollowupHandlers:
                 return
             stage = None
             request_prompt = question
-            if read_enabled(session_id):
+            if not guest_ctx and read_enabled(session_id):
                 if pending_board_request(session_id):
                     self.send_json(409, {'error': '请先确认或取消上一次需求'})
                     return
@@ -419,6 +459,10 @@ class FollowupHandlers:
                 begin_board_request(session_id, question)
             now = time.time()
             saved_image_paths = [str(p) for p in image_paths]
+            guest_extra = (
+                {'guest_tool_policy': guest_ctx['tool_policy'], 'guest_name': guest_ctx['guest_name']}
+                if guest_ctx else {}
+            )
             if use_app_sidecar:
                 sidecar_envelope = antigravity_queue.delivery_text(request_prompt, request_id)
                 spec = {
@@ -432,6 +476,7 @@ class FollowupHandlers:
                     'effort': None,
                     'stage': stage,
                     'image_paths': image_paths,
+                    **guest_extra,
                 }
                 if task.get('status') == 'running':
                     pending_cli_followups(self.server)[session_id] = spec
@@ -451,6 +496,7 @@ class FollowupHandlers:
                         'image_paths': saved_image_paths,
                         'provider': 'antigravity',
                         'transport': 'app_sidecar',
+                        **guest_extra,
                     }
                     outbox_state = 'queued'
                 else:
@@ -477,6 +523,7 @@ class FollowupHandlers:
                         'provider': 'antigravity',
                         'transport': 'app_sidecar',
                         'sidecar_job_id': sidecar_job_id,
+                        **guest_extra,
                     }
                     launch_now = True
                     outbox_state = 'delivered' if sidecar_connected else 'queued'
@@ -490,6 +537,7 @@ class FollowupHandlers:
                     'effort': effort,
                     'stage': stage,
                     'image_paths': image_paths,
+                    **guest_extra,
                 }
                 if task.get('status') == 'running':
                     pending_cli_followups(self.server)[session_id] = spec
@@ -508,6 +556,7 @@ class FollowupHandlers:
                         'effort': effort,
                         'image_paths': saved_image_paths,
                         'provider': provider,
+                        **guest_extra,
                     }
                     outbox_state = 'queued'
                 else:
@@ -531,6 +580,7 @@ class FollowupHandlers:
                         'effort': effort,
                         'image_paths': saved_image_paths,
                         'provider': provider,
+                        **guest_extra,
                     }
                     launch_now = True
                     outbox_state = 'delivered'
@@ -595,6 +645,10 @@ class FollowupHandlers:
 
     def handle_followup(self, session_id):
         from tatai.core import team_orchestrator, teams
+        guest_ctx = self._guest_followup_context(session_id)
+        if guest_ctx and guest_ctx.get('denied'):
+            self.send_json(403, {'error': '该分享链接为仅查看模式，无法发送追问'})
+            return
         if teams.is_team_session(session_id):
             try:
                 payload = self.read_browser_json(MAX_PROMPT_BODY)
@@ -607,9 +661,19 @@ class FollowupHandlers:
                 self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
                 return
             if 'dismiss' in payload or 'dismiss_request_id' in payload:
+                if guest_ctx is not None:
+                    self.send_json(403, {'error': '访客无权移除发件箱记录'})
+                    return
                 dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
                 self._handle_dismiss_outbox(session_id, dismiss_id)
                 return
+            if guest_ctx is not None:
+                if payload.get('resume_checkpoint'):
+                    self.send_json(403, {'error': '访客无权操作协同检查点'})
+                    return
+                if guest_ctx['tool_policy'] != 'trusted':
+                    self.send_json(403, {'error': '多 Agent 协同会话暂仅支持「完全信任」或「仅查看」模式分享'})
+                    return
             try:
                 prompt = (payload.get('prompt') or '').strip()
                 image_ids = payload.get('image_ids', [])
@@ -621,6 +685,8 @@ class FollowupHandlers:
                     raise ValueError('prompt')
                 if len(prompt) > MAX_PROMPT_CHARS:
                     raise ValueError('prompt')
+                if guest_ctx and prompt:
+                    prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
                 request_id = payload.get('client_request_id') or str(uuid.uuid4())
                 quote = payload.get('quote')
                 effective_prompt = quoted_followup(prompt, quote) if quote and prompt else prompt
@@ -660,6 +726,9 @@ class FollowupHandlers:
             self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
             return
         if payload.get('cancel') is True and provider == 'codex':
+            if guest_ctx is not None:
+                self.send_json(403, {'error': '访客无权取消排队任务'})
+                return
             with self.server.lock:
                 known = session_id in self.server.sessions
             if not known:
@@ -668,6 +737,9 @@ class FollowupHandlers:
             self._cancel_queued_cli_followup(session_id, 'codex')
             return
         if 'dismiss' in payload or 'dismiss_request_id' in payload:
+            if guest_ctx is not None:
+                self.send_json(403, {'error': '访客无权移除发件箱记录'})
+                return
             dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
             self._handle_dismiss_outbox(session_id, dismiss_id)
             return
@@ -680,8 +752,12 @@ class FollowupHandlers:
             if not isinstance(prompt, str) or (not prompt.strip() and (not image_paths)) or len(prompt) > MAX_PROMPT_CHARS:
                 raise ValueError('prompt')
             prompt = prompt.strip()
+            if guest_ctx:
+                prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
             quote = payload.get('quote')
             request_question = with_reply_language(quoted_followup(image_prompt(prompt, image_paths), quote))
+            if guest_ctx and guest_ctx['tool_policy'] == 'readonly':
+                request_question = _GUEST_READONLY_GUIDANCE + request_question
             if len(request_question) > MAX_QUESTION_CHARS:
                 raise ValueError('quote')
             request_id = payload.get('client_request_id') or str(uuid.uuid4())
@@ -690,8 +766,12 @@ class FollowupHandlers:
             retry_of = payload.get('retry_of') or None
             if retry_of is not None and (not isinstance(retry_of, str) or not re.fullmatch('[A-Za-z0-9_.:-]{1,120}', retry_of)):
                 raise ValueError('retry_of')
-            model = payload.get('model') or None
-            effort = payload.get('effort') or None
+            if guest_ctx:
+                model = None
+                effort = None
+            else:
+                model = payload.get('model') or None
+                effort = payload.get('effort') or None
             if model is not None and (not isinstance(model, str)):
                 raise ValueError('model')
             if effort is not None and (not isinstance(effort, str)):
@@ -718,6 +798,9 @@ class FollowupHandlers:
             self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'delivery_uncertain': public is None, 'outbox': outbox})
             return
         host = session_hosts.owner(session_id)
+        if host['provider'] == 'trae' and guest_ctx and guest_ctx['tool_policy'] != 'trusted':
+            self.send_json(403, {'error': 'TRAE 会话暂不支持访客只读或审批受限模式，请设为「仅查看」或「完全信任」分享'})
+            return
         if host['provider'] == 'trae' and (model or effort):
             self.send_json(400, {'error': '请在 TRAE 中选择模型和思考深度；看板沿用原对话设置'})
             return
@@ -813,7 +896,7 @@ class FollowupHandlers:
             if previous and (previous.get('status') in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'} or previous.get('confirmation_pending')):
                 self.send_json(409, {'error': '已有一条追问在排队、执行或等待确认'})
                 return
-            if read_enabled(session_id):
+            if not guest_ctx and read_enabled(session_id):
                 if pending_board_request(session_id):
                     self.send_json(409, {'error': '请先确认或取消上一次需求'})
                     return
@@ -823,6 +906,10 @@ class FollowupHandlers:
             else:
                 request_prompt = request_question
                 confirmation_stage = None
+            guest_extra = (
+                {'guest_tool_policy': guest_ctx['tool_policy'], 'guest_name': guest_ctx['guest_name']}
+                if guest_ctx else {}
+            )
             spec = {
                 'provider': 'codex',
                 'request_id': request_id,
@@ -832,6 +919,7 @@ class FollowupHandlers:
                 'effort': effort,
                 'stage': confirmation_stage,
                 'image_paths': image_paths,
+                **guest_extra,
             }
             now = time.time()
             saved_image_paths = [str(p) for p in image_paths]
@@ -852,6 +940,7 @@ class FollowupHandlers:
                     'model': model,
                     'effort': effort,
                     'image_paths': saved_image_paths,
+                    **guest_extra,
                 }
             else:
                 self.server.followups[session_id] = {
@@ -868,6 +957,7 @@ class FollowupHandlers:
                     'model': model,
                     'effort': effort,
                     'image_paths': saved_image_paths,
+                    **guest_extra,
                 }
                 launch_now = True
             self.server.record_followup_request(session_id, request_id)

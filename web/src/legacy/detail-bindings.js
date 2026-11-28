@@ -66,8 +66,9 @@ $('detail-archive-btn')?.addEventListener('click',async event=>{
 });
 
 $('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('share-session-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionShareModal==='function')openSessionShareModal(selected)});
 $('team-mode-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionTeamModal==='function')openSessionTeamModal(selected)});
-$('detail-title')?.addEventListener('dblclick',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-title')?.addEventListener('dblclick',()=>{if(!(typeof isShareGuest==='function'&&isShareGuest())&&typeof startTitleEdit==='function')startTitleEdit()});
 $('detail-rename-btn')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
 $('detail-title-save')?.addEventListener('click',()=>{if(typeof submitTitleEdit==='function')submitTitleEdit()});
 $('detail-title-cancel')?.addEventListener('click',()=>{if(typeof cancelTitleEdit==='function')cancelTitleEdit(true)});

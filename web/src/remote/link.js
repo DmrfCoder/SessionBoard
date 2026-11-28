@@ -17,13 +17,14 @@ export class LinkUnreachable extends Error {
 
 export const closeCodeToError = (code) => (code >= 4000 && code <= 4999 ? code - 4000 : ErrorCode.SHUTDOWN);
 
-// Derive optional base path prefix (e.g. '/tower' when served at https://jofun.net/tower/ or /tower/pair).
+// Derive optional base path prefix (e.g. '/tower' when served at https://jofun.net/tower/ or /tower/pair or /tower/share).
 export function relayBasePath(pathname = '') {
-  if (!pathname || pathname === '/' || pathname === '/pair' || pathname === '/index.html') return '';
+  if (!pathname || pathname === '/' || pathname === '/pair' || pathname === '/share' || pathname === '/index.html') return '';
   let p = String(pathname);
   const taskMatch = p.match(/^(.*)\/tasks\/[^/]+\/?$/);
   if (taskMatch) p = taskMatch[1];
   else if (p.endsWith('/pair')) p = p.slice(0, -5);
+  else if (p.endsWith('/share')) p = p.slice(0, -6);
   else if (p.endsWith('/index.html')) p = p.slice(0, -11);
   else if (p.endsWith('/')) p = p.slice(0, -1);
   return p === '/' ? '' : p;

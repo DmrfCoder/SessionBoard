@@ -10,7 +10,7 @@ from confirmation_gate import bind_board_turn
 import followup_outbox
 
 from tatai import paths
-from tatai.core.approvals.policy import TURBO as TIER_TURBO
+from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
@@ -18,7 +18,7 @@ from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.transcript import _sync_claude_file_entry
 
 
-def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task):
+def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
     with board.lock:
         hints = dict(getattr(board, 'claude_transcripts', {}))
@@ -76,13 +76,19 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
     approvals = board_approvals(board)
     endpoint = effective_endpoint(board, session_id, task=task)
     tier = effective_tier(board, session_id, task=task, endpoint=endpoint)
-    use_stdio = (tier != TIER_TURBO) or perms.configured
-    allowed_rules = cli_turn_runner.claude_settings_allow_rules(
-        approvals.rules,
-        session_id,
-        endpoint=endpoint,
-        cwd=cwd,
-    )
+    effective_read_only = bool(read_only) or guest_tool_policy == 'readonly'
+    if guest_tool_policy in ('readonly', 'owner_approval'):
+        tier = TIER_ASK
+        use_stdio = True
+        allowed_rules = ()
+    else:
+        use_stdio = (tier != TIER_TURBO) or perms.configured
+        allowed_rules = cli_turn_runner.claude_settings_allow_rules(
+            approvals.rules,
+            session_id,
+            endpoint=endpoint,
+            cwd=cwd,
+        )
     cmd = cli_turn_runner.build_claude_command(
         cwd,
         effective_prompt,
@@ -91,7 +97,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         source_native_id=source_native_id,
         model=model,
         effort=effort,
-        read_only=read_only,
+        read_only=effective_read_only,
         readable=image_paths,
         upload_dirs=[paths.UPLOADS_DIR / session_id],
         usage_path=paths.CLAUDE_USAGE_PATH,
@@ -100,11 +106,11 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         allowed_rules=allowed_rules,
     )
     turn_id = f'claude-cli-{request_id[:16]}'
-    if read_only:
+    if stage == 'restating':
         bind_board_turn(session_id, turn_id)
 
     def _on_claude_complete(active_runner):
-        if not is_app_continuation or active_runner.read_only:
+        if not is_app_continuation or stage == 'restating':
             return
         summary = active_runner.latest_text
         if not summary and active_runner.native_session_id:
@@ -131,7 +137,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         env=cli_turn_runner.clean_cli_env(root_session_id=session_id, data_dir=paths.DATA_DIR, port=paths.PORT),
         target_native_id=target_native_id,
         clean_prompt=clean_prompt,
-        read_only=read_only,
+        read_only=effective_read_only,
         turn_id=turn_id,
         data_dir=paths.DATA_DIR,
         on_change=board.update_followup,

@@ -5,7 +5,8 @@ import struct
 
 from . import crypto
 from .constants import (ErrorCode, HKDF_SALT, IV_SIZE, KEY_SIZE, LABEL_PREFIX, MAX_VERSIONS, PAIRING_ID_LABEL,
-                        PAIRING_ID_SIZE, FINISHED_SIZE, VERIFICATION_CODE_DIGITS, VERIFICATION_CODE_SIZE)
+                        PAIRING_ID_SIZE, SHARE_ID_LABEL, SHARE_ID_SIZE, FINISHED_SIZE, VERIFICATION_CODE_DIGITS,
+                        VERIFICATION_CODE_SIZE)
 from .errors import RelayProtocolError
 # The identifiers live in ids.py (standard library only, vendored by the relay); re-exported for existing callers.
 from .ids import agent_id_for, device_id_for  # noqa: F401
@@ -14,6 +15,11 @@ from .ids import agent_id_for, device_id_for  # noqa: F401
 def pairing_id_for(secret):
     """A one-way lookup handle for the pairing secret; safe for the relay to see."""
     return crypto.hkdf_sha256(secret, HKDF_SALT, PAIRING_ID_LABEL, PAIRING_ID_SIZE)
+
+
+def share_id_for(secret):
+    """A one-way lookup handle for a single-session share secret."""
+    return crypto.hkdf_sha256(secret, HKDF_SALT, SHARE_ID_LABEL, SHARE_ID_SIZE)
 
 
 class Transcript:

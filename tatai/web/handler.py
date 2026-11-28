@@ -23,6 +23,7 @@ from tatai.web.handlers.followups import FollowupHandlers
 from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.remote import RemoteHandlers
 from tatai.web.handlers.sessions import SessionHandlers
+from tatai.web.handlers.shares import ShareHandlers
 from tatai.web.handlers.teams import TeamHandlers
 from tatai.web.handlers.trae import TraeHandlers
 from tatai.web.routes import GET_ROUTES, POST_ROUTES, PUT_ROUTES, route
@@ -189,11 +190,19 @@ class BaseHandler(BaseHTTPRequestHandler):
     def _resolve_current_principal(self):
         server = getattr(self, 'server', None)
         auth = getattr(server, 'auth', None)
+        share_store_fn = getattr(server, 'share_store', None)
+        share_store = None
+        if callable(share_store_fn):
+            try:
+                share_store = share_store_fn()
+            except Exception:
+                share_store = None
         return resolve_principal(
             getattr(self, 'headers', None),
             board_token=getattr(server, 'token', None),
             connector_token=getattr(server, 'connector_token', None),
             auth=auth,
+            share_store=share_store,
         )
 
     def current_principal(self):
@@ -216,7 +225,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         expected = {f'http://{paths.HOST}:{p}' for p in self._allowed_ports()}
         origins = header_values(getattr(self, 'headers', None), 'Origin')
         principal = self.current_principal()
-        if principal.authenticated and principal.kind in {'remote_device', 'local_tool'}:
+        if principal.authenticated and principal.kind in {'remote_device', 'share_guest', 'local_tool'}:
             return not origins or (len(origins) == 1 and origins[0] in expected)
         return len(origins) == 1 and origins[0] in expected
 
@@ -273,7 +282,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

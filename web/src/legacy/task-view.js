@@ -133,6 +133,7 @@ function showTask(){
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
+    if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
     return
   }
@@ -141,9 +142,11 @@ function showTask(){
   $('composer-area').hidden=false;
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
   const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
   $('detail-title').textContent=fullTitle;
-  $('detail-title').title=task?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
-  syncTitleEditorUI(task);
+  $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
+  syncTitleEditorUI(guest?null:task);
+  if($('mobile-back'))$('mobile-back').hidden=guest;
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];
@@ -174,29 +177,35 @@ function showTask(){
     statusEl.className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
     statusEl.title=''
   }
-  $('detail-usage').textContent=usageText(task);
+  if(typeof renderDetailUsage==='function')renderDetailUsage(task);
+  else $('detail-usage').textContent=usageText(task);
+  if(typeof syncLiveTurnTimer==='function')syncLiveTurnTimer();
   const pinSupported=typeof Tatai==='undefined'||!Tatai.capabilities||Tatai.capabilities.get().pin!==false;
   const pinBtn=$('pin-task');
   if(pinBtn){
     const pinned=!!task?.pinned;
-    pinBtn.hidden=!task||!pinSupported;
+    pinBtn.hidden=guest||!task||!pinSupported;
     pinBtn.setAttribute('aria-pressed',String(pinned));
     pinBtn.classList?.toggle('is-pinned',pinned);
     pinBtn.textContent=pinned?uiText('detail.unpin','已置顶'):uiText('detail.pin','置顶');
     pinBtn.title=pinned?uiText('detail.unpinTitle','取消置顶此会话'):uiText('detail.pinTitle','置顶此会话')
+  }
+  const shareBtn=$('share-session-btn');
+  if(shareBtn){
+    shareBtn.hidden=guest||!task;
   }
   const searchBtn=$('chat-search-toggle');
   if(searchBtn)searchBtn.hidden=!task;
   const teamBtn=$('team-mode-btn');
   if(teamBtn){
     const isTeam=!!task?.team?.enabled;
-    teamBtn.hidden=!task||task.provider==='trae';
+    teamBtn.hidden=guest||!task||task.provider==='trae';
     teamBtn.setAttribute('aria-pressed',String(isTeam));
     teamBtn.textContent=isTeam?('协同编队 ('+(task.team.roles?.length||0)+')'):'开启多 Agent';
     teamBtn.title=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':'将当前单模型会话无感升级为跨宿主多 Agent 协同会话'
   }
   if($('final-only-btn'))$('final-only-btn').hidden=false;
-  if($('detail-more-wrap'))$('detail-more-wrap').hidden=false;
+  if($('detail-more-wrap'))$('detail-more-wrap').hidden=guest;
   if($('detail-archive-btn')){
     $('detail-archive-btn').textContent=task?.board_archived?uiText('sidebar.unarchive','取消归档'):'归档此会话';
     $('detail-archive-btn').disabled=!task

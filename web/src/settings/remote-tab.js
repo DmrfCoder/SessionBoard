@@ -9,11 +9,13 @@ import {
   fetchRemoteDevices,
   fetchRemoteSettings,
   fetchRemoteStatus,
+  fetchShares,
   reconnectRemote,
   rejectPairingRequest,
   renameRemoteDevice,
   resetRemoteIdentity,
   revokeRemoteDevice,
+  revokeShare,
   saveRemoteSettings,
 } from './api.js';
 import {
@@ -31,7 +33,7 @@ const DEFAULT_OFFICIAL_RELAY_URL = 'https://jofun.net/tower';
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 const PIN_RE = /^[0-9]{6}$/;
 const RESERVED_SLUGS = new Set([
-  'assets', 'licenses', 'v1', 'pair', 'tasks', 'api', 'healthz',
+  'assets', 'licenses', 'v1', 'pair', 'share', 'tasks', 'api', 'healthz',
   'index.html', 'sha256sums', 'files.json', 'static', 'favicon.ico',
 ]);
 
@@ -95,6 +97,7 @@ export function createRemoteTab({
   let settings = null;
   let form = null;
   let devices = [];
+  let shares = [];
   let pairingRequests = [];
   let renamingDeviceId = null;
   let renameValue = '';
@@ -124,11 +127,45 @@ export function createRemoteTab({
     }, 4000);
   }
 
+  async function refreshShares() {
+    const res = await fetchShares(net);
+    if (res.ok) {
+      const next = Array.isArray(res.data?.shares) ? res.data.shares : [];
+      if (JSON.stringify(next) !== JSON.stringify(shares)) {
+        shares = next;
+        render();
+      }
+    }
+  }
+
+  async function handleRevokeShare(shareId, label) {
+    if (busy) return;
+    busy = true;
+    feedback = null;
+    render();
+    try {
+      const res = await revokeShare(net, shareId);
+      if (res.ok) {
+        shares = shares.filter((s) => s.share_id !== shareId);
+        feedback = {text: `已撤销分享链接「${label || '未命名分享'}」，在线访客已立即断开`, tone: 'ok'};
+        onNotify?.('已撤销会话分享', 'ok');
+      } else {
+        feedback = {text: errorMessage(res.data, '撤销分享失败'), tone: 'error'};
+      }
+    } catch {
+      feedback = {text: '撤销分享失败', tone: 'error'};
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   async function refreshLiveStatus() {
     if (isRelay || busy) return;
-    const [sRes, devRes] = await Promise.all([
+    const [sRes, devRes, shRes] = await Promise.all([
       fetchRemoteStatus(net),
       fetchRemoteDevices(net),
+      fetchShares(net),
     ]);
     let changed = false;
     if (sRes.ok) {
@@ -141,6 +178,13 @@ export function createRemoteTab({
       const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
       if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
         devices = nextDevs;
+        changed = true;
+      }
+    }
+    if (shRes.ok) {
+      const nextShares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
+      if (JSON.stringify(nextShares) !== JSON.stringify(shares)) {
+        shares = nextShares;
         changed = true;
       }
     }
@@ -163,16 +207,17 @@ export function createRemoteTab({
     render();
     try {
       if (isRelay) {
-        await refreshPairingRequests();
+        await Promise.all([refreshPairingRequests(), refreshShares()]);
         loading = false;
         render();
         return;
       }
-      const [sRes, cfgRes, devRes, reqRes] = await Promise.all([
+      const [sRes, cfgRes, devRes, reqRes, shRes] = await Promise.all([
         fetchRemoteStatus(net),
         fetchRemoteSettings(net),
         fetchRemoteDevices(net),
         fetchPairingRequests(net),
+        fetchShares(net),
       ]);
       if (sRes.ok) status = sRes.data;
       if (cfgRes.ok) {
@@ -191,6 +236,7 @@ export function createRemoteTab({
         };
       }
       if (devRes.ok) devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+      if (shRes.ok) shares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
       if (reqRes.ok) {
         pairingRequests = Array.isArray(reqRes.data?.requests) ? reqRes.data.requests : [];
         if (typeof onPairingCountChanged === 'function') onPairingCountChanged(pairingRequests.length);
@@ -646,6 +692,92 @@ export function createRemoteTab({
     return card;
   }
 
+  function renderSharesSection() {
+    const card = el(doc, 'div', {className: 'cn-card', dataset: {section: 'session-shares'}});
+    card.append(
+      el(
+        doc,
+        'div',
+        {className: 'cn-card-head'},
+        el(doc, 'h4', {className: 'cn-card-title', text: `已分享的会话链接（${shares.length}）`}),
+      ),
+      el(doc, 'p', {
+        className: 'cn-muted',
+        text: '可在任意会话右上角点击「分享」生成单会话端到端加密链接；撤销后会立即断开正在访问该链接的访客。',
+      }),
+    );
+    if (!shares.length) {
+      card.append(el(doc, 'div', {className: 'cn-empty', text: '当前没有生效中的会话分享链接。'}));
+      return card;
+    }
+    const list = el(doc, 'div', {className: 'cn-device-list'});
+    for (const item of shares) {
+      const polLabel = item.mode === 'view'
+        ? '仅查看'
+        : item.tool_policy === 'trusted'
+          ? '可对话 · 完全信任'
+          : item.tool_policy === 'owner_approval'
+            ? '可对话 · 需机主审批'
+            : '可对话 · 仅纯问答';
+      const expText = item.expires_at ? `到期：${formatTimestamp(item.expires_at)}` : '永久有效';
+      const titleText = item.label ? `${item.label} · ${item.session_title || item.session_id.slice(0, 8)}` : (item.session_title || item.session_id.slice(0, 8));
+      const row = el(
+        doc,
+        'div',
+        {className: 'cn-device-row', dataset: {shareId: item.share_id}},
+        el(
+          doc,
+          'div',
+          {className: 'cn-device-main'},
+          el(
+            doc,
+            'div',
+            {className: 'cn-device-name-row'},
+            el(doc, 'strong', {text: titleText}),
+            badge(doc, polLabel, item.mode === 'chat' ? 'info' : 'muted'),
+            item.has_passcode ? badge(doc, '需口令', 'warn') : null,
+            item.online_guests > 0 ? badge(doc, `${item.online_guests} 人在线`, 'ok') : null,
+          ),
+          el(doc, 'div', {
+            className: 'cn-muted',
+            text: `${expText} · 已访问 ${item.access_count || 0} 次`,
+          }),
+        ),
+        el(
+          doc,
+          'div',
+          {className: 'cn-btn-row'},
+          item.url
+            ? el(doc, 'button', {
+                type: 'button',
+                className: 'cn-btn cn-btn-secondary',
+                disabled: busy,
+                text: '复制链接',
+                on: {
+                  click: async () => {
+                    const ok = copyText ? await copyText(item.url) : await copyToClipboard(item.url);
+                    feedback = {text: ok ? '已复制分享链接' : '复制失败', tone: ok ? 'ok' : 'warn'};
+                    render();
+                  },
+                },
+              })
+            : null,
+          el(doc, 'button', {
+            type: 'button',
+            className: 'cn-btn cn-btn-danger-ghost',
+            disabled: busy,
+            text: '撤销',
+            dataset: {shareAction: 'revoke', shareId: item.share_id},
+            on: {click: () => handleRevokeShare(item.share_id, item.label || item.session_title)},
+          }),
+        ),
+      );
+      list.append(row);
+    }
+    card.append(list);
+    return card;
+  }
+
   function render() {
     if (!root) return;
     clear(root);
@@ -653,9 +785,10 @@ export function createRemoteTab({
 
     if (isRelay) {
       root.append(
-        noticeBox(doc, '当前为远程连接模式；专属链接、6 位访问密码、已授权设备管理与身份重置仅限电脑本机操作。', 'info'),
+        noticeBox(doc, '当前为远程连接模式；专属链接、6 位访问密码、已授权设备管理与身份重置仅限电脑本机操作；会话分享链接可直接在此查看或撤销。', 'info'),
       );
       if (pairingRequests.length > 0) root.append(renderPendingRequestsSection());
+      root.append(renderSharesSection());
       return;
     }
 
@@ -938,6 +1071,7 @@ export function createRemoteTab({
 
     root.append(renderAccessEntrySection());
     root.append(renderDevicesSection());
+    root.append(renderSharesSection());
 
     const dangerCard = el(
       doc,

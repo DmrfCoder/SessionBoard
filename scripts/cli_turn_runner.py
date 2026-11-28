@@ -708,6 +708,16 @@ class CliTurnRunner:
                     pass
             return
 
+        if self.read_only:
+            try:
+                self._send_control_response(
+                    request_id,
+                    {'behavior': 'deny', 'message': '当前为只读问答模式，禁止修改文件、执行命令或调用变更工具，请直接基于现有上下文回复。'},
+                )
+            except RuntimeError:
+                pass
+            return
+
         kind = _claude_tool_kind(tool_name)
         command = tool_input.get('command') if isinstance(tool_input.get('command'), str) else None
         files = _claude_files_from_input(tool_name, tool_input, cwd=self.cwd)

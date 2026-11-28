@@ -10,6 +10,7 @@ import { validateVersions } from './schedule.js';
 
 export const REPLY_PLAINTEXT = Object.freeze({
   [InnerType.PAIR_REPLY]: PUBLIC_KEY_SIZE + SIGNATURE_SIZE + FINISHED_SIZE,
+  [InnerType.SHARE_REPLY]: PUBLIC_KEY_SIZE + 1 + SIGNATURE_SIZE + FINISHED_SIZE,
   [InnerType.HELLO_REPLY]: SIGNATURE_SIZE + FINISHED_SIZE,
 });
 export const AUTH_PLAINTEXT = PUBLIC_KEY_SIZE + SIGNATURE_SIZE + FINISHED_SIZE;
@@ -30,7 +31,7 @@ const readVersions = (reader) => validateVersions(reader.take(reader.u8()));
 
 export function encodeHello(kind, versions, agentId, ephemeral, nonce, pairingId = null) {
   const parts = [Uint8Array.of(HELLO_FRAMING, kind), encodeVersions(versions), agentId];
-  if (kind === InnerType.PAIR_HELLO) parts.push(pairingId);
+  if (kind === InnerType.PAIR_HELLO || kind === InnerType.SHARE_HELLO) parts.push(pairingId);
   return concat(...parts, ephemeral, nonce);
 }
 
@@ -42,7 +43,7 @@ export function parseHello(data, kind) {
   reader.take(2);
   const versions = readVersions(reader);
   const agentId = reader.take(ID_SIZE);
-  const pairingId = kind === InnerType.PAIR_HELLO ? reader.take(PAIRING_ID_SIZE) : null;
+  const pairingId = (kind === InnerType.PAIR_HELLO || kind === InnerType.SHARE_HELLO) ? reader.take(PAIRING_ID_SIZE) : null;
   const ephemeral = reader.take(PUBLIC_KEY_SIZE);
   const nonce = reader.take(NONCE_SIZE);
   reader.end();

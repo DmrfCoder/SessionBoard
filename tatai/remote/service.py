@@ -135,7 +135,7 @@ def _device_id(value):
 
 class RelayService:
     def __init__(self, config, listener=None, clock=time.time, monotonic=time.monotonic, rand=None,
-                 call_timeout=10.0):
+                 call_timeout=10.0, share_store=None):
         self.config = config
         self._listener = listener
         self._clock = clock
@@ -148,10 +148,12 @@ class RelayService:
         self._link = None
         self._connector = None
         self._registry = None
+        self._share_store = share_store
         self._identity_store = None
         self._forwarder = None
         self._endpoint = None
         self._sessions = {}                   # conn_id -> device_id (connector thread)
+        self._share_sessions = {}             # conn_id -> share_id_str (connector thread)
         self._pending_pairings = 0
         self._offer = None
         self._slug_status = None
@@ -170,6 +172,7 @@ class RelayService:
         from .backend import available as crypto_available
         from .device_store import PersistentDeviceRegistry
         from .identity_store import IdentityStore
+        from .share_store import ShareStore
         with self._lock:
             if self._link is not None:
                 return True
@@ -190,21 +193,26 @@ class RelayService:
                 identity = identity_store.load_or_create()
                 registry = PersistentDeviceRegistry(config.data_dir, clock=self._clock,
                                                     last_seen_interval=config.last_seen_interval).load()
+                shares = self._share_store if self._share_store is not None else ShareStore(config.data_dir, clock=self._clock).load()
             except StorageError as exc:
                 return self._failed('storage', str(exc))
             self._endpoint = endpoint
             self._identity_store = identity_store
             self._registry = registry
+            self._share_store = shares
             self._slug_status = 'pending' if config.custom_slug else None
             self._slug_error = None
             self._connector = AgentConnector(identity, registry, endpoint.relay_host, config.agent_name,
                                              confirmation_timeout=config.confirmation_timeout,
                                              custom_slug=config.custom_slug,
-                                             access_pin=config.access_pin)
+                                             access_pin=config.access_pin,
+                                             share_store=shares,
+                                             wall_clock=self._clock)
             self._forwarder = LocalForwarder(lambda: self._connector, self._post, lambda: dict(self._capabilities),
                                              config.local_host, config.local_port, config.connector_token,
                                              config.legacy_forwarding_headers, config.forward_timeouts,
-                                             on_activity=self._registry.touch)
+                                             on_activity=self._registry.touch,
+                                             on_share_activity=shares.touch)
             extra = {} if self._rand is None else {'rand': self._rand}
             self._link = RelayLink(endpoint, lambda: self._connector, self._on_events, policy=config.reconnect,
                                    status=self.status_object, ssl_context=config.ssl_context,
@@ -236,7 +244,10 @@ class RelayService:
             link.stop()
             if self._registry is not None:
                 self._registry.flush()
+            if self._share_store is not None:
+                self._share_store.flush()
             self._sessions = {}
+            self._share_sessions = {}
             self._pending_pairings = 0
             self.status_object.update(state='stopped' if self.config.enabled else 'disabled')
             LOG.info('relay connector stopped')
@@ -278,7 +289,7 @@ class RelayService:
     def _on_events(self, events):
         from .agent import (ConnectionEnded, LinkFailed, PairingCompleted, PairingConfirmationEnded,
                             PairingConfirmationRequested, RelayReady, RemoteRequest, RemoteRequestData,
-                            RemoteStreamCancelled, SessionOpened, SlugRegistered)
+                            RemoteStreamCancelled, SessionOpened, ShareSessionOpened, SlugRegistered)
         forwarder = self._forwarder
         for event in events:
             if isinstance(event, RemoteRequest):
@@ -309,14 +320,21 @@ class RelayService:
                 self._sessions[event.conn_id] = event.device_id
                 self._registry.touch(event.device_id)
                 self._notify('device_online', {'device_id': b64url_encode(event.device_id)})
+            elif isinstance(event, ShareSessionOpened):
+                self._share_sessions[event.conn_id] = event.share_scope.share_id_str
+                self._notify('share_guest_online', {'share_id': event.share_scope.share_id_str})
             elif isinstance(event, ConnectionEnded):
                 forwarder.on_connection_ended(event.conn_id)
                 device_id = self._sessions.pop(event.conn_id, None)
+                share_id_str = self._share_sessions.pop(event.conn_id, None)
                 if event.code == ErrorCode.QUOTA_EXCEEDED:
                     self.status_object.update(quota_exceeded_at=self._clock())
                 if device_id is not None:
                     self._notify('device_offline', {'device_id': b64url_encode(device_id),
                                                     'code': ERROR_NAMES.get(event.code, event.code)})
+                elif share_id_str is not None:
+                    self._notify('share_guest_offline', {'share_id': share_id_str,
+                                                         'code': ERROR_NAMES.get(event.code, event.code)})
             elif isinstance(event, PairingConfirmationRequested):
                 self._pending_pairings = len(self._connector.pending_pairings()) if self._connector is not None else 0
                 LOG.info('pairing confirmation requested')
@@ -354,6 +372,8 @@ class RelayService:
         registry = self._registry
         snap['devices'] = registry.count() if registry is not None else 0
         snap['sessions'] = len(self._sessions)
+        snap['guest_sessions'] = len(self._share_sessions)
+        snap['active_shares'] = self._share_store.count_active() if self._share_store is not None else 0
         snap['pending_pairings'] = self._pending_pairings
         snap['registry_error'] = registry.last_error if registry is not None else None
         snap['capabilities'] = dict(self._capabilities)
@@ -452,6 +472,23 @@ class RelayService:
             return removed
         return self._call(run)
 
+    def revoke_share(self, share_id):
+        """Revoke a share link and disconnect every live guest connection immediately."""
+        def run():
+            revoked = self._connector.revoke_share(share_id)
+            self._drain()
+            return revoked
+        return self._call(run)
+
+    def online_guests_by_share(self):
+        """Return ``{share_id_str: count}`` of currently connected share guests."""
+        def run():
+            counts = {}
+            for sid in self._share_sessions.values():
+                counts[sid] = counts.get(sid, 0) + 1
+            return counts
+        return self._call(run)
+
     def reset_identity(self):
         """New agent identity: every paired device stops working and must pair again. Ask the user first.
         Returns the new agent id (base64url)."""
@@ -462,13 +499,20 @@ class RelayService:
             self._connector.cancel_pairing()
             self._offer = None
             self._pending_pairings = 0
+            self._share_sessions = {}
             identity = self._identity_store.reset()
             old = self._connector
             self._registry.clear()
+            if self._share_store is not None:
+                self._share_store.clear()
             old_link_ready = old.link_state != 'closed'
             self._connector = AgentConnector(identity, self._registry, self._endpoint.relay_host,
                                              self.config.agent_name,
-                                             confirmation_timeout=self.config.confirmation_timeout)
+                                             confirmation_timeout=self.config.confirmation_timeout,
+                                             custom_slug=self.config.custom_slug,
+                                             access_pin=self.config.access_pin,
+                                             share_store=self._share_store,
+                                             wall_clock=self._clock)
             if old_link_ready:
                 # The socket was authenticated as the old identity: drop it and dial again as the new one.
                 old.link_closed()

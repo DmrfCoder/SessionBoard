@@ -15,6 +15,7 @@ from tatai.core.transcript_cache import (
     get_formatted_transcript,
     put_formatted_transcript,
 )
+from tatai.core.turn_metrics import attach_turn_metrics, subtract_usage
 from tatai.hosts.origins import apply_session_origin
 
 _MAX_TOOL_SUMMARY = 160
@@ -230,6 +231,11 @@ def _copy_codex_items(entry):
         copied = dict(item, _file_source=file_source)
         if item.get('tool_steps'):
             copied['tool_steps'] = [dict(step) for step in item['tool_steps']]
+        if isinstance(item.get('_codex_turn_metrics'), dict):
+            cm = dict(item['_codex_turn_metrics'])
+            if isinstance(cm.get('usage'), dict):
+                cm['usage'] = dict(cm['usage'])
+            copied['_codex_turn_metrics'] = cm
         out.append(copied)
     return out
 
@@ -243,12 +249,22 @@ def _sync_codex_file_entry(board, cache_key, path):
         file_caches = board._codex_file_caches = {}
     entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
-        entry = {'path': path, 'offset': 0, 'items': [], 'file_source': None, 'turn_source': None, 'originator': None, 'source': None, 'gen': 1}
+        entry = {
+            'path': path, 'offset': 0, 'items': [], 'file_source': None,
+            'turn_source': None, 'originator': None, 'source': None, 'gen': 1,
+            'total_usage': None, 'turn_baseline': None, 'turn_started_at': None,
+            'turn_usage': None, 'turn_duration_ms': None, 'turn_last_asst_idx': None,
+        }
         file_caches[cache_key] = entry
     try:
         size = path.stat().st_size
         if size < entry['offset']:
-            entry.update(offset=0, items=[], file_source=None, turn_source=None, originator=None, source=None)
+            entry.update(
+                offset=0, items=[], file_source=None, turn_source=None,
+                originator=None, source=None, total_usage=None,
+                turn_baseline=None, turn_started_at=None, turn_usage=None,
+                turn_duration_ms=None, turn_last_asst_idx=None,
+            )
             entry['gen'] = entry.get('gen', 0) + 1
         if size > entry['offset']:
             with path.open('rb') as stream:
@@ -281,6 +297,48 @@ def _sync_codex_file_entry(board, cache_key, path):
                                 if entry.get('file_source') is None and source == 'vscode':
                                     entry['file_source'] = 'app'
                         continue
+                    if kind == 'event_msg':
+                        ev_type = payload.get('type')
+                        when = rollout_time(record.get('timestamp'))
+                        if ev_type == 'task_started':
+                            entry['turn_baseline'] = dict(entry['total_usage']) if isinstance(entry.get('total_usage'), dict) else {}
+                            entry['turn_started_at'] = when
+                            entry['turn_usage'] = None
+                            entry['turn_duration_ms'] = None
+                            entry['turn_last_asst_idx'] = None
+                        elif ev_type == 'token_count':
+                            total_u = (payload.get('info') or {}).get('total_token_usage')
+                            if isinstance(total_u, dict):
+                                entry['total_usage'] = dict(total_u)
+                                if entry.get('turn_baseline') is not None:
+                                    delta_u = subtract_usage(total_u, entry['turn_baseline'], codex_style=True)
+                                    if delta_u is not None:
+                                        entry['turn_usage'] = delta_u
+                                        asst_idx = entry.get('turn_last_asst_idx')
+                                        if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
+                                            cur_m = dict(entry['items'][asst_idx].get('_codex_turn_metrics') or {})
+                                            cur_m['usage'] = dict(delta_u)
+                                            if entry.get('turn_started_at') is not None:
+                                                cur_m['started_at'] = entry['turn_started_at']
+                                            entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
+                        elif ev_type in {'task_complete', 'turn_aborted'}:
+                            dur = payload.get('duration_ms')
+                            if not isinstance(dur, (int, float)) and isinstance(entry.get('turn_started_at'), float) and when is not None:
+                                dur = max(0, round((when - entry['turn_started_at']) * 1000))
+                            if isinstance(dur, (int, float)) and dur >= 0:
+                                entry['turn_duration_ms'] = round(dur)
+                            asst_idx = entry.get('turn_last_asst_idx')
+                            if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
+                                cur_m = dict(entry['items'][asst_idx].get('_codex_turn_metrics') or {})
+                                if entry.get('turn_started_at') is not None:
+                                    cur_m['started_at'] = entry['turn_started_at']
+                                if entry.get('turn_duration_ms') is not None:
+                                    cur_m['duration_ms'] = entry['turn_duration_ms']
+                                if isinstance(entry.get('turn_usage'), dict):
+                                    cur_m['usage'] = dict(entry['turn_usage'])
+                                if cur_m:
+                                    entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
+                        continue
                     if kind != 'response_item':
                         continue
                     delegation = delegated_prompt(payload)
@@ -310,8 +368,9 @@ def _sync_codex_file_entry(board, cache_key, path):
                                 and prev.get('reply_source') == reply_source
                             ):
                                 _merge_tool_step(prev.setdefault('tool_steps', []), step)
+                                entry['turn_last_asst_idx'] = len(entry['items']) - 1
                             else:
-                                entry['items'].append({
+                                tool_msg = {
                                     'kind': 'message',
                                     'role': 'assistant',
                                     'phase': 'commentary',
@@ -321,7 +380,17 @@ def _sync_codex_file_entry(board, cache_key, path):
                                     'reply_source': reply_source,
                                     'tool_steps': [step],
                                     '_path': path,
-                                })
+                                }
+                                if entry.get('turn_usage') is not None or entry.get('turn_started_at') is not None:
+                                    cm = {}
+                                    if entry.get('turn_started_at') is not None:
+                                        cm['started_at'] = entry['turn_started_at']
+                                    if isinstance(entry.get('turn_usage'), dict):
+                                        cm['usage'] = dict(entry['turn_usage'])
+                                    if cm:
+                                        tool_msg['_codex_turn_metrics'] = cm
+                                entry['items'].append(tool_msg)
+                                entry['turn_last_asst_idx'] = len(entry['items']) - 1
                         continue
                     if payload.get('type') != 'message':
                         continue
@@ -362,7 +431,18 @@ def _sync_codex_file_entry(board, cache_key, path):
                                 if entry.get('file_source') == 'cli' or entry.get('turn_source') == 'cli'
                                 else 'app'
                             )
+                            cm = {}
+                            if entry.get('turn_started_at') is not None:
+                                cm['started_at'] = entry['turn_started_at']
+                            if isinstance(entry.get('turn_usage'), dict):
+                                cm['usage'] = dict(entry['turn_usage'])
+                            if entry.get('turn_duration_ms') is not None:
+                                cm['duration_ms'] = entry['turn_duration_ms']
+                            if cm:
+                                item_dict['_codex_turn_metrics'] = cm
                         entry['items'].append(item_dict)
+                        if role == 'assistant':
+                            entry['turn_last_asst_idx'] = len(entry['items']) - 1
                 entry['offset'] += last_newline + 1
     except OSError:
         pass
@@ -433,6 +513,7 @@ def _read_codex_transcript(board, session_id):
             len(root_entry['items']) if root_entry else 0,
             root_entry.get('gen', 0) if root_entry else 0,
         )
+        open_turn = bool(task.get('status') == 'running')
         cache_key = (
             'codex',
             root_sig,
@@ -441,6 +522,7 @@ def _read_codex_transcript(board, session_id):
             str(paths.DATA_DIR),
             str(Path.home()),
             bool(task.get('created_by_board')),
+            open_turn,
         )
         cached = get_formatted_transcript(board, session_id, cache_key)
         if cached is not None:
@@ -448,7 +530,10 @@ def _read_codex_transcript(board, session_id):
                 board.transcripts[session_id] = {
                     'path': root_path, 'offset': 0, 'messages': cached['formatted'], 'images': cached['images_map'],
                 }
-            return {'messages': list(cached['formatted']), 'revision': cached['revision']}
+            res = {'messages': list(cached['formatted']), 'revision': cached['revision']}
+            if cached.get('current_turn_metrics'):
+                res['current_turn_metrics'] = dict(cached['current_turn_metrics'])
+            return res
 
         root_items = _copy_codex_items(root_entry) if root_entry else []
         segment_pairs = []
@@ -505,6 +590,8 @@ def _read_codex_transcript(board, session_id):
             }
             if tool_steps:
                 msg['tool_steps'] = tool_steps
+            if isinstance(item.get('_codex_turn_metrics'), dict):
+                msg['_codex_turn_metrics'] = dict(item['_codex_turn_metrics'])
             if role == 'assistant':
                 entry_file_source = item.get('_file_source')
                 reply_source = item.get('reply_source') or ('cli' if entry_file_source == 'cli' else 'app')
@@ -512,12 +599,24 @@ def _read_codex_transcript(board, session_id):
                     reply_source = 'cli'
                 msg['reply_source'] = reply_source
             formatted.append(msg)
+        cur_metrics, mrev = attach_turn_metrics(
+            formatted,
+            open_turn=open_turn,
+            fallback_turn_started_at=task.get('turn_started_at') or task.get('prompt_at'),
+            fallback_last_duration_ms=task.get('last_turn_duration_ms'),
+            fallback_last_tokens=task.get('current_turn_tokens') if open_turn else task.get('last_turn_tokens'),
+            fallback_last_usage=task.get('current_turn_usage') if open_turn else task.get('last_turn_usage'),
+        )
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
         tool_total = sum(int(step.get('count') or 1) for m in formatted for step in (m.get('tool_steps') or ()))
-        revision = len(formatted) + tool_total
+        revision = len(formatted) + tool_total + mrev
         put_formatted_transcript(board, session_id, cache_key, {
             'formatted': formatted,
             'images_map': images_map,
             'revision': revision,
+            'current_turn_metrics': cur_metrics,
         })
-        return {'messages': list(formatted), 'revision': revision}
+        res = {'messages': list(formatted), 'revision': revision}
+        if cur_metrics:
+            res['current_turn_metrics'] = dict(cur_metrics)
+        return res

@@ -15,6 +15,8 @@ export const AGENT_ID_LABEL = ascii('tatai-relay-v1 agent-id');
 export const DEVICE_ID_LABEL = ascii('tatai-relay-v1 device-id');
 export const PAIRING_ID_LABEL = ascii('tatai-relay-v1 pairing-id');
 export const PAIRING_CONTEXT = ascii('tatai-relay-v1 pairing');
+export const SHARE_ID_LABEL = ascii('tatai-relay-v1 share-id');
+export const SHARE_CONTEXT = ascii('tatai-relay-v1 share');
 export const HANDSHAKE_CONTEXT = ascii('tatai-relay-v1 handshake');
 export const RELAY_AUTH_LABEL = ascii('tatai-relay-v1 relay-auth');
 
@@ -24,6 +26,11 @@ export const ID_SIZE = 32;
 export const NONCE_SIZE = 32;
 export const PAIRING_SECRET_SIZE = 16;
 export const PAIRING_ID_SIZE = 16;
+export const SHARE_SECRET_SIZE = 16;
+export const SHARE_ID_SIZE = 16;
+export const MAX_SHARE_PASSCODE_BYTES = 64;
+export const SHARE_FLAG_PASSCODE = 0x01;
+export const SHARE_FLAG_CHAT = 0x02;
 export const KEY_SIZE = 32;
 export const IV_SIZE = 12;
 export const TAG_SIZE = 16;
@@ -47,7 +54,7 @@ export const PIN_DIGITS = 6;
 export const MAX_PIN_FAILURES = 5;
 export const PIN_LOCKOUT_SECONDS = 60;
 export const RESERVED_SLUGS = Object.freeze([
-  'assets', 'licenses', 'v1', 'pair', 'tasks', 'api', 'healthz',
+  'assets', 'licenses', 'v1', 'pair', 'share', 'tasks', 'api', 'healthz',
   'index.html', 'sha256sums', 'files.json', 'static', 'favicon.ico',
 ]);
 
@@ -81,6 +88,7 @@ export const EVENT_STREAM_TYPE = 'text/event-stream';
 export const InnerType = Object.freeze({
   PAIR_HELLO: 0x01, PAIR_REPLY: 0x02, PAIR_AUTH: 0x03, PAIR_DONE: 0x04, PAIR_WAIT: 0x05,
   PIN_HELLO: 0x06, PIN_REPLY: 0x07, PIN_AUTH: 0x08, PIN_DONE: 0x09,
+  SHARE_HELLO: 0x0a, SHARE_REPLY: 0x0b, SHARE_AUTH: 0x0c,
   HELLO: 0x10, HELLO_REPLY: 0x11, AUTH: 0x12, RECORD: 0x20, ALERT: 0x7f,
 });
 
@@ -109,7 +117,9 @@ export const ErrorCode = Object.freeze({
   REVOKED: 34, PAIRING_REJECTED: 35, PAIRING_UNCONFIRMED: 36, PAIRING_SUPERSEDED: 37,
   PIN_INVALID: 38, PIN_LOCKED: 39,
   AGENT_OFFLINE: 40, AGENT_AUTH_FAILED: 41, RATE_LIMITED: 42, TOO_MANY_CLIENTS: 43,
-  QUOTA_EXCEEDED: 44, SLUG_TAKEN: 45, SLUG_NOT_FOUND: 46, CANCELLED: 50, REFUSED_STREAM: 51, INTERNAL_ERROR: 53,
+  QUOTA_EXCEEDED: 44, SLUG_TAKEN: 45, SLUG_NOT_FOUND: 46,
+  SHARE_INVALID: 47, SHARE_EXPIRED: 48, SHARE_PASSCODE_REQUIRED: 49,
+  CANCELLED: 50, REFUSED_STREAM: 51, INTERNAL_ERROR: 53,
 });
 
 export const ERROR_NAMES = Object.freeze(Object.fromEntries(Object.entries(ErrorCode).map(([k, v]) => [v, k.toLowerCase()])));

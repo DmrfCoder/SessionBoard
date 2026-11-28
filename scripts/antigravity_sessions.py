@@ -519,11 +519,17 @@ def parse_line(record, pending_questions=None):
         asks_question = _calls_ask_question(record.get('tool_calls'))
         content = record.get('content')
         text = content.strip() if isinstance(content, str) else ''
+        step_usage = _extract_step_usage(record)
+        step_idx = record.get('step_index') if isinstance(record.get('step_index'), int) else None
         if text:
             item = {'role': 'assistant', 'text': text, 'timestamp': timestamp, 'images': [],
                     'board': False, 'tool_only': False}
             if asks_question:
                 item['asks_question'] = True
+            if step_usage is not None:
+                item['_usage'] = step_usage
+                if step_idx is not None:
+                    item['_usage_key'] = step_idx
             return item
         summary = _summarize_tool_calls(record.get('tool_calls'))
         if summary:
@@ -531,6 +537,10 @@ def parse_line(record, pending_questions=None):
                     'board': False, 'tool_only': True}
             if asks_question:
                 item['asks_question'] = True
+            if step_usage is not None:
+                item['_usage'] = step_usage
+                if step_idx is not None:
+                    item['_usage_key'] = step_idx
             return item
     if step_type == 'GENERIC':
         board_ans = _parse_board_question_answer(record.get('content'), pending_questions=pending_questions)
@@ -1538,7 +1548,7 @@ def discover_sessions(gemini_home=None):
             continue
         created_at = (first_timestamp(chosen) if chosen else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
         updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
-        stats = turn_stats(chosen) if chosen else {}
+        stats = turn_metrics_summary(chosen) if chosen else {}
         item = {
             'native_session_id': cid,
             'title': summary_title or prompt_title or 'Antigravity 任务',
@@ -1587,8 +1597,30 @@ def is_subagent_transcript(path):
         return False
 
 
-def turn_stats(path):
-    """Token use of the latest turn (since the last human or board user prompt)."""
+def _extract_step_usage(record):
+    """Extract normalized token counters from one MODEL PLANNER_RESPONSE record, or None."""
+    if not isinstance(record, dict):
+        return None
+    inp = record.get('input_tokens')
+    cr = record.get('cache_read_tokens')
+    out = record.get('output_tokens')
+    has_any = False
+    vals = {}
+    for name, raw in (('input_tokens', inp), ('cache_read_tokens', cr), ('output_tokens', out)):
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            vals[name] = raw
+            has_any = True
+        else:
+            vals[name] = 0
+    if not has_any:
+        return None
+    vals['cache_write_tokens'] = 0
+    vals['total_tokens'] = vals['input_tokens'] + vals['cache_read_tokens'] + vals['output_tokens']
+    return vals
+
+
+def turn_metrics_summary(path):
+    """Detailed latest-turn metrics: tokens, breakdown, duration_ms, and turn_started_at."""
     chosen = preferred_transcript(path)
     if chosen is None:
         return {}
@@ -1604,6 +1636,8 @@ def turn_stats(path):
     if size > 4 * 1024 * 1024 and lines:
         lines = lines[1:]
     by_step = {}
+    turn_start_ts = None
+    last_step_ts = None
     for raw in lines:
         try:
             record = json.loads(raw)
@@ -1611,25 +1645,59 @@ def turn_stats(path):
             continue
         if not isinstance(record, dict):
             continue
-        if record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT':
+        is_user_boundary = (
+            (record.get('type') == 'USER_INPUT' and record.get('source') == 'USER_EXPLICIT')
+            or _record_board_followup(record)[0] is not None
+        )
+        if not is_user_boundary and record.get('type') == 'GENERIC':
+            if _parse_board_question_answer(record.get('content')) or _parse_desktop_question_answer(record):
+                is_user_boundary = True
+        if is_user_boundary:
             by_step = {}
-            continue
-        if _record_board_followup(record)[0] is not None:
-            by_step = {}
+            turn_start_ts = _parse_timestamp(record.get('created_at'))
+            last_step_ts = None
             continue
         if record.get('type') == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
+            step_ts = _parse_timestamp(record.get('created_at'))
+            if step_ts is not None:
+                if last_step_ts is None or step_ts >= last_step_ts:
+                    last_step_ts = step_ts
             idx = record.get('step_index')
-            if isinstance(idx, int):
-                step_total = 0
-                has_tokens = False
-                for key in ('input_tokens', 'cache_read_tokens', 'output_tokens'):
-                    val = record.get(key)
-                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                        step_total += val
-                        has_tokens = True
-                if has_tokens:
-                    by_step[idx] = step_total
-    return {'last_turn_tokens': sum(by_step.values())} if by_step else {}
+            usage = _extract_step_usage(record)
+            if isinstance(idx, int) and usage is not None:
+                by_step[idx] = usage
+    result = {}
+    if isinstance(turn_start_ts, float) and turn_start_ts > 0:
+        result['turn_started_at'] = turn_start_ts
+    if by_step:
+        tot_in = sum(u['input_tokens'] for u in by_step.values())
+        tot_cr = sum(u['cache_read_tokens'] for u in by_step.values())
+        tot_out = sum(u['output_tokens'] for u in by_step.values())
+        total = tot_in + tot_cr + tot_out
+        result['last_turn_tokens'] = total
+        result['last_turn_usage'] = {
+            'total_tokens': total,
+            'input_tokens': tot_in,
+            'cache_read_tokens': tot_cr,
+            'cache_write_tokens': 0,
+            'output_tokens': tot_out,
+            'steps': len(by_step),
+        }
+    if (
+        isinstance(turn_start_ts, float)
+        and isinstance(last_step_ts, float)
+        and last_step_ts >= turn_start_ts
+    ):
+        delta_ms = round((last_step_ts - turn_start_ts) * 1000)
+        if 0 <= delta_ms <= 24 * 3600 * 1000:
+            result['last_turn_duration_ms'] = int(delta_ms)
+    return result
+
+
+def turn_stats(path):
+    """Token use of the latest turn (since the last human or board user prompt)."""
+    summary = turn_metrics_summary(path)
+    return {'last_turn_tokens': summary['last_turn_tokens']} if 'last_turn_tokens' in summary else {}
 
 
 def known_projects(config_dir=None):

@@ -46,6 +46,17 @@ from tatai.web.limits import MAX_PROMPT_CHARS
 
 SIDECAR_NEW_TIMEOUT = 12.0
 
+_ANTIGRAVITY_READONLY_TOOLS = frozenset({
+    'read_file', 'view_file', 'view_file_outline', 'view_code_item',
+    'grep_search', 'find_by_name', 'list_dir', 'search_web', 'read_url_content',
+    'ask_question', 'update_focus', 'update_steps', 'list_plugin_accounts',
+})
+_ANTIGRAVITY_CMD_TOOLS = frozenset({'run_command', 'send_command_input', 'command_status'})
+_ANTIGRAVITY_EDIT_TOOLS = frozenset({
+    'write_file', 'edit_file', 'write_to_file', 'replace_file_content',
+    'multi_replace_file_content', 'delete_file', 'move_file',
+})
+
 
 def _notify_antigravity_events(board):
     events = getattr(board, 'events', None)
@@ -716,6 +727,9 @@ class AntigravityHandlers:
                     and event.get('fully_idle', True)
                     and root_sid in pending_cli_followups(self.server)
                 )
+            guest_approval_req = event.get('_guest_approval_ticket')
+            if guest_approval_req is not None:
+                self._open_guest_antigravity_approval(guest_approval_req)
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
             self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
@@ -842,6 +856,35 @@ class AntigravityHandlers:
                 return (antigravity_queue.deny_tool_output('这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'), None, False, None)
             if antigravity_can_read_upload(root_sid, event.get('tool_name'), event.get('tool_input'), launch_id=effective_launch):
                 return (antigravity_queue.auto_approve_tool_output(), None, False, None)
+            guest_policy = fstate.get('guest_tool_policy') if board_driven else None
+            tool_name = event.get('tool_name') or ''
+            if guest_policy == 'readonly' and tool_name not in _ANTIGRAVITY_READONLY_TOOLS:
+                return (
+                    antigravity_queue.deny_tool_output('当前为访客只读问答模式，禁止修改文件、执行命令或调用外部变更工具，请直接基于现有上下文回复。'),
+                    None,
+                    False,
+                    None,
+                )
+            if guest_policy == 'owner_approval' and tool_name not in _ANTIGRAVITY_READONLY_TOOLS:
+                guest_name = fstate.get('guest_name') or '访客'
+                wait_ticket = waits.open(
+                    root_sid,
+                    'permission',
+                    antigravity_queue.DECISION_TIMEOUT,
+                    {
+                        'tool_name': tool_name,
+                        'tool_input': event.get('tool_input'),
+                        'guest_name': guest_name,
+                    },
+                )
+                event['_guest_approval_ticket'] = {
+                    'session_id': root_sid,
+                    'wait_id': wait_ticket['id'],
+                    'tool_name': tool_name,
+                    'tool_input': event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {},
+                    'guest_name': guest_name,
+                }
+                return (None, {'ticket': wait_ticket['id'], 'kind': 'permission'}, False, None)
             if board_driven and event.get('tool_name') == 'ask_question' and isinstance(event.get('tool_input'), dict):
                 questions = event['tool_input'].get('questions')
                 if isinstance(questions, list) and questions:
@@ -855,6 +898,53 @@ class AntigravityHandlers:
             waits.drop_session(root_sid, {'permission', 'question', 'standby'})
             return (antigravity_queue.allow_stop_output(), None, False, None)
         return (default_out, None, False, None)
+
+    def _open_guest_antigravity_approval(self, req):
+        """Bridge a guest-triggered Antigravity PreToolUse pause onto ApprovalStore (owner board + Feishu)."""
+        from tatai.core.approvals import model as amodel
+        sid = req['session_id']
+        wait_id = req['wait_id']
+        tool_name = req['tool_name'] or 'tool'
+        tool_input = req['tool_input'] or {}
+        guest_name = req.get('guest_name') or '访客'
+        waits = antigravity_waits(self.server)
+        approvals = board_approvals(self.server)
+        kind = (
+            'command' if tool_name in _ANTIGRAVITY_CMD_TOOLS
+            else ('file_change' if tool_name in _ANTIGRAVITY_EDIT_TOOLS else 'tool')
+        )
+        command = (
+            tool_input.get('CommandLine') or tool_input.get('commandLine') or tool_input.get('command') or ''
+        )
+        target_path = tool_input.get('Path') or tool_input.get('TargetFile') or tool_input.get('path') or ''
+        headline = (command or target_path or tool_name).strip().splitlines()[0][:120]
+        title = f'[访客 · {guest_name}] {headline}'
+        summary = antigravity_queue.describe_permission(tool_name, tool_input)[:600]
+
+        def _on_decide(resolution):
+            decision = 'allow' if resolution.decision in (amodel.ALLOW_ONCE, amodel.ALLOW_SESSION) else 'deny'
+            waits.resolve(sid, 'permission', wait_id, decision)
+
+        try:
+            ticket = approvals.open(
+                session_id=sid,
+                endpoint='antigravity_app',
+                channel='antigravity_guest_hook',
+                kind=kind,
+                tool=tool_name,
+                title=title,
+                summary=summary,
+                detail={'command': command or None, 'raw': tool_input, 'guest_name': guest_name},
+                options=(amodel.ALLOW_ONCE, amodel.DENY),
+                ttl=antigravity_queue.DECISION_TIMEOUT,
+                on_decide=_on_decide,
+            )
+            with self.server.lock:
+                cur = waits.poll(wait_id)
+                if cur is not None:
+                    cur['detail']['approval_ticket_id'] = ticket['id']
+        except Exception:
+            waits.resolve(sid, 'permission', wait_id, 'deny')
 
     def handle_antigravity_wait(self):
         """An Antigravity Hook process polls its question ticket while holding the CLI turn."""
@@ -895,6 +985,12 @@ class AntigravityHandlers:
                     output = antigravity_queue.answer_question_output(ticket['detail'].get('questions'), result)
                 done = True
             if done:
+                approval_tid = ticket.get('detail', {}).get('approval_ticket_id')
+                if approval_tid and ticket['result'] is None:
+                    try:
+                        board_approvals(self.server).cancel(approval_tid, 'wait_ended')
+                    except Exception:
+                        pass
                 waits.close(ticket_id)
                 if task and kind in {'permission', 'question'}:
                     task['needs_input'] = False
@@ -992,9 +1088,14 @@ class AntigravityHandlers:
                                 fstate = {}
                         if name == 'PreInvocation' and event.get('invocation_num') in {None, 1}:
                             current['prompt_at'] = now
+                            current['turn_started_at'] = now
+                            current.pop('current_turn_tokens', None)
+                            current.pop('current_turn_usage', None)
                         if current.get('status') != 'running':
                             current['turn_started_at'] = now
                             current.setdefault('prompt_at', now)
+                            current.pop('current_turn_tokens', None)
+                            current.pop('current_turn_usage', None)
                         current.pop('standby_until', None)
                         current.pop('standby_closed_at', None)
                         if (name == 'PreToolUse' and event.get('tool_name') == 'ask_question'
@@ -1029,6 +1130,8 @@ class AntigravityHandlers:
                         changed = True
                     elif name == 'Stop':
                         started = current.pop('turn_started_at', None)
+                        current.pop('current_turn_tokens', None)
+                        current.pop('current_turn_usage', None)
                         current.pop('desktop_awaiting_question', None)
                         current.pop('standby_until', None)
                         current.pop('active_subagents', None)
@@ -1059,15 +1162,23 @@ class AntigravityHandlers:
             followup_outbox.sync_from_followup(sid, sidecar_promoted_req, status='running')
         if stats_path:
             stats = dict(antigravity_sessions.turn_stats(stats_path))
+            detail = dict(antigravity_sessions.turn_metrics_summary(stats_path))
+            if 'last_turn_usage' in detail:
+                stats['last_turn_usage'] = detail['last_turn_usage']
+            if 'last_turn_duration_ms' in detail:
+                stats['_fallback_duration_ms'] = detail['last_turn_duration_ms']
             if 'model' in stats:
                 cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
                 if cleaned_stat_model:
                     stats['model'] = cleaned_stat_model
             if stats:
+                fallback_dur = stats.pop('_fallback_duration_ms', None)
                 with self.server.lock:
                     current = self.server.sessions.get(sid)
                     if current is not None:
                         current.update(stats)
+                        if fallback_dur is not None and current.get('last_turn_duration_ms') is None:
+                            current['last_turn_duration_ms'] = fallback_dur
         if sidecar_settle:
             if (sidecar_settle['confirmation_stage'] == 'restating'
                     and (pending_board_request(sid) or {}).get('phase') == 'restating'

@@ -65,7 +65,11 @@ class ForwardTimeouts:
         return 'ForwardTimeouts(%s)' % ', '.join('%s=%r' % (n, getattr(self, n)) for n in self.__slots__)
 
 
-def device_tag(device_id):
+def device_tag(device_id, share_scope=None):
+    if share_scope is not None:
+        return 'share:' + share_scope.share_id_str[:8]
+    if device_id is None:
+        return '-'
     return b64url_encode(device_id)[:8]
 
 
@@ -87,7 +91,7 @@ def response_headers(message, event_stream):
 
 
 class _Exchange:
-    __slots__ = ('key', 'conn_id', 'stream_id', 'device_id', 'method', 'target', 'headers', 'body_length',
+    __slots__ = ('key', 'conn_id', 'stream_id', 'device_id', 'share_scope', 'method', 'target', 'headers', 'body_length',
                  'body', 'queued', 'max_queued', 'writable', 'aborted', 'sock', 'lock', 'status', 'bytes_in',
                  'bytes_out', 'event_stream', 'started')
 
@@ -96,6 +100,7 @@ class _Exchange:
         self.conn_id = event.conn_id
         self.stream_id = event.stream_id
         self.device_id = event.device_id
+        self.share_scope = getattr(event, 'share_scope', None)
         self.method = METHOD_NAMES.get(event.method, event.method) if isinstance(event.method, int) else event.method
         self.target = event.path
         self.headers = list(event.headers)
@@ -144,7 +149,7 @@ class LocalForwarder:
     """
 
     def __init__(self, connector, post, capabilities, local_host, local_port, token, legacy_headers=True,
-                 timeouts=None, routes=routes_module.ROUTES, on_activity=None):
+                 timeouts=None, routes=routes_module.ROUTES, on_activity=None, on_share_activity=None):
         if not token:
             raise ValueError('connector token required')
         self._connector = connector
@@ -157,6 +162,7 @@ class LocalForwarder:
         self.timeouts = timeouts or ForwardTimeouts()
         self._routes = routes
         self._on_activity = on_activity
+        self._on_share_activity = on_share_activity
         self._exchanges = {}
         self.completed = 0
         self.refused = 0
@@ -173,14 +179,22 @@ class LocalForwarder:
 
     def on_request(self, event):
         method = method_name(event.method)
-        if self._on_activity is not None:
-            self._on_activity(event.device_id)
-        decision = routes_module.check_request(method, event.path, event.headers, event.body_length,
-                                               self._capabilities(), self._routes)
+        share_scope = getattr(event, 'share_scope', None)
+        if share_scope is not None:
+            if self._on_share_activity is not None:
+                self._on_share_activity(share_scope.share_id)
+            decision = routes_module.check_share_request(
+                method, event.path, event.headers, event.body_length, share_scope
+            )
+        else:
+            if self._on_activity is not None and event.device_id is not None:
+                self._on_activity(event.device_id)
+            decision = routes_module.check_request(method, event.path, event.headers, event.body_length,
+                                                   self._capabilities(), self._routes)
         if not decision.allowed:
             self.refused += 1
             LOG.info('remote request refused: method=%s status=%d reason=%s device=%s', method, decision.status,
-                     decision.reason, device_tag(event.device_id))
+                     decision.reason, device_tag(event.device_id, share_scope))
             self._reply_error(event.conn_id, event.stream_id, decision.status)
             return
         exchange = _Exchange(event)
@@ -300,7 +314,8 @@ class LocalForwarder:
             self.completed += 1
             LOG.info('remote request: method=%s status=%s in=%d out=%d ms=%d device=%s', exchange.method,
                      exchange.status if exchange.status is not None else '-', exchange.bytes_in, exchange.bytes_out,
-                     int((time.monotonic() - exchange.started) * 1000), device_tag(exchange.device_id))
+                     int((time.monotonic() - exchange.started) * 1000),
+                     device_tag(exchange.device_id, exchange.share_scope))
         self._post(run)
 
     # ----- worker thread --------------------------------------------------------------------------------------
@@ -324,9 +339,16 @@ class LocalForwarder:
             # 11.1 transition (until D8): the current service checks Origin on writes. No User-Agent is ever
             # sent: the current service treats a request without one as remote, which is the safe direction.
             headers.append(('Origin', 'http://' + authority))
-        headers += [('X-Tatai-Principal', 'remote-device'),
-                    ('X-Tatai-Device-Id', b64url_encode(exchange.device_id)),
-                    ('X-Tatai-Connector-Token', self._token)]
+        if exchange.share_scope is not None:
+            guest_b64 = b64url_encode(exchange.share_scope.guest_name.encode('utf-8'))
+            headers += [('X-Tatai-Principal', 'share-guest'),
+                        ('X-Tatai-Share-Id', exchange.share_scope.share_id_str),
+                        ('X-Tatai-Guest-Name', guest_b64),
+                        ('X-Tatai-Connector-Token', self._token)]
+        else:
+            headers += [('X-Tatai-Principal', 'remote-device'),
+                        ('X-Tatai-Device-Id', b64url_encode(exchange.device_id)),
+                        ('X-Tatai-Connector-Token', self._token)]
         return headers
 
     def _work(self, exchange):

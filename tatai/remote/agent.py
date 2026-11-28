@@ -10,6 +10,7 @@ Pairing needs the user's confirmation by default: a verified attempt yields ``Pa
 
 import os
 import struct
+import time
 
 from . import crypto, envelope
 from .constants import (AGENT_LINK_PING_SECONDS, CONFIRMATION_TIMEOUT_SECONDS, DEFAULT_MAX_DEVICES, EnvelopeType,
@@ -22,6 +23,8 @@ from .messages import encode_alert, parse_alert, parse_hello, peek_type
 from .pairing import AgentPairing, PairingOffer
 from .schedule import agent_id_for, format_verification_code
 from .session import DataReceived, RequestReceived, SecureSession, SessionClosed, StreamCancelled
+from .share_auth import AgentShareAuth
+from .share_store import ShareScope, decode_share_id
 from .spake2 import AgentPinUnlock
 
 
@@ -129,13 +132,22 @@ class SessionOpened:
         self.device_id = device_id
 
 
-class RemoteRequest:
-    """A request from an authenticated device. ``device_id`` is the remote principal for forwarding."""
-    __slots__ = ('conn_id', 'device_id', 'stream_id', 'method', 'path', 'headers', 'body_length')
+class ShareSessionOpened:
+    __slots__ = ('conn_id', 'share_scope')
 
-    def __init__(self, conn_id, device_id, event):
+    def __init__(self, conn_id, share_scope):
+        self.conn_id = conn_id
+        self.share_scope = share_scope
+
+
+class RemoteRequest:
+    """A request from an authenticated device or isolated share guest."""
+    __slots__ = ('conn_id', 'device_id', 'share_scope', 'stream_id', 'method', 'path', 'headers', 'body_length')
+
+    def __init__(self, conn_id, device_id, event, share_scope=None):
         self.conn_id = conn_id
         self.device_id = device_id
+        self.share_scope = share_scope
         self.stream_id = event.stream_id
         self.method = event.method
         self.path = event.path
@@ -163,19 +175,21 @@ class RemoteStreamCancelled:
 
 
 class ConnectionEnded:
-    """A client connection is gone. ``device_id`` is None when it never completed a handshake."""
-    __slots__ = ('conn_id', 'device_id', 'code', 'by_peer')
+    """A client connection is gone. ``device_id`` is None for unpaired attempts and share guests."""
+    __slots__ = ('conn_id', 'device_id', 'code', 'by_peer', 'share_id')
 
-    def __init__(self, conn_id, device_id, code, by_peer):
+    def __init__(self, conn_id, device_id, code, by_peer, share_id=None):
         self.conn_id = conn_id
         self.device_id = device_id
         self.code = code
         self.by_peer = by_peer
+        self.share_id = share_id
 
 
 class _Conn:
     __slots__ = ('id', 'phase', 'phase_started', 'pairing', 'pin_unlock', 'pin_attempt_active', 'handshake',
-                 'session', 'device_id', 'version', 'ready_sent', 'attempt', 'paired_device')
+                 'share_auth', 'share_scope', 'session', 'device_id', 'version', 'ready_sent', 'attempt',
+                 'paired_device')
 
     def __init__(self, conn_id, now):
         self.id = conn_id
@@ -185,6 +199,8 @@ class _Conn:
         self.pin_unlock = None
         self.pin_attempt_active = False
         self.handshake = None
+        self.share_auth = None
+        self.share_scope = None
         self.session = None
         self.device_id = None
         self.version = None
@@ -196,7 +212,8 @@ class _Conn:
 class AgentConnector:
     def __init__(self, identity, registry, relay_host, agent_name, randomness=None, versions=SUPPORTED_VERSIONS,
                  max_devices=DEFAULT_MAX_DEVICES, session_options=None, require_confirmation=True,
-                 confirmation_timeout=CONFIRMATION_TIMEOUT_SECONDS, custom_slug='', access_pin=''):
+                 confirmation_timeout=CONFIRMATION_TIMEOUT_SECONDS, custom_slug='', access_pin='',
+                 share_store=None, wall_clock=time.time):
         """``require_confirmation=False`` pairs anyone holding the QR code without asking the user. It exists only
         for tests and future headless setups; the specification (5.8) explains why it must stay on otherwise."""
         if not 1 <= confirmation_timeout <= MAX_CONFIRMATION_TIMEOUT_SECONDS:
@@ -204,6 +221,8 @@ class AgentConnector:
         self.identity = identity
         self.agent_id = agent_id_for(identity.public_raw)
         self.registry = registry
+        self.share_store = share_store
+        self._wall_clock = wall_clock
         self.relay_host = envelope.normalize_relay_host(relay_host)
         self.agent_name = agent_name
         self.custom_slug = envelope.normalize_slug(custom_slug) if custom_slug else ''
@@ -242,7 +261,8 @@ class AgentConnector:
     def _drop_all(self, code, by_peer):
         for conn in list(self._conns.values()):
             self._forget_pairing(conn, code)
-            self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
+            share_id = conn.share_scope.share_id if conn.share_scope is not None else None
+            self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer, share_id=share_id))
         self._conns = {}
 
     def _forget_pairing(self, conn, code, now=None):
@@ -313,7 +333,8 @@ class AgentConnector:
             conn = self._conns.pop(message.conn_id, None)
             if conn is not None:
                 self._forget_pairing(conn, message.code, now=now)
-                self._events.append(ConnectionEnded(conn.id, conn.device_id, message.code, True))
+                share_id = conn.share_scope.share_id if conn.share_scope is not None else None
+                self._events.append(ConnectionEnded(conn.id, conn.device_id, message.code, True, share_id=share_id))
         elif kind == EnvelopeType.DATA:
             conn = self._conns.get(message.conn_id)
             if conn is not None:   # data racing our own CONN_CLOSE is dropped
@@ -363,7 +384,8 @@ class AgentConnector:
                 self._out.append(envelope.encode_data(conn.id, record))
         if not by_peer:
             self._out.append(envelope.encode_conn(EnvelopeType.CONN_CLOSE, conn.id, code))
-        self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer))
+        share_id = conn.share_scope.share_id if conn.share_scope is not None else None
+        self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer, share_id=share_id))
 
     def _abort(self, conn, code, now=None):
         """End a connection with ``code``: an encrypted CLOSE in a session, an encrypted PAIR_DONE once a pairing is
@@ -392,6 +414,8 @@ class AgentConnector:
                 self._start_pairing(conn, payload, now)
             elif conn.phase == 'new' and kind == InnerType.PIN_HELLO:
                 self._start_pin_unlock(conn, payload, now)
+            elif conn.phase == 'new' and kind == InnerType.SHARE_HELLO:
+                self._start_share_auth(conn, payload, now)
             elif conn.phase in ('new', 'paired') and kind == InnerType.HELLO:
                 conn.handshake = AgentHandshake(self.identity, self._randomness, self._versions)
                 reply = conn.handshake.receive_hello(payload)
@@ -402,6 +426,8 @@ class AgentConnector:
                 self._finish_pairing(conn, payload, now)
             elif conn.phase == 'pin_unlock' and kind == InnerType.PIN_AUTH:
                 self._finish_pin_unlock(conn, payload, now)
+            elif conn.phase == 'share_auth' and kind == InnerType.SHARE_AUTH:
+                self._finish_share_auth(conn, payload, now)
             elif conn.phase == 'handshake' and kind == InnerType.AUTH:
                 self._finish_handshake(conn, payload, now)
             else:
@@ -529,10 +555,58 @@ class AgentConnector:
         self._mark_ready(conn)
         self._events.append(SessionOpened(conn.id, conn.device_id))
 
+    def _start_share_auth(self, conn, payload, now):
+        if self.share_store is None:
+            raise RelayProtocolError(ErrorCode.SHARE_INVALID, 'session sharing not available')
+        hello = parse_hello(payload, InnerType.SHARE_HELLO)
+        record, err_code = self.share_store.get_active(hello.pairing_id, now=self._wall_clock())
+        if err_code is not None or record is None:
+            raise RelayProtocolError(err_code or ErrorCode.SHARE_INVALID, 'share unavailable')
+        flow = AgentShareAuth(self.identity, record, self._randomness, self._versions)
+        reply = flow.receive_hello(payload)
+        conn.share_auth = flow
+        conn.version = flow.version
+        conn.phase, conn.phase_started = 'share_auth', now
+        self._send_inner(conn, reply)
+
+    def _finish_share_auth(self, conn, payload, now):
+        flow = conn.share_auth
+        conn.share_auth = None
+        if flow is None or self.share_store is None:
+            raise RelayProtocolError(ErrorCode.SHARE_INVALID, 'share auth missing')
+        result = flow.receive_auth(payload)
+        wall_now = self._wall_clock()
+        record, err_code = self.share_store.get_active(flow.record.share_id, now=wall_now)
+        if err_code is not None or record is None:
+            raise RelayProtocolError(err_code or ErrorCode.SHARE_INVALID, 'share unavailable')
+        if record.has_passcode:
+            ok, locked = self.share_store.verify_passcode(record.share_id, result.passcode, now=wall_now)
+            if not ok:
+                raise RelayProtocolError(
+                    ErrorCode.PIN_LOCKED if locked else ErrorCode.PIN_INVALID,
+                    'invalid share passcode',
+                )
+        options = dict(self._session_options)
+        conn.session = SecureSession('agent', result.keys, result.version, now, **options)
+        conn.share_scope = ShareScope(
+            record.share_id,
+            record.session_id,
+            record.mode,
+            record.tool_policy,
+            result.nickname,
+            record.expires_at,
+        )
+        self.share_store.touch(record.share_id, count_access=True)
+        conn.session.accept(self.agent_name, now * 1000)
+        conn.phase, conn.phase_started = 'session', now
+        self._flush(conn)
+        self._mark_ready(conn)
+        self._events.append(ShareSessionOpened(conn.id, conn.share_scope))
+
     def _on_session_events(self, conn, events):
         for event in events:
             if isinstance(event, RequestReceived):
-                self._events.append(RemoteRequest(conn.id, conn.device_id, event))
+                self._events.append(RemoteRequest(conn.id, conn.device_id, event, share_scope=conn.share_scope))
             elif isinstance(event, DataReceived):
                 self._events.append(RemoteRequestData(conn.id, event))
             elif isinstance(event, StreamCancelled):
@@ -600,6 +674,15 @@ class AgentConnector:
                 self._end(conn, ErrorCode.REVOKED, by_peer=False)
         return removed
 
+    def revoke_share(self, share_id):
+        """Revoke a share link and immediately close every live guest connection using it."""
+        raw_id = decode_share_id(share_id)
+        revoked = self.share_store.revoke(raw_id) if self.share_store is not None else False
+        for conn in list(self._conns.values()):
+            if conn.share_scope is not None and crypto.ct_equal(conn.share_scope.share_id, raw_id):
+                self._end(conn, ErrorCode.REVOKED, by_peer=False)
+        return revoked
+
     # ----- application side -----------------------------------------------------------------------------------
 
     def _session(self, conn_id):
@@ -641,9 +724,23 @@ class AgentConnector:
         return conn.device_id if conn and conn.phase == 'session' else None
 
     def tick(self, now):
-        """Timers: phase timeouts, confirmation deadlines, session heartbeats and the agent-link keepalive."""
+        """Timers: phase timeouts, confirmation deadlines, share expiry, session heartbeats and keepalive."""
+        wall_now = self._wall_clock()
         for conn in list(self._conns.values()):
             if conn.phase == 'session':
+                if conn.share_scope is not None:
+                    if conn.share_scope.expires_at is not None and wall_now >= conn.share_scope.expires_at:
+                        self._end(conn, ErrorCode.SHARE_EXPIRED, by_peer=False)
+                        continue
+                    if self.share_store is not None:
+                        _, err_code = self.share_store.get_active(conn.share_scope.share_id, now=wall_now)
+                        if err_code in (ErrorCode.SHARE_INVALID, ErrorCode.SHARE_EXPIRED):
+                            self._end(
+                                conn,
+                                ErrorCode.SHARE_EXPIRED if err_code == ErrorCode.SHARE_EXPIRED else ErrorCode.REVOKED,
+                                by_peer=False,
+                            )
+                            continue
                 self._on_session_events(conn, conn.session.tick(now))
             elif conn.phase == 'awaiting_confirmation':
                 if now >= conn.attempt.expires_at:

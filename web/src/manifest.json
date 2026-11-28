@@ -15,7 +15,8 @@
     "ui-polish.css",
     "approvals.css",
     "console.css",
-    "teams.css"
+    "teams.css",
+    "shares.css"
   ],
   "legacy": [
     "base-path.js",
@@ -34,6 +35,7 @@
     "host-icons.js",
     "hosts.js",
     "teams.js",
+    "shares.js",
     "task-row.js",
     "task-list.js",
     "task-list-bindings.js",

@@ -200,6 +200,8 @@
 .detail-meta{display:inline-flex;align-items:center;gap:7px;flex:0 1 auto;min-width:0;margin-left:4px;color:var(--text-tertiary);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 .detail-meta>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 #detail-id{display:inline-flex;align-items:center;gap:5px;flex:none;color:var(--text-secondary);font-weight:520}
+#detail-usage{font-variant-numeric:tabular-nums;color:var(--text-tertiary)}
+#detail-usage.is-live{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;color:#1D4ED8;font-size:11.5px;font-weight:580;line-height:1.35}
 .status{font-weight:600;color:var(--text-tertiary);flex:none}
 .status.running{color:var(--status-run)}
 .status.running.stalled{display:inline-flex;align-items:center;padding:1px 7px;border-radius:4px;background:#FFFBEB;border:1px solid #FDE68A;color:#B45309;font-size:11.5px;font-weight:650;line-height:1.35}
@@ -232,7 +234,7 @@
 .message.process .message-head{display:none}
 .final-only-mode .message.process:not([data-live="1"]){display:none}
 
-.message-head{display:flex;align-items:center;gap:7px;color:var(--text-tertiary);font-size:12px;margin-bottom:6px}
+.message-head{display:flex;align-items:center;flex-wrap:wrap;gap:5px 7px;color:var(--text-tertiary);font-size:12px;margin-bottom:6px}
 .message-head strong{color:var(--text-primary);font-weight:620;flex-shrink:0;white-space:nowrap}
 .message-head .quote-button{border:0;background:none;color:var(--text-tertiary);font-size:11.5px;padding:1px 3px;cursor:pointer;opacity:0;transition:opacity .12s ease,color .12s ease}
 .message-head .quote-button:hover{color:var(--text-primary)}
@@ -265,6 +267,7 @@
 .message.process[data-stalled="1"] .process-details>summary.process-summary:hover{background:#FEF3C7;border-color:#F59E0B}
 .process-summary-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .process-pill-stalled{flex:none;padding:1px 6px;border-radius:999px;background:#FEF3C7;color:#B45309;font-size:11px;font-weight:650;white-space:nowrap;font-variant-numeric:tabular-nums}
+.process-pill-metrics{flex:none;padding:1px 7px;border-radius:999px;background:var(--blue-50,#EFF6FF);border:1px solid #DBEAFE;color:#1D4ED8;font-size:11px;font-weight:580;white-space:nowrap;font-variant-numeric:tabular-nums}
 .process-pill-src{flex:none;padding:0 5px;border-radius:4px;font-size:10px;font-weight:650;background:var(--bg-muted);color:var(--text-secondary)}
 .process-pill-src.cli{background:#e8f1fa;color:#18558a}
 .process-pill-chev{flex:none;color:var(--text-tertiary);font-size:11px;white-space:nowrap}
@@ -326,6 +329,12 @@
 
 /* Badges & File Chips */
 .reply-badge{display:inline-flex;align-items:center;border-radius:4px;padding:1px 6px;font-size:10px;line-height:1.3;font-weight:700;letter-spacing:.02em;white-space:nowrap;flex:none}
+.msg-turn-metrics{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;background:var(--bg-canvas);border:1px solid var(--border-subtle);color:var(--text-secondary);font-size:11px;font-weight:540;line-height:1.35;white-space:nowrap;font-variant-numeric:tabular-nums;cursor:default}
+.msg-turn-metrics:hover{border-color:var(--border-default);color:var(--text-primary)}
+.live-thinking-card{align-self:flex-start;max-width:100%}
+.live-thinking-bar{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 12px;border-radius:999px;background:var(--blue-50,#EFF6FF);border:1px solid #DBEAFE;color:#1E40AF;font-size:12px;font-weight:560;line-height:1.35;font-variant-numeric:tabular-nums}
+.live-thinking-dot{width:10px;height:10px;border-width:1.7px;flex:none}
+.live-thinking-metrics{color:#1D4ED8;font-weight:620;padding-left:6px;border-left:1px solid #BFDBFE;white-space:nowrap}
 .cli-badge{background:#e8f1fa;color:#18558a;border:1px solid #c9def3}
 .app-badge{background:#eef3f7;color:#44596d;border:1px solid #d5e0ea}
 .markdown a.file-ref,.process-content a.file-ref,.markdown a.conv-ref,.process-content a.conv-ref,.markdown code.file-code-ref,.process-content code.file-code-ref{display:inline-flex;align-items:center;gap:4px;font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.87em;background:#F1F5F9;border:1px solid #DCE4EE;color:#1E40AF;padding:1px 7px;border-radius:6px;cursor:pointer;text-decoration:none;vertical-align:baseline}
@@ -1324,11 +1333,126 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
 .team-modal-head h3{margin:0;font-size:16px}
 .team-modal-sub{margin:0;font-size:12.5px;color:#64748b;line-height:1.45}
 .team-modal-actions{display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid #e2e8f0}
+/* Single-session sharing modal, guest attribution badge, and read-only guest footer. */
+.guest-msg-badge{
+  display:inline-flex;align-items:center;gap:4px;
+  padding:1px 7px;border-radius:999px;
+  background:#ede9fe;color:#5b21b6;border:1px solid #ddd6fe;
+  font-size:11px;font-weight:650;line-height:1.45;
+}
+.share-readonly-footer{
+  padding:12px 16px;border-radius:12px;
+  background:#f4f7fa;border:1px solid #dfe7ef;
+  color:#475569;font-size:13px;line-height:1.5;text-align:center;
+}
+.share-modal-backdrop{
+  position:fixed;inset:0;z-index:80;
+  display:flex;align-items:center;justify-content:center;padding:18px;
+  background:rgba(15,23,42,.38);backdrop-filter:blur(2px);
+}
+.share-modal-backdrop[hidden]{display:none}
+.share-modal{
+  width:min(620px,100%);max-height:min(88dvh,780px);
+  display:flex;flex-direction:column;overflow:hidden;
+  background:#fff;border:1px solid #dbe3ec;border-radius:16px;
+  box-shadow:0 22px 60px rgba(15,23,42,.18);
+}
+.share-modal-head{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+  padding:18px 20px 14px;border-bottom:1px solid #eef2f6;
+}
+.share-modal-title{margin:0;font-size:17px;font-weight:700;color:#0f172a}
+.share-modal-sub{margin:4px 0 0;font-size:12px;color:#64748b;word-break:break-word}
+.share-modal-close{
+  border:none;background:transparent;color:#64748b;
+  font-size:22px;line-height:1;cursor:pointer;padding:2px 6px;border-radius:8px;
+}
+.share-modal-close:hover{background:#f1f5f9;color:#0f172a}
+.share-modal-body{
+  padding:16px 20px 20px;overflow-y:auto;display:flex;flex-direction:column;gap:16px;
+}
+.share-banner{
+  padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.5;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+}
+.share-banner.warn{background:#fff8eb;border:1px solid #f2dfb3;color:#7c4d0f}
+.share-banner.info{background:#eef6ff;border:1px solid #c9dffb;color:#1d4e89}
+.share-banner.error{background:#fef2f2;border:1px solid #fecaca;color:#991b1b}
+.share-section{display:flex;flex-direction:column;gap:10px}
+.share-section-title{margin:0;font-size:13px;font-weight:700;color:#1e293b}
+.share-seg{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.share-seg-btn{
+  border:1px solid #d5dfe9;background:#f8fafc;color:#334155;
+  border-radius:10px;padding:10px 12px;text-align:left;cursor:pointer;
+  transition:border-color .15s,background .15s,box-shadow .15s;
+}
+.share-seg-btn strong{display:block;font-size:13px;color:#0f172a;margin-bottom:2px}
+.share-seg-btn span{display:block;font-size:11.5px;color:#64748b;line-height:1.35}
+.share-seg-btn[aria-pressed="true"]{
+  border-color:#2563eb;background:#eff6ff;box-shadow:0 0 0 1px #2563eb inset;
+}
+.share-policy-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.share-policy-btn{
+  border:1px solid #d5dfe9;background:#fff;color:#334155;
+  border-radius:10px;padding:9px 10px;text-align:left;cursor:pointer;
+}
+.share-policy-btn strong{display:block;font-size:12.5px;color:#0f172a;margin-bottom:3px}
+.share-policy-btn span{display:block;font-size:11px;color:#64748b;line-height:1.35}
+.share-policy-btn[aria-pressed="true"]{
+  border-color:#2563eb;background:#eff6ff;box-shadow:0 0 0 1px #2563eb inset;
+}
+.share-policy-btn:disabled{opacity:.48;cursor:not-allowed}
+.share-chips{display:flex;flex-wrap:wrap;gap:6px}
+.share-chip{
+  border:1px solid #d5dfe9;background:#f8fafc;color:#334155;
+  border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer;
+}
+.share-chip[aria-pressed="true"]{border-color:#2563eb;background:#2563eb;color:#fff;font-weight:600}
+.share-row-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.share-field label{display:block;font-size:12px;font-weight:600;color:#475569;margin-bottom:4px}
+.share-field input{
+  width:100%;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:8px;
+  padding:8px 10px;font:inherit;font-size:13px;color:#0f172a;background:#fff;
+}
+.share-field input:focus{outline:2px solid #3b82f6;outline-offset:1px}
+.share-created-box{
+  padding:12px;border-radius:12px;background:#f0fdf4;border:1px solid #bbf7d0;
+  display:flex;flex-direction:column;gap:8px;
+}
+.share-created-head{font-size:12.5px;font-weight:700;color:#166534}
+.share-url-row{display:flex;gap:8px;align-items:center}
+.share-url-input{
+  flex:1;min-width:0;border:1px solid #bbf7d0;background:#fff;border-radius:8px;
+  padding:7px 9px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#0f172a;
+}
+.share-created-note{font-size:11.5px;color:#15803d;line-height:1.4}
+.share-list{display:flex;flex-direction:column;gap:8px}
+.share-item{
+  border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;background:#fafbfd;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+}
+.share-item-main{min-width:0;flex:1}
+.share-item-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
+.share-item-label{font-size:13px;font-weight:650;color:#0f172a}
+.share-tag{
+  display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;
+  font-size:11px;font-weight:600;background:#e2e8f0;color:#334155;
+}
+.share-tag.chat{background:#dbeafe;color:#1d4ed8}
+.share-tag.lock{background:#fef3c7;color:#92400e}
+.share-tag.online{background:#dcfce7;color:#15803d}
+.share-item-meta{font-size:11.5px;color:#64748b}
+.share-item-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.share-revoke-btn{color:#b91c1c!important;border-color:#fecaca!important}
+.share-empty{font-size:12.5px;color:#94a3b8;padding:8px 0}
+@media (max-width:640px){
+  .share-policy-grid,.share-row-2,.share-seg{grid-template-columns:1fr}
+}
 </style>
 </head>
 <body><main class="shell" id="shell">
   <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="quota-bar-wrap"><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></div><div class="sidebar-search"><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav></aside>
-  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="team-mode-btn" type="button" aria-pressed="false" title="开启或配置多 Agent 跨宿主协同编队">协同编队</button><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="share-session-btn" type="button" title="生成端到端加密单会话分享链接">分享</button><button class="pill-toggle" id="team-mode-btn" type="button" aria-pressed="false" title="开启或配置多 Agent 跨宿主协同编队">协同编队</button><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -1338,6 +1462,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       <div class="composer-options" hidden><div class="composer-preferences"><label class="toggle-label"><input type="checkbox" id="final-only">只看最终回复</label></div></div>
       <div class="permission-readonly-note" id="permission-readonly-note" role="note" hidden></div>
       <div class="permission-panel" id="permission-panel" hidden role="region" aria-label="本会话权限档位"></div>
+      <div class="share-readonly-footer" id="share-readonly-footer" hidden>当前为仅查看分享链接，你可以实时浏览对话内容；如需参与讨论，请联系机主开启可对话权限。</div>
       <div class="composer-card" id="composer-card">
         <div class="composer-toolbar" id="composer-toolbar"><div class="relay-state connected" id="relay-state" role="status" title="当前任务的追问执行通道">本机 CLI：就绪</div><div class="followup-state" id="followup-state" role="status"></div><button class="reopen-question-btn" id="reopen-question-btn" type="button" hidden>展开待回答问题</button><div class="composer-toolbar-controls"><div class="permission-control" id="permission-control" hidden><button class="permission-pill" id="permission-pill" type="button" aria-expanded="false" aria-controls="permission-panel" aria-label="当前会话权限档位"><span class="permission-dot" aria-hidden="true"></span><span class="permission-pill-label" id="permission-pill-label">每次询问</span><span class="permission-override-tag" id="permission-override-tag" hidden>本会话</span><span class="chevron" id="permission-pill-chevron" aria-hidden="true">⌄</span></button></div></div></div>
         <div class="quote-preview" id="quote-preview" hidden><div class="quote-preview-text" id="quote-preview-text"></div><button type="button" id="clear-quote" aria-label="取消引用">取消引用</button></div>
@@ -3249,6 +3374,16 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
   }
   function reconnectRemote(net2) {
     return requestJson2(net2, "/api/remote/reconnect", { method: "POST", body: {} });
+  }
+  function fetchShares(net2, { sessionId = null, includeInactive = false } = {}) {
+    const params = [];
+    if (sessionId) params.push(`session_id=${encodeURIComponent(sessionId)}`);
+    if (includeInactive) params.push("include_inactive=1");
+    const qs = params.length ? `?${params.join("&")}` : "";
+    return requestJson2(net2, `/api/shares${qs}`, { method: "GET" });
+  }
+  function revokeShare(net2, shareId) {
+    return requestJson2(net2, `/api/shares/${encodeURIComponent(shareId)}/revoke`, { method: "POST", body: {} });
   }
   function fetchFeishuStatus(net2) {
     return requestJson2(net2, "/api/feishu/status", { method: "GET" });
@@ -8381,6 +8516,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     "licenses",
     "v1",
     "pair",
+    "share",
     "tasks",
     "api",
     "healthz",
@@ -8441,6 +8577,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
     let settings2 = null;
     let form = null;
     let devices = [];
+    let shares = [];
     let pairingRequests = [];
     let renamingDeviceId = null;
     let renameValue = "";
@@ -8469,11 +8606,43 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         }
       }, 4e3);
     }
+    async function refreshShares() {
+      const res = await fetchShares(net2);
+      if (res.ok) {
+        const next = Array.isArray(res.data?.shares) ? res.data.shares : [];
+        if (JSON.stringify(next) !== JSON.stringify(shares)) {
+          shares = next;
+          render();
+        }
+      }
+    }
+    async function handleRevokeShare(shareId, label) {
+      if (busy) return;
+      busy = true;
+      feedback = null;
+      render();
+      try {
+        const res = await revokeShare(net2, shareId);
+        if (res.ok) {
+          shares = shares.filter((s) => s.share_id !== shareId);
+          feedback = { text: `已撤销分享链接「${label || "未命名分享"}」，在线访客已立即断开`, tone: "ok" };
+          onNotify?.("已撤销会话分享", "ok");
+        } else {
+          feedback = { text: errorMessage(res.data, "撤销分享失败"), tone: "error" };
+        }
+      } catch {
+        feedback = { text: "撤销分享失败", tone: "error" };
+      } finally {
+        busy = false;
+        render();
+      }
+    }
     async function refreshLiveStatus() {
       if (isRelay || busy) return;
-      const [sRes, devRes] = await Promise.all([
+      const [sRes, devRes, shRes] = await Promise.all([
         fetchRemoteStatus(net2),
-        fetchRemoteDevices(net2)
+        fetchRemoteDevices(net2),
+        fetchShares(net2)
       ]);
       let changed = false;
       if (sRes.ok) {
@@ -8486,6 +8655,13 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
         const nextDevs = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
         if (JSON.stringify(nextDevs) !== JSON.stringify(devices)) {
           devices = nextDevs;
+          changed = true;
+        }
+      }
+      if (shRes.ok) {
+        const nextShares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
+        if (JSON.stringify(nextShares) !== JSON.stringify(shares)) {
+          shares = nextShares;
           changed = true;
         }
       }
@@ -8506,16 +8682,17 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       render();
       try {
         if (isRelay) {
-          await refreshPairingRequests();
+          await Promise.all([refreshPairingRequests(), refreshShares()]);
           loading = false;
           render();
           return;
         }
-        const [sRes, cfgRes, devRes, reqRes] = await Promise.all([
+        const [sRes, cfgRes, devRes, reqRes, shRes] = await Promise.all([
           fetchRemoteStatus(net2),
           fetchRemoteSettings(net2),
           fetchRemoteDevices(net2),
-          fetchPairingRequests(net2)
+          fetchPairingRequests(net2),
+          fetchShares(net2)
         ]);
         if (sRes.ok) status = sRes.data;
         if (cfgRes.ok) {
@@ -8534,6 +8711,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
           };
         }
         if (devRes.ok) devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+        if (shRes.ok) shares = Array.isArray(shRes.data?.shares) ? shRes.data.shares : [];
         if (reqRes.ok) {
           pairingRequests = Array.isArray(reqRes.data?.requests) ? reqRes.data.requests : [];
           if (typeof onPairingCountChanged === "function") onPairingCountChanged(pairingRequests.length);
@@ -8969,15 +9147,93 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       card.append(list);
       return card;
     }
+    function renderSharesSection() {
+      const card = el(doc, "div", { className: "cn-card", dataset: { section: "session-shares" } });
+      card.append(
+        el(
+          doc,
+          "div",
+          { className: "cn-card-head" },
+          el(doc, "h4", { className: "cn-card-title", text: `已分享的会话链接（${shares.length}）` })
+        ),
+        el(doc, "p", {
+          className: "cn-muted",
+          text: "可在任意会话右上角点击「分享」生成单会话端到端加密链接；撤销后会立即断开正在访问该链接的访客。"
+        })
+      );
+      if (!shares.length) {
+        card.append(el(doc, "div", { className: "cn-empty", text: "当前没有生效中的会话分享链接。" }));
+        return card;
+      }
+      const list = el(doc, "div", { className: "cn-device-list" });
+      for (const item of shares) {
+        const polLabel = item.mode === "view" ? "仅查看" : item.tool_policy === "trusted" ? "可对话 · 完全信任" : item.tool_policy === "owner_approval" ? "可对话 · 需机主审批" : "可对话 · 仅纯问答";
+        const expText = item.expires_at ? `到期：${formatTimestamp(item.expires_at)}` : "永久有效";
+        const titleText = item.label ? `${item.label} · ${item.session_title || item.session_id.slice(0, 8)}` : item.session_title || item.session_id.slice(0, 8);
+        const row = el(
+          doc,
+          "div",
+          { className: "cn-device-row", dataset: { shareId: item.share_id } },
+          el(
+            doc,
+            "div",
+            { className: "cn-device-main" },
+            el(
+              doc,
+              "div",
+              { className: "cn-device-name-row" },
+              el(doc, "strong", { text: titleText }),
+              badge(doc, polLabel, item.mode === "chat" ? "info" : "muted"),
+              item.has_passcode ? badge(doc, "需口令", "warn") : null,
+              item.online_guests > 0 ? badge(doc, `${item.online_guests} 人在线`, "ok") : null
+            ),
+            el(doc, "div", {
+              className: "cn-muted",
+              text: `${expText} · 已访问 ${item.access_count || 0} 次`
+            })
+          ),
+          el(
+            doc,
+            "div",
+            { className: "cn-btn-row" },
+            item.url ? el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-secondary",
+              disabled: busy,
+              text: "复制链接",
+              on: {
+                click: async () => {
+                  const ok = copyText ? await copyText(item.url) : await copyToClipboard(item.url);
+                  feedback = { text: ok ? "已复制分享链接" : "复制失败", tone: ok ? "ok" : "warn" };
+                  render();
+                }
+              }
+            }) : null,
+            el(doc, "button", {
+              type: "button",
+              className: "cn-btn cn-btn-danger-ghost",
+              disabled: busy,
+              text: "撤销",
+              dataset: { shareAction: "revoke", shareId: item.share_id },
+              on: { click: () => handleRevokeShare(item.share_id, item.label || item.session_title) }
+            })
+          )
+        );
+        list.append(row);
+      }
+      card.append(list);
+      return card;
+    }
     function render() {
       if (!root) return;
       clear(root);
       if (feedback) root.append(noticeBox(doc, feedback.text, feedback.tone));
       if (isRelay) {
         root.append(
-          noticeBox(doc, "当前为远程连接模式；专属链接、6 位访问密码、已授权设备管理与身份重置仅限电脑本机操作。", "info")
+          noticeBox(doc, "当前为远程连接模式；专属链接、6 位访问密码、已授权设备管理与身份重置仅限电脑本机操作；会话分享链接可直接在此查看或撤销。", "info")
         );
         if (pairingRequests.length > 0) root.append(renderPendingRequestsSection());
+        root.append(renderSharesSection());
         return;
       }
       if (loading && !form) {
@@ -9263,6 +9519,7 @@ details.approval-card.is-terminal{background:#f7f9fb;border-color:#dfe7ef;border
       root.append(cfgCard);
       root.append(renderAccessEntrySection());
       root.append(renderDevicesSection());
+      root.append(renderSharesSection());
       const dangerCard = el(
         doc,
         "div",
@@ -11115,7 +11372,7 @@ const conversationScroller=createConversationScroller(conversation,messages),mes
 let selectionGeneration=0;
 const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,busy=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
-let serverMessages=[],quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[],readingIds=new Set();
+let serverMessages=[],currentTurnMetrics=null,quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[],readingIds=new Set();
 const finalOnlyKey='codex-session-board-final-only:';
 let finalOnly=false;
 let draftStorage=null;
@@ -11450,6 +11707,18 @@ function durationText(ms){
   return minutes<60?minutes+'分'+Math.round(seconds%60)+'秒':Math.floor(minutes/60)+'小时'+minutes%60+'分'
 }
 
+function durationTextLive(ms){
+  if(!Number.isFinite(ms))return '';
+  const totalSec=Math.max(0,Math.floor(ms/1000));
+  if(totalSec<60)return totalSec+'秒';
+  const minutes=Math.floor(totalSec/60);
+  const remSec=totalSec%60;
+  if(minutes<60)return minutes+'分'+(remSec<10?'0':'')+remSec+'秒';
+  const hours=Math.floor(minutes/60);
+  const remMin=minutes%60;
+  return hours+'小时'+(remMin?remMin+'分':'')
+}
+
 function compactTokens(n){
   if(!Number.isFinite(n))return '';
   if(n>=1e6)return (n/1e6).toFixed(1).replace(/\.0$/,'')+'M tok';
@@ -11457,13 +11726,158 @@ function compactTokens(n){
   return numberFormat.format(n)+' tok'
 }
 
-function usageText(task){
-  if(!task||task.status!=='completed')return '';
+function exactTokensText(n){
+  if(!Number.isFinite(n))return '';
+  return typeof numberFormat!=='undefined'&&numberFormat?.format?numberFormat.format(Math.round(n)):String(Math.round(n))
+}
+
+function normalizeEpochMs(val){
+  if(typeof val==='number'&&Number.isFinite(val)&&val>0)return val<1e12?val*1000:val;
+  if(typeof val==='string'&&val.trim()){
+    const num=Number(val.trim());
+    if(Number.isFinite(num)&&num>0)return num<1e12?num*1000:num;
+    const ms=Date.parse(val);
+    if(Number.isFinite(ms)&&ms>0)return ms
+  }
+  return 0
+}
+
+function selectedTurnMetrics(task){
+  if(!task||typeof selected==='undefined'||selected!==task.session_id)return null;
+  if(typeof currentTurnMetrics!=='undefined'&&currentTurnMetrics&&typeof currentTurnMetrics==='object')return currentTurnMetrics;
+  if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
+    for(let i=serverMessages.length-1;i>=0;i--){
+      const m=serverMessages[i];
+      if(m?.role==='assistant'&&m.turn_metrics&&typeof m.turn_metrics==='object')return m.turn_metrics;
+      if(m?.role==='user')break
+    }
+  }
+  return null
+}
+
+function liveTurnStartMs(task,liveMetrics){
+  const m=liveMetrics||selectedTurnMetrics(task);
+  const fromMetrics=normalizeEpochMs(m?.started_at);
+  if(fromMetrics>0)return fromMetrics;
+  const fromTurn=normalizeEpochMs(task?.turn_started_at);
+  if(fromTurn>0)return fromTurn;
+  const fromPrompt=normalizeEpochMs(task?.prompt_at);
+  if(fromPrompt>0)return fromPrompt;
+  if(task&&typeof selected!=='undefined'&&selected===task.session_id&&typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
+    for(let i=serverMessages.length-1;i>=0;i--){
+      if(serverMessages[i]?.role==='user'){
+        const ums=normalizeEpochMs(serverMessages[i]?.timestamp);
+        if(ums>0)return ums;
+        break
+      }
+    }
+  }
+  if(typeof followup!=='undefined'&&followup&&['starting','running'].includes(followup.status)){
+    const fms=normalizeEpochMs(followup.submitted_at);
+    if(fms>0)return fms
+  }
+  return 0
+}
+
+function turnUsageBreakdownLines(usage){
+  if(!usage||typeof usage!=='object')return [];
+  const total=Number.isFinite(usage.tokens)?usage.tokens:(Number.isFinite(usage.total_tokens)?usage.total_tokens:null);
+  if(total===null)return [];
+  const parts=[];
+  if(Number.isFinite(usage.input_tokens)&&usage.input_tokens>0)parts.push('输入 '+exactTokensText(usage.input_tokens));
+  if(Number.isFinite(usage.cache_read_tokens)&&usage.cache_read_tokens>0)parts.push('缓存命中 '+exactTokensText(usage.cache_read_tokens));
+  if(Number.isFinite(usage.cache_write_tokens)&&usage.cache_write_tokens>0)parts.push('缓存写入 '+exactTokensText(usage.cache_write_tokens));
+  if(Number.isFinite(usage.output_tokens)&&usage.output_tokens>0)parts.push('输出 '+exactTokensText(usage.output_tokens));
+  if(Number.isFinite(usage.reasoning_tokens)&&usage.reasoning_tokens>0)parts.push('推理 '+exactTokensText(usage.reasoning_tokens));
+  const lines=['Token 消耗：'+exactTokensText(total)+' tok'+(parts.length?'（'+parts.join(' · ')+'）':'')];
+  if(Number.isFinite(usage.steps)&&usage.steps>1)lines.push('模型调用：'+usage.steps+' 步');
+  return lines
+}
+
+function turnUsageTooltip(metrics,opts={}){
+  if(!metrics||typeof metrics!=='object')return '';
+  const lines=[];
+  const dur=Number.isFinite(opts.elapsedMs)?opts.elapsedMs:(Number.isFinite(metrics.duration_ms)?metrics.duration_ms:null);
+  if(dur!==null){
+    lines.push((opts.live?'当前处理耗时：':'处理耗时：')+(opts.live?durationTextLive(dur):durationText(dur)));
+  }
+  if(opts.live&&Number.isFinite(opts.startedMs)&&opts.startedMs>0){
+    try{lines.push('开始时间：'+new Date(opts.startedMs).toLocaleTimeString('zh-CN'))}catch{}
+  }
+  lines.push(...turnUsageBreakdownLines(metrics));
+  if(Number.isFinite(opts.sessionTotalTokens)&&opts.sessionTotalTokens>0){
+    lines.push('会话累计：'+exactTokensText(opts.sessionTotalTokens)+' tok');
+  }
+  return lines.join('\n')
+}
+
+function turnMetricsBadgeText(metrics){
+  if(!metrics||typeof metrics!=='object')return '';
+  const bits=[];
+  if(Number.isFinite(metrics.duration_ms))bits.push(durationText(metrics.duration_ms));
+  const tok=Number.isFinite(metrics.tokens)?metrics.tokens:(Number.isFinite(metrics.total_tokens)?metrics.total_tokens:null);
+  if(tok!==null)bits.push(compactTokens(tok));
+  return bits.join(' · ')
+}
+
+function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
+  if(!task)return null;
+  const running=task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
+  if(!running)return null;
+  const m=liveMetrics||selectedTurnMetrics(task);
+  const startedMs=liveTurnStartMs(task,m);
+  const elapsedMs=startedMs>0?Math.max(0,nowMs-startedMs):(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
+  let usageObj=null;
+  if(m&&Number.isFinite(m.tokens))usageObj=m;
+  else if(task.current_turn_usage&&Number.isFinite(task.current_turn_usage.total_tokens))usageObj=task.current_turn_usage;
+  else if(Number.isFinite(task.current_turn_tokens))usageObj={tokens:task.current_turn_tokens};
+  const tok=usageObj?(Number.isFinite(usageObj.tokens)?usageObj.tokens:usageObj.total_tokens):null;
+  const bits=[];
+  if(elapsedMs!==null)bits.push('已用时 '+durationTextLive(elapsedMs));
+  if(Number.isFinite(tok))bits.push(compactTokens(tok));
+  if(!bits.length)return null;
+  const tip=turnUsageTooltip(usageObj||{},{live:true,elapsedMs,startedMs,sessionTotalTokens:task.total_tokens});
+  return {text:bits.join(' · '),title:tip,elapsedMs,tokens:tok}
+}
+
+function usageText(task,nowMs=Date.now(),liveMetrics=null){
+  if(!task)return '';
+  if(task.status==='running'){
+    const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
+    return live?live.text:''
+  }
+  if(task.status!=='completed')return '';
+  const m=liveMetrics||selectedTurnMetrics(task);
   const bits=[];
   if(task.last_error)bits.push('上一轮出错结束：'+String(task.last_error).replace(/\s+/g,' ').slice(0,80));
-  if(Number.isFinite(task.last_turn_tokens))bits.push(compactTokens(task.last_turn_tokens));
-  if(Number.isFinite(task.last_turn_duration_ms))bits.push(durationText(task.last_turn_duration_ms));
+  const dur=Number.isFinite(task.last_turn_duration_ms)?task.last_turn_duration_ms:(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
+  const tok=Number.isFinite(task.last_turn_tokens)?task.last_turn_tokens:(Number.isFinite(m?.tokens)?m.tokens:null);
+  if(dur!==null)bits.push('耗时 '+durationText(dur));
+  if(tok!==null)bits.push(compactTokens(tok));
   return bits.length?bits.join(' · '):''
+}
+
+function usageTooltip(task,nowMs=Date.now(),liveMetrics=null){
+  if(!task)return '';
+  if(task.status==='running'){
+    const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
+    return live?live.title:''
+  }
+  if(task.status!=='completed')return '';
+  const m=liveMetrics||selectedTurnMetrics(task);
+  const dur=Number.isFinite(task.last_turn_duration_ms)?task.last_turn_duration_ms:(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
+  const usageSrc=(task.last_turn_usage&&Number.isFinite(task.last_turn_usage.total_tokens))?task.last_turn_usage:(m&&Number.isFinite(m.tokens)?m:(Number.isFinite(task.last_turn_tokens)?{tokens:task.last_turn_tokens}:null));
+  const merged=usageSrc?{...usageSrc,duration_ms:dur}:(dur!==null?{duration_ms:dur}:null);
+  return merged?turnUsageTooltip(merged,{sessionTotalTokens:task.total_tokens}):''
+}
+
+function renderDetailUsage(task,nowMs=Date.now()){
+  const el=typeof $==='function'?$('detail-usage'):null;
+  if(!el)return;
+  const text=usageText(task,nowMs);
+  el.textContent=text;
+  el.title=usageTooltip(task,nowMs);
+  el.classList?.toggle?.('is-live',!!(task&&task.status==='running'&&text))
 }
 
 function quotaWindowName(minutes){
@@ -11533,6 +11947,7 @@ function updateQuotaSummaryPill(host,windows,fallbackText=''){
 }
 
 async function loadClaudeUsage(force=false){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('claude-quota-windows');
   if(!container)return;
   const forced=force===true;
@@ -11581,6 +11996,7 @@ async function loadClaudeUsage(force=false){
 }
 
 async function loadUsageLimits(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('quota-windows');
   try{
     const response=await fetch('/api/usage-limits',{cache:'no-store'});
@@ -11596,6 +12012,7 @@ async function loadUsageLimits(){
 }
 
 async function loadAntigravityUsage(force=false){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('antigravity-quota-windows');
   if(!container)return;
   const forced=force===true;
@@ -11642,6 +12059,7 @@ async function loadAntigravityUsage(force=false){
 // Model, effort and Antigravity transport settings of the composer.
 
 async function loadModels(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
   try{
     const response=await fetch('/api/models',{cache:'no-store'});
     if(!response.ok)throw Error('model list');
@@ -12557,6 +12975,469 @@ function teamStateSummaryText(task) {
     return `上次协同执行异常：${tm.last_error}`;
   }
   return `多 Agent 协同已开启（${tm.name} · ${tm.mode === 'pipeline' ? '顺序流水线' : '智能主控'}）：直接发送走编队流程，或点击角色胶囊单独 @点名。`;
+}
+// Single-session sharing modal (owner side) and guest-mode helpers.
+
+function isShareGuest(){
+  return typeof Tatai!=='undefined'&&!!Tatai.shareGuest?.active
+}
+
+function shareGuestInfo(){
+  return isShareGuest()?(Tatai.shareGuest?.share||null):null
+}
+
+const SHARE_EXPIRY_OPTIONS=[
+  {id:'1h',label:'1 小时'},
+  {id:'24h',label:'24 小时'},
+  {id:'7d',label:'7 天'},
+  {id:'never',label:'永久有效'},
+];
+
+function sharePolicyText(policy){
+  if(policy==='trusted')return '完全信任';
+  if(policy==='owner_approval')return '需机主审批';
+  return '仅纯问答';
+}
+
+function formatShareExpiry(ts){
+  if(!ts)return '永久有效';
+  const diff=Math.round(ts-Date.now()/1000);
+  if(diff<=0)return '已过期';
+  if(diff<3600)return '约 '+Math.max(1,Math.ceil(diff/60))+' 分钟后过期';
+  if(diff<86400)return '约 '+Math.ceil(diff/3600)+' 小时后过期';
+  return '约 '+Math.ceil(diff/86400)+' 天后过期';
+}
+
+let shareModalEl=null;
+
+function closeSessionShareModal(){
+  if(shareModalEl){
+    shareModalEl.remove();
+    shareModalEl=null;
+  }
+}
+
+async function openSessionShareModal(sessionId){
+  if(!sessionId||isShareGuest())return;
+  closeSessionShareModal();
+  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===sessionId):null;
+  const isTrae=task?.provider==='trae';
+  const isTeam=!!task?.team?.enabled;
+  const restrictChatPolicy=isTrae||isTeam;
+
+  const state={
+    mode:'chat',
+    tool_policy:restrictChatPolicy?'trusted':'readonly',
+    expires_in:'24h',
+    passcode:'',
+    label:'',
+    loading:true,
+    creating:false,
+    error:'',
+    relayEnabled:true,
+    relayOnline:true,
+    shares:[],
+    justCreated:null,
+    justPasscode:'',
+  };
+
+  const backdrop=document.createElement('div');
+  backdrop.className='share-modal-backdrop';
+  backdrop.id='share-session-modal';
+  backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeSessionShareModal()});
+  const keyHandler=e=>{
+    if(e.key==='Escape'){
+      closeSessionShareModal();
+      document.removeEventListener('keydown',keyHandler);
+    }
+  };
+  document.addEventListener('keydown',keyHandler);
+  document.body.append(backdrop);
+  shareModalEl=backdrop;
+
+  function render(){
+    if(shareModalEl!==backdrop)return;
+    backdrop.replaceChildren();
+    const modal=document.createElement('div');
+    modal.className='share-modal';
+    modal.setAttribute('role','dialog');
+    modal.setAttribute('aria-modal','true');
+    modal.setAttribute('aria-label','分享当前会话');
+
+    const head=document.createElement('div');
+    head.className='share-modal-head';
+    const headText=document.createElement('div');
+    const h2=document.createElement('h2');
+    h2.className='share-modal-title';
+    h2.textContent='分享当前会话';
+    const sub=document.createElement('p');
+    sub.className='share-modal-sub';
+    sub.textContent=(task?.title||'当前会话')+' · 端到端加密直连本机，仅限此单个会话';
+    headText.append(h2,sub);
+    const closeBtn=document.createElement('button');
+    closeBtn.type='button';
+    closeBtn.className='share-modal-close';
+    closeBtn.textContent='×';
+    closeBtn.setAttribute('aria-label','关闭');
+    closeBtn.addEventListener('click',closeSessionShareModal);
+    head.append(headText,closeBtn);
+
+    const body=document.createElement('div');
+    body.className='share-modal-body';
+
+    if(!state.loading&&!state.relayEnabled){
+      const banner=document.createElement('div');
+      banner.className='share-banner warn';
+      const msg=document.createElement('span');
+      msg.textContent='分享链接依赖端到端加密远程中继：请先开启远程访问，再生成可分享给别人的链接。';
+      const goBtn=document.createElement('button');
+      goBtn.type='button';
+      goBtn.className='subtle-button';
+      goBtn.textContent='前往开启远程访问';
+      goBtn.addEventListener('click',()=>{
+        closeSessionShareModal();
+        if(typeof Tatai!=='undefined'&&Tatai.settings?.open)Tatai.settings.open('remote');
+      });
+      banner.append(msg,goBtn);
+      body.append(banner);
+    }else if(!state.loading&&state.relayEnabled&&!state.relayOnline){
+      const banner=document.createElement('div');
+      banner.className='share-banner warn';
+      banner.textContent='当前中继连接未在线：可以预先生成链接，但对方打开时需你的电脑在线且运行 Tower。';
+      body.append(banner);
+    }
+
+    if(state.error){
+      const errBox=document.createElement('div');
+      errBox.className='share-banner error';
+      errBox.setAttribute('role','alert');
+      errBox.textContent=state.error;
+      body.append(errBox);
+    }
+
+    // --- Create new share link form ---
+    const createSec=document.createElement('div');
+    createSec.className='share-section';
+    const createTitle=document.createElement('h3');
+    createTitle.className='share-section-title';
+    createTitle.textContent='创建分享链接';
+    createSec.append(createTitle);
+
+    const modeSeg=document.createElement('div');
+    modeSeg.className='share-seg';
+    for(const opt of [
+      {id:'chat',title:'查看并对话',desc:'对方可实时查看内容，并直接在本会话继续和模型协作'},
+      {id:'view',title:'仅查看',desc:'对方只能实时浏览历史与新增消息，无法发送任何追问'},
+    ]){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='share-seg-btn';
+      btn.setAttribute('aria-pressed',String(state.mode===opt.id));
+      const strong=document.createElement('strong');
+      strong.textContent=opt.title;
+      const span=document.createElement('span');
+      span.textContent=opt.desc;
+      btn.append(strong,span);
+      btn.addEventListener('click',()=>{state.mode=opt.id;render()});
+      modeSeg.append(btn);
+    }
+    createSec.append(modeSeg);
+
+    if(state.mode==='chat'){
+      const polLabel=document.createElement('div');
+      polLabel.className='share-section-title';
+      polLabel.textContent='访客工具安全边界';
+      createSec.append(polLabel);
+
+      const polGrid=document.createElement('div');
+      polGrid.className='share-policy-grid';
+      for(const opt of [
+        {id:'readonly',title:'仅纯问答',desc:'禁止改文件与跑命令，仅分析上下文回复',disabled:restrictChatPolicy},
+        {id:'owner_approval',title:'需机主审批',desc:'改文件/跑命令发你电脑与飞书审批，访客不可自批',disabled:restrictChatPolicy},
+        {id:'trusted',title:'完全信任',desc:'沿用当前会话执行权限（仍严格锁死在单会话内）',disabled:false},
+      ]){
+        const btn=document.createElement('button');
+        btn.type='button';
+        btn.className='share-policy-btn';
+        btn.disabled=opt.disabled;
+        btn.setAttribute('aria-pressed',String(state.tool_policy===opt.id));
+        const strong=document.createElement('strong');
+        strong.textContent=opt.title;
+        const span=document.createElement('span');
+        span.textContent=opt.desc;
+        btn.append(strong,span);
+        btn.addEventListener('click',()=>{if(!opt.disabled){state.tool_policy=opt.id;render()}});
+        polGrid.append(btn);
+      }
+      createSec.append(polGrid);
+      if(restrictChatPolicy){
+        const note=document.createElement('div');
+        note.className='share-banner info';
+        note.textContent=(isTrae?'TRAE 会话':'多 Agent 协同会话')+'暂仅支持「仅查看」或「完全信任」模式；如不想放开工具权限，请切换为「仅查看」。';
+        createSec.append(note);
+      }
+    }
+
+    const expRow=document.createElement('div');
+    expRow.className='share-chips';
+    for(const opt of SHARE_EXPIRY_OPTIONS){
+      const chip=document.createElement('button');
+      chip.type='button';
+      chip.className='share-chip';
+      chip.textContent=opt.label;
+      chip.setAttribute('aria-pressed',String(state.expires_in===opt.id));
+      chip.addEventListener('click',()=>{state.expires_in=opt.id;render()});
+      expRow.append(chip);
+    }
+    createSec.append(expRow);
+
+    const extraRow=document.createElement('div');
+    extraRow.className='share-row-2';
+
+    const passField=document.createElement('div');
+    passField.className='share-field';
+    const passLabel=document.createElement('label');
+    passLabel.textContent='访问口令（可选，不写入链接）';
+    const passInput=document.createElement('input');
+    passInput.type='text';
+    passInput.maxLength=64;
+    passInput.placeholder='留空则凭链接直接进入';
+    passInput.value=state.passcode;
+    passInput.addEventListener('input',e=>{state.passcode=e.target.value});
+    passField.append(passLabel,passInput);
+
+    const labelField=document.createElement('div');
+    labelField.className='share-field';
+    const lblLabel=document.createElement('label');
+    lblLabel.textContent='分享备注（可选）';
+    const lblInput=document.createElement('input');
+    lblInput.type='text';
+    lblInput.maxLength=60;
+    lblInput.placeholder='例如：发给前端同学联调';
+    lblInput.value=state.label;
+    lblInput.addEventListener('input',e=>{state.label=e.target.value});
+    labelField.append(lblLabel,lblInput);
+
+    extraRow.append(passField,labelField);
+    createSec.append(extraRow);
+
+    const submitRow=document.createElement('div');
+    submitRow.style.display='flex';
+    submitRow.style.justifyContent='flex-end';
+    const createBtn=document.createElement('button');
+    createBtn.type='button';
+    createBtn.className='send';
+    createBtn.disabled=state.creating||!state.relayEnabled;
+    createBtn.textContent=state.creating?'正在生成…':'生成分享链接';
+    createBtn.addEventListener('click',createShare);
+    submitRow.append(createBtn);
+    createSec.append(submitRow);
+    body.append(createSec);
+
+    if(state.justCreated?.url){
+      const box=document.createElement('div');
+      box.className='share-created-box';
+      const headLine=document.createElement('div');
+      headLine.className='share-created-head';
+      headLine.textContent='已生成端到端加密分享链接';
+      const urlRow=document.createElement('div');
+      urlRow.className='share-url-row';
+      const urlInput=document.createElement('input');
+      urlInput.type='text';
+      urlInput.readOnly=true;
+      urlInput.className='share-url-input';
+      urlInput.value=state.justCreated.url;
+      urlInput.addEventListener('focus',()=>urlInput.select());
+      const copyBtn=document.createElement('button');
+      copyBtn.type='button';
+      copyBtn.className='send';
+      copyBtn.textContent='复制链接';
+      copyBtn.addEventListener('click',async()=>{
+        const ok=await copyText(state.justCreated.url);
+        copyBtn.textContent=ok?'已复制':'复制失败';
+        setTimeout(()=>{copyBtn.textContent='复制链接'},1500);
+      });
+      urlRow.append(urlInput,copyBtn);
+      if(state.justPasscode){
+        const copyBoth=document.createElement('button');
+        copyBoth.type='button';
+        copyBoth.className='subtle-button';
+        copyBoth.textContent='复制链接+口令';
+        copyBoth.addEventListener('click',async()=>{
+          const ok=await copyText('会话分享链接：'+state.justCreated.url+'\n访问口令：'+state.justPasscode);
+          copyBoth.textContent=ok?'已复制':'复制失败';
+          setTimeout(()=>{copyBoth.textContent='复制链接+口令'},1500);
+        });
+        urlRow.append(copyBoth);
+      }
+      const note=document.createElement('div');
+      note.className='share-created-note';
+      note.textContent='密钥仅保存在链接 # 后，云端中继不接触任何对话明文；对方访问需你的电脑在线。';
+      box.append(headLine,urlRow,note);
+      body.append(box);
+    }
+
+    // --- Active shares list for this session ---
+    const listSec=document.createElement('div');
+    listSec.className='share-section';
+    const listTitle=document.createElement('h3');
+    listTitle.className='share-section-title';
+    listTitle.textContent='本会话生效中的分享链接（'+state.shares.length+'）';
+    listSec.append(listTitle);
+
+    if(state.loading){
+      const emp=document.createElement('div');
+      emp.className='share-empty';
+      emp.textContent='正在读取分享记录…';
+      listSec.append(emp);
+    }else if(!state.shares.length){
+      const emp=document.createElement('div');
+      emp.className='share-empty';
+      emp.textContent='暂无生效中的分享链接。';
+      listSec.append(emp);
+    }else{
+      const listEl=document.createElement('div');
+      listEl.className='share-list';
+      for(const item of state.shares){
+        const row=document.createElement('div');
+        row.className='share-item';
+        const main=document.createElement('div');
+        main.className='share-item-main';
+        const top=document.createElement('div');
+        top.className='share-item-top';
+        const lbl=document.createElement('span');
+        lbl.className='share-item-label';
+        lbl.textContent=item.label||'未命名分享';
+        top.append(lbl);
+        const modeTag=document.createElement('span');
+        modeTag.className='share-tag'+(item.mode==='chat'?' chat':'');
+        modeTag.textContent=item.mode==='chat'?('可对话 · '+sharePolicyText(item.tool_policy)):'仅查看';
+        top.append(modeTag);
+        if(item.has_passcode){
+          const lockTag=document.createElement('span');
+          lockTag.className='share-tag lock';
+          lockTag.textContent='需口令';
+          top.append(lockTag);
+        }
+        if(item.online_guests>0){
+          const liveTag=document.createElement('span');
+          liveTag.className='share-tag online';
+          liveTag.textContent=item.online_guests+' 人在线';
+          top.append(liveTag);
+        }
+        const meta=document.createElement('div');
+        meta.className='share-item-meta';
+        meta.textContent=formatShareExpiry(item.expires_at)+' · 已访问 '+(item.access_count||0)+' 次';
+        main.append(top,meta);
+
+        const acts=document.createElement('div');
+        acts.className='share-item-actions';
+        if(item.url){
+          const cp=document.createElement('button');
+          cp.type='button';
+          cp.className='subtle-button';
+          cp.textContent='复制链接';
+          cp.addEventListener('click',async()=>{
+            const ok=await copyText(item.url);
+            cp.textContent=ok?'已复制':'失败';
+            setTimeout(()=>{cp.textContent='复制链接'},1200);
+          });
+          acts.append(cp);
+        }
+        const rev=document.createElement('button');
+        rev.type='button';
+        rev.className='subtle-button share-revoke-btn';
+        rev.textContent='撤销';
+        rev.addEventListener('click',()=>revokeOne(item.share_id,rev));
+        acts.append(rev);
+
+        row.append(main,acts);
+        listEl.append(row);
+      }
+      listSec.append(listEl);
+    }
+    body.append(listSec);
+
+    modal.append(head,body);
+    backdrop.append(modal);
+  }
+
+  async function loadShares(){
+    state.loading=true;
+    render();
+    try{
+      const data=await fetchBoardJson('/api/shares?session_id='+encodeURIComponent(sessionId));
+      state.shares=Array.isArray(data.shares)?data.shares:[];
+      state.relayEnabled=data.relay_enabled!==false;
+      state.relayOnline=data.relay_online!==false;
+      state.error='';
+    }catch(e){
+      state.error='读取分享列表失败：'+(e?.message||'请稍后重试');
+    }finally{
+      state.loading=false;
+      render();
+    }
+  }
+
+  async function createShare(){
+    if(state.creating)return;
+    state.creating=true;
+    state.error='';
+    render();
+    try{
+      const chosenPasscode=String(state.passcode||'').trim();
+      const resp=await fetch('/api/sessions/'+encodeURIComponent(sessionId)+'/shares',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          mode:state.mode,
+          tool_policy:state.mode==='view'?'readonly':state.tool_policy,
+          expires_in:state.expires_in,
+          passcode:chosenPasscode,
+          label:String(state.label||'').trim(),
+        }),
+      });
+      const data=await readJson(resp);
+      if(!resp.ok)throw Error(data.error||'生成分享链接失败');
+      state.justCreated=data.share||null;
+      state.justPasscode=chosenPasscode;
+      state.passcode='';
+      state.label='';
+      if(state.justCreated?.url){
+        copyText(state.justCreated.url).catch(()=>{});
+      }
+      await loadShares();
+    }catch(e){
+      state.error=e?.message||'生成分享链接失败';
+    }finally{
+      state.creating=false;
+      render();
+    }
+  }
+
+  async function revokeOne(shareId,btn){
+    if(btn)btn.disabled=true;
+    try{
+      const resp=await fetch('/api/shares/'+encodeURIComponent(shareId)+'/revoke',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({}),
+      });
+      const data=await readJson(resp);
+      if(!resp.ok)throw Error(data.error||'撤销失败');
+      if(state.justCreated?.share_id===shareId){
+        state.justCreated=null;
+        state.justPasscode='';
+      }
+      await loadShares();
+    }catch(e){
+      state.error=e?.message||'撤销失败';
+      if(btn)btn.disabled=false;
+      render();
+    }
+  }
+
+  await loadShares();
 }
 // One row of the task list: status, icon and times.
 
@@ -13887,6 +14768,7 @@ function showTask(){
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
+    if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
     return
   }
@@ -13895,9 +14777,11 @@ function showTask(){
   $('composer-area').hidden=false;
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
   const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
   $('detail-title').textContent=fullTitle;
-  $('detail-title').title=task?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
-  syncTitleEditorUI(task);
+  $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
+  syncTitleEditorUI(guest?null:task);
+  if($('mobile-back'))$('mobile-back').hidden=guest;
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];
@@ -13928,29 +14812,35 @@ function showTask(){
     statusEl.className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
     statusEl.title=''
   }
-  $('detail-usage').textContent=usageText(task);
+  if(typeof renderDetailUsage==='function')renderDetailUsage(task);
+  else $('detail-usage').textContent=usageText(task);
+  if(typeof syncLiveTurnTimer==='function')syncLiveTurnTimer();
   const pinSupported=typeof Tatai==='undefined'||!Tatai.capabilities||Tatai.capabilities.get().pin!==false;
   const pinBtn=$('pin-task');
   if(pinBtn){
     const pinned=!!task?.pinned;
-    pinBtn.hidden=!task||!pinSupported;
+    pinBtn.hidden=guest||!task||!pinSupported;
     pinBtn.setAttribute('aria-pressed',String(pinned));
     pinBtn.classList?.toggle('is-pinned',pinned);
     pinBtn.textContent=pinned?uiText('detail.unpin','已置顶'):uiText('detail.pin','置顶');
     pinBtn.title=pinned?uiText('detail.unpinTitle','取消置顶此会话'):uiText('detail.pinTitle','置顶此会话')
+  }
+  const shareBtn=$('share-session-btn');
+  if(shareBtn){
+    shareBtn.hidden=guest||!task;
   }
   const searchBtn=$('chat-search-toggle');
   if(searchBtn)searchBtn.hidden=!task;
   const teamBtn=$('team-mode-btn');
   if(teamBtn){
     const isTeam=!!task?.team?.enabled;
-    teamBtn.hidden=!task||task.provider==='trae';
+    teamBtn.hidden=guest||!task||task.provider==='trae';
     teamBtn.setAttribute('aria-pressed',String(isTeam));
     teamBtn.textContent=isTeam?('协同编队 ('+(task.team.roles?.length||0)+')'):'开启多 Agent';
     teamBtn.title=isTeam?'点击调整当前会话的角色编队、模型或动态拉入新角色':'将当前单模型会话无感升级为跨宿主多 Agent 协同会话'
   }
   if($('final-only-btn'))$('final-only-btn').hidden=false;
-  if($('detail-more-wrap'))$('detail-more-wrap').hidden=false;
+  if($('detail-more-wrap'))$('detail-more-wrap').hidden=guest;
   if($('detail-archive-btn')){
     $('detail-archive-btn').textContent=task?.board_archived?uiText('sidebar.unarchive','取消归档'):'归档此会话';
     $('detail-archive-btn').disabled=!task
@@ -14123,7 +15013,77 @@ async function cancelQueued(){
   }catch(e){followup={...followup,notice:e.message}}finally{busy=false;await refreshFollowup();showTask()}
 }
 
+function renderShareGuestComposer(task){
+  const info=typeof shareGuestInfo==='function'?shareGuestInfo():null;
+  const viewOnly=!info||info.mode!=='chat';
+  const card=$('composer-card'),ro=$('share-readonly-footer'),note=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
+  if($('open-app'))$('open-app').hidden=true;
+  if($('copy-screen'))$('copy-screen').hidden=true;
+  if($('settings-panel'))$('settings-panel').hidden=true;
+  if($('settings-toggle'))$('settings-toggle').hidden=true;
+  if($('permission-control'))$('permission-control').hidden=true;
+  if($('permission-panel'))$('permission-panel').hidden=true;
+  if($('permission-readonly-note'))$('permission-readonly-note').hidden=true;
+  if($('approval'))$('approval').hidden=true;
+  if($('confirmation-review'))$('confirmation-review').hidden=true;
+  $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
+  if(ro)ro.hidden=!viewOnly;
+  if(card)card.hidden=viewOnly;
+  if(note)note.hidden=viewOnly;
+  if(viewOnly){
+    syncQuestionReopenButton(null);
+    return;
+  }
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
+  const waiting=['waiting_relay','waiting_session'].includes(activeFollowup?.status);
+  const running=task?.status==='running'||['starting','running','needs_approval'].includes(activeFollowup?.status);
+  const polText=info.tool_policy==='trusted'?'协作模式':info.tool_policy==='owner_approval'?'敏感操作需机主审批':'只读问答';
+  $('relay-state').textContent='访客对话 · '+polText;
+  $('relay-state').className='relay-state connected';
+  $('relay-state').title='通过端到端加密共享链接在当前会话中协作对话';
+  $('channel-dot')?.classList?.toggle?.('disconnected',false);
+  const state=$('followup-state');
+  const isErr=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
+  state.className='followup-state';
+  state.classList.toggle('error',isErr);
+  if(Number(task?.pending_approvals)>0){
+    state.textContent='模型请求执行敏感操作，正在等待机主审批后继续…';
+  }else if(isErr){
+    state.textContent='上次发送失败：'+(activeFollowup.error||'请稍后重试');
+  }else if(waiting){
+    state.textContent='追问已排队，当前轮结束后自动执行…';
+  }else if(running){
+    state.textContent='模型正在回复中，请稍候…';
+  }else if(questionGroups.length){
+    state.textContent='模型正在等待回答，请在上方问题卡片中选择或填写。';
+  }else{
+    state.textContent='';
+  }
+  const nick=info.guest_name||'访客';
+  $('prompt').disabled=!task;
+  $('photo-picker').disabled=!task;
+  $('prompt').placeholder=running?'模型正在回复中，可先写好下一条消息…':'以「'+nick+'」身份向模型提问…';
+  const action=$('send');
+  action.dataset.mode='send';
+  action.classList.remove('stop-mode');
+  action.disabled=busy||!task||waiting||['starting','running','needs_approval'].includes(activeFollowup?.status);
+  action.textContent=busy?'发送中…':'发送';
+  action.title='';
+  const preview=$('quote-preview');
+  preview.hidden=!quote;
+  $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
+  syncQuestionReopenButton(task);
+}
+
 function renderComposer(task){
+  if(typeof isShareGuest==='function'&&isShareGuest()){
+    renderShareGuestComposer(task);
+    return;
+  }
+  if($('share-readonly-footer'))$('share-readonly-footer').hidden=true;
+  if($('composer-card'))$('composer-card').hidden=false;
+  const composeNoteEl=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
+  if(composeNoteEl)composeNoteEl.hidden=false;
   if(draft&&!selected){renderDraftComposer();return}
   const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
   if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
@@ -14459,7 +15419,19 @@ function quoteButton(item){
   button.title=uiText('conversation.quoteButtonTitle','点击后才将此消息加入追问');
   button.setAttribute('aria-label',uiText('conversation.quoteButtonAria','点击引用此消息追问'));
   button.addEventListener('click',()=>setQuote(item));
+  if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode==='view'){
+    button.hidden=true;
+  }
   return button
+}
+
+const GUEST_MSG_PREFIX_RE=/^\[访客\s*·\s*([^\]]{1,40})\]\s*/;
+
+function parseGuestMessageText(rawText){
+  const text=String(rawText||'');
+  const m=GUEST_MSG_PREFIX_RE.exec(text);
+  if(!m)return null;
+  return {guestName:m[1].trim()||'访客',body:text.slice(m[0].length)};
 }
 
 function processSnippet(text){
@@ -14536,7 +15508,51 @@ function subagentLiveCardNode(subs){
   return section
 }
 
-function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,activeSubagents=[]){
+function turnMetricsBadgeNode(metrics){
+  if(!metrics||typeof metrics!=='object'||typeof document==='undefined'||typeof document.createElement!=='function')return null;
+  const text=typeof turnMetricsBadgeText==='function'?turnMetricsBadgeText(metrics):'';
+  if(!text)return null;
+  const badge=document.createElement('span');
+  badge.className='msg-turn-metrics';
+  badge.textContent=text;
+  const tip=typeof turnUsageTooltip==='function'?turnUsageTooltip(metrics):'';
+  if(tip)badge.title=tip;
+  return badge
+}
+
+function liveThinkingCardNode(metricsText,metricsTitle){
+  const section=document.createElement('section');
+  section.className='message assistant live-thinking-card';
+  section.dataset.live='1';
+  const row=document.createElement('div');
+  row.className='live-thinking-bar';
+  const dot=document.createElement('span');
+  dot.className='spin-dot live-thinking-dot';
+  dot.setAttribute('aria-hidden','true');
+  const label=document.createElement('span');
+  label.className='live-thinking-label';
+  label.textContent='正在处理当前消息';
+  const metric=document.createElement('span');
+  metric.className='live-thinking-metrics';
+  metric.id='live-thinking-metrics';
+  metric.textContent=metricsText||'';
+  metric.hidden=!metricsText;
+  if(metricsTitle)metric.title=metricsTitle;
+  row.append(dot,label,metric);
+  section.append(row);
+  return section
+}
+
+function updateLiveThinkingCard(node,metricsText,metricsTitle){
+  if(!node)return;
+  const metric=node.querySelector?.('.live-thinking-metrics');
+  if(!metric)return;
+  metric.textContent=metricsText||'';
+  metric.hidden=!metricsText;
+  metric.title=metricsTitle||''
+}
+
+function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,activeSubagents=[],liveMetricsText='',liveMetricsTitle=''){
   const count=items.length;
   const lastItem=items[count-1];
   const rawSnippet=lastItem?.text||(Array.isArray(lastItem?.tool_steps)&&lastItem.tool_steps.length?formatToolStepsCopy(lastItem.tool_steps):'');
@@ -14557,6 +15573,27 @@ function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,act
   if(srcEl){
     srcEl.textContent=replySource==='cli'?'CLI':'App';
     srcEl.className='process-pill-src'+(replySource==='cli'?' cli':'')
+  }
+  let metricsEl=node.querySelector?.('.process-pill-metrics');
+  if(!metricsEl&&isLive&&liveMetricsText){
+    const summaryEl=node.querySelector?.('.process-summary');
+    if(summaryEl&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+      metricsEl=document.createElement('span');
+      metricsEl.className='process-pill-metrics';
+      if(srcEl&&srcEl.parentNode===summaryEl&&typeof summaryEl.insertBefore==='function')summaryEl.insertBefore(metricsEl,srcEl);
+      else summaryEl.append(metricsEl)
+    }
+  }
+  if(metricsEl){
+    if(isLive&&liveMetricsText){
+      metricsEl.textContent=liveMetricsText;
+      metricsEl.title=liveMetricsTitle||'';
+      metricsEl.hidden=false
+    }else{
+      metricsEl.textContent='';
+      metricsEl.title='';
+      metricsEl.hidden=true
+    }
   }
   const threshold=typeof STALE_RUNNING_SECONDS==='number'?STALE_RUNNING_SECONDS:180;
   const sec=Number(staleSec||0)||0;
@@ -14745,11 +15782,22 @@ function messageNode(item,msgKey=''){
   section.className='message '+item.role+(process?' process':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
   const head=document.createElement('div');
   head.className='message-head';
+  const guestParsed=item.role==='user'?parseGuestMessageText(item.text):null;
   const label=document.createElement('strong');
   const hasTeamHead=item.role==='assistant'&&item.team_meta&&typeof decorateTeamAssistantHead==='function'&&decorateTeamAssistantHead(head,label,item,process);
-  if(item.role==='user')label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
+  if(item.role==='user'){
+    if(guestParsed)label.textContent=guestParsed.guestName;
+    else label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
+  }
   else if(!hasTeamHead)assistantLabel(label,selectedProvider(),process);
   if(hasTeamHead)head.prepend(label);else head.append(label);
+  if(guestParsed){
+    const gbadge=document.createElement('span');
+    gbadge.className='guest-msg-badge';
+    gbadge.textContent='访客';
+    gbadge.title='通过共享链接发送的访客消息';
+    head.append(gbadge);
+  }
   const replySource=item.role==='assistant'?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null;
   if(item.role==='assistant'&&!hasTeamHead){
     const badge=document.createElement('span');
@@ -14772,6 +15820,10 @@ function messageNode(item,msgKey=''){
       when.textContent=dateTime.format(d);
       head.append(when)
     }
+  }
+  if(item.role==='assistant'&&!process&&item.turn_metrics){
+    const mBadge=turnMetricsBadgeNode(item.turn_metrics);
+    if(mBadge)head.append(mBadge)
   }
   if(!process)head.append(quoteButton(item),copyButton(item));
   const body=document.createElement('div');
@@ -14832,7 +15884,8 @@ function messageNode(item,msgKey=''){
       body.append(fold)
     }
     const content=document.createElement('div');
-    renderMarkdown(content,item.text,item.inline_images||[],{foldPrefix,sessionId:sid});
+    const displayBody=guestParsed?(guestParsed.body||item.text):item.text;
+    renderMarkdown(content,displayBody,item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
     if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
       const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);
@@ -16031,24 +17084,29 @@ function renderConversation(){
   const extraLastMs=typeof latestServerMessageMs==='function'?latestServerMessageMs(currentTask):0;
   const liveStaleSec=sessionRunning&&typeof runningStaleSeconds==='function'?runningStaleSeconds(currentTask,Date.now(),extraLastMs):0;
   const liveSubagents=sessionRunning&&typeof activeSubagentsOf==='function'?activeSubagentsOf(currentTask):[];
+  const liveMetricsInfo=sessionRunning&&typeof liveTurnMetricsInfo==='function'?liveTurnMetricsInfo(currentTask,Date.now()):null;
+  const liveMetricsText=liveMetricsInfo?.text||'';
+  const liveMetricsTitle=liveMetricsInfo?.title||'';
   let attachedLiveSubagents=false;
+  let hasLiveProcess=false;
   for(const group of groups){
     keep.add(group.key);
     const isLive=!!(group.process&&sessionRunning&&group===lastServerGroup);
+    if(isLive)hasLiveProcess=true;
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
     if(isLive&&groupSubs.length)attachedLiveSubagents=true;
     const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>key==='file'?undefined:value));
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
-      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs);
+      if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       nodes.push(cached.node);
       continue
     }
     if(cached&&group.process&&cached.signatures.length<=signatures.length&&cached.signatures.every((sig,index)=>sig===signatures[index])){
       const entries=cached.node.querySelector('.process-list');
       for(const [offset,item] of group.items.slice(cached.signatures.length).entries())entries.append(processEntry(item,group.key+'-'+(cached.signatures.length+offset)));
-      updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs);
+      updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       cached.signatures=signatures;
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
@@ -16056,7 +17114,7 @@ function renderConversation(){
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
-        updateProcessSummary(node,group.items,group.replySource,isLive,staleSec,groupSubs)
+        updateProcessSummary(node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'')
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};
@@ -16077,6 +17135,21 @@ function renderConversation(){
       node.dataset.scrollKey=subKey;
       cached={node,signatures:subSig};
       messageNodes.set(subKey,cached);
+      nodes.push(node)
+    }
+  }
+  if(sessionRunning&&!hasLiveProcess&&!liveSubagents.length&&liveMetricsText&&typeof liveThinkingCardNode==='function'){
+    const thinkKey='live-thinking';
+    keep.add(thinkKey);
+    let cached=messageNodes.get(thinkKey);
+    if(cached?.node){
+      if(typeof updateLiveThinkingCard==='function')updateLiveThinkingCard(cached.node,liveMetricsText,liveMetricsTitle);
+      nodes.push(cached.node)
+    }else{
+      const node=liveThinkingCardNode(liveMetricsText,liveMetricsTitle);
+      node.dataset.scrollKey=thinkKey;
+      cached={node,signatures:thinkKey};
+      messageNodes.set(thinkKey,cached);
       nodes.push(node)
     }
   }
@@ -16182,15 +17255,21 @@ async function loadMessages(){
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
     let outboxChanged=false;
+    let metricsChanged=false;
     if('followup' in data){followup=data.followup||null}
+    if('current_turn_metrics' in data&&typeof currentTurnMetrics!=='undefined'){
+      const nextMetrics=data.current_turn_metrics||null;
+      if(JSON.stringify(currentTurnMetrics)!==JSON.stringify(nextMetrics))metricsChanged=true;
+      currentTurnMetrics=nextMetrics
+    }
     if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox)}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
     if(data.revision===shownRevision&&merged.length===serverMessages.length){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
-      if(outboxChanged||pruned)renderConversation();
-      if('followup' in data&&typeof showTask==='function')showTask();
+      if(outboxChanged||pruned||metricsChanged)renderConversation();
+      if(('followup' in data||metricsChanged)&&typeof showTask==='function')showTask();
       showSync();
       maybeMarkSelectedRead(true);
       return
@@ -16200,7 +17279,7 @@ async function loadMessages(){
     messageCache.save(id,serverMessages,data.revision,shownStamp);
     pruneOptimisticForSelected(id);
     renderConversation();
-    if('followup' in data&&typeof showTask==='function')showTask();
+    if(typeof showTask==='function')showTask();
     showSync();
     maybeMarkSelectedRead(true)
   }catch(e){
@@ -16407,6 +17486,68 @@ function startRunningStaleTicker(){
   runningStaleTickTimer=setInterval(tickStalledRunningUI,30000);
   runningStaleTickTimer?.unref?.();
   return runningStaleTickTimer
+}
+
+let liveTurnTickTimer=null;
+
+function tickLiveTurnMetrics(){
+  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return false;
+  if(typeof selected==='undefined'||!selected||(typeof draft!=='undefined'&&draft)){
+    stopLiveTurnTimer();
+    return false
+  }
+  const current=Array.isArray(tasks)?tasks.find(t=>t&&t.session_id===selected):null;
+  const running=!!(current&&(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
+  if(!running){
+    stopLiveTurnTimer();
+    return false
+  }
+  const nowMs=Date.now();
+  if(typeof renderDetailUsage==='function')renderDetailUsage(current,nowMs);
+  if(typeof liveTurnMetricsInfo==='function'){
+    const info=liveTurnMetricsInfo(current,nowMs);
+    const txt=info?.text||'';
+    const tip=info?.title||'';
+    if(typeof messages!=='undefined'&&messages&&typeof messages.querySelector==='function'){
+      const procMetric=messages.querySelector('.message.process[data-live="1"] .process-pill-metrics');
+      if(procMetric&&txt){
+        procMetric.textContent=txt;
+        procMetric.title=tip;
+        procMetric.hidden=false
+      }
+      const thinkMetric=messages.querySelector('.live-thinking-metrics');
+      if(thinkMetric&&txt){
+        thinkMetric.textContent=txt;
+        thinkMetric.title=tip;
+        thinkMetric.hidden=false
+      }
+    }
+  }
+  return true
+}
+
+function stopLiveTurnTimer(){
+  if(liveTurnTickTimer){
+    clearInterval(liveTurnTickTimer);
+    liveTurnTickTimer=null
+  }
+}
+
+function syncLiveTurnTimer(){
+  if(typeof setInterval!=='function')return null;
+  const activeId=typeof selected!=='undefined'?selected:null;
+  const isDraft=typeof draft!=='undefined'&&!!draft;
+  const current=activeId&&!isDraft&&Array.isArray(tasks)?tasks.find(t=>t&&t.session_id===activeId):null;
+  const running=!!(current&&(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
+  if(!running){
+    stopLiveTurnTimer();
+    return null
+  }
+  if(!liveTurnTickTimer){
+    liveTurnTickTimer=setInterval(tickLiveTurnMetrics,1000);
+    liveTurnTickTimer?.unref?.()
+  }
+  return liveTurnTickTimer
 }
 
 startRunningStaleTicker();
@@ -16898,6 +18039,38 @@ function refresh(){
 let lastSelectedSyncSig='';
 
 async function refreshOnce(){
+  if(typeof isShareGuest==='function'&&isShareGuest()){
+    try{
+      const data=await fetchBoardJson('/api/share/session');
+      if(data.share&&typeof Tatai!=='undefined'&&Tatai.shareGuest?.updateShare){
+        Tatai.shareGuest.updateShare(data.share);
+      }
+      tasks=data.session?[data.session]:[];
+      const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
+      const current=tasks[0]||null;
+      if(!current){
+        selected=null;
+        showTask();
+        return;
+      }
+      if(selected!==current.session_id){
+        select(current.session_id,false);
+        return;
+      }
+      showTask();
+      const pendingSig=Array.isArray(current.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const curSyncSig=current.session_id+'|'+(current.content_stamp||'')+'|'+pendingSig;
+      const syncSigChanged=!!(lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(current.session_id+'|')&&lastSelectedSyncSig!==curSyncSig);
+      lastSelectedSyncSig=curSyncSig;
+      const cachedSel=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(current.session_id):null;
+      const cachedBehind=!!(cachedSel?.stamp&&current.content_stamp&&cachedSel.stamp!==current.content_stamp);
+      const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
+      if(outboxChanged)renderConversation();
+      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      showSync();
+    }catch(e){}
+    return
+  }
   try{
     const data=await fetchBoardJson('/api/sessions');
     tasks=data.sessions;
@@ -17080,7 +18253,9 @@ $('form').addEventListener('submit',event=>{
   if($('send').dataset.mode==='cancel'){cancelQueued();return}
   const id=selected,prompt=$('prompt').value.trim();
   if(!id||(!prompt&&!pendingPhotos.length)||busy)return;
-  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:chosenModel,effort:chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return;
+  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   pendingPhotos=[];
@@ -17367,8 +18542,9 @@ $('detail-archive-btn')?.addEventListener('click',async event=>{
 });
 
 $('rename-task-inline')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('share-session-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionShareModal==='function')openSessionShareModal(selected)});
 $('team-mode-btn')?.addEventListener('click',()=>{if(selected&&typeof openSessionTeamModal==='function')openSessionTeamModal(selected)});
-$('detail-title')?.addEventListener('dblclick',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
+$('detail-title')?.addEventListener('dblclick',()=>{if(!(typeof isShareGuest==='function'&&isShareGuest())&&typeof startTitleEdit==='function')startTitleEdit()});
 $('detail-rename-btn')?.addEventListener('click',()=>{if(typeof startTitleEdit==='function')startTitleEdit()});
 $('detail-title-save')?.addEventListener('click',()=>{if(typeof submitTitleEdit==='function')submitTitleEdit()});
 $('detail-title-cancel')?.addEventListener('click',()=>{if(typeof cancelTitleEdit==='function')cancelTitleEdit(true)});
@@ -17734,6 +18910,9 @@ function renderDraft(){
   $('detail-status').className='status';
   $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='team'?'多 Agent 协同':draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
   $('detail-usage').textContent='';
+  $('detail-usage').title='';
+  $('detail-usage').classList?.remove?.('is-live');
+  if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;
   if($('team-mode-btn'))$('team-mode-btn').hidden=true;
@@ -18817,6 +19996,7 @@ function select(id,markAsRead=false){
   renderedCount=0;
   lastWasProcess=false;
   serverMessages=[];
+  if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
   quote=null;
   questionGroups=[];
@@ -18848,8 +20028,10 @@ function select(id,markAsRead=false){
     refreshMessages();
     refreshFollowup();
     refreshQuestions();
-    refreshConfirmation();
-    if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
+    if(!(typeof isShareGuest==='function'&&isShareGuest())){
+      refreshConfirmation();
+      if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
+    }
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
     messages.replaceChildren(empty('请选择左侧任务'));showTask()
@@ -19483,12 +20665,12 @@ $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
 $('mobile-back').addEventListener('click',navigateBackToList);
 addEventListener('popstate',handlePopState);
-initNavigation();
+if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
 refresh();
 schedulePoll();
 connectEvents();
 loadModels();
-if(typeof loadTeamCatalog==='function')loadTeamCatalog();
+if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog();
 loadUsageLimits();
 loadClaudeUsage();
 loadAntigravityUsage();
