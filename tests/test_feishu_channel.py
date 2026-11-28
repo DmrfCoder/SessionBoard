@@ -630,14 +630,117 @@ class CardTests(unittest.TestCase):
         good = cards.action_value('approval', 'tk_01', 'deny')
         self.assertEqual(cards.parse_action(good), ('approval', 'tk_01', 'deny'))
         self.assertEqual(cards.parse_action(cards.action_value('question', 'r1', '2')), ('question', 'r1', '2'))
+        self.assertEqual(cards.parse_action(cards.action_value('question', 'r1', 'q0_o1')), ('question', 'r1', 'q0_o1'))
+        self.assertEqual(cards.parse_action(cards.action_value('question', 'r1', 'submit')), ('question', 'r1', 'submit'))
+        self.assertEqual(cards.parse_action(cards.action_value('confirmation', 'c1', 'confirm')), ('confirmation', 'c1', 'confirm'))
+        self.assertEqual(cards.parse_action(cards.action_value('confirmation', 'c1', 'cancel')), ('confirmation', 'c1', 'cancel'))
+        self.assertEqual(cards.parse_action(cards.action_value('confirmation', 'c1', 'resume_checkpoint')), ('confirmation', 'c1', 'resume_checkpoint'))
         for value in (None, 'tk_01', {}, {'sb': 'reply', 'sid': 'x'}, dict(good, tt=2), dict(good, k='z'),
                       dict(good, c='deny_with_message'), dict(good, c='nope'), dict(good, id='a b'),
-                      dict(good, extra='x'), dict(good, id=7)):
+                      dict(good, extra='x'), dict(good, id=7),
+                      {'tt': 1, 'k': 'c', 'id': 'c1', 'c': 'invalid'}):
             with self.subTest(value=value):
                 self.assertIsNone(cards.parse_action(value))
         for args in (('approval', 'has space', 'deny'), ('approval', 'x' * 65, 'deny'), ('other', 'a', 'b')):
             with self.assertRaises(ValueError):
                 cards.action_value(*args)
+
+    def test_decluttered_header_format_single_and_multi_device_with_model(self):
+        # Single device: project - session (deduped project prefix) - formatted model, NO subtitle, NO repeated host/project line!
+        single = cards.completion_card({
+            'title': 'SessionBoard 上下文继承与推进',
+            'project': 'SessionBoard',
+            'host': 'Antigravity',
+            'model': 'gemini-4-neon-xhigh',
+            'duration': '6 分 35 秒',
+            'tokens': '12K tok',
+            'summary': '全部搞定',
+            'url': 'https://jofun.net/tower/x/?task=s1',
+        })
+        self.assert_wellformed(single)
+        self.assertNotIn('subtitle', single['header'])
+        self.assertEqual(single['header']['title']['content'], 'SessionBoard - 上下文继承与推进 - Gemini 4 Neon')
+        first_body = single['body']['elements'][0]['text']['content']
+        self.assertEqual(first_body, '已完成 · 6 分 35 秒 · 12K tok')
+        self.assertNotIn('Antigravity', first_body)
+
+        # Multi device: device - project - session - model
+        multi = cards.completion_card({
+            'device': '工作mac',
+            'title': 'SessionBoard 上下文继承与推进',
+            'project': 'SessionBoard',
+            'host': 'Antigravity',
+            'model': 'claude-opus-4-6',
+            'duration': '1 分 12 秒',
+            'summary': '完成',
+        })
+        self.assert_wellformed(multi)
+        self.assertNotIn('subtitle', multi['header'])
+        self.assertEqual(multi['header']['title']['content'], '工作mac - SessionBoard - 上下文继承与推进 - Claude Opus 4.6')
+
+        # Model formatter handles synthetic placeholders gracefully
+        self.assertEqual(cards.format_model_name('<synthetic>'), '')
+        self.assertEqual(cards.format_model_name('gpt-5.4'), 'GPT-5.4')
+        self.assertEqual(cards.format_model_name('gpt-5.3-codex'), 'GPT-5.3 Codex')
+
+    def test_multi_question_interactive_decision_card_and_confirmation_card(self):
+        card = cards.question_card({
+            'request_id': 'q_multi1',
+            'device': 'mac_mini',
+            'project': 'SessionBoard',
+            'title': '架构评审',
+            'model': 'gemini-4-neon-high',
+            'questions': [
+                {
+                    'id': 'q0',
+                    'question': '部署方案 <at id=all></at>',
+                    'multi': False,
+                    'options': [
+                        {'id': '0', 'label': '方案 A', 'description': '零停机'},
+                        {'id': '1', 'label': '方案 B', 'description': '灰度发布'},
+                    ],
+                },
+                {
+                    'id': 'q1',
+                    'question': '需要同步哪些端',
+                    'multi': True,
+                    'options': [
+                        {'id': '0', 'label': '云端 Web'},
+                        {'id': '1', 'label': '本地 App'},
+                    ],
+                },
+            ],
+            'selected': {'0': ['0'], '1': ['0', '1']},
+            'url': 'https://jofun.net/tower/mini/?task=s2',
+        })
+        self.assert_wellformed(card)
+        self.assertNotIn('subtitle', card['header'])
+        self.assertEqual(card['header']['title']['content'], 'mac_mini - SessionBoard - 架构评审 - Gemini 4 Neon')
+        self.assert_user_text_is_plain(card, '<at id=all>')
+        vals = callback_values(card)
+        choices = [v['c'] for v in vals]
+        self.assertEqual(choices, ['q0_o0', 'q0_o1', 'q1_o0', 'q1_o1', 'submit'])
+        texts = button_texts(card)
+        self.assertIn('✓ 方案 A', texts)
+        self.assertIn('✓ 云端 Web', texts)
+        self.assertIn('✓ 本地 App', texts)
+        self.assertIn('确认提交', texts)
+
+        cfm = cards.confirmation_card({
+            'request_id': 'cfm_1',
+            'mode': 'restatement',
+            'device': '工作mac',
+            'project': 'SessionBoard',
+            'title': '清理缓存',
+            'model': 'gpt-5.4',
+            'summary': '我将清理本地构建缓存并重新打包。',
+            'url': 'https://jofun.net/tower/work/?task=s3',
+            'state': 'pending',
+        })
+        self.assert_wellformed(cfm)
+        self.assertEqual(cfm['header']['title']['content'], '工作mac - SessionBoard - 清理缓存 - GPT-5.4')
+        self.assertEqual([v['c'] for v in callback_values(cfm)], ['confirm', 'cancel'])
+        self.assertEqual(button_texts(cfm), ['确认执行', '取消本次需求', '打开会话'])
 
 
 # -- channel -----------------------------------------------------------------------------------

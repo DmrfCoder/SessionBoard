@@ -3,12 +3,29 @@
 (function initConsoleBindings(){
   if(typeof Tatai==='undefined')return;
   const isRelay=Boolean(Tatai.shell||Tatai.relay?.mode==='relay'||Tatai.net?.isRelay);
+  const isRemoteView=()=>Boolean(isRelay||Tatai.computers?.isActiveRemote?.());
 
   function updateHealthIndicator(summary){
     const dot=typeof $==='function'?$('health-status-dot'):null;
     const labelEl=typeof $==='function'?$('health-status-label'):null;
     const badge=typeof $==='function'?$('health-issue-badge'):null;
     const btn=typeof $==='function'?$('open-health'):null;
+    const remote=Boolean(summary?.remote||isRemoteView());
+    if(remote){
+      if(dot){
+        dot.classList.remove('is-warn','is-error');
+        dot.classList.add('is-ok');
+      }
+      if(labelEl)labelEl.textContent='就绪';
+      if(badge){
+        badge.hidden=true;
+        badge.textContent='0';
+        badge.classList.remove('is-warn');
+      }
+      if(btn)btn.hidden=true;
+      return;
+    }
+    if(btn)btn.hidden=false;
     if(!summary)return;
     const status=summary.overall_status||'ok';
     const issues=Number(summary.issue_count)||0;
@@ -39,11 +56,18 @@
   }
 
   const consoleNavEl=typeof $==='function'?$('console-nav'):null;
+  const openSettingsBtn=typeof $==='function'?$('open-settings'):null;
+  const openHealthBtn=typeof $==='function'?$('open-health'):null;
   let consolePollTimer=0;
 
   function syncConsoleVisibility(caps){
     const supported=caps?caps.console===true:(Tatai.capabilities?.supportsConsole?.()??true);
     if(consoleNavEl)consoleNavEl.hidden=!supported;
+    if(openHealthBtn&&isRemoteView()){
+      updateHealthIndicator({remote:true});
+    }else if(openHealthBtn){
+      openHealthBtn.hidden=false;
+    }
     if(caps&&caps.console===false&&consolePollTimer&&typeof clearInterval==='function'){
       clearInterval(consolePollTimer);
       consolePollTimer=0
@@ -68,9 +92,6 @@
       updatePairingBadge(Array.isArray(data?.requests)?data.requests.length:0);
     }catch{}
   }
-
-  const openSettingsBtn=typeof $==='function'?$('open-settings'):null;
-  const openHealthBtn=typeof $==='function'?$('open-health'):null;
 
   openSettingsBtn?.addEventListener('click',()=>{
     Tatai.settings?.open();
@@ -143,5 +164,6 @@
     });
   }else{
     syncConsoleVisibility({console:true});
+    updateHealthIndicator({remote:true});
   }
 })();

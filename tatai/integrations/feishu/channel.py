@@ -21,7 +21,17 @@ def render(notice):
     if notice.kind == 'question':
         return cards.question_card(data)
     if notice.kind == 'approval':
-        return cards.approval_card(data.get('ticket') or {}, url=data.get('url'), host=data.get('host'))
+        return cards.approval_card(
+            data.get('ticket') or {},
+            url=data.get('url'),
+            host=data.get('host'),
+            device=data.get('device'),
+            project=data.get('project'),
+            session_title=data.get('session_title'),
+            model=data.get('model'),
+        )
+    if notice.kind == 'confirmation':
+        return cards.confirmation_card(data)
     return cards.text_card(data.get('text') or '', data.get('title') or '塔台')
 
 

@@ -68,6 +68,7 @@ class RelayFeishuChannel(NotificationChannel):
         self.bound = False
         self.open_id = ''
         self.bound_at = None
+        self.bound_device_count = None
         self.pending_code = None
         self.code_expires_at = None
 
@@ -121,6 +122,7 @@ class RelayFeishuChannel(NotificationChannel):
                 'bound': self.bound,
                 'open_id': self.open_id,
                 'bound_at': self.bound_at,
+                'bound_device_count': self.bound_device_count,
                 'pending_code': self.pending_code,
                 'code_expires_at': self.code_expires_at,
             }
@@ -208,21 +210,27 @@ class RelayFeishuChannel(NotificationChannel):
                 self.bot_longconn_state = payload['longconn_state']
             if 'last_error' in payload and isinstance(payload['last_error'], str):
                 self.bot_last_error = payload['last_error']
-            prev_bound = (self.bound, self.open_id)
+            prev_bound = (self.bound, self.open_id, self.bound_device_count)
             self.bound = bool(payload.get('bound'))
             self.open_id = str(payload.get('open_id') or '') if self.bound else ''
             self.bound_at = payload.get('bound_at') if self.bound else None
+            raw_count = payload.get('bound_device_count')
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0:
+                self.bound_device_count = raw_count if self.bound else 0
+            elif not self.bound:
+                self.bound_device_count = 0
             if self.bound:
                 self.pending_code = None
                 self.code_expires_at = None
             elif 'pending_code' in payload:
                 self.pending_code = payload.get('pending_code')
                 self.code_expires_at = payload.get('code_expires_at')
-            if (self.bound, self.open_id) != prev_bound or payload.get('type') in ('ready', 'binding_updated'):
+            if (self.bound, self.open_id, self.bound_device_count) != prev_bound or payload.get('type') in ('ready', 'binding_updated'):
                 notify_payload = {
                     'bound': self.bound,
                     'open_id': self.open_id,
                     'bound_at': self.bound_at,
+                    'bound_device_count': self.bound_device_count,
                     'bot_name': self.bot_name,
                 }
         if notify_payload is not None and callable(self._on_binding_change):
@@ -254,6 +262,11 @@ class RelayFeishuChannel(NotificationChannel):
                     self.connected_at = time.time()
                     self.conn_id = f'relay-{self.connections}'
                 self._apply_ready_or_binding(ready)
+                if self.bound and self.agent_name and ready.get('agent_name') != self.agent_name:
+                    try:
+                        self._send_raw({'type': 'update_agent_name', 'agent_name': self.agent_name})
+                    except Exception:
+                        pass
                 self._set_state('connected', '')
 
                 last_ping = time.monotonic()
@@ -406,6 +419,7 @@ class RelayFeishuChannel(NotificationChannel):
             self.bound = False
             self.open_id = ''
             self.bound_at = None
+            self.bound_device_count = 0
             self.pending_code = None
             self.code_expires_at = None
         return {'ok': True}

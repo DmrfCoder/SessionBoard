@@ -94,6 +94,9 @@ class ClaudeHandlers:
             return
         with self.server.lock:
             _clear_settled_followup(self.server, session_id)
+        svc = getattr(self.server, '_feishu_service', None)
+        if svc is not None:
+            svc.notify_question_answered(session_id)
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Claude 接收'})
 
     def handle_create_claude_session(self, payload):
@@ -386,6 +389,10 @@ class ClaudeHandlers:
                     and event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'}
                     and root_sid in pending_cli_followups(self.server)
                 )
+            if wait is not None and wait.get('kind') == 'question':
+                svc = getattr(self.server, '_feishu_service', None)
+                if svc is not None:
+                    svc.trigger_scan()
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
             if (not event.get('subagent') and not is_child and not event.get('cli_runner')

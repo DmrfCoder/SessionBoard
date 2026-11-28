@@ -10,6 +10,7 @@ import vm from 'node:vm';
 
 import { createLocalComputerManager } from '../web/src/computers/local-manager.js';
 import { mountComputerSwitcher } from '../web/src/computers/switcher.js';
+import { createHealth } from '../web/src/health/index.js';
 import { createComputerPool } from '../web/src/remote/computer-pool.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -629,4 +630,276 @@ test('web/src/computers/* preserves direct-only local security boundary (zero re
     }
     assert.doesNotMatch(raw, /\beval\s*\(|new\s+Function\s*\(/, `${name} must never use eval/Function`);
   }
+});
+
+test('remote mode clears local health warnings and hides the local-only health button', async () => {
+  let remote = false;
+  const summaries = [];
+  const net = {
+    async request() {
+      const payload = { overall_status: 'warn', issue_count: 2, spool_pending: 0 };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(payload),
+        json: async () => payload,
+      };
+    },
+  };
+  const health = createHealth({
+    net,
+    isRelay: false,
+    isRemote: () => remote,
+    onSummaryChange: (s) => summaries.push(s),
+  });
+
+  // On local computer: warning surfaces normally.
+  await health.refreshSummary();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].overall_status, 'warn');
+  assert.equal(summaries[0].issue_count, 2);
+
+  // Switching to remote computer actively emits a clean remote summary (zero stale warning!).
+  remote = true;
+  const remoteRes = await health.refreshSummary();
+  assert.equal(remoteRes.overall_status, 'ok');
+  assert.equal(remoteRes.issue_count, 0);
+  assert.equal(remoteRes.remote, true);
+  assert.equal(summaries.length, 2);
+  assert.equal(summaries[1].overall_status, 'ok');
+  assert.equal(summaries[1].issue_count, 0);
+
+  // Verify console-bindings.js hides #open-health and clears warning classes in remote mode.
+  const bindingsSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/console-bindings.js'), 'utf8');
+  const dot = makeMiniNode('span', {});
+  dot.className = 'console-dot is-warn';
+  const label = makeMiniNode('span', {});
+  label.textContent = '健康状态';
+  const badge = makeMiniNode('span', {});
+  badge.hidden = false;
+  badge.textContent = '2';
+  const openHealthBtn = makeMiniNode('button', {});
+  const openSettingsBtn = makeMiniNode('button', {});
+  const consoleNav = makeMiniNode('div', {});
+  let activeRemote = false;
+  let healthHooks = null;
+  const scope = {
+    Promise, Number, String, Boolean, Array,
+    $: (id) => ({
+      'health-status-dot': dot,
+      'health-status-label': label,
+      'health-issue-badge': badge,
+      'open-health': openHealthBtn,
+      'open-settings': openSettingsBtn,
+      'console-nav': consoleNav,
+    }[id] || null),
+    Tatai: {
+      net: { isRelay: false, request: async () => ({ ok: false, status: 404 }) },
+      capabilities: {
+        get: () => ({ console: true }),
+        supportsConsole: () => true,
+        subscribe: () => {},
+      },
+      computers: { isActiveRemote: () => activeRemote },
+      health: {
+        bindHooks(h) { healthHooks = h; },
+        refreshSummary: async () => null,
+      },
+      settings: { bindHooks() {}, open() {} },
+      onboarding: { bindHooks() {}, maybeAutoOpen() {} },
+    },
+  };
+  vm.createContext(scope);
+  vm.runInContext(bindingsSrc, scope);
+
+  healthHooks.onSummaryChange({ overall_status: 'warn', issue_count: 2 });
+  assert.equal(openHealthBtn.hidden, false);
+  assert.equal(dot.classList.contains('is-warn'), true);
+  assert.equal(badge.hidden, false);
+
+  activeRemote = true;
+  healthHooks.onSummaryChange({ overall_status: 'ok', issue_count: 0, remote: true });
+  assert.equal(openHealthBtn.hidden, true, 'local-only health button must hide in remote mode');
+  assert.equal(dot.classList.contains('is-ok'), true);
+  assert.equal(dot.classList.contains('is-warn'), false);
+  assert.equal(badge.hidden, true);
+
+  // Switching back to local restores the button cleanly.
+  activeRemote = false;
+  healthHooks.onSummaryChange({ overall_status: 'ok', issue_count: 0 });
+  assert.equal(openHealthBtn.hidden, false);
+});
+
+test('background multi-device live sync keeps peer sessions & messages warm for zero-refresh switching', async () => {
+  const src = fs.readFileSync(path.join(ROOT, 'web/src/legacy/computer-switch.js'), 'utf8');
+  const cacheSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/message-cache.js'), 'utf8');
+
+  let activeCompId = 'local';
+  const listeners = new Set();
+  const reportedMetrics = [];
+  let peerEventHandler = null;
+  let peerVersion = 1;
+
+  const peerTransport = {
+    canStream: () => true,
+    events(pathUrl) {
+      assert.equal(pathUrl, '/api/events');
+      const es = { readyState: 1, closed: false, close() { this.closed = true; this.readyState = 2; } };
+      peerEventHandler = es;
+      return es;
+    },
+    async request(url) {
+      if (url === '/api/sessions') {
+        const stamp = `stamp-v${peerVersion}`;
+        return {
+          ok: true,
+          json: async () => ({
+            sessions: [
+              {
+                session_id: 'sid-peer-1',
+                title: `Mac Mini 会话 v${peerVersion}`,
+                status: 'completed',
+                unread: peerVersion > 1,
+                content_stamp: stamp,
+              },
+            ],
+            antigravity: { transport_mode: 'app' },
+          }),
+        };
+      }
+      if (url.startsWith('/api/sessions/sid-peer-1/messages')) {
+        return {
+          ok: true,
+          json: async () => ({
+            revision: peerVersion,
+            stamp: `stamp-v${peerVersion}`,
+            messages: [{ role: 'assistant', phase: 'final_answer', text: `来自 Mac Mini v${peerVersion}` }],
+          }),
+        };
+      }
+      if (url === '/api/models') {
+        return { ok: true, json: async () => ({ models: [{ id: 'gpt-5.4', name: 'GPT-5.4', efforts: ['high'] }] }) };
+      }
+      return { ok: false };
+    },
+  };
+
+  const computersList = [
+    { id: 'local', kind: 'local', name: '工作mac', state: 'connected' },
+    { id: 'peer-mini', kind: 'remote', name: 'mac_mini', state: 'connected' },
+  ];
+
+  const shellEl = { classList: { classes: new Set(), add(c) { this.classes.add(c); }, remove(c) { this.classes.delete(c); }, contains(c) { return this.classes.has(c); } } };
+  const connEl = { textContent: '', title: '', className: '' };
+  const listEl = { scrollTop: 0, replaceChildren(el) { this._children = [el]; } };
+  const msgEl = { replaceChildren(el) { this._children = [el]; } };
+  const selectCalls = [];
+  let refreshCount = 0;
+
+  const scope = {
+    Map, Set, Array, Date, Promise, Number, Boolean, String, Object,
+    setTimeout: (fn, ms) => {
+      // Run short debounce kicks immediately, ignore long safety polls.
+      if (ms && ms <= 250) fn();
+      return 1;
+    },
+    clearTimeout: () => {},
+    matchMedia: () => ({ matches: true }),
+    document: { visibilityState: 'visible', createElement: () => ({ className: '', append() {} }), addEventListener() {} },
+    $: (id) => ({
+      shell: shellEl,
+      connection: connEl,
+      total: { textContent: '' },
+      running: { textContent: '' },
+      'task-search': { value: '' },
+      'task-search-clear': { hidden: true },
+      'sidebar-search': { hidden: true },
+      prompt: { value: '' },
+    }[id] || null),
+    Tatai: {
+      computers: {
+        activeId: () => activeCompId,
+        list: () => computersList,
+        transportFor: (id) => (id === 'peer-mini' ? peerTransport : null),
+        reportActiveMetrics() {},
+        reportMetrics: (id, m) => reportedMetrics.push({ id, ...m }),
+        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        subscribeSwitch(fn) { scope._onSwitch = fn; },
+      },
+    },
+    tasks: [{ session_id: 'sid-local-1', title: '本机会话', status: 'completed', content_stamp: 'local-1' }],
+    selected: 'sid-local-1',
+    hostFilter: 'all',
+    statusFilter: 'all',
+    showArchived: false,
+    taskSearchQuery: '',
+    antigravityStatus: null,
+    modelCatalog: [{ id: 'gpt-5' }],
+    list: listEl,
+    messages: msgEl,
+    promptDrafts: { save() {} },
+    pollTimer: null,
+    kickTimer: null,
+    eventSource: { close() {} },
+    liveEvents: true,
+    messagesAbort: null,
+    messagesBusy: null,
+    messagesAgain: false,
+    refreshBusy: null,
+    refreshAgain: false,
+    syncFailed: false,
+    staleSince: 0,
+    shownStamp: 'local-1',
+    lastSelectedSyncSig: '',
+    lastSelectedRunning: null,
+    selectionGeneration: 1,
+    messageNodes: new Map([['server-0', { node: { tag: 'div' } }]]),
+    sessionNodeCaches: new Map(),
+    SESSION_NODE_CACHE_LIMIT: 8,
+    confirmationBySession: new Map(),
+    optimisticBySession: new Map(),
+    readingIds: new Set(),
+    listSignature: '',
+    empty: (t) => ({ text: t }),
+    renderList: () => {},
+    select: (sid, markRead, opts) => { scope.selected = sid; selectCalls.push({ sid, markRead, opts }); },
+    connectEvents: () => {},
+    schedulePoll: () => {},
+    refresh: async () => { refreshCount++; },
+    loadModels: () => {},
+    loadUsageLimits: () => {},
+    loadClaudeUsage: () => {},
+    loadAntigravityUsage: () => {},
+  };
+
+  vm.createContext(scope);
+  vm.runInContext(cacheSrc + '\nvar messageCache = createMessageCache(null, 60);\n' + src, scope);
+  // Wait for initial async background sync microtasks to settle.
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(peerEventHandler, 'background SSE stream should attach to connected non-active peer');
+  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1')?.stamp, 'stamp-v1');
+  assert.ok(reportedMetrics.some((m) => m.id === 'peer-mini' && m.total === 1));
+
+  // Push a live SSE update from peer-mini while user is STILL viewing local!
+  peerVersion = 2;
+  peerEventHandler.onmessage({ data: 'seq-1' });
+  peerEventHandler.onmessage({ data: 'seq-2' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1')?.stamp, 'stamp-v2');
+  assert.ok(reportedMetrics.some((m) => m.id === 'peer-mini' && m.unread === 1));
+
+  // Now switch from local -> peer-mini: MUST be instant with ZERO refresh, ZERO switching dim, ZERO skeleton!
+  activeCompId = 'peer-mini';
+  scope._onSwitch({ id: 'peer-mini', prevId: 'local', next: computersList[1], prev: computersList[0] });
+
+  assert.equal(shellEl.classList.contains('is-computer-switching'), false, 'warm background-synced switch must not show switching dim/bar');
+  assert.equal(connEl.className, 'connection', 'connection indicator must stay calm instead of flashing loading');
+  assert.equal(refreshCount, 0, 'fresh background-synced peer must NOT trigger an immediate blocking refresh');
+  assert.equal(scope.tasks.length, 1);
+  assert.equal(scope.tasks[0].title, 'Mac Mini 会话 v2');
+  assert.equal(selectCalls.at(-1).sid, 'sid-peer-1');
+  assert.equal(selectCalls.at(-1).opts?.skipNetworkIfFresh, true);
+  assert.equal(peerEventHandler.closed, true, 'background SSE should hand off cleanly to foreground SSE on switch');
 });

@@ -6,7 +6,7 @@ function pathSelection(){
   return idPattern.test(id||'')?id:null
 }
 
-function select(id,markAsRead=false){
+function select(id,markAsRead=false,opts=null){
   const prevPhotoKey=selected||(draft?'new:'+(draft.root||''):null);
   const wasListVisible=isListVisible();
   if(wasListVisible)saveListScroll();
@@ -108,11 +108,27 @@ function select(id,markAsRead=false){
     const gen=selectionGeneration;
     showCachedConversation(id,gen);
     showTask();
-    refreshMessages();
-    refreshFollowup();
-    refreshQuestions();
+    const skipFresh=Boolean(
+      opts?.skipNetworkIfFresh
+      && shownRevision>=0
+      && task?.content_stamp
+      && shownStamp===task.content_stamp
+    );
+    const needInteractiveSync=Boolean(
+      !skipFresh
+      || task?.status==='running'
+      || task?.awaiting
+      || task?.needs_approval
+      || task?.needs_input
+      || (Array.isArray(task?.pending_outbox)&&task.pending_outbox.length>0)
+    );
+    if(!skipFresh||task?.status==='running')refreshMessages();
+    if(needInteractiveSync){
+      refreshFollowup();
+      refreshQuestions();
+    }
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
-      refreshConfirmation();
+      if(needInteractiveSync)refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);
     }
   }else{

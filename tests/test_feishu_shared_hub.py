@@ -414,6 +414,88 @@ class SharedFeishuHubTests(unittest.TestCase):
         self.assertTrue(unbind_res['ok'])
         self.assertFalse(unbind_res['status']['shared_bound'])
 
+    def test_multi_device_bound_to_same_user_toggles_device_prefix_dynamically(self):
+        # 1. Bind Board A ('Alice MacBook') to ou_alice01 -> bound_device_count == 1 (NO device prefix!)
+        st, bind_res, _ = self.api('POST', '/api/feishu/bind-code', {})
+        self.assertEqual(st, 200)
+        code_a = bind_res['code']
+        _push_text_message(self.hub_conn, code_a, open_id='ou_alice01', event_id='ev_md_bind_a')
+        wait_until(lambda: self.board.feishu_status().get('shared_bound') is True)
+        wait_until(lambda: self.board.feishu_status().get('shared_device_count') == 1)
+
+        sid = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+        with self.board.lock:
+            self.board.sessions[sid] = {
+                'session_id': sid,
+                'provider': 'antigravity',
+                'native_session_id': sid,
+                'title': 'tower-demo 多设备卡片验证',
+                'model': 'gemini-4-neon-xhigh',
+                'cwd': str(self.workspace),
+                'project_name': 'tower-demo',
+                'status': 'running',
+                'observed_by_board': True,
+                'created_at': time.time(),
+                'updated_at': time.time(),
+                'last_activity_at': time.time(),
+                'origin': 'app',
+                'endpoint': 'antigravity_app',
+            }
+        self.board.feishu_service().scan_once()
+
+        # Single-device completion card: NO device prefix, clean Project - Title - Model header!
+        with self.board.lock:
+            self.board.sessions[sid]['status'] = 'completed'
+            self.board.sessions[sid]['turn_id'] = 'turn_single'
+            self.board.sessions[sid]['last_activity_at'] = time.time() + 1
+        self.board.feishu_service().scan_once()
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == 2)
+        single_card = json.loads(self.platform.calls('POST', MSG_PATH)[1]['json']['content'])
+        self.assertNotIn('subtitle', single_card['header'])
+        self.assertEqual(
+            single_card['header']['title']['content'],
+            'tower-demo - 多设备卡片验证 - Gemini 4 Neon',
+        )
+
+        # 2. Bind a 2nd Mac ('Alice Mac Mini') to the SAME Feishu account (ou_alice01)!
+        from tatai.integrations.feishu.relay_channel import RelayFeishuChannel
+        mac2_identity = IdentityStore(self.data_b).load_or_create()
+        mac2_ch = RelayFeishuChannel(
+            relay_url=self.relay_url,
+            identity=mac2_identity,
+            agent_name='Alice Mac Mini',
+            allow_insecure_loopback=True,
+        )
+        mac2_ch.start()
+        self.addCleanup(mac2_ch.stop)
+        wait_until(lambda: mac2_ch.state == 'connected')
+        code_b = mac2_ch.request_bind_code(agent_name='Alice Mac Mini')['code']
+        _push_text_message(self.hub_conn, code_b, open_id='ou_alice01', event_id='ev_md_bind_b')
+
+        # Hub pushes bound_device_count == 2 to BOTH devices in real time!
+        wait_until(lambda: mac2_ch.bound and mac2_ch.bound_device_count == 2)
+        wait_until(lambda: self.board.feishu_status().get('shared_device_count') == 2)
+
+        # Next completion card from Board A automatically includes device prefix: Device - Project - Title - Model!
+        with self.board.lock:
+            self.board.sessions[sid]['status'] = 'running'
+        self.board.feishu_service().scan_once()
+        with self.board.lock:
+            self.board.sessions[sid]['status'] = 'completed'
+            self.board.sessions[sid]['turn_id'] = 'turn_multi'
+            self.board.sessions[sid]['last_activity_at'] = time.time() + 5
+        self.board.feishu_service().scan_once()
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == 4)
+        multi_card = json.loads(self.platform.calls('POST', MSG_PATH)[3]['json']['content'])
+        self.assertEqual(
+            multi_card['header']['title']['content'],
+            'Alice MacBook - tower-demo - 多设备卡片验证 - Gemini 4 Neon',
+        )
+
+        # 3. Unbind 2nd Mac -> Board A immediately drops back to bound_device_count == 1!
+        mac2_ch.unbind()
+        wait_until(lambda: self.board.feishu_status().get('shared_device_count') == 1)
+
 
 if __name__ == '__main__':
     unittest.main()

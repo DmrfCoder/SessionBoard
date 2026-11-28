@@ -134,6 +134,9 @@ class AntigravityHandlers:
             return
         with self.server.lock:
             _clear_settled_followup(self.server, session_id)
+        svc = getattr(self.server, '_feishu_service', None)
+        if svc is not None:
+            svc.notify_question_answered(session_id)
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Antigravity 接收'})
 
     def handle_set_antigravity_transport(self):
@@ -730,6 +733,10 @@ class AntigravityHandlers:
             guest_approval_req = event.get('_guest_approval_ticket')
             if guest_approval_req is not None:
                 self._open_guest_antigravity_approval(guest_approval_req)
+            if wait is not None and wait.get('kind') == 'question':
+                svc = getattr(self.server, '_feishu_service', None)
+                if svc is not None:
+                    svc.trigger_scan()
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
             self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})

@@ -1,11 +1,16 @@
 """Dispatching board follow-ups across hosts: the CLI or App Server turn for a queued or typed
 follow-up, the queue that waits for a session to go idle, mapping child continuations back to their
 root session, terminal resume commands and the confirmation hand-off."""
+from pathlib import Path
 import time
+import uuid
 
+import antigravity_followups as antigravity_queue
 import cli_continuations
 import cli_turn_runner
-from confirmation_gate import finish_board_restatement
+from confirmation_gate import approve_board_request, cancel_board_request, finish_board_restatement
+import followup_outbox
+import session_hosts
 
 from tatai import paths
 from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
@@ -16,12 +21,165 @@ from tatai.hosts.antigravity.turns import launch_antigravity_followup
 from tatai.hosts.claude.turns import launch_claude_followup
 from tatai.hosts.codex.turns import launch_codex_followup
 from tatai.hosts.codex.watch import retry_waiting_followups
+from tatai.hosts.origins import resolve_session_origin
 from tatai.hosts import registry as host_registry
 
 
 def mark_awaiting_confirmation(session_id, restatement=''):
     """Transition a pending board confirmation request from restating to awaiting."""
     return finish_board_restatement(session_id, summary=restatement if isinstance(restatement, str) else '')
+
+
+def _bump_board_events(board):
+    bump = getattr(board, 'bump_event_seq', None)
+    if callable(bump):
+        bump()
+
+
+def resolve_session_confirmation(
+    board,
+    session_id,
+    decision,
+    *,
+    launch_cli_followup=None,
+    dispatch_sidecar=None,
+):
+    """Resolve a pending requirement-restatement confirmation gate (`confirm` or `cancel`).
+
+    Returns ``(status_code, payload_dict)`` for reuse by both HTTP handlers and Feishu callbacks.
+    """
+    cli_launcher = launch_cli_followup or launch_cli_followup_spec
+    sidecar_dispatcher = dispatch_sidecar or dispatch_antigravity_sidecar_followup
+    if decision not in {'confirm', 'cancel'}:
+        return 400, {'error': '无效的确认操作'}
+    with board.lock:
+        task = board.sessions.get(session_id)
+        state = board.followups.get(session_id)
+        ready = bool(
+            task
+            and task.get('status') == 'completed'
+            and state
+            and state.get('status') == 'completed'
+            and state.get('confirmation_pending')
+        )
+    if not ready:
+        return 409, {'error': '当前没有等待确认的需求'}
+    if decision == 'cancel':
+        cancel_board_request(session_id)
+        canceled_req_id = None
+        with board.lock:
+            state = board.followups.get(session_id)
+            if state:
+                state['confirmation_pending'] = False
+                state['status'] = 'canceled'
+                canceled_req_id = state.get('client_request_id')
+        if canceled_req_id:
+            followup_outbox.sync_from_followup(session_id, canceled_req_id, status='canceled')
+        _bump_board_events(board)
+        return 200, {'ok': True, 'decision': 'cancel'}
+
+    original = approve_board_request(session_id)
+    if not original:
+        return 409, {'error': '需求确认状态已变化'}
+    request_prompt = original
+    execution_request_id = 'confirm_' + uuid.uuid4().hex
+    owner_provider = session_hosts.owner(session_id)['provider']
+    if owner_provider == 'trae':
+        with board.lock:
+            task = board.sessions.get(session_id)
+            state = board.followups.get(session_id)
+            if not task or task.get('status') != 'completed' or not state or not state.get('confirmation_pending'):
+                cancel_board_request(session_id)
+                return 409, {'error': '任务状态已变化，请稍后重试'}
+            from trae_native_bridge import TraeNativeBridge
+            bridge = TraeNativeBridge(
+                session_id,
+                request_prompt,
+                board.update_followup,
+                board.rollout_paths.get(session_id),
+                paths.DATA_DIR / 'companion.log',
+                request_id=execution_request_id,
+            )
+            state.update(
+                client_request_id=execution_request_id,
+                not_sent=False,
+                status='starting',
+                error=None,
+                approval=None,
+                confirmation_pending=False,
+                confirmation_stage='executing',
+                bridge=bridge,
+                submitted_at=time.time(),
+                updated_at=time.time(),
+            )
+            board.record_followup_request(session_id, execution_request_id)
+        bridge.start()
+        _bump_board_events(board)
+        return 202, {'ok': True, 'decision': 'confirm'}
+
+    with board.lock:
+        task = board.sessions.get(session_id)
+        state = board.followups.get(session_id)
+        if not task or task.get('status') != 'completed' or not state or not state.get('confirmation_pending'):
+            cancel_board_request(session_id)
+            return 409, {'error': '任务状态已变化，请稍后重试'}
+        task_snap = dict(task)
+        agy_hint = getattr(board, 'antigravity_transcripts', {}).get(session_id) if owner_provider == 'antigravity' else None
+        saved_model = state.get('model')
+        saved_effort = state.get('effort')
+        saved_transport = state.get('transport')
+        saved_images = [Path(p) for p in (state.get('image_paths') or []) if isinstance(p, str)]
+        state.update(
+            client_request_id=execution_request_id,
+            not_sent=False,
+            status='starting',
+            error=None,
+            approval=None,
+            confirmation_pending=False,
+            confirmation_stage='executing',
+            submitted_at=time.time(),
+            updated_at=time.time(),
+        )
+        board.record_followup_request(session_id, execution_request_id)
+    try:
+        if owner_provider == 'antigravity':
+            agy_eff = effective_antigravity_transport(task_snap, transcript_hint=agy_hint)
+            agy_origin = resolve_session_origin(task_snap, transcript_path=agy_hint)
+            can_sidecar = agy_origin['endpoint'] == 'antigravity_app' and agy_origin.get('sub_origin') != 'ide'
+            confirm_use_sidecar = can_sidecar and (saved_transport == 'app_sidecar' or agy_eff == 'app')
+        else:
+            confirm_use_sidecar = False
+        if confirm_use_sidecar:
+            envelope = antigravity_queue.delivery_text(request_prompt, execution_request_id)
+            sidecar_dispatcher(board, session_id, {
+                'provider': 'antigravity',
+                'transport': 'app_sidecar',
+                'request_id': execution_request_id,
+                'prompt': envelope,
+                'raw_prompt': request_prompt,
+                'clean_prompt': editable_prompt(request_prompt),
+                'model': None,
+                'effort': None,
+                'stage': 'executing',
+                'image_paths': saved_images,
+            })
+        else:
+            cli_launcher(board, session_id, {
+                'provider': owner_provider,
+                'request_id': execution_request_id,
+                'prompt': request_prompt,
+                'clean_prompt': editable_prompt(request_prompt),
+                'model': saved_model,
+                'effort': saved_effort,
+                'stage': 'executing',
+                'image_paths': saved_images,
+            })
+    except Exception as exc:
+        cancel_board_request(session_id)
+        board.update_followup(session_id, status='failed', error=str(exc)[:300])
+        return 503, {'error': f'启动执行轮次失败：{str(exc)[:300]}'}
+    _bump_board_events(board)
+    return 202, {'ok': True, 'decision': 'confirm'}
 
 
 def terminal_resume_command(task):

@@ -1,31 +1,41 @@
 // Conversation cache: in memory and in IndexedDB, merged with partial /messages replies.
 
+function computerCacheScope(compId){
+  if(!compId||compId==='local')return '';
+  return 'pc:'+compId+':';
+}
+
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
   const scopedKey=id=>(typeof activeComputerScope==='function'?activeComputerScope():'')+id;
+  const scopedKeyFor=(compId,id)=>computerCacheScope(compId)+id;
   function remember(key,entry){
     memory.delete(key);
     memory.set(key,entry);
     while(memory.size>limit)memory.delete(memory.keys().next().value)
   }
+  async function loadByKey(key){
+    if(memory.has(key))return memory.get(key);
+    try{
+      const entry=await store?.get(key);
+      if(entry&&Array.isArray(entry.messages)&&!memory.has(key))remember(key,entry);
+      return memory.get(key)||null
+    }catch(e){return null}
+  }
+  function saveByKey(key,messages,revision,stamp=null){
+    const entry={messages,revision,stamp,savedAt:Date.now()};
+    remember(key,entry);
+    try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
+  }
   return{
     peek(id){return memory.get(scopedKey(id))||null},
-    async load(id){
-      const key=scopedKey(id);
-      if(memory.has(key))return memory.get(key);
-      try{
-        const entry=await store?.get(key);
-        if(entry&&Array.isArray(entry.messages)&&!memory.has(key))remember(key,entry);
-        return memory.get(key)||null
-      }catch(e){return null}
-    },
-    save(id,messages,revision,stamp=null){
-      const key=scopedKey(id);
-      const entry={messages,revision,stamp,savedAt:Date.now()};
-      remember(key,entry);
-      try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
-    }}
+    peekFor(compId,id){return memory.get(scopedKeyFor(compId,id))||null},
+    load(id){return loadByKey(scopedKey(id))},
+    loadFor(compId,id){return loadByKey(scopedKeyFor(compId,id))},
+    save(id,messages,revision,stamp=null){saveByKey(scopedKey(id),messages,revision,stamp)},
+    saveFor(compId,id,messages,revision,stamp=null){saveByKey(scopedKeyFor(compId,id),messages,revision,stamp)},
+  }
 }
 
 // Splice a /messages reply into what the browser holds; null when the reply starts past it or prefix drifted.

@@ -15,7 +15,7 @@ try{if(typeof idbPhotoDraftStore==='function')photoDraftStorage=idbPhotoDraftSto
 const photoDrafts=typeof createPhotoDraftStore==='function'?createPhotoDraftStore(photoDraftStorage):null;
 let conversationStore=null;
 try{conversationStore=idbConversationStore()}catch(e){}
-const messageCache=createMessageCache(conversationStore,30);
+const messageCache=createMessageCache(conversationStore,60);
 
 // Freshness of the open conversation: the list's content_stamp says what the board has, shownStamp what is on screen.
 let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0;

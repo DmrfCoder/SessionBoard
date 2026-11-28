@@ -82,7 +82,18 @@ export function createHealth({
   }
 
   async function refreshSummary() {
-    if (remoteNow()) return null;
+    if (remoteNow()) {
+      const remoteSummary = {
+        overall_status: 'ok',
+        issue_count: 0,
+        spool_pending: 0,
+        remote: true,
+      };
+      if (typeof hooks.onSummaryChange === 'function') {
+        hooks.onSummaryChange(remoteSummary);
+      }
+      return remoteSummary;
+    }
     if (capabilities && capabilities.get().console === false) return null;
     try {
       const res = await fetchAdminHealth(net, {probe: false, refresh: false});

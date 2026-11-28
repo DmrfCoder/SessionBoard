@@ -363,8 +363,8 @@ export function createComputerPool({
     }
   }
 
-  function reportActiveMetrics({total = 0, running = 0, unread = 0, pending = 0} = {}) {
-    const entry = entries.get(activeId);
+  function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0} = {}) {
+    const entry = entries.get(id);
     if (!entry) return;
     if (
       entry.metrics.total === total
@@ -374,6 +374,10 @@ export function createComputerPool({
     ) return;
     entry.metrics = {total, running, unread, pending};
     notify();
+  }
+
+  function reportActiveMetrics(metrics = {}) {
+    reportMetrics(activeId, metrics);
   }
 
   async function syncRecordsFromStore() {
@@ -418,6 +422,12 @@ export function createComputerPool({
     reconnect,
     nudgeAll,
     refreshPeers: syncRecordsFromStore,
+    transportFor(id) {
+      const entry = entries.get(id);
+      if (!entry || entry.connection?.status?.state !== 'connected') return null;
+      return entry.transport;
+    },
+    reportMetrics,
     reportActiveMetrics,
     subscribe(fn) {
       if (typeof fn !== 'function') return () => {};

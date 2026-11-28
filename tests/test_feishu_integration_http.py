@@ -1034,6 +1034,124 @@ class FeishuQuestionAndNotificationTests(_FeishuBoardFixture):
         self.assertEqual(c3['header']['template'], 'red')
         self.assertIn('build crashed', json.dumps(c3, ensure_ascii=False))
 
+    def test_multi_question_selection_confirmation_and_codex_app_question_in_feishu(self):
+        sid_agy = self.add_session(SID_AGY, provider='antigravity', endpoint='antigravity_cli', status='running',
+                                   title='多题决策测试')['session_id']
+        sid_codex = self.add_session(SID_CODEX, provider='codex', endpoint='codex_app', status='running',
+                                     title='Codex 桌面提问')['session_id']
+        sid_cfm = self.add_session(SID_CLAUDE, provider='claude', endpoint='claude_cli', status='completed',
+                                   title='需求复述确认')['session_id']
+        with self.board.lock:
+            self.board.sessions[sid_agy]['model'] = 'gemini-4-neon-xhigh'
+            self.board.sessions[sid_codex]['model'] = 'gpt-5.4'
+            self.board.sessions[sid_cfm]['model'] = 'claude-opus-4-6'
+        conn = self.enable_feishu()
+
+        # 1. Antigravity multi-question (Q0 single + Q1 multi-select) interactive decision inside Feishu card
+        at = antigravity_waits(self.board).open(
+            sid_agy, 'question', 300,
+            detail={'questions': [
+                {'question': '选择发布通道？', 'options': ['正式通道', '灰度通道']},
+                {'question': '需要同步哪些端？', 'options': ['云端', '本地 App'], 'is_multi_select': True},
+            ]},
+        )
+        self.board.feishu_service().scan_once()
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == 1)
+        mq_card = _card_from_send(self.platform.calls('POST', MSG_PATH)[0])
+        self.assertNotIn('subtitle', mq_card['header'])
+        self.assertEqual(mq_card['header']['title']['content'], 'alpha-app - 多题决策测试 - Gemini 4 Neon')
+        vals = callback_values(mq_card)
+        by_c = {v['c']: v for v in vals}
+        self.assertIn('q0_o0', by_c)
+        self.assertIn('q1_o0', by_c)
+        self.assertIn('q1_o1', by_c)
+        self.assertIn('submit', by_c)
+
+        # Clicking submit before selecting all questions warns and keeps ticket unresolved
+        code, reply = _push_click(conn, by_c['submit'], operator='ou_owner01', message_id='om_1', event_id='ev_mq_early')
+        self.assertEqual(code, 200)
+        self.assertEqual(reply['toast']['type'], 'warning')
+        self.assertIsNone(antigravity_waits(self.board).poll(at['id'])['result'])
+
+        # Select Q0 option 1, Q1 options 0 and 1 (each updates card inline with ✓)
+        _, r1 = _push_click(conn, by_c['q0_o1'], operator='ou_owner01', message_id='om_1', event_id='ev_mq_1')
+        self.assertIn('✓ 灰度通道', json.dumps(r1['card']['data'], ensure_ascii=False))
+        _, r2 = _push_click(conn, by_c['q1_o0'], operator='ou_owner01', message_id='om_1', event_id='ev_mq_2')
+        self.assertIn('✓ 云端', json.dumps(r2['card']['data'], ensure_ascii=False))
+        _, r3 = _push_click(conn, by_c['q1_o1'], operator='ou_owner01', message_id='om_1', event_id='ev_mq_3')
+        self.assertIn('✓ 本地 App', json.dumps(r3['card']['data'], ensure_ascii=False))
+
+        # Submit resolves Antigravity wait with both answers and clears callback buttons
+        code, r_sub = _push_click(conn, by_c['submit'], operator='ou_owner01', message_id='om_1', event_id='ev_mq_sub')
+        self.assertEqual(code, 200)
+        self.assertEqual(r_sub['toast']['type'], 'success')
+        self.assertEqual(callback_values(r_sub['card']['data']), [])
+        polled = antigravity_waits(self.board).poll(at['id'])
+        self.assertEqual(polled['result'], {
+            '选择发布通道？': '灰度通道',
+            '需要同步哪些端？': '云端、本地 App',
+        })
+
+        # 2. Codex App IPC question (`board.questions`) delivered and answered via Feishu card
+        codex_answers = []
+
+        class _FakeCodexQuestionSvc:
+            def __init__(self):
+                self.pending = [{
+                    'kind': 'blocking',
+                    'id': 'ipc_q1',
+                    'turn_id': 'turn_ipc_1',
+                    'questions': [{'id': 'choice', 'question': '使用哪种模式？', 'options': [{'label': '极速'}, {'label': '稳妥'}]}],
+                }]
+
+            def get(self, sid):
+                return {'connected': True, 'pending': list(self.pending) if sid == sid_codex else []}
+
+            def answer(self, sid, payload):
+                codex_answers.append((sid, payload))
+                self.pending = []
+                return {'ok': True, 'resolved': True}
+
+        self.board.questions = _FakeCodexQuestionSvc()
+        self.board.feishu_service().scan_once()
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == 2)
+        cx_card = _card_from_send(self.platform.calls('POST', MSG_PATH)[1])
+        self.assertEqual(cx_card['header']['title']['content'], 'alpha-app - Codex 桌面提问 - GPT-5.4')
+        cx_vals = callback_values(cx_card)
+        code, cx_reply = _push_click(conn, cx_vals[0], operator='ou_owner01', message_id='om_2', event_id='ev_cx_ipc')
+        self.assertEqual(code, 200)
+        self.assertEqual(cx_reply['toast']['type'], 'success')
+        self.assertEqual(len(codex_answers), 1)
+        self.assertEqual(codex_answers[0][1]['answers'], {'choice': '极速'})
+
+        # 3. Requirement confirmation gate (`confirmation_pending=True`) -> interactive confirm/cancel card!
+        confirmation_gate.begin_board_request(sid_cfm, '清理旧构建目录')
+        confirmation_gate.finish_board_restatement(sid_cfm, summary='我将清理旧构建目录并保留配置。')
+        with self.board.lock:
+            self.board.followups[sid_cfm] = {
+                'status': 'completed',
+                'confirmation_stage': 'restating',
+                'confirmation_pending': True,
+                'client_request_id': 'req_cfm_01',
+                'original_prompt': '清理旧构建目录',
+            }
+        self.board.feishu_service().scan_once()
+        wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == 3)
+        cfm_card = _card_from_send(self.platform.calls('POST', MSG_PATH)[2])
+        self.assertEqual(cfm_card['header']['title']['content'], 'alpha-app - 需求复述确认 - Claude Opus 4.6')
+        cfm_vals = {v['c']: v for v in callback_values(cfm_card)}
+        self.assertEqual(set(cfm_vals.keys()), {'confirm', 'cancel'})
+
+        # Click cancel in Feishu -> cancels confirmation gate & flips card inline!
+        code, cfm_reply = _push_click(conn, cfm_vals['cancel'], operator='ou_owner01', message_id='om_3', event_id='ev_cfm_cancel')
+        self.assertEqual(code, 200)
+        self.assertEqual(cfm_reply['toast']['type'], 'success')
+        self.assertEqual(callback_values(cfm_reply['card']['data']), [])
+        self.assertIn('已取消本次需求', json.dumps(cfm_reply['card']['data'], ensure_ascii=False))
+        with self.board.lock:
+            self.assertFalse(self.board.followups[sid_cfm]['confirmation_pending'])
+            self.assertEqual(self.board.followups[sid_cfm]['status'], 'canceled')
+
 
 if __name__ == '__main__':
     unittest.main()

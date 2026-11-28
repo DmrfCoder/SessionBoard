@@ -233,8 +233,8 @@ export function createLocalComputerManager({
     return findById(id);
   }
 
-  function reportActiveMetrics({total = 0, running = 0, unread = 0, pending = 0} = {}) {
-    const cur = findById(activeId);
+  function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0} = {}) {
+    const cur = findById(id);
     if (!cur) return;
     if (
       cur.totalCount === total
@@ -247,6 +247,10 @@ export function createLocalComputerManager({
     cur.unreadCount = unread;
     cur.pendingCount = pending;
     notify();
+  }
+
+  function reportActiveMetrics(metrics = {}) {
+    reportMetrics(activeId, metrics);
   }
 
   function start() {
@@ -282,6 +286,13 @@ export function createLocalComputerManager({
     remove,
     reconnect,
     refreshPeers,
+    transportFor(id) {
+      if (!id || id === 'local') return localTransport;
+      const peer = findById(id);
+      if (!peer) return null;
+      return transportFor(id);
+    },
+    reportMetrics,
     reportActiveMetrics,
     subscribe(fn) {
       if (typeof fn !== 'function') return () => {};

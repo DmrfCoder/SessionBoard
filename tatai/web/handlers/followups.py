@@ -18,7 +18,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core.dispatch import launch_cli_followup_spec
+from tatai.core.dispatch import launch_cli_followup_spec, resolve_session_confirmation
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.outbox import build_session_outbox
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
@@ -166,6 +166,9 @@ class FollowupHandlers:
                     result = bridge.answer_question(payload)
                     with self.server.lock:
                         _clear_settled_followup(self.server, session_id)
+                    svc = getattr(self.server, '_feishu_service', None)
+                    if svc is not None:
+                        svc.notify_question_answered(session_id)
                     self.send_json(200, result)
                     return
                 was_expired = getattr(bridge, 'was_question_expired', None)
@@ -175,6 +178,9 @@ class FollowupHandlers:
             if result.get('ok'):
                 with self.server.lock:
                     _clear_settled_followup(self.server, session_id)
+                svc = getattr(self.server, '_feishu_service', None)
+                if svc is not None:
+                    svc.notify_question_answered(session_id)
             self.send_json(200 if result.get('ok') else 502, result)
         except PermissionError:
             self.send_error(403)
@@ -1006,102 +1012,17 @@ class FollowupHandlers:
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
             self.send_json(400, {'error': '无效的确认操作'})
             return
-        with self.server.lock:
-            task = self.server.sessions.get(session_id)
-            state = self.server.followups.get(session_id)
-            ready = bool(task and task.get('status') == 'completed' and state and (state.get('status') == 'completed') and state.get('confirmation_pending'))
-        if not ready:
-            self.send_json(409, {'error': '当前没有等待确认的需求'})
-            return
-        if decision == 'cancel':
-            cancel_board_request(session_id)
-            canceled_req_id = None
-            with self.server.lock:
-                state = self.server.followups.get(session_id)
-                if state:
-                    state['confirmation_pending'] = False
-                    state['status'] = 'canceled'
-                    canceled_req_id = state.get('client_request_id')
-            if canceled_req_id:
-                followup_outbox.sync_from_followup(session_id, canceled_req_id, status='canceled')
-            self.send_json(200, {'ok': True, 'decision': 'cancel'})
-            return
-        original = approve_board_request(session_id)
-        if not original:
-            self.send_json(409, {'error': '需求确认状态已变化'})
-            return
-        request_prompt = original
-        execution_request_id = "confirm_" + uuid.uuid4().hex
-        owner_provider = session_hosts.owner(session_id)['provider']
-        if owner_provider == 'trae':
-            with self.server.lock:
-                task = self.server.sessions.get(session_id)
-                state = self.server.followups.get(session_id)
-                if not task or task.get('status') != 'completed' or (not state) or (not state.get('confirmation_pending')):
-                    cancel_board_request(session_id)
-                    self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
-                    return
-                from trae_native_bridge import TraeNativeBridge
-                bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', request_id=execution_request_id)
-                state.update(client_request_id=execution_request_id, not_sent=False, status='starting', error=None, approval=None, confirmation_pending=False, confirmation_stage='executing', bridge=bridge, submitted_at=time.time(), updated_at=time.time())
-                self.server.record_followup_request(session_id, execution_request_id)
-            bridge.start()
-            self.send_json(202, {'ok': True, 'decision': 'confirm'})
-            return
-        with self.server.lock:
-            task = self.server.sessions.get(session_id)
-            state = self.server.followups.get(session_id)
-            if not task or task.get('status') != 'completed' or (not state) or (not state.get('confirmation_pending')):
-                cancel_board_request(session_id)
-                self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
-                return
-            task_snap = dict(task)
-            agy_hint = getattr(self.server, 'antigravity_transcripts', {}).get(session_id) if owner_provider == 'antigravity' else None
-            saved_model = state.get('model')
-            saved_effort = state.get('effort')
-            saved_transport = state.get('transport')
-            saved_images = [Path(p) for p in (state.get('image_paths') or []) if isinstance(p, str)]
-            state.update(client_request_id=execution_request_id, not_sent=False, status='starting', error=None, approval=None, confirmation_pending=False, confirmation_stage='executing', submitted_at=time.time(), updated_at=time.time())
-            self.server.record_followup_request(session_id, execution_request_id)
-        try:
-            if owner_provider == 'antigravity':
-                agy_eff = effective_antigravity_transport(task_snap, transcript_hint=agy_hint)
-                agy_origin = resolve_session_origin(task_snap, transcript_path=agy_hint)
-                can_sidecar = agy_origin['endpoint'] == 'antigravity_app' and agy_origin.get('sub_origin') != 'ide'
-                confirm_use_sidecar = can_sidecar and (saved_transport == 'app_sidecar' or agy_eff == 'app')
-            else:
-                confirm_use_sidecar = False
-            if confirm_use_sidecar:
-                envelope = antigravity_queue.delivery_text(request_prompt, execution_request_id)
-                dispatch_antigravity_sidecar_followup(self.server, session_id, {
-                    'provider': 'antigravity',
-                    'transport': 'app_sidecar',
-                    'request_id': execution_request_id,
-                    'prompt': envelope,
-                    'raw_prompt': request_prompt,
-                    'clean_prompt': editable_prompt(request_prompt),
-                    'model': None,
-                    'effort': None,
-                    'stage': 'executing',
-                    'image_paths': saved_images,
-                })
-            else:
-                launch_cli_followup_spec(self.server, session_id, {
-                    'provider': owner_provider,
-                    'request_id': execution_request_id,
-                    'prompt': request_prompt,
-                    'clean_prompt': editable_prompt(request_prompt),
-                    'model': saved_model,
-                    'effort': saved_effort,
-                    'stage': 'executing',
-                    'image_paths': saved_images,
-                })
-        except Exception as exc:
-            cancel_board_request(session_id)
-            self.server.update_followup(session_id, status='failed', error=str(exc)[:300])
-            self.send_json(503, {'error': f'启动执行轮次失败：{str(exc)[:300]}'})
-            return
-        self.send_json(202, {'ok': True, 'decision': 'confirm'})
+        status_code, body = resolve_session_confirmation(
+            self.server,
+            session_id,
+            decision,
+            launch_cli_followup=launch_cli_followup_spec,
+            dispatch_sidecar=dispatch_antigravity_sidecar_followup,
+        )
+        svc = getattr(self.server, '_feishu_service', None)
+        if svc is not None and status_code in (200, 202):
+            svc.trigger_scan()
+        self.send_json(status_code, body)
 
     def handle_approval(self, session_id):
         provider = session_hosts.owner(session_id)['provider']

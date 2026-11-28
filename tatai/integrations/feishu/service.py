@@ -23,6 +23,7 @@ import ipaddress
 import logging
 import re
 import secrets
+import socket
 import threading
 import time
 from urllib.parse import quote, urlsplit
@@ -159,6 +160,20 @@ def _duration_text(ms):
     if seconds >= 60:
         return '%d 分 %d 秒' % (seconds // 60, seconds % 60)
     return '%d 秒' % seconds
+
+
+def _tokens_text(tokens):
+    if not isinstance(tokens, (int, float)) or isinstance(tokens, bool) or tokens <= 0:
+        return ''
+    n = int(round(tokens))
+    if n >= 1_000_000:
+        return ('%.1fM tok' % (n / 1_000_000.0)).replace('.0M', 'M')
+    if n >= 1000:
+        return '%dK tok' % int(round(n / 1000.0))
+    return '%d tok' % n
+
+
+_MULTI_CHOICE_RE = re.compile(r'^q(\d+)_o([A-Za-z0-9_.:\-]+)$')
 
 
 def _host_label(provider=None, endpoint=None):
@@ -317,6 +332,8 @@ class FeishuService:
         self._inline_feishu_tickets = {}  # ticket_id -> event_id while Feishu callback decides
         self._questions = {}              # request_id -> record dict
         self._question_by_ticket = {}     # ticket_key -> request_id
+        self._confirmations = {}          # request_id -> confirmation record dict
+        self._confirmation_by_key = {}    # ckey -> request_id
         self._recent_board_answered = {}  # session_id -> timestamp
         self._test_cards = {}             # request_id -> test card record
         self._last_test_card = None
@@ -444,6 +461,44 @@ class FeishuService:
         if isinstance(ch, RelayFeishuChannel) and not ch.bound:
             return None
         return ch
+
+    def _card_device_label(self):
+        """Return short device identifier ONLY when multiple devices are bound, else ''."""
+        with self._lock:
+            ch = self._channel
+            lc = self._longconn
+        active_relay = ch if isinstance(ch, RelayFeishuChannel) else (lc if isinstance(lc, RelayFeishuChannel) else None)
+        hub_count = getattr(active_relay, 'bound_device_count', None) if active_relay is not None else None
+        multi = False
+        if isinstance(hub_count, int):
+            multi = hub_count > 1
+        else:
+            try:
+                peer_hub_fn = getattr(self.board, 'peer_hub', None)
+                hub = peer_hub_fn() if callable(peer_hub_fn) else None
+                if hub is not None and len(hub.list_peers()) >= 1:
+                    multi = True
+            except Exception:
+                pass
+        if not multi:
+            return ''
+        name = ''
+        try:
+            from tatai.remote import settings as remote_settings
+            rcfg = remote_settings.load_remote_settings(paths.DATA_DIR)
+            raw_name = str(rcfg.get('agent_name') or '').strip()
+            if raw_name and raw_name != '我的电脑':
+                name = raw_name
+        except Exception:
+            pass
+        if not name and active_relay is not None and active_relay.agent_name and active_relay.agent_name != '我的电脑':
+            name = active_relay.agent_name
+        if not name:
+            try:
+                name = socket.gethostname().split('.')[0].strip()
+            except OSError:
+                name = ''
+        return cards.clip(name or '本机', 18)
 
     # -- persistent direct_state (inside storage feishu_state table) --------------------------
 
@@ -1035,6 +1090,7 @@ class FeishuService:
         shared_open_id = ''
         shared_bot_name = 'Tower'
         shared_bot_state = 'idle'
+        shared_device_count = None
         pending_bind_code = None
         bind_code_expires_at = None
 
@@ -1044,6 +1100,7 @@ class FeishuService:
                 shared_open_id = str(lc_snap.get('open_id') or '') if shared_bound else ''
                 shared_bot_name = str(lc_snap.get('bot_name') or 'Tower')
                 shared_bot_state = str(lc_snap.get('bot_longconn_state') or 'idle')
+                shared_device_count = lc_snap.get('bound_device_count')
                 pending_bind_code = lc_snap.get('pending_code')
                 bind_code_expires_at = lc_snap.get('code_expires_at')
             elif recipient_set and recipient.get('type') == 'open_id':
@@ -1129,6 +1186,7 @@ class FeishuService:
             'shared_open_id': shared_open_id,
             'shared_bot_name': shared_bot_name,
             'shared_bot_state': shared_bot_state,
+            'shared_device_count': shared_device_count,
             'pending_bind_code': pending_bind_code,
             'bind_code_expires_at': bind_code_expires_at,
             'legacy_bridge_detected': legacy_present,
@@ -1493,14 +1551,20 @@ class FeishuService:
         detail = ticket.get('detail') if isinstance(ticket.get('detail'), dict) else {}
         cwd = detail.get('cwd') or task.get('cwd') or ''
         project_name = task.get('project_name') or ''
+        session_title = task.get('title') or ''
+        model = task.get('model') or ''
         host = _host_label(task.get('provider'), endpoint=endpoint)
         url = session_url(self.board, sid) if sid else ''
+        device = self._card_device_label()
         return {
             'session_id': sid,
             'endpoint': endpoint,
             'cwd': cwd,
             'project_name': project_name,
+            'session_title': session_title,
+            'model': model,
             'host': host,
+            'device': device,
             'url': url,
         }
 
@@ -1527,7 +1591,15 @@ class FeishuService:
         ):
             return
         tid = ticket['id']
-        notice = Notice('approval', {'ticket': ticket, 'url': ctx['url'], 'host': ctx['host']})
+        notice = Notice('approval', {
+            'ticket': ticket,
+            'url': ctx['url'],
+            'host': ctx['host'],
+            'device': ctx['device'],
+            'project': ctx['project_name'],
+            'session_title': ctx['session_title'],
+            'model': ctx['model'],
+        })
         try:
             delivery = channel.deliver(notice, idempotency_key='apr:' + tid)
         except Exception as exc:
@@ -1539,6 +1611,10 @@ class FeishuService:
                 'session_id': ctx['session_id'],
                 'url': ctx['url'],
                 'host': ctx['host'],
+                'device': ctx['device'],
+                'project': ctx['project_name'],
+                'session_title': ctx['session_title'],
+                'model': ctx['model'],
                 'state': ticket.get('state') or 'pending',
                 'at': self._clock(),
             }
@@ -1558,7 +1634,15 @@ class FeishuService:
         sid = ticket.get('session_id') or entry.get('session_id') or ''
         url = session_url(self.board, sid) if sid else entry.get('url') or ''
         host = entry.get('host') or _host_label(endpoint=ticket.get('endpoint'))
-        notice = Notice('approval', {'ticket': ticket, 'url': url, 'host': host})
+        notice = Notice('approval', {
+            'ticket': ticket,
+            'url': url,
+            'host': host,
+            'device': entry.get('device') or self._card_device_label(),
+            'project': entry.get('project') or '',
+            'session_title': entry.get('session_title') or '',
+            'model': entry.get('model') or '',
+        })
         try:
             channel.update(Delivery('feishu', message_id), notice)
         except Exception as exc:
@@ -1593,6 +1677,8 @@ class FeishuService:
             return self._handle_question_action(action)
         if action.kind == 'approval':
             return self._handle_approval_action(action)
+        if action.kind == 'confirmation':
+            return self._handle_confirmation_action(action)
         return ActionReply('暂不支持此操作', 'warning')
 
     def _handle_test_card_action(self, action):
@@ -1664,7 +1750,15 @@ class FeishuService:
         notice = None
         if ticket is not None:
             ctx = self._ticket_context(ticket)
-            notice = Notice('approval', {'ticket': ticket, 'url': ctx['url'], 'host': ctx['host']})
+            notice = Notice('approval', {
+                'ticket': ticket,
+                'url': ctx['url'],
+                'host': ctx['host'],
+                'device': ctx['device'],
+                'project': ctx['project_name'],
+                'session_title': ctx['session_title'],
+                'model': ctx['model'],
+            })
 
         if result.ok:
             deadline = float(self._runtime_options.get('handler_deadline') or 2.5)
@@ -1686,6 +1780,55 @@ class FeishuService:
             return ActionReply('审批票据不存在或看板已重启', 'warning')
         return ActionReply('该操作当前不可用，请到看板处理', 'error')
 
+    def _submit_question_answers(self, record, answers_map):
+        """Deliver resolved question answers to Claude, Antigravity, Codex CLI bridge, or Codex App IPC."""
+        provider = record['provider']
+        source = record.get('source') or provider
+        sid = record['session_id']
+        ticket_id = record['ticket_id']
+        resolved = False
+        if provider == 'claude':
+            waits = claude_waits(self.board)
+            resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
+            if resolved:
+                with self.board.lock:
+                    _clear_settled_followup(self.board, sid)
+        elif provider == 'antigravity':
+            waits = antigravity_waits(self.board)
+            resolved = waits.resolve(sid, 'question', ticket_id, answers_map)
+            if resolved:
+                with self.board.lock:
+                    _clear_settled_followup(self.board, sid)
+        elif source == 'codex_app':
+            qsvc = getattr(self.board, 'questions', None)
+            if qsvc is not None and callable(getattr(qsvc, 'answer', None)):
+                try:
+                    res = qsvc.answer(sid, {
+                        'question_id': ticket_id,
+                        'turn_id': record.get('turn_id') or '',
+                        'answers': answers_map,
+                        'client_request_id': 'feishu_' + secrets.token_hex(8),
+                    })
+                    resolved = bool(isinstance(res, dict) and res.get('ok'))
+                    if resolved:
+                        with self.board.lock:
+                            _clear_settled_followup(self.board, sid)
+                except Exception:
+                    resolved = False
+        elif provider == 'codex':
+            with self.board.lock:
+                fstate = self.board.followups.get(sid)
+                bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
+            if _is_bridge_with_questions(bridge):
+                try:
+                    bridge.answer_question({'question_id': ticket_id, 'answers': answers_map})
+                    resolved = True
+                    with self.board.lock:
+                        _clear_settled_followup(self.board, sid)
+                except (BridgeError, ValueError):
+                    resolved = False
+        return resolved
+
     def _handle_question_action(self, action):
         with self._lock:
             settings = dict(self._settings)
@@ -1699,53 +1842,76 @@ class FeishuService:
                 return ActionReply('该问题卡片已过期或看板已重启', 'warning')
             if record['state'] != 'pending':
                 return ActionReply('该问题已处理', 'warning', Notice('question', dict(record['card_data'])))
-            chosen_label = record['options_map'].get(action.choice)
-            if not chosen_label:
-                return ActionReply('无效选项，请到看板处理', 'error')
-            provider = record['provider']
-            sid = record['session_id']
-            ticket_id = record['ticket_id']
-            question_id = record['question_id']
-            original_question = record['original_question']
 
-        resolved = False
-        if provider == 'claude':
-            waits = claude_waits(self.board)
-            resolved = waits.resolve(sid, 'question', ticket_id, {original_question: chosen_label})
-            if resolved:
-                with self.board.lock:
-                    _clear_settled_followup(self.board, sid)
-        elif provider == 'antigravity':
-            waits = antigravity_waits(self.board)
-            resolved = waits.resolve(sid, 'question', ticket_id, {original_question: chosen_label})
-            if resolved:
-                with self.board.lock:
-                    _clear_settled_followup(self.board, sid)
-        elif provider == 'codex':
-            with self.board.lock:
-                fstate = self.board.followups.get(sid)
-                bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
-            if _is_bridge_with_questions(bridge):
-                try:
-                    bridge.answer_question({'question_id': ticket_id, 'answers': {question_id: chosen_label}})
-                    resolved = True
-                    with self.board.lock:
-                        _clear_settled_followup(self.board, sid)
-                except (BridgeError, ValueError):
-                    resolved = False
+            # Multi-question / multi-select interactive selection & confirmation flow.
+            if record.get('interactive_multi'):
+                q_specs = record.get('q_specs') or []
+                if action.choice == 'submit':
+                    selected_map = record.setdefault('selected', {})
+                    answers_map = {}
+                    summary_parts = []
+                    for qi, spec in enumerate(q_specs[:cards.MAX_QUESTIONS]):
+                        chosen_ids = list(selected_map.get(str(qi)) or [])
+                        labels = [spec['options_map'][oid] for oid in chosen_ids if oid in spec['options_map']]
+                        if not labels:
+                            return ActionReply('请先完成第 %d 题的选择' % (qi + 1), 'warning')
+                        joined = '、'.join(labels)
+                        key = spec['orig_question'] if record['provider'] in ('claude', 'antigravity') else spec['qid']
+                        answers_map[key] = joined
+                        summary_parts.append(joined)
+                    answer_summary = '；'.join(summary_parts)
+                else:
+                    match = _MULTI_CHOICE_RE.match(action.choice)
+                    if not match:
+                        return ActionReply('无效选项，请到看板处理', 'error')
+                    qi = int(match.group(1))
+                    oid = match.group(2)
+                    if qi < 0 or qi >= len(q_specs) or oid not in q_specs[qi]['options_map']:
+                        return ActionReply('无效选项，请到看板处理', 'error')
+                    spec = q_specs[qi]
+                    label = spec['options_map'][oid]
+                    selected_map = record.setdefault('selected', {})
+                    cur = list(selected_map.get(str(qi)) or [])
+                    if spec.get('multi'):
+                        if oid in cur:
+                            cur.remove(oid)
+                            toast_prefix = '已取消：'
+                        else:
+                            cur.append(oid)
+                            toast_prefix = '已勾选：'
+                    else:
+                        cur = [oid]
+                        toast_prefix = '已选择：'
+                    selected_map[str(qi)] = cur
+                    updated_data = dict(
+                        record['card_data'],
+                        selected={k: list(v) for k, v in selected_map.items()},
+                    )
+                    record['card_data'] = updated_data
+                    all_ready = all(bool(selected_map.get(str(i))) for i in range(min(len(q_specs), cards.MAX_QUESTIONS)))
+                    hint = '，请点「确认提交」' if all_ready else ''
+                    return ActionReply(toast_prefix + cards.clip(label, 24) + hint, 'info', Notice('question', updated_data))
+            else:
+                chosen_label = record['options_map'].get(action.choice)
+                if not chosen_label:
+                    return ActionReply('无效选项，请到看板处理', 'error')
+                key = record['original_question'] if record['provider'] in ('claude', 'antigravity') else record['question_id']
+                answers_map = {key: chosen_label}
+                answer_summary = chosen_label
 
+        resolved = self._submit_question_answers(record, answers_map)
         if resolved:
             with self._state_lock:
                 record['state'] = 'answered'
                 record['card_data'] = dict(
                     record['card_data'],
                     state='answered',
-                    answer=chosen_label,
+                    answer=answer_summary,
                     answered_via='feishu',
                 )
                 updated_data = dict(record['card_data'])
             self.board.bump_event_seq()
-            return ActionReply('已回答：' + cards.clip(chosen_label, 30), 'success', Notice('question', updated_data))
+            return ActionReply('已回答：' + cards.clip(answer_summary, 30), 'success', Notice('question', updated_data))
 
         # Already answered on board / expired / cancelled.
         final_state, final_answer, final_via = self._infer_question_resolution(record)
@@ -1759,6 +1925,59 @@ class FeishuService:
             )
             updated_data = dict(record['card_data'])
         return ActionReply('该问题已在别处处理或已过期', 'warning', Notice('question', updated_data))
+
+    def _handle_confirmation_action(self, action):
+        with self._lock:
+            settings = dict(self._settings)
+        allowed, reason = is_operator_allowed(settings, action.operator)
+        if not allowed:
+            return ActionReply(reason or '无权操作此确认卡片', 'error')
+
+        with self._state_lock:
+            record = self._confirmations.get(action.ref_id)
+            if record is None:
+                return ActionReply('该确认卡片已过期或看板已重启', 'warning')
+            if record['state'] != 'pending':
+                return ActionReply('该确认请求已处理', 'warning', Notice('confirmation', dict(record['card_data'])))
+            sid = record['session_id']
+            mode = record['mode']
+
+        if mode == 'checkpoint' and action.choice == 'resume_checkpoint':
+            try:
+                from tatai.core import team_orchestrator
+                team_orchestrator.start_team_turn(self.board, sid, prompt='', resume_checkpoint=True)
+                ok = True
+                err_msg = ''
+            except Exception as exc:
+                ok = False
+                err_msg = scrub(exc, 120)
+            if ok:
+                with self._state_lock:
+                    record['state'] = 'confirmed'
+                    record['card_data'] = dict(record['card_data'], state='confirmed', decided_via='feishu')
+                    updated_data = dict(record['card_data'])
+                return ActionReply('已确认继续执行下一阶段', 'success', Notice('confirmation', updated_data))
+            return ActionReply(err_msg or '阶段检查点已变化，请到看板处理', 'warning')
+
+        if mode == 'restatement' and action.choice in ('confirm', 'cancel'):
+            from tatai.core.dispatch import resolve_session_confirmation
+            status_code, body = resolve_session_confirmation(self.board, sid, action.choice)
+            if status_code in (200, 202):
+                new_state = 'confirmed' if action.choice == 'confirm' else 'cancelled'
+                with self._state_lock:
+                    record['state'] = new_state
+                    record['card_data'] = dict(record['card_data'], state=new_state, decided_via='feishu')
+                    updated_data = dict(record['card_data'])
+                toast = '已确认并开始执行' if action.choice == 'confirm' else '已取消本次需求'
+                return ActionReply(toast, 'success', Notice('confirmation', updated_data))
+            with self._state_lock:
+                record['state'] = 'expired'
+                record['card_data'] = dict(record['card_data'], state='expired')
+                updated_data = dict(record['card_data'])
+            return ActionReply(cards.clip((body or {}).get('error') or '该需求已在别处处理', 50),
+                               'warning', Notice('confirmation', updated_data))
+
+        return ActionReply('不支持的确认操作', 'error')
 
     # -- session scanner: seed, completions, errors, pending questions ------------------------
 
@@ -1869,22 +2088,26 @@ class FeishuService:
                 return
             sessions = self._visible_sessions()
             active_q_keys = set()
+            active_c_keys = set()
             for task in sessions:
                 try:
                     self._scan_task_questions(task, settings, channel, active_q_keys)
                 except Exception as exc:
                     log.warning('feishu question scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
                 try:
+                    self._scan_task_confirmations(task, settings, channel, active_c_keys)
+                except Exception as exc:
+                    log.warning('feishu confirmation scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
+                try:
                     self._scan_task_completion(task, settings, channel)
                 except Exception as exc:
                     log.warning('feishu completion scan failed for %s: %s', task.get('session_id'), scrub(exc, 140))
             self._reconcile_resolved_questions(active_q_keys, channel)
+            self._reconcile_resolved_confirmations(active_c_keys, channel)
         finally:
             self._scan_lock.release()
 
-    def _collect_pending_questions(self, task):
-        sid = task['session_id']
-        provider = task.get('provider') or 'codex'
+    def _collect_questions_for_sid(self, sid, provider, *, status=''):
         found = []
         if provider == 'claude':
             for ticket in claude_waits(self.board).pending(sid, 'question'):
@@ -1892,7 +2115,10 @@ class FeishuService:
                 found.append({
                     'ticket_key': 'claude:%s:%s' % (sid, ticket['id']),
                     'provider': 'claude',
+                    'source': 'claude',
+                    'session_id': sid,
                     'ticket_id': ticket['id'],
+                    'turn_id': ticket['id'],
                     'deadline': ticket.get('deadline'),
                     'questions': group.get('questions') or [],
                     'original_questions': (ticket.get('detail') or {}).get('questions') or [],
@@ -1903,7 +2129,10 @@ class FeishuService:
                 found.append({
                     'ticket_key': 'antigravity:%s:%s' % (sid, ticket['id']),
                     'provider': 'antigravity',
+                    'source': 'antigravity',
+                    'session_id': sid,
                     'ticket_id': ticket['id'],
+                    'turn_id': ticket['id'],
                     'deadline': ticket.get('deadline'),
                     'questions': group.get('questions') or [],
                     'original_questions': (ticket.get('detail') or {}).get('questions') or [],
@@ -1917,11 +2146,59 @@ class FeishuService:
                     found.append({
                         'ticket_key': 'codex:%s:%s' % (sid, group['id']),
                         'provider': 'codex',
+                        'source': 'codex',
+                        'session_id': sid,
                         'ticket_id': str(group['id']),
+                        'turn_id': str(group.get('turn_id') or ''),
                         'deadline': None,
                         'questions': group.get('questions') or [],
                         'original_questions': group.get('questions') or [],
                     })
+            if not found and status == 'running':
+                qsvc = getattr(self.board, 'questions', None)
+                if qsvc is not None and callable(getattr(qsvc, 'get', None)):
+                    should_probe = True
+                    factory = getattr(qsvc, 'client_factory', None)
+                    if getattr(factory, '__name__', '') == 'AppIPC':
+                        from pathlib import Path as _Path
+                        should_probe = (_Path.home() / '.codex' / 'ipc' / 'ipc.sock').exists()
+                    if should_probe:
+                        try:
+                            res = qsvc.get(sid)
+                        except Exception:
+                            res = None
+                        if isinstance(res, dict) and res.get('connected'):
+                            for group in res.get('pending') or ():
+                                if isinstance(group, dict) and group.get('questions'):
+                                    found.append({
+                                        'ticket_key': 'codex_app:%s:%s' % (sid, group['id']),
+                                        'provider': 'codex',
+                                        'source': 'codex_app',
+                                        'session_id': sid,
+                                        'ticket_id': str(group['id']),
+                                        'turn_id': str(group.get('turn_id') or ''),
+                                        'deadline': None,
+                                        'questions': group.get('questions') or [],
+                                        'original_questions': group.get('questions') or [],
+                                    })
+        return found
+
+    def _collect_pending_questions(self, task):
+        sid = task['session_id']
+        provider = task.get('provider') or 'codex'
+        found = self._collect_questions_for_sid(sid, provider, status=task.get('status') or '')
+        try:
+            from tatai.core import teams
+            if teams.is_team_session(sid):
+                tpub = teams.public_session_info(sid) or {}
+                wsid = tpub.get('active_worker_sid')
+                if wsid and wsid != sid:
+                    with self.board.lock:
+                        wtask = dict(self.board.sessions.get(wsid) or {})
+                    wprov = wtask.get('provider') or 'codex'
+                    found.extend(self._collect_questions_for_sid(wsid, wprov, status=wtask.get('status') or 'running'))
+        except Exception:
+            pass
         return found
 
     def _scan_task_questions(self, task, settings, channel, active_q_keys):
@@ -1937,6 +2214,7 @@ class FeishuService:
             project_name=task.get('project_name'),
             cwd=task.get('cwd'),
         )
+        device = self._card_device_label()
         for item in pending_items:
             tkey = item['ticket_key']
             active_q_keys.add(tkey)
@@ -1948,42 +2226,95 @@ class FeishuService:
             questions = item['questions']
             if not questions:
                 continue
-            orig_qs = item['original_questions']
+            orig_qs = item['original_questions'] or []
             request_id = 'q_' + secrets.token_hex(8)
-            options = []
-            options_map = {}
-            question_id = questions[0].get('id') or 'q0'
-            if len(questions) == 1:
-                q0 = questions[0]
-                question_text = q0.get('question') or ''
-                is_multi = bool(q0.get('multi') or (orig_qs and isinstance(orig_qs[0], dict) and orig_qs[0].get('multiSelect')))
-                raw_opts = [o for o in (q0.get('options') or [])
-                            if isinstance(o, dict) and isinstance(o.get('label'), str) and o['label'].strip()]
-                if not is_multi and raw_opts:
-                    for idx, opt in enumerate(raw_opts[:cards.MAX_OPTIONS]):
-                        label = opt['label'].strip()
-                        oid = str(idx)
-                        options.append({'id': oid, 'label': label})
-                        options_map[oid] = label
-                orig_q_text = (orig_qs[0]['question']
-                               if orig_qs and isinstance(orig_qs[0], dict) and isinstance(orig_qs[0].get('question'), str)
-                               else question_text)
-            else:
-                lines = ['%d. %s' % (i + 1, q.get('question') or '') for i, q in enumerate(questions)]
-                question_text = '\n'.join(lines) + '\n（共 %d 个问题，请打开看板作答）' % len(questions)
-                orig_q_text = question_text
 
+            q_specs = []
+            for qi, q in enumerate(questions):
+                if not isinstance(q, dict):
+                    continue
+                orig_q = orig_qs[qi] if qi < len(orig_qs) and isinstance(orig_qs[qi], dict) else {}
+                q_text = str(q.get('question') or orig_q.get('question') or '').strip()
+                orig_q_text = str(orig_q.get('question') or q_text)
+                is_multi = bool(
+                    q.get('multi')
+                    or q.get('multiSelect')
+                    or q.get('is_multi_select')
+                    or orig_q.get('multiSelect')
+                    or orig_q.get('is_multi_select')
+                    or orig_q.get('isMultiSelect')
+                )
+                opts = []
+                opt_map = {}
+                has_other = False
+                for oi, raw_opt in enumerate(q.get('options') or ()):
+                    if isinstance(raw_opt, str) and raw_opt.strip():
+                        label = raw_opt.strip()
+                        desc = ''
+                        is_other = False
+                    elif isinstance(raw_opt, dict) and isinstance(raw_opt.get('label'), str) and raw_opt['label'].strip():
+                        label = raw_opt['label'].strip()
+                        desc = str(raw_opt.get('description') or '').strip()
+                        is_other = bool(raw_opt.get('isOther') or raw_opt.get('is_other'))
+                    else:
+                        continue
+                    if is_other:
+                        has_other = True
+                        continue
+                    if len(opts) >= cards.MAX_OPTIONS:
+                        continue
+                    oid = str(len(opts))
+                    opts.append({'id': oid, 'label': label, 'description': desc, 'is_other': False})
+                    opt_map[oid] = label
+                q_specs.append({
+                    'qid': str(q.get('id') or f'q{qi}'),
+                    'question': q_text,
+                    'orig_question': orig_q_text,
+                    'multi': is_multi,
+                    'options': opts,
+                    'options_map': opt_map,
+                    'has_other': has_other,
+                })
+            if not q_specs:
+                continue
+
+            interactive_multi = (len(q_specs) > 1 or q_specs[0]['multi'])
             card_data = {
                 'request_id': request_id,
-                'question': question_text,
-                'options': options,
                 'title': task.get('title') or sid[:8],
                 'host': _host_label(task.get('provider'), endpoint=endpoint),
+                'provider': task.get('provider') or '',
+                'model': task.get('model') or '',
+                'device': device,
                 'endpoint': endpoint,
                 'project': task.get('project_name') or '',
                 'url': session_url(self.board, sid),
                 'state': 'pending',
             }
+            if interactive_multi:
+                card_data['questions'] = [
+                    {
+                        'id': spec['qid'],
+                        'question': spec['question'],
+                        'multi': spec['multi'],
+                        'options': list(spec['options']) + ([{'id': 'other', 'label': '其他', 'is_other': True}] if spec['has_other'] else []),
+                    }
+                    for spec in q_specs
+                ]
+                card_data['selected'] = {}
+                question_id = q_specs[0]['qid']
+                orig_q_text = q_specs[0]['orig_question']
+                options_map = q_specs[0]['options_map']
+            else:
+                spec0 = q_specs[0]
+                card_data['question'] = spec0['question']
+                card_data['options'] = list(spec0['options'])
+                if spec0['has_other']:
+                    card_data['has_other'] = True
+                question_id = spec0['qid']
+                orig_q_text = spec0['orig_question']
+                options_map = spec0['options_map']
+
             try:
                 delivery = channel.deliver(Notice('question', card_data), idempotency_key='q:' + tkey)
             except Exception as exc:
@@ -1993,11 +2324,16 @@ class FeishuService:
                 'request_id': request_id,
                 'ticket_key': tkey,
                 'provider': item['provider'],
-                'session_id': sid,
+                'source': item.get('source') or item['provider'],
+                'session_id': item.get('session_id') or sid,
                 'ticket_id': item['ticket_id'],
+                'turn_id': item.get('turn_id') or '',
                 'question_id': question_id,
                 'original_question': orig_q_text,
                 'options_map': options_map,
+                'q_specs': q_specs,
+                'interactive_multi': interactive_multi,
+                'selected': {},
                 'card_data': card_data,
                 'delivery': delivery,
                 'state': 'pending',
@@ -2007,6 +2343,126 @@ class FeishuService:
             with self._state_lock:
                 self._questions[request_id] = record
                 self._question_by_ticket[tkey] = request_id
+
+    def _scan_task_confirmations(self, task, settings, channel, active_c_keys):
+        """Push interactive confirmation cards for requirement-restatement gates and team checkpoints."""
+        sid = task['session_id']
+        endpoint = _session_endpoint(self.board, sid, task)
+        with self.board.lock:
+            fstate = dict(self.board.followups.get(sid) or {})
+
+        items = []
+        if task.get('status') == 'completed' and fstate.get('status') == 'completed' and fstate.get('confirmation_pending'):
+            req_tag = str(fstate.get('client_request_id') or task.get('turn_id') or int(fstate.get('updated_at') or 0))
+            final_msg = self._read_final_message(sid)
+            summary = _plain_summary((final_msg or {}).get('text') or fstate.get('original_prompt') or '请确认上方模型对需求的复述后开始执行。', 860)
+            items.append({
+                'ckey': 'confirm:%s:%s' % (sid, req_tag),
+                'mode': 'restatement',
+                'summary': summary,
+            })
+
+        try:
+            from tatai.core import teams
+            if teams.is_team_session(sid):
+                tpub = teams.public_session_info(sid) or {}
+                cp = tpub.get('checkpoint')
+                if cp:
+                    cp_tag = str((cp.get('id') if isinstance(cp, dict) else '') or tpub.get('round') or tpub.get('updated_at') or 'cp')
+                    cp_summary = (
+                        (cp.get('summary') or cp.get('message') or cp.get('prompt') or '')
+                        if isinstance(cp, dict) else str(cp)
+                    ) or '当前协同阶段已完成，确认后继续推进下一阶段。'
+                    items.append({
+                        'ckey': 'checkpoint:%s:%s' % (sid, cp_tag),
+                        'mode': 'checkpoint',
+                        'summary': _plain_summary(cp_summary, 860),
+                    })
+        except Exception:
+            pass
+
+        if not items:
+            return
+        allow_send = should_notify(
+            settings,
+            category='question',
+            endpoint=endpoint,
+            project_name=task.get('project_name'),
+            cwd=task.get('cwd'),
+        )
+        device = self._card_device_label()
+        for item in items:
+            ckey = item['ckey']
+            active_c_keys.add(ckey)
+            if not allow_send:
+                continue
+            with self._state_lock:
+                if ckey in self._confirmation_by_key:
+                    continue
+            request_id = 'cfm_' + secrets.token_hex(8)
+            card_data = {
+                'request_id': request_id,
+                'mode': item['mode'],
+                'summary': item['summary'],
+                'title': task.get('title') or sid[:8],
+                'host': _host_label(task.get('provider'), endpoint=endpoint),
+                'provider': task.get('provider') or '',
+                'model': task.get('model') or '',
+                'device': device,
+                'endpoint': endpoint,
+                'project': task.get('project_name') or '',
+                'url': session_url(self.board, sid),
+                'state': 'pending',
+            }
+            try:
+                delivery = channel.deliver(Notice('confirmation', card_data), idempotency_key='cfm:' + ckey)
+            except Exception as exc:
+                log.warning('feishu confirmation card deliver failed for %s: %s', sid, scrub(exc, 160))
+                continue
+            record = {
+                'request_id': request_id,
+                'ckey': ckey,
+                'session_id': sid,
+                'mode': item['mode'],
+                'card_data': card_data,
+                'delivery': delivery,
+                'state': 'pending',
+                'created_at': self._clock(),
+            }
+            with self._state_lock:
+                self._confirmations[request_id] = record
+                self._confirmation_by_key[ckey] = request_id
+
+    def _reconcile_resolved_confirmations(self, active_c_keys, channel):
+        to_update = []
+        with self._state_lock:
+            pending_records = [r for r in self._confirmations.values() if r['state'] == 'pending']
+        for record in pending_records:
+            if record['ckey'] in active_c_keys:
+                continue
+            sid = record['session_id']
+            with self.board.lock:
+                fstate = dict(self.board.followups.get(sid) or {})
+            if record['mode'] == 'restatement':
+                if fstate.get('confirmation_stage') == 'executing' or fstate.get('status') in ('starting', 'running'):
+                    final_state = 'confirmed'
+                elif fstate.get('status') == 'canceled':
+                    final_state = 'cancelled'
+                else:
+                    final_state = 'expired'
+            else:
+                final_state = 'confirmed'
+            with self._state_lock:
+                if record['state'] != 'pending':
+                    continue
+                record['state'] = final_state
+                record['card_data'] = dict(record['card_data'], state=final_state, decided_via='local')
+                to_update.append((record['delivery'], dict(record['card_data'])))
+        for delivery, card_data in to_update:
+            try:
+                channel.update(delivery, Notice('confirmation', card_data))
+            except Exception as exc:
+                log.warning('feishu confirmation card sync update failed: %s', scrub(exc, 160))
 
     def _infer_question_resolution(self, record):
         provider = record['provider']
@@ -2106,6 +2562,19 @@ class FeishuService:
                 self._save_state()
                 return
 
+        # If this completed turn is awaiting requirement confirmation, the interactive confirmation card
+        # already displays the restatement and confirm/cancel buttons; skip a duplicate completion card.
+        with self.board.lock:
+            fstate_now = self.board.followups.get(sid)
+            awaiting_confirm = bool(isinstance(fstate_now, dict) and fstate_now.get('confirmation_pending'))
+        if awaiting_confirm:
+            with self._state_lock:
+                self._state.setdefault('last_completion_keys', {})[sid] = key
+                if sid in self._state.setdefault('active_sessions', []):
+                    self._state['active_sessions'].remove(sid)
+            self._save_state()
+            return
+
         failed = bool(task.get('last_error'))
         category = 'error' if failed else 'completion'
         endpoint = _session_endpoint(self.board, sid, task)
@@ -2141,15 +2610,20 @@ class FeishuService:
         note = ('10 分钟内第 %d 次完成' % count) if count > 1 else ''
         url = session_url(self.board, sid)
         host = _host_label(task.get('provider'), endpoint=endpoint)
+        device = self._card_device_label()
         card_data = {
             'title': task.get('title') or sid[:8],
             'host': host,
+            'provider': task.get('provider') or '',
+            'model': task.get('model') or '',
+            'device': device,
             'endpoint': endpoint,
             'project': task.get('project_name') or '',
             'summary': summary_text,
             'url': url,
             'failed': failed,
             'duration': _duration_text(task.get('last_turn_duration_ms')),
+            'tokens': _tokens_text(task.get('last_turn_tokens')),
             'note': note,
         }
         with self.board.lock:
@@ -2176,6 +2650,9 @@ class FeishuService:
                 'count': count,
                 'title': card_data['title'],
                 'host': host,
+                'provider': card_data['provider'],
+                'model': card_data['model'],
+                'device': device,
                 'project': card_data['project'],
                 'url': url,
             }
@@ -2185,6 +2662,9 @@ class FeishuService:
             folded = {
                 'title': prev_card.get('title') or card_data['title'],
                 'host': prev_card.get('host') or host,
+                'provider': prev_card.get('provider') or card_data['provider'],
+                'model': prev_card.get('model') or card_data['model'],
+                'device': prev_card.get('device') or device,
                 'project': prev_card.get('project') or card_data['project'],
                 'url': url,
                 'superseded': True,

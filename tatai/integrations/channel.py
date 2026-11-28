@@ -22,8 +22,9 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional
 
 # completion: a session finished a turn.   question: the session waits for an answer.
-# approval: the session waits for a decision on an approval ticket.   text: a plain message.
-NOTICE_KINDS = ('completion', 'question', 'approval', 'text')
+# approval: the session waits for a decision on an approval ticket.
+# confirmation: the session waits for requirement / checkpoint confirmation.   text: a plain message.
+NOTICE_KINDS = ('completion', 'question', 'approval', 'confirmation', 'text')
 REPLY_LEVELS = ('info', 'success', 'warning', 'error')
 
 

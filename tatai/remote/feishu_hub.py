@@ -276,6 +276,11 @@ class RelayFeishuHub:
         for h in handles:
             asyncio.run_coroutine_threadsafe(h.send_json(msg), loop)
 
+    def _bound_device_count_for_open_id_locked(self, open_id):
+        if not open_id:
+            return 0
+        return sum(1 for info in self._bindings.values() if info.get('open_id') == open_id)
+
     def _notify_agent_binding(self, agent_id_hex):
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -283,6 +288,10 @@ class RelayFeishuHub:
         with self._lock:
             handle = self._agents.get(agent_id_hex)
             binding = dict(self._bindings[agent_id_hex]) if agent_id_hex in self._bindings else None
+            device_count = (
+                self._bound_device_count_for_open_id_locked(binding['open_id'])
+                if binding else 0
+            )
         if handle is None:
             return
         msg = {
@@ -290,13 +299,28 @@ class RelayFeishuHub:
             'bound': binding is not None,
             'open_id': binding['open_id'] if binding else '',
             'bound_at': binding['bound_at'] if binding else None,
+            'agent_name': binding.get('agent_name') if binding else '',
+            'bound_device_count': device_count,
         }
         asyncio.run_coroutine_threadsafe(handle.send_json(msg), loop)
+
+    def _notify_open_id_bindings(self, open_id, *, extra_agent_ids=()):
+        if not open_id and not extra_agent_ids:
+            return
+        with self._lock:
+            targets = set(extra_agent_ids)
+            if open_id:
+                for aid, info in self._bindings.items():
+                    if info.get('open_id') == open_id:
+                        targets.add(aid)
+        for aid in targets:
+            self._notify_agent_binding(aid)
 
     def _complete_binding(self, agent_id_hex, open_id, agent_name='我的电脑'):
         now = self._clock()
         clean_name = cards.clip(agent_name or '我的电脑', 48) or '我的电脑'
         with self._lock:
+            prev_open_id = (self._bindings.get(agent_id_hex) or {}).get('open_id') or ''
             self._bindings[agent_id_hex] = {
                 'open_id': open_id,
                 'bound_at': now,
@@ -309,7 +333,9 @@ class RelayFeishuHub:
                 if info['agent_id'] == agent_id_hex or info['expires_at'] <= now:
                     self._pending_cards.pop(tok, None)
         self._save_state()
-        self._notify_agent_binding(agent_id_hex)
+        self._notify_open_id_bindings(open_id, extra_agent_ids=(agent_id_hex,))
+        if prev_open_id and prev_open_id != open_id:
+            self._notify_open_id_bindings(prev_open_id)
         return clean_name
 
     # -- Feishu inbound events (worker threads of LongConnectionClient) ------------------------
@@ -531,6 +557,10 @@ class RelayFeishuHub:
         lc = self.longconn
         with self._lock:
             binding = dict(self._bindings[agent_id_hex]) if agent_id_hex in self._bindings else None
+            device_count = (
+                self._bound_device_count_for_open_id_locked(binding['open_id'])
+                if binding else 0
+            )
             pending_code = None
             code_expires_at = None
             for code, info in self._pending_codes.items():
@@ -547,6 +577,8 @@ class RelayFeishuHub:
             'bound': binding is not None,
             'open_id': binding['open_id'] if binding else '',
             'bound_at': binding['bound_at'] if binding else None,
+            'agent_name': binding.get('agent_name') if binding else '',
+            'bound_device_count': device_count,
             'pending_code': pending_code,
             'code_expires_at': code_expires_at,
         }
@@ -627,11 +659,27 @@ class RelayFeishuHub:
                     await handle.send_json(reply)
                 elif mtype == 'unbind':
                     with self._lock:
-                        existed = self._bindings.pop(agent_id_hex, None) is not None
-                    if existed:
+                        old_binding = self._bindings.pop(agent_id_hex, None)
+                    if old_binding is not None:
                         self._save_state()
                     await handle.send_json({'type': 'reply', 'req_id': req_id, 'ok': True, 'bound': False})
-                    self._notify_agent_binding(agent_id_hex)
+                    self._notify_open_id_bindings(
+                        (old_binding or {}).get('open_id') or '',
+                        extra_agent_ids=(agent_id_hex,),
+                    )
+                elif mtype == 'update_agent_name':
+                    clean_name = cards.clip(str(msg.get('agent_name') or ''), 48)
+                    changed_name = False
+                    if clean_name:
+                        with self._lock:
+                            b = self._bindings.get(agent_id_hex)
+                            if isinstance(b, dict) and b.get('agent_name') != clean_name:
+                                b['agent_name'] = clean_name
+                                changed_name = True
+                    if changed_name:
+                        self._save_state()
+                    if req_id:
+                        await handle.send_json({'type': 'reply', 'req_id': req_id, 'ok': True})
                 elif mtype == 'send_message':
                     reply = await asyncio.to_thread(self._do_send_message, agent_id_hex, msg)
                     reply.update({'type': 'reply', 'req_id': req_id})
