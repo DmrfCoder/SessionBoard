@@ -141,7 +141,8 @@ function navigateToTask(id,markAsRead=true){
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
     const task=tasks.find(x=>x.session_id===id);
     if(task&&typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
-      const navTitle=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();
+      const clean=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();
+      const navTitle=(task.project_name?task.project_name+' · ':'')+clean;
       if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
     }
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function'){

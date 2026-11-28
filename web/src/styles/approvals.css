@@ -181,7 +181,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   .approval-deny-input{font-size:16px}
   .permission-option-list{grid-template-columns:1fr}
   .composer-toolbar-controls{margin-left:0}
-  .permission-pill{font-size:11.5px}
+  .permission-pill{font-size:11px;padding:2px 8px}
 }
 @media(prefers-reduced-motion:reduce){
   .approval-btn,.permission-pill,.permission-pill .chevron,.permission-option{transition:none}

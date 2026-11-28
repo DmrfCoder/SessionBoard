@@ -550,15 +550,15 @@ test('Browser tab badge dynamically updates SVG favicon red badge (1..9, 9+) and
   mobileBadge.mount();
   mobileBadge.setCount(3);
   assert.equal(doc.title, '(3) Tower');
-  mobileBadge.setPageTitle('多设备绑定与丝滑切换');
-  assert.equal(doc.title, '多设备绑定与丝滑切换');
+  mobileBadge.setPageTitle('SessionBoard · 多设备绑定与丝滑切换');
+  assert.equal(doc.title, 'SessionBoard · 多设备绑定与丝滑切换');
   // Subsequent background list sync must preserve active session title
   mobileBadge.syncFromTasks(sampleTasks);
-  assert.equal(doc.title, '多设备绑定与丝滑切换');
+  assert.equal(doc.title, 'SessionBoard · 多设备绑定与丝滑切换');
   // Desktop viewport formats with unread count + session name + Tower brand
   isMobile = false;
   mqChange?.();
-  assert.equal(doc.title, '(3) 多设备绑定与丝滑切换 · Tower');
+  assert.equal(doc.title, '(3) SessionBoard · 多设备绑定与丝滑切换 · Tower');
   // Returning to list view restores base title
   isMobile = true;
   mqChange?.();

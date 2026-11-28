@@ -134,13 +134,18 @@
 .computer-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:1500;padding:8px 16px;border-radius:999px;background:rgba(24,24,27,.92);color:#fff;font-size:12.5px;font-weight:580;box-shadow:0 10px 30px rgba(15,23,42,.22);backdrop-filter:blur(8px);pointer-events:none;animation:computer-pop-in .16s ease}
 
 @media(max-width:760px){
+  .computer-switcher-slot{margin-top:10px}
+  .computer-switcher-btn{height:38px;border-radius:11px;padding:0 11px;font-size:13.5px;background:var(--bg-canvas);border-color:var(--border-subtle);box-shadow:none}
+  .computer-switcher-btn:active{background:var(--bg-hover)}
+  .computer-status-banner{padding:8px 14px;gap:8px;font-size:12px}
   .computer-popover-backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(2px)}
   .computer-popover{top:auto!important;left:0!important;right:0;bottom:0;width:100%;max-height:78dvh;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
   .computer-sheet-handle{display:block}
   .computer-shortcut-hint,.computer-kbd{display:none}
   .computer-icon-act{opacity:1;width:30px;height:30px}
   .computer-field-input{font-size:16px}
-  .computer-bind-backdrop{padding:12px}
+  .computer-bind-backdrop{padding:0;align-items:flex-end}
+  .computer-bind-modal{width:100%;max-height:90dvh;overflow-y:auto;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
 }
 @media(prefers-reduced-motion:reduce){
   .computer-popover,.computer-bind-modal,.computer-toast,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}

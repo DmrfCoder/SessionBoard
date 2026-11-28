@@ -147,7 +147,7 @@ function showTask(){
   $('detail-title').textContent=fullTitle;
   $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
   if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
-    const navTitle=task?(cleanTitle||String(task.title||'').trim()):'';
+    const navTitle=task?fullTitle:'';
     if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
   }
   syncTitleEditorUI(guest?null:task);

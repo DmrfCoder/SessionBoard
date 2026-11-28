@@ -191,11 +191,15 @@
 .cn-summary-pills{display:flex;flex-wrap:wrap;gap:8px}
 
 @media (max-width:760px){
-  .cn-modal-backdrop{padding:8px}
-  .cn-modal{max-height:94dvh;border-radius:16px}
+  .console-nav-btn{height:36px;border-radius:10px;font-size:12.5px}
+  .cn-modal-backdrop{padding:0;align-items:flex-end}
+  .cn-modal{width:100%;max-height:92dvh;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
   .cn-settings-shell{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
-  .cn-tabs{flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid var(--border-subtle);padding:8px}
-  .cn-tab-btn{white-space:nowrap;flex:none}
+  .cn-tabs{flex-direction:row;overflow-x:auto;scrollbar-width:none;border-right:0;border-bottom:1px solid var(--border-subtle);padding:8px 12px;gap:6px}
+  .cn-tabs::-webkit-scrollbar{display:none}
+  .cn-tab-btn{white-space:nowrap;flex:none;padding:7px 12px;border-radius:999px;font-size:12.5px}
+  .cn-body{padding:14px 16px 20px}
+  .cn-input,.cn-select{font-size:16px;min-height:38px}
   .cn-wizard-bar{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 @media(prefers-reduced-motion:reduce){.cn-modal{animation:none}}

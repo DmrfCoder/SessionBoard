@@ -110,6 +110,13 @@
 .share-item-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .share-revoke-btn{color:#B91C1C!important;border-color:#FECACA!important}
 .share-empty{font-size:12.5px;color:var(--text-tertiary);padding:8px 0}
+@media (max-width:760px){
+  .share-modal-backdrop{padding:0;align-items:flex-end}
+  .share-modal{width:100%;max-height:90dvh;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
+  .share-modal-head{padding:16px 18px 12px}
+  .share-modal-body{padding:14px 18px 18px}
+  .share-field input{font-size:16px}
+}
 @media (max-width:640px){
   .share-policy-grid,.share-row-2,.share-seg{grid-template-columns:1fr}
 }
