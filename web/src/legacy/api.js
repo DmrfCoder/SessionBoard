@@ -1,7 +1,7 @@
 // Reading board replies: bounded JSON reads and readable errors.
 
 // Keep the deadline active until the JSON has arrived. Public reads traverse the reverse tunnel.
-async function fetchBoardJson(path,options={},timeout=boardBase?20000:8000){
+async function fetchBoardJson(path,options={},timeout=(boardBase||(typeof Tatai!=='undefined'&&Tatai.computers?.isActiveRemote?.()))?20000:8000){
   const controller=new AbortController(),outer=options.signal;
   const abort=()=>controller.abort();
   const timer=setTimeout(abort,timeout);

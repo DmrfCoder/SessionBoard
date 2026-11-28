@@ -20,6 +20,7 @@ from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
 from tatai.web.handlers.feishu import FeishuHandlers
 from tatai.web.handlers.followups import FollowupHandlers
+from tatai.web.handlers.peers import PeerHandlers
 from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.remote import RemoteHandlers
 from tatai.web.handlers.sessions import SessionHandlers
@@ -282,7 +283,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

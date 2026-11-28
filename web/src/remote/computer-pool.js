@@ -1,0 +1,434 @@
+// Multi-Computer E2EE Pool for the Remote Web Shell (`shell.js`).
+// Manages warm RelayConnection + RelayTransport instances across multiple paired computers,
+// providing zero-reload hot-swap switching, background online/activity presence, custom aliases,
+// in-board 6-digit PIN binding, and graceful removal.
+
+import {createRelayTransport} from '../net/relay.js';
+import {RelayConnection} from './connection.js';
+import {findBoardBaseMeta, openLink} from './link.js';
+import {defaultDeviceName} from './pairing.js';
+import {pinErrorMessage, unlockDeviceWithPin} from './pin-unlock.js';
+import {forgetActive, listRecords, recordProblem, rememberActive} from './records.js';
+
+const ALIAS_STORAGE_KEY = 'tatai.computer.aliases';
+const MAX_WARM_CONNECTIONS = 4;
+const BG_PROBE_INTERVAL_MS = 30000;
+
+function readAliases(storage) {
+  try {
+    const raw = storage?.getItem?.(ALIAS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAliases(storage, map) {
+  try {
+    storage?.setItem?.(ALIAS_STORAGE_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function extractSlugInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  if (text.includes('://')) {
+    try {
+      const u = new URL(text);
+      const segs = u.pathname.split('/').filter(Boolean);
+      return segs.length ? segs[segs.length - 1].toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  }
+  const clean = text.replace(/^\/+|\/+$/g, '');
+  if (clean.includes('/')) return clean.split('/').pop().toLowerCase();
+  return clean.toLowerCase();
+}
+
+export function createComputerPool({
+  endpoint,
+  keys,
+  doc = globalThis.document,
+  win = globalThis,
+  relayBase = '',
+  primaryConnection,
+  primaryTransport,
+  net,
+  onActiveConnectionChange = null,
+  onEmpty = null,
+} = {}) {
+  const storage = (() => {
+    try { return win.localStorage; } catch { return null; }
+  })();
+  const aliases = readAliases(storage);
+  const entries = new Map();
+  const order = [];
+  const listeners = new Set();
+  const switchListeners = new Set();
+
+  let activeId = null;
+  let primaryUsed = false;
+  let probeTimer = 0;
+
+  function displayNameOf(entry) {
+    const custom = (aliases[entry.id] || entry.record?.alias || '').trim();
+    const agent = entry.connection?.status?.agentName || entry.record?.agentName || entry.record?.slug || '我的电脑';
+    return custom || agent;
+  }
+
+  function toPublicItem(entry) {
+    const st = entry.connection?.status || {state: 'idle', reason: null};
+    let state = st.state || 'idle';
+    if (state === 'waiting' && st.reason === 'offline') state = 'offline';
+    if (state === 'stopped' && (st.reason === 'revoked' || st.reason === 'keyLost')) state = st.reason;
+    const agentName = st.agentName || entry.record?.agentName || entry.record?.slug || '我的电脑';
+    return {
+      id: entry.id,
+      kind: 'remote',
+      name: displayNameOf(entry),
+      agentName,
+      alias: (aliases[entry.id] || entry.record?.alias || '').trim(),
+      slug: entry.record?.slug || '',
+      relayUrl: '',
+      state,
+      reason: st.reason || null,
+      pairedAt: entry.record?.pairedAt || 0,
+      totalCount: entry.metrics.total,
+      runningCount: entry.metrics.running,
+      unreadCount: entry.metrics.unread,
+      pendingCount: entry.metrics.pending,
+    };
+  }
+
+  function list() {
+    return order.map((id) => entries.get(id)).filter(Boolean).map(toPublicItem);
+  }
+
+  function notify() {
+    const snap = list();
+    for (const fn of listeners) {
+      try { fn(snap, activeId); } catch {}
+    }
+  }
+
+  function ensureEntry(record, {usePrimary = false} = {}) {
+    if (!record?.agentId) return null;
+    const id = record.agentId;
+    let entry = entries.get(id);
+    if (entry) {
+      entry.record = {...entry.record, ...record};
+      return entry;
+    }
+    let conn;
+    let tr;
+    if (usePrimary && !primaryUsed && primaryConnection && primaryTransport) {
+      primaryUsed = true;
+      conn = primaryConnection;
+      tr = primaryTransport;
+    } else {
+      conn = new RelayConnection({url: endpoint, store: keys});
+      tr = createRelayTransport({connection: conn, document: doc});
+    }
+    entry = {
+      id,
+      record: {...record},
+      connection: conn,
+      transport: tr,
+      started: false,
+      lastUsedAt: Date.now(),
+      metrics: {total: 0, running: 0, unread: 0, pending: 0},
+    };
+    conn.subscribe((status) => {
+      if (status.agentName && entry.record.agentName !== status.agentName) {
+        entry.record.agentName = status.agentName;
+      }
+      notify();
+      if (status.state === 'connected' && entry.id !== activeId) {
+        probeBackgroundEntry(entry);
+      }
+    });
+    entries.set(id, entry);
+    if (!order.includes(id)) order.push(id);
+    return entry;
+  }
+
+  async function probeBackgroundEntry(entry) {
+    if (!entry || entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
+    try {
+      const res = await entry.transport.request('/api/sessions', {method: 'GET'});
+      if (!res?.ok) return;
+      const data = await res.json();
+      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+      const active = sessions.filter((s) => s && !s.board_archived);
+      entry.metrics = {
+        total: active.length,
+        running: active.filter((s) => s.status === 'running').length,
+        unread: active.filter((s) => s.unread).length,
+        pending: active.filter((s) => s.needs_approval || Number(s.pending_approvals || 0) > 0 || s.awaiting === 'question').length,
+      };
+      notify();
+    } catch {
+      // background probe is strictly best-effort
+    }
+  }
+
+  function startWarmConnections() {
+    // Keep active + up to (MAX_WARM_CONNECTIONS - 1) most-recently-used peers warm.
+    const sorted = [...entries.values()].sort((a, b) => {
+      if (a.id === activeId) return -1;
+      if (b.id === activeId) return 1;
+      return (b.lastUsedAt || 0) - (a.lastUsedAt || 0);
+    });
+    sorted.forEach((entry, idx) => {
+      if (idx < MAX_WARM_CONNECTIONS) {
+        if (!entry.started) {
+          entry.started = true;
+          entry.connection.start(entry.id);
+        }
+      }
+    });
+  }
+
+  function updateBrowserUrl(record) {
+    const slug = record?.slug || '';
+    const target = slug ? `${relayBase}/${slug}/` : `${relayBase}/`;
+    try {
+      const meta = findBoardBaseMeta(doc);
+      if (meta?.setAttribute) meta.setAttribute('content', slug ? `${relayBase}/${slug}` : relayBase);
+      if (win.history?.replaceState && win.location?.pathname !== target) {
+        win.history.replaceState(win.history.state, '', target);
+      }
+    } catch {}
+  }
+
+  function init(activeRecord, allRecords = []) {
+    const valid = (allRecords || []).filter((r) => r && !recordProblem(r));
+    if (activeRecord && !valid.some((r) => r.agentId === activeRecord.agentId)) {
+      valid.unshift(activeRecord);
+    }
+    const activeEntry = ensureEntry(activeRecord, {usePrimary: true});
+    for (const rec of valid) {
+      if (rec.agentId !== activeRecord.agentId) ensureEntry(rec);
+    }
+    activeId = activeEntry.id;
+    activeEntry.lastUsedAt = Date.now();
+    rememberActive(activeId);
+    onActiveConnectionChange?.(activeEntry.connection, activeEntry.record);
+    startWarmConnections();
+    if (!probeTimer && typeof win.setInterval === 'function') {
+      probeTimer = win.setInterval(() => {
+        for (const entry of entries.values()) {
+          if (entry.id !== activeId && entry.connection?.status?.state === 'connected') {
+            probeBackgroundEntry(entry);
+          }
+        }
+      }, BG_PROBE_INTERVAL_MS);
+    }
+    notify();
+    return toPublicItem(activeEntry);
+  }
+
+  async function switchTo(targetId) {
+    const nextEntry = entries.get(targetId);
+    if (!nextEntry) return null;
+    if (targetId === activeId) {
+      nextEntry.connection.nudge?.();
+      return toPublicItem(nextEntry);
+    }
+    const prevId = activeId;
+    const prevEntry = entries.get(prevId);
+    const prevPub = prevEntry ? toPublicItem(prevEntry) : null;
+
+    activeId = targetId;
+    nextEntry.lastUsedAt = Date.now();
+    rememberActive(activeId);
+
+    // Restart connection cleanly if it was previously stopped/revoked after re-bind.
+    if (!nextEntry.started) {
+      nextEntry.started = true;
+      nextEntry.connection.start(nextEntry.id);
+    } else if (nextEntry.connection.status.state === 'waiting') {
+      nextEntry.connection.nudge();
+    }
+
+    net.use(nextEntry.transport);
+    onActiveConnectionChange?.(nextEntry.connection, nextEntry.record);
+    updateBrowserUrl(nextEntry.record);
+    const nextPub = toPublicItem(nextEntry);
+    notify();
+
+    const detail = {id: activeId, prevId, next: nextPub, prev: prevPub};
+    for (const fn of switchListeners) {
+      try { await fn(detail); } catch {}
+    }
+    return nextPub;
+  }
+
+  async function bind({slug, pin, alias = ''}) {
+    const cleanSlug = extractSlugInput(slug);
+    if (!cleanSlug) {
+      const err = new Error('请填写有效的专属链接或后缀');
+      err.userMessage = err.message;
+      throw err;
+    }
+    const deviceName = defaultDeviceName(win.navigator?.userAgent ?? '', {
+      touch: (win.navigator?.maxTouchPoints ?? 0) > 1,
+    });
+    let record;
+    try {
+      record = await unlockDeviceWithPin({
+        slug: cleanSlug,
+        pin,
+        deviceName,
+        shellBase: relayBase,
+        store: keys,
+        openLink: ({store}) => openLink({url: endpoint, store}),
+      });
+    } catch (err) {
+      if (!err?.userMessage) {
+        const wrapped = new Error(pinErrorMessage(err));
+        wrapped.userMessage = wrapped.message;
+        throw wrapped;
+      }
+      throw err;
+    }
+    const cleanAlias = String(alias || '').trim().slice(0, 48);
+    if (cleanAlias) {
+      aliases[record.agentId] = cleanAlias;
+      writeAliases(storage, aliases);
+    }
+    // If re-authenticating an existing agent whose old connection stopped, rebuild its connection.
+    const existing = entries.get(record.agentId);
+    if (existing) {
+      try { existing.connection.stop('replaced'); } catch {}
+      try { existing.transport.dispose(); } catch {}
+      entries.delete(record.agentId);
+    }
+    const entry = ensureEntry(record);
+    await switchTo(entry.id);
+    return toPublicItem(entry);
+  }
+
+  async function rename(id, alias) {
+    const entry = entries.get(id);
+    if (!entry) return null;
+    const clean = String(alias || '').trim().slice(0, 48);
+    if (clean) aliases[id] = clean;
+    else delete aliases[id];
+    writeAliases(storage, aliases);
+    notify();
+    return toPublicItem(entry);
+  }
+
+  async function remove(id) {
+    const entry = entries.get(id);
+    if (!entry) return false;
+    try { entry.connection.stop('removed'); } catch {}
+    try { entry.transport.dispose(); } catch {}
+    entries.delete(id);
+    const idx = order.indexOf(id);
+    if (idx >= 0) order.splice(idx, 1);
+    delete aliases[id];
+    writeAliases(storage, aliases);
+    await keys.delete(id).catch(() => {});
+
+    if (activeId === id) {
+      forgetActive();
+      const nextId = order[0] || null;
+      if (nextId) {
+        await switchTo(nextId);
+      } else {
+        activeId = null;
+        notify();
+        onEmpty?.();
+      }
+    } else {
+      notify();
+    }
+    return true;
+  }
+
+  function reconnect(id) {
+    const entry = entries.get(id || activeId);
+    entry?.connection?.nudge?.();
+    return entry ? toPublicItem(entry) : null;
+  }
+
+  function nudgeAll() {
+    for (const entry of entries.values()) {
+      if (entry.started) entry.connection.nudge?.();
+    }
+  }
+
+  function reportActiveMetrics({total = 0, running = 0, unread = 0, pending = 0} = {}) {
+    const entry = entries.get(activeId);
+    if (!entry) return;
+    if (
+      entry.metrics.total === total
+      && entry.metrics.running === running
+      && entry.metrics.unread === unread
+      && entry.metrics.pending === pending
+    ) return;
+    entry.metrics = {total, running, unread, pending};
+    notify();
+  }
+
+  async function syncRecordsFromStore() {
+    const fresh = await listRecords(keys).catch(() => []);
+    for (const rec of fresh) {
+      if (!recordProblem(rec) && !entries.has(rec.agentId)) {
+        ensureEntry(rec);
+      }
+    }
+    notify();
+  }
+
+  function dispose() {
+    if (probeTimer) {
+      win.clearInterval?.(probeTimer);
+      probeTimer = 0;
+    }
+    for (const entry of entries.values()) {
+      try { entry.connection.stop('disposed'); } catch {}
+      try { entry.transport.dispose(); } catch {}
+    }
+    entries.clear();
+  }
+
+  return {
+    mode: 'relay',
+    canCustomizeRelay: false,
+    defaultRelayUrl: () => '',
+    init,
+    list,
+    active: () => {
+      const e = entries.get(activeId);
+      return e ? toPublicItem(e) : null;
+    },
+    activeId: () => activeId,
+    activeConnection: () => entries.get(activeId)?.connection || primaryConnection,
+    isActiveRemote: () => true,
+    switchTo,
+    bind,
+    rename,
+    remove,
+    reconnect,
+    nudgeAll,
+    refreshPeers: syncRecordsFromStore,
+    reportActiveMetrics,
+    subscribe(fn) {
+      if (typeof fn !== 'function') return () => {};
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    subscribeSwitch(fn) {
+      if (typeof fn !== 'function') return () => {};
+      switchListeners.add(fn);
+      return () => switchListeners.delete(fn);
+    },
+    dispose,
+  };
+}

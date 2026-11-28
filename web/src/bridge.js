@@ -4,13 +4,16 @@
 //
 //   Tatai.net        the transport facade (web/src/net/transport.js): request, upload, canStream, events,
 //                    image, plus use() to switch transports and the current `transport`.
+//   Tatai.computers  local multi-computer hub facade (talks only to local `/api/peers*` via DirectTransport).
 //   Tatai.i18n       UI copy dictionary and `t(key, vars)` helper (web/src/i18n/zh-CN.js).
 //   Tatai.approvals  unified approval ticket cards & composer permission tier UI (web/src/approvals/).
-//   Tatai.settings   six-tab local console settings modal (web/src/settings/).
+//   Tatai.settings   seven-tab console settings modal (web/src/settings/).
 //   Tatai.health     four-host & channel health panel + one-click repair (web/src/health/).
 //   Tatai.onboarding first-run six-step onboarding wizard (web/src/onboarding/).
 import {createApprovals} from './approvals/index.js';
 import {createCapabilities} from './capabilities.js';
+import {createLocalComputerManager} from './computers/local-manager.js';
+import {mountComputerSwitcher} from './computers/switcher.js';
 import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
 import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, createIdbImageStore} from './net/index.js';
@@ -18,6 +21,7 @@ import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
 import {createTabBadge} from './tab-badge.js';
 
+const doc = globalThis.document;
 const capabilities = createCapabilities({isRelay: false});
 const base = pageBase();
 const canCacheImages = typeof globalThis.indexedDB === 'object' && globalThis.indexedDB !== null
@@ -29,21 +33,68 @@ const directImages = canCacheImages ? new ImageCache({
   fetchImage: path => directFetch(boardPath(base, path), {headers: {Accept: 'image/*'}}),
   store: createIdbImageStore(),
 }) : null;
-const net = createNet(createDirectTransport({base, fetch: directFetch, images: directImages}));
-if (directImages && typeof globalThis.addEventListener === 'function') {
-  globalThis.addEventListener('pagehide', event => { if (!event.persisted) directImages.dispose(); });
-}
+const localTransport = createDirectTransport({base, fetch: directFetch, images: directImages});
+const net = createNet(localTransport);
+const sessionStore = (() => {
+  try { return globalThis.sessionStorage; } catch { return null; }
+})();
+const computers = createLocalComputerManager({
+  base,
+  directFetch,
+  localTransport,
+  net,
+  capabilities,
+  canCacheImages,
+  storage: sessionStore,
+});
+
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities});
-const settings = createSettings({net, i18n, isRelay: false});
-const health = createHealth({net, i18n, isRelay: false, capabilities});
+const settings = createSettings({
+  net,
+  i18n,
+  isRelay: false,
+  isRemote: () => computers.isActiveRemote(),
+  activeComputerName: () => computers.active()?.name || '',
+});
+const health = createHealth({
+  net,
+  i18n,
+  isRelay: false,
+  isRemote: () => computers.isActiveRemote(),
+  capabilities,
+});
 const onboarding = createOnboarding({net, i18n, isRelay: false});
-const tabBadge = createTabBadge({document: globalThis.document});
+const tabBadge = createTabBadge({document: doc});
 tabBadge.mount();
+
+const switcher = mountComputerSwitcher({
+  manager: computers,
+  doc,
+  win: globalThis,
+  onOpenLocalRemoteSettings: async () => {
+    if (computers.isActiveRemote()) await computers.switchTo('local');
+    settings.open('remote');
+  },
+});
+if (switcher) {
+  computers.start();
+}
+
+if (typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener('pagehide', event => {
+    if (!event.persisted) {
+      switcher?.dispose?.();
+      computers.dispose();
+      directImages?.dispose();
+    }
+  });
+}
 
 globalThis.Tatai = {
   capabilities,
   net,
+  computers,
   i18n,
   approvals,
   settings,

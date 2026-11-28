@@ -167,6 +167,10 @@ class Board(ThreadingHTTPServer):
         self._relay_runtime_options = {}
         self._share_store = None
         self._share_store_dir = None
+        self._peer_hub_lock = threading.RLock()
+        self._peer_hub = None
+        self._peer_hub_dir = None
+        self._peer_hub_options = {}
         self._feishu_lock = threading.RLock()
         self._feishu_service = None
         self._feishu_runtime_options = {}
@@ -871,6 +875,47 @@ class Board(ThreadingHTTPServer):
         if service is not None:
             service.notify_question_answered(session_id)
 
+    def set_peer_hub_options(self, **options):
+        """Non-persisted runtime overrides for PeerHub (used by tests for loopback relay / TLS CA)."""
+        allowed = {'allow_insecure_loopback', 'ssl_context'}
+        unknown = set(options) - allowed
+        if unknown:
+            raise ValueError('unknown peer_hub options: %s' % ', '.join(sorted(unknown)))
+        with self._peer_hub_lock:
+            self._peer_hub_options.update(options)
+            hub = self._peer_hub
+        if hub is not None:
+            if 'allow_insecure_loopback' in options:
+                hub.allow_insecure_loopback = bool(options['allow_insecure_loopback'])
+            if 'ssl_context' in options:
+                hub.ssl_context = options['ssl_context']
+
+    def peer_hub(self):
+        with self._peer_hub_lock:
+            data_dir = paths.DATA_DIR
+            if self._peer_hub is None or self._peer_hub_dir != data_dir:
+                old = self._peer_hub
+                if old is not None:
+                    try:
+                        old.stop()
+                    except Exception:
+                        pass
+                from tatai.remote.peer_hub import PeerHub
+                self._peer_hub = PeerHub(
+                    data_dir,
+                    allow_insecure_loopback=bool(self._peer_hub_options.get('allow_insecure_loopback', False)),
+                    ssl_context=self._peer_hub_options.get('ssl_context'),
+                )
+                self._peer_hub_dir = data_dir
+            return self._peer_hub
+
+    def stop_peer_hub(self):
+        with self._peer_hub_lock:
+            hub = self._peer_hub
+            self._peer_hub = None
+        if hub is not None:
+            hub.stop()
+
     def server_close(self):
         approvals = getattr(self, 'approvals', None)
         if approvals is not None and hasattr(approvals, 'close'):
@@ -878,6 +923,10 @@ class Board(ThreadingHTTPServer):
                 approvals.close()
             except Exception:
                 pass
+        try:
+            self.stop_peer_hub()
+        except Exception:
+            pass
         try:
             self.stop_feishu()
         except Exception:

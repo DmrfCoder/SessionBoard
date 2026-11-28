@@ -16,7 +16,8 @@
     "approvals.css",
     "console.css",
     "teams.css",
-    "shares.css"
+    "shares.css",
+    "computers.css"
   ],
   "legacy": [
     "base-path.js",
@@ -74,6 +75,7 @@
     "approvals-bindings.js",
     "new-task-modal-bindings.js",
     "console-bindings.js",
+    "computer-switch.js",
     "boot.js"
   ]
 }

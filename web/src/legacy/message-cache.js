@@ -3,25 +3,28 @@
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
-  function remember(id,entry){
-    memory.delete(id);
-    memory.set(id,entry);
+  const scopedKey=id=>(typeof activeComputerScope==='function'?activeComputerScope():'')+id;
+  function remember(key,entry){
+    memory.delete(key);
+    memory.set(key,entry);
     while(memory.size>limit)memory.delete(memory.keys().next().value)
   }
   return{
-    peek(id){return memory.get(id)||null},
+    peek(id){return memory.get(scopedKey(id))||null},
     async load(id){
-      if(memory.has(id))return memory.get(id);
+      const key=scopedKey(id);
+      if(memory.has(key))return memory.get(key);
       try{
-        const entry=await store?.get(id);
-        if(entry&&Array.isArray(entry.messages)&&!memory.has(id))remember(id,entry);
-        return memory.get(id)||null
+        const entry=await store?.get(key);
+        if(entry&&Array.isArray(entry.messages)&&!memory.has(key))remember(key,entry);
+        return memory.get(key)||null
       }catch(e){return null}
     },
     save(id,messages,revision,stamp=null){
+      const key=scopedKey(id);
       const entry={messages,revision,stamp,savedAt:Date.now()};
-      remember(id,entry);
-      try{store?.put(id,entry,limit)?.catch?.(()=>{})}catch(e){}
+      remember(key,entry);
+      try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
     }}
 }
 

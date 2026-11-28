@@ -1,0 +1,282 @@
+"""Local-only HTTP handlers for managing and proxying bound multi-computer peers.
+
+Security boundary:
+- Every ``/api/peers*`` route requires ``principal.is_local == True`` (local browser cookie or local tool).
+  Remote devices and share guests always receive 403 (and ``/api/peers*`` is NOT in the remote whitelist),
+  preventing multi-hop proxy chaining.
+- Inner proxied paths must begin with ``/api/`` and pass ``tatai.remote.routes.safe_path``, and are never
+  allowed to target ``/api/peers`` recursively.
+"""
+
+import json
+import socket
+from urllib.parse import urlsplit
+
+from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
+from tatai.remote.peer_hub import PeerError
+from tatai.remote.routes import safe_path
+from tatai.remote.settings import DEFAULT_RELAY_URL
+
+_SAFE_RESPONSE_HEADERS = frozenset({
+    'content-type',
+    'cache-control',
+    'etag',
+    'content-disposition',
+    'vary',
+})
+
+
+class PeerHandlers:
+    """Mixin on Handler for ``/api/peers*`` management and E2EE peer proxying."""
+
+    def _require_local_peer_admin(self):
+        if not self.current_principal().is_local:
+            self.send_json(403, {'error': 'forbidden', 'message': '多电脑管理接口仅允许本机看板访问'})
+            return False
+        return True
+
+    def _local_computer_info(self):
+        name = ''
+        slug = ''
+        relay_url = DEFAULT_RELAY_URL
+        agent_id = None
+        try:
+            cfg = self.server.relay_settings()
+            if isinstance(cfg, dict):
+                name = str(cfg.get('agent_name') or '').strip()
+                slug = str(cfg.get('custom_slug') or '').strip()
+                relay_url = str(cfg.get('relay_url') or DEFAULT_RELAY_URL).strip() or DEFAULT_RELAY_URL
+        except Exception:
+            pass
+        try:
+            st = self.server.remote_status()
+            if isinstance(st, dict) and st.get('agent_id'):
+                agent_id = st.get('agent_id')
+        except Exception:
+            pass
+        if not name or name == '我的电脑':
+            try:
+                host = socket.gethostname().split('.')[0].strip()
+                if host:
+                    name = name if name and name != '我的电脑' else host
+            except OSError:
+                pass
+        if not name:
+            name = '本机电脑'
+
+        total = running = unread = pending = 0
+        try:
+            with self.server.lock:
+                archived = getattr(self.server, 'archived_sessions', {}) or {}
+                read_markers = getattr(self.server, 'read_markers', {}) or {}
+                for sid, task in self.server.sessions.items():
+                    arch_ts = archived.get(sid)
+                    last_act = task.get('last_activity_at', task.get('updated_at', 0))
+                    is_arch = isinstance(arch_ts, (int, float)) and (
+                        task.get('status') == 'running' or last_act <= arch_ts
+                    )
+                    if is_arch:
+                        continue
+                    total += 1
+                    if task.get('status') == 'running':
+                        running += 1
+                    if task.get('status') == 'completed' and task.get('app_unread', False) and last_act > read_markers.get(sid, 0):
+                        unread += 1
+                    if task.get('needs_approval') or task.get('awaiting') == 'question':
+                        pending += 1
+        except Exception:
+            pass
+
+        return {
+            'id': 'local',
+            'kind': 'local',
+            'name': name,
+            'agentName': name,
+            'alias': '',
+            'slug': slug,
+            'relayUrl': relay_url,
+            'agentId': agent_id,
+            'state': 'connected',
+            'reason': None,
+            'totalCount': total,
+            'runningCount': running,
+            'unreadCount': unread,
+            'pendingCount': pending,
+        }
+
+    def handle_peers_list(self):
+        if not self._require_local_peer_admin():
+            return
+        local_info = self._local_computer_info()
+        hub = self.server.peer_hub()
+        peers = hub.list_peers() if hub is not None else []
+        self.send_json(200, {
+            'local': local_info,
+            'peers': peers,
+            'default_relay_url': local_info['relayUrl'],
+        })
+
+    def handle_peers_bind(self):
+        if not self._require_local_peer_admin():
+            return
+        try:
+            payload = self.read_browser_json(8192)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '请求格式无效'})
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {'error': '请求体必须是 JSON 对象'})
+            return
+        target = payload.get('slug') or payload.get('url') or ''
+        pin = payload.get('pin') or ''
+        relay_url = payload.get('relay_url') or ''
+        alias = payload.get('alias') or ''
+        local_info = self._local_computer_info()
+        hub = self.server.peer_hub()
+        try:
+            peer = hub.bind_with_pin(
+                target,
+                pin,
+                relay_url=relay_url or local_info['relayUrl'],
+                alias=alias,
+                local_agent_id=local_info.get('agentId'),
+            )
+        except PeerError as exc:
+            self.send_json(exc.status, {'error': str(exc), 'code': exc.code})
+            return
+        except Exception as exc:
+            self.send_json(500, {'error': f'绑定电脑失败：{str(exc)[:200]}'})
+            return
+        self.send_json(200, {'ok': True, 'peer': peer, 'peers': hub.list_peers()})
+
+    def handle_peer_rename(self, agent_id):
+        if not self._require_local_peer_admin():
+            return
+        try:
+            payload = self.read_browser_json(2048)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            self.send_json(400, {'error': '请求格式无效'})
+            return
+        alias = payload.get('alias', '') if isinstance(payload, dict) else ''
+        hub = self.server.peer_hub()
+        try:
+            peer = hub.rename_peer(agent_id, alias)
+        except PeerError as exc:
+            self.send_json(exc.status, {'error': str(exc), 'code': exc.code})
+            return
+        self.send_json(200, {'ok': True, 'peer': peer, 'peers': hub.list_peers()})
+
+    def handle_peer_remove(self, agent_id):
+        if not self._require_local_peer_admin():
+            return
+        if not self.valid_write_origin():
+            self.send_json(403, {'error': '来源无效'})
+            return
+        hub = self.server.peer_hub()
+        try:
+            hub.remove_peer(agent_id)
+        except PeerError as exc:
+            self.send_json(exc.status, {'error': str(exc), 'code': exc.code})
+            return
+        self.send_json(200, {'ok': True, 'peers': hub.list_peers()})
+
+    def handle_peer_reconnect(self, agent_id):
+        if not self._require_local_peer_admin():
+            return
+        if not self.valid_write_origin():
+            self.send_json(403, {'error': '来源无效'})
+            return
+        hub = self.server.peer_hub()
+        try:
+            peer = hub.reconnect_peer(agent_id)
+        except PeerError as exc:
+            self.send_json(exc.status, {'error': str(exc), 'code': exc.code})
+            return
+        self.send_json(200, {'ok': True, 'peer': peer})
+
+    def handle_peer_proxy(self, method, agent_id, inner_path):
+        if not self._require_local_peer_admin():
+            return
+        if method in ('POST', 'PUT') and not self.valid_write_origin():
+            self.send_json(403, {'error': '来源无效'})
+            return
+        if not inner_path.startswith('/api/') or inner_path.startswith('/api/peers') or not safe_path(inner_path):
+            self.send_json(403, {'error': '不允许转发此路径'})
+            return
+
+        query = urlsplit(self.path).query
+        target = f'{inner_path}?{query}' if query else inner_path
+        hub = self.server.peer_hub()
+        if not hub.has_peer(agent_id):
+            self.send_json(404, {'error': '未找到该远程电脑'})
+            return
+
+        # Dedicated streaming SSE path for /api/events.
+        if method == 'GET' and inner_path == '/api/events':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+
+            def write_chunk(chunk):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+            try:
+                hub.stream_sse(agent_id, target, write_chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError, PeerError):
+                return
+            return
+
+        # Standard buffered HTTP proxy (JSON, uploads, images, file downloads).
+        body = b''
+        if method in ('POST', 'PUT'):
+            try:
+                length = int(self.headers.get('Content-Length', '0') or '0')
+            except ValueError:
+                self.send_json(400, {'error': '无效的请求体长度'})
+                return
+            if length < 0 or length > MAX_REQUEST_BODY:
+                self.send_json(413, {'error': '请求体过大'})
+                return
+            if length > 0:
+                body = self.rfile.read(length)
+
+        fwd_headers = []
+        for hname in REQUEST_HEADERS:
+            val = self.headers.get(hname)
+            if val:
+                fwd_headers.append((hname, val))
+
+        try:
+            status, resp_headers, resp_body = hub.proxy_http(
+                agent_id, method, target, headers=fwd_headers, body=body, timeout=25.0
+            )
+        except PeerError as exc:
+            self.send_json(exc.status, {'error': str(exc), 'code': exc.code})
+            return
+        except Exception as exc:
+            self.send_json(502, {'error': f'转发到远程电脑失败：{str(exc)[:200]}'})
+            return
+
+        content_type = 'application/octet-stream'
+        extra = {}
+        cache_ctrl = 'no-store'
+        for name, value in resp_headers:
+            low = name.lower()
+            if low == 'content-type':
+                content_type = value
+            elif low == 'cache-control':
+                cache_ctrl = value
+            elif low in _SAFE_RESPONSE_HEADERS:
+                extra[name] = value
+        self.send_bytes(status, resp_body, content_type, cache=cache_ctrl, extra_headers=extra)

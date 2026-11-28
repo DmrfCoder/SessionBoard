@@ -74,6 +74,10 @@ REMOTE_PAIRING_CONFIRM_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-
 REMOTE_PAIRING_REJECT_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/reject$')
 REMOTE_DEVICE_RENAME_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/rename$')
 REMOTE_DEVICE_REVOKE_RE = re.compile('^/api/remote/devices/([A-Za-z0-9_-]{1,128})/revoke$')
+PEER_RENAME_RE = re.compile('^/api/peers/([A-Za-z0-9_-]{43})/rename$')
+PEER_REMOVE_RE = re.compile('^/api/peers/([A-Za-z0-9_-]{43})/remove$')
+PEER_RECONNECT_RE = re.compile('^/api/peers/([A-Za-z0-9_-]{43})/reconnect$')
+PEER_PROXY_RE = re.compile('^/api/peers/([A-Za-z0-9_-]{43})(/api/.*)$')
 SESSION_SHARES_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/shares$')
 SHARE_REVOKE_PATH_RE = re.compile('^/api/shares/([A-Za-z0-9_-]{22})/revoke$')
 ADMIN_HOST_INSTALL_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/install$')
@@ -814,6 +818,38 @@ def post_remote_reconnect(self, path, match):
     self.handle_remote_reconnect()
 
 
+def get_peers(self, path, match):
+    self.handle_peers_list()
+
+
+def post_peers_bind(self, path, match):
+    self.handle_peers_bind()
+
+
+def post_peer_rename(self, path, match):
+    self.handle_peer_rename(match.group(1))
+
+
+def post_peer_remove(self, path, match):
+    self.handle_peer_remove(match.group(1))
+
+
+def post_peer_reconnect(self, path, match):
+    self.handle_peer_reconnect(match.group(1))
+
+
+def get_peer_proxy(self, path, match):
+    self.handle_peer_proxy('GET', match.group(1), match.group(2))
+
+
+def post_peer_proxy(self, path, match):
+    self.handle_peer_proxy('POST', match.group(1), match.group(2))
+
+
+def put_peer_proxy(self, path, match):
+    self.handle_peer_proxy('PUT', match.group(1), match.group(2))
+
+
 def get_shares(self, path, match):
     self.handle_list_shares()
 
@@ -952,6 +988,8 @@ GET_ROUTES = [
     (lambda path: path == '/api/remote/pairing', get_remote_pairing),
     (lambda path: path == '/api/remote/pairing/requests', get_remote_pairing_requests),
     (lambda path: path == '/api/remote/devices', get_remote_devices),
+    (lambda path: path == '/api/peers', get_peers),
+    (lambda path: PEER_PROXY_RE.fullmatch(path), get_peer_proxy),
     (lambda path: path == '/api/shares', get_shares),
     (lambda path: path == '/api/share/session', get_share_session),
     (lambda path: path == '/api/feishu/status', get_feishu_status),
@@ -997,6 +1035,11 @@ POST_ROUTES = [
     (lambda path: REMOTE_DEVICE_REVOKE_RE.fullmatch(path), post_remote_device_revoke),
     (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
     (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
+    (lambda path: path == '/api/peers/bind', post_peers_bind),
+    (lambda path: PEER_RENAME_RE.fullmatch(path), post_peer_rename),
+    (lambda path: PEER_REMOVE_RE.fullmatch(path), post_peer_remove),
+    (lambda path: PEER_RECONNECT_RE.fullmatch(path), post_peer_reconnect),
+    (lambda path: PEER_PROXY_RE.fullmatch(path), post_peer_proxy),
     (lambda path: SESSION_SHARES_PATH_RE.fullmatch(path), post_session_shares),
     (lambda path: SHARE_REVOKE_PATH_RE.fullmatch(path), post_share_revoke),
     (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
@@ -1022,4 +1065,5 @@ PUT_ROUTES = [
     (lambda path: path == '/api/feishu/settings', put_feishu_settings),
     (lambda path: path == '/api/teams/catalog', put_teams_catalog),
     (lambda path: path == '/api/admin/app-prefs', put_admin_app_prefs),
+    (lambda path: PEER_PROXY_RE.fullmatch(path), put_peer_proxy),
 ]

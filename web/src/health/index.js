@@ -43,12 +43,14 @@ export function createHealth({
   net,
   i18n = null,
   isRelay = false,
+  isRemote = null,
   capabilities = null,
   document: doc = globalThis.document,
   onNotify = null,
   onOpenSettings = null,
   onSummaryChange = null,
 } = {}) {
+  const remoteNow = () => (typeof isRemote === 'function' ? Boolean(isRemote()) : Boolean(isRelay));
   let modalEl = null;
   let bodyEl = null;
   let health = null;
@@ -80,7 +82,7 @@ export function createHealth({
   }
 
   async function refreshSummary() {
-    if (isRelay) return null;
+    if (remoteNow()) return null;
     if (capabilities && capabilities.get().console === false) return null;
     try {
       const res = await fetchAdminHealth(net, {probe: false, refresh: false});
@@ -99,7 +101,7 @@ export function createHealth({
   }
 
   async function load({probe = true, refresh = false} = {}) {
-    if (isRelay) {
+    if (remoteNow()) {
       loading = false;
       renderBody();
       return null;
@@ -123,7 +125,7 @@ export function createHealth({
   }
 
   async function runRepairHost(hostId, action = 'repair') {
-    if (isRelay || busyAction) return;
+    if (remoteNow() || busyAction) return;
     busyAction = `${hostId}:${action}`;
     feedback = null;
     renderBody();
@@ -148,7 +150,7 @@ export function createHealth({
   }
 
   async function runReconnect(target) {
-    if (isRelay || busyAction) return;
+    if (remoteNow() || busyAction) return;
     busyAction = `reconnect:${target}`;
     feedback = null;
     renderBody();
@@ -427,7 +429,7 @@ export function createHealth({
 
     if (feedback) bodyEl.append(noticeBox(doc, feedback.text, feedback.tone));
 
-    if (isRelay) {
+    if (remoteNow()) {
       bodyEl.append(noticeBox(
         doc,
         '当前为远程连接模式：宿主探测、本地钩子修复与服务日志诊断仅在电脑端本机浏览器中可用。',

@@ -7,6 +7,7 @@ function providerName(provider){
 function selectedProvider(){return tasks.find(x=>x.session_id===selected)?.provider}
 
 function localBoard(){
+  if(typeof Tatai!=='undefined'&&Tatai.computers&&typeof Tatai.computers.isActiveRemote==='function'&&Tatai.computers.isActiveRemote())return false;
   return ['127.0.0.1','localhost'].includes(location.hostname)
 }
 

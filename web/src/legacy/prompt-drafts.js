@@ -3,16 +3,19 @@
 // Each session keeps its own unsent follow-up text; switching sessions never carries it over.
 function createDraftStore(storage,prefix){
   const memory=new Map();
+  const scopedKey=id=>(typeof activeComputerScope==='function'?activeComputerScope():'')+id;
   return{
     load(id){
-      if(memory.has(id))return memory.get(id);
-      try{return storage?.getItem(prefix+id)||''}catch(e){return ''}
+      const key=scopedKey(id);
+      if(memory.has(key))return memory.get(key);
+      try{return storage?.getItem(prefix+key)||''}catch(e){return ''}
     },
     save(id,text){
       if(!id)return;
-      if(text)memory.set(id,text);else memory.delete(id);
+      const key=scopedKey(id);
+      if(text)memory.set(key,text);else memory.delete(key);
       try{
-        if(text)storage?.setItem(prefix+id,text);else storage?.removeItem(prefix+id)
+        if(text)storage?.setItem(prefix+key,text);else storage?.removeItem(prefix+key)
       }catch(e){}
     }}
 }

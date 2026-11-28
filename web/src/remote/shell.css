@@ -1,43 +1,45 @@
 /* Relay web shell only (not in assets/dashboard.html): pairing page, explanation pages, relay status. */
-.tatai-overlay{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:18px;background:#eef1f5;overflow:auto}
+.tatai-overlay{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at 50% 0%,#EEF2FF 0%,#F7F8FA 46%,#F1F3F6 100%);overflow:auto}
 body.tatai-overlay-open>.shell,body.tatai-overlay-open>.modal-backdrop,body.tatai-overlay-open>.lightbox,body.tatai-overlay-open>.tatai-relay-banner{display:none}
-.tatai-card{max-width:440px}
-.tatai-card p{font-size:13px;color:#485e72}
-.tatai-card .tatai-lead{color:#202a35;font-weight:650}
-.tatai-card .tatai-hint{font-size:12px;color:#6b7c8d}
-.tatai-card .tatai-warning{font-size:12px;color:#7a4b12;background:#fff7ea;border:1px solid #f0dcb5;border-radius:8px;padding:8px 10px}
-.tatai-input{display:block;width:100%;border:1px solid #cbd8e2;border-radius:8px;padding:10px;color:#253545;background:#fff;font:inherit;font-size:16px}
-.tatai-pin-input{letter-spacing:.32em;font-size:22px;font-weight:700;text-align:center;font-variant-numeric:tabular-nums}
-.tatai-field-label{display:block;margin:12px 0 6px;font-size:12px;font-weight:650;color:#485e72}
-.tatai-details{margin-top:10px;font-size:12px;color:#6b7c8d}
+.tatai-card{max-width:440px;width:100%;background:var(--bg-surface,#fff);border:1px solid var(--border-default,#E1E5EC);border-radius:18px;padding:24px 24px 22px;box-shadow:0 24px 60px rgba(15,23,42,.12),0 2px 6px rgba(15,23,42,.04)}
+.tatai-card h2{margin:0 0 8px;font-size:19px;font-weight:720;letter-spacing:-.02em;color:var(--text-primary,#111827)}
+.tatai-card p{font-size:13px;line-height:1.6;color:var(--text-secondary,#4B5563)}
+.tatai-card .tatai-lead{color:var(--text-primary,#111827);font-weight:620}
+.tatai-card .tatai-hint{font-size:12px;color:var(--text-tertiary,#7D8696)}
+.tatai-card .tatai-warning{font-size:12px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;border-radius:9px;padding:9px 11px}
+.tatai-input{display:block;width:100%;border:1px solid var(--border-default,#E1E5EC);border-radius:10px;padding:10px 12px;color:var(--text-primary,#111827);background:#fff;font:inherit;font-size:15px;outline:none;transition:border-color .14s ease,box-shadow .14s ease}
+.tatai-input:focus{border-color:#18181B;box-shadow:0 0 0 3px rgba(24,24,27,.08)}
+.tatai-pin-input{letter-spacing:.34em;font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:22px;font-weight:700;text-align:center;font-variant-numeric:tabular-nums}
+.tatai-field-label{display:block;margin:13px 0 6px;font-size:12px;font-weight:640;color:var(--text-secondary,#4B5563)}
+.tatai-details{margin-top:11px;font-size:12px;color:var(--text-tertiary,#7D8696)}
 .tatai-details summary{cursor:pointer;user-select:none}
-.tatai-input:focus-visible,.tatai-card button:focus-visible{outline:2px solid #3687e4;outline-offset:2px}
-.tatai-code-label{margin-top:14px;font-size:12px;font-weight:700;color:#485e72}
-.tatai-code{margin:4px 0 6px;font-size:40px;font-weight:750;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:#184a75;text-align:center}
-.tatai-remaining{text-align:center;font-size:12px;color:#6b7c8d;font-variant-numeric:tabular-nums}
-.tatai-spinner{width:28px;height:28px;margin:18px auto;border:3px solid #d5e0ea;border-top-color:#184a75;border-radius:50%;animation:tatai-spin 1s linear infinite}
+.tatai-input:focus-visible,.tatai-card button:focus-visible{outline:2px solid #2563EB;outline-offset:2px}
+.tatai-code-label{margin-top:14px;font-size:12px;font-weight:700;color:var(--text-secondary,#4B5563)}
+.tatai-code{margin:4px 0 6px;font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:40px;font-weight:750;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:#111827;text-align:center}
+.tatai-remaining{text-align:center;font-size:12px;color:var(--text-tertiary,#7D8696);font-variant-numeric:tabular-nums}
+.tatai-spinner{width:28px;height:28px;margin:18px auto;border:2.5px solid #E1E5EC;border-top-color:#18181B;border-radius:50%;animation:tatai-spin .9s linear infinite}
 @keyframes tatai-spin{to{transform:rotate(360deg)}}
-.tatai-others{display:flex;flex-direction:column;gap:8px;margin-top:14px}
-.tatai-others p{margin:0}
-.tatai-relay{margin-top:10px;font-size:12px;color:#485e72}
+.tatai-others{display:flex;flex-direction:column;gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle,#ECEEF2)}
+.tatai-others p{margin:0;font-size:12px;color:var(--text-tertiary,#7D8696)}
+.tatai-relay{margin-top:10px;font-size:12px;color:var(--text-secondary,#4B5563)}
 .tatai-relay-line{cursor:pointer;list-style:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tatai-relay-line::-webkit-details-marker{display:none}
 .tatai-relay-line:before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:5px;vertical-align:2px}
-.tatai-relay-line:after{content:" ⌄";color:#788594}
-.tatai-relay[data-tone="ok"] .tatai-relay-line{color:#27835d}
-.tatai-relay[data-tone="busy"] .tatai-relay-line{color:#788594}
-.tatai-relay[data-tone="warn"] .tatai-relay-line{color:#9a6512}
-.tatai-relay[data-tone="error"] .tatai-relay-line{color:#b3453b}
+.tatai-relay-line:after{content:" ⌄";color:var(--text-tertiary,#7D8696)}
+.tatai-relay[data-tone="ok"] .tatai-relay-line{color:#15803D}
+.tatai-relay[data-tone="busy"] .tatai-relay-line{color:var(--text-tertiary,#7D8696)}
+.tatai-relay[data-tone="warn"] .tatai-relay-line{color:#B45309}
+.tatai-relay[data-tone="error"] .tatai-relay-line{color:#B91C1C}
 .tatai-relay-menu{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
-.tatai-relay-agent{flex:1 0 100%;color:#6b7c8d}
+.tatai-relay-agent{flex:1 0 100%;color:var(--text-tertiary,#7D8696)}
 .tatai-relay-menu-title{flex:1 0 100%;margin-top:4px;font-weight:700}
-.tatai-relay-menu .tatai-forget{color:#9c413a}
-.tatai-relay-banner{position:fixed;top:0;left:0;right:0;z-index:40;padding:7px 14px;font-size:12px;line-height:1.4;text-align:center;color:#5d4210;background:#fff4dc;border-bottom:1px solid #f0dcb5}
-.tatai-relay-banner[data-tone="error"]{color:#8a2f27;background:#fde9e6;border-bottom-color:#f1c4bd}
-.tatai-relay-banner[data-tone="busy"]{color:#31536d;background:#edf5fb;border-bottom-color:#ccd8e2}
+.tatai-relay-menu .tatai-forget{color:#B91C1C}
+.tatai-relay-banner{position:fixed;top:0;left:0;right:0;z-index:40;padding:7px 14px;font-size:12px;line-height:1.4;text-align:center;color:#92400E;background:#FFFBEB;border-bottom:1px solid #FDE68A}
+.tatai-relay-banner[data-tone="error"]{color:#991B1B;background:#FEF2F2;border-bottom-color:#FECACA}
+.tatai-relay-banner[data-tone="busy"]{color:#1E40AF;background:#EFF6FF;border-bottom-color:#BFDBFE}
 @media (max-width:760px){
   .tatai-overlay{place-items:start center;padding:14px}
-  .tatai-card{margin-top:4vh}
+  .tatai-card{margin-top:4vh;padding:20px 18px}
   .tatai-code{font-size:44px}
   .tatai-card .modal-actions{flex-direction:column-reverse}
   .tatai-card .modal-actions button{width:100%;padding:12px}
@@ -45,24 +47,24 @@ body.tatai-overlay-open>.shell,body.tatai-overlay-open>.modal-backdrop,body.tata
 }
 
 /* Pure single-session guest view (/share#...) */
-html.tatai-share-guest,body.tatai-share-guest{background:#f7f8fa}
-body.tatai-share-guest>.shell{display:block;grid-template-columns:1fr;height:calc(100dvh - 46px);margin-top:46px}
+html.tatai-share-guest,body.tatai-share-guest{background:var(--bg-canvas,#F7F8FA)}
+body.tatai-share-guest>.shell{display:block;grid-template-columns:1fr;height:calc(100dvh - 48px);margin-top:48px}
 body.tatai-share-guest .sidebar,body.tatai-share-guest #console-nav,body.tatai-share-guest #new-task-modal{display:none!important}
 body.tatai-share-guest .detail{width:100%;max-width:980px;margin:0 auto;border-left:none;border-right:none;height:100%;display:flex!important}
 body.tatai-share-guest.tatai-overlay-open>.tatai-share-bar{display:none}
-.tatai-share-bar{position:fixed;top:0;left:0;right:0;z-index:45;height:46px;padding:0 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#ffffff;border-bottom:1px solid #e4e9ef;font-size:12px;color:#334155}
+.tatai-share-bar{position:fixed;top:0;left:0;right:0;z-index:45;height:48px;padding:0 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:rgba(255,255,255,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--border-subtle,#ECEEF2);font-size:12px;color:var(--text-secondary,#4B5563)}
 .tatai-share-bar-left,.tatai-share-bar-right{display:flex;align-items:center;gap:8px;min-width:0}
-.tatai-share-brand{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#eaf3ff;color:#1d5fbf;font-weight:700;flex-shrink:0}
-.tatai-share-host{color:#475569;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tatai-share-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#eef6f2;color:#1d6f52;font-weight:600;flex-shrink:0}
-.tatai-share-pill[data-mode="view"]{background:#f1f5f9;color:#475569}
+.tatai-share-brand{display:inline-flex;align-items:center;padding:2.5px 9px;border-radius:999px;background:#18181B;color:#fff;font-weight:680;flex-shrink:0}
+.tatai-share-host{color:var(--text-secondary,#4B5563);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tatai-share-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#ECFDF5;color:#047857;border:1px solid #A7F3D0;font-weight:620;flex-shrink:0}
+.tatai-share-pill[data-mode="view"]{background:var(--bg-muted,#F1F3F6);color:var(--text-secondary,#4B5563);border-color:var(--border-subtle,#ECEEF2)}
 .tatai-share-status{font-weight:600;white-space:nowrap}
-.tatai-share-status[data-tone="ok"]{color:#1d7a53}
-.tatai-share-status[data-tone="warn"]{color:#a16207}
-.tatai-share-status[data-tone="info"]{color:#475569}
-.tatai-share-status[data-tone="error"]{color:#b91c1c}
+.tatai-share-status[data-tone="ok"]{color:#15803D}
+.tatai-share-status[data-tone="warn"]{color:#B45309}
+.tatai-share-status[data-tone="info"]{color:var(--text-secondary,#4B5563)}
+.tatai-share-status[data-tone="error"]{color:#B91C1C}
 .tatai-share-nick,.tatai-share-retry{padding:3px 9px;font-size:12px}
-body.tatai-share-guest #tatai-share-banner{top:46px}
+body.tatai-share-guest #tatai-share-banner{top:48px}
 @media (max-width:760px){
   .tatai-share-bar{padding:0 10px;gap:6px}
   .tatai-share-host{display:none}

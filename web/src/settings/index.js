@@ -25,6 +25,8 @@ export function createSettings({
   net,
   i18n = null,
   isRelay = false,
+  isRemote = null,
+  activeComputerName = null,
   document: doc = globalThis.document,
   setIntervalFn = globalThis.setInterval,
   clearIntervalFn = globalThis.clearInterval,
@@ -36,10 +38,11 @@ export function createSettings({
   onDataCleared = null,
   onOpenOnboarding = null,
 } = {}) {
+  const remoteNow = () => (typeof isRemote === 'function' ? Boolean(isRemote()) : Boolean(isRelay));
   let modalEl = null;
   let bodyEl = null;
   let navButtons = new Map();
-  let activeTabId = isRelay ? 'permissions' : 'hosts';
+  let activeTabId = remoteNow() ? 'permissions' : 'hosts';
   let activeController = null;
   let isOpen = false;
   let keydownHandler = null;
@@ -66,7 +69,7 @@ export function createSettings({
       net,
       i18n,
       doc,
-      isRelay,
+      isRelay: remoteNow(),
       onNotify: (...args) => hooks.onNotify?.(...args),
     };
     switch (tabId) {
@@ -107,7 +110,7 @@ export function createSettings({
   }
 
   function switchTab(tabId) {
-    const valid = SETTINGS_TABS.some((t) => t.id === tabId) ? tabId : (isRelay ? 'permissions' : 'hosts');
+    const valid = SETTINGS_TABS.some((t) => t.id === tabId) ? tabId : (remoteNow() ? 'permissions' : 'hosts');
     activeTabId = valid;
     for (const [id, btn] of navButtons.entries()) {
       if (id === activeTabId) btn.classList.add('active');
@@ -145,6 +148,8 @@ export function createSettings({
 
     bodyEl = el(doc, 'div', {className: 'cn-modal-body'});
 
+    const isRemoteMode = remoteNow();
+    const remoteTargetName = typeof activeComputerName === 'function' ? activeComputerName() : '';
     const header = el(
       doc,
       'div',
@@ -154,7 +159,7 @@ export function createSettings({
         'div',
         {className: 'cn-modal-title-row'},
         el(doc, 'h2', {className: 'cn-modal-title', text: '设置'}),
-        isRelay ? el(doc, 'span', {className: 'cn-badge cn-badge-info', text: '远程连接模式'}) : null,
+        isRemoteMode ? el(doc, 'span', {className: 'cn-badge cn-badge-info', text: remoteTargetName ? `远程连接 · ${remoteTargetName}` : '远程连接模式'}) : null,
       ),
       el(doc, 'button', {
         type: 'button',
@@ -166,7 +171,7 @@ export function createSettings({
       }),
     );
 
-    const remoteBanner = isRelay
+    const remoteBanner = isRemoteMode
       ? noticeBox(
           doc,
           '当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知与会话权限可直接在此配置。',
@@ -207,8 +212,10 @@ export function createSettings({
     if (!isOpen) {
       if (tabId && SETTINGS_TABS.some((t) => t.id === tabId)) {
         activeTabId = tabId;
-      } else if (isRelay && !tabId) {
+      } else if (remoteNow() && !tabId) {
         activeTabId = 'permissions';
+      } else if (!remoteNow() && !tabId) {
+        activeTabId = 'hosts';
       }
       modalEl = buildModal();
       host.append(modalEl);

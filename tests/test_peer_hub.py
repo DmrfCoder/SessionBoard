@@ -1,0 +1,462 @@
+"""Tests for multi-computer E2EE PeerHub and local-only /api/peers* HTTP handlers."""
+
+import asyncio
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
+
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.remote import crypto_available
+from tatai.remote.link import websockets_available
+from tatai.remote.peer_hub import PeerError, PeerHub, PeerStore, parse_target_input
+from tatai.remote.relay_server import RelayServer
+from tatai.remote.service import RelayConfig, RelayService
+from tatai.web import handler as web_handler
+
+DEPS = crypto_available() and websockets_available()
+requires_deps = unittest.skipUnless(DEPS, 'cryptography or websockets unavailable')
+
+if DEPS:
+    from tests.test_relay_connector import fast_policy, free_port, wait_for
+
+SAMPLE_SID = '0f8fad5b-d9cb-469f-a165-70867728950e'
+
+
+class _PeerMockBoard:
+    """Minimal local HTTP/SSE stub pretending to be Computer B's Tower daemon."""
+
+    def __init__(self, sessions_payload):
+        self.sessions_payload = sessions_payload
+        owner = self
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send_json(self, status, data):
+                raw = json.dumps(data).encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(raw)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == '/api/sessions':
+                    return self._send_json(200, {'sessions': owner.sessions_payload})
+                if self.path == '/api/events':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b'data: 1.1\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                    except OSError:
+                        pass
+                    return
+                self._send_json(404, {'error': 'not found'})
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0') or '0')
+                raw = self.rfile.read(length) if length > 0 else b'{}'
+                if self.path == f'/api/sessions/{SAMPLE_SID}/pin':
+                    return self._send_json(200, {'ok': True, 'pinned': True, 'echo': json.loads(raw.decode('utf-8') or '{}')})
+                self._send_json(404, {'error': 'not found'})
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _H)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(5)
+
+
+class _LoopbackRelay:
+    def __init__(self):
+        self.port = free_port()
+        self.host = f'127.0.0.1:{self.port}'
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name='test-peer-relay', daemon=True)
+        self.thread.start()
+        self.server = RelayServer(
+            listen_host='127.0.0.1',
+            listen_port=self.port,
+            relay_hosts=(self.host,),
+        )
+        asyncio.run_coroutine_threadsafe(self.server.start(), self.loop).result(10)
+
+    def stop(self):
+        try:
+            asyncio.run_coroutine_threadsafe(self.server.stop(), self.loop).result(10)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(5)
+            if not self.thread.is_alive():
+                self.loop.close()
+
+
+class ParseTargetInputTest(unittest.TestCase):
+    def test_parses_bare_slug_and_full_urls(self):
+        relay, slug = parse_target_input('Home-Mac', default_relay_url='https://jofun.net/tower')
+        self.assertEqual(relay, 'https://jofun.net/tower')
+        self.assertEqual(slug, 'home-mac')
+
+        relay2, slug2 = parse_target_input('https://jofun.net/tower/Office-Mac/')
+        self.assertEqual(relay2, 'https://jofun.net/tower')
+        self.assertEqual(slug2, 'office-mac')
+
+        relay3, slug3 = parse_target_input('http://127.0.0.1:9999/tower/studio-1')
+        self.assertEqual(relay3, 'http://127.0.0.1:9999/tower')
+        self.assertEqual(slug3, 'studio-1')
+
+        relay4, slug4 = parse_target_input('https://relay.example.com/my-box')
+        self.assertEqual(relay4, 'https://relay.example.com')
+        self.assertEqual(slug4, 'my-box')
+
+    def test_rejects_empty_or_invalid_inputs(self):
+        with self.assertRaises(PeerError) as ctx1:
+            parse_target_input('')
+        self.assertEqual(ctx1.exception.status, 400)
+
+        with self.assertRaises(PeerError) as ctx2:
+            parse_target_input('https://jofun.net/')
+        self.assertEqual(ctx2.exception.status, 400)
+
+        with self.assertRaises(PeerError) as ctx3:
+            parse_target_input('a')
+        self.assertEqual(ctx3.exception.status, 400)
+
+
+class PeerStoreTest(unittest.TestCase):
+    def test_save_and_load_with_0600_mode(self):
+        with tempfile.TemporaryDirectory(prefix='tower-peer-store-') as tmp:
+            store = PeerStore(tmp)
+            self.assertEqual(store.load(), [])
+            sample = [{
+                'agent_id': 'A' * 43,
+                'agent_public': 'B' * 86,
+                'device_private_pkcs8': 'C' * 120,
+                'agent_name': 'Studio Mac',
+                'alias': '家里主力机',
+                'slug': 'studio-mac',
+                'relay_url': 'https://jofun.net/tower',
+            }]
+            store.save(sample)
+            loaded = store.load()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]['alias'], '家里主力机')
+            peers_file = Path(tmp) / 'relay' / 'peers.json'
+            mode = stat.S_IMODE(os.stat(peers_file).st_mode)
+            self.assertEqual(mode, 0o600)
+
+
+@requires_deps
+class PeerHubEndToEndTest(unittest.TestCase):
+    def setUp(self):
+        self.relay = _LoopbackRelay()
+        self.peer_local = _PeerMockBoard([
+            {
+                'session_id': SAMPLE_SID,
+                'title': '远程电脑 B 的任务',
+                'status': 'running',
+                'unread': False,
+                'needs_approval': True,
+                'board_archived': False,
+            },
+            {
+                'session_id': '11111111-1111-4111-8111-111111111111',
+                'title': '远程电脑 B 已完成未读',
+                'status': 'completed',
+                'unread': True,
+                'needs_approval': False,
+                'board_archived': False,
+            },
+        ])
+        self.peer_data_dir = tempfile.mkdtemp(prefix='tower-peer-b-')
+        self.hub_data_dir = tempfile.mkdtemp(prefix='tower-peer-a-')
+        self.connector_token = 'peer-b-connector-token-0123456789'
+        self.relay_url = f'http://{self.relay.host}/tower'
+
+        cfg = RelayConfig(
+            data_dir=self.peer_data_dir,
+            enabled=True,
+            relay_url=self.relay_url,
+            local_port=self.peer_local.port,
+            connector_token=self.connector_token,
+            allow_insecure_loopback=True,
+            reconnect=fast_policy(),
+            agent_name='办公室 Mac Studio',
+            custom_slug='office-mac',
+            access_pin='246810',
+        )
+        self.peer_svc = RelayService(cfg)
+        self.peer_svc.start()
+        wait_for(lambda: self.peer_svc.status().get('state') == 'online', timeout=10, message='peer B failed to register on relay')
+        self.peer_agent_id = self.peer_svc.status()['agent_id']
+        self.hubs = []
+
+    def tearDown(self):
+        for hub in self.hubs:
+            hub.stop()
+        self.peer_svc.stop()
+        self.peer_local.stop()
+        self.relay.stop()
+
+    def _make_hub(self):
+        hub = PeerHub(self.hub_data_dir, allow_insecure_loopback=True)
+        self.hubs.append(hub)
+        return hub
+
+    def test_bind_proxy_sse_rename_restart_and_remove(self):
+        hub = self._make_hub()
+
+        # 1. Wrong PIN is rejected cleanly
+        with self.assertRaises(PeerError) as wrong_ctx:
+            hub.bind_with_pin(f'{self.relay_url}/office-mac', '000000')
+        self.assertIn(wrong_ctx.exception.status, (400, 403))
+        self.assertEqual(hub.list_peers(), [])
+
+        # 2. Self-bind is prevented
+        with self.assertRaises(PeerError) as self_ctx:
+            hub.bind_with_pin(f'{self.relay_url}/office-mac', '246810', local_agent_id=self.peer_agent_id)
+        self.assertEqual(self_ctx.exception.code, 'self_bind')
+
+        # 3. Valid SPAKE2 PIN bind with full URL + custom alias
+        bound = hub.bind_with_pin(f'{self.relay_url}/office-mac', '246810', alias='公司主力机')
+        self.assertEqual(bound['id'], self.peer_agent_id)
+        self.assertEqual(bound['name'], '公司主力机')
+        self.assertEqual(bound['agentName'], '办公室 Mac Studio')
+        self.assertEqual(bound['slug'], 'office-mac')
+
+        # Wait for persistent E2EE worker to connect & run initial session probe
+        wait_for(
+            lambda: any(p['id'] == self.peer_agent_id and p['state'] == 'connected' for p in hub.list_peers()),
+            timeout=10,
+            message='peer worker failed to connect',
+        )
+        wait_for(
+            lambda: any(p['id'] == self.peer_agent_id and p['totalCount'] == 2 for p in hub.list_peers()),
+            timeout=10,
+            message='peer background session probe did not populate metrics',
+        )
+        snap = hub.list_peers()[0]
+        self.assertEqual(snap['runningCount'], 1)
+        self.assertEqual(snap['unreadCount'], 1)
+        self.assertEqual(snap['pendingCount'], 1)
+
+        # 4. Transparent E2EE HTTP GET and POST proxy
+        status, _hdrs, body = hub.proxy_http(self.peer_agent_id, 'GET', '/api/sessions', (('accept', 'application/json'),))
+        self.assertEqual(status, 200)
+        parsed = json.loads(body.decode('utf-8'))
+        self.assertEqual(len(parsed['sessions']), 2)
+        self.assertEqual(parsed['sessions'][0]['title'], '远程电脑 B 的任务')
+
+        pstatus, _phdrs, pbody = hub.proxy_http(
+            self.peer_agent_id,
+            'POST',
+            f'/api/sessions/{SAMPLE_SID}/pin',
+            (('content-type', 'application/json'),),
+            json.dumps({'pinned': True}).encode('utf-8'),
+        )
+        self.assertEqual(pstatus, 200)
+        self.assertTrue(json.loads(pbody.decode('utf-8'))['ok'])
+
+        # 5. Live SSE stream over E2EE peer tunnel
+        chunks = []
+
+        def on_chunk(chunk):
+            chunks.append(chunk)
+            if b'data:' in b''.join(chunks):
+                raise BrokenPipeError('stop after first event')
+
+        try:
+            hub.stream_sse(self.peer_agent_id, '/api/events', on_chunk, max_seconds=5.0)
+        except BrokenPipeError:
+            pass
+        self.assertIn(b'data:', b''.join(chunks))
+
+        # 6. Rename persists across PeerHub restart without needing PIN again
+        renamed = hub.rename_peer(self.peer_agent_id, '新备注名')
+        self.assertEqual(renamed['name'], '新备注名')
+        hub.stop()
+        self.hubs.remove(hub)
+
+        reloaded = self._make_hub()
+        wait_for(
+            lambda: any(p['id'] == self.peer_agent_id and p['state'] == 'connected' for p in reloaded.list_peers()),
+            timeout=10,
+            message='reloaded PeerHub failed to auto-reconnect without PIN',
+        )
+        self.assertEqual(reloaded.list_peers()[0]['name'], '新备注名')
+
+        # 7. Remove clears worker and persisted peers.json
+        reloaded.remove_peer(self.peer_agent_id)
+        self.assertEqual(reloaded.list_peers(), [])
+        self.assertEqual(PeerStore(self.hub_data_dir).load(), [])
+
+
+@requires_deps
+class PeerHandlersHttpSecurityTest(unittest.TestCase):
+    def setUp(self):
+        self.relay = _LoopbackRelay()
+        self.peer_local = _PeerMockBoard([
+            {'session_id': SAMPLE_SID, 'title': 'Peer B Session', 'status': 'completed'},
+        ])
+        self.peer_data_dir = tempfile.mkdtemp(prefix='tower-peer-http-b-')
+        self.board_data_dir = Path(tempfile.mkdtemp(prefix='tower-board-http-a-'))
+        self.relay_url = f'http://{self.relay.host}/tower'
+
+        cfg = RelayConfig(
+            data_dir=self.peer_data_dir,
+            enabled=True,
+            relay_url=self.relay_url,
+            local_port=self.peer_local.port,
+            connector_token='peer-b-http-token-0123456789',
+            allow_insecure_loopback=True,
+            reconnect=fast_policy(),
+            agent_name='Peer B Machine',
+            custom_slug='peer-b-box',
+            access_pin='135790',
+        )
+        self.peer_svc = RelayService(cfg)
+        self.peer_svc.start()
+        wait_for(lambda: self.peer_svc.status().get('state') == 'online', timeout=10, message='peer B did not connect')
+
+        self._patches = [
+            patch.object(paths, 'DATA_DIR', self.board_data_dir),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.board_data_dir / 'created-threads.json'),
+            patch.object(paths, 'READ_MARKERS_FILE', self.board_data_dir / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.board_data_dir / 'archived.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.board_data_dir / 'followup-requests.json'),
+        ]
+        for p in self._patches:
+            p.start()
+
+        self.board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+        self.board.auth.enforce = True
+        self.board.set_peer_hub_options(allow_insecure_loopback=True)
+        self.port = self.board.server_address[1]
+        self.origin = f'http://127.0.0.1:{self.port}'
+        self.thread = threading.Thread(target=self.board.serve_forever, daemon=True)
+        self.thread.start()
+
+        # Bootstrap a real local session cookie.
+        ticket = self.board.auth.issue_bootstrap_ticket(ttl=30)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        conn.request('GET', f'/auth/bootstrap?ticket={ticket}')
+        resp = conn.getresponse()
+        resp.read()
+        set_cookie = resp.getheader('Set-Cookie') or ''
+        conn.close()
+        self.cookie = set_cookie.split(';', 1)[0]
+
+    def tearDown(self):
+        self.board.shutdown()
+        self.board.server_close()
+        self.thread.join(5)
+        for p in reversed(self._patches):
+            p.stop()
+        self.peer_svc.stop()
+        self.peer_local.stop()
+        self.relay.stop()
+
+    def _req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        hdrs = {'Host': f'127.0.0.1:{self.port}'}
+        if headers:
+            hdrs.update(headers)
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode('utf-8')
+            hdrs.setdefault('Content-Type', 'application/json')
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+        conn.close()
+        try:
+            parsed = json.loads(raw.decode('utf-8'))
+        except Exception:
+            parsed = raw.decode('utf-8', errors='replace')
+        return status, parsed
+
+    def test_local_management_and_remote_principal_forbidden(self):
+        local_headers = {'Cookie': self.cookie, 'Origin': self.origin}
+
+        # 1. Remote device principal is strictly rejected on /api/peers
+        remote_headers = {
+            'X-Tatai-Connector': self.board.connector_token,
+            'X-Tatai-Remote-Device': 'A' * 43,
+        }
+        st_rem, _ = self._req('GET', '/api/peers', headers=remote_headers)
+        self.assertEqual(st_rem, 403)
+
+        # 2. Local principal lists local computer
+        st, data = self._req('GET', '/api/peers', headers=local_headers)
+        self.assertEqual(st, 200)
+        self.assertEqual(data['local']['id'], 'local')
+        self.assertEqual(data['peers'], [])
+
+        # 3. Local principal binds peer B via POST /api/peers/bind
+        st_bind, bound = self._req(
+            'POST',
+            '/api/peers/bind',
+            body={'slug': f'{self.relay_url}/peer-b-box', 'pin': '135790', 'alias': '副机 B'},
+            headers=local_headers,
+        )
+        self.assertEqual(st_bind, 200, bound)
+        peer_id = bound['peer']['id']
+
+        wait_for(
+            lambda: any(
+                p['id'] == peer_id and p['state'] == 'connected'
+                for p in self._req('GET', '/api/peers', headers=local_headers)[1]['peers']
+            ),
+            timeout=10,
+            message='peer B did not reach connected state via /api/peers',
+        )
+
+        # 4. Transparent proxy /api/peers/<id>/api/sessions works
+        st_sess, sess_data = self._req('GET', f'/api/peers/{peer_id}/api/sessions', headers=local_headers)
+        self.assertEqual(st_sess, 200)
+        self.assertEqual(sess_data['sessions'][0]['title'], 'Peer B Session')
+
+        # 5. Recursive chaining /api/peers/<id>/api/peers is blocked with 403
+        st_rec, _ = self._req('GET', f'/api/peers/{peer_id}/api/peers', headers=local_headers)
+        self.assertEqual(st_rec, 403)
+
+        # 6. Rename & remove work via HTTP
+        st_ren, ren = self._req('POST', f'/api/peers/{peer_id}/rename', body={'alias': '研发副机'}, headers=local_headers)
+        self.assertEqual(st_ren, 200)
+        self.assertEqual(ren['peer']['name'], '研发副机')
+
+        st_del, rem = self._req('POST', f'/api/peers/{peer_id}/remove', body={}, headers=local_headers)
+        self.assertEqual(st_del, 200)
+        self.assertEqual(rem['peers'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

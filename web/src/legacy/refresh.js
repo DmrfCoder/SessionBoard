@@ -65,6 +65,7 @@ async function refreshOnce(){
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running').length;
+    if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
     $('connection').textContent=uiText('sidebar.connected','看板服务已连接');
     $('connection').title=uiText('sidebar.connected','看板服务已连接');
     $('connection').className='connection';

@@ -1,8 +1,9 @@
 // Entry of the relay web shell's module bundle (web/build.mjs --shell). The shell is the same board page,
-// served by the relay's domain, reaching the computer only through the end-to-end encrypted relay
-// transport. This file runs before the legacy scripts (like bridge.js does in the local page) and:
+// served by the relay's domain, reaching one or more computers only through end-to-end encrypted relay
+// transports. This file runs before the legacy scripts (like bridge.js does in the local page) and:
 //
-// - sets up the global bridge `Tatai` with Tatai.net on the relay transport;
+// - sets up the global bridge `Tatai` with Tatai.net on the relay transport and Tatai.computers for
+//   zero-reload multi-computer switching, live background presence, and in-board 6-digit PIN binding;
 // - on /<slug> (e.g. https://jofun.net/tower/xue): checks IndexedDB for a cached device key for <slug>; if
 //   found, connects immediately with zero prompt; otherwise shows the 6-digit PIN unlock screen once, stores
 //   the issued non-extractable device key in IndexedDB, and enters the board;
@@ -12,12 +13,14 @@
 
 import { createApprovals } from './approvals/index.js';
 import { createCapabilities } from './capabilities.js';
+import { mountComputerSwitcher } from './computers/switcher.js';
 import { createHealth } from './health/index.js';
 import { createI18n } from './i18n/index.js';
 import { createNet } from './net/transport.js';
 import { createRelayTransport } from './net/relay.js';
 import { cryptoAvailable } from './relay/crypto.js';
 import { parseShareLink } from './relay/share_auth.js';
+import { createComputerPool } from './remote/computer-pool.js';
 import { COPY } from './remote/copy.js';
 import { RelayConnection } from './remote/connection.js';
 import { h, overlay } from './remote/dom.js';
@@ -76,28 +79,60 @@ function saveShareNickname(name) {
   return cleaned;
 }
 
-const connection = isShareRoute
+const primaryConnection = isShareRoute
   ? new ShareRelayConnection({
       url: endpoint,
       link: parsedShareLink,
       nickname: readSavedShareNickname(),
     })
   : new RelayConnection({url: endpoint, store: keys});
-const transport = createRelayTransport({connection, document: doc});
+let activeConnection = primaryConnection;
+const primaryTransport = createRelayTransport({connection: primaryConnection, document: doc});
 
 const capabilities = createCapabilities({isRelay: true});
-const net = createNet(transport);
+const net = createNet(primaryTransport);
 net.isRelay = true;
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities, document: doc});
-const settings = createSettings({net, i18n, isRelay: true, document: doc});
+
+let statusBarMount = null;
+let switcherMount = null;
+let pool = null;
+
+if (!isShareRoute) {
+  pool = createComputerPool({
+    endpoint,
+    keys,
+    doc,
+    win,
+    relayBase,
+    primaryConnection,
+    primaryTransport,
+    net,
+    onActiveConnectionChange(conn, rec) {
+      activeConnection = conn;
+      remountStatusBar(conn, rec);
+    },
+    onEmpty() {
+      explain('unpaired', []);
+    },
+  });
+}
+
+const settings = createSettings({
+  net,
+  i18n,
+  isRelay: true,
+  activeComputerName: () => pool?.active?.()?.name || '',
+  document: doc,
+});
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc});
 const tabBadge = createTabBadge({document: doc, basePath: relayBase});
 
 const shareGuestState = isShareRoute
   ? {
       active: true,
-      connection,
+      connection: primaryConnection,
       share: null,
       nickname: readSavedShareNickname(),
       onShareChange: null,
@@ -111,7 +146,7 @@ const shareGuestState = isShareRoute
       changeNickname(nextName) {
         const cleaned = saveShareNickname(nextName);
         this.nickname = cleaned;
-        connection.reconnectWith({nickname: cleaned});
+        primaryConnection.reconnectWith({nickname: cleaned});
       },
     }
   : null;
@@ -124,8 +159,12 @@ if (isShareRoute) {
 win.Tatai = {
   capabilities,
   net,
+  computers: pool,
   shell: {mode: isShareRoute ? 'share' : 'relay', strictCsp: true},
-  relay: {mode: isShareRoute ? 'share' : 'relay', connection},
+  relay: {
+    mode: isShareRoute ? 'share' : 'relay',
+    get connection() { return activeConnection; },
+  },
   shareGuest: shareGuestState,
   i18n,
   approvals,
@@ -138,17 +177,56 @@ const pairing = loc.pathname === '/pair' || loc.pathname === `${relayBase}/pair`
 const fragment = pairing ? loc.hash : '';
 if (pairing && loc.hash) win.history.replaceState(win.history.state, '', `${relayBase}/pair`);
 
-win.addEventListener('online', () => connection.nudge());
-doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') connection.nudge(); });
-win.addEventListener('pagehide', (event) => { if (!event.persisted) { approvals.dispose(); transport.dispose(); } });
+win.addEventListener('online', () => {
+  if (pool) pool.nudgeAll();
+  else activeConnection.nudge();
+});
+doc.addEventListener('visibilitychange', () => {
+  if (doc.visibilityState === 'visible') {
+    if (pool) pool.nudgeAll();
+    else activeConnection.nudge();
+  }
+});
+win.addEventListener('pagehide', (event) => {
+  if (!event.persisted) {
+    switcherMount?.dispose?.();
+    approvals.dispose();
+    if (pool) pool.dispose();
+    else primaryTransport.dispose();
+  }
+});
 
 const targetUrlFor = (slug) => (slug ? `${relayBase}/${slug}/` : `${relayBase}/`);
 const reload = (slug = urlSlug) => loc.replace(targetUrlFor(slug));
 
 tabBadge.mount();
 
+function remountStatusBar(conn, activeRec) {
+  if (!doc || !conn) return;
+  try { statusBarMount?.remove?.(); } catch {}
+  const records = pool ? pool.list().map((c) => ({agentId: c.id, agentName: c.name, slug: c.slug})) : [];
+  statusBarMount = mountStatusBar(doc, conn, {
+    records,
+    active: activeRec || {agentId: '', agentName: ''},
+    onSwitch: (record) => {
+      if (pool && record?.agentId) pool.switchTo(record.agentId);
+      else { rememberActive(record.agentId); reload(record.slug || ''); }
+    },
+    onForget: async (record) => {
+      if (!win.confirm(COPY.forgetConfirm(record.agentName || COPY.computerFallback))) return;
+      if (pool && record?.agentId) {
+        await pool.remove(record.agentId);
+      } else {
+        await keys.delete(record.agentId).catch(() => {});
+        forgetActive();
+        reload(record.slug || '');
+      }
+    },
+  });
+}
+
 function cryptoPage(layer) {
-  connection.stop('crypto');
+  primaryConnection.stop('crypto');
   messagePage(layer, doc, {title: COPY.cryptoTitle, body: COPY.reason.crypto});
 }
 
@@ -204,30 +282,25 @@ function explain(reason, records, fallbackSlug = '') {
   }
 }
 
-// Connect to `active` and show the board with the relay status.
+// Connect to `active` and mount the multi-computer switcher + status bar.
 function enterBoard(active, records) {
   rememberActive(active.agentId);
   if (active.slug && !urlSlug && (loc.pathname === '/' || loc.pathname === `${relayBase}/`)) {
     win.history.replaceState(win.history.state, '', targetUrlFor(active.slug));
   }
-  mountStatusBar(doc, connection, {
-    records, active,
-    onSwitch: (record) => { rememberActive(record.agentId); reload(record.slug || ''); },
-    onForget: async (record) => {
-      if (!win.confirm(COPY.forgetConfirm(record.agentName || COPY.computerFallback))) return;
-      await keys.delete(record.agentId).catch(() => {});
-      forgetActive();
-      reload(record.slug || '');
-    },
-  });
+  pool.init(active, records);
+  if (!switcherMount) {
+    switcherMount = mountComputerSwitcher({manager: pool, doc, win});
+  }
   let explained = false;
-  connection.subscribe(async (status) => {
-    if (!status.terminal || status.reason === 'stopped' || explained) return;
+  primaryConnection.subscribe(async (status) => {
+    if (!status.terminal || status.reason === 'stopped' || status.reason === 'removed' || status.reason === 'replaced' || explained) return;
+    // When multiple computers are bound, the inline non-blocking banner lets users re-auth or switch without locking out the app.
+    if (pool && pool.list().length > 1) return;
     explained = true;
     const rest = await listRecords(keys).catch(() => []);
     explain(status.reason, rest.filter((r) => r.agentId !== active.agentId), active.slug || '');
   });
-  connection.start(active.agentId);
 }
 
 async function board() {
@@ -237,7 +310,7 @@ async function board() {
     await keys.ready();
     records = await listRecords(keys);
   } catch {
-    connection.stop('storage');
+    primaryConnection.stop('storage');
     return explain('storage', []);
   }
   if (urlSlug) {
@@ -245,12 +318,12 @@ async function board() {
     if (matched) {
       return enterBoard(matched, records);
     }
-    connection.stop('unpaired');
+    primaryConnection.stop('unpaired');
     return explain('unpaired', records, urlSlug);
   }
   const active = chooseActive(records);
   if (!active || recordProblem(active)) {
-    connection.stop('unpaired');
+    primaryConnection.stop('unpaired');
     return explain('unpaired', records);
   }
   enterBoard(active, records);
@@ -270,7 +343,7 @@ async function pair() {
     }[parsed.problem];
     const actions = parsed.problem === 'version' ? [[COPY.refreshPage, () => loc.reload(), true]] : [];
     if (records.length) actions.push([COPY.backToBoard, () => reload(''), !actions.length]);
-    connection.stop('pairing');
+    primaryConnection.stop('pairing');
     return messagePage(layer, doc, {title, body, actions});
   }
   const flow = new PairingFlow({
@@ -312,7 +385,7 @@ function mountShareTopBar() {
     type: 'button',
     text: COPY.retryNow,
     hidden: true,
-    onclick: () => connection.nudge(),
+    onclick: () => primaryConnection.nudge(),
   });
   const nickBtn = h(doc, 'button', {
     class: 'subtle-button tatai-share-nick',
@@ -353,7 +426,7 @@ function mountShareTopBar() {
   bar.after(banner);
 
   const renderBar = () => {
-    const st = connection.status;
+    const st = primaryConnection.status;
     const share = shareGuestState.share;
     const agentName = share?.agent_name || st.agentName;
     hostEl.textContent = agentName ? COPY.share.fromHost(agentName) : COPY.share.connecting;
@@ -394,7 +467,7 @@ function mountShareTopBar() {
     }
   };
   shareGuestState.onShareChange = renderBar;
-  connection.subscribe(renderBar);
+  primaryConnection.subscribe(renderBar);
   renderBar();
 }
 
@@ -402,12 +475,12 @@ function enterShareGuest() {
   const layer = overlay(doc);
   if (!cryptoAvailable()) return cryptoPage(layer);
   if (!parsedShareLink || shareParseError) {
-    connection.stop('shareInvalid');
+    primaryConnection.stop('shareInvalid');
     return messagePage(layer, doc, {title: COPY.share.malformedTitle, body: COPY.share.malformedBody});
   }
   mountShareTopBar();
   let lastSession = 0;
-  connection.subscribe((status) => {
+  primaryConnection.subscribe((status) => {
     if (status.state === 'connected') {
       layer.close();
       if (status.session !== lastSession) {
@@ -425,11 +498,11 @@ function enterShareGuest() {
           : '';
       sharePasscodePage(layer, doc, {
         initialNickname: shareGuestState.nickname,
-        canChat: Boolean(status.canChat || connection.canChatHint),
+        canChat: Boolean(status.canChat || primaryConnection.canChatHint),
         errorText: errText,
         onSubmit: ({passcode, nickname}) => {
           shareGuestState.nickname = saveShareNickname(nickname);
-          connection.reconnectWith({passcode, nickname: shareGuestState.nickname});
+          primaryConnection.reconnectWith({passcode, nickname: shareGuestState.nickname});
         },
       });
     } else if (status.reason === 'revoked') {
@@ -442,7 +515,7 @@ function enterShareGuest() {
       cryptoPage(layer);
     }
   });
-  connection.start();
+  primaryConnection.start();
 }
 
 (isShareRoute ? Promise.resolve().then(enterShareGuest) : (pairing ? pair() : board())).catch(() => explain('stopped', []));
