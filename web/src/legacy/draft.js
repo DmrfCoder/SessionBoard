@@ -148,8 +148,10 @@ async function sendDraft(){
   renderDraftComposer();
   try{
     const imageIds=[];
+    const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
+    const uploadTarget={targetKey:'draft:'+d.id,compId:activeCompId};
     if(typeof uploadPhotosConcurrently==='function'){
-      await uploadPhotosConcurrently(pendingPhotos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4)
+      await uploadPhotosConcurrently(pendingPhotos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4,uploadTarget)
     }else{
       for(const photo of pendingPhotos){
         const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);

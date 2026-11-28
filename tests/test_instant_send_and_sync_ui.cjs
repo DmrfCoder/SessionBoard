@@ -536,3 +536,101 @@ test('resume() refreshes sessions and open conversation immediately (no 120ms de
   assert.equal(src1.closed, true, 'old zombie EventSource must be closed before reconnecting');
   vm.runInContext('clearTimeout(pollTimer);clearTimeout(kickTimer);', h.scope);
 });
+
+test('Instant send UX: pre-uploaded photos reuse imageIds with 0ms upload on Send, fast sends suppress 发送中 flicker, and busy never shows misleading confirmation placeholder', async () => {
+  let uploadCalls = 0;
+  let postedBody = null;
+
+  const h = createFullBoardFixture({
+    initialTasks: [{session_id: SID_A, provider: 'claude', status: 'completed', content_stamp: '10:completed'}],
+    fetchHandler: async (url, options = {}) => {
+      if (url === `/api/sessions/${SID_A}/uploads`) {
+        uploadCalls++;
+        const idx = Number(options.body?.index ?? uploadCalls);
+        return {ok: true, status: 201, text: async () => JSON.stringify({image_id: `pre-${idx}.webp`})};
+      }
+      if (url === `/api/sessions/${SID_A}/followup` && options.method === 'POST') {
+        postedBody = JSON.parse(options.body);
+        return {
+          ok: true,
+          status: 202,
+          text: async () => JSON.stringify({
+            ok: true,
+            client_request_id: postedBody.client_request_id,
+            queued: false,
+            followup: {status: 'running', client_request_id: postedBody.client_request_id},
+            outbox: [{
+              requestId: postedBody.client_request_id,
+              text: postedBody.prompt,
+              imageIds: postedBody.image_ids,
+              images: postedBody.image_ids.map((id, i) => ({url: `/api/sessions/${SID_A}/uploads/${id}`, alt: `图片 ${i + 1}`})),
+              quote: null, model: '', effort: '',
+              state: 'delivered', stopped: false, error: '',
+              baselineCount: 0, baselineMatches: 0, createdAt: 1000, updatedAt: 1000,
+            }],
+          }),
+        };
+      }
+      return {ok: true, status: 200, text: async () => JSON.stringify({sessions: h.scope.tasks})};
+    },
+  });
+
+  h.scope.Tatai = {
+    net: {
+      upload: (path, file, type) => h.scope.fetch(path, {method: 'POST', headers: {'Content-Type': type}, body: file}),
+    },
+    computers: {activeId: () => 'local'},
+  };
+  h.scope.URL.createObjectURL = () => 'blob:pre';
+  h.scope.currentApprovalAttempt = () => null;
+  h.scope.renderSettings = () => {};
+  h.scope.renderAntigravityTransportControl = () => {};
+  h.scope.syncSettingChips = () => {};
+  h.scope.providerName = () => 'Claude';
+  h.scope.localBoard = () => true;
+  h.scope.antigravitySidecarConnected = () => true;
+  h.scope.antigravitySidecarTitle = () => 'Bridge';
+  h.scope.claudeAppLink = () => '';
+  vm.runInContext(legacy('photos.js', 'composer.js'), h.scope);
+  h.scope.selected = SID_A;
+  h.scope.busySlow = false;
+
+  // 1) Selecting 2 photos immediately starts background pre-upload before clicking Send
+  h.scope.addPhotos([
+    {index: 0, name: 'shot1.png', type: 'image/png', size: 1024},
+    {index: 1, name: 'shot2.png', type: 'image/png', size: 1024},
+  ]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(uploadCalls, 2, 'addPhotos must eagerly pre-upload images in the background');
+  assert.equal(h.scope.pendingPhotos[0].preUpload.imageId, 'pre-0.webp');
+  assert.equal(h.scope.pendingPhotos[1].preUpload.imageId, 'pre-1.webp');
+
+  // 2) Clicking Send reuses pre-uploaded imageIds with ZERO additional uploads!
+  const item = {
+    sessionId: SID_A,
+    requestId: 'req-pre-1',
+    text: '秒发带图消息',
+    photos: [...h.scope.pendingPhotos],
+    imageIds: [],
+    state: 'pending',
+    error: '',
+    baselineCount: 0,
+    baselineMatches: 0,
+  };
+  h.scope.optimisticItems(SID_A).push(item);
+  const sendPromise = h.scope.sendFollowup(item);
+
+  // Immediately at t=0ms during fast send: no jarring 发送中… text on bubble or button, and placeholder is NOT "确认后再发送…"
+  assert.equal(item.sendingVisible, false, 'fast send suppresses 发送中… flicker during grace window');
+  const sendingNode = h.scope.optimisticNode(item);
+  assert.equal(sendingNode.children[0].children[1].textContent, '', 'bubble omits 发送中… during initial fast send');
+  assert.equal(sendingNode.className.includes('has-send-status'), false);
+  h.scope.renderClaudeComposer(h.scope.tasks[0], h.getEl('send'));
+  assert.equal(h.getEl('send').textContent, '发送', 'send button avoids jarring 发送中… flicker during fast handoff');
+  assert.doesNotMatch(h.getEl('prompt').placeholder, /确认后再发送/, 'busy sending must never show misleading confirmation placeholder');
+
+  await sendPromise;
+  assert.equal(uploadCalls, 2, 'Send must reuse pre-uploaded imageIds with zero duplicate uploads');
+  assert.deepEqual(Array.from(postedBody.image_ids), ['pre-0.webp', 'pre-1.webp']);
+  assert.equal(item.state, 'delivered');
+});

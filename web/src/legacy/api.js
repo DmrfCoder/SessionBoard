@@ -31,19 +31,43 @@ function responseProblem(status){
   return status>=200&&status<300?'看板返回了无法识别的内容，请刷新后重试':'请求失败（HTTP '+status+'），请稍后重试'
 }
 
-async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=4){
+async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=4,targetCtx=null){
   const start=existingIds.length,total=(photos?.length||0)-start;
   if(total<=0)return existingIds;
   const results=new Array(total);
   let next=0,firstError=null;
   const workerCount=Math.min(Math.max(1,concurrency),total);
+  const matchesTarget=pre=>Boolean(
+    pre&&targetCtx&&pre.targetKey&&pre.targetKey===targetCtx.targetKey&&(pre.compId||'')===(targetCtx.compId||'')
+  );
   async function worker(){
     while(!firstError){
       const slot=next++;
       if(slot>=total)return;
       const photo=photos[start+slot];
       try{
-        const uploaded=await uploadFn(photo);
+        const pre=photo?.preUpload;
+        if(matchesTarget(pre)){
+          if(pre.imageId){
+            results[slot]=pre.imageId;
+            continue
+          }
+          if(pre.promise){
+            const preId=await pre.promise.catch(()=>null);
+            if(preId){
+              results[slot]=preId;
+              continue
+            }
+          }
+        }
+        let uploadPhoto=photo;
+        if(typeof compressImageForUpload==='function'&&photo?.file){
+          const prepared=await compressImageForUpload(photo.file,photo.type);
+          if(prepared&&prepared.file&&prepared.file!==photo.file){
+            uploadPhoto={...photo,file:prepared.file,type:prepared.type||photo.type}
+          }
+        }
+        const uploaded=await uploadFn(uploadPhoto);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(result.error||'图片上传失败');
         results[slot]=result.image_id

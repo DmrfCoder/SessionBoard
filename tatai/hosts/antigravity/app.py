@@ -37,6 +37,9 @@ DIRECT_AGENTAPI_TIMEOUT = 30.0
 _antigravity_wake_lock = threading.Lock()
 _antigravity_last_wake = 0.0
 _LIBSYSTEM_PIDPATH = []
+_direct_bridge_cache_lock = threading.Lock()
+_direct_bridge_cache = {'ts': 0.0, 'value': False}
+_DIRECT_BRIDGE_CACHE_TTL = 2.0
 
 
 def _resolve_gemini_home(*, gemini_home=None, home=None):
@@ -248,13 +251,23 @@ def direct_bridge_available(*, gemini_home=None, home=None):
     """True when Tower can talk directly to Antigravity / Gemini 2.0 via local hub + `agentapi`."""
     if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
         return False
-    if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is None:
-        return False
-    if discover_local_hubs(gemini_home=gemini_home, home=home):
-        return True
-    if _allow_system_bundles(gemini_home=gemini_home, home=home) and _desktop_bundle_candidates(home=home):
-        return True
-    return False
+    use_cache = gemini_home is None and home is None and not os.environ.get('TATAI_TEST_GUARD_LOG')
+    if use_cache:
+        now = time.monotonic()
+        with _direct_bridge_cache_lock:
+            if now - _direct_bridge_cache['ts'] < _DIRECT_BRIDGE_CACHE_TTL:
+                return _direct_bridge_cache['value']
+    available = False
+    if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is not None:
+        if discover_local_hubs(gemini_home=gemini_home, home=home):
+            available = True
+        elif _allow_system_bundles(gemini_home=gemini_home, home=home) and _desktop_bundle_candidates(home=home):
+            available = True
+    if use_cache:
+        with _direct_bridge_cache_lock:
+            _direct_bridge_cache['ts'] = time.monotonic()
+            _direct_bridge_cache['value'] = available
+    return available
 
 
 def _presence_lock_is_held(lock_file):

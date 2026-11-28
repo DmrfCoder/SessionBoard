@@ -706,7 +706,14 @@ class FollowupHandlers:
                     request_id=request_id,
                     resume_checkpoint=resume_cp,
                 )
-                self.send_json(202, {'ok': True, 'client_request_id': req_id, 'queued': False})
+                public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+                self.send_json(202, {
+                    'ok': True,
+                    'client_request_id': req_id,
+                    'queued': False,
+                    'followup': public_followup,
+                    'outbox': outbox_items,
+                })
             except ValueError as exc:
                 self.send_json(400, {'error': str(exc)[:300] or '无效的协同追问'})
             except RuntimeError as exc:

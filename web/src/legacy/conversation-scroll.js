@@ -1,20 +1,33 @@
-// Scroll policy of the conversation pane, plus floating scroll-to-bottom jump pill.
+// Scroll policy of the conversation pane, plus floating scroll-to-latest button centered above the composer.
 
 // Keep one scroll policy across renders and asynchronous image/layout changes.
 function createConversationScroller(view, content){
   let following=true,frame=0,writtenTop=null,anchor=null,touching=false,hasNewWhileAway=false;
+  let jumpingToBottom=false,jumpTimer=0;
   let contentHeight=0,viewWidth=0,viewHeight=0;
+  const BOTTOM_EPS=8,SHOW_GAP=96;
   const gap=()=>view.scrollHeight-view.clientHeight-view.scrollTop;
   const jumpBtn=()=>typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('scroll-bottom-btn'):null;
   const jumpLabel=()=>typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('scroll-bottom-label'):null;
+  function clearJumpState(){
+    jumpingToBottom=false;
+    if(jumpTimer&&typeof clearTimeout==='function'){clearTimeout(jumpTimer);jumpTimer=0}
+  }
   function syncJumpButton(){
     const btn=jumpBtn();
     if(!btn)return;
-    const farUp=!following&&gap()>220;
+    const drafting=typeof draft!=='undefined'&&!!draft&&!(typeof selected!=='undefined'&&selected);
+    const farUp=!drafting&&!jumpingToBottom&&!following&&gap()>SHOW_GAP;
     btn.hidden=!farUp;
-    btn.classList?.toggle?.('has-new',farUp&&hasNewWhileAway);
+    const showNew=farUp&&hasNewWhileAway;
+    btn.classList?.toggle?.('has-new',showNew);
+    btn.setAttribute?.('aria-label',showNew?'有新消息，跳到最新消息':'跳到最新消息');
+    btn.title=showNew?'有新消息，点击跳到最新消息':'跳到最新消息';
     const lbl=jumpLabel();
-    if(lbl)lbl.textContent=hasNewWhileAway?'有新消息':'回到底部';
+    if(lbl){
+      lbl.hidden=!showNew;
+      if(showNew)lbl.textContent='有新消息'
+    }
   }
   function capture(){
     const top=view.getBoundingClientRect().top;
@@ -43,6 +56,7 @@ function createConversationScroller(view, content){
     frame=requestAnimationFrame(()=>{frame=0;apply()})
   }
   function stopFollowing(){
+    clearJumpState();
     following=false;
     anchor=capture();
     writtenTop=null;
@@ -50,27 +64,63 @@ function createConversationScroller(view, content){
     frame=0;
     syncJumpButton();
   }
+  function jumpToLatestSmooth(){
+    clearJumpState();
+    following=true;
+    hasNewWhileAway=false;
+    anchor=null;
+    jumpingToBottom=true;
+    syncJumpButton();
+    const target=Math.max(0,view.scrollHeight-view.clientHeight);
+    if(typeof view.scrollTo==='function'){
+      try{
+        view.scrollTo({top:target,behavior:'smooth'});
+        if(typeof setTimeout==='function'){
+          jumpTimer=setTimeout(()=>{
+            jumpTimer=0;
+            if(!jumpingToBottom)return;
+            jumpingToBottom=false;
+            if(following)write(view.scrollHeight);
+            syncJumpButton()
+          },650)
+        }else{
+          jumpingToBottom=false;
+          write(view.scrollHeight);
+          syncJumpButton()
+        }
+        return
+      }catch(e){}
+    }
+    jumpingToBottom=false;
+    write(view.scrollHeight);
+    syncJumpButton()
+  }
   const initialBtn=jumpBtn();
   if(initialBtn&&typeof initialBtn.addEventListener==='function'){
-    initialBtn.addEventListener('click',()=>{
-      following=true;
-      hasNewWhileAway=false;
-      anchor=null;
-      try{view.scrollTo?.({top:view.scrollHeight,behavior:'smooth'})}catch(e){write(view.scrollHeight)}
-      syncJumpButton();
-    });
+    initialBtn.addEventListener('click',jumpToLatestSmooth);
   }
   view.addEventListener('scroll',()=>{
     if(writtenTop!==null&&Math.abs(view.scrollTop-writtenTop)<1)return;
     writtenTop=null;
-    following=gap()<2;
+    const dist=gap();
+    if(jumpingToBottom){
+      if(dist<BOTTOM_EPS){
+        clearJumpState();
+        following=true;
+        hasNewWhileAway=false;
+        anchor=null;
+        syncJumpButton()
+      }
+      return
+    }
+    following=dist<BOTTOM_EPS;
     if(following)hasNewWhileAway=false;
     anchor=following?null:capture();
     syncJumpButton();
   },{passive:true});
   view.addEventListener('wheel',event=>{if(event.deltaY<0)stopFollowing()},{passive:true});
   view.addEventListener('touchstart',()=>{touching=true;stopFollowing()},{passive:true});
-  const finishTouch=()=>{touching=false;anchor=capture();syncJumpButton()};
+  const finishTouch=()=>{touching=false;if(gap()<BOTTOM_EPS){following=true;hasNewWhileAway=false;anchor=null}else{anchor=capture()}syncJumpButton()};
   view.addEventListener('touchend',finishTouch,{passive:true});
   view.addEventListener('touchcancel',finishTouch,{passive:true});
   view.addEventListener('keydown',event=>{
@@ -96,6 +146,7 @@ function createConversationScroller(view, content){
   }
   return {
     reset(){
+      clearJumpState();
       cancelAnimationFrame(frame);
       frame=0;
       following=true;
@@ -107,7 +158,7 @@ function createConversationScroller(view, content){
     },
     beforeRender(){if(!following)anchor=capture()},
     afterRender(){apply();schedule()},
-    latest(){following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    latest(){clearJumpState();following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
     keepBottomIfNear(){if(following){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{frame=0;if(following&&!touching)apply()})}}
   };
 }

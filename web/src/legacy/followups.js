@@ -132,8 +132,26 @@ async function sendFollowup(item){
   }
   interruptNotice='';
   busy=true;
+  if(typeof busySlow!=='undefined')busySlow=false;
   item.state='sending';
   item.error='';
+  const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
+  const uploadTarget={targetKey:'session:'+id,compId:activeCompId};
+  const existingCount=item.imageIds?.length||0;
+  const remainingPhotos=(item.photos||[]).slice(existingCount);
+  const needsPhotoUpload=remainingPhotos.some(p=>!(p?.preUpload?.imageId&&p.preUpload.targetKey===uploadTarget.targetKey&&(p.preUpload.compId||'')===uploadTarget.compId));
+  item.sendingVisible=false;
+  item.uploadingPhotos=needsPhotoUpload;
+  let sendingHintTimer=0;
+  if(typeof setTimeout==='function'){
+    sendingHintTimer=setTimeout(()=>{
+      sendingHintTimer=0;
+      if(item.state!=='sending')return;
+      item.sendingVisible=true;
+      if(typeof busySlow!=='undefined')busySlow=true;
+      if(selected===id){renderConversation();showTask()}
+    },380)
+  }
   let requestPending=false,postedFollowup=false,clientRejected=false;
   renderConversation();
   if(retried&&typeof conversationScroller!=='undefined'&&conversationScroller?.latest)conversationScroller.latest();
@@ -141,7 +159,7 @@ async function sendFollowup(item){
   try{
     if(!item.imageIds)item.imageIds=[];
     if(typeof uploadPhotosConcurrently==='function'){
-      await uploadPhotosConcurrently(item.photos||[],item.imageIds,photo=>Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type),4)
+      await uploadPhotosConcurrently(item.photos||[],item.imageIds,photo=>Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type),4,uploadTarget)
     }else{
       for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){
         const photo=item.photos[i];
@@ -151,6 +169,8 @@ async function sendFollowup(item){
         item.imageIds.push(result.image_id)
       }
     }
+    item.uploadingPhotos=false;
+    if(item.sendingVisible&&selected===id)renderConversation();
     const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
     if(item.quote)body.quote=item.quote;
     if(item.model)body.model=item.model;
@@ -212,7 +232,11 @@ async function sendFollowup(item){
     item.error=(e.message||'网络状态不确定')+(item.state==='uncertain'?'。请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送':'');
     followup={status:'failed',error:item.error}
   }finally{
+    if(sendingHintTimer&&typeof clearTimeout==='function')clearTimeout(sendingHintTimer);
+    item.sendingVisible=false;
+    item.uploadingPhotos=false;
     busy=false;
+    if(typeof busySlow!=='undefined')busySlow=false;
     if(selected===id){renderConversation();showTask()}
   }
 }

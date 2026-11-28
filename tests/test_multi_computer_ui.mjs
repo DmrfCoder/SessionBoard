@@ -449,15 +449,17 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
   assert.ok(tabs[1].querySelector('.computer-tab-badge.is-running'), 'running badge should render directly on peer tab');
 
-  // Direct one-click switching on horizontal tab without opening any dropdown
+  // Direct one-click switching on horizontal tab without opening any dropdown or jarring toast
   tabs[1].click();
   assert.deepEqual(calls.switched, ['peer-2']);
   assert.equal(activeId, 'peer-2');
   assert.equal(doc.getElementById('computer-popover'), null, 'direct tab switch must not open dropdown popover');
+  assert.equal(doc.querySelector('.computer-toast'), null, 'switching computers must never show a disruptive floating toast');
 
   // Switch back to 1st computer with one click
   doc.querySelectorAll('.computer-tab')[0].click();
   assert.equal(activeId, 'local');
+  assert.equal(doc.querySelector('.computer-toast'), null, 'switching back must never show a floating toast');
 
   const trigger = doc.getElementById('computer-switcher-btn');
   assert.ok(trigger, 'manage menu button must render in #computer-switcher-slot');
@@ -515,6 +517,7 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   assert.equal(calls.bound[0].slug, 'https://jofun.net/tower/studio-mac');
   assert.equal(calls.bound[0].pin, '654321');
   assert.equal(calls.bound[0].alias, '录音棚 Mac');
+  assert.equal(doc.querySelector('.computer-toast'), null, 'binding must not emit floating screen-bottom toasts');
 
   ui.dispose();
 });

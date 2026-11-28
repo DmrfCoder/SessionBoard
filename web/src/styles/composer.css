@@ -1,5 +1,5 @@
 /* ================= UNIFIED COMPOSER ================= */
-.composer-area{padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
+.composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
 .sync-state{display:inline-block;font-size:11.5px;color:#92400E;background:var(--amber-50);border:1px solid #FDE68A;border-radius:7px;padding:3px 10px;margin-bottom:7px}
 .sync-state.error{color:var(--status-err);background:var(--red-50);border-color:#FECACA}
@@ -54,6 +54,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .quote-preview button:hover{color:var(--text-primary)}
 .pending-photos{display:flex;gap:8px;overflow-x:auto;padding:9px 10px 0}
 .pending-photo{position:relative;flex:none;width:62px;height:62px;border:1px solid var(--border-default);border-radius:9px;overflow:hidden;background:var(--bg-canvas)}
+.pending-photo.is-uploading::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2.5px;background:linear-gradient(90deg,transparent,var(--status-run),#60A5FA,transparent);background-size:200% 100%;animation:img-shimmer 1s linear infinite;pointer-events:none}
 .pending-photo img{width:100%;height:100%;object-fit:cover}
 .pending-photo button{position:absolute;top:3px;right:3px;border:0;border-radius:50%;width:20px;height:20px;background:rgba(17,24,39,.78);color:#fff;cursor:pointer;font-size:13px;line-height:1;display:grid;place-items:center}
 .photo-error{font-size:12px;color:var(--status-err);padding:6px 12px 0}.photo-error:empty{display:none}

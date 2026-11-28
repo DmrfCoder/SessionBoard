@@ -54,6 +54,81 @@ function fixture(){
   const {c,view,flush}=fixture();c.afterRender();view.scrollHeight=900;c.reset();c.afterRender();flush();
   assert.equal(view.scrollTop,400,'switching conversations must not retain old scroll position');
 }
+{
+  // Floating scroll-to-latest button: shows above composer when scrolled away (>96px),
+  // displays 有新消息 badge when new content arrives while away, and smoothly jumps to latest without flickering back.
+  const frames=new Map();let seq=0,resize;
+  const classes=new Set();
+  const btnListeners={};
+  const labelEl={hidden:true,textContent:''};
+  const btnEl={
+    hidden:true,title:'',attrs:{},
+    classList:{toggle(c,on){if(on)classes.add(c);else classes.delete(c)},contains:c=>classes.has(c)},
+    setAttribute(k,v){this.attrs[k]=v},
+    addEventListener(name,fn){btnListeners[name]=fn},
+  };
+  const timers=[];
+  const env={
+    requestAnimationFrame:fn=>{frames.set(++seq,fn);return seq},
+    cancelAnimationFrame:id=>frames.delete(id),
+    setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length},
+    clearTimeout:()=>{},
+    document:{getElementById:id=>id==='scroll-bottom-btn'?btnEl:id==='scroll-bottom-label'?labelEl:null},
+    ResizeObserver:class{constructor(fn){resize=fn}observe(){}},
+  };
+  vm.createContext(env);vm.runInContext(code,env);
+  const events={};
+  let top=0;
+  const smoothCalls=[];
+  const view={
+    scrollHeight:2400,clientHeight:600,clientWidth:400,
+    getBoundingClientRect:()=>({top:0}),
+    addEventListener:(name,fn)=>events[name]=fn,
+    scrollTo(opts){smoothCalls.push(opts);top=opts.top;},
+  };
+  Object.defineProperty(view,'scrollTop',{get:()=>top,set:v=>{top=Math.max(0,Math.min(v,view.scrollHeight-view.clientHeight))}});
+  const a={dataset:{scrollKey:'a'},getBoundingClientRect:()=>({top:0-top,bottom:2400-top})};
+  const content={children:[a],addEventListener:()=>{},getBoundingClientRect:()=>({height:view.scrollHeight})};
+  const c=env.createConversationScroller(view,content),flush=()=>{for(const [id,fn] of [...frames]){frames.delete(id);fn()}};
+
+  c.afterRender();flush();resize();flush();
+  assert.equal(btnEl.hidden,true,'button must stay hidden when at latest message');
+
+  // Scroll up 140px (> 96px threshold) -> button appears as clean circular down arrow (no 有新消息 label yet)
+  events.wheel({deltaY:-140});
+  view.scrollTop=1660;
+  events.scroll();
+  assert.equal(btnEl.hidden,false,'button must appear once scrolled up >96px from latest');
+  assert.equal(classes.has('has-new'),false);
+  assert.equal(labelEl.hidden,true);
+
+  // New reply grows content while scrolled away -> morphs to dark pill with 有新消息
+  view.scrollHeight=2700;
+  resize();flush();
+  assert.equal(btnEl.hidden,false);
+  assert.equal(classes.has('has-new'),true);
+  assert.equal(labelEl.hidden,false);
+  assert.equal(labelEl.textContent,'有新消息');
+
+  // Click floating button -> hides immediately, smoothly scrolls to bottom, ignores mid-flight scroll tick
+  smoothCalls.length=0;
+  const origScrollTo=view.scrollTo;
+  view.scrollTo=opts=>{smoothCalls.push(opts);top=1800;}; // mid-flight position
+  btnListeners.click();
+  assert.equal(btnEl.hidden,true,'clicking jump button hides it immediately');
+  assert.equal(smoothCalls.length,1);
+  assert.equal(smoothCalls[0].behavior,'smooth');
+  events.scroll(); // mid-flight scroll event while gap > 96
+  assert.equal(btnEl.hidden,true,'mid-flight smooth scroll must not flicker button back');
+
+  // Reaching bottom finishes jump cleanly
+  top=view.scrollHeight-view.clientHeight;
+  events.scroll();
+  assert.equal(btnEl.hidden,true);
+  view.scrollTo=origScrollTo;
+}
+assert.ok(html.includes('<div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn"'),'scroll-bottom button must be anchored directly inside composer-area');
+assert.ok(html.includes('.scroll-bottom-btn{position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%)'),'scroll-bottom button must sit horizontally centered directly above composer bar');
 assert.ok(html.includes("if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages("),'old-selection responses must be rejected');
 assert.ok(html.includes('function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy}'),'one conversation request at a time, so replies cannot land out of order');
 assert.ok(html.includes('messages.insertBefore(node,cursor)'),'unchanged message nodes must be retained');

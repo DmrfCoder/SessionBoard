@@ -138,14 +138,13 @@
 .computer-banner-btn.is-primary{background:var(--accent-ink);border-color:var(--accent-ink);color:#fff}
 .computer-banner-btn.is-accent{border-color:#BFDBFE;background:#EFF6FF;color:#1D4ED8}
 
-/* Switch Skeleton Shimmer & Toast */
+/* Switch Skeleton Shimmer & Inline Popover Error */
 .computer-skeleton-list{display:flex;flex-direction:column;gap:8px;padding:6px 4px}
 .computer-skeleton-row{padding:11px 12px;border-radius:10px;background:var(--bg-surface);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:7px}
 .computer-skeleton-line{height:11px;border-radius:6px;background:linear-gradient(90deg,#F1F3F5 25%,#E5E7EB 50%,#F1F3F5 75%);background-size:200% 100%;animation:img-shimmer 1.3s ease-in-out infinite}
 .computer-skeleton-line.is-title{width:76%;height:12px}
 .computer-skeleton-line.is-meta{width:48%;height:9px}
-
-.computer-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:1500;padding:8px 16px;border-radius:999px;background:rgba(24,24,27,.92);color:#fff;font-size:12.5px;font-weight:580;box-shadow:0 10px 30px rgba(15,23,42,.22);backdrop-filter:blur(8px);pointer-events:none;animation:computer-pop-in .16s ease}
+.computer-popover-error{margin:0 10px 8px;padding:7px 10px;border-radius:8px;background:var(--red-50);border:1px solid #FECACA;color:var(--status-err);font-size:11.5px;font-weight:560;line-height:1.4}
 
 @media(max-width:760px){
   .computer-switcher-slot{order:2;flex:1;min-width:0;margin-top:0}
@@ -167,5 +166,5 @@
   .computer-bind-modal{width:100%;max-height:90dvh;overflow-y:auto;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
 }
 @media(prefers-reduced-motion:reduce){
-  .computer-popover,.computer-bind-modal,.computer-toast,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}
+  .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}
 }

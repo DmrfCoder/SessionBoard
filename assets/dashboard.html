@@ -233,11 +233,16 @@
 .subtle-button:hover:not(:disabled){background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
 .subtle-button:disabled{opacity:.55;cursor:not-allowed}
 
-/* Floating Scroll-to-Bottom Pill */
-.scroll-bottom-btn{position:absolute;left:50%;bottom:136px;transform:translateX(-50%);z-index:20;display:inline-flex;align-items:center;gap:5px;height:32px;padding:0 13px;border:1px solid var(--border-default);border-radius:999px;background:rgba(255,255,255,.94);backdrop-filter:blur(10px);color:var(--text-primary);font-size:12px;font-weight:620;box-shadow:0 6px 20px rgba(15,23,42,.12),0 1px 3px rgba(15,23,42,.06);cursor:pointer;transition:transform .14s ease,box-shadow .14s ease,border-color .14s ease,background .14s ease}
-.scroll-bottom-btn:hover{transform:translateX(-50%) translateY(-1px);box-shadow:0 8px 24px rgba(15,23,42,.16);border-color:var(--border-strong)}
-.scroll-bottom-btn.has-new{background:var(--accent-ink);border-color:var(--accent-ink);color:#fff}
-.scroll-bottom-arrow{font-size:13px;line-height:1}
+/* Floating Scroll-to-Latest Button (anchored horizontally centered above composer bar) */
+.scroll-bottom-btn{position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%);z-index:25;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-width:36px;height:36px;padding:0;border:1px solid rgba(15,23,42,.1);border-radius:999px;background:rgba(255,255,255,.96);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:var(--text-primary);font-size:12px;font-weight:620;box-shadow:0 4px 16px rgba(15,23,42,.12),0 1px 3px rgba(15,23,42,.08);cursor:pointer;transition:transform .16s cubic-bezier(.16,1,.3,1),box-shadow .16s ease,border-color .16s ease,background .16s ease,color .16s ease}
+.scroll-bottom-btn:hover{transform:translateX(-50%) translateY(-2px);box-shadow:0 8px 22px rgba(15,23,42,.16),0 2px 5px rgba(15,23,42,.08);border-color:var(--border-strong);background:#fff}
+.scroll-bottom-btn:active{transform:translateX(-50%) scale(.94)}
+.scroll-bottom-btn:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+.scroll-bottom-btn.has-new{padding:0 13px 0 10px;background:var(--accent-ink);border-color:var(--accent-ink);color:#fff;box-shadow:0 6px 20px rgba(24,24,27,.24)}
+.scroll-bottom-btn.has-new:hover{background:var(--accent-ink-hover);border-color:var(--accent-ink-hover)}
+.scroll-bottom-arrow{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;line-height:1}
+.scroll-bottom-arrow svg{width:16px;height:16px;display:block}
+.scroll-bottom-label{white-space:nowrap;line-height:1}
 
 /* ================= EDITORIAL CONVERSATION STREAM ================= */
 .conversation{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overflow-anchor:none;padding:24px clamp(18px,5vw,56px) 28px;background:var(--bg-surface);transition:opacity .15s ease}
@@ -260,15 +265,16 @@
 @media(hover:none){.message-head .quote-button{opacity:.78}}
 .message.assistant .message-head .quote-button:not(.copy-button){margin-left:auto}
 .message.user .message-head{justify-content:flex-end;margin-bottom:4px;font-size:11px}
-.message.user:not(.optimistic):not(.has-preview-stage) .message-head strong{display:none}
-.message.user:not(.optimistic):not(.has-preview-stage) .message-head{min-height:0;margin-bottom:2px}
+.message.user:not(.optimistic):not(.has-preview-stage) .message-head strong,.message.user.optimistic:not(.has-send-status) .message-head strong{display:none}
+.message.user:not(.optimistic):not(.has-preview-stage) .message-head,.message.user.optimistic:not(.has-send-status) .message-head{min-height:0;margin-bottom:2px}
 
 /* User pill bubble vs borderless assistant editorial prose */
 .bubble{color:#1F2937;font-size:14.25px;line-height:1.74;white-space:pre-wrap;overflow-wrap:anywhere}
 .message.user .bubble{max-width:100%;min-width:0;background:#F3F4F6;border:1px solid rgba(15,23,42,.04);border-radius:18px 18px 4px 18px;padding:10px 15px;color:var(--text-primary);line-height:1.64}
 .message.assistant:not(.process) .bubble{max-width:100%;min-width:0;border:0;background:transparent;padding:0 0 0 21px}
 .message.process .bubble{border:0;background:transparent;padding:0;max-width:100%}
-.message.optimistic .bubble{opacity:.82}
+.message.optimistic .bubble{opacity:1}
+.message.optimistic.is-muted .bubble{opacity:.8}
 
 /* Collapsed 1-line process pill */
 .process-details{min-width:0;max-width:100%}
@@ -409,7 +415,7 @@
 .next-step-actions button:disabled{opacity:.55;cursor:not-allowed}
 .next-step-note{margin-top:8px;color:var(--text-tertiary);font-size:11px}
 /* ================= UNIFIED COMPOSER ================= */
-.composer-area{padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
+.composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
 .sync-state{display:inline-block;font-size:11.5px;color:#92400E;background:var(--amber-50);border:1px solid #FDE68A;border-radius:7px;padding:3px 10px;margin-bottom:7px}
 .sync-state.error{color:var(--status-err);background:var(--red-50);border-color:#FECACA}
@@ -464,6 +470,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .quote-preview button:hover{color:var(--text-primary)}
 .pending-photos{display:flex;gap:8px;overflow-x:auto;padding:9px 10px 0}
 .pending-photo{position:relative;flex:none;width:62px;height:62px;border:1px solid var(--border-default);border-radius:9px;overflow:hidden;background:var(--bg-canvas)}
+.pending-photo.is-uploading::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2.5px;background:linear-gradient(90deg,transparent,var(--status-run),#60A5FA,transparent);background-size:200% 100%;animation:img-shimmer 1s linear infinite;pointer-events:none}
 .pending-photo img{width:100%;height:100%;object-fit:cover}
 .pending-photo button{position:absolute;top:3px;right:3px;border:0;border-radius:50%;width:20px;height:20px;background:rgba(17,24,39,.78);color:#fff;cursor:pointer;font-size:13px;line-height:1;display:grid;place-items:center}
 .photo-error{font-size:12px;color:var(--status-err);padding:6px 12px 0}.photo-error:empty{display:none}
@@ -745,7 +752,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .icon-more:active,.icon-more[aria-expanded="true"]{background:#E4E4E7;color:var(--text-primary)}
   .more-menu{position:fixed;top:calc(var(--board-viewport-top,0px) + 48px);right:12px;min-width:196px;padding:6px;border-radius:14px;z-index:80;box-shadow:0 16px 40px rgba(9,9,11,.18),0 2px 6px rgba(9,9,11,.06)}
   .more-item{padding:10px 12px;font-size:13.5px;border-radius:9px}
-  .scroll-bottom-btn{bottom:106px;height:34px;padding:0 14px;font-size:12.5px}
+  .scroll-bottom-btn{bottom:calc(100% + 10px);min-width:38px;height:38px;font-size:12.5px}
+  .scroll-bottom-btn.has-new{padding:0 14px 0 11px}
 
   /* Conversation Stream: editorial mobile reading rhythm */
   .conversation{min-width:0;padding:14px 16px 24px;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
@@ -1726,14 +1734,13 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .computer-banner-btn.is-primary{background:var(--accent-ink);border-color:var(--accent-ink);color:#fff}
 .computer-banner-btn.is-accent{border-color:#BFDBFE;background:#EFF6FF;color:#1D4ED8}
 
-/* Switch Skeleton Shimmer & Toast */
+/* Switch Skeleton Shimmer & Inline Popover Error */
 .computer-skeleton-list{display:flex;flex-direction:column;gap:8px;padding:6px 4px}
 .computer-skeleton-row{padding:11px 12px;border-radius:10px;background:var(--bg-surface);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:7px}
 .computer-skeleton-line{height:11px;border-radius:6px;background:linear-gradient(90deg,#F1F3F5 25%,#E5E7EB 50%,#F1F3F5 75%);background-size:200% 100%;animation:img-shimmer 1.3s ease-in-out infinite}
 .computer-skeleton-line.is-title{width:76%;height:12px}
 .computer-skeleton-line.is-meta{width:48%;height:9px}
-
-.computer-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:1500;padding:8px 16px;border-radius:999px;background:rgba(24,24,27,.92);color:#fff;font-size:12.5px;font-weight:580;box-shadow:0 10px 30px rgba(15,23,42,.22);backdrop-filter:blur(8px);pointer-events:none;animation:computer-pop-in .16s ease}
+.computer-popover-error{margin:0 10px 8px;padding:7px 10px;border-radius:8px;background:var(--red-50);border:1px solid #FECACA;color:var(--status-err);font-size:11.5px;font-weight:560;line-height:1.4}
 
 @media(max-width:760px){
   .computer-switcher-slot{order:2;flex:1;min-width:0;margin-top:0}
@@ -1755,14 +1762,14 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   .computer-bind-modal{width:100%;max-height:90dvh;overflow-y:auto;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
 }
 @media(prefers-reduced-motion:reduce){
-  .computer-popover,.computer-bind-modal,.computer-toast,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}
+  .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}
 }
 </style>
 </head>
 <body><main class="shell" id="shell">
   <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="quick-utils" id="list-quick-utils"></div></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav><footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap"><div class="quotas" id="quotas-detail" hidden><div class="quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button><button type="button" class="console-nav-btn" id="open-settings" title="打开 Tower 设置"><span>设置</span><span class="console-count-pill" id="settings-pairing-badge" hidden>0</span></button></div></footer></aside>
-  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="share-session-btn" type="button" title="生成端到端加密单会话分享链接">分享</button><button class="pill-toggle" id="team-mode-btn" type="button" aria-pressed="false" title="开启或配置多 Agent 跨宿主协同编队">协同编队</button><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="回到底部"><span class="scroll-bottom-arrow" aria-hidden="true">↓</span><span id="scroll-bottom-label">回到底部</span></button>
-    <div class="composer-area" id="composer-area" hidden><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle" id="share-session-btn" type="button" title="生成端到端加密单会话分享链接">分享</button><button class="pill-toggle" id="team-mode-btn" type="button" aria-pressed="false" title="开启或配置多 Agent 跨宿主协同编队">协同编队</button><button class="pill-toggle" id="final-only-btn" type="button" aria-pressed="false" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤">精简过程</button><button class="pill-toggle" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" title="在当前对话中查找（⌘F）">查找</button><button class="pill-toggle pin-toggle" id="pin-task" type="button" aria-pressed="false" title="置顶此会话" hidden>置顶</button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档">⋯</button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+    <div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="跳到最新消息" title="跳到最新消息"><span class="scroll-bottom-arrow" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v10.5"/><path d="m4.5 9.8 4.5 4.5 4.5-4.5"/></svg></span><span class="scroll-bottom-label" id="scroll-bottom-label" hidden>有新消息</span></button><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
       <section class="question-panel" id="question-panel" hidden aria-label="等待回答的问题"><div class="question-head"><h3 id="question-title">Codex 正在等待你的回答</h3><button class="question-close" id="question-close" type="button" aria-label="关闭问题弹窗" title="关闭问题弹窗（可从下方待回答入口重新展开）">×</button></div><div class="question-body"><div id="question-forms"></div><div id="question-notice" class="question-notice" role="status"></div></div></section>
@@ -4349,46 +4356,20 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
     let confirmRemoveId = null;
     let bindBusy = false;
     let bindError = "";
+    let popoverError = "";
     let showAdvancedRelay = false;
-    let toastText = "";
-    let toastTimer = 0;
     let triggerBtn = null;
     let popoverBackdrop = null;
     let popoverEl = null;
     let bindBackdrop = null;
     let bannerEl = null;
-    let toastEl = null;
-    function showToast(msg) {
-      toastText = String(msg || "");
-      if (toastTimer) win.clearTimeout?.(toastTimer);
-      renderToast();
-      if (toastText) {
-        toastTimer = win.setTimeout?.(() => {
-          toastText = "";
-          renderToast();
-        }, 2800) || 0;
-      }
-    }
-    function renderToast() {
-      if (!toastText) {
-        if (toastEl) {
-          toastEl.remove();
-          toastEl = null;
-        }
-        return;
-      }
-      if (!toastEl) {
-        toastEl = makeEl3(doc2, "div", { class: "computer-toast", role: "status", "aria-live": "polite" });
-        doc2.body?.append(toastEl);
-      }
-      toastEl.textContent = toastText;
-    }
     function closePopover() {
       if (!popoverOpen) return;
       popoverOpen = false;
       renamingId = null;
       renameDraft = "";
       confirmRemoveId = null;
+      popoverError = "";
       if (popoverBackdrop) {
         popoverBackdrop.remove();
         popoverBackdrop = null;
@@ -4402,6 +4383,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       popoverOpen = true;
       confirmRemoveId = null;
       renamingId = null;
+      popoverError = "";
       manager.refreshPeers?.();
       renderPopover();
       triggerBtn?.setAttribute?.("aria-expanded", "true");
@@ -4440,33 +4422,27 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       const activeId = manager.activeId();
       closePopover();
       if (id === activeId) return;
-      const list = manager.list();
-      const target = list.find((c) => c.id === id);
       await manager.switchTo(id);
-      if (target) {
-        showToast(`已切换到「${target.name}」`);
-      }
     }
     async function commitRename(id) {
       const next = renameDraft.trim();
       renamingId = null;
       renameDraft = "";
+      popoverError = "";
       try {
         await manager.rename(id, next);
-        showToast("已更新电脑备注名称");
       } catch (err) {
-        showToast(err?.message || "更新备注失败");
+        popoverError = err?.message || "更新备注失败";
       }
       if (popoverOpen) renderPopover();
     }
     async function commitRemove(id) {
-      const target = manager.list().find((c) => c.id === id);
       confirmRemoveId = null;
+      popoverError = "";
       try {
         await manager.remove(id);
-        showToast(`已解绑「${target?.name || "远程电脑"}」`);
       } catch (err) {
-        showToast(err?.message || "解绑失败");
+        popoverError = err?.message || "解绑失败";
       }
       if (popoverOpen) renderPopover();
     }
@@ -4527,7 +4503,6 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
                   togglePopover();
                 } else if (comp.kind === "remote" && (comp.state === "offline" || comp.state === "waiting")) {
                   manager.reconnect?.(comp.id);
-                  showToast(`正在重连「${comp.name}」…`);
                 }
                 return;
               }
@@ -4745,7 +4720,6 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
                   onclick: (e) => {
                     e.stopPropagation();
                     manager.reconnect?.(comp.id);
-                    showToast(`正在重连「${comp.name}」…`);
                   }
                 })
               );
@@ -4865,6 +4839,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
           makeEl3(doc2, "span", { class: "computer-shortcut-hint", text: "⌥1–9 快切" })
         ),
         listEl,
+        popoverError ? makeEl3(doc2, "div", { class: "computer-popover-error", role: "alert", text: popoverError }) : null,
         footer
       );
       popoverBackdrop = makeEl3(
@@ -5009,14 +4984,13 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
             submitBtn.disabled = true;
             submitBtn.textContent = "端到端安全验证中…";
             try {
-              const added = await manager.bind({
+              await manager.bind({
                 slug: cleanTarget,
                 pin: cleanPin,
                 alias: String(aliasVal || "").trim(),
                 relayUrl: manager.canCustomizeRelay ? String(relayVal || "").trim() : void 0
               });
               closeBindModal();
-              showToast(`已绑定并切换到「${added?.name || cleanTarget}」`);
             } catch (err) {
               bindBusy = false;
               submitBtn.disabled = false;
@@ -5228,7 +5202,6 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         closePopover();
         closeBindModal();
         if (bannerEl) bannerEl.remove();
-        if (toastEl) toastEl.remove();
         win.removeEventListener?.("keydown", onKeydown);
       }
     };
@@ -13026,19 +12999,43 @@ function responseProblem(status){
   return status>=200&&status<300?'看板返回了无法识别的内容，请刷新后重试':'请求失败（HTTP '+status+'），请稍后重试'
 }
 
-async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=4){
+async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=4,targetCtx=null){
   const start=existingIds.length,total=(photos?.length||0)-start;
   if(total<=0)return existingIds;
   const results=new Array(total);
   let next=0,firstError=null;
   const workerCount=Math.min(Math.max(1,concurrency),total);
+  const matchesTarget=pre=>Boolean(
+    pre&&targetCtx&&pre.targetKey&&pre.targetKey===targetCtx.targetKey&&(pre.compId||'')===(targetCtx.compId||'')
+  );
   async function worker(){
     while(!firstError){
       const slot=next++;
       if(slot>=total)return;
       const photo=photos[start+slot];
       try{
-        const uploaded=await uploadFn(photo);
+        const pre=photo?.preUpload;
+        if(matchesTarget(pre)){
+          if(pre.imageId){
+            results[slot]=pre.imageId;
+            continue
+          }
+          if(pre.promise){
+            const preId=await pre.promise.catch(()=>null);
+            if(preId){
+              results[slot]=preId;
+              continue
+            }
+          }
+        }
+        let uploadPhoto=photo;
+        if(typeof compressImageForUpload==='function'&&photo?.file){
+          const prepared=await compressImageForUpload(photo.file,photo.type);
+          if(prepared&&prepared.file&&prepared.file!==photo.file){
+            uploadPhoto={...photo,file:prepared.file,type:prepared.type||photo.type}
+          }
+        }
+        const uploaded=await uploadFn(uploadPhoto);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(result.error||'图片上传失败');
         results[slot]=result.image_id
@@ -13081,23 +13078,36 @@ async function copyText(text){
   area.remove();
   return ok
 }
-// Scroll policy of the conversation pane, plus floating scroll-to-bottom jump pill.
+// Scroll policy of the conversation pane, plus floating scroll-to-latest button centered above the composer.
 
 // Keep one scroll policy across renders and asynchronous image/layout changes.
 function createConversationScroller(view, content){
   let following=true,frame=0,writtenTop=null,anchor=null,touching=false,hasNewWhileAway=false;
+  let jumpingToBottom=false,jumpTimer=0;
   let contentHeight=0,viewWidth=0,viewHeight=0;
+  const BOTTOM_EPS=8,SHOW_GAP=96;
   const gap=()=>view.scrollHeight-view.clientHeight-view.scrollTop;
   const jumpBtn=()=>typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('scroll-bottom-btn'):null;
   const jumpLabel=()=>typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('scroll-bottom-label'):null;
+  function clearJumpState(){
+    jumpingToBottom=false;
+    if(jumpTimer&&typeof clearTimeout==='function'){clearTimeout(jumpTimer);jumpTimer=0}
+  }
   function syncJumpButton(){
     const btn=jumpBtn();
     if(!btn)return;
-    const farUp=!following&&gap()>220;
+    const drafting=typeof draft!=='undefined'&&!!draft&&!(typeof selected!=='undefined'&&selected);
+    const farUp=!drafting&&!jumpingToBottom&&!following&&gap()>SHOW_GAP;
     btn.hidden=!farUp;
-    btn.classList?.toggle?.('has-new',farUp&&hasNewWhileAway);
+    const showNew=farUp&&hasNewWhileAway;
+    btn.classList?.toggle?.('has-new',showNew);
+    btn.setAttribute?.('aria-label',showNew?'有新消息，跳到最新消息':'跳到最新消息');
+    btn.title=showNew?'有新消息，点击跳到最新消息':'跳到最新消息';
     const lbl=jumpLabel();
-    if(lbl)lbl.textContent=hasNewWhileAway?'有新消息':'回到底部';
+    if(lbl){
+      lbl.hidden=!showNew;
+      if(showNew)lbl.textContent='有新消息'
+    }
   }
   function capture(){
     const top=view.getBoundingClientRect().top;
@@ -13126,6 +13136,7 @@ function createConversationScroller(view, content){
     frame=requestAnimationFrame(()=>{frame=0;apply()})
   }
   function stopFollowing(){
+    clearJumpState();
     following=false;
     anchor=capture();
     writtenTop=null;
@@ -13133,27 +13144,63 @@ function createConversationScroller(view, content){
     frame=0;
     syncJumpButton();
   }
+  function jumpToLatestSmooth(){
+    clearJumpState();
+    following=true;
+    hasNewWhileAway=false;
+    anchor=null;
+    jumpingToBottom=true;
+    syncJumpButton();
+    const target=Math.max(0,view.scrollHeight-view.clientHeight);
+    if(typeof view.scrollTo==='function'){
+      try{
+        view.scrollTo({top:target,behavior:'smooth'});
+        if(typeof setTimeout==='function'){
+          jumpTimer=setTimeout(()=>{
+            jumpTimer=0;
+            if(!jumpingToBottom)return;
+            jumpingToBottom=false;
+            if(following)write(view.scrollHeight);
+            syncJumpButton()
+          },650)
+        }else{
+          jumpingToBottom=false;
+          write(view.scrollHeight);
+          syncJumpButton()
+        }
+        return
+      }catch(e){}
+    }
+    jumpingToBottom=false;
+    write(view.scrollHeight);
+    syncJumpButton()
+  }
   const initialBtn=jumpBtn();
   if(initialBtn&&typeof initialBtn.addEventListener==='function'){
-    initialBtn.addEventListener('click',()=>{
-      following=true;
-      hasNewWhileAway=false;
-      anchor=null;
-      try{view.scrollTo?.({top:view.scrollHeight,behavior:'smooth'})}catch(e){write(view.scrollHeight)}
-      syncJumpButton();
-    });
+    initialBtn.addEventListener('click',jumpToLatestSmooth);
   }
   view.addEventListener('scroll',()=>{
     if(writtenTop!==null&&Math.abs(view.scrollTop-writtenTop)<1)return;
     writtenTop=null;
-    following=gap()<2;
+    const dist=gap();
+    if(jumpingToBottom){
+      if(dist<BOTTOM_EPS){
+        clearJumpState();
+        following=true;
+        hasNewWhileAway=false;
+        anchor=null;
+        syncJumpButton()
+      }
+      return
+    }
+    following=dist<BOTTOM_EPS;
     if(following)hasNewWhileAway=false;
     anchor=following?null:capture();
     syncJumpButton();
   },{passive:true});
   view.addEventListener('wheel',event=>{if(event.deltaY<0)stopFollowing()},{passive:true});
   view.addEventListener('touchstart',()=>{touching=true;stopFollowing()},{passive:true});
-  const finishTouch=()=>{touching=false;anchor=capture();syncJumpButton()};
+  const finishTouch=()=>{touching=false;if(gap()<BOTTOM_EPS){following=true;hasNewWhileAway=false;anchor=null}else{anchor=capture()}syncJumpButton()};
   view.addEventListener('touchend',finishTouch,{passive:true});
   view.addEventListener('touchcancel',finishTouch,{passive:true});
   view.addEventListener('keydown',event=>{
@@ -13179,6 +13226,7 @@ function createConversationScroller(view, content){
   }
   return {
     reset(){
+      clearJumpState();
       cancelAnimationFrame(frame);
       frame=0;
       following=true;
@@ -13190,7 +13238,7 @@ function createConversationScroller(view, content){
     },
     beforeRender(){if(!following)anchor=capture()},
     afterRender(){apply();schedule()},
-    latest(){following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    latest(){clearJumpState();following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
     keepBottomIfNear(){if(following){cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{frame=0;if(following&&!touching)apply()})}}
   };
 }
@@ -13199,7 +13247,7 @@ function createConversationScroller(view, content){
 const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map(),sessionNodeCaches=new Map(),SESSION_NODE_CACHE_LIMIT=8;
 let selectionGeneration=0;
 const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,busy=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
+let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,busy=false,busySlow=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
 let serverMessages=[],currentTurnMetrics=null,quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[],readingIds=new Set();
 const finalOnlyKey='codex-session-board-final-only:';
 let finalOnly=false;
@@ -16813,7 +16861,7 @@ function antigravityStateText(task){
   if(['starting','running'].includes(activeFollowup?.status))return appMode?'追问正在 Antigravity 桌面端原会话执行…':'追问正在通过本机 agy CLI 执行，回复会自动显示在上方。';
   if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
   if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
-  if(task?.status==='running')return appMode?'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时自动在原会话继续。':'Antigravity 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
+  if(task?.status==='running')return '';
   if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   if(activeFollowup?.notice)return activeFollowup.notice;
   if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「'+antigravitySidecarTitle()+'」。';
@@ -16831,7 +16879,7 @@ function claudeStateText(task){
   if(['starting','running'].includes(activeFollowup?.status))return '追问正在通过本机 Claude CLI 执行，回复会自动显示在上方。';
   if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
   if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
-  if(task?.status==='running')return 'Claude 正在执行：现在发送追问将自动排队，本轮结束时立即通过 CLI 接力执行。';
+  if(task?.status==='running')return '';
   if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   return activeFollowup?.notice||'';
 }
@@ -16847,15 +16895,17 @@ function renderClaudeComposer(task,action){
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
   const stoppable=(cliActive||(task?.status==='running'&&!waiting&&!typed));
   const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
+  const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
+  const confirmPending=!!followup?.confirmation_pending;
   action.dataset.mode=waiting?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
   action.classList.toggle('stop-mode',waiting||stoppable);
   action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!waiting));
-  action.textContent=busy?'发送中…':waiting?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
+  action.textContent=showBusyLabel?'发送中…':waiting?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
   action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；若桌面端正在执行，输入内容后此按钮可排队下一条追问':'';
   if(agyApp){
-    $('prompt').placeholder=waiting?'追问已排队（当前轮结束自动在原会话继续），可先写下一条…':relayWaiting?'正在连接 Antigravity 桌面端桥接，可先写好下一条…':cliActive?'追问正在 Antigravity 桌面端原会话执行，可先写好下一条…':blocked&&task?'可先写好下一条，确认后再发送…':task?.status==='running'?'Antigravity 执行中，现在发送会自动排队并在本轮结束时自动在原会话继续…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
+    $('prompt').placeholder=waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，可先写下一条…':cliActive?'回复中，可先写好下一条…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
-    $('prompt').placeholder=waiting?'追问已排队（当前轮结束即自动执行），可先写下一条…':cliActive?'本轮 CLI 正在执行，可先写好下一条…':blocked&&task?'可先写好下一条，确认后再发送…':task?.status==='running'?hostLabel+' 执行中，现在发送会自动排队并在本轮结束时立即接力…':'输入消息，直接通过本机 CLI 追问…';
+    $('prompt').placeholder=waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'回复中，可先写好下一条…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
   }
 }
 
@@ -16925,7 +16975,7 @@ function renderShareGuestComposer(task){
   action.dataset.mode='send';
   action.classList.remove('stop-mode');
   action.disabled=busy||!task||waiting||['starting','running','needs_approval'].includes(activeFollowup?.status);
-  action.textContent=busy?'发送中…':'发送';
+  action.textContent=(busy&&(typeof busySlow==='undefined'||busySlow))?'发送中…':'发送';
   action.title='';
   const preview=$('quote-preview');
   preview.hidden=!quote;
@@ -17065,7 +17115,7 @@ function renderComposer(task){
     state.className='followup-state';
     state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
     state.textContent=stopNotice||(
-      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?((typeof isQuestionDismissed==='function'&&isQuestionDismissed())?'已收起待回答问题卡片，可点击右侧重新展开作答。':'Codex 正在等待回答，请在问题框中选择或填写。'):task?.status==='running'?'Codex 正在执行：现在发送追问将自动排队，本轮结束时立即接力执行。':activeFollowup?.notice||'');
+      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?((typeof isQuestionDismissed==='function'&&isQuestionDismissed())?'已收起待回答问题卡片，可点击右侧重新展开作答。':'Codex 正在等待回答，请在问题框中选择或填写。'):task?.status==='running'?'':activeFollowup?.notice||'');
     renderClaudeComposer(task,action);
   }
   const allDesktopOnly=questionGroups.length>0&&questionGroups.every(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
@@ -18739,14 +18789,16 @@ async function dismissOutbox(item){
 
 function optimisticNode(item){
   const section=document.createElement('section');
-  section.className='message user optimistic';
+  const isMuted=['failed','canceled','uncertain'].includes(item.state);
   const head=document.createElement('div');
   head.className='message-head';
   const label=document.createElement('strong');
   label.textContent='使用者';
   const state=document.createElement('span');
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
-  state.textContent=item.state==='sending'?'发送中…':item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  const sendText=item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  state.textContent=sendText;
+  section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'');
   head.append(label,state);
   if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9&&typeof dateTime!=='undefined'&&typeof dateTime?.format==='function'){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);
@@ -18954,7 +19006,7 @@ function renderConversation(){
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
     if(isLive&&groupSubs.length)attachedLiveSubagents=true;
-    const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>key==='file'?undefined:value));
+    const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload')?undefined:value));
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
@@ -19798,8 +19850,26 @@ async function sendFollowup(item){
   }
   interruptNotice='';
   busy=true;
+  if(typeof busySlow!=='undefined')busySlow=false;
   item.state='sending';
   item.error='';
+  const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
+  const uploadTarget={targetKey:'session:'+id,compId:activeCompId};
+  const existingCount=item.imageIds?.length||0;
+  const remainingPhotos=(item.photos||[]).slice(existingCount);
+  const needsPhotoUpload=remainingPhotos.some(p=>!(p?.preUpload?.imageId&&p.preUpload.targetKey===uploadTarget.targetKey&&(p.preUpload.compId||'')===uploadTarget.compId));
+  item.sendingVisible=false;
+  item.uploadingPhotos=needsPhotoUpload;
+  let sendingHintTimer=0;
+  if(typeof setTimeout==='function'){
+    sendingHintTimer=setTimeout(()=>{
+      sendingHintTimer=0;
+      if(item.state!=='sending')return;
+      item.sendingVisible=true;
+      if(typeof busySlow!=='undefined')busySlow=true;
+      if(selected===id){renderConversation();showTask()}
+    },380)
+  }
   let requestPending=false,postedFollowup=false,clientRejected=false;
   renderConversation();
   if(retried&&typeof conversationScroller!=='undefined'&&conversationScroller?.latest)conversationScroller.latest();
@@ -19807,7 +19877,7 @@ async function sendFollowup(item){
   try{
     if(!item.imageIds)item.imageIds=[];
     if(typeof uploadPhotosConcurrently==='function'){
-      await uploadPhotosConcurrently(item.photos||[],item.imageIds,photo=>Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type),4)
+      await uploadPhotosConcurrently(item.photos||[],item.imageIds,photo=>Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type),4,uploadTarget)
     }else{
       for(let i=item.imageIds.length;i<(item.photos?.length||0);i++){
         const photo=item.photos[i];
@@ -19817,6 +19887,8 @@ async function sendFollowup(item){
         item.imageIds.push(result.image_id)
       }
     }
+    item.uploadingPhotos=false;
+    if(item.sendingVisible&&selected===id)renderConversation();
     const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
     if(item.quote)body.quote=item.quote;
     if(item.model)body.model=item.model;
@@ -19878,7 +19950,11 @@ async function sendFollowup(item){
     item.error=(e.message||'网络状态不确定')+(item.state==='uncertain'?'。请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送':'');
     followup={status:'failed',error:item.error}
   }finally{
+    if(sendingHintTimer&&typeof clearTimeout==='function')clearTimeout(sendingHintTimer);
+    item.sendingVisible=false;
+    item.uploadingPhotos=false;
     busy=false;
+    if(typeof busySlow!=='undefined')busySlow=false;
     if(selected===id){renderConversation();showTask()}
   }
 }
@@ -19987,8 +20063,14 @@ async function refreshOnce(){
     $('channel-dot')?.classList?.toggle?.('disconnected',true)
   }
 }
-// Photos waiting to be sent with the next message.
+// Photos waiting to be sent with the next message, with smart compression & background pre-upload.
 const MAX_PENDING_PHOTOS=8;
+const PHOTO_COMPRESS_MIN_BYTES=350*1024;
+const PHOTO_COMPRESS_MAX_DIM=2048;
+const PREUPLOAD_CONCURRENCY=4;
+let preUploadActive=0;
+const preUploadWaiters=[];
+const pendingPhotoTiles=new WeakMap();
 
 function currentPhotoDraftKey(){
   if(typeof selected!=='undefined'&&selected)return selected;
@@ -19996,12 +20078,134 @@ function currentPhotoDraftKey(){
   return null
 }
 
+function currentUploadTarget(){
+  const compId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
+  if(typeof selected!=='undefined'&&selected){
+    return {kind:'session',id:selected,targetKey:'session:'+selected,compId}
+  }
+  if(typeof draft!=='undefined'&&draft&&draft.id){
+    return {kind:'draft',id:draft.id,targetKey:'draft:'+draft.id,compId}
+  }
+  return null
+}
+
+function acquirePreUploadSlot(){
+  if(preUploadActive<PREUPLOAD_CONCURRENCY){
+    preUploadActive++;
+    return Promise.resolve()
+  }
+  return new Promise(resolve=>preUploadWaiters.push(resolve))
+}
+
+function releasePreUploadSlot(){
+  const next=preUploadWaiters.shift();
+  if(next)next();
+  else preUploadActive=Math.max(0,preUploadActive-1)
+}
+
+async function compressImageForUpload(file,type){
+  const fallback={file,type};
+  if(!file||!['image/png','image/jpeg','image/webp'].includes(type))return fallback;
+  if(typeof file.size!=='number'||file.size<=PHOTO_COMPRESS_MIN_BYTES)return fallback;
+  if(typeof createImageBitmap!=='function')return fallback;
+  if(typeof OffscreenCanvas==='undefined'&&(typeof document==='undefined'||typeof document.createElement!=='function'))return fallback;
+  let bitmap=null;
+  try{
+    bitmap=await createImageBitmap(file);
+    const srcW=bitmap.width||0,srcH=bitmap.height||0;
+    if(!srcW||!srcH)return fallback;
+    const scale=Math.min(1,PHOTO_COMPRESS_MAX_DIM/Math.max(srcW,srcH));
+    const dstW=Math.max(1,Math.round(srcW*scale));
+    const dstH=Math.max(1,Math.round(srcH*scale));
+    let canvas,ctx,toBlob;
+    if(typeof OffscreenCanvas!=='undefined'){
+      canvas=new OffscreenCanvas(dstW,dstH);
+      ctx=canvas.getContext('2d');
+      toBlob=(mime,quality)=>canvas.convertToBlob({type:mime,quality});
+    }else{
+      canvas=document.createElement('canvas');
+      canvas.width=dstW;
+      canvas.height=dstH;
+      ctx=canvas.getContext('2d');
+      toBlob=(mime,quality)=>new Promise(resolve=>canvas.toBlob(resolve,mime,quality));
+    }
+    if(!ctx)return fallback;
+    ctx.drawImage(bitmap,0,0,dstW,dstH);
+    let blob=null,outType='image/webp';
+    try{
+      blob=await toBlob('image/webp',0.85);
+      if(!blob||blob.type!=='image/webp')blob=null
+    }catch(e){blob=null}
+    if(!blob){
+      outType='image/jpeg';
+      if(type==='image/png'){
+        ctx.globalCompositeOperation='destination-over';
+        ctx.fillStyle='#FFFFFF';
+        ctx.fillRect(0,0,dstW,dstH);
+        ctx.globalCompositeOperation='source-over';
+      }
+      try{blob=await toBlob('image/jpeg',0.86)}catch(e){blob=null}
+    }
+    if(!blob||!blob.size||blob.size>=file.size*0.82)return fallback;
+    const ext=outType==='image/webp'?'webp':'jpg';
+    const baseName=String(file.name||'image').replace(/\.[^.]+$/,'');
+    let outFile=blob;
+    if(typeof File==='function'){
+      try{outFile=new File([blob],baseName+'.'+ext,{type:outType})}catch(e){}
+    }
+    return {file:outFile,type:outType}
+  }catch(e){
+    return fallback
+  }finally{
+    try{bitmap?.close?.()}catch(e){}
+  }
+}
+
+function startPhotoPreUpload(photo){
+  if(!photo||photo._removed)return null;
+  if(typeof Tatai==='undefined'||typeof Tatai.net?.upload!=='function')return null;
+  const target=currentUploadTarget();
+  if(!target)return null;
+  const cur=photo.preUpload;
+  if(cur&&cur.targetKey===target.targetKey&&cur.compId===target.compId&&(cur.imageId||cur.inFlight))return cur.promise||null;
+  const state={targetKey:target.targetKey,compId:target.compId,inFlight:true,imageId:null,promise:null};
+  photo.preUpload=state;
+  pendingPhotoTiles.get(photo)?.classList?.add?.('is-uploading');
+  const task=(async()=>{
+    await acquirePreUploadSlot();
+    try{
+      if(photo._removed)return null;
+      const prepared=await compressImageForUpload(photo.file,photo.type);
+      if(photo._removed)return null;
+      const curComp=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
+      if(curComp!==target.compId)return null;
+      const uploadType=prepared.type||photo.type;
+      const res=target.kind==='draft'
+        ?await Tatai.net.upload('/api/drafts/'+target.id+'/uploads',prepared.file,uploadType)
+        :await Tatai.net.upload('/api/sessions/'+target.id+'/uploads',prepared.file,uploadType);
+      const data=await readJson(res);
+      if(!res.ok||!data?.image_id)return null;
+      state.imageId=data.image_id;
+      return data.image_id
+    }catch(e){
+      return null
+    }finally{
+      releasePreUploadSlot();
+      state.inFlight=false;
+      pendingPhotoTiles.get(photo)?.classList?.remove?.('is-uploading')
+    }
+  })();
+  state.promise=task;
+  return task
+}
+
 function renderPendingPhotos(){
   const container=$('pending-photos');
   container.hidden=!pendingPhotos.length;
   container.replaceChildren(...pendingPhotos.map((photo,index)=>{
     const tile=document.createElement('div');
-    tile.className='pending-photo';
+    tile.className='pending-photo'+(photo.preUpload?.inFlight?' is-uploading':'');
+    pendingPhotoTiles.set(photo,tile);
     const image=document.createElement('img');
     image.src=photo.url;
     image.alt=photo.file.name;
@@ -20010,6 +20214,7 @@ function renderPendingPhotos(){
     remove.textContent='×';
     remove.setAttribute('aria-label','移除图片 '+(index+1));
     remove.addEventListener('click',()=>{
+      photo._removed=true;
       URL.revokeObjectURL(photo.url);
       const idx=pendingPhotos.indexOf(photo);
       if(idx>=0)pendingPhotos.splice(idx,1);
@@ -20028,7 +20233,10 @@ function renderPendingPhotos(){
 }
 
 function clearPendingPhotos(){
-  for(const photo of pendingPhotos)URL.revokeObjectURL(photo.url);
+  for(const photo of pendingPhotos){
+    photo._removed=true;
+    URL.revokeObjectURL(photo.url)
+  }
   pendingPhotos=[];
   if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.clear(currentPhotoDraftKey(),{revoke:false});
   $('photo-input').value='';
@@ -20050,15 +20258,18 @@ function switchPendingPhotos(fromKey,toKey){
   pendingPhotos=photoDrafts.restore(toKey,loaded=>{
     if(currentPhotoDraftKey()===toKey&&!pendingPhotos.length&&loaded.length){
       pendingPhotos=loaded;
+      for(const p of pendingPhotos)startPhotoPreUpload(p);
       renderPendingPhotos()
     }
   });
+  for(const p of pendingPhotos)startPhotoPreUpload(p);
   renderPendingPhotos()
 }
 
 function addPhotos(files){
   $('photo-error').textContent='';
   let added=false;
+  const fresh=[];
   for(const file of files){
     if(pendingPhotos.length>=MAX_PENDING_PHOTOS){
       $('photo-error').textContent=typeof uiText==='function'?uiText('composer.maxPhotos','每次最多选择 8 张图片'):'每次最多选择 8 张图片';
@@ -20070,9 +20281,12 @@ function addPhotos(files){
       continue
     }
     if(file.size>8*1024*1024){$('photo-error').textContent='单张图片不能超过 8 MB';continue}
-    pendingPhotos.push({file,type,url:URL.createObjectURL(file)});
+    const photo={file,type,url:URL.createObjectURL(file)};
+    pendingPhotos.push(photo);
+    fresh.push(photo);
     added=true
   }
+  for(const p of fresh)startPhotoPreUpload(p);
   renderPendingPhotos();
   if(added&&typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.persist(currentPhotoDraftKey(),pendingPhotos)
 }
@@ -20719,8 +20933,10 @@ async function sendDraft(){
   renderDraftComposer();
   try{
     const imageIds=[];
+    const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
+    const uploadTarget={targetKey:'draft:'+d.id,compId:activeCompId};
     if(typeof uploadPhotosConcurrently==='function'){
-      await uploadPhotosConcurrently(pendingPhotos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4)
+      await uploadPhotosConcurrently(pendingPhotos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4,uploadTarget)
     }else{
       for(const photo of pendingPhotos){
         const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);

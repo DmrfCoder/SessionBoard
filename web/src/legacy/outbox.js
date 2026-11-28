@@ -133,14 +133,16 @@ async function dismissOutbox(item){
 
 function optimisticNode(item){
   const section=document.createElement('section');
-  section.className='message user optimistic';
+  const isMuted=['failed','canceled','uncertain'].includes(item.state);
   const head=document.createElement('div');
   head.className='message-head';
   const label=document.createElement('strong');
   label.textContent='使用者';
   const state=document.createElement('span');
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
-  state.textContent=item.state==='sending'?'发送中…':item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  const sendText=item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  state.textContent=sendText;
+  section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'');
   head.append(label,state);
   if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9&&typeof dateTime!=='undefined'&&typeof dateTime?.format==='function'){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);

@@ -277,6 +277,7 @@ class _PeerWorker:
         self._session = None
         self._streams = {}
         self._connected_event = None
+        self._window_event = None
         self._last_probe_at = 0.0
 
     def snapshot(self):
@@ -334,6 +335,7 @@ class _PeerWorker:
         self._stop = False
         self._nudge_event = asyncio.Event()
         self._connected_event = asyncio.Event()
+        self._window_event = asyncio.Event()
         self._task = loop.create_task(self._run_loop())
 
     def stop(self):
@@ -399,6 +401,8 @@ class _PeerWorker:
                 self._ws = None
                 if self._connected_event is not None:
                     self._connected_event.clear()
+                if self._window_event is not None:
+                    self._window_event.set()
                 self._fail_all_streams(PeerError('与远程电脑的连接已中断', status=503, code='peer_disconnected'))
 
             if self._stop:
@@ -508,6 +512,8 @@ class _PeerWorker:
                         evs = session.receive(env.payload, time.monotonic())
                         should_stop, close_reason = self._handle_session_events(evs, session)
                         await self._flush_session()
+                        if self._window_event is not None:
+                            self._window_event.set()
                         if should_stop:
                             return close_reason, connected_ok
             finally:
@@ -669,16 +675,35 @@ class _PeerWorker:
         self._streams[stream_id] = st
         try:
             if body_bytes:
+                deadline = time.monotonic() + float(timeout)
                 offset = 0
-                chunk_size = 16384
+                slice_size = 64 * 1024
+                high_water = 512 * 1024
+                global_high_water = 8 * 1024 * 1024
                 while offset < len(body_bytes):
-                    piece = body_bytes[offset:offset + chunk_size]
+                    while (
+                        session.is_open
+                        and stream_id in self._streams
+                        and (session.pending_bytes(stream_id) >= high_water or session.pending_bytes() >= global_high_water)
+                    ):
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise asyncio.TimeoutError()
+                        if self._window_event is None:
+                            self._window_event = asyncio.Event()
+                        self._window_event.clear()
+                        await asyncio.wait_for(self._window_event.wait(), timeout=min(rem, 1.0))
+                    if not session.is_open or stream_id not in self._streams:
+                        break
+                    piece = body_bytes[offset:offset + slice_size]
                     offset += len(piece)
                     session.send_data(stream_id, piece, end_stream=(offset >= len(body_bytes)))
                     await self._flush_session()
+                remaining = max(0.05, deadline - time.monotonic())
             else:
                 await self._flush_session()
-            status, resp_headers, resp_body = await asyncio.wait_for(fut, timeout=timeout)
+                remaining = timeout
+            status, resp_headers, resp_body = await asyncio.wait_for(fut, timeout=remaining)
             if path_with_query == '/api/sessions' and status == 200:
                 self._ingest_sessions_metrics(resp_body)
             return status, resp_headers, resp_body

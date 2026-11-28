@@ -258,8 +258,9 @@ class PeerHandlers:
                 fwd_headers.append((hname, val))
 
         try:
+            proxy_timeout = 60.0 if inner_path.endswith('/uploads') else 25.0
             status, resp_headers, resp_body = hub.proxy_http(
-                agent_id, method, target, headers=fwd_headers, body=body, timeout=25.0
+                agent_id, method, target, headers=fwd_headers, body=body, timeout=proxy_timeout
             )
         except PeerError as exc:
             self.send_json(exc.status, {'error': str(exc), 'code': exc.code})

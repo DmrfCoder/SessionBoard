@@ -80,43 +80,14 @@ export function mountComputerSwitcher({
   let confirmRemoveId = null;
   let bindBusy = false;
   let bindError = '';
+  let popoverError = '';
   let showAdvancedRelay = false;
-  let toastText = '';
-  let toastTimer = 0;
 
   let triggerBtn = null;
   let popoverBackdrop = null;
   let popoverEl = null;
   let bindBackdrop = null;
   let bannerEl = null;
-  let toastEl = null;
-
-  function showToast(msg) {
-    toastText = String(msg || '');
-    if (toastTimer) win.clearTimeout?.(toastTimer);
-    renderToast();
-    if (toastText) {
-      toastTimer = win.setTimeout?.(() => {
-        toastText = '';
-        renderToast();
-      }, 2800) || 0;
-    }
-  }
-
-  function renderToast() {
-    if (!toastText) {
-      if (toastEl) {
-        toastEl.remove();
-        toastEl = null;
-      }
-      return;
-    }
-    if (!toastEl) {
-      toastEl = makeEl(doc, 'div', {class: 'computer-toast', role: 'status', 'aria-live': 'polite'});
-      doc.body?.append(toastEl);
-    }
-    toastEl.textContent = toastText;
-  }
 
   function closePopover() {
     if (!popoverOpen) return;
@@ -124,6 +95,7 @@ export function mountComputerSwitcher({
     renamingId = null;
     renameDraft = '';
     confirmRemoveId = null;
+    popoverError = '';
     if (popoverBackdrop) {
       popoverBackdrop.remove();
       popoverBackdrop = null;
@@ -138,6 +110,7 @@ export function mountComputerSwitcher({
     popoverOpen = true;
     confirmRemoveId = null;
     renamingId = null;
+    popoverError = '';
     manager.refreshPeers?.();
     renderPopover();
     triggerBtn?.setAttribute?.('aria-expanded', 'true');
@@ -180,35 +153,29 @@ export function mountComputerSwitcher({
     const activeId = manager.activeId();
     closePopover();
     if (id === activeId) return;
-    const list = manager.list();
-    const target = list.find((c) => c.id === id);
     await manager.switchTo(id);
-    if (target) {
-      showToast(`已切换到「${target.name}」`);
-    }
   }
 
   async function commitRename(id) {
     const next = renameDraft.trim();
     renamingId = null;
     renameDraft = '';
+    popoverError = '';
     try {
       await manager.rename(id, next);
-      showToast('已更新电脑备注名称');
     } catch (err) {
-      showToast(err?.message || '更新备注失败');
+      popoverError = err?.message || '更新备注失败';
     }
     if (popoverOpen) renderPopover();
   }
 
   async function commitRemove(id) {
-    const target = manager.list().find((c) => c.id === id);
     confirmRemoveId = null;
+    popoverError = '';
     try {
       await manager.remove(id);
-      showToast(`已解绑「${target?.name || '远程电脑'}」`);
     } catch (err) {
-      showToast(err?.message || '解绑失败');
+      popoverError = err?.message || '解绑失败';
     }
     if (popoverOpen) renderPopover();
   }
@@ -276,7 +243,6 @@ export function mountComputerSwitcher({
                 togglePopover();
               } else if (comp.kind === 'remote' && (comp.state === 'offline' || comp.state === 'waiting')) {
                 manager.reconnect?.(comp.id);
-                showToast(`正在重连「${comp.name}」…`);
               }
               return;
             }
@@ -499,7 +465,6 @@ export function mountComputerSwitcher({
                 onclick: (e) => {
                   e.stopPropagation();
                   manager.reconnect?.(comp.id);
-                  showToast(`正在重连「${comp.name}」…`);
                 },
               }),
             );
@@ -624,6 +589,7 @@ export function mountComputerSwitcher({
         makeEl(doc, 'span', {class: 'computer-shortcut-hint', text: '⌥1–9 快切'}),
       ),
       listEl,
+      popoverError ? makeEl(doc, 'div', {class: 'computer-popover-error', role: 'alert', text: popoverError}) : null,
       footer,
     );
 
@@ -776,14 +742,13 @@ export function mountComputerSwitcher({
           submitBtn.disabled = true;
           submitBtn.textContent = '端到端安全验证中…';
           try {
-            const added = await manager.bind({
+            await manager.bind({
               slug: cleanTarget,
               pin: cleanPin,
               alias: String(aliasVal || '').trim(),
               relayUrl: manager.canCustomizeRelay ? String(relayVal || '').trim() : undefined,
             });
             closeBindModal();
-            showToast(`已绑定并切换到「${added?.name || cleanTarget}」`);
           } catch (err) {
             bindBusy = false;
             submitBtn.disabled = false;
@@ -1018,7 +983,6 @@ export function mountComputerSwitcher({
       closePopover();
       closeBindModal();
       if (bannerEl) bannerEl.remove();
-      if (toastEl) toastEl.remove();
       win.removeEventListener?.('keydown', onKeydown);
     },
   };

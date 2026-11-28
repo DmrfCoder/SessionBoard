@@ -347,6 +347,13 @@ def update_state(request_id, session_id, *, state, stopped=False, error=None, no
     if not request_id or not session_id or state not in ALL_STATES:
         return None
     try:
+        stopped_int = 1 if stopped else 0
+        err = str(error)[:800] if error else None
+        cached_rows = _unlanded_snapshot()[2].get(session_id)
+        if cached_rows is not None:
+            cached = next((r for r in cached_rows if r.get('request_id') == request_id), None)
+            if cached is not None and (cached['state'], int(cached['stopped'] or 0), cached['error']) == (state, stopped_int, err):
+                return False
         rows = _readonly_rows(
             'SELECT state, stopped, error, landed FROM board_outbox WHERE request_id=? AND session_id=?',
             (request_id, session_id),
@@ -356,8 +363,6 @@ def update_state(request_id, session_id, *, state, stopped=False, error=None, no
         row = rows[0]
         if int(row['landed'] or 0) != 0:
             return None
-        stopped_int = 1 if stopped else 0
-        err = str(error)[:800] if error else None
         if (row['state'], int(row['stopped'] or 0), row['error']) == (state, stopped_int, err):
             return False
         ts = time.time() if now is None else float(now)
