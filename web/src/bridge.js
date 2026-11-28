@@ -65,7 +65,7 @@ const health = createHealth({
   capabilities,
 });
 const onboarding = createOnboarding({net, i18n, isRelay: false});
-const tabBadge = createTabBadge({document: doc});
+const tabBadge = createTabBadge({document: doc, window: globalThis});
 tabBadge.mount();
 
 const switcher = mountComputerSwitcher({

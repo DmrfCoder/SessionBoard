@@ -133,6 +133,7 @@ function showTask(){
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
+    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function')Tatai.tabBadge.setPageTitle('');
     if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
     return
@@ -145,6 +146,10 @@ function showTask(){
   const guest=typeof isShareGuest==='function'&&isShareGuest();
   $('detail-title').textContent=fullTitle;
   $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
+  if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
+    const navTitle=task?(cleanTitle||String(task.title||'').trim()):'';
+    if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
+  }
   syncTitleEditorUI(guest?null:task);
   if($('mobile-back'))$('mobile-back').hidden=guest;
   $('detail-id').textContent=selected.slice(0,8);

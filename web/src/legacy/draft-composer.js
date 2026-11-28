@@ -4,8 +4,10 @@ function renderDraft(){
   if(typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
-  $('detail-title').textContent=draft.name+' · 新会话';
+  const draftTitle=(draft.name?draft.name+' · ':'')+'新会话';
+  $('detail-title').textContent=draftTitle;
   $('detail-title').title='';
+  if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function')Tatai.tabBadge.setPageTitle(draftTitle);
   if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';

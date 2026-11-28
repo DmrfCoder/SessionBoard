@@ -536,6 +536,36 @@ test('Browser tab badge dynamically updates SVG favicon red badge (1..9, 9+) and
   badge.setCount(0);
   assert.equal(doc.title, 'Tower');
   assert.equal(svgIcon.href, buildTowerFaviconDataUri(0));
+
+  // Mobile viewport shows the active session name cleanly in document.title even when other tasks are unread
+  let isMobile = true;
+  let mqChange = null;
+  const mobileWin = {
+    matchMedia: () => ({
+      get matches() { return isMobile; },
+      addEventListener: (ev, fn) => { if (ev === 'change') mqChange = fn; },
+    }),
+  };
+  const mobileBadge = createTabBadge({document: doc, window: mobileWin, basePath: '/tower'});
+  mobileBadge.mount();
+  mobileBadge.setCount(3);
+  assert.equal(doc.title, '(3) Tower');
+  mobileBadge.setPageTitle('多设备绑定与丝滑切换');
+  assert.equal(doc.title, '多设备绑定与丝滑切换');
+  // Subsequent background list sync must preserve active session title
+  mobileBadge.syncFromTasks(sampleTasks);
+  assert.equal(doc.title, '多设备绑定与丝滑切换');
+  // Desktop viewport formats with unread count + session name + Tower brand
+  isMobile = false;
+  mqChange?.();
+  assert.equal(doc.title, '(3) 多设备绑定与丝滑切换 · Tower');
+  // Returning to list view restores base title
+  isMobile = true;
+  mqChange?.();
+  mobileBadge.setPageTitle('');
+  assert.equal(doc.title, '(3) Tower');
+  mobileBadge.setCount(0);
+  assert.equal(doc.title, 'Tower');
 });
 
 test('Cross-tab BroadcastChannel and hidden-tab SSE push immediately sync read state without timer throttling', async () => {

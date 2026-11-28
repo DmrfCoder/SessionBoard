@@ -699,18 +699,21 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .row-pin{display:none!important}
   .row-rename{display:none!important}
 
-  .detail-head{height:52px;min-height:52px;padding:0 12px;gap:6px}
-  .mobile-back{display:inline-flex}
-  .detail-title-wrap{gap:1px}
-  .detail-title{font-size:14.5px}
+  .detail-head{height:auto;min-height:48px;padding:7px 12px 6px;gap:5px 6px;flex-wrap:wrap;align-items:center}
+  .mobile-back{display:inline-flex;width:28px;height:28px;margin-left:-4px}
+  .detail-title-wrap{flex:1 1 calc(100% - 40px);min-width:0;gap:1px}
+  .detail-title{font-size:15px}
   .detail-meta{display:none}
+  .detail-actions{flex:1 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding-top:1px}
+  .detail-actions .more-menu-wrap{margin-left:auto}
   .detail-head.is-editing-title,.keyboard-open .detail-head.is-editing-title{height:auto;min-height:50px;padding:7px 12px;align-items:flex-start}
   .detail-head.is-editing-title .detail-actions{display:none!important}
   .detail-title-editor{flex-wrap:wrap;gap:6px}
   .detail-title-input{font-size:16px;height:34px;min-width:0;flex:1 1 160px}
   .detail-title-btn{height:30px;padding:0 10px;font-size:12.5px}
   .detail-title-error{flex-basis:100%;max-width:none;white-space:normal}
-  .pill-toggle{height:28px;padding:0 8.5px;font-size:11.5px}
+  .pill-toggle{height:26px;padding:0 8px;font-size:11.5px}
+  .icon-more{width:26px;height:26px}
   .scroll-bottom-btn{bottom:108px}
 
   .conversation{min-width:0;padding:14px 12px 18px;overscroll-behavior:contain}
@@ -733,7 +736,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .chip{font-size:13.5px;padding:7px 12px}
 
   /* Mobile Typing (keyboard-open) ultra-compact single-row pill UX */
-  .keyboard-open .detail-head{height:38px;min-height:38px;padding:4px 10px;gap:6px}
+  .keyboard-open .detail-head{height:38px;min-height:38px;padding:4px 10px;gap:6px;flex-wrap:nowrap}
   .keyboard-open .mobile-back{width:28px;height:28px;font-size:20px}
   .keyboard-open .detail-title{font-size:14px}
   .keyboard-open .detail-meta,.keyboard-open .detail-actions{display:none!important}
@@ -12403,18 +12406,50 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
     }
     return count;
   }
-  function formatTabTitle(rawCount = 0, baseTitle = "Tower") {
+  function formatTabTitle(rawCount = 0, baseTitle = "Tower", activeTitle = "", options = {}) {
     const count = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
     const cleanBase = String(baseTitle || "Tower").replace(/^\(\d+\+?\)\s*/, "").trim() || "Tower";
-    if (count <= 0) return cleanBase;
-    return `(${count > 99 ? "99+" : count}) ${cleanBase}`;
+    const cleanActive = String(activeTitle || "").replace(/\s+/g, " ").trim();
+    const prefix = count > 0 ? `(${count > 99 ? "99+" : count}) ` : "";
+    if (!cleanActive) {
+      return `${prefix}${cleanBase}`;
+    }
+    if (options?.compact) {
+      return cleanActive;
+    }
+    return `${prefix}${cleanActive} · ${cleanBase}`;
   }
-  function createTabBadge({ document: doc2 = globalThis.document, basePath = "", baseTitle = "Tower" } = {}) {
+  function createTabBadge({
+    document: doc2 = globalThis.document,
+    window: win = globalThis.window,
+    basePath = "",
+    baseTitle = "Tower"
+  } = {}) {
     let mounted = false;
     let currentCount = 0;
+    let currentPageTitle = "";
+    let compactOverride = null;
     let svgLink = null;
     let altLink = null;
+    let mqBound = false;
     const cleanBase = String(basePath || "").replace(/\/+$/, "");
+    function isCompactViewport() {
+      if (typeof compactOverride === "boolean") return compactOverride;
+      try {
+        return Boolean(typeof win?.matchMedia === "function" && win.matchMedia("(max-width:760px)").matches);
+      } catch {
+        return false;
+      }
+    }
+    function applyTitle() {
+      const expectedTitle = formatTabTitle(currentCount, baseTitle, currentPageTitle, {
+        compact: isCompactViewport()
+      });
+      if (doc2 && doc2.title !== expectedTitle) {
+        doc2.title = expectedTitle;
+      }
+      return expectedTitle;
+    }
     function findHeadLinks() {
       if (!doc2?.head) return [];
       if (typeof doc2.head.querySelectorAll === "function") {
@@ -12427,6 +12462,16 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       node.setAttribute?.(name, val);
     }
     function mount() {
+      if (!mqBound && typeof win?.matchMedia === "function") {
+        try {
+          const mq = win.matchMedia("(max-width:760px)");
+          if (typeof mq?.addEventListener === "function") {
+            mq.addEventListener("change", applyTitle);
+            mqBound = true;
+          }
+        } catch {
+        }
+      }
       if (!doc2?.head) return;
       const links = findHeadLinks();
       svgLink = links.find((l) => (l.getAttribute?.("rel") || l.rel) === "icon" && ((l.getAttribute?.("type") || l.type || "").includes("svg") || String(l.getAttribute?.("href") || l.href || "").startsWith("data:image/svg+xml"))) || null;
@@ -12457,16 +12502,14 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         doc2.head.append(apple);
       }
       mounted = true;
+      applyTitle();
     }
     function setCount(nextCount) {
       const normalized = Number.isFinite(Number(nextCount)) ? Math.max(0, Math.floor(Number(nextCount))) : 0;
       if (!mounted) mount();
       const prev = currentCount;
       currentCount = normalized;
-      const expectedTitle = formatTabTitle(normalized, baseTitle);
-      if (doc2 && doc2.title !== expectedTitle) {
-        doc2.title = expectedTitle;
-      }
+      applyTitle();
       if (svgLink && (prev !== normalized || !String(svgLink.getAttribute?.("href") || svgLink.href || "").startsWith("data:image/svg+xml"))) {
         setLinkAttr(svgLink, "href", buildTowerFaviconDataUri(normalized));
       }
@@ -12475,14 +12518,22 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       }
       return currentCount;
     }
+    function setPageTitle(nextTitle = "", opts = {}) {
+      if (!mounted) mount();
+      currentPageTitle = String(nextTitle || "").replace(/\s+/g, " ").trim();
+      compactOverride = typeof opts?.compact === "boolean" ? opts.compact : null;
+      return applyTitle();
+    }
     function syncFromTasks(tasks) {
       return setCount(countAttentionTasks(tasks));
     }
     return {
       mount,
       setCount,
+      setPageTitle,
       syncFromTasks,
-      getCount: () => currentCount
+      getCount: () => currentCount,
+      getPageTitle: () => currentPageTitle
     };
   }
 
@@ -12531,7 +12582,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
     capabilities
   });
   var onboarding = createOnboarding({ net, i18n, isRelay: false });
-  var tabBadge = createTabBadge({ document: doc });
+  var tabBadge = createTabBadge({ document: doc, window: globalThis });
   tabBadge.mount();
   var switcher = mountComputerSwitcher({
     manager: computers,
@@ -16202,6 +16253,7 @@ function showTask(){
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
+    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function')Tatai.tabBadge.setPageTitle('');
     if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
     return
@@ -16214,6 +16266,10 @@ function showTask(){
   const guest=typeof isShareGuest==='function'&&isShareGuest();
   $('detail-title').textContent=fullTitle;
   $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
+  if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
+    const navTitle=task?(cleanTitle||String(task.title||'').trim()):'';
+    if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
+  }
   syncTitleEditorUI(guest?null:task);
   if($('mobile-back'))$('mobile-back').hidden=guest;
   $('detail-id').textContent=selected.slice(0,8);
@@ -20338,8 +20394,10 @@ function renderDraft(){
   if(typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
-  $('detail-title').textContent=draft.name+' · 新会话';
+  const draftTitle=(draft.name?draft.name+' · ':'')+'新会话';
+  $('detail-title').textContent=draftTitle;
   $('detail-title').title='';
+  if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function')Tatai.tabBadge.setPageTitle(draftTitle);
   if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
@@ -21492,6 +21550,10 @@ function navigateToTask(id,markAsRead=true){
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
     const task=tasks.find(x=>x.session_id===id);
+    if(task&&typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
+      const navTitle=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();
+      if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
+    }
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function'){
       if(reconcileOutbox(id,task.pending_outbox)&&typeof renderConversation==='function')renderConversation()
     }

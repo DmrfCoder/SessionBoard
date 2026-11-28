@@ -127,7 +127,7 @@ const settings = createSettings({
   document: doc,
 });
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc});
-const tabBadge = createTabBadge({document: doc, basePath: relayBase});
+const tabBadge = createTabBadge({document: doc, window: win, basePath: relayBase});
 
 const shareGuestState = isShareRoute
   ? {

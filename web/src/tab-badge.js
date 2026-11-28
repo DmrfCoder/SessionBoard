@@ -1,5 +1,6 @@
-// Dynamic browser tab unread badge: updates both the SVG favicon (red count badge at top-right:
-// 1..9 exact digit, 10+ as "9+") and `document.title` ("(N) Tower" vs "Tower").
+// Dynamic browser tab unread badge & active session title: updates both the SVG favicon
+// (red count badge at top-right: 1..9 exact digit, 10+ as "9+") and `document.title`
+// (mobile active session -> clean session name; desktop -> "[ (N) ] Session · Tower"; list -> "[ (N) ] Tower").
 
 const BASE_TOWER_SVG_INNER = [
   "<defs>",
@@ -52,19 +53,53 @@ export function countAttentionTasks(tasks) {
   return count;
 }
 
-export function formatTabTitle(rawCount = 0, baseTitle = 'Tower') {
+export function formatTabTitle(rawCount = 0, baseTitle = 'Tower', activeTitle = '', options = {}) {
   const count = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
   const cleanBase = String(baseTitle || 'Tower').replace(/^\(\d+\+?\)\s*/, '').trim() || 'Tower';
-  if (count <= 0) return cleanBase;
-  return `(${count > 99 ? '99+' : count}) ${cleanBase}`;
+  const cleanActive = String(activeTitle || '').replace(/\s+/g, ' ').trim();
+  const prefix = count > 0 ? `(${count > 99 ? '99+' : count}) ` : '';
+  if (!cleanActive) {
+    return `${prefix}${cleanBase}`;
+  }
+  if (options?.compact) {
+    return cleanActive;
+  }
+  return `${prefix}${cleanActive} · ${cleanBase}`;
 }
 
-export function createTabBadge({document: doc = globalThis.document, basePath = '', baseTitle = 'Tower'} = {}) {
+export function createTabBadge({
+  document: doc = globalThis.document,
+  window: win = globalThis.window,
+  basePath = '',
+  baseTitle = 'Tower',
+} = {}) {
   let mounted = false;
   let currentCount = 0;
+  let currentPageTitle = '';
+  let compactOverride = null;
   let svgLink = null;
   let altLink = null;
+  let mqBound = false;
   const cleanBase = String(basePath || '').replace(/\/+$/, '');
+
+  function isCompactViewport() {
+    if (typeof compactOverride === 'boolean') return compactOverride;
+    try {
+      return Boolean(typeof win?.matchMedia === 'function' && win.matchMedia('(max-width:760px)').matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function applyTitle() {
+    const expectedTitle = formatTabTitle(currentCount, baseTitle, currentPageTitle, {
+      compact: isCompactViewport(),
+    });
+    if (doc && doc.title !== expectedTitle) {
+      doc.title = expectedTitle;
+    }
+    return expectedTitle;
+  }
 
   function findHeadLinks() {
     if (!doc?.head) return [];
@@ -82,6 +117,17 @@ export function createTabBadge({document: doc = globalThis.document, basePath = 
   }
 
   function mount() {
+    if (!mqBound && typeof win?.matchMedia === 'function') {
+      try {
+        const mq = win.matchMedia('(max-width:760px)');
+        if (typeof mq?.addEventListener === 'function') {
+          mq.addEventListener('change', applyTitle);
+          mqBound = true;
+        }
+      } catch {
+        // ignore stub matchMedia without listener support
+      }
+    }
     if (!doc?.head) return;
     const links = findHeadLinks();
     svgLink = links.find((l) => (l.getAttribute?.('rel') || l.rel) === 'icon' && ((l.getAttribute?.('type') || l.type || '').includes('svg') || String(l.getAttribute?.('href') || l.href || '').startsWith('data:image/svg+xml'))) || null;
@@ -113,6 +159,7 @@ export function createTabBadge({document: doc = globalThis.document, basePath = 
       doc.head.append(apple);
     }
     mounted = true;
+    applyTitle();
   }
 
   function setCount(nextCount) {
@@ -120,10 +167,7 @@ export function createTabBadge({document: doc = globalThis.document, basePath = 
     if (!mounted) mount();
     const prev = currentCount;
     currentCount = normalized;
-    const expectedTitle = formatTabTitle(normalized, baseTitle);
-    if (doc && doc.title !== expectedTitle) {
-      doc.title = expectedTitle;
-    }
+    applyTitle();
     if (svgLink && (prev !== normalized || !String(svgLink.getAttribute?.('href') || svgLink.href || '').startsWith('data:image/svg+xml'))) {
       setLinkAttr(svgLink, 'href', buildTowerFaviconDataUri(normalized));
     }
@@ -133,6 +177,13 @@ export function createTabBadge({document: doc = globalThis.document, basePath = 
     return currentCount;
   }
 
+  function setPageTitle(nextTitle = '', opts = {}) {
+    if (!mounted) mount();
+    currentPageTitle = String(nextTitle || '').replace(/\s+/g, ' ').trim();
+    compactOverride = typeof opts?.compact === 'boolean' ? opts.compact : null;
+    return applyTitle();
+  }
+
   function syncFromTasks(tasks) {
     return setCount(countAttentionTasks(tasks));
   }
@@ -140,7 +191,9 @@ export function createTabBadge({document: doc = globalThis.document, basePath = 
   return {
     mount,
     setCount,
+    setPageTitle,
     syncFromTasks,
     getCount: () => currentCount,
+    getPageTitle: () => currentPageTitle,
   };
 }

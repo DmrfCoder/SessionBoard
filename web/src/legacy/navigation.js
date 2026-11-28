@@ -140,6 +140,10 @@ function navigateToTask(id,markAsRead=true){
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
     const task=tasks.find(x=>x.session_id===id);
+    if(task&&typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
+      const navTitle=(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim())||String(task.title||'').trim();
+      if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
+    }
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function'){
       if(reconcileOutbox(id,task.pending_outbox)&&typeof renderConversation==='function')renderConversation()
     }
