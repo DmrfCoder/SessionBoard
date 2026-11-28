@@ -216,6 +216,103 @@ class AntigravitySessionTests(unittest.TestCase):
         self.assertFalse(found['running'])
         self.assertEqual(found['last_turn_tokens'], 450)
 
+    def test_multi_day_cron_wakeups_preserve_final_answers_and_ignore_short_timers(self):
+        path = self.logs / 'transcript_full.jsonl'
+        cid = self.native
+        rows = [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-11-25T07:00:00Z',
+             'content': '<USER_REQUEST>\n每日巡检\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-25T07:01:00Z',
+             'tool_calls': [{'name': 'schedule', 'args': {
+                 'CronExpression': '30 23 * * *', 'IsDaemon': True, 'Prompt': '每日巡检',
+             }}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-25T07:01:02Z',
+             'content': f'Tool is running as a background task with task id: {cid}/task-860\nTask Description: Cron: 30 23 * * *, Prompt: 每日巡检'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-25T07:10:00Z',
+             'content': 'Day 1 最终日报。'},
+            # Day 2 cron wakeup
+            {'step_index': 4, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:30:22Z',
+             'content': (
+                 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+                 '<SYSTEM_MESSAGE>\n'
+                 f'[Message] timestamp=2026-11-26T07:30:22Z sender={cid}/task-860 '
+                 'priority=MESSAGE_PRIORITY_HIGH content=【每日巡检】\n'
+                 '</SYSTEM_MESSAGE>'
+             )},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:31:00Z',
+             'tool_calls': [{'name': 'schedule', 'args': {
+                 'DurationSeconds': 60, 'Prompt': 'Subagent check', 'TimerCondition': 'any',
+             }}]},
+            {'step_index': 6, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': '2026-11-26T07:31:01Z',
+             'content': f'Tool is running as a background task with task id: {cid}/task-900\nTask Description: Timer: 1m, Prompt: Subagent check'},
+            {'step_index': 7, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:31:05Z',
+             'content': '正在并行采集中，稍候汇报。'},
+            # Short 60s timer (< 300s, non-daemon) fires mid-turn -> must NOT promote step 7!
+            {'step_index': 8, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:32:05Z',
+             'content': (
+                 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
+                 '<SYSTEM_MESSAGE>\n'
+                 f'[Message] timestamp=2026-11-26T07:32:05Z sender={cid}/task-900 '
+                 'priority=MESSAGE_PRIORITY_HIGH content=Subagent check\n'
+                 '</SYSTEM_MESSAGE>'
+             )},
+            {'step_index': 9, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:33:00Z',
+             'tool_calls': [{'name': 'run_command', 'args': {'toolSummary': '"Write Feishu report"'}}]},
+            {'step_index': 10, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-11-26T07:35:00Z',
+             'content': 'Day 2 最终日报。'},
+        ]
+
+        # 1. Cold read (offset=0) while Day 2 is running (up to step 9)
+        self.write_jsonl(path, rows[:10])
+        raw_running, _ = agy_sessions.read_messages(path)
+        phased_running = agy_sessions.with_phases(raw_running, open_turn=True)
+        self.assertEqual(
+            [m['phase'] for m in phased_running],
+            [None, 'commentary', 'final_answer', 'commentary', 'commentary', 'commentary'],
+        )
+        self.assertEqual(phased_running[2]['text'], 'Day 1 最终日报。')
+        self.assertTrue(all('turn_end' not in m for m in phased_running))
+
+        # 2. Cold read (offset=0) once Day 2 completes
+        self.write_jsonl(path, rows)
+        raw_done, _ = agy_sessions.read_messages(path)
+        phased_done = agy_sessions.with_phases(raw_done, open_turn=False)
+        self.assertEqual(
+            [m['phase'] for m in phased_done],
+            [None, 'commentary', 'final_answer', 'commentary', 'commentary', 'commentary', 'final_answer'],
+        )
+        self.assertEqual(phased_done[2]['text'], 'Day 1 最终日报。')
+        self.assertEqual(phased_done[4]['text'], '正在并行采集中，稍候汇报。')
+        self.assertEqual(phased_done[6]['text'], 'Day 2 最终日报。')
+        self.assertTrue(all('turn_end' not in m for m in phased_done))
+
+        # 3. Incremental chunked reads with state dict (chunk boundary right before cron wakeup)
+        state = {'items': []}
+        self.write_jsonl(path, rows[:4])
+        chunk1, off = agy_sessions.read_messages(path, 0, state=state)
+        state['items'].extend(chunk1)
+        self.write_jsonl(path, rows[:5])
+        chunk2, off = agy_sessions.read_messages(path, off, state=state)
+        state['items'].extend(chunk2)
+        self.assertEqual(chunk2, [])
+        self.assertTrue(state['items'][-1].get('turn_end'))
+        self.write_jsonl(path, rows)
+        chunk3, off = agy_sessions.read_messages(path, off, state=state)
+        state['items'].extend(chunk3)
+        phased_inc = agy_sessions.with_phases(state['items'], open_turn=False)
+        self.assertEqual([m['phase'] for m in phased_inc], [m['phase'] for m in phased_done])
+
 
 if __name__ == '__main__':
     unittest.main()
