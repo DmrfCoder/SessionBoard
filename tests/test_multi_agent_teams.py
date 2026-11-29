@@ -630,9 +630,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
         prompt_off, _ = teams.build_worker_prompt_with_delta(
             sid, daily, by_id['lead'], '实现新功能', allow_delegation=True, data_dir=self.data
         )
-        self.assertNotIn('@reviewer', prompt_off.split('委派协议：')[1])
-        self.assertIn('@coder', prompt_off.split('委派协议：')[1])
-        self.assertIn('@operator', prompt_off.split('委派协议：')[1])
+        self.assertNotIn('@reviewer', prompt_off.split('委派协议')[1])
+        self.assertIn('@coder', prompt_off.split('委派协议')[1])
+        self.assertIn('@operator', prompt_off.split('委派协议')[1])
 
         # Enabling `@reviewer` immediately exposes it to `@lead` for delegation
         daily_on = json.loads(json.dumps(daily))
@@ -640,7 +640,38 @@ class MultiAgentTeamsTests(unittest.TestCase):
         prompt_on, _ = teams.build_worker_prompt_with_delta(
             sid, daily_on, by_id['lead'], '实现新功能', allow_delegation=True, data_dir=self.data
         )
-        self.assertIn('@reviewer', prompt_on.split('委派协议：')[1])
+        self.assertIn('@reviewer', prompt_on.split('委派协议')[1])
+        self.assertIn('意图翻译官', prompt_on)
+
+        # In dynamic mode (`日常开发`), casual 1/2/3 prompt mentioning gpt/gemini stays under `@lead` coordinator!
+        sid_dyn = 'dddddddd-1111-4222-8333-444444444444'
+        now = time.time()
+        self.board.sessions[sid_dyn] = {
+            'session_id': sid_dyn, 'provider': 'antigravity', 'is_team_root': True,
+            'title': '日常开发动态主控测试', 'cwd': str(self.workspace), 'project_name': 'workspace',
+            'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'completed',
+            'observed_by_board': True,
+        }
+        teams.enable_team_session(sid_dyn, daily, data_dir=self.data)
+        dyn_calls = []
+
+        def fake_dyn_exec(role, full_prompt, instruction_text):
+            dyn_calls.append(role['mention'])
+            wsid = f"eeeeeeee-1111-4222-8333-{len(dyn_calls):012d}"
+            if role['mention'] == 'lead' and len(dyn_calls) == 1:
+                return ('先请电脑操作员截图\n<tower-delegate to="operator">打开页面并截图保存到 .ui-audit/</tower-delegate>', wsid)
+            if role['mention'] == 'operator':
+                return ('已保存截图到 .ui-audit/home.png', wsid)
+            return ('已读图确认并完成全部优化与验收！', wsid)
+
+        casual_prompt = (
+            '我不希望只修复上面截图的问题，我需要你：\n'
+            '1. 用gpt操作电脑浏览器实机审查\n'
+            '2. 从第一性原理出通用优化方案并编码落地'
+        )
+        team_orchestrator.start_team_turn(self.board, sid_dyn, prompt=casual_prompt, worker_executor=fake_dyn_exec)
+        self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid_dyn, data_dir=self.data) or {}).get('status') == 'idle'))
+        self.assertEqual(dyn_calls, ['lead', 'operator', 'lead'])
 
 
 if __name__ == '__main__':

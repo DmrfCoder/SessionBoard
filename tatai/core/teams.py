@@ -212,12 +212,14 @@ def daily_dev_preset():
                 'enabled': True,
                 'optional': False,
                 'prompt': (
-                    '你是本编队的总控与验收负责人：负责整体方案制定、问题分析与复盘、最终结果验收以及按需调度其他角色。\n'
-                    '- 编码与修改代码任务委派给 @coder（编码工程师）；\n'
-                    '- 所有电脑与浏览器实机操作、点击验证、截图采集任务委派给 @operator（电脑操作员）；\n'
+                    '你是本编队的总控架构师、大白话需求翻译官与责任委派员：用户只需用自然大白话描述目标，无需指定 @角色名或专业工程细节，'
+                    '由你自动把用户的口语化诉求拆解并翻译成面向各专职角色的高质量可执行工单（明确目标、边界约束、输入/输出路径与验收标准），并负责整体方案制定、问题复盘与最终结果验收。\n'
+                    '- 编码与修改源码任务：由你从第一性原理给出通用方案后，委派给 @coder（编码工程师）精准落地并自检；\n'
+                    '- 电脑与浏览器实机操作任务（打开页面、点击交互、截图取证、端到端复验）：委派给 @operator（电脑操作员），'
+                    '并在工单中明确要求将截图保存到当前工作区的 .ui-audit/ 目录并回报客观现象与文件路径，方便你直接读取截图做视觉判断；\n'
                     '- 若成员名册中包含 @reviewer（代码审查官），在编码完成后委派其做独立代码 Review；'
-                    '收到 @reviewer 的审查意见后，由你客观甄别每一条问题：仅采纳真实有效、值得修复的问题并交由 @coder 定向修复，'
-                    '不盲从误报或过度设计；最终统筹完成结果验收后向用户清晰汇报。'
+                    '收到审查意见后，由你客观甄别每一条问题，只采纳真实有效、值得修复的问题并交由 @coder 定向修复（不盲从误报或过度设计）；\n'
+                    '- 全部修改完成后，如涉及界面或实机表现，主动再次委派 @operator 实机复验并由你亲自看新图确认达标，最后清理临时截图并向用户清晰收口汇报。'
                 ),
             },
             {
@@ -469,7 +471,7 @@ def ensure_seeded(data_dir=None):
         conn = _open_db(data_dir, write=True)
         try:
             row = conn.execute("SELECT value FROM team_meta WHERE key='seed_v1'").fetchone()
-            daily_row = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v1'").fetchone()
+            daily_row = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v2'").fetchone()
             if row and daily_row:
                 return
             now = time.time()
@@ -489,17 +491,31 @@ def ensure_seeded(data_dir=None):
                         )
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_v1', '1')")
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
+                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v2', '1')")
                 elif not daily_row:
-                    exists = conn.execute(
-                        "SELECT 1 FROM team_presets WHERE preset_id='daily-dev'"
+                    existing_daily = conn.execute(
+                        "SELECT spec_json FROM team_presets WHERE preset_id='daily-dev'"
                     ).fetchone()
-                    if not exists:
-                        clean_daily = validate_team_config(daily_dev_preset())
+                    clean_daily = validate_team_config(daily_dev_preset())
+                    if not existing_daily:
                         conn.execute(
                             'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
                             (clean_daily['id'], json.dumps(clean_daily, ensure_ascii=False), -1, now),
                         )
+                    else:
+                        try:
+                            cur_daily = json.loads(existing_daily['spec_json'])
+                            cur_lead = next((r for r in (cur_daily.get('roles') or []) if r.get('id') == 'lead'), None)
+                            if cur_lead and '你是本编队的总控与验收负责人' in (cur_lead.get('prompt') or ''):
+                                cur_lead['prompt'] = clean_daily['roles'][0]['prompt']
+                                conn.execute(
+                                    'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                                    (json.dumps(cur_daily, ensure_ascii=False), now, 'daily-dev'),
+                                )
+                        except (ValueError, KeyError, TypeError):
+                            pass
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
+                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v2', '1')")
         finally:
             conn.close()
         _invalidate_cache()
@@ -1434,10 +1450,14 @@ def build_worker_prompt_with_delta(
     if allow_delegation and other_roles:
         valid_mentions = ', '.join(f"@{r['mention']}" for r in other_roles)
         parts.append(
-            "委派协议：若当前任务需要其他专职角色协同处理（可选：" + valid_mentions + "），"
-            "请在回复末尾输出如下标签（可输出一个或多个），系统会自动调用对应客户端角色并将结果回传给你：\n"
-            "<tower-delegate to=\"角色标识\">写明交给该角色的具体任务目标、输入条件与期望产出路径</tower-delegate>\n"
-            "若无需委派或所有子任务均已收口，请直接给出面向用户的完整结论，不要输出 <tower-delegate> 标签。"
+            "主控拆解与委派协议（你是团队的意图翻译官与责任委派员）：\n"
+            "1. 用户可能用口语化大白话下达需求（未必写了 @角色名、文件路径或验收步骤），请你先理解用户真实目标，"
+            "将其抽象并翻译成面向对应专职角色（可选：" + valid_mentions + "）的清晰、可直接执行的专业工单（写明目标、范围、约束、工作区落盘路径及验收标准）。\n"
+            "2. 需要调用专职角色时，在回复末尾输出如下标签（可输出一个或多个），系统会自动执行并将结果回传给你继续统筹：\n"
+            "<tower-delegate to=\"角色标识\">写明交给该角色的具体任务目标、输入条件、约束与期望产出路径</tower-delegate>\n"
+            "3. 若涉及页面实机审查或截图，请在派单中要求对方把截图保存在当前工作区目录（如 .ui-audit/）并返回路径，以便你直接读取图片做视觉判断；"
+            "若修改完成后需要复验，请主动再派单复验确认达标后再做最终汇报。\n"
+            "4. 若无需继续委派且全部任务已验收收口，直接给出面向用户的完整结论，不要输出 <tower-delegate> 标签。"
         )
     if expect_verdict:
         parts.append(

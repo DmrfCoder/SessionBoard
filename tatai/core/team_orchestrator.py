@@ -1637,7 +1637,7 @@ def start_team_turn(
                 parsed = teams.parse_prompt_role_assignments(clean_text, cur_roles)
                 role_mandates = parsed.get('role_mandates') or {}
                 user_goal = parsed.get('user_goal') or clean_text
-                if parsed.get('custom_plan') and parsed.get('stage_plan'):
+                if cfg.get('mode') == 'pipeline' and parsed.get('custom_plan') and parsed.get('stage_plan'):
                     role_by_id = {r['id']: r for r in cur_roles}
                     plan_stages = []
                     for s in parsed['stage_plan']:
