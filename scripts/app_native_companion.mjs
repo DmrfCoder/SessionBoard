@@ -128,7 +128,7 @@ async function threadState(threadId) {
     const status = state.thread.status?.type;
     const turns = Array.isArray(state.turns) ? state.turns : [];
     const busy = status === 'active' || turns.some(turn => turn.status === 'inProgress');
-    const idleVerified = !busy && (status === 'idle' || turns.some(turn => ['completed','interrupted','failed'].includes(turn.status)));
+    const idleVerified = !busy && (status === 'idle' || status === 'notLoaded' || turns.some(turn => ['completed','interrupted','failed'].includes(turn.status)));
     if (!busy && !idleVerified) throw Error('Original conversation status is unknown');
     return {ok: true, busy, threadId, status, native_peer_verified: true};
   } catch {
