@@ -591,6 +591,8 @@ class FollowupHandlers:
                     launch_now = True
                     outbox_state = 'delivered'
             self.server.record_followup_request(session_id, request_id)
+            if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
+                self.server.set_archived(session_id, False)
             followup_outbox.upsert(
                 request_id,
                 session_id,
@@ -874,6 +876,8 @@ class FollowupHandlers:
                 bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
                 self.server.followups[session_id] = {'status': 'starting', 'error': None, 'approval': None, 'updated_at': now, 'submitted_at': now, 'client_request_id': request_id, 'confirmation_stage': confirmation_stage, 'confirmation_pending': False, 'original_prompt': prompt, 'bridge': bridge}
                 self.server.record_followup_request(session_id, request_id)
+                if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
+                    self.server.set_archived(session_id, False)
                 followup_outbox.upsert(
                     request_id,
                     session_id,
@@ -974,6 +978,8 @@ class FollowupHandlers:
                 }
                 launch_now = True
             self.server.record_followup_request(session_id, request_id)
+            if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
+                self.server.set_archived(session_id, False)
             followup_outbox.upsert(
                 request_id,
                 session_id,

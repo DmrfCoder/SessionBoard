@@ -301,6 +301,7 @@ class Board(ThreadingHTTPServer):
                 if when >= current.get('updated_at', 0):
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
                     _clear_settled_followup(self, session_id)
+                    _clear_expired_archive_locked(self, session_id, current)
             elif event == 'user_message' and current is not None:
                 if title and observed_sessions.is_ignored_background_session(current, title=title, prompt=title):
                     self.excluded_sessions.add(session_id)
@@ -315,6 +316,7 @@ class Board(ThreadingHTTPServer):
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
                 if (not current.get('turn_id') or current['turn_id'] == turn_id) and when >= current.get('updated_at', 0):
                     current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                    _clear_expired_archive_locked(self, session_id, current)
                     completed_root = session_id in pending_cli_followups(self)
 
         persist_observed(self)
@@ -343,7 +345,13 @@ class Board(ThreadingHTTPServer):
             if task and cleaned_model:
                 task['model'] = cleaned_model
             if task and values.get('status') == 'running':
-                task.update(observed_by_board=True, status_pending=False, status='running', updated_at=time.time(), last_activity_at=time.time(), last_event='browser_followup', prompt_at=task.get('prompt_at') or time.time())
+                now = time.time()
+                submitted_at = state.get('submitted_at')
+                prompt_ts = submitted_at if isinstance(submitted_at, (int, float)) else now
+                prev_prompt = task.get('prompt_at')
+                next_prompt = max(prev_prompt, prompt_ts) if isinstance(prev_prompt, (int, float)) else prompt_ts
+                task.update(observed_by_board=True, status_pending=False, status='running', updated_at=now, last_activity_at=now, last_event='browser_followup', prompt_at=next_prompt)
+                _clear_expired_archive_locked(self, session_id, task)
                 if values.get('turn_id'):
                     task['turn_id'] = values['turn_id']
                     if state.get('confirmation_stage') == 'restating':
@@ -352,6 +360,7 @@ class Board(ThreadingHTTPServer):
                 now = time.time()
                 started = task.pop('turn_started_at', None)
                 task.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event='browser_followup', app_unread=(values.get('status') == 'completed'))
+                _clear_expired_archive_locked(self, session_id, task)
                 if isinstance(started, (int, float)):
                     task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
                 if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
@@ -951,11 +960,36 @@ def _notify_feishu(board):
 
 
 def board_archived(task, archived_at):
-    """Archived in the board until the session finishes a turn after the archive.
+    """Archived in the board until a new turn starts or finishes after the archive.
 
-    A running session can be archived too and stays hidden while it works; once
-    it has completed with activity newer than the archive, it has news to read.
+    A running session can be archived too and stays hidden while that same turn
+    works; once a newer turn starts (turn_started_at / prompt_at > archived_at)
+    or the session completes with activity newer than the archive, it returns.
     """
     if not isinstance(archived_at, (int, float)):
         return False
-    return task.get('status') == 'running' or task.get('last_activity_at', task.get('updated_at', 0)) <= archived_at
+    if task.get('status') == 'running':
+        started = [
+            v for v in (task.get('turn_started_at'), task.get('prompt_at'))
+            if isinstance(v, (int, float))
+        ]
+        if started and max(started) > archived_at:
+            return False
+        return True
+    return task.get('last_activity_at', task.get('updated_at', 0)) <= archived_at
+
+
+def _clear_expired_archive_locked(board, session_id, task):
+    """Drop an archived_sessions entry once newer activity has already unarchived it."""
+    marks = getattr(board, 'archived_sessions', None)
+    if not isinstance(marks, dict) or session_id not in marks or not isinstance(task, dict):
+        return False
+    if board_archived(task, marks.get(session_id)):
+        return False
+    marks.pop(session_id, None)
+    ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
+    try:
+        storage.set_archived_session(ar_dir, session_id, None, extra_sources=ar_extra)
+    except (sqlite3.Error, OSError):
+        pass
+    return True

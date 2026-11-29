@@ -47,7 +47,45 @@ class ArchiveTests(unittest.TestCase):
                         'a running (or stuck) session can be archived')
         self.assertTrue(core_board.board_archived({'status': 'running', 'last_activity_at': 200}, 150),
                         'it stays hidden while it keeps working')
+        self.assertTrue(core_board.board_archived({'status': 'running', 'prompt_at': 100, 'last_activity_at': 200}, 150),
+                        'archiving a running turn keeps that same turn hidden while it keeps working')
+        self.assertFalse(core_board.board_archived({'status': 'running', 'prompt_at': 200, 'last_activity_at': 205}, 150),
+                         'a brand-new turn started after archived_at must stay visible while running')
+        self.assertFalse(core_board.board_archived({'status': 'running', 'prompt_at': 100, 'turn_started_at': 200, 'last_activity_at': 205}, 150),
+                         'a brand-new turn_started_at after archived_at must stay visible while running')
         self.assertFalse(core_board.board_archived({'status': 'completed', 'last_activity_at': 100}, None))
+
+    def test_followup_clears_stale_archive_and_advances_prompt_at(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'archived-sessions.json'
+            board = SimpleNamespace(
+                lock=threading.RLock(),
+                sessions={'s1': {'session_id': 's1', 'provider': 'claude', 'status': 'completed', 'prompt_at': 100.0, 'last_activity_at': 120.0}},
+                followups={'s1': {'status': 'starting', 'submitted_at': 200.0}},
+                archived_sessions={'s1': 150.0},
+            )
+            with patch.object(paths, 'ARCHIVED_FILE', path), patch.object(paths, 'DATA_DIR', Path(root)):
+                storage.set_archived_session(Path(root), 's1', 150.0)
+                core_board.Board.update_followup(board, 's1', status='running')
+                self.assertGreaterEqual(board.sessions['s1']['prompt_at'], 200.0)
+                self.assertFalse(core_board.board_archived(board.sessions['s1'], board.archived_sessions.get('s1')))
+                self.assertNotIn('s1', board.archived_sessions)
+                self.assertEqual(storage.load_archived_sessions(Path(root)), {})
+
+    def test_completed_followup_clears_expired_archive(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'archived-sessions.json'
+            board = SimpleNamespace(
+                lock=threading.RLock(),
+                sessions={'s1': {'session_id': 's1', 'provider': 'codex', 'status': 'running', 'prompt_at': 100.0, 'last_activity_at': 120.0}},
+                followups={'s1': {'status': 'running', 'submitted_at': 100.0}},
+                archived_sessions={'s1': 150.0},
+            )
+            with patch.object(paths, 'ARCHIVED_FILE', path), patch.object(paths, 'DATA_DIR', Path(root)):
+                storage.set_archived_session(Path(root), 's1', 150.0)
+                core_board.Board.update_followup(board, 's1', status='completed')
+                self.assertNotIn('s1', board.archived_sessions)
+                self.assertEqual(storage.load_archived_sessions(Path(root)), {})
 
     def test_set_archived_persists_and_clears(self):
         with tempfile.TemporaryDirectory() as root:
