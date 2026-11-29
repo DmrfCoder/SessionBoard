@@ -742,6 +742,72 @@ class CardTests(unittest.TestCase):
         self.assertEqual([v['c'] for v in callback_values(cfm)], ['confirm', 'cancel'])
         self.assertEqual(button_texts(cfm), ['确认执行', '取消本次需求', '打开会话'])
 
+    def test_rich_markdown_readability_hierarchy_dividers_tables_and_safety(self):
+        md_reply = (
+            '已完成两项需求的实现与部署。\n\n'
+            '---\n\n'
+            '### 1. 本地上传图片「秒显示」\n\n'
+            '**改动效果：**\n'
+            '- **上传即预填缓存**：零网络重拉 <at id=all></at>\n'
+            '- 打开 [飞书文档](https://open.feishu.cn/app) 或 [危险链接](javascript:alert(1))\n\n'
+            '| 模块 | 状态 |\n'
+            '| --- | --- |\n'
+            '| 前端缓存 | 已上线 |\n'
+            '| 飞书网关 | 运行中 |\n\n'
+            '```python\n'
+            + '\n'.join(f'line_{i} = {i}' for i in range(12)) + '\n'
+            '```\n\n'
+            '---\n\n'
+            '### 2. 第二节标题\n\n'
+            '> 引用说明内容\n'
+        )
+        card = cards.completion_card({
+            'device': '工作mac',
+            'project': 'SessionBoard',
+            'title': 'tower建设',
+            'model': 'gemini-4-neon',
+            'duration': '36 秒',
+            'tokens': '9.9M tok',
+            'summary': md_reply,
+            'url': 'https://jofun.net/tower/x/?task=s9',
+        })
+        self.assert_wellformed(card)
+        self.assert_user_text_is_plain(card, '<at id=all>')
+        elements = card['body']['elements']
+        md_nodes = [e['content'] for e in elements if e.get('tag') == 'markdown']
+        hr_count = sum(1 for e in elements if e.get('tag') == 'hr')
+        combined_md = '\n'.join(md_nodes)
+
+        # Native hr dividers replace raw ASCII '---'
+        self.assertGreaterEqual(hr_count, 3)
+        self.assertNotIn('\n---\n', combined_md)
+        # Headings normalized to H4, bold & bullets & safe links preserved
+        self.assertIn('#### 1. 本地上传图片「秒显示」', combined_md)
+        self.assertIn('- **上传即预填缓存**：', combined_md)
+        self.assertIn('[飞书文档](https://open.feishu.cn/app)', combined_md)
+        self.assertNotIn('javascript:alert', combined_md)
+        self.assertIn('危险链接', combined_md)
+        # GFM pipe table converted to readable bullets, long code block folded cleanly
+        self.assertIn('- **前端缓存**：已上线', combined_md)
+        self.assertIn('代码片段较长已省略', combined_md)
+        self.assertIn('> 引用说明内容', combined_md)
+        # Angle tags safely escaped
+        self.assertIn('&#60;at id=all&#62;', combined_md)
+
+        # Long reply truncates cleanly at boundary with muted footer hint (never unbalanced **)
+        long_md = '\n\n'.join(f'### 第 {i} 节\n\n- **要点 {i}**：这是一段完整的验证说明句子。' for i in range(1, 80))
+        long_card = cards.completion_card({
+            'title': '长报告',
+            'summary': long_md,
+            'url': 'https://jofun.net/tower/x/?task=s10',
+        })
+        self.assert_wellformed(long_card)
+        long_raw = json.dumps(long_card, ensure_ascii=False)
+        self.assertIn('点击下方「打开会话」查看完整回复', long_raw)
+        for node in long_card['body']['elements']:
+            if node.get('tag') == 'markdown':
+                self.assertEqual(node['content'].count('**') % 2, 0)
+
 
 # -- channel -----------------------------------------------------------------------------------
 

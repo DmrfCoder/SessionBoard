@@ -150,11 +150,22 @@ def session_url(board, session_id):
     return '%s?task=%s' % (base, sid_q)
 
 
+def _card_summary(text, limit=2400):
+    """Preserve Markdown structure for rich Feishu Card 2.0 rendering while capping extreme payloads."""
+    raw = str(text or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+    if not raw:
+        return ''
+    if len(raw) <= limit:
+        return raw
+    return raw[:limit]
+
+
 def _plain_summary(text, limit=760):
-    """Readable plain text from a Markdown assistant reply (safe for card 2.0 plain_text)."""
+    """Readable plain text from a Markdown assistant reply (safe for plain_text consumers)."""
     raw = str(text or '')
     raw = re.sub(r'```.*?(```|$)', '\n（代码略）\n', raw, flags=re.S)
     raw = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', raw)
+    raw = re.sub(r'^\s*(?:-{3,}|\*{3,}|_{3,})\s*$', '', raw, flags=re.M)
     raw = re.sub(r'^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+)', '', raw, flags=re.M)
     raw = re.sub(r'[`*_~]', '', raw)
     raw = re.sub(r'\n{2,}', '\n', raw).strip()
@@ -2378,7 +2389,7 @@ class FeishuService:
         if task.get('status') == 'completed' and fstate.get('status') == 'completed' and fstate.get('confirmation_pending'):
             req_tag = str(fstate.get('client_request_id') or task.get('turn_id') or int(fstate.get('updated_at') or 0))
             final_msg = self._read_final_message(sid)
-            summary = _plain_summary((final_msg or {}).get('text') or fstate.get('original_prompt') or '请确认上方模型对需求的复述后开始执行。', 860)
+            summary = _card_summary((final_msg or {}).get('text') or fstate.get('original_prompt') or '请确认上方模型对需求的复述后开始执行。', 2000)
             items.append({
                 'ckey': 'confirm:%s:%s' % (sid, req_tag),
                 'mode': 'restatement',
@@ -2399,7 +2410,7 @@ class FeishuService:
                     items.append({
                         'ckey': 'checkpoint:%s:%s' % (sid, cp_tag),
                         'mode': 'checkpoint',
-                        'summary': _plain_summary(cp_summary, 860),
+                        'summary': _card_summary(cp_summary, 2000),
                     })
         except Exception:
             pass
@@ -2627,9 +2638,9 @@ class FeishuService:
         step = (final_msg or {}).get('next_step') if isinstance(final_msg, dict) else None
         recap = step.get('recap') if isinstance(step, dict) else ''
         if failed:
-            summary_text = _plain_summary(task.get('last_error') or '')
+            summary_text = _card_summary(task.get('last_error') or '', 2000)
         else:
-            summary_text = _plain_summary(recap or (final_msg or {}).get('text') or '')
+            summary_text = _card_summary(recap or (final_msg or {}).get('text') or '', 2400)
         note = ('10 分钟内第 %d 次完成' % count) if count > 1 else ''
         url = session_url(self.board, sid)
         host = _host_label(task.get('provider'), endpoint=endpoint)

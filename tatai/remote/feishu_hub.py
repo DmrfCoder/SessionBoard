@@ -95,18 +95,25 @@ def load_feishu_bot_config(path):
     return config, bot_name
 
 
-def _simple_card(title, template, body_text, *, subtitle=None, button=None, buttons=None):
+def _simple_card(title, template, body_text, *, subtitle=None, button=None, buttons=None, markdown=False):
     header = {
         'title': {'tag': 'plain_text', 'content': cards.clip(title, 100)},
         'template': template,
     }
     if subtitle:
         header['subtitle'] = {'tag': 'plain_text', 'content': cards.clip(subtitle, 100)}
-    elements = [
-        {'tag': 'div', 'text': {'tag': 'plain_text', 'content': cards.clip(body_text, 800)}},
-    ]
+    if markdown:
+        elements = cards.markdown_elements(body_text, limit=1200, more_hint=False) or [
+            {'tag': 'div', 'text': {'tag': 'plain_text', 'content': cards.clip(body_text, 800)}},
+        ]
+    else:
+        elements = [
+            {'tag': 'div', 'text': {'tag': 'plain_text', 'content': cards.clip(body_text, 800)}},
+        ]
     btn_list = list(buttons) if buttons else ([button] if button is not None else [])
     if btn_list:
+        if markdown:
+            elements.append({'tag': 'hr'})
         elements.append({
             'tag': 'column_set',
             'flex_mode': 'flow',
@@ -117,7 +124,7 @@ def _simple_card(title, template, body_text, *, subtitle=None, button=None, butt
         'schema': '2.0',
         'config': {'update_multi': True, 'summary': {'content': cards.clip(title, 60)}},
         'header': header,
-        'body': {'elements': elements},
+        'body': {'vertical_spacing': '10px', 'elements': elements},
     }
 
 
@@ -141,9 +148,10 @@ def _bind_confirm_card(agent_name, bind_token):
     return _simple_card(
         'Tower 飞书通知绑定确认',
         'blue',
-        f'电脑端「{label}」请求绑定你的飞书账号接收会话完成通知、权限审批与模型提问卡片。\n\n确认是本人操作请点击下方按钮完成绑定。',
+        f'电脑端 **「{label}」** 请求绑定你的飞书账号，用于接收会话完成通知、权限审批与模型提问卡片。\n\n确认是本人操作请点击下方按钮完成绑定。',
         subtitle=label,
         button=btn,
+        markdown=True,
     )
 
 
@@ -153,9 +161,10 @@ def _bind_done_card(agent_name, *, board_url=''):
     return _simple_card(
         'Tower 绑定成功',
         'green',
-        f'已成功绑定电脑端「{label}」。\n后续任务完成通知、权限审批与模型提问卡片将直接推送到这里（发送「看板」可随时打开看板首页，发送「状态」查看连接，发送「解绑」解除绑定）。',
+        f'已成功绑定电脑端 **「{label}」**。\n\n- 后续任务完成通知、权限审批与模型提问卡片会直接推送到这里\n- 随时发送 **「看板」** 打开看板首页，发送 **「状态」** 查看连接，发送 **「解绑」** 解除绑定',
         subtitle=label,
         buttons=btns,
+        markdown=True,
     )
 
 
@@ -165,7 +174,8 @@ def _dashboard_entry_card(devices, *, title='Tower 看板首页'):
         return _simple_card(
             '当前未绑定 Tower 看板',
             'blue',
-            '请在电脑端打开 Tower → 设置 → 通知与集成（飞书），点击「生成 6 位绑定码」并发送到这里即可完成绑定。',
+            '请在电脑端打开 **Tower → 设置 → 通知与集成（飞书）**，点击「生成 6 位绑定码」并发送到这里即可完成绑定。',
+            markdown=True,
         )
     lines = []
     buttons = []
@@ -174,7 +184,7 @@ def _dashboard_entry_card(devices, *, title='Tower 看板首页'):
         name = cards.clip(dev.get('agent_name') or f'设备 {idx + 1}', 28)
         status = '在线' if dev.get('online') else '离线'
         url = dev.get('board_url') or ''
-        lines.append(f'• {name}（{status}）' + ('' if url else ' · 尚未配置远程入口'))
+        lines.append(f'- **{name}** · {status}' + ('' if url else '（尚未配置远程入口）'))
         if url:
             btn_label = f'打开 {name}' if multi else '打开看板首页'
             buttons.append(_url_button(btn_label, url, primary=(idx == 0)))
@@ -182,8 +192,8 @@ def _dashboard_entry_card(devices, *, title='Tower 看板首页'):
     if buttons:
         body += '\n\n点击下方按钮进入对应设备的看板首页，查看会话列表。'
     else:
-        body += '\n\n请在电脑端打开 Tower → 设置 → 远程访问，启用远程访问并设置专属地址后再打开网页看板。'
-    return _simple_card(title, 'blue', body, buttons=buttons)
+        body += '\n\n请在电脑端打开 **Tower → 设置 → 远程访问**，启用远程访问并设置专属地址后再打开网页看板。'
+    return _simple_card(title, 'blue', body, buttons=buttons, markdown=True)
 
 
 class _AgentWsHandle:

@@ -46,11 +46,24 @@ HOST_PREFIXES = (('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Anti
 MAX_OPTIONS = 6
 MAX_QUESTIONS = 5
 MAX_FILES = 8
+MAX_RICH_SUMMARY = 1800
+MAX_CODE_BLOCK_LINES = 6
+MAX_CODE_BLOCK_CHARS = 260
 _ID = re.compile(r'^[A-Za-z0-9_.:\-]{1,64}$')
 _ANSI_OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 _ANSI_CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _BIDI = re.compile(r'[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]')
 _CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+_CONTROL_KEEP_NL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
+_HR_LINE_RE = re.compile(r'^\s*(?:-{3,}|\*{3,}|_{3,})\s*$')
+_HEADING_RE = re.compile(r'^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$')
+_QUOTE_RE = re.compile(r'^\s*>\s?(.*)$')
+_UL_RE = re.compile(r'^(\s*)[-*+•]\s+(.*)$')
+_OL_RE = re.compile(r'^(\s*)(\d+)[.)]\s+(.*)$')
+_FENCE_RE = re.compile(r'^(\s*)```([A-Za-z0-9_+#.\-]{0,24})\s*$')
+_TABLE_SEP_RE = re.compile(r'^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$')
+_MD_IMAGE_RE = re.compile(r'!\[([^\]]*)\]\(([^)\n]+)\)')
+_MD_LINK_RE = re.compile(r'\[([^\]\n]+)\]\(([^)\n]+)\)')
 _INVALID_MODEL = re.compile(r'^(?:synthetic|unknown|none|null|undefined|n/a|default)$', re.I)
 _CLAUDE_MODEL_RE = re.compile(r'^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-.*)?$', re.I)
 _GEMINI_MODEL_RE = re.compile(r'^gemini-(\d+(?:\.\d+)?)(?:-([a-z0-9-]+))?$', re.I)
@@ -101,12 +114,319 @@ def _card(header, elements, summary):
     return {'schema': '2.0',
             'config': {'update_multi': True, 'summary': {'content': clip(summary, 60)}},
             'header': header,
-            'body': {'elements': clean_elements}}
+            'body': {'vertical_spacing': '10px', 'elements': clean_elements}}
 
 
 def _safe_url(url):
     url = str(url or '').strip()
     return url if re.match(r'^https?://[^\s<>"]+$', url) and len(url) <= 2000 else ''
+
+
+def _clean_multiline(text):
+    raw = str(text or '')
+    raw = _ANSI_OSC.sub('', raw)
+    raw = _ANSI_CSI.sub('', raw)
+    raw = _BIDI.sub('', raw)
+    raw = raw.replace('\r\n', '\n').replace('\r', '\n').replace('\t', '  ')
+    return _CONTROL_KEEP_NL.sub('', raw).strip()
+
+
+def _escape_md_angles(text):
+    """Neutralize raw HTML / Feishu tags (<at id=all>, <font>, etc.) inside markdown content."""
+    return str(text or '').replace('<', '&#60;').replace('>', '&#62;')
+
+
+def _sanitize_inline_md(text):
+    """Sanitize a single line of Markdown while preserving bold, inline code, and safe http(s) links."""
+    s = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip() or '（图片）', text)
+
+    def _replace_link(match):
+        label = _escape_md_angles(match.group(1).strip())
+        href = _safe_url(match.group(2).strip())
+        if href and label:
+            return f'[{label}]({href})'
+        return label
+
+    # Protect safe markdown links before escaping angle brackets on the rest of the line.
+    tokens = []
+
+    def _stash_link(match):
+        rendered = _replace_link(match)
+        idx = len(tokens)
+        tokens.append(rendered)
+        return f'\x00L{idx}\x00'
+
+    s = _MD_LINK_RE.sub(_stash_link, s)
+    s = _escape_md_angles(s)
+    for idx, rendered in enumerate(tokens):
+        s = s.replace(f'\x00L{idx}\x00', rendered)
+    return s
+
+
+def _split_table_row(line):
+    stripped = line.strip()
+    if stripped.startswith('|'):
+        stripped = stripped[1:]
+    if stripped.endswith('|'):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split('|')]
+
+
+def _convert_pipe_tables(lines):
+    """Convert GFM pipe tables into crisp mobile-friendly bullets."""
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if (
+            i + 1 < n
+            and '|' in lines[i]
+            and _TABLE_SEP_RE.match(lines[i + 1])
+        ):
+            headers = _split_table_row(lines[i])
+            i += 2
+            rows = []
+            while i < n and '|' in lines[i] and lines[i].strip():
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            if out and out[-1].strip():
+                out.append('')
+            for row in rows:
+                cells = [c for c in row]
+                if not any(cells):
+                    continue
+                first = cells[0].strip('* ')
+                rest = []
+                for col_idx in range(1, len(cells)):
+                    val = cells[col_idx]
+                    if not val:
+                        continue
+                    if len(cells) > 2 and col_idx < len(headers) and headers[col_idx]:
+                        rest.append(f'{headers[col_idx]}：{val}')
+                    else:
+                        rest.append(val)
+                if first and rest:
+                    out.append(f'- **{first}**：' + ' · '.join(rest))
+                elif first:
+                    out.append(f'- {first}')
+                elif rest:
+                    out.append('- ' + ' · '.join(rest))
+            out.append('')
+            continue
+        out.append(lines[i])
+        i += 1
+    return out
+
+
+def _balance_inline_md(text):
+    """Ensure a truncated markdown snippet never leaves unclosed ** or ` markers."""
+    s = text.rstrip()
+    if s.count('```') % 2 == 1:
+        cut = s.rfind('```')
+        s = s[:cut].rstrip()
+    if s.count('**') % 2 == 1:
+        cut = s.rfind('**')
+        s = s[:cut] + s[cut + 2:]
+    # Strip trailing orphan single backtick outside code fences.
+    non_fence = s.replace('```', '')
+    if non_fence.count('`') % 2 == 1:
+        cut = s.rfind('`')
+        s = s[:cut] + s[cut + 1:]
+    return s.rstrip()
+
+
+def _truncate_md_chunk(text, budget):
+    """Cut a markdown block cleanly at a paragraph, line, or sentence boundary within budget."""
+    if len(text) <= budget:
+        return text, False
+    if budget < 24:
+        return '', True
+    window = text[:budget]
+    min_keep = max(20, int(budget * 0.45))
+    for sep in ('\n\n', '\n', '。', '！', '？', '. ', '；', '; '):
+        pos = window.rfind(sep)
+        if pos >= min_keep:
+            keep_sep = sep if sep in ('。', '！', '？', '；') else ''
+            cut = _balance_inline_md(window[:pos] + keep_sep)
+            if cut:
+                return cut, True
+    cut = _balance_inline_md(window)
+    return (cut + '…') if cut else '', True
+
+
+def markdown_elements(raw_text, limit=MAX_RICH_SUMMARY, *, more_hint=True):
+    """Turn model/session Markdown into clean, safe Feishu Card JSON 2.0 elements.
+
+    Preserves headings (normalized to H4/H5 so they never overpower the card title), bold emphasis,
+    hanging-indent lists, blockquotes, concise code blocks, safe http(s) links, and native ``hr``
+    section dividers while neutralizing all raw HTML / ``<at>`` tags and unsafe URLs.
+    """
+    cleaned = _clean_multiline(raw_text)
+    if not cleaned:
+        return []
+
+    raw_lines = cleaned.split('\n')
+    # First pass: split out fenced code blocks so tables/headings inside code stay untouched.
+    blocks = []  # list of ('text', [lines]) or ('code', lang, [lines])
+    text_buf = []
+    in_code = False
+    code_lang = ''
+    code_lines = []
+    for line in raw_lines:
+        fm = _FENCE_RE.match(line)
+        if fm:
+            if not in_code:
+                if text_buf:
+                    blocks.append(('text', text_buf))
+                    text_buf = []
+                in_code = True
+                code_lang = fm.group(2) or ''
+                code_lines = []
+            else:
+                blocks.append(('code', code_lang, code_lines))
+                in_code = False
+                code_lang = ''
+                code_lines = []
+            continue
+        if in_code:
+            code_lines.append(line)
+        else:
+            text_buf.append(line)
+    if in_code:
+        blocks.append(('code', code_lang, code_lines))
+    elif text_buf:
+        blocks.append(('text', text_buf))
+
+    # Second pass: build normalized markdown sections split on standalone horizontal rules.
+    sections = []
+    cur = []
+
+    def _flush_section():
+        nonlocal cur
+        while cur and not cur[0].strip():
+            cur.pop(0)
+        while cur and not cur[-1].strip():
+            cur.pop()
+        if cur:
+            text = re.sub(r'\n{3,}', '\n\n', '\n'.join(cur)).strip()
+            if text:
+                sections.append(text)
+        cur = []
+
+    def _ensure_blank():
+        if cur and cur[-1].strip():
+            cur.append('')
+
+    for blk in blocks:
+        if blk[0] == 'code':
+            _, lang, clines = blk
+            non_empty = [l for l in clines if l.strip()]
+            joined = '\n'.join(clines).strip('\n')
+            _ensure_blank()
+            if len(non_empty) <= MAX_CODE_BLOCK_LINES and len(joined) <= MAX_CODE_BLOCK_CHARS and joined:
+                safe_code = _escape_md_angles(joined).replace('```', 'ʼʼʼ')
+                cur.append(f'```{lang}\n{safe_code}\n```')
+            else:
+                cur.append('> （代码片段较长已省略，完整内容见「打开会话」）')
+            cur.append('')
+            continue
+
+        lines = _convert_pipe_tables(blk[1])
+        prev_kind = 'blank'
+        for line in lines:
+            if _HR_LINE_RE.match(line):
+                _flush_section()
+                prev_kind = 'blank'
+                continue
+            if not line.strip():
+                if cur and cur[-1].strip():
+                    cur.append('')
+                prev_kind = 'blank'
+                continue
+
+            hm = _HEADING_RE.match(line)
+            if hm:
+                hashes, title_body = hm.group(1), hm.group(2).strip()
+                if title_body.startswith('**') and title_body.endswith('**') and len(title_body) > 4:
+                    title_body = title_body[2:-2].strip()
+                safe_title = _sanitize_inline_md(title_body)
+                level = '####' if len(hashes) <= 3 else '#####'
+                _ensure_blank()
+                cur.append(f'{level} {safe_title}')
+                cur.append('')
+                prev_kind = 'heading'
+                continue
+
+            qm = _QUOTE_RE.match(line)
+            if qm:
+                if prev_kind not in ('quote', 'blank'):
+                    _ensure_blank()
+                cur.append('> ' + _sanitize_inline_md(qm.group(1).strip()))
+                prev_kind = 'quote'
+                continue
+
+            ulm = _UL_RE.match(line)
+            if ulm:
+                indent = '    ' if len(ulm.group(1)) >= 2 else ''
+                if prev_kind not in ('list', 'blank', 'heading'):
+                    _ensure_blank()
+                cur.append(f'{indent}- ' + _sanitize_inline_md(ulm.group(2).strip()))
+                prev_kind = 'list'
+                continue
+
+            olm = _OL_RE.match(line)
+            if olm:
+                indent = '    ' if len(olm.group(1)) >= 2 else ''
+                if prev_kind not in ('list', 'blank', 'heading'):
+                    _ensure_blank()
+                cur.append(f'{indent}{olm.group(2)}. ' + _sanitize_inline_md(olm.group(3).strip()))
+                prev_kind = 'list'
+                continue
+
+            if prev_kind in ('list', 'quote'):
+                _ensure_blank()
+            cur.append(_sanitize_inline_md(line.strip()))
+            prev_kind = 'para'
+
+    _flush_section()
+    if not sections:
+        return []
+
+    # Third pass: enforce total character budget cleanly across sections without mid-sentence chops.
+    elements = []
+    remaining = max(80, int(limit))
+    truncated = False
+    for idx, sec in enumerate(sections):
+        if remaining < 32:
+            truncated = True
+            break
+        if len(sec) <= remaining:
+            if elements:
+                elements.append({'tag': 'hr'})
+            elements.append({'tag': 'markdown', 'content': sec})
+            remaining -= len(sec) + 2
+        else:
+            cut, did_cut = _truncate_md_chunk(sec, remaining)
+            if cut:
+                if elements:
+                    elements.append({'tag': 'hr'})
+                elements.append({'tag': 'markdown', 'content': cut})
+            truncated = truncated or did_cut or (idx < len(sections) - 1)
+            break
+
+    if truncated and more_hint:
+        elements.append(_plain('内容较长，点击下方「打开会话」查看完整回复', 100, color='grey', size='notation'))
+    return elements
+
+
+def _inline_md_element(raw_text, limit=800, *, bold=False):
+    text = clip(raw_text, limit)
+    if not text:
+        return None
+    safe = _sanitize_inline_md(text)
+    if bold:
+        safe = f'**{safe}**'
+    return {'tag': 'markdown', 'content': safe}
 
 
 def _button(text, button_type, value=None, url=None, confirm=None):
@@ -263,11 +583,13 @@ def completion_card(data, superseded=False):
             clip(data.get('note'), 60),
         )
     ]
-    summary = clip(data.get('summary'), 800)
-    if summary:
-        elements += [{'tag': 'hr'}, _plain(summary, 800)]
+    body_blocks = markdown_elements(data.get('summary'), limit=MAX_RICH_SUMMARY, more_hint=bool(_safe_url(data.get('url'))))
+    if body_blocks:
+        elements += [{'tag': 'hr'}] + body_blocks
     buttons = _open_button(data.get('url'), primary=True)
     if buttons:
+        if body_blocks:
+            elements.append({'tag': 'hr'})
         elements.append(_buttons(buttons))
     return _card(_header(card_title, 'red' if failed else 'green'),
                  elements, ('出错：' if failed else '已完成：') + short_title)
@@ -276,16 +598,16 @@ def completion_card(data, superseded=False):
 # -- question (single-select 1-tap, multi-select & multi-question interactive confirm) ---------
 
 def _render_option_guide(options):
-    """Compact muted option descriptions when options provide descriptions."""
+    """Crisp bulleted option descriptions when options provide descriptions."""
     lines = []
     for o in options:
-        desc = clip(o.get('description'), 90)
+        desc = clip(o.get('description'), 120)
         if desc:
             label = clip(o.get('label') or o.get('id'), 40)
-            lines.append(f'• {label}：{desc}')
+            lines.append(f'- **{_escape_md_angles(label)}**：{_escape_md_angles(desc)}')
     if not lines:
         return None
-    return _plain('\n'.join(lines), 600, color='grey', size='notation')
+    return {'tag': 'markdown', 'content': '\n'.join(lines)[:900]}
 
 
 def _is_interactive_multi(data):
@@ -347,7 +669,7 @@ def question_card(data):
                 raw_q = raw_q + '（可多选）'
             q_heading = f'{qi + 1}. {raw_q}' if len(qs) > 1 else raw_q
             elements.append({'tag': 'hr'})
-            elements.append(_plain(q_heading, 360))
+            elements.append(_inline_md_element(q_heading, 360, bold=True))
 
             raw_opts = [o for o in (q.get('options') or []) if isinstance(o, dict)]
             concrete = [o for o in raw_opts if not (o.get('is_other') or o.get('isOther'))][:MAX_OPTIONS]
@@ -399,7 +721,12 @@ def question_card(data):
         return _card(_header(card_title, 'orange'), elements, '待决策：' + short_title)
 
     # Single-question single-select (instant 1-tap selection & confirmation)
-    elements = [_meta('等待决策'), {'tag': 'hr'}, _plain(data.get('question'), 800)]
+    elements = [_meta('等待决策'), {'tag': 'hr'}]
+    q_blocks = markdown_elements(data.get('question'), limit=900, more_hint=False)
+    if q_blocks:
+        elements.extend(q_blocks)
+    else:
+        elements.append(_plain(data.get('question'), 800))
     raw_opts = [o for o in (data.get('options') or []) if isinstance(o, dict)]
     concrete = [o for o in raw_opts if not (o.get('is_other') or o.get('isOther'))][:MAX_OPTIONS]
     guide = _render_option_guide(concrete)
@@ -451,8 +778,9 @@ def confirmation_card(data):
 
     status_text = '阶段检查点待确认' if mode == 'checkpoint' else '需求复述待确认'
     elements = [_meta(status_text)]
-    if summary:
-        elements += [{'tag': 'hr'}, _plain(summary, 900)]
+    body_blocks = markdown_elements(data.get('summary'), limit=1400, more_hint=bool(_safe_url(data.get('url'))))
+    if body_blocks:
+        elements += [{'tag': 'hr'}] + body_blocks
     if mode == 'checkpoint':
         buttons = [
             _button('确认继续执行', 'primary_filled', value=action_value('confirmation', request_id, 'resume_checkpoint')),
@@ -463,6 +791,8 @@ def confirmation_card(data):
             _button('取消本次需求', 'danger', value=action_value('confirmation', request_id, 'cancel')),
         ]
     buttons += _open_button(data.get('url'))
+    if body_blocks:
+        elements.append({'tag': 'hr'})
     elements.append(_buttons(buttons))
     return _card(_header(card_title, 'blue'), elements, status_text + '：' + short_title)
 
@@ -476,16 +806,17 @@ def _approval_details(ticket):
     if isinstance(command, (list, tuple)):
         command = ' '.join(str(c) for c in command)
     if command:
-        elements += [_label('命令'), _plain(command, 600)]
+        safe_cmd = _escape_md_angles(clip(command, 600)).replace('```', 'ʼʼʼ')
+        elements += [_label('命令'), {'tag': 'markdown', 'content': f'```bash\n{safe_cmd}\n```'}]
         if detail.get('cwd'):
             elements.append(_meta('目录 ' + clip(detail.get('cwd'), 160)))
     files = [f for f in (detail.get('files') or []) if isinstance(f, dict) and f.get('path')]
     if files:
-        lines = ['%s  %s' % (CHANGE_LABELS.get(f.get('change'), '改动'), clip(f.get('path'), 160))
+        lines = ['- %s  %s' % (CHANGE_LABELS.get(f.get('change'), '改动'), _escape_md_angles(clip(f.get('path'), 160)))
                  for f in files[:MAX_FILES]]
         if len(files) > MAX_FILES:
-            lines.append('另有 %d 个文件，见看板' % (len(files) - MAX_FILES))
-        elements += [_label('文件改动（%d 个）' % len(files)), _plain('\n'.join(lines), 1600)]
+            lines.append('- 另有 %d 个文件，见看板' % (len(files) - MAX_FILES))
+        elements += [_label('文件改动（%d 个）' % len(files)), {'tag': 'markdown', 'content': '\n'.join(lines)[:1800]}]
     risk = ticket.get('risk') if isinstance(ticket.get('risk'), dict) else {}
     if risk.get('reason'):
         elements += [_label('风险提示'), _plain(risk.get('reason'), 300, color='orange')]
