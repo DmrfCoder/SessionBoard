@@ -15,6 +15,168 @@ function isStaleFollowup(task,f){
 
 const PROMISED_QUESTION_CARD_RE=/(?:请|先|待你)[^。\n]{0,36}(?:问题卡片|提问卡片|下方卡片|选项卡片)|在(?:下方)?(?:问题卡片|提问卡片|下方卡片|选项卡片)[^。\n]{0,24}(?:确认|选择|作答|勾选|拍板)|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$/;
 const NUDGE_MISSING_QUESTION_PROMPT='你上一条回复末尾提示在问题卡片确认，但未实际调用结构化提问工具；请不要重复输出上文已写过的方案正文，直接调用提问工具补发对应的问题卡片。';
+const RETRY_INTERRUPTED_TURN_PROMPT='上一轮执行因异常中断，请直接重试并继续完成上一条请求。';
+const TRANSCRIPT_SYSTEM_ERROR_PREFIX='系统重试/异常：';
+
+function trailingTranscriptSystemError(msgs){
+  if(!Array.isArray(msgs)||!msgs.length)return null;
+  const last=msgs[msgs.length-1];
+  if(!last||last.role!=='assistant'||typeof last.text!=='string')return null;
+  if(last.phase&&last.phase!=='commentary'&&!last.tool_only)return null;
+  if(!last.text.startsWith(TRANSCRIPT_SYSTEM_ERROR_PREFIX))return null;
+  const detail=last.text.slice(TRANSCRIPT_SYSTEM_ERROR_PREFIX.length).trim();
+  return {error:detail||last.text,message:last}
+}
+
+function didFollowupPromptLand(f,msgs){
+  if(!f||!Array.isArray(msgs)||!msgs.length)return false;
+  if(f.client_request_id&&msgs.some(m=>m?.role==='user'&&m.request_id&&m.request_id===f.client_request_id))return true;
+  let lastUserIdx=-1;
+  for(let i=msgs.length-1;i>=0;i--){
+    if(msgs[i]?.role==='user'){lastUserIdx=i;break}
+  }
+  if(lastUserIdx<0)return false;
+  const lastUser=msgs[lastUserIdx];
+  const orig=typeof f.original_prompt==='string'?f.original_prompt.trim():'';
+  const after=msgs.slice(lastUserIdx+1);
+  const hasFinalAfter=after.some(m=>m?.role==='assistant'&&m.phase==='final_answer'&&!m.tool_only);
+  const tailAfterErr=!!trailingTranscriptSystemError(after);
+  if(orig&&typeof lastUser.text==='string'&&(lastUser.text===orig||lastUser.text.includes(orig))){
+    if(!hasFinalAfter||tailAfterErr)return true
+  }
+  if(!orig&&Array.isArray(f.image_ids)&&f.image_ids.length&&Array.isArray(lastUser.images)&&lastUser.images.length){
+    if(!hasFinalAfter||tailAfterErr)return true
+  }
+  return false
+}
+
+function retryableTurnError(task){
+  if(!task)return null;
+  if(typeof draft!=='undefined'&&draft)return null;
+  const sid=task.session_id||(typeof selected!=='undefined'?selected:'');
+  if(!sid||(typeof selected!=='undefined'&&selected&&sid!==selected))return null;
+  if(task.provider==='trae')return null;
+  if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return null;
+  const rawFollowup=typeof followup!=='undefined'?followup:null;
+  const activeFollowup=isStaleFollowup(task,rawFollowup)?null:rawFollowup;
+  if(task.status==='running')return null;
+  if(['starting','running','waiting_relay','waiting_session','needs_approval'].includes(activeFollowup?.status))return null;
+  if(activeFollowup?.confirmation_pending)return null;
+  const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
+  if(optList.some(x=>['pending','sending','queued'].includes(x.state)))return null;
+  const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
+
+  if(activeFollowup?.status==='failed'){
+    if(activeFollowup.stopped||activeFollowup.delivery_uncertain)return null;
+    const matchedOpt=(activeFollowup.client_request_id&&optList.find(x=>x.state==='failed'&&x.requestId===activeFollowup.client_request_id))
+      ||optList.slice().reverse().find(x=>x.state==='failed'&&Array.isArray(x.photos)&&x.photos.length);
+    if(matchedOpt){
+      return {source:'optimistic',mode:'resend',error:activeFollowup.error||matchedOpt.error||'发送失败',optimisticItem:matchedOpt}
+    }
+    const errText=activeFollowup.error||'执行失败';
+    const landed=didFollowupPromptLand(activeFollowup,msgs);
+    const origPrompt=typeof activeFollowup.original_prompt==='string'?activeFollowup.original_prompt.trim():'';
+    const origImageIds=Array.isArray(activeFollowup.image_ids)?activeFollowup.image_ids.filter(x=>typeof x==='string'&&x):[];
+    if(!landed&&(origPrompt||origImageIds.length)){
+      return {
+        source:'followup_unlanded',
+        mode:'resend',
+        error:errText,
+        prompt:origPrompt,
+        imageIds:origImageIds,
+        retryOf:activeFollowup.client_request_id||'',
+        model:activeFollowup.model||'',
+        effort:activeFollowup.effort||'',
+      }
+    }
+    return {
+      source:'followup_landed',
+      mode:'continue',
+      error:errText,
+      prompt:RETRY_INTERRUPTED_TURN_PROMPT,
+      imageIds:[],
+      retryOf:'',
+      model:activeFollowup.model||'',
+      effort:activeFollowup.effort||'',
+    }
+  }
+
+  const hostErr=typeof task.last_error==='string'?task.last_error.trim():'';
+  const teamErr=task.team?.enabled&&typeof task.team.last_error==='string'?task.team.last_error.trim():'';
+  const tailErr=trailingTranscriptSystemError(msgs);
+  if(hostErr||teamErr||tailErr){
+    return {
+      source:'host_error',
+      mode:'continue',
+      error:hostErr||teamErr||tailErr.error,
+      prompt:RETRY_INTERRUPTED_TURN_PROMPT,
+      imageIds:[],
+      retryOf:'',
+      model:'',
+      effort:'',
+    }
+  }
+  return null
+}
+
+function syncRetryTurnButton(task){
+  const btn=$('retry-turn-btn');
+  if(!btn)return;
+  const info=retryableTurnError(task);
+  if(!info){
+    btn.hidden=true;
+    btn.disabled=false;
+    delete btn.dataset.mode;
+    btn.title='';
+    return
+  }
+  const isBusy=typeof busy!=='undefined'&&!!busy;
+  btn.hidden=false;
+  btn.disabled=isBusy;
+  btn.dataset.mode=info.mode||'continue';
+  btn.textContent=isBusy?'重试中…':'重试';
+  btn.title=info.mode==='resend'?'重新发送上次失败的消息':'重试因异常中断的上一轮执行'
+}
+
+function retryFailedTurn(){
+  const id=typeof selected!=='undefined'?selected:'';
+  if(!id||(typeof busy!=='undefined'&&busy))return;
+  const task=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  const info=retryableTurnError(task);
+  if(!info)return;
+  if(info.source==='optimistic'&&info.optimisticItem){
+    const target=info.optimisticItem;
+    target.retryOf=target.requestId;
+    target.retryFreshId=true;
+    if(typeof sendFollowup==='function')sendFollowup(target);
+    return
+  }
+  if(task&&task.last_error)task.last_error='';
+  if(task?.team?.last_error)task.team.last_error='';
+  const isGuest=typeof isShareGuest==='function'&&isShareGuest();
+  const item={
+    sessionId:id,
+    requestId:typeof newRequestId==='function'?newRequestId():('retry-'+Date.now()),
+    text:info.prompt,
+    photos:[],
+    imageIds:Array.isArray(info.imageIds)?info.imageIds.slice():[],
+    quote:null,
+    model:isGuest?'':((typeof chosenModel!=='undefined'&&chosenModel)?chosenModel:(info.model||'')),
+    effort:isGuest?'':((typeof chosenEffort!=='undefined'&&chosenEffort)?chosenEffort:(info.effort||'')),
+    retryOf:info.retryOf||'',
+    state:'pending',
+    error:'',
+    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    createdAt:Date.now()/1000,
+  };
+  item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
+  if(typeof optimisticItems==='function')optimisticItems(id).push(item);
+  if(typeof renderConversation==='function')renderConversation();
+  if(typeof conversationScroller!=='undefined'&&conversationScroller?.latest)conversationScroller.latest();
+  if(typeof showTask==='function')showTask();
+  else if(typeof renderComposer==='function')renderComposer(task);
+  if(typeof sendFollowup==='function')sendFollowup(item)
+}
 
 function isProcessMessage(m){
   return !!(m&&m.role==='assistant'&&((m.phase&&m.phase!=='final_answer')||(!String(m.text||'').trim()&&Array.isArray(m.tool_steps)&&m.tool_steps.length>0)))
@@ -106,6 +268,8 @@ function antigravityStateText(task){
   if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
   if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
   if(task?.status==='running')return '';
+  const hostErrInfo=retryableTurnError(task);
+  if(hostErrInfo?.source==='host_error')return '执行异常中断：'+hostErrInfo.error;
   if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   if(activeFollowup?.notice)return activeFollowup.notice;
   if(appMode&&!antigravitySidecarConnected())return '首次使用请打开 Antigravity 桌面端 → 左侧 Automations 面板 → 启用「'+antigravitySidecarTitle()+'」。';
@@ -124,6 +288,8 @@ function claudeStateText(task){
   if(activeFollowup?.status==='failed')return '上次追问：'+(activeFollowup.error||'失败');
   if(activeFollowup?.status==='canceled')return '已取消排队的追问。';
   if(task?.status==='running')return '';
+  const hostErrInfo=retryableTurnError(task);
+  if(hostErrInfo?.source==='host_error')return '执行异常中断：'+hostErrInfo.error;
   if(missingQuestionCardTurn(task))return '模型上轮提示在问题卡片确认但漏调了提问工具，可点击右侧「补发问题卡片」。';
   return activeFollowup?.notice||'';
 }
@@ -183,6 +349,7 @@ function renderShareGuestComposer(task){
   if(card)card.hidden=viewOnly;
   if(note)note.hidden=viewOnly;
   if(viewOnly){
+    syncRetryTurnButton(null);
     syncQuestionReopenButton(null);
     return;
   }
@@ -224,6 +391,7 @@ function renderShareGuestComposer(task){
   const preview=$('quote-preview');
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
+  syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
 }
 
@@ -341,7 +509,8 @@ function renderComposer(task){
     }
     state.className='followup-state';
     const isStopErr=stopNotice.startsWith('停止失败')||stopNotice.startsWith('取消停止失败')||stopNotice.startsWith('强制结束失败');
-    state.classList.toggle('error',isFollowupError||isStopErr);
+    const isHostErr=retryableTurnError(task)?.source==='host_error';
+    state.classList.toggle('error',isFollowupError||isStopErr||isHostErr);
     const hostStop=task?.stop_requested?(task?.stop_stalled?('已预约在当前步骤结束后停止；'+hostLabel+' 桌面端当前步骤耗时较长或被弹窗阻塞，可点击右侧「强制结束」立即在看板结束本轮。'):('已请求停止：'+hostLabel+' 桌面会话做完当前这一步就会停下。')):stopNotice||'';
     state.textContent=hostStop||(agy?antigravityStateText(task):claudeStateText(task));
     renderClaudeComposer(task,action);
@@ -357,9 +526,11 @@ function renderComposer(task){
     $('relay-state').className='relay-state connected';
     $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
-    state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败'));
+    const codexHostErr=retryableTurnError(task);
+    const isCodexHostErr=codexHostErr?.source==='host_error';
+    state.classList.toggle('error',isFollowupError||stopNotice.startsWith('停止失败')||isCodexHostErr);
     state.textContent=stopNotice||(
-      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?((typeof isQuestionDismissed==='function'&&isQuestionDismissed())?'已收起待回答问题卡片，可点击右侧重新展开作答。':'Codex 正在等待回答，请在问题框中选择或填写。'):task?.status==='running'?'':activeFollowup?.notice||'');
+      Number(task?.pending_approvals)>0?uiText('approvals.waitingInBoard','{host} 正在等待你在上方审批卡中处理。',{host:'Codex'}):waiting?(activeFollowup?.notice||activeFollowup?.error||'已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。'):activeFollowup?.status==='failed'?((activeFollowup.stopped?'上次追问：':'上次追问失败：')+(activeFollowup.error||'未知错误')):['starting','running'].includes(activeFollowup?.status)?'追问正在通过本机 Codex App Server 执行，回复会自动显示在上方。':questionGroups.length?((typeof isQuestionDismissed==='function'&&isQuestionDismissed())?'已收起待回答问题卡片，可点击右侧重新展开作答。':'Codex 正在等待回答，请在问题框中选择或填写。'):task?.status==='running'?'':isCodexHostErr?('执行异常中断：'+codexHostErr.error):activeFollowup?.notice||'');
     renderClaudeComposer(task,action);
   }
   const allDesktopOnly=questionGroups.length>0&&questionGroups.every(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
@@ -372,6 +543,7 @@ function renderComposer(task){
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForTask==='function')Tatai.approvals.renderPermissionForTask(task,{antigravityUsesCli:antigravityUsesCli()});
+  syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
   syncSettingChips();
 }

@@ -256,3 +256,129 @@ test('New task modal and header card include Antigravity host icon and remaining
   assert.equal(container.children[1].children[1].textContent, '94%');
   assert.match(container.children[2].textContent, /更新于 2 分钟前/);
 });
+
+test('Composer toolbar renders smart one-click Retry button for failed followups and native desktop errors', async () => {
+  assert.match(html, /id="retry-turn-btn"/);
+  assert.match(html, /\.retry-turn-btn\{/);
+  assert.match(html, /\.keyboard-open \.composer-toolbar:not\(:has\(\.followup-state\.error\)\):not\(:has\(\.retry-turn-btn:not\(\[hidden\]\)\)\)/);
+
+  function retryFixture(taskValues = {}, {msgs = [], followupState = null, opt = []} = {}) {
+    const f = fixture(taskValues);
+    const postedBodies = [];
+    f.scope.serverMessages = msgs;
+    f.scope.followup = followupState;
+    f.scope.optimisticBySession.set(f.task.session_id, opt);
+    f.scope.newRequestId = () => 'req-retry-new';
+    f.scope.landedCount = () => 0;
+    f.scope.fetch = async (url, options = {}) => {
+      if (options.method === 'POST') {
+        postedBodies.push(JSON.parse(options.body));
+        return {
+          ok: true,
+          json: async () => ({ok: true, client_request_id: 'req-retry-new', queued: false}),
+          text: async () => JSON.stringify({ok: true, client_request_id: 'req-retry-new', queued: false}),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({followup: {status: 'running', client_request_id: 'req-retry-new'}}),
+        text: async () => JSON.stringify({followup: {status: 'running', client_request_id: 'req-retry-new'}}),
+      };
+    };
+    return {...f, postedBodies};
+  }
+
+  // 1) Failed follow-up whose prompt ALREADY landed in serverMessages -> continue retry without duplicating text/images
+  const fLanded = retryFixture({}, {
+    msgs: [{role: 'user', text: '图片直接显示图片就行了，不要显示图片1这种文案', images: [{url: '/img/0'}]}],
+    followupState: {
+      status: 'failed',
+      error: 'generating and executing: error getting token source: You are not logged into Antigravity.',
+      original_prompt: '图片直接显示图片就行了，不要显示图片1这种文案',
+      image_ids: ['img-0.png'],
+      client_request_id: 'req-landed-1',
+    },
+  });
+  fLanded.scope.renderComposer(fLanded.task);
+  assert.equal(fLanded.controls.get('retry-turn-btn').hidden, false);
+  assert.equal(fLanded.controls.get('retry-turn-btn').dataset.mode, 'continue');
+  assert.equal(fLanded.controls.get('followup-state').classList.classes.has('error'), true);
+  assert.match(fLanded.controls.get('followup-state').textContent, /You are not logged into Antigravity/);
+  fLanded.scope.retryFailedTurn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(fLanded.postedBodies.length, 1);
+  assert.equal(fLanded.postedBodies[0].prompt, '上一轮执行因异常中断，请直接重试并继续完成上一条请求。');
+  assert.deepEqual(fLanded.postedBodies[0].image_ids || [], []);
+
+  // 2) Failed follow-up whose prompt NEVER landed -> resend exact original prompt + image_ids + retry_of
+  const fUnlanded = retryFixture({}, {
+    msgs: [
+      {role: 'user', text: 'ok'},
+      {role: 'assistant', phase: 'final_answer', text: '好的'},
+    ],
+    followupState: {
+      status: 'failed',
+      error: 'bridge offline',
+      original_prompt: 'ok',
+      image_ids: ['upload-abc.png'],
+      client_request_id: 'req-unlanded-2',
+    },
+  });
+  fUnlanded.scope.renderComposer(fUnlanded.task);
+  assert.equal(fUnlanded.controls.get('retry-turn-btn').hidden, false);
+  assert.equal(fUnlanded.controls.get('retry-turn-btn').dataset.mode, 'resend');
+  fUnlanded.scope.retryFailedTurn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(fUnlanded.postedBodies.length, 1);
+  assert.equal(fUnlanded.postedBodies[0].prompt, 'ok');
+  assert.deepEqual(fUnlanded.postedBodies[0].image_ids, ['upload-abc.png']);
+  assert.equal(fUnlanded.postedBodies[0].retry_of, 'req-unlanded-2');
+
+  // 3a) Native Desktop error via task.last_error (no board followup)
+  const fNativeLastErr = retryFixture({last_error: 'Error Unknown: Agent execution terminated due to error.'}, {
+    msgs: [{role: 'user', text: '试了下个人版飞书'}, {role: 'assistant', phase: 'final_answer', text: '那就实锤了'}],
+    followupState: null,
+  });
+  fNativeLastErr.scope.renderComposer(fNativeLastErr.task);
+  assert.equal(fNativeLastErr.controls.get('retry-turn-btn').hidden, false);
+  assert.equal(fNativeLastErr.controls.get('retry-turn-btn').dataset.mode, 'continue');
+  assert.equal(fNativeLastErr.controls.get('followup-state').classList.classes.has('error'), true);
+  assert.match(fNativeLastErr.controls.get('followup-state').textContent, /执行异常中断：Error Unknown/);
+  fNativeLastErr.scope.retryFailedTurn();
+  assert.equal(fNativeLastErr.task.last_error, '');
+  await new Promise(r => setImmediate(r));
+  assert.equal(fNativeLastErr.postedBodies.length, 1);
+  assert.equal(fNativeLastErr.postedBodies[0].prompt, '上一轮执行因异常中断，请直接重试并继续完成上一条请求。');
+
+  // 3b) Native Desktop error via trailing commentary system error in transcript (tool_only popped by with_phases)
+  const fTranscriptErr = retryFixture({}, {
+    msgs: [
+      {role: 'user', text: '试了下个人版飞书'},
+      {role: 'assistant', phase: 'final_answer', text: '那就实锤了'},
+      {role: 'assistant', phase: 'commentary', text: '系统重试/异常：Error Unknown: Agent execution terminated due to error.'},
+    ],
+    followupState: null,
+  });
+  fTranscriptErr.scope.renderComposer(fTranscriptErr.task);
+  assert.equal(fTranscriptErr.controls.get('retry-turn-btn').hidden, false);
+  assert.equal(fTranscriptErr.controls.get('retry-turn-btn').dataset.mode, 'continue');
+  assert.equal(fTranscriptErr.controls.get('followup-state').classList.classes.has('error'), true);
+  assert.match(fTranscriptErr.controls.get('followup-state').textContent, /执行异常中断：Error Unknown/);
+
+  // 4) Hidden states: stopped, delivery_uncertain, running, TRAE
+  const fStopped = retryFixture({}, {followupState: {status: 'failed', stopped: true, error: '已停止'}});
+  fStopped.scope.renderComposer(fStopped.task);
+  assert.equal(fStopped.controls.get('retry-turn-btn').hidden, true);
+
+  const fUncertain = retryFixture({}, {followupState: {status: 'failed', delivery_uncertain: true, error: '连接中断'}});
+  fUncertain.scope.renderComposer(fUncertain.task);
+  assert.equal(fUncertain.controls.get('retry-turn-btn').hidden, true);
+
+  const fRunning = retryFixture({status: 'running', last_error: 'stale'}, {followupState: null});
+  fRunning.scope.renderComposer(fRunning.task);
+  assert.equal(fRunning.controls.get('retry-turn-btn').hidden, true);
+
+  const fTrae = retryFixture({provider: 'trae', last_error: 'err'}, {followupState: {status: 'failed', error: 'err'}});
+  fTrae.scope.renderComposer(fTrae.task);
+  assert.equal(fTrae.controls.get('retry-turn-btn').hidden, true);
+});

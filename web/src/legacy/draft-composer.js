@@ -90,6 +90,7 @@ function renderDraftComposer(){
   const state=$('followup-state');
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
+  if($('retry-turn-btn'))$('retry-turn-btn').hidden=true;
   if(draft.host==='team'&&typeof Tatai!=='undefined'&&Tatai.approvals?.hidePermissionControl)Tatai.approvals.hidePermissionControl();
   else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()

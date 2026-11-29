@@ -556,6 +556,54 @@ class AntigravityHttpTests(unittest.TestCase):
             _, listing = self.browser('GET', '/api/sessions')
             self.assertEqual([s['session_id'] for s in listing['sessions']], [sid])
 
+    def test_followup_exposes_safe_image_ids_and_clears_last_error_on_retry(self):
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        self.hook('Stop', executionNum=1, terminationReason='ERROR', error='Error Unknown: Agent execution terminated due to error.')
+
+        _, listing = self.browser('GET', '/api/sessions')
+        task = next(item for item in listing['sessions'] if item['session_id'] == sid)
+        self.assertEqual(task.get('last_error'), 'Error Unknown: Agent execution terminated due to error.')
+
+        # Follow-up state exposes only filename-level image_ids, never host directory paths.
+        with self.board.lock:
+            self.board.followups[sid] = {
+                'status': 'failed',
+                'error': 'You are not logged into Antigravity.',
+                'original_prompt': '重试这张图',
+                'image_paths': ['/private/secret/uploads/photo-123.png'],
+                'client_request_id': 'req_img_retry',
+            }
+        _, fstate = self.browser('GET', f'/api/sessions/{sid}/followup')
+        pub = fstate['followup']
+        self.assertEqual(pub.get('image_ids'), ['photo-123.png'])
+        self.assertNotIn('image_paths', pub)
+        self.assertNotIn('/private/secret', json.dumps(pub))
+
+        # Submitting a retry follow-up clears stale last_error immediately.
+        with patch.object(cli_turn_runner, 'build_antigravity_command', return_value=['/usr/local/bin/agy']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner'):
+            status, _ = self.browser('POST', f'/api/sessions/{sid}/followup', {
+                'prompt': '上一轮执行因异常中断，请直接重试并继续完成上一条请求。',
+                'client_request_id': 'req_retry_clear',
+            })
+            self.assertEqual(status, 202)
+        _, after_retry = self.browser('GET', '/api/sessions')
+        task_after = next(item for item in after_retry['sessions'] if item['session_id'] == sid)
+        self.assertFalse(task_after.get('last_error'))
+
+        # A subsequent Desktop error is also cleared immediately when Desktop starts a new turn.
+        self.hook('Stop', executionNum=2, terminationReason='ERROR', error='Desktop error 2')
+        _, err_listing = self.browser('GET', '/api/sessions')
+        self.assertEqual(
+            next(item for item in err_listing['sessions'] if item['session_id'] == sid).get('last_error'),
+            'Desktop error 2',
+        )
+        self.hook('PreInvocation', invocationNum=3)
+        _, resumed_listing = self.browser('GET', '/api/sessions')
+        self.assertFalse(
+            next(item for item in resumed_listing['sessions'] if item['session_id'] == sid).get('last_error')
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

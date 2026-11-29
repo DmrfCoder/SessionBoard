@@ -1105,6 +1105,7 @@ class AntigravityHandlers:
                             current.pop('current_turn_usage', None)
                         current.pop('standby_until', None)
                         current.pop('standby_closed_at', None)
+                        current.pop('last_error', None)
                         if (name == 'PreToolUse' and event.get('tool_name') == 'ask_question'
                                 and not antigravity_waits(self.server).pending(sid, 'question')):
                             current['desktop_awaiting_question'] = True

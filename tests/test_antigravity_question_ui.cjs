@@ -427,10 +427,10 @@ test('question panel markup and CSS provide sticky header, close button, scrolli
   assert.ok(html.includes('.question-close{'));
   assert.ok(html.includes('.question-body{'));
   assert.ok(html.includes('.reopen-question-btn{'));
-  assert.ok(html.includes('.composer-toolbar:has(.relay-state.connected):has(.followup-state:empty):has(.reopen-question-btn[hidden]):has(#permission-control[hidden]){display:none}'));
+  assert.ok(html.includes('.composer-toolbar:has(.relay-state.connected):has(.followup-state:empty):has(.retry-turn-btn[hidden]):has(.reopen-question-btn[hidden]):has(#permission-control[hidden]){display:none}'));
   assert.match(html, /\.status\.approval\{[^}]*cursor:pointer/);
   assert.match(html, /<section class="question-panel" id="question-panel" hidden aria-label="等待回答的问题"><div class="question-head"><h3 id="question-title">[^<]+<\/h3><button class="question-close" id="question-close" type="button"[^>]*>×<\/button><\/div><div class="question-body"><div id="question-forms"><\/div><div id="question-notice" class="question-notice" role="status"><\/div><\/div><\/section>/);
-  assert.match(html, /<div class="composer-toolbar" id="composer-toolbar">[\s\S]*?<div class="followup-state" id="followup-state" role="status"><\/div><button class="reopen-question-btn" id="reopen-question-btn" type="button" hidden>展开待回答问题<\/button>/);
+  assert.match(html, /<div class="composer-toolbar" id="composer-toolbar">[\s\S]*?<div class="followup-state" id="followup-state" role="status"><\/div><button class="retry-turn-btn" id="retry-turn-btn" type="button" hidden>重试<\/button><button class="reopen-question-btn" id="reopen-question-btn" type="button" hidden>展开待回答问题<\/button>/);
 });
 
 test('renderQuestions renders desktop_only question cards interactively when can_continue_from_board is true', async () => {

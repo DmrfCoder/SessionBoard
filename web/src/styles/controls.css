@@ -39,7 +39,7 @@
 .ios-switch-wrap input:disabled+.ios-switch-track{opacity:.5}
 
 /* Drafting state */
-.drafting #relay-state,.drafting #question-panel,.drafting #reopen-question-btn,.drafting .confirm-row{display:none!important}
+.drafting #relay-state,.drafting #question-panel,.drafting #reopen-question-btn,.drafting #retry-turn-btn,.drafting .confirm-row{display:none!important}
 .drafting .composer-toolbar:has(.followup-state:empty):has(#permission-control[hidden]){display:none!important}
 .drafting:not(.draft-claude) .settings-toggle,.drafting:not(.draft-claude) #settings-panel{display:none!important}
 .draft-intro{max-width:520px;margin:9vh auto 0;text-align:center;color:var(--text-secondary)}

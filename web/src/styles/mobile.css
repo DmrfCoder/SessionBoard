@@ -135,7 +135,8 @@
   .keyboard-open .detail-meta,.keyboard-open .detail-actions{display:none!important}
   .keyboard-open .scroll-bottom-btn{display:none!important}
   .keyboard-open .composer-area{max-height:calc(var(--board-viewport-height,100dvh) * .56);padding:4px 8px 4px;overflow-y:auto}
-  .keyboard-open .composer-toolbar:not(:has(.followup-state.error)){display:none!important}
+  .keyboard-open .composer-toolbar:not(:has(.followup-state.error)):not(:has(.retry-turn-btn:not([hidden]))){display:none!important}
+  .retry-turn-btn{min-height:26px;padding:3px 12px;font-size:12px}
   .keyboard-open .composer-card{border-radius:22px;box-shadow:0 2px 10px rgba(15,23,42,.06)}
   .keyboard-open .compose-box{display:flex;flex-direction:row;align-items:flex-end;gap:6px;padding:3px 5px}
   .keyboard-open .compose-bar,.keyboard-open .compose-bar-left{display:contents}

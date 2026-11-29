@@ -128,6 +128,10 @@ class FollowupHandlers:
             known = sid in self.server.sessions
             state_snap = dict(state) if isinstance(state, dict) else None
             public = {key: value for (key, value) in state.items() if key not in {'bridge', 'image_paths', 'dismissed'}} if state else None
+            if isinstance(public, dict) and isinstance(state.get('image_paths'), list) and state['image_paths']:
+                ids = [Path(p).name for p in state['image_paths'] if isinstance(p, str) and p.strip()]
+                if ids:
+                    public['image_ids'] = ids
         if not known:
             return None, [], False
         owner_provider = session_hosts.owner(sid)['provider']
@@ -591,6 +595,7 @@ class FollowupHandlers:
                     launch_now = True
                     outbox_state = 'delivered'
             self.server.record_followup_request(session_id, request_id)
+            task.pop('last_error', None)
             if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
                 self.server.set_archived(session_id, False)
             followup_outbox.upsert(
@@ -978,6 +983,7 @@ class FollowupHandlers:
                 }
                 launch_now = True
             self.server.record_followup_request(session_id, request_id)
+            task.pop('last_error', None)
             if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
                 self.server.set_archived(session_id, False)
             followup_outbox.upsert(

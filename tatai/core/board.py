@@ -351,6 +351,7 @@ class Board(ThreadingHTTPServer):
                 prev_prompt = task.get('prompt_at')
                 next_prompt = max(prev_prompt, prompt_ts) if isinstance(prev_prompt, (int, float)) else prompt_ts
                 task.update(observed_by_board=True, status_pending=False, status='running', updated_at=now, last_activity_at=now, last_event='browser_followup', prompt_at=next_prompt)
+                task.pop('last_error', None)
                 _clear_expired_archive_locked(self, session_id, task)
                 if values.get('turn_id'):
                     task['turn_id'] = values['turn_id']

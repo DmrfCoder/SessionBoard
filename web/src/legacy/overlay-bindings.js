@@ -303,6 +303,7 @@ document.addEventListener('pointerdown',event=>{
 });
 
 $('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
+$('retry-turn-btn')?.addEventListener('click',()=>{if(typeof retryFailedTurn==='function')retryFailedTurn()});
 $('reopen-question-btn')?.addEventListener('click',()=>{
   if($('reopen-question-btn')?.dataset?.mode==='nudge-question'){
     if(typeof nudgeMissingQuestionCard==='function')nudgeMissingQuestionCard();
