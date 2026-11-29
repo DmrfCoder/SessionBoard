@@ -703,7 +703,7 @@ function findActiveAtMention(text, cursor) {
   if (typeof text !== 'string') return null;
   const pos = typeof cursor === 'number' && cursor >= 0 ? Math.min(cursor, text.length) : text.length;
   const before = text.slice(0, pos);
-  const m = /(?:^|[\s([（【「『,，。；;：:、])@([a-zA-Z0-9_\u4e00-\u9fff-]{0,32})$/.exec(before);
+  const m = /(?:^|[\s([（【「『,，。；;：:、])[@＠]([a-zA-Z0-9_\u4e00-\u9fff-]{0,32})$/.exec(before);
   if (!m) return null;
   const query = m[1] || '';
   return {start: pos - query.length - 1, end: pos, query};
@@ -748,6 +748,7 @@ function insertTeamMentionAtCursor(role, range = null) {
 function renderTeamMentionPopover() {
   const card = $('composer-card');
   if (!card) return;
+  const hostContainer = card.parentElement || card;
   let pop = $('team-mention-popover');
   if (!pop) {
     pop = document.createElement('div');
@@ -755,7 +756,11 @@ function renderTeamMentionPopover() {
     pop.className = 'team-mention-popover';
     pop.setAttribute('role', 'listbox');
     pop.hidden = true;
-    card.append(pop);
+    if (hostContainer !== card && typeof hostContainer.insertBefore === 'function') {
+      hostContainer.insertBefore(pop, card);
+    } else {
+      hostContainer.append(pop);
+    }
   }
   const {open, items, selectedIndex, range} = teamMentionPopoverState;
   if (!open || !items.length) {
