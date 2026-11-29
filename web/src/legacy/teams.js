@@ -108,6 +108,35 @@ function roleModelOptionsForHost(host) {
   return [['', '默认模型'], ...cat.map((m) => [m.id, m.label || m.id])];
 }
 
+function roleEffortOptionsForHost(host, modelId = '') {
+  if (host === 'antigravity') return null;
+  const labels = {
+    minimal: '极低',
+    low: '低',
+    medium: '中',
+    high: '高',
+    xhigh: '超高',
+    max: '最高',
+  };
+  if (host === 'claude') {
+    return [['', '默认思考'], ['low', '低'], ['medium', '中'], ['high', '高'], ['max', '最高']];
+  }
+  const cat = typeof modelCatalog !== 'undefined' && Array.isArray(modelCatalog) ? modelCatalog : [];
+  let efforts = [];
+  if (modelId) {
+    const found = cat.find((m) => m.id === modelId);
+    if (found && Array.isArray(found.efforts) && found.efforts.length) efforts = found.efforts;
+  }
+  if (!efforts.length) {
+    const seen = new Set();
+    for (const m of cat) {
+      for (const e of (Array.isArray(m.efforts) ? m.efforts : [])) seen.add(e);
+    }
+    efforts = seen.size ? [...seen] : ['low', 'medium', 'high', 'xhigh'];
+  }
+  return [['', '默认思考'], ...efforts.map((e) => [e, labels[e] || e])];
+}
+
 function buildCompactTeamEditor(teamCfg, onUpdate) {
   const wrap = document.createElement('div');
   wrap.className = 'draft-team-box';
@@ -211,7 +240,26 @@ function buildCompactTeamEditor(teamCfg, onUpdate) {
       o.selected = (role.model || '') === mv;
       modSel.append(o);
     }
-    modSel.addEventListener('change', () => { role.model = modSel.value; });
+    modSel.addEventListener('change', () => {
+      role.model = modSel.value;
+      if (role.host === 'codex') onUpdate();
+    });
+
+    const effOpts = roleEffortOptionsForHost(role.host, role.model || '');
+    let effSel = null;
+    if (effOpts) {
+      row.classList.add('has-effort');
+      effSel = document.createElement('select');
+      effSel.className = 'draft-role-select';
+      effSel.title = '选择推理思考深度';
+      const hasCurEff = effOpts.some(([v]) => v === (role.effort || ''));
+      for (const [ev, el] of (hasCurEff || !role.effort ? effOpts : [...effOpts, [role.effort, role.effort]])) {
+        const o = new Option(el, ev);
+        o.selected = (role.effort || '') === ev;
+        effSel.append(o);
+      }
+      effSel.addEventListener('change', () => { role.effort = effSel.value; });
+    }
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
@@ -225,7 +273,8 @@ function buildCompactTeamEditor(teamCfg, onUpdate) {
       onUpdate();
     });
 
-    row.append(step, nameIn, hostSel, harSel, modSel, delBtn);
+    if (effSel) row.append(step, nameIn, hostSel, harSel, modSel, effSel, delBtn);
+    else row.append(step, nameIn, hostSel, harSel, modSel, delBtn);
     rolesBox.append(row);
   });
   wrap.append(rolesBox);
