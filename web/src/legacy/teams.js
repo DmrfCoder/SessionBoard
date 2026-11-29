@@ -1087,3 +1087,388 @@ function teamStateSummaryText(task) {
   }
   return `多 Agent 协同已开启（${tm.name} · ${tm.mode === 'pipeline' ? '顺序流水线' : '智能主控'}）：直接发送走编队流程，可在提示词中自由指定分工顺序，或点击角色胶囊单独 @点名。`;
 }
+
+// ----- Real-Time Multi-Role Task Flow Diagram Bar -----------------------------------------------------------
+
+let teamFlowCollapsed = false;
+
+function formatFlowDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m}m${s}s` : `${m}m`;
+}
+
+function scrollToTeamServerMessage(msgIndex) {
+  const container = $('messages');
+  if (!container || typeof msgIndex !== 'number') return;
+  const target = container.querySelector?.(`[data-key="server-${msgIndex}"]`)
+    || [...(container.children || [])].find((el) => el?.dataset?.key === `server-${msgIndex}`);
+  if (target && typeof target.scrollIntoView === 'function') {
+    target.scrollIntoView({behavior: 'smooth', block: 'center'});
+  }
+}
+
+function buildTeamFlowModel(task, msgs) {
+  const tm = task?.team;
+  if (!tm?.enabled) return null;
+  const allRoles = Array.isArray(tm.roles) ? tm.roles : [];
+  const enabledRoles = allRoles.filter((r) => r.enabled !== false);
+  const roleById = new Map(allRoles.map((r) => [r.id, r]));
+  const list = Array.isArray(msgs) ? msgs : [];
+
+  // Scope flow diagram to the latest turn (from the last user message onward)
+  let lastUserIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const turnStart = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  let planStages = null;
+  const executed = [];
+  let pendingHandoff = null;
+  let liveInfo = null;
+
+  for (let i = turnStart; i < list.length; i++) {
+    const m = list[i];
+    const meta = m?.team_meta;
+    if (!meta) continue;
+    if (meta.kind === 'plan' && Array.isArray(meta.stages) && meta.stages.length) {
+      planStages = meta.stages;
+    } else if (meta.kind === 'handoff') {
+      pendingHandoff = {
+        verdict: meta.verdict || '',
+        text: String(m.text || '').trim(),
+      };
+    } else if (meta.kind === 'role_reply' && !meta.imported_baseline) {
+      executed.push({
+        msgIndex: i,
+        role_id: meta.role_id || '',
+        role_name: meta.role_name || meta.mention || '成员',
+        mention: meta.mention || meta.role_id || '',
+        host: meta.host || 'codex',
+        color: meta.color || '',
+        harness: meta.actual_harness || meta.harness || '',
+        phase_label: meta.phase_label || '',
+        verdict: meta.verdict || '',
+        duration_ms: m.turn_metrics?.duration_ms || meta.turn_metrics?.duration_ms || 0,
+        changed_files: Array.isArray(meta.changed_files) ? meta.changed_files : [],
+        excerpt: String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 72),
+        incomingHandoff: pendingHandoff,
+      });
+      pendingHandoff = null;
+    } else if (meta.kind === 'role_live') {
+      const toolSummary = Array.isArray(m.tool_steps) && m.tool_steps.length
+        ? m.tool_steps[m.tool_steps.length - 1]
+        : null;
+      const liveText = String(m.text || '').replace(/\s+/g, ' ').trim()
+        || (toolSummary ? `${toolSummary.name || '工具'}${toolSummary.summary ? '：' + toolSummary.summary : ''}` : '');
+      if (liveText) liveInfo = liveText.slice(0, 80);
+    }
+  }
+
+  const nodes = [];
+  const visitedIds = new Set();
+
+  for (const step of executed) {
+    if (step.role_id) visitedIds.add(step.role_id);
+    if (nodes.length > 0) {
+      nodes.push({
+        type: 'arrow',
+        revise: step.incomingHandoff?.verdict === 'REVISE',
+        title: step.incomingHandoff?.text || '流转至下一角色',
+      });
+    }
+    const dur = formatFlowDuration(step.duration_ms);
+    const subParts = [step.phase_label, dur, step.changed_files.length ? `${step.changed_files.length} 个文件` : ''].filter(Boolean);
+    nodes.push({
+      type: 'node',
+      state: 'done',
+      msgIndex: step.msgIndex,
+      role_id: step.role_id,
+      role_name: step.role_name,
+      mention: step.mention,
+      host: step.host,
+      color: step.color,
+      harness: step.harness,
+      verdict: step.verdict,
+      subtext: subParts.join(' · ') || '已完成',
+      title: step.excerpt || `${step.role_name} 已完成`,
+    });
+  }
+
+  // Active running or paused node
+  let activeBrief = String(tm.active_task_brief || liveInfo || '').trim();
+  let activeRoleObj = null;
+  if (tm.status === 'running') {
+    activeRoleObj = roleById.get(tm.active_role_id) || (tm.active_role_name ? {
+      id: tm.active_role_id || '',
+      name: tm.active_role_name,
+      mention: tm.active_role_id || '',
+      host: tm.active_role_host || 'codex',
+      color: '',
+    } : null);
+    if (activeRoleObj) {
+      if (activeRoleObj.id) visitedIds.add(activeRoleObj.id);
+      if (nodes.length > 0) {
+        nodes.push({
+          type: 'arrow',
+          revise: pendingHandoff?.verdict === 'REVISE',
+          title: pendingHandoff?.text || '正在交接执行',
+        });
+      }
+      const chan = tm.active_harness === 'app' ? '桌面原生' : tm.active_harness === 'cli' ? 'CLI' : '';
+      nodes.push({
+        type: 'node',
+        state: 'active',
+        role_id: activeRoleObj.id,
+        role_name: activeRoleObj.name || activeRoleObj.mention,
+        mention: activeRoleObj.mention || activeRoleObj.id,
+        host: activeRoleObj.host || 'codex',
+        color: activeRoleObj.color || '',
+        harness: tm.active_harness || activeRoleObj.harness || '',
+        subtext: activeBrief || (chan ? `${chan} · 执行中…` : '执行中…'),
+        title: activeBrief || '当前正在执行',
+      });
+    }
+  } else if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
+    const cp = tm.checkpoint;
+    const isHarnessPause = cp.kind === 'harness_unavailable' || !!cp.blocked_role_mention;
+    const pausedRoleId = cp.blocked_role_id || '';
+    const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === (cp.blocked_role_mention || cp.next_role_mention));
+    if (pausedRole?.id) visitedIds.add(pausedRole.id);
+    if (nodes.length > 0) {
+      nodes.push({type: 'arrow', revise: false, title: '暂停等待处理'});
+    }
+    nodes.push({
+      type: 'node',
+      state: 'paused',
+      role_id: pausedRole?.id || pausedRoleId,
+      role_name: cp.blocked_role_name || cp.next_role_name || pausedRole?.name || '下一角色',
+      mention: cp.blocked_role_mention || cp.next_role_mention || pausedRole?.mention || '',
+      host: cp.blocked_host || pausedRole?.host || 'codex',
+      color: pausedRole?.color || '',
+      subtext: isHarnessPause ? '等待桌面端/切换 CLI' : '等待确认继续',
+      title: cp.reason || '当前阶段已暂停等待确认',
+    });
+  }
+
+  // Upcoming planned stages (pipeline / custom plan) OR standby roles (dynamic mode)
+  const effectivePlan = planStages || (tm.mode === 'pipeline'
+    ? enabledRoles.map((r, i) => ({
+      role_id: r.id,
+      role_name: r.name,
+      mention: r.mention,
+      host: r.host,
+      color: r.color,
+      phase_label: r.review_gate && i > 0 ? '验收门禁' : '',
+    }))
+    : null);
+
+  if (effectivePlan && effectivePlan.length) {
+    const startUpcoming = tm.status === 'running'
+      ? Math.max(executed.length + 1, Number(tm.stage_index || 0))
+      : tm.status === 'paused_checkpoint'
+        ? (Number(tm.checkpoint?.next_stage_index ?? executed.length) + 1)
+        : executed.length === 0 ? 0 : effectivePlan.length;
+    for (let j = startUpcoming; j < effectivePlan.length; j++) {
+      const st = effectivePlan[j];
+      const r = roleById.get(st.role_id) || st;
+      if (nodes.length > 0) nodes.push({type: 'arrow', pending: true, title: '待流转'});
+      nodes.push({
+        type: 'node',
+        state: 'pending',
+        role_id: st.role_id || r.id || '',
+        role_name: st.role_name || r.name || st.mention || '成员',
+        mention: st.mention || r.mention || '',
+        host: st.host || r.host || 'codex',
+        color: st.color || r.color || '',
+        subtext: st.phase_label || '待执行',
+        title: `${st.role_name || r.name}（待执行）`,
+      });
+    }
+  } else {
+    const standby = enabledRoles.filter((r) => !visitedIds.has(r.id));
+    if (standby.length) {
+      nodes.push({type: 'divider', label: '待命'});
+      for (const r of standby) {
+        nodes.push({
+          type: 'node',
+          state: 'standby',
+          role_id: r.id,
+          role_name: r.name,
+          mention: r.mention,
+          host: r.host,
+          color: r.color,
+          subtext: r.can_delegate ? '主控' : '按需委派',
+          title: `${r.name} (@${r.mention}) · 待命`,
+        });
+      }
+    }
+  }
+
+  // Summary headline
+  let tone = 'idle';
+  let headline = `${tm.name || '多模型协同'} · 就绪`;
+  if (tm.status === 'running') {
+    tone = 'running';
+    const who = activeRoleObj ? `${activeRoleObj.name} (@${activeRoleObj.mention})` : '成员';
+    const chan = tm.active_harness === 'app' ? '桌面原生' : tm.active_harness === 'cli' ? 'CLI' : '';
+    const hostPart = [activeRoleObj?.host ? providerName(activeRoleObj.host) : '', chan].filter(Boolean).join(' · ');
+    headline = `当前执行：${who}${hostPart ? `（${hostPart}）` : ''}${activeBrief ? ` — ${activeBrief}` : ''}`;
+  } else if (tm.status === 'paused_checkpoint') {
+    tone = 'paused';
+    const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
+    headline = `已暂停：等待「${who}」确认或连接桌面端`;
+  } else if (tm.status === 'failed') {
+    tone = 'failed';
+    headline = `协同异常：${tm.last_error || '执行中断'}`;
+  } else if (tm.status === 'stopped') {
+    tone = 'stopped';
+    headline = '已停止本轮协同';
+  } else if (executed.length > 0) {
+    tone = 'done';
+    headline = `本轮协同已完成 · 共流转 ${executed.length} 棒`;
+  }
+
+  let progressText = '';
+  if (tm.stage_index && tm.total_stages && tm.status === 'running') {
+    progressText = `第 ${tm.stage_index}/${tm.total_stages} 步`;
+  } else if (executed.length > 0) {
+    progressText = `已流转 ${executed.length} 棒`;
+  } else {
+    progressText = `${enabledRoles.length} 位成员就绪`;
+  }
+
+  return {
+    tone,
+    headline,
+    progressText,
+    revisionCount: Number(tm.revision_count || 0),
+    nodes,
+  };
+}
+
+function renderTeamFlowBar(task) {
+  const conv = $('conversation');
+  let bar = $('team-flow-bar');
+  if (!task?.team?.enabled) {
+    if (bar) {
+      bar.hidden = true;
+      bar.replaceChildren();
+    }
+    return;
+  }
+  if (!bar) {
+    if (!conv || !conv.parentElement) return;
+    bar = document.createElement('section');
+    bar.id = 'team-flow-bar';
+    bar.className = 'team-flow-bar';
+    bar.setAttribute('aria-label', '多模型任务流转图');
+    conv.parentElement.insertBefore(bar, conv);
+  }
+  const model = buildTeamFlowModel(task, typeof serverMessages !== 'undefined' ? serverMessages : []);
+  if (!model) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  bar.dataset.tone = model.tone;
+
+  const head = document.createElement('div');
+  head.className = 'team-flow-head';
+
+  const left = document.createElement('div');
+  left.className = 'team-flow-status';
+  const dot = document.createElement('span');
+  dot.className = 'team-flow-dot is-' + model.tone;
+  const text = document.createElement('span');
+  text.className = 'team-flow-headline';
+  text.textContent = model.headline;
+  text.title = model.headline;
+  left.append(dot, text);
+
+  const right = document.createElement('div');
+  right.className = 'team-flow-meta';
+  const prog = document.createElement('span');
+  prog.className = 'team-flow-chip';
+  prog.textContent = model.progressText;
+  right.append(prog);
+  if (model.revisionCount > 0) {
+    const rev = document.createElement('span');
+    rev.className = 'team-flow-chip is-revise';
+    rev.textContent = `返修 ${model.revisionCount} 次`;
+    right.append(rev);
+  }
+  const toggleBtn = document.createElement('button');
+  toggleBtn.type = 'button';
+  toggleBtn.className = 'team-flow-toggle';
+  toggleBtn.textContent = teamFlowCollapsed ? '展开流转图' : '收起';
+  toggleBtn.addEventListener('click', () => {
+    teamFlowCollapsed = !teamFlowCollapsed;
+    renderTeamFlowBar(task);
+  });
+  right.append(toggleBtn);
+  head.append(left, right);
+
+  const children = [head];
+  if (!teamFlowCollapsed && model.nodes.length) {
+    const track = document.createElement('div');
+    track.className = 'team-flow-track';
+    for (const item of model.nodes) {
+      if (item.type === 'arrow') {
+        const arr = document.createElement('span');
+        arr.className = 'team-flow-arrow' + (item.revise ? ' is-revise' : item.pending ? ' is-pending' : '');
+        arr.textContent = item.revise ? '↺ 返修 →' : '→';
+        arr.title = item.title || '';
+        track.append(arr);
+        continue;
+      }
+      if (item.type === 'divider') {
+        const div = document.createElement('span');
+        div.className = 'team-flow-divider';
+        div.textContent = item.label || '待命';
+        track.append(div);
+        continue;
+      }
+      const isClickable = item.state === 'done' && typeof item.msgIndex === 'number';
+      const nodeEl = document.createElement(isClickable ? 'button' : 'div');
+      if (isClickable) nodeEl.type = 'button';
+      nodeEl.className = `team-flow-node is-${item.state}`;
+      if (item.color) nodeEl.dataset.tone = item.color;
+      nodeEl.title = item.title || '';
+      if (isClickable) {
+        nodeEl.addEventListener('click', () => scrollToTeamServerMessage(item.msgIndex));
+      }
+      const topLine = document.createElement('div');
+      topLine.className = 'team-flow-node-top';
+      const mark = document.createElement('span');
+      mark.className = 'team-flow-node-mark';
+      mark.textContent = item.state === 'done' ? '✓' : item.state === 'active' ? '●' : item.state === 'paused' ? '⏸' : '○';
+      topLine.append(mark);
+      if (item.host) topLine.append(hostIcon(item.host));
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'team-flow-node-name';
+      nameSpan.textContent = item.role_name || item.mention;
+      topLine.append(nameSpan);
+      if (item.verdict) {
+        const vb = document.createElement('span');
+        vb.className = 'team-flow-verdict ' + (item.verdict === 'REVISE' ? 'is-revise' : 'is-pass');
+        vb.textContent = item.verdict === 'REVISE' ? '打回' : '通过';
+        topLine.append(vb);
+      }
+      const subLine = document.createElement('div');
+      subLine.className = 'team-flow-node-sub';
+      subLine.textContent = item.subtext || '';
+      nodeEl.append(topLine, subLine);
+      track.append(nodeEl);
+    }
+    children.push(track);
+  }
+  bar.replaceChildren(...children);
+}

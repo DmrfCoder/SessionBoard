@@ -80,6 +80,7 @@ function showCachedConversation(id,generation=selectionGeneration){
 function renderConversation(){
   if(!selected)return;
   const currentTask=tasks.find(x=>x.session_id===selected);
+  if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(currentTask);
   const provider=selectedProvider();
   if(provider&&messageNodes.labelProvider!==provider){messageNodes.clear();messageNodes.labelProvider=provider}
   conversationScroller.beforeRender();

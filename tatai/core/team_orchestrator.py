@@ -917,11 +917,14 @@ def _execute_role_step(
     before_files = _snapshot_workspace_files(cwd)
     step_started_at = time.time()
 
+    first_line = next((ln.strip() for ln in (instruction_text or '').splitlines() if ln.strip()), '')
+    brief_text = (f"{phase_label}：{first_line}" if phase_label and first_line else (phase_label or first_line))[:96]
     teams.update_team_state(
         root_sid,
         status='running',
         active_role_id=role['id'],
         active_harness=harness_override or role.get('harness') or 'auto',
+        active_task_brief=brief_text,
         stage_index=step_index,
         total_stages=total_steps,
         checkpoint=None,
@@ -1120,6 +1123,7 @@ def _record_harness_pause_checkpoint(
         active_role_id=None,
         active_worker_sid=None,
         active_harness=None,
+        active_task_brief=None,
         checkpoint=checkpoint,
     )
     board.bump_event_seq()
@@ -1736,6 +1740,7 @@ def start_team_turn(
                     active_worker_sid=None,
                     active_worker_baseline=0,
                     active_harness=None,
+                    active_task_brief=None,
                     last_error=err_msg if outcome == 'failed' else None,
                 )
             with board.lock:

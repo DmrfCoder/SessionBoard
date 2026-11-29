@@ -133,6 +133,7 @@ function showTask(){
     if(draft){renderDraft();return}
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
+    if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(null);
     if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function')Tatai.tabBadge.setPageTitle('');
     if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.hidePermissionControl==='function')Tatai.approvals.hidePermissionControl();
@@ -141,6 +142,7 @@ function showTask(){
   if(titleEditSessionId&&titleEditSessionId!==selected)cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
+  if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(task);
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
   const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
   const guest=typeof isShareGuest==='function'&&isShareGuest();

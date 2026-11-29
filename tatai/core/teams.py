@@ -817,6 +817,7 @@ def public_session_info(root_session_id, data_dir=None):
         'active_role_name': active_role['name'] if active_role else None,
         'active_role_host': active_role['host'] if active_role else None,
         'active_harness': st.get('active_harness'),
+        'active_task_brief': st.get('active_task_brief'),
         'active_worker_sid': st.get('active_worker_sid'),
         'stage_index': st.get('stage_index'),
         'total_stages': st.get('total_stages'),

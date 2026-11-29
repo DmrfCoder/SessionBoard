@@ -275,6 +275,47 @@ vm.runInContext(composerSrc, sandbox);
   assert.equal(sandbox.handleTeamMentionKeydown({key: 'Escape', preventDefault() {}}), true);
   assert.equal(pop.hidden, true);
 
+  // 6. Real-time multi-role task flow diagram (`buildTeamFlowModel` & `renderTeamFlowBar`)
+  const flowTask = {
+    session_id: 'team-1',
+    provider: 'antigravity',
+    status: 'running',
+    team: {
+      enabled: true,
+      name: '日常开发',
+      mode: 'dynamic',
+      status: 'running',
+      active_role_id: 'operator',
+      active_role_name: '电脑操作员',
+      active_role_host: 'codex',
+      active_harness: 'app',
+      active_task_brief: '打开页面并截取桌面与移动端截图',
+      revision_count: 0,
+      roles: [
+        {id: 'lead', mention: 'lead', name: '主控架构师', host: 'antigravity', enabled: true, can_delegate: true},
+        {id: 'coder', mention: 'coder', name: '编码工程师', host: 'antigravity', enabled: true},
+        {id: 'reviewer', mention: 'reviewer', name: '代码审查官', host: 'codex', enabled: false},
+        {id: 'operator', mention: 'operator', name: '电脑操作员', host: 'codex', enabled: true},
+      ],
+    },
+  };
+  const flowMsgs = [
+    {role: 'user', text: '帮我实机检查并优化页面'},
+    {
+      role: 'assistant',
+      text: '先请电脑操作员截图',
+      turn_metrics: {duration_ms: 12000},
+      team_meta: {kind: 'role_reply', role_id: 'lead', role_name: '主控架构师', mention: 'lead', host: 'antigravity', actual_harness: 'app'},
+    },
+    {role: 'assistant', text: '打开页面并截图', team_meta: {kind: 'handoff', from_mention: 'lead', to_mention: 'operator'}},
+  ];
+  const model = sandbox.buildTeamFlowModel(flowTask, flowMsgs);
+  assert.equal(model.tone, 'running');
+  assert.match(model.headline, /电脑操作员.*桌面原生.*打开页面并截取/);
+  const nodeStates = model.nodes.filter((n) => n.type === 'node').map((n) => [n.mention, n.state]);
+  // `@lead` done -> `@operator` active -> `@coder` standby (disabled `@reviewer` hidden!)
+  assert.equal(JSON.stringify(nodeStates), JSON.stringify([['lead', 'done'], ['operator', 'active'], ['coder', 'standby']]));
+
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {
   console.error(err);

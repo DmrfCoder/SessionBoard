@@ -135,3 +135,50 @@
   .team-modal-backdrop{padding:0;align-items:flex-end}
   .team-modal-dialog{width:100%;max-height:90dvh;border-radius:20px 20px 0 0;border:0;padding:18px 16px calc(18px + env(safe-area-inset-bottom));animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
 }
+
+/* Real-Time Multi-Role Task Flow Diagram Bar */
+.team-flow-bar{flex:none;background:var(--bg-canvas,#F7F8FA);border-bottom:1px solid var(--border-subtle,#ECEEF2);padding:8px clamp(14px,4vw,40px);display:flex;flex-direction:column;gap:7px}
+.team-flow-bar[hidden]{display:none}
+.team-flow-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+.team-flow-status{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 auto}
+.team-flow-dot{width:8px;height:8px;border-radius:999px;flex:none;background:#94A3B8}
+.team-flow-dot.is-running{background:#2563EB;box-shadow:0 0 0 3px rgba(37,99,235,.18);animation:teamFlowPulse 1.5s ease-in-out infinite}
+.team-flow-dot.is-done{background:#10B981}
+.team-flow-dot.is-paused{background:#D97706}
+.team-flow-dot.is-failed{background:#DC2626}
+.team-flow-dot.is-stopped{background:#71717A}
+@keyframes teamFlowPulse{0%,100%{box-shadow:0 0 0 2px rgba(37,99,235,.22)}50%{box-shadow:0 0 0 5px rgba(37,99,235,.06)}}
+.team-flow-headline{font-size:12px;font-weight:600;color:var(--text-primary,#18181B);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-flow-meta{display:flex;align-items:center;gap:6px;flex:none}
+.team-flow-chip{font-size:11px;font-weight:600;color:var(--text-secondary,#52525B);background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-default,#E4E4E7);border-radius:999px;padding:1.5px 8px;white-space:nowrap}
+.team-flow-chip.is-revise{background:#FFF7ED;border-color:#FDBA74;color:#9A3412}
+.team-flow-toggle{border:0;background:transparent;color:var(--text-tertiary,#71717A);font-size:11.5px;cursor:pointer;padding:2px 5px;border-radius:5px;white-space:nowrap}
+.team-flow-toggle:hover{background:var(--bg-muted,#F4F4F5);color:var(--text-primary,#18181B)}
+
+.team-flow-track{display:flex;align-items:stretch;gap:6px;overflow-x:auto;padding-bottom:2px;scrollbar-width:thin}
+.team-flow-node{flex:none;display:flex;flex-direction:column;gap:2px;min-width:118px;max-width:210px;padding:6px 10px;border-radius:10px;border:1px solid var(--border-default,#E4E4E7);background:var(--bg-surface,#FFFFFF);text-align:left;transition:border-color .15s ease,box-shadow .15s ease,background .15s ease}
+button.team-flow-node{cursor:pointer}
+button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 2px 8px rgba(9,9,11,.06)}
+.team-flow-node.is-done{border-color:#BBF7D0;background:#F0FDF4}
+.team-flow-node.is-active{border-color:#3B82F6;background:#EFF6FF;box-shadow:0 0 0 2px rgba(59,130,246,.16)}
+.team-flow-node.is-paused{border-color:#FCD34D;background:#FFFBEB}
+.team-flow-node.is-pending,.team-flow-node.is-standby{border-style:dashed;background:rgba(255,255,255,.65);opacity:.82}
+.team-flow-node-top{display:flex;align-items:center;gap:5px;font-size:12px;font-weight:650;color:var(--text-primary,#18181B);white-space:nowrap}
+.team-flow-node-mark{font-size:11px;line-height:1;flex:none}
+.team-flow-node.is-done .team-flow-node-mark{color:#059669}
+.team-flow-node.is-active .team-flow-node-mark{color:#2563EB}
+.team-flow-node.is-paused .team-flow-node-mark{color:#D97706}
+.team-flow-node.is-pending .team-flow-node-mark,.team-flow-node.is-standby .team-flow-node-mark{color:#94A3B8}
+.team-flow-node-name{overflow:hidden;text-overflow:ellipsis}
+.team-flow-node-sub{font-size:11px;color:var(--text-secondary,#52525B);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.team-flow-verdict{font-size:10px;font-weight:700;border-radius:4px;padding:0.5px 4.5px;margin-left:auto}
+.team-flow-verdict.is-pass{background:#DCFCE7;color:#166534}
+.team-flow-verdict.is-revise{background:#FEE2E2;color:#991B1B}
+.team-flow-arrow{flex:none;align-self:center;font-size:12px;font-weight:600;color:var(--text-tertiary,#71717A);white-space:nowrap;padding:0 1px}
+.team-flow-arrow.is-revise{color:#C2410C;font-size:11px;background:#FFF7ED;border-radius:999px;padding:1px 6px;border:1px solid #FED7AA}
+.team-flow-arrow.is-pending{opacity:.5}
+.team-flow-divider{flex:none;align-self:center;font-size:10.5px;color:var(--text-tertiary,#71717A);border-left:1px dashed var(--border-strong,#D4D4D8);padding:4px 0 4px 8px;margin-left:2px;white-space:nowrap}
+@media(max-width:760px){
+  .team-flow-bar{padding:7px 12px}
+  .team-flow-node{min-width:104px;max-width:170px;padding:5px 8px}
+}
