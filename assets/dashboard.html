@@ -1559,10 +1559,11 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 
 /* Composer @Role Mention Menu & Inline `@` Autocomplete Popover */
 #composer-card{position:relative}
-.team-mention-menu{display:flex;flex-wrap:wrap;gap:6px;padding:7px 11px;border-bottom:1px solid var(--border-subtle,#ECEEF2);background:var(--bg-canvas,#F7F8FA);border-radius:11px 11px 0 0;align-items:center}
+.team-mention-menu{display:flex;flex-wrap:nowrap;gap:6px;padding:7px 11px;border-bottom:1px solid var(--border-subtle,#ECEEF2);background:var(--bg-canvas,#F7F8FA);border-radius:11px 11px 0 0;align-items:center;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.team-mention-menu::-webkit-scrollbar{display:none}
 .team-mention-menu[hidden]{display:none}
-.team-mention-hint{font-size:11px;color:var(--text-tertiary,#71717A);margin-right:2px}
-.team-mention-item{border:1px solid var(--border-default,#E4E4E7);background:var(--bg-surface,#FFFFFF);color:var(--text-primary,#18181B);border-radius:999px;padding:2.5px 10px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;transition:border-color .12s ease,background .12s ease,color .12s ease}
+.team-mention-hint{flex:none;white-space:nowrap;font-size:11px;color:var(--text-tertiary,#71717A);margin-right:2px}
+.team-mention-item{flex:none;white-space:nowrap;border:1px solid var(--border-default,#E4E4E7);background:var(--bg-surface,#FFFFFF);color:var(--text-primary,#18181B);border-radius:999px;padding:2.5px 10px;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;transition:border-color .12s ease,background .12s ease,color .12s ease}
 .team-mention-item:hover,.team-mention-item.is-selected{border-color:var(--accent-ink,#18181B);background:var(--accent-ink,#18181B);color:#FFFFFF;font-weight:600}
 
 .team-mention-popover{position:absolute;left:0;right:0;bottom:calc(100% + 6px);z-index:45;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-default,#E4E4E7);border-radius:12px;box-shadow:var(--shadow-float,0 12px 32px rgba(9,9,11,.14));padding:5px;display:flex;flex-direction:column;gap:2px;max-height:240px;overflow-y:auto;animation:tataiPopoverIn .12s cubic-bezier(.16,1,.3,1)}
