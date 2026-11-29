@@ -26,9 +26,28 @@ function matchesSimple(el, part) {
   return true;
 }
 
+function matchesBranch(el, branch) {
+  const parts = branch.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length || !matchesSimple(el, parts[parts.length - 1])) return false;
+  let cur = el.parentNode;
+  for (let i = parts.length - 2; i >= 0; i--) {
+    let matched = false;
+    while (cur) {
+      if (matchesSimple(cur, parts[i])) {
+        matched = true;
+        cur = cur.parentNode;
+        break;
+      }
+      cur = cur.parentNode;
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 function matchesSelector(el, selector) {
   for (const branch of selector.split(',')) {
-    if (matchesSimple(el, branch)) return true;
+    if (matchesBranch(el, branch)) return true;
   }
   return false;
 }
@@ -533,4 +552,174 @@ test('compiled CSS in assets/dashboard.html sets touch-action:none and overflow:
 
   const lbZoomedImg = ruleBody('.lightbox.is-zoomed img');
   assert.ok(hasDecl(lbZoomedImg, 'cursor', 'grab'), '.lightbox.is-zoomed img must set cursor:grab');
+});
+
+test('mobile horizontal swipe switches photos with drag follow, fast flick, boundary clamp, and cancels cleanly', () => {
+  const h = createHarness({viewW: 400, viewH: 800, imgW: 360, imgH: 240});
+  h.scope.openLightbox('/img/1.png', '图片 1', [
+    {src: '/img/1.png', alt: '图片 1'},
+    {src: '/img/2.png', alt: '图片 2'},
+    {src: '/img/3.png', alt: '图片 3'},
+  ], 0, {swipe: true});
+
+  assert.equal(h.image.src, '/img/1.png');
+  assert.equal(h.getEl('lightbox-caption').textContent, '1 / 3 · 图片 1');
+
+  // At first photo, swiping right applies 0.28x edge resistance and snaps back without wrapping to 3/3
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 120, clientY: 400}]});
+  const edgeMove = h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 220, clientY: 402}]});
+  assert.equal(edgeMove.defaultPrevented, true, 'horizontal swipe touchmove must preventDefault');
+  assert.equal(h.box.classList.contains('is-swiping'), true);
+  assert.equal(h.image.style.transform, 'translate3d(28px,0,0)', 'first-photo right drag must use 0.28x rubber-band');
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 220, clientY: 402}]});
+  assert.equal(h.image.src, '/img/1.png', 'swiping right on first photo must stay on first photo');
+  assert.equal(h.image.style.transform, '');
+  assert.equal(h.box.classList.contains('is-swiping'), false);
+
+  // Trailing synthetic click right after edge bounce must not close lightbox
+  h.box.dispatch('click', {target: h.image});
+  assert.equal(h.box.hidden, false);
+
+  // Swipe left (>= 40px) follows finger 1:1 and advances to photo 2/3
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 280, clientY: 400}]});
+  const dragLeft = h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 210, clientY: 404}]});
+  assert.equal(dragLeft.defaultPrevented, true);
+  assert.equal(h.image.style.transform, 'translate3d(-70px,0,0)');
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 210, clientY: 404}]});
+  assert.equal(h.image.src, '/img/2.png');
+  assert.equal(h.getEl('lightbox-caption').textContent, '2 / 3 · 图片 2');
+  assert.equal(h.image.style.transform, '');
+
+  // Fast flick left (28px in 40ms -> velocity 0.7 px/ms) advances to photo 3/3
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 220, clientY: 400}]});
+  h.advanceTime(40);
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 192, clientY: 402}]});
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 192, clientY: 402}]});
+  assert.equal(h.image.src, '/img/3.png');
+  assert.equal(h.getEl('lightbox-caption').textContent, '3 / 3 · 图片 3');
+
+  // At last photo, swiping left rubber-bands and stays on 3/3
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 260, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 160, clientY: 400}]});
+  assert.equal(h.image.style.transform, 'translate3d(-28px,0,0)');
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 160, clientY: 400}]});
+  assert.equal(h.image.src, '/img/3.png');
+
+  // Swipe right returns to photo 2/3
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 140, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 210, clientY: 402}]});
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 210, clientY: 402}]});
+  assert.equal(h.image.src, '/img/2.png');
+
+  // Vertical drag locks to Y axis and does NOT switch photos; touchcancel mid-swipe resets transform cleanly
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 200, clientY: 300}]});
+  const vertMove = h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 206, clientY: 360}]});
+  assert.equal(vertMove.defaultPrevented, false);
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 250, clientY: 360}]});
+  assert.equal(h.image.src, '/img/2.png', 'vertical gesture must not switch photos');
+
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 260, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 190, clientY: 400}]});
+  assert.equal(h.image.style.transform, 'translate3d(-70px,0,0)');
+  h.box.dispatch('touchcancel', {target: h.image, touches: [], changedTouches: [{clientX: 190, clientY: 400}]});
+  assert.equal(h.image.style.transform, '', 'touchcancel must reset drag transform');
+  assert.equal(h.image.src, '/img/2.png');
+});
+
+test('swipe gallery is scoped strictly to same-message photos and composer #pending-photos, not cross-message or swipe:false galleries', () => {
+  const h = createHarness({viewW: 400, viewH: 800, imgW: 360, imgH: 240});
+
+  const makeDomNode = (tag, {id = '', cls = [], src = '', alt = ''} = {}) => {
+    const node = makeEl(tag, {id});
+    for (const c of cls) node.classList.add(c);
+    node.src = src;
+    node.currentSrc = src;
+    node.alt = alt;
+    node.querySelector = sel => node.querySelectorAll(sel)[0] || null;
+    node.querySelectorAll = sel => {
+      const out = [];
+      const walk = cur => {
+        for (const ch of cur.children || []) {
+          if (matchesSelector(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(node);
+      return out;
+    };
+    return node;
+  };
+  const append = (parent, child) => { child.parentNode = parent; parent.children.push(child); return child; };
+
+  // Build #messages with two separate .message blocks
+  const messagesEl = makeDomNode('div', {id: 'messages'});
+  const msg1 = append(messagesEl, makeDomNode('section', {cls: ['message', 'user']}));
+  const msg1Img1 = append(msg1, makeDomNode('img', {src: '/m1/a.jpg', alt: '图A'}));
+  append(msg1, makeDomNode('img', {src: '/m1/b.jpg', alt: '图B'}));
+  const msg2 = append(messagesEl, makeDomNode('section', {cls: ['message', 'user']}));
+  append(msg2, makeDomNode('img', {src: '/m2/c.jpg', alt: '图C'}));
+
+  // Clicking msg1Img1 opens 2-photo gallery strictly for msg1 (excludes msg2's 图C)
+  h.dispatchDoc('click', {target: msg1Img1});
+  assert.equal(h.box.hidden, false);
+  assert.equal(h.getEl('lightbox-caption').textContent, '1 / 2 · 图A');
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 280, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 200, clientY: 400}]});
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 200, clientY: 400}]});
+  assert.equal(h.image.src, '/m1/b.jpg');
+  // Another left swipe clamps at msg1's 2nd photo and never jumps into msg2
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 280, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 200, clientY: 400}]});
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 200, clientY: 400}]});
+  assert.equal(h.image.src, '/m1/b.jpg');
+  h.closeBtn.dispatch('click');
+
+  // Build #pending-photos with 3 staged composer photos
+  const pendingWrap = makeDomNode('div', {id: 'pending-photos'});
+  const tile1 = append(pendingWrap, makeDomNode('div', {cls: ['pending-photo']}));
+  append(tile1, makeDomNode('img', {src: 'blob:draft-1', alt: '草稿图1.png'}));
+  const tile2 = append(pendingWrap, makeDomNode('div', {cls: ['pending-photo']}));
+  const draftImg2 = append(tile2, makeDomNode('img', {src: 'blob:draft-2', alt: '草稿图2.png'}));
+  const tile3 = append(pendingWrap, makeDomNode('div', {cls: ['pending-photo']}));
+  append(tile3, makeDomNode('img', {src: 'blob:draft-3', alt: '草稿图3.png'}));
+
+  // Clicking 2nd composer photo opens 3-photo swipeable gallery starting at 2 / 3
+  h.dispatchDoc('click', {target: draftImg2});
+  assert.equal(h.box.hidden, false);
+  assert.equal(h.image.src, 'blob:draft-2');
+  assert.equal(h.getEl('lightbox-caption').textContent, '2 / 3 · 草稿图2.png');
+
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 280, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 200, clientY: 400}]});
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 200, clientY: 400}]});
+  assert.equal(h.image.src, 'blob:draft-3');
+  assert.equal(h.getEl('lightbox-caption').textContent, '3 / 3 · 草稿图3.png');
+
+  h.advanceTime(400);
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 120, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 210, clientY: 400}]});
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 210, clientY: 400}]});
+  assert.equal(h.image.src, 'blob:draft-2');
+  h.closeBtn.dispatch('click');
+
+  // Non-scoped gallery ({swipe: false}, e.g. file preview directory) disables touch swipe while keeping button nav
+  h.scope.openLightbox('/fp/1.png', '1.png', [
+    {src: '/fp/1.png', alt: '1.png'},
+    {src: '/fp/2.png', alt: '2.png'},
+  ], 0, {swipe: false});
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 280, clientY: 400}]});
+  const noSwipeMove = h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 180, clientY: 400}]});
+  assert.equal(noSwipeMove.defaultPrevented, false);
+  assert.equal(h.image.style.transform, '');
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 180, clientY: 400}]});
+  assert.equal(h.image.src, '/fp/1.png', 'touch swipe must stay disabled when swipe:false');
+  h.nextBtn.dispatch('click');
+  assert.equal(h.image.src, '/fp/2.png', 'explicit button nav still works');
 });

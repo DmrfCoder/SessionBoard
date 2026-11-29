@@ -191,7 +191,7 @@ function renderFilePreview(data,sid){
               if(entry.img===img)clickedIdx=list.length;
               list.push({src:u,alt:entry.item.name||'图片'});
             }
-            openLightbox(shownUrl,item.name,list.length>1?list:null,clickedIdx);
+            openLightbox(shownUrl,item.name,list.length>1?list:null,clickedIdx,{swipe:false});
           };
           const shown=img.currentSrc||img.src;
           if(shown)openWithGallery(shown);

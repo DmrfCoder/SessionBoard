@@ -643,13 +643,18 @@ test('Markdown directory hint + image table renders inline thumbnails, preserves
   assert.equal(h.getEl('lightbox-image').src, expectedD02);
   assert.equal(h.getEl('lightbox-caption').textContent, '2 / 2 · d02-chef-me-scrolled.png');
 
-  // Mobile horizontal swipe left advances (2 -> 1); swipe right goes back (1 -> 2)
-  h.getEl('lightbox').dispatch('touchstart', {touches: [{clientX: 240, clientY: 300}]});
-  h.getEl('lightbox').dispatch('touchend', {changedTouches: [{clientX: 150, clientY: 305}]});
-  assert.equal(h.getEl('lightbox-image').src, expectedD01);
-
+  // Mobile horizontal swipe right goes back (2 -> 1); swipe left advances (1 -> 2); edges clamp without wrapping
   h.getEl('lightbox').dispatch('touchstart', {touches: [{clientX: 120, clientY: 300}]});
   h.getEl('lightbox').dispatch('touchend', {changedTouches: [{clientX: 210, clientY: 304}]});
+  assert.equal(h.getEl('lightbox-image').src, expectedD01);
+
+  h.getEl('lightbox').dispatch('touchstart', {touches: [{clientX: 240, clientY: 300}]});
+  h.getEl('lightbox').dispatch('touchend', {changedTouches: [{clientX: 150, clientY: 305}]});
+  assert.equal(h.getEl('lightbox-image').src, expectedD02);
+
+  // At last photo (2 / 2), swiping left again stays clamped at 2 / 2
+  h.getEl('lightbox').dispatch('touchstart', {touches: [{clientX: 240, clientY: 300}]});
+  h.getEl('lightbox').dispatch('touchend', {changedTouches: [{clientX: 140, clientY: 302}]});
   assert.equal(h.getEl('lightbox-image').src, expectedD02);
 
   // When zoomed (.actual), swipe must NOT step to next image

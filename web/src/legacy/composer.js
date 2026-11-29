@@ -355,6 +355,22 @@ function buildQueuedThumbs(entry){
   if(!count)return null;
   const strip=document.createElement('div');
   strip.className='queued-thumbs';
+  const thumbRefs=[];
+  const openThumbGallery=(clickedIdx,shownUrl,alt)=>{
+    if(typeof openLightbox!=='function')return;
+    const gallery=[];
+    let startIdx=0;
+    for(let j=0;j<count;j++){
+      const ref=thumbRefs[j];
+      const fallbackAlt=serverImages[j]?.alt||localPhotos[j]?.file?.name||('图片 '+(j+1));
+      const u=j===clickedIdx?shownUrl:(localPhotos[j]?.url||ref?.img?.currentSrc||ref?.img?.src||'');
+      if(!u)continue;
+      if(j===clickedIdx)startIdx=gallery.length;
+      gallery.push({src:u,alt:ref?.alt||fallbackAlt});
+    }
+    if(gallery.length>1)openLightbox(shownUrl,alt,gallery,startIdx,{swipe:true});
+    else openLightbox(shownUrl,alt);
+  };
   const visible=Math.min(count,4);
   for(let i=0;i<visible;i++){
     const photo=localPhotos[i];
@@ -368,9 +384,11 @@ function buildQueuedThumbs(entry){
     const img=document.createElement('img');
     img.alt=alt;
     img.decoding='async';
+    const refIdx=thumbRefs.length;
+    thumbRefs.push({img,localUrl:photo?.url||'',alt});
     if(photo?.url){
       img.src=photo.url;
-      thumb.addEventListener('click',()=>{if(typeof openLightbox==='function')openLightbox(photo.url,alt)});
+      thumb.addEventListener('click',()=>openThumbGallery(refIdx,photo.url,alt));
     }else if(meta?.url){
       if(typeof attachManagedImage==='function'){
         attachManagedImage(img,thumb,meta.url,{lazy:false});
@@ -379,8 +397,8 @@ function buildQueuedThumbs(entry){
       }
       thumb.addEventListener('click',()=>{
         const shown=img.currentSrc||img.src||'';
-        if(shown&&typeof openLightbox==='function')openLightbox(shown,alt);
-        else if(typeof Tatai!=='undefined'&&Tatai.net?.image&&typeof openLightbox==='function')Tatai.net.image(meta.url,url=>openLightbox(url,alt));
+        if(shown)openThumbGallery(refIdx,shown,alt);
+        else if(typeof Tatai!=='undefined'&&Tatai.net?.image)Tatai.net.image(meta.url,url=>openThumbGallery(refIdx,url,alt));
       });
     }
     thumb.append(img);

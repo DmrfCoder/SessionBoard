@@ -25,8 +25,13 @@ function toggleDetailMore(){
 }
 
 // Images in the conversation and the pending ones open over the page: tap/click to close, pinch or wheel to zoom and drag to pan.
-let lightboxGallery=[],lightboxIndex=0;
+let lightboxGallery=[],lightboxIndex=0,lightboxSwipeEnabled=false;
 let lightboxScale=1,lightboxTx=0,lightboxTy=0,lightboxSuppressClickUntil=0,lightboxSafariGesture=null;
+
+function clearLightboxSwipeClasses(){
+  const box=$('lightbox');
+  box?.classList?.remove?.('is-swiping','is-snap-back','is-slide-next','is-slide-prev');
+}
 
 function resetLightboxZoom(){
   lightboxScale=1;
@@ -38,6 +43,7 @@ function resetLightboxZoom(){
   box?.classList?.remove?.('actual');
   box?.classList?.remove?.('is-zoomed');
   box?.classList?.remove?.('is-panning');
+  clearLightboxSwipeClasses();
 }
 
 function applyLightboxTransform(activePinch=false){
@@ -94,7 +100,7 @@ function renderLightboxCurrent(){
   }
 }
 
-function openLightbox(src,alt,gallery=null,index=0){
+function openLightbox(src,alt,gallery=null,index=0,opts=null){
   const box=$('lightbox'),wasHidden=box.hidden;
   if(Array.isArray(gallery)&&gallery.length>1){
     lightboxGallery=gallery.map(item=>({src:item.src,alt:item.alt||'图片'}));
@@ -103,6 +109,7 @@ function openLightbox(src,alt,gallery=null,index=0){
     lightboxGallery=[{src,alt:alt||'图片'}];
     lightboxIndex=0;
   }
+  lightboxSwipeEnabled=!!(lightboxGallery.length>1&&opts?.swipe!==false);
   renderLightboxCurrent();
   lightboxSuppressClickUntil=0;
   box.hidden=false;
@@ -110,11 +117,29 @@ function openLightbox(src,alt,gallery=null,index=0){
   $('lightbox-close')?.focus?.()
 }
 
-function stepLightbox(delta){
-  if(lightboxGallery.length<=1)return;
+function stepLightbox(delta,opts=null){
+  if(lightboxGallery.length<=1)return false;
   const len=lightboxGallery.length;
-  lightboxIndex=((lightboxIndex+delta)%len+len)%len;
+  let nextIndex;
+  if(opts?.clamp){
+    nextIndex=lightboxIndex+delta;
+    if(nextIndex<0||nextIndex>=len)return false;
+  }else{
+    nextIndex=((lightboxIndex+delta)%len+len)%len;
+  }
+  lightboxIndex=nextIndex;
   renderLightboxCurrent();
+  if(opts?.fromSwipe){
+    const box=$('lightbox');
+    const cls=delta>0?'is-slide-next':'is-slide-prev';
+    if(box?.classList){
+      box.classList.remove('is-slide-next','is-slide-prev');
+      void box.offsetWidth;
+      box.classList.add(cls);
+      if(typeof setTimeout==='function')setTimeout(()=>box.classList?.remove?.(cls),240);
+    }
+  }
+  return true;
 }
 
 function closeLightbox(fromHistory=false){
@@ -125,6 +150,7 @@ function closeLightbox(fromHistory=false){
   resetLightboxZoom();
   lightboxGallery=[];
   lightboxIndex=0;
+  lightboxSwipeEnabled=false;
   $('lightbox-image')?.removeAttribute?.('src');
   const prev=$('lightbox-prev'),next=$('lightbox-next'),cap=$('lightbox-caption');
   if(prev)prev.hidden=true;
@@ -148,7 +174,17 @@ function handleAttachmentLightboxClick(event){
     if(list.length>1){
       const gallery=list.map(imgEl=>({src:imgEl.currentSrc||imgEl.src,alt:imgEl.alt||'图片'}));
       const idx=list.indexOf(image);
-      openLightbox(src,image.alt,gallery,idx>=0?idx:0);
+      openLightbox(src,image.alt,gallery,idx>=0?idx:0,{swipe:true});
+      return;
+    }
+  }
+  const pendingWrap=image.closest?.('#pending-photos');
+  if(pendingWrap&&typeof pendingWrap.querySelectorAll==='function'){
+    const list=[...pendingWrap.querySelectorAll('img')].filter(imgEl=>imgEl.currentSrc||imgEl.src);
+    if(list.length>1){
+      const gallery=list.map((imgEl,i)=>({src:imgEl.currentSrc||imgEl.src,alt:imgEl.alt||('图片 '+(i+1))}));
+      const idx=list.indexOf(image);
+      openLightbox(src,image.alt,gallery,idx>=0?idx:0,{swipe:true});
       return;
     }
   }
