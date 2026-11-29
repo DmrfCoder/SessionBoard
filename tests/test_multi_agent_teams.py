@@ -607,6 +607,41 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertIn('重启', pub_after['last_error'])
         self.assertEqual(self.board.sessions[sid]['status'], 'completed')
 
+    def test_daily_dev_preset_and_optional_reviewer_toggle(self):
+        cat = teams.load_catalog(self.data)
+        self.assertEqual(cat['presets'][0]['id'], 'daily-dev')
+        self.assertEqual(cat['presets'][0]['name'], '日常开发')
+        daily = cat['presets'][0]
+        by_id = {r['id']: r for r in daily['roles']}
+        self.assertEqual(by_id['lead']['model'], 'gemini-4-neon-xhigh')
+        self.assertEqual(by_id['coder']['model'], 'gemini-4-neon-medium')
+        self.assertEqual(by_id['reviewer']['model'], 'gpt-6.2-sol')
+        self.assertEqual(by_id['reviewer']['effort'], 'xhigh')
+        self.assertTrue(by_id['reviewer']['optional'])
+        self.assertFalse(by_id['reviewer']['enabled'])
+        self.assertEqual(by_id['operator']['model'], 'gpt-6.1-terra')
+        self.assertEqual(by_id['operator']['effort'], 'medium')
+        self.assertEqual(by_id['operator']['harness'], 'app')
+
+        # Disabled `@reviewer` is omitted from active roles and delegation prompt
+        sid = 'cccccccc-1111-4222-8333-444444444444'
+        teams.enable_team_session(sid, daily, data_dir=self.data)
+        self.assertEqual([r['id'] for r in teams.active_roles(daily)], ['lead', 'coder', 'operator'])
+        prompt_off, _ = teams.build_worker_prompt_with_delta(
+            sid, daily, by_id['lead'], '实现新功能', allow_delegation=True, data_dir=self.data
+        )
+        self.assertNotIn('@reviewer', prompt_off.split('委派协议：')[1])
+        self.assertIn('@coder', prompt_off.split('委派协议：')[1])
+        self.assertIn('@operator', prompt_off.split('委派协议：')[1])
+
+        # Enabling `@reviewer` immediately exposes it to `@lead` for delegation
+        daily_on = json.loads(json.dumps(daily))
+        next(r for r in daily_on['roles'] if r['id'] == 'reviewer')['enabled'] = True
+        prompt_on, _ = teams.build_worker_prompt_with_delta(
+            sid, daily_on, by_id['lead'], '实现新功能', allow_delegation=True, data_dir=self.data
+        )
+        self.assertIn('@reviewer', prompt_on.split('委派协议：')[1])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -181,11 +181,116 @@ def default_seed_roles():
     ]
 
 
+def daily_dev_preset():
+    """Built-in '日常开发' multi-model preset with optional toggleable Code Review role."""
+    return {
+        'id': 'daily-dev',
+        'name': '日常开发',
+        'description': (
+            '日常研发主力编队：Neon 超高主控制定方案、审题验收并调度各角色；'
+            'Neon 中负责编码落地；GPT 6.1 Terra 负责浏览器与电脑操作；'
+            '可选开启 GPT 6.2 Sol 超高做独立代码 Review，审查意见由主控客观甄别后决定是否采纳修复。'
+        ),
+        'mode': 'dynamic',
+        'coordinator_role': 'lead',
+        'max_hops': 10,
+        'max_revisions': 2,
+        'roles': [
+            {
+                'id': 'lead',
+                'mention': 'lead',
+                'name': '主控架构师',
+                'color': '#2563eb',
+                'host': 'antigravity',
+                'harness': 'auto',
+                'model': 'gemini-4-neon-xhigh',
+                'effort': 'xhigh',
+                'permission_mode': 'write',
+                'can_delegate': True,
+                'review_gate': False,
+                'pause_after': False,
+                'enabled': True,
+                'optional': False,
+                'prompt': (
+                    '你是本编队的总控与验收负责人：负责整体方案制定、问题分析与复盘、最终结果验收以及按需调度其他角色。\n'
+                    '- 编码与修改代码任务委派给 @coder（编码工程师）；\n'
+                    '- 所有电脑与浏览器实机操作、点击验证、截图采集任务委派给 @operator（电脑操作员）；\n'
+                    '- 若成员名册中包含 @reviewer（代码审查官），在编码完成后委派其做独立代码 Review；'
+                    '收到 @reviewer 的审查意见后，由你客观甄别每一条问题：仅采纳真实有效、值得修复的问题并交由 @coder 定向修复，'
+                    '不盲从误报或过度设计；最终统筹完成结果验收后向用户清晰汇报。'
+                ),
+            },
+            {
+                'id': 'coder',
+                'mention': 'coder',
+                'name': '编码工程师',
+                'color': '#0f766e',
+                'host': 'antigravity',
+                'harness': 'auto',
+                'model': 'gemini-4-neon-medium',
+                'effort': 'medium',
+                'permission_mode': 'write',
+                'can_delegate': False,
+                'review_gate': False,
+                'pause_after': False,
+                'enabled': True,
+                'optional': False,
+                'prompt': (
+                    '你专注高效编码落地：严格按主控 @lead 敲定的技术方案编写或修改源码、补充必要单测，'
+                    '并在本地运行构建与测试完成基础自检；收到主控甄别采纳后的返修清单时，逐项精准修复并反馈变更文件与自检结果。'
+                ),
+            },
+            {
+                'id': 'reviewer',
+                'mention': 'reviewer',
+                'name': '代码审查官',
+                'color': '#7c3aed',
+                'host': 'codex',
+                'harness': 'cli',
+                'model': 'gpt-6.2-sol',
+                'effort': 'xhigh',
+                'permission_mode': 'read_only',
+                'can_delegate': False,
+                'review_gate': False,
+                'pause_after': False,
+                'enabled': False,
+                'optional': True,
+                'prompt': (
+                    '你负责对工作区最新代码改动做独立只读代码 Review（可查阅 git diff 与相关源码、运行只读测试）：'
+                    '重点排查逻辑漏洞、边界条件、并发与状态一致性、安全与回归风险，严禁直接修改业务文件。'
+                    '按严重级别清晰列出具体问题与改进建议，交回主控客观甄别并决定采纳哪些项进行修复。'
+                ),
+            },
+            {
+                'id': 'operator',
+                'mention': 'operator',
+                'name': '电脑操作员',
+                'color': '#059669',
+                'host': 'codex',
+                'harness': 'app',
+                'model': 'gpt-6.1-terra',
+                'effort': 'medium',
+                'permission_mode': 'standard',
+                'can_delegate': False,
+                'review_gate': False,
+                'pause_after': False,
+                'enabled': True,
+                'optional': False,
+                'prompt': (
+                    '你负责所有与电脑操作相关的任务（打开与操作浏览器、点击界面、填写表单、触发桌面应用交互、'
+                    '截取关键状态高清截图并保存到当前工作区目录），客观回报操作步骤、实际现象与截图文件路径，不直接修改业务源码。'
+                ),
+            },
+        ],
+    }
+
+
 def default_seed_presets():
     """Editable starter team presets built from starter roles."""
     by_id = {r['id']: copy.deepcopy(r) for r in default_seed_roles()}
     arch_plan_rev = dict(by_id['plan-reviewer'], pause_after=True)
     return [
+        daily_dev_preset(),
         {
             'id': 'fast-dev',
             'name': '日常快研组 · Carbon 编码 + GPT 审查',
@@ -364,23 +469,37 @@ def ensure_seeded(data_dir=None):
         conn = _open_db(data_dir, write=True)
         try:
             row = conn.execute("SELECT value FROM team_meta WHERE key='seed_v1'").fetchone()
-            if row:
+            daily_row = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v1'").fetchone()
+            if row and daily_row:
                 return
             now = time.time()
             with conn:
-                for idx, role in enumerate(default_seed_roles()):
-                    clean = validate_role_spec(role)
-                    conn.execute(
-                        'INSERT OR REPLACE INTO team_roles(role_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
-                        (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
-                    )
-                for idx, preset in enumerate(default_seed_presets()):
-                    clean = validate_team_config(preset)
-                    conn.execute(
-                        'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
-                        (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
-                    )
-                conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_v1', '1')")
+                if not row:
+                    for idx, role in enumerate(default_seed_roles()):
+                        clean = validate_role_spec(role)
+                        conn.execute(
+                            'INSERT OR REPLACE INTO team_roles(role_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
+                            (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
+                        )
+                    for idx, preset in enumerate(default_seed_presets()):
+                        clean = validate_team_config(preset)
+                        conn.execute(
+                            'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
+                            (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
+                        )
+                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_v1', '1')")
+                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
+                elif not daily_row:
+                    exists = conn.execute(
+                        "SELECT 1 FROM team_presets WHERE preset_id='daily-dev'"
+                    ).fetchone()
+                    if not exists:
+                        clean_daily = validate_team_config(daily_dev_preset())
+                        conn.execute(
+                            'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
+                            (clean_daily['id'], json.dumps(clean_daily, ensure_ascii=False), -1, now),
+                        )
+                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
         finally:
             conn.close()
         _invalidate_cache()
@@ -453,8 +572,17 @@ def validate_role_spec(raw):
         'can_delegate': bool(raw.get('can_delegate', False)),
         'review_gate': bool(raw.get('review_gate', False)),
         'pause_after': bool(raw.get('pause_after', False)),
+        'enabled': bool(raw.get('enabled', True)),
+        'optional': bool(raw.get('optional', False)),
         'prompt': prompt,
     }
+
+
+def active_roles(team_config):
+    """Return roles currently enabled for execution in `team_config` (falling back to all if none enabled)."""
+    roles = (team_config or {}).get('roles') or []
+    enabled = [r for r in roles if r.get('enabled', True)]
+    return enabled or list(roles)
 
 
 def validate_team_config(raw):
@@ -484,16 +612,19 @@ def validate_team_config(raw):
             clean_role['id'] = f"{clean_role['id']}-{index + 1}"
         seen_ids.add(clean_role['id'])
         roles.append(clean_role)
+    if not any(r.get('enabled', True) for r in roles):
+        roles[0]['enabled'] = True
+    enabled_roles = [r for r in roles if r.get('enabled', True)]
     coord = str(raw.get('coordinator_role') or '').strip().lstrip('@')
-    valid_mentions = {r['mention']: r['mention'] for r in roles}
-    valid_ids = {r['id']: r['mention'] for r in roles}
+    valid_mentions = {r['mention']: r['mention'] for r in enabled_roles}
+    valid_ids = {r['id']: r['mention'] for r in enabled_roles}
     if coord in valid_mentions:
         coordinator_role = valid_mentions[coord]
     elif coord in valid_ids:
         coordinator_role = valid_ids[coord]
     else:
-        delegator = next((r['mention'] for r in roles if r.get('can_delegate')), None)
-        coordinator_role = delegator or roles[0]['mention']
+        delegator = next((r['mention'] for r in enabled_roles if r.get('can_delegate')), None)
+        coordinator_role = delegator or enabled_roles[0]['mention']
     try:
         max_hops = max(1, min(16, int(raw.get('max_hops', 6))))
     except (TypeError, ValueError):
@@ -677,7 +808,7 @@ def public_session_info(root_session_id, data_dir=None):
         'hop_count': st.get('hop_count', 0),
         'checkpoint': st.get('checkpoint'),
         'last_error': st.get('last_error'),
-        'hosts': list(dict.fromkeys(r['host'] for r in roles)),
+        'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
         'roles': [
             {
                 'id': r['id'],
@@ -692,6 +823,8 @@ def public_session_info(root_session_id, data_dir=None):
                 'can_delegate': r['can_delegate'],
                 'review_gate': r['review_gate'],
                 'pause_after': r['pause_after'],
+                'enabled': r.get('enabled', True),
+                'optional': r.get('optional', False),
                 'prompt': r.get('prompt', ''),
                 'bound_worker_sid': (info['workers'].get(r['id']) or {}).get('worker_session_id'),
             }
@@ -1250,7 +1383,7 @@ def build_worker_prompt_with_delta(
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
-    roles = team_config.get('roles') or []
+    roles = active_roles(team_config)
     other_roles = [r for r in roles if r['id'] != role_spec['id']]
     roster_lines = [
         f"- @{r['mention']}（{r['name']} · {HOST_HARNESS_HINTS.get(r['host'], {}).get('label', r['host'])}"

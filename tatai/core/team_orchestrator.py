@@ -989,7 +989,7 @@ def _execute_role_step(
     after_files = _snapshot_workspace_files(cwd)
     changed_files = _diff_workspace_snapshots(before_files, after_files)
     verdict, verdict_reason = teams.parse_verdict(raw_reply) if expect_verdict else (None, '')
-    delegations = teams.parse_delegations(raw_reply, team_cfg.get('roles') or []) if allow_delegation else []
+    delegations = teams.parse_delegations(raw_reply, teams.active_roles(team_cfg)) if allow_delegation else []
     step_duration_ms = max(0, int(round((time.time() - step_started_at) * 1000)))
     step_turn_metrics = {'duration_ms': step_duration_ms}
     if worker_sid:
@@ -1171,7 +1171,7 @@ def _run_pipeline_flow(
     stop_event=None,
     worker_executor=None,
 ):
-    roles = team_cfg.get('roles') or []
+    roles = teams.active_roles(team_cfg)
     plan = _resolve_stage_plan(roles, stage_plan)
     if not plan:
         raise RuntimeError('当前协同编队没有可执行阶段')
@@ -1358,7 +1358,7 @@ def _run_dynamic_flow(
     step_harness_override = harness_override
 
     while hops <= max_hops:
-        can_del = bool(current_role.get('can_delegate')) and hops < max_hops and len(team_cfg.get('roles') or []) > 1
+        can_del = bool(current_role.get('can_delegate')) and hops < max_hops and len(teams.active_roles(team_cfg)) > 1
         active_override = step_harness_override
         step_harness_override = None
         try:
@@ -1567,7 +1567,7 @@ def start_team_turn(
         try:
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
-            cur_roles = cfg.get('roles') or roles
+            cur_roles = teams.active_roles(cfg) or roles
             st = fresh_info['state'] or {}
             mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)
 

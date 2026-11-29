@@ -227,16 +227,57 @@ function buildCompactTeamEditor(teamCfg, onUpdate) {
   modeRow.append(modeLabel, modeSelect);
   wrap.append(modeRow);
 
+  // Quick toggle strip for optional roles (e.g., toggleable Code Review role in 日常开发)
+  const optionalRoles = teamCfg.roles.filter((r) => r.optional);
+  if (optionalRoles.length) {
+    const optBar = document.createElement('div');
+    optBar.className = 'draft-team-optional-bar';
+    for (const optRole of optionalRoles) {
+      const lbl = document.createElement('label');
+      lbl.className = 'tm-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = optRole.enabled !== false;
+      cb.addEventListener('change', () => {
+        const enabledCount = teamCfg.roles.filter((x) => x.enabled !== false).length;
+        if (!cb.checked && enabledCount <= 1) {
+          cb.checked = true;
+          return;
+        }
+        optRole.enabled = cb.checked;
+        onUpdate();
+      });
+      const detail = [optRole.model || providerName(optRole.host), optRole.effort === 'xhigh' ? '超高' : optRole.effort === 'high' ? '高' : ''].filter(Boolean).join(' · ');
+      lbl.append(cb, document.createTextNode(`开启「${optRole.name}」(@${optRole.mention}${detail ? ' · ' + detail : ''})`));
+      optBar.append(lbl);
+    }
+    wrap.append(optBar);
+  }
+
   // Compact editable role rows
   const rolesBox = document.createElement('div');
   rolesBox.className = 'draft-team-roles';
   teamCfg.roles.forEach((role, idx) => {
+    const isEnabled = role.enabled !== false;
     const row = document.createElement('div');
-    row.className = 'draft-role-row';
+    row.className = 'draft-role-row' + (isEnabled ? '' : ' is-disabled');
 
-    const step = document.createElement('span');
+    const step = document.createElement('label');
     step.className = 'draft-role-step';
-    step.textContent = teamCfg.mode === 'pipeline' ? `${idx + 1}. @${role.mention}` : `@${role.mention}`;
+    const enableCb = document.createElement('input');
+    enableCb.type = 'checkbox';
+    enableCb.checked = isEnabled;
+    enableCb.title = isEnabled ? '取消勾选可临时关闭此角色' : '勾选启用此角色';
+    enableCb.addEventListener('change', () => {
+      const enabledCount = teamCfg.roles.filter((x) => x.enabled !== false).length;
+      if (!enableCb.checked && enabledCount <= 1) {
+        enableCb.checked = true;
+        return;
+      }
+      role.enabled = enableCb.checked;
+      onUpdate();
+    });
+    step.append(enableCb, document.createTextNode(teamCfg.mode === 'pipeline' ? `${idx + 1}. @${role.mention}` : `@${role.mention}`));
 
     const nameIn = document.createElement('input');
     nameIn.type = 'text';
@@ -792,7 +833,7 @@ let teamMentionPopoverState = {open: false, items: [], selectedIndex: 0, range: 
 function activeTeamRolesForComposer() {
   if (typeof draft !== 'undefined' && draft && (!selected || !tasks?.some?.((x) => x.session_id === selected))) {
     if (draft.host === 'team' && Array.isArray(draft.team?.roles) && draft.team.roles.length) {
-      return draft.team.roles;
+      return draft.team.roles.filter((r) => r.enabled !== false);
     }
     return [];
   }
@@ -800,7 +841,7 @@ function activeTeamRolesForComposer() {
     ? tasks.find((x) => x.session_id === selected)
     : null;
   if (task?.team?.enabled && Array.isArray(task.team.roles) && task.team.roles.length) {
-    return task.team.roles;
+    return task.team.roles.filter((r) => r.enabled !== false);
   }
   return [];
 }
@@ -996,7 +1037,7 @@ function renderTeamMentionBar(task) {
   hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（输入 @ 或点击插入）：' : '协同成员（输入 @ 或点击插入）：';
   bar.replaceChildren(hint);
 
-  for (const r of task.team.roles) {
+  for (const r of task.team.roles.filter((x) => x.enabled !== false)) {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'team-mention-item';

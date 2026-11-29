@@ -259,9 +259,11 @@ export function createTeamsTab({net, doc, onNotify}) {
   }
 
   function renderRoleEditorCard(preset, role, rIdx) {
-    const card = el(doc, 'div', {className: 'tm-role-card', dataset: {tone: role.color || '#2563eb'}});
+    const isEnabled = role.enabled !== false;
+    const card = el(doc, 'div', {className: 'tm-role-card' + (isEnabled ? '' : ' is-disabled'), dataset: {tone: role.color || '#2563eb'}});
     const titleStrong = el(doc, 'strong', {}, role.name || role.mention);
     const mentionChip = el(doc, 'span', {className: 'tm-mention-chip'}, `@${role.mention}`);
+    const disabledBadge = isEnabled ? null : el(doc, 'span', {className: 'tm-disabled-chip'}, '已关闭（可选开启）');
 
     const head = el(
       doc,
@@ -274,6 +276,7 @@ export function createTeamsTab({net, doc, onNotify}) {
         el(doc, 'span', {className: 'tm-step-num'}, preset.mode === 'pipeline' ? `第 ${rIdx + 1} 棒` : `成员 ${rIdx + 1}`),
         titleStrong,
         mentionChip,
+        disabledBadge,
       ),
       el(
         doc,
@@ -532,6 +535,28 @@ export function createTeamsTab({net, doc, onNotify}) {
       doc,
       'div',
       {className: 'tm-switches'},
+      el(
+        doc,
+        'label',
+        {className: 'tm-check'},
+        el(doc, 'input', {
+          type: 'checkbox',
+          checked: role.enabled !== false,
+          on: {
+            change: (e) => {
+              const enabledCount = preset.roles.filter((x) => x.enabled !== false).length;
+              if (!e.target.checked && enabledCount <= 1) {
+                e.target.checked = true;
+                return;
+              }
+              role.enabled = e.target.checked;
+              dirty = true;
+              render();
+            },
+          },
+        }),
+        '启用此角色（关闭时本编队不调度该角色）',
+      ),
       el(
         doc,
         'label',

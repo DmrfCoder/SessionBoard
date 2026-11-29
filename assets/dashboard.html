@@ -1472,6 +1472,8 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 
 .tm-roles-list{display:flex;flex-direction:column;gap:10px;margin-bottom:14px}
 .tm-role-card{border:1px solid var(--border-subtle,#ECEEF2);border-left:3.5px solid #2563EB;border-radius:12px;background:var(--bg-surface,#FFFFFF);padding:13px 15px;display:flex;flex-direction:column;gap:9px;box-shadow:var(--shadow-sm,0 1px 2px rgba(9,9,11,.04))}
+.tm-role-card.is-disabled{opacity:.66;background:var(--bg-canvas,#F7F8FA)}
+.tm-disabled-chip{font-size:11px;font-weight:600;color:var(--text-tertiary,#71717A);background:var(--bg-muted,#F4F4F5);border:1px solid var(--border-default,#E4E4E7);border-radius:5px;padding:1px 6px}
 .tm-role-card[data-tone="#059669"]{border-left-color:#059669}
 .tm-role-card[data-tone="#7c3aed"]{border-left-color:#7C3AED}
 .tm-role-card[data-tone="#d97757"]{border-left-color:#D97757}
@@ -1504,11 +1506,14 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .draft-team-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .draft-team-presets{display:flex;flex-wrap:wrap;gap:6px}
 .draft-team-mode-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:8px;font-size:12px;color:var(--text-tertiary,#71717A)}
+.draft-team-optional-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:7px 10px;margin-bottom:8px;border-radius:9px;background:#F5F3FF;border:1px solid #DDD6FE;color:#5B21B6}
 .draft-team-roles{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
 .draft-role-row{display:grid;grid-template-columns:auto minmax(86px,1.05fr) minmax(90px,.95fr) minmax(90px,.95fr) minmax(105px,1.15fr) auto;align-items:center;gap:6px;background:var(--bg-canvas,#F7F8FA);border:1px solid var(--border-subtle,#ECEEF2);border-radius:9px;padding:6px 8px;font-size:12px}
 .draft-role-row.has-effort{grid-template-columns:auto minmax(80px,.95fr) minmax(88px,.9fr) minmax(88px,.9fr) minmax(96px,1.05fr) minmax(74px,.75fr) auto}
+.draft-role-row.is-disabled{opacity:.55}
 @media(max-width:680px){.draft-role-row,.draft-role-row.has-effort{grid-template-columns:1fr 1fr;gap:5px}}
-.draft-role-step{font-size:11px;font-weight:700;color:var(--text-primary,#18181B);white-space:nowrap}
+.draft-role-step{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;color:var(--text-primary,#18181B);white-space:nowrap;cursor:pointer}
+.draft-role-step input{accent-color:var(--accent-ink,#18181B)}
 .draft-role-input,.draft-role-select{width:100%;min-width:0;border:1px solid var(--border-default,#E4E4E7);border-radius:7px;padding:4.5px 7px;font-size:12px;background:var(--bg-surface,#FFFFFF);color:var(--text-primary,#18181B)}
 .draft-role-input:focus,.draft-role-select:focus{outline:none;border-color:var(--accent-ink,#18181B)}
 .draft-role-del{border:none;background:transparent;color:var(--text-tertiary,#71717A);cursor:pointer;padding:2px 5px;font-size:14px;line-height:1;border-radius:5px}
@@ -12605,9 +12610,11 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       );
     }
     function renderRoleEditorCard(preset, role, rIdx) {
-      const card = el(doc2, "div", { className: "tm-role-card", dataset: { tone: role.color || "#2563eb" } });
+      const isEnabled = role.enabled !== false;
+      const card = el(doc2, "div", { className: "tm-role-card" + (isEnabled ? "" : " is-disabled"), dataset: { tone: role.color || "#2563eb" } });
       const titleStrong = el(doc2, "strong", {}, role.name || role.mention);
       const mentionChip = el(doc2, "span", { className: "tm-mention-chip" }, `@${role.mention}`);
+      const disabledBadge = isEnabled ? null : el(doc2, "span", { className: "tm-disabled-chip" }, "已关闭（可选开启）");
       const head = el(
         doc2,
         "div",
@@ -12618,7 +12625,8 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
           { className: "tm-role-card-title" },
           el(doc2, "span", { className: "tm-step-num" }, preset.mode === "pipeline" ? `第 ${rIdx + 1} 棒` : `成员 ${rIdx + 1}`),
           titleStrong,
-          mentionChip
+          mentionChip,
+          disabledBadge
         ),
         el(
           doc2,
@@ -12859,6 +12867,28 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         doc2,
         "div",
         { className: "tm-switches" },
+        el(
+          doc2,
+          "label",
+          { className: "tm-check" },
+          el(doc2, "input", {
+            type: "checkbox",
+            checked: role.enabled !== false,
+            on: {
+              change: (e) => {
+                const enabledCount = preset.roles.filter((x) => x.enabled !== false).length;
+                if (!e.target.checked && enabledCount <= 1) {
+                  e.target.checked = true;
+                  return;
+                }
+                role.enabled = e.target.checked;
+                dirty = true;
+                render();
+              }
+            }
+          }),
+          "启用此角色（关闭时本编队不调度该角色）"
+        ),
         el(
           doc2,
           "label",
@@ -15655,16 +15685,57 @@ function buildCompactTeamEditor(teamCfg, onUpdate) {
   modeRow.append(modeLabel, modeSelect);
   wrap.append(modeRow);
 
+  // Quick toggle strip for optional roles (e.g., toggleable Code Review role in 日常开发)
+  const optionalRoles = teamCfg.roles.filter((r) => r.optional);
+  if (optionalRoles.length) {
+    const optBar = document.createElement('div');
+    optBar.className = 'draft-team-optional-bar';
+    for (const optRole of optionalRoles) {
+      const lbl = document.createElement('label');
+      lbl.className = 'tm-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = optRole.enabled !== false;
+      cb.addEventListener('change', () => {
+        const enabledCount = teamCfg.roles.filter((x) => x.enabled !== false).length;
+        if (!cb.checked && enabledCount <= 1) {
+          cb.checked = true;
+          return;
+        }
+        optRole.enabled = cb.checked;
+        onUpdate();
+      });
+      const detail = [optRole.model || providerName(optRole.host), optRole.effort === 'xhigh' ? '超高' : optRole.effort === 'high' ? '高' : ''].filter(Boolean).join(' · ');
+      lbl.append(cb, document.createTextNode(`开启「${optRole.name}」(@${optRole.mention}${detail ? ' · ' + detail : ''})`));
+      optBar.append(lbl);
+    }
+    wrap.append(optBar);
+  }
+
   // Compact editable role rows
   const rolesBox = document.createElement('div');
   rolesBox.className = 'draft-team-roles';
   teamCfg.roles.forEach((role, idx) => {
+    const isEnabled = role.enabled !== false;
     const row = document.createElement('div');
-    row.className = 'draft-role-row';
+    row.className = 'draft-role-row' + (isEnabled ? '' : ' is-disabled');
 
-    const step = document.createElement('span');
+    const step = document.createElement('label');
     step.className = 'draft-role-step';
-    step.textContent = teamCfg.mode === 'pipeline' ? `${idx + 1}. @${role.mention}` : `@${role.mention}`;
+    const enableCb = document.createElement('input');
+    enableCb.type = 'checkbox';
+    enableCb.checked = isEnabled;
+    enableCb.title = isEnabled ? '取消勾选可临时关闭此角色' : '勾选启用此角色';
+    enableCb.addEventListener('change', () => {
+      const enabledCount = teamCfg.roles.filter((x) => x.enabled !== false).length;
+      if (!enableCb.checked && enabledCount <= 1) {
+        enableCb.checked = true;
+        return;
+      }
+      role.enabled = enableCb.checked;
+      onUpdate();
+    });
+    step.append(enableCb, document.createTextNode(teamCfg.mode === 'pipeline' ? `${idx + 1}. @${role.mention}` : `@${role.mention}`));
 
     const nameIn = document.createElement('input');
     nameIn.type = 'text';
@@ -16220,7 +16291,7 @@ let teamMentionPopoverState = {open: false, items: [], selectedIndex: 0, range: 
 function activeTeamRolesForComposer() {
   if (typeof draft !== 'undefined' && draft && (!selected || !tasks?.some?.((x) => x.session_id === selected))) {
     if (draft.host === 'team' && Array.isArray(draft.team?.roles) && draft.team.roles.length) {
-      return draft.team.roles;
+      return draft.team.roles.filter((r) => r.enabled !== false);
     }
     return [];
   }
@@ -16228,7 +16299,7 @@ function activeTeamRolesForComposer() {
     ? tasks.find((x) => x.session_id === selected)
     : null;
   if (task?.team?.enabled && Array.isArray(task.team.roles) && task.team.roles.length) {
-    return task.team.roles;
+    return task.team.roles.filter((r) => r.enabled !== false);
   }
   return [];
 }
@@ -16424,7 +16495,7 @@ function renderTeamMentionBar(task) {
   hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（输入 @ 或点击插入）：' : '协同成员（输入 @ 或点击插入）：';
   bar.replaceChildren(hint);
 
-  for (const r of task.team.roles) {
+  for (const r of task.team.roles.filter((x) => x.enabled !== false)) {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'team-mention-item';
