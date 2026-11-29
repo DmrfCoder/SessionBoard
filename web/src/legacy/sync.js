@@ -50,6 +50,28 @@ function pruneOptimisticForSelected(id){
 async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
+  const isRelayMode=typeof Tatai!=='undefined'&&!!Tatai.net?.isRelay;
+  if(isRelayMode&&!fullReload&&serverMessages.length===0&&typeof pendingCacheLoad!=='undefined'&&pendingCacheLoad&&pendingCacheLoad.id===id&&pendingCacheLoad.generation===generation){
+    try{
+      await Promise.race([
+        pendingCacheLoad.promise,
+        new Promise(resolve=>setTimeout(resolve,500)),
+      ])
+    }catch(e){}
+    if(selected!==id||generation!==selectionGeneration)return;
+  }
+  if(!fullReload&&shownRevision>=0&&serverMessages.length>0&&!syncFailed){
+    const curTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+    const hasPendingLocal=(typeof optimisticItems==='function'&&optimisticItems(id).length>0)||(Array.isArray(curTask?.pending_outbox)&&curTask.pending_outbox.length>0)||(typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)&&queuedMessages.length>0);
+    if(curTask&&curTask.status!=='running'&&curTask.status!=='launching'&&!hasPendingLocal&&curTask.content_stamp&&curTask.content_stamp===shownStamp){
+      if(typeof messagesLoading!=='undefined')messagesLoading=false;
+      if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
+      lastMessagesAt=Date.now();
+      showSync();
+      maybeMarkSelectedRead(true);
+      return
+    }
+  }
   const have=fullReload?0:serverMessages.length;
   fullReload=false;
   const controller=new AbortController();
@@ -57,7 +79,13 @@ async function loadMessages(){
   if(typeof messagesLoading!=='undefined')messagesLoading=true;
   showSync();
   try{
-    const data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(have?'?since='+have:''),{signal:controller.signal});
+    let msgUrl='/api/sessions/'+id+'/messages';
+    if(have){
+      msgUrl+='?since='+have;
+      if(shownRevision>=0)msgUrl+='&rev='+encodeURIComponent(String(shownRevision));
+      if(shownStamp)msgUrl+='&stamp='+encodeURIComponent(String(shownStamp));
+    }
+    const data=await fetchBoardJson(msgUrl,{signal:controller.signal});
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
@@ -165,7 +193,13 @@ async function prefetchConversations(){
       if(staleComputer())break;
       if(cached?.stamp===task.content_stamp)continue;
       const old=cached?.messages||[];
-      let data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(old.length?'?since='+old.length:'')),merged=mergeMessages(old,data);
+      let pUrl='/api/sessions/'+id+'/messages';
+      if(old.length){
+        pUrl+='?since='+old.length;
+        if(Number.isFinite(cached?.revision)&&cached.revision>=0)pUrl+='&rev='+encodeURIComponent(String(cached.revision));
+        if(cached?.stamp)pUrl+='&stamp='+encodeURIComponent(String(cached.stamp));
+      }
+      let data=await fetchBoardJson(pUrl),merged=mergeMessages(old,data);
       if(staleComputer())break;
       if(merged===null&&old.length){
         data=await fetchBoardJson('/api/sessions/'+id+'/messages');

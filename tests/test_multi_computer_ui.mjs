@@ -1059,6 +1059,94 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
   scope.stopAllBackgroundSync();
 });
 
+test('cold boot cache scope & computer epoch: slugMap resolves cacheScopeId synchronously and boot epoch survives pool.init', async () => {
+  const { rememberSlugMap, lookupRememberedAgentId } = await import('../web/src/remote/records.js');
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  rememberSlugMap([
+    { agentId: 'agent-work-1', slug: 'WorkMac' },
+    { agentId: 'agent-mini-2', slug: 'MiniBox' },
+  ], storage);
+  assert.equal(lookupRememberedAgentId('workmac', storage), 'agent-work-1');
+  assert.equal(lookupRememberedAgentId('MINIBOX', storage), 'agent-mini-2');
+  assert.equal(lookupRememberedAgentId('unknown', storage), null);
+
+  // Pool created with initialScopeId exposes cacheScopeId synchronously before init(), and resolves whenReady on init().
+  const fakeConn = {
+    status: { state: 'connected', reason: null, agentName: 'WorkMac' },
+    start() {},
+    stop() {},
+    nudge() {},
+    subscribe() { return () => {}; },
+  };
+  const fakeWin = {
+    localStorage: storage,
+    location: { pathname: '/tower/workmac/' },
+    history: { state: null, replaceState() {} },
+  };
+  const pool = createComputerPool({
+    endpoint: 'wss://relay.example/ws',
+    keys: { delete: async () => {} },
+    doc: { querySelector: () => null },
+    win: fakeWin,
+    relayBase: '/tower',
+    initialScopeId: 'agent-work-1',
+    primaryConnection: fakeConn,
+    primaryTransport: { dispose() {} },
+    net: { use() {} },
+  });
+  assert.equal(pool.activeId(), null);
+  assert.equal(pool.cacheScopeId(), 'agent-work-1', 'cacheScopeId must return initialScopeId synchronously before init()');
+  let readyId = null;
+  const readyP = pool.whenReady().then((id) => { readyId = id; });
+  const kp = await globalThis.crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const pub65 = new Uint8Array(65);
+  pub65[0] = 4;
+  const rec = { agentId: 'agent-work-1', agentName: 'WorkMac', slug: 'workmac', devicePrivateKey: kp.privateKey, devicePublic: pub65, agentPublic: pub65 };
+  pool.init(rec, [rec]);
+  await readyP;
+  assert.equal(readyId, 'agent-work-1');
+  assert.equal(pool.cacheScopeId(), 'agent-work-1');
+  pool.dispose();
+
+  // Cold-boot epoch ("0:") remains valid once pool.init() sets activeId (gen still 0),
+  // but becomes stale immediately after switching to another computer (gen 1).
+  const switchSrc = fs.readFileSync(new URL('../web/src/legacy/computer-switch.js', import.meta.url), 'utf8');
+  let activeIdNow = '';
+  let scopeHint = 'agent-work-1';
+  const scope = {
+    Map, Set, Array, Object, Number, String, Boolean, JSON, Date, Promise,
+    setTimeout, clearTimeout,
+    Tatai: {
+      net: { isRelay: true },
+      computers: {
+        activeId: () => activeIdNow,
+        cacheScopeId: () => activeIdNow || scopeHint,
+        list: () => [],
+      },
+    },
+    $: () => null,
+    list: null,
+    messages: { replaceChildren() {} },
+  };
+  vm.createContext(scope);
+  vm.runInContext(switchSrc, scope);
+
+  assert.equal(scope.activeComputerScope(), 'pc:agent-work-1:', 'cold-open cache scope uses cacheScopeId before activeId is ready');
+  const bootEpoch = scope.currentComputerEpoch();
+  assert.equal(bootEpoch, '0:');
+  activeIdNow = 'agent-work-1';
+  assert.equal(scope.isCurrentComputerEpoch(bootEpoch), true, 'pool.init() setting initial activeId must NOT invalidate in-flight boot requests');
+  vm.runInContext('computerSwitchGen = 1', scope);
+  activeIdNow = 'agent-mini-2';
+  assert.equal(scope.isCurrentComputerEpoch(bootEpoch), false, 'switching computers must immediately invalidate boot requests');
+  assert.equal(scope.activeComputerScope(), 'pc:agent-mini-2:');
+});
+
 test('mountStatusBar respects showBanner=false so offline page never stacks duplicate banners', async () => {
   const { mountStatusBar } = await import('../web/src/remote/status-bar.js');
   const { doc } = makeMiniDom();

@@ -8,7 +8,7 @@ import {RelayConnection} from './connection.js';
 import {findBoardBaseMeta, openLink} from './link.js';
 import {defaultDeviceName} from './pairing.js';
 import {pinErrorMessage, unlockDeviceWithPin} from './pin-unlock.js';
-import {forgetActive, listRecords, recordProblem, rememberActive} from './records.js';
+import {forgetActive, listRecords, recordProblem, rememberActive, rememberSlugMap} from './records.js';
 
 const ALIAS_STORAGE_KEY = 'tatai.computer.aliases';
 const MAX_WARM_CONNECTIONS = 4;
@@ -54,6 +54,7 @@ export function createComputerPool({
   doc = globalThis.document,
   win = globalThis,
   relayBase = '',
+  initialScopeId = '',
   primaryConnection,
   primaryTransport,
   net,
@@ -70,9 +71,19 @@ export function createComputerPool({
   const switchListeners = new Set();
 
   let activeId = null;
+  let scopeHint = typeof initialScopeId === 'string' ? initialScopeId : '';
   let primaryUsed = false;
   let probeTimer = 0;
   let switchSeq = 0;
+  let resolveReady = null;
+  const readyPromise = new Promise((resolve) => { resolveReady = resolve; });
+  function markReady(id = '') {
+    if (resolveReady) {
+      const fn = resolveReady;
+      resolveReady = null;
+      fn(id);
+    }
+  }
 
   function displayNameOf(entry) {
     const custom = (aliases[entry.id] || entry.record?.alias || '').trim();
@@ -223,8 +234,11 @@ export function createComputerPool({
       if (rec.agentId !== activeRecord.agentId) ensureEntry(rec);
     }
     activeId = activeEntry.id;
+    scopeHint = activeId;
     activeEntry.lastUsedAt = Date.now();
-    rememberActive(activeId);
+    rememberActive(activeId, storage);
+    rememberSlugMap([...entries.values()].map((e) => e.record), storage);
+    markReady(activeId);
     onActiveConnectionChange?.(activeEntry.connection, activeEntry.record);
     startWarmConnections();
     if (!probeTimer && typeof win.setInterval === 'function') {
@@ -319,6 +333,7 @@ export function createComputerPool({
       entries.delete(record.agentId);
     }
     const entry = ensureEntry(record);
+    rememberSlugMap([...entries.values()].map((e) => e.record), storage);
     await switchTo(entry.id);
     return toPublicItem(entry);
   }
@@ -344,6 +359,7 @@ export function createComputerPool({
     if (idx >= 0) order.splice(idx, 1);
     delete aliases[id];
     writeAliases(storage, aliases);
+    rememberSlugMap([...entries.values()].map((e) => e.record), storage);
     await keys.delete(id).catch(() => {});
 
     if (activeId === id) {
@@ -424,6 +440,9 @@ export function createComputerPool({
       return e ? toPublicItem(e) : null;
     },
     activeId: () => activeId,
+    cacheScopeId: () => activeId || scopeHint || '',
+    whenReady: () => readyPromise,
+    markReady,
     activeConnection: () => entries.get(activeId)?.connection || primaryConnection,
     isActiveRemote: () => true,
     switchTo,

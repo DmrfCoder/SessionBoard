@@ -34,6 +34,9 @@ function fixture(responses){
     assert.deepEqual(scope.mergeMessages([1,2,3],{messages:[9]}),[9],'a full reply replaces');
     assert.deepEqual(scope.mergeMessages([1,2,3],{start:1,messages:[7,8]}),[1,7,8],'a partial reply splices from its start');
     assert.equal(scope.mergeMessages([1],{start:4,messages:[]}),null,'a reply starting past what we hold is not usable');
+    const cached=[{role:'user',text:'hi'},{role:'assistant',text:'ok',phase:'final_answer'}];
+    assert.equal(scope.mergeMessages(cached,{unchanged:true,start:2,total:2,messages:[]}),cached,'unchanged reply keeps cached messages intact');
+    assert.equal(scope.mergeMessages(cached,{unchanged:true,start:3,total:3,messages:[]}),null,'unchanged reply with mismatched length falls back to full reload');
   }
   {
     // A cached copy claiming a higher revision than the board must not block the board's real content.
@@ -52,7 +55,7 @@ function fixture(responses){
     const first=scope.refreshMessages();scope.refreshMessages();scope.refreshMessages();
     await tick();assert.equal(calls.length,1,'only one request at a time');
     await first;
-    assert.deepEqual(calls,['/api/sessions/s1/messages','/api/sessions/s1/messages?since=1']);
+    assert.deepEqual(calls,['/api/sessions/s1/messages','/api/sessions/s1/messages?since=1&rev=3&stamp=1%3Arunning']);
     assert.equal(scope.serverMessages.length,2);
     assert.equal(vm.runInContext('shownStamp',scope),'2:completed');
   }
@@ -151,6 +154,39 @@ function fixture(responses){
     docListeners.visibilitychange();listeners.focus();listeners.pageshow();await new Promise(r=>setTimeout(r,200));
     assert.equal(scope.refreshCalls,3,'returning to the page refreshes once');
     vm.runInContext('clearTimeout(pollTimer)',scope);
+  }
+  {
+    // Cold open in relay mode: awaits async IndexedDB hydration (pendingCacheLoad) before sending /messages,
+    // so the very first network call asks only for incremental delta (?since=&rev=&stamp=), and skips network
+    // completely when the task is completed with an unchanged content_stamp.
+    const {scope,calls}=fixture([{unchanged:true,start:2,total:2,messages:[],revision:7,stamp:'99:running'}]);
+    scope.Tatai={net:{isRelay:true}};
+    scope.tasks=[{session_id:'s1',status:'running',content_stamp:'100:running'}];
+    let resolveCache;
+    vm.runInContext('var pendingCacheLoad=null;',scope);
+    scope.pendingCacheLoad={
+      id:'s1',
+      generation:1,
+      promise:new Promise(r=>{resolveCache=r}).then(()=>{
+        scope.serverMessages=[{role:'user',text:'old-1'},{role:'assistant',text:'old-2',phase:'final_answer'}];
+        scope.shownRevision=7;
+        vm.runInContext('shownStamp="99:running"',scope);
+      }),
+    };
+    const p=scope.refreshMessages();
+    await tick();
+    assert.equal(calls.length,0,'relay cold open must wait briefly for pendingCacheLoad before issuing full reload');
+    resolveCache();
+    await p;
+    assert.deepEqual(calls,['/api/sessions/s1/messages?since=2&rev=7&stamp=99%3Arunning'],'first network call after IDB hydrate must request incremental delta with rev & stamp');
+    assert.equal(scope.serverMessages.length,2,'unchanged reply keeps cached messages intact');
+
+    // Completed task with matching stamp & no local pending items skips network fetch entirely.
+    calls.length=0;
+    scope.tasks=[{session_id:'s1',status:'completed',content_stamp:'99:completed'}];
+    vm.runInContext('shownStamp="99:completed"',scope);
+    await scope.refreshMessages();
+    assert.equal(calls.length,0,'completed conversation with matching cached stamp must skip redundant /messages fetch');
   }
   console.log('conversation sync ok');
 })().catch(e=>{console.error(e);process.exit(1)});

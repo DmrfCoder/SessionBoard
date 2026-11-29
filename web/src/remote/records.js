@@ -2,6 +2,7 @@
 // and which computer the board shows. The choice is remembered in localStorage; it is not a secret.
 
 const ACTIVE_KEY = 'tatai.relay.activeAgent';
+const SLUG_MAP_KEY = 'tatai.relay.slugMap';
 
 // Why a stored record cannot be used: null when it is fine, 'unpaired' when there is none, 'keyLost' when
 // the private key handle did not survive (cleared or corrupted storage, the WebKit IndexedDB problems noted
@@ -28,6 +29,39 @@ export function rememberActive(agentId, storage = globalThis.localStorage) {
 
 export function forgetActive(storage = globalThis.localStorage) {
   try { storage?.removeItem(ACTIVE_KEY); } catch { /* private mode */ }
+}
+
+export function rememberSlugMap(records, storage = globalThis.localStorage) {
+  if (!storage || !Array.isArray(records)) return;
+  try {
+    const map = {};
+    for (const r of records) {
+      if (r && typeof r.slug === 'string' && r.slug && typeof r.agentId === 'string' && r.agentId) {
+        map[r.slug.toLowerCase()] = r.agentId;
+      }
+    }
+    storage.setItem(SLUG_MAP_KEY, JSON.stringify(map));
+  } catch { /* private mode */ }
+}
+
+export function lookupRememberedAgentId(slug = '', storage = globalThis.localStorage) {
+  if (!storage) return null;
+  try {
+    const cleanSlug = String(slug || '').trim().toLowerCase();
+    if (cleanSlug) {
+      const raw = storage.getItem(SLUG_MAP_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && typeof parsed[cleanSlug] === 'string' && parsed[cleanSlug]) {
+          return parsed[cleanSlug];
+        }
+      }
+      return null;
+    }
+    return storage.getItem(ACTIVE_KEY) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // The computer to show: the remembered one if it is still paired, else the most recently paired.

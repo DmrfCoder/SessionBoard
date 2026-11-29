@@ -397,7 +397,8 @@ test('mergeMessages verifies prefix_sig (including emojis) and triggers full rel
   assert.equal(f.scope.serverMessages[2].text, 'CLI 续写');
   assert.equal(f.scope.savedCache.at(-1)[1].length, 6, 'messageCache updates with healed full transcript');
 
-  // Verify IndexedDB cache version bumped to 5 and .dismiss-button styled
-  assert.match(html, /indexedDB\.open\('session-board-conversations',5\)/);
+  // Verify IndexedDB cache version bumped to 6 (with lightweight meta store) and .dismiss-button styled
+  assert.match(html, /indexedDB\.open\('session-board-conversations',6\)/);
+  assert.match(html, /objectStoreNames\.contains\('meta'\)/);
   assert.match(html, /\.dismiss-button\{/);
 });

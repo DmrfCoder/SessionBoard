@@ -1,5 +1,7 @@
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
+let pendingCacheLoad=null;
+
 function applyCachedConversation(id,entry){
   if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
   serverMessages=entry.messages;
@@ -9,16 +11,39 @@ function applyCachedConversation(id,entry){
   return true
 }
 
-async function showCachedConversation(id,generation=selectionGeneration){
+function showCachedConversation(id,generation=selectionGeneration){
   const peeked=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
-  if(applyCachedConversation(id,peeked))return;
+  if(applyCachedConversation(id,peeked)){
+    pendingCacheLoad=null;
+    return Promise.resolve(true)
+  }
   if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
   else messages.replaceChildren(empty('正在读取对话…'));
-  const entry=await Promise.race([
-    typeof messageCache!=='undefined'&&typeof messageCache?.load==='function'?messageCache.load(id):Promise.resolve(null),
-    new Promise(resolve=>setTimeout(()=>resolve(null),400)),
-  ]);
-  if(generation===selectionGeneration&&serverMessages.length===0&&shownRevision<0)applyCachedConversation(id,entry)
+  const loader=(async()=>{
+    try{
+      if(typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&typeof activeComputerScope==='function'&&!activeComputerScope()&&typeof Tatai.computers?.whenReady==='function'){
+        await Promise.race([
+          Tatai.computers.whenReady(),
+          new Promise(resolve=>setTimeout(resolve,600)),
+        ]);
+        if(generation!==selectionGeneration||selected!==id)return false;
+        const postReadyPeek=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
+        if(applyCachedConversation(id,postReadyPeek))return true;
+      }
+      const entry=await Promise.race([
+        typeof messageCache!=='undefined'&&typeof messageCache?.load==='function'?messageCache.load(id):Promise.resolve(null),
+        new Promise(resolve=>setTimeout(()=>resolve(null),1200)),
+      ]);
+      if(generation===selectionGeneration&&serverMessages.length===0&&shownRevision<0){
+        return applyCachedConversation(id,entry)
+      }
+      return false
+    }finally{
+      if(pendingCacheLoad&&pendingCacheLoad.promise===loader)pendingCacheLoad=null
+    }
+  })();
+  pendingCacheLoad={id,generation,promise:loader};
+  return loader
 }
 
 function renderConversation(){

@@ -23,6 +23,7 @@ function select(id,markAsRead=false,opts=null){
   staleSince=0;
   shownStamp=null;
   fullReload=false;
+  if(typeof pendingCacheLoad!=='undefined')pendingCacheLoad=null;
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   conversationScroller.reset();

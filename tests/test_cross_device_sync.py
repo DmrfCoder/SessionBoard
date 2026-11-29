@@ -1141,6 +1141,59 @@ class CrossDeviceSyncTests(unittest.TestCase):
             '磁盘空间不足或读写异常（database or disk is full），请清理本机磁盘空间后重试',
         )
 
+    def test_messages_incremental_unchanged_fast_path(self):
+        from urllib.parse import quote
+        sid, _, path = self._seed_agy_session('a1b2c3d4-0000-4000-8000-000000000077')
+        st0, full = self.harness.request('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual(st0, 200)
+        count = len(full['messages'])
+        self.assertGreaterEqual(count, 2)
+        rev = full['revision']
+        stamp = full['stamp']
+        self.assertTrue(stamp)
+
+        # Matching since + rev + stamp returns 0-message unchanged payload while keeping metadata
+        st1, unchanged = self.harness.request(
+            'GET',
+            f'/api/sessions/{sid}/messages?since={count}&rev={rev}&stamp={quote(str(stamp))}',
+        )
+        self.assertEqual(st1, 200)
+        self.assertTrue(unchanged.get('unchanged'))
+        self.assertEqual(unchanged['messages'], [])
+        self.assertEqual(unchanged['start'], count)
+        self.assertEqual(unchanged['total'], count)
+        self.assertEqual(unchanged['revision'], rev)
+        self.assertEqual(unchanged['stamp'], stamp)
+        self.assertIn('outbox', unchanged)
+
+        # Missing stamp must NOT claim unchanged (safety against in-place text edits)
+        st_no_stamp, no_stamp = self.harness.request(
+            'GET',
+            f'/api/sessions/{sid}/messages?since={count}&rev={rev}',
+        )
+        self.assertEqual(st_no_stamp, 200)
+        self.assertFalse(no_stamp.get('unchanged'))
+        self.assertGreater(len(no_stamp['messages']), 0)
+
+        # Appending a new turn returns ONLY the incremental delta, not the full history
+        with path.open('a', encoding='utf-8') as out:
+            out.write(json.dumps({
+                'step_index': 2, 'status': 'DONE', 'created_at': '2026-11-26T00:01:00Z',
+                'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '第二轮追问',
+            }, ensure_ascii=False) + '\n')
+            out.write(json.dumps({
+                'step_index': 3, 'status': 'DONE', 'created_at': '2026-11-26T00:01:05Z',
+                'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'content': '第二轮回复',
+            }, ensure_ascii=False) + '\n')
+        st2, delta = self.harness.request(
+            'GET',
+            f'/api/sessions/{sid}/messages?since={count}&rev={rev}&stamp={quote(str(stamp))}',
+        )
+        self.assertEqual(st2, 200)
+        self.assertFalse(delta.get('unchanged'))
+        self.assertEqual(delta['total'], count + 2)
+        self.assertIn('第二轮回复', [m.get('text') for m in delta['messages']])
+
 
 if __name__ == '__main__':
     unittest.main()

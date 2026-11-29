@@ -22,7 +22,10 @@ function currentComputerEpoch(){
 }
 
 function isCurrentComputerEpoch(epoch){
-  return epoch===currentComputerEpoch();
+  const cur=currentComputerEpoch();
+  if(epoch===cur)return true;
+  if(epoch==='0:'&&computerSwitchGen===0)return true;
+  return false;
 }
 
 function markTasksOwnedByActiveComputer(){
@@ -30,7 +33,10 @@ function markTasksOwnedByActiveComputer(){
 }
 
 function activeComputerScope(){
-  const id=currentActiveComputerId();
+  const id=(typeof Tatai!=='undefined'&&Tatai.computers&&(
+    (typeof Tatai.computers.cacheScopeId==='function'?Tatai.computers.cacheScopeId():'')
+    ||(typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'')
+  ))||'';
   if(!id||id==='local')return '';
   return 'pc:'+id+':';
 }
@@ -157,11 +163,20 @@ async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
   for(const task of wanted){
     if(typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.()===compId)break;
     const sid=task.session_id;
-    const cached=typeof messageCache.peekFor==='function'?messageCache.peekFor(compId,sid):null;
+    let cached=typeof messageCache.peekFor==='function'?messageCache.peekFor(compId,sid):null;
+    if(!cached&&typeof messageCache.loadFor==='function'){
+      try{cached=await messageCache.loadFor(compId,sid)}catch(e){cached=null}
+    }
+    if(typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.()===compId)break;
     if(cached&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
     const old=Array.isArray(cached?.messages)?cached.messages:[];
     try{
-      const url='/api/sessions/'+sid+'/messages'+(old.length?'?since='+old.length:'');
+      let url='/api/sessions/'+sid+'/messages';
+      if(old.length){
+        url+='?since='+old.length;
+        if(cached?.revision>=0)url+='&rev='+encodeURIComponent(String(cached.revision));
+        if(cached?.stamp)url+='&stamp='+encodeURIComponent(String(cached.stamp));
+      }
       const res=await transport.request(url,{method:'GET',cache:'no-store'});
       if(!res?.ok)continue;
       let data=await res.json();

@@ -28,7 +28,7 @@ import { extractUrlSlug, findBoardBaseMeta, openLink, readShellBase, relayBasePa
 import { messagePage, pairingPage, pinUnlockPage, sharePasscodePage } from './remote/pages.js';
 import { PairingFlow, defaultDeviceName, parsePairingFragment } from './remote/pairing.js';
 import { pinErrorMessage, unlockDeviceWithPin } from './remote/pin-unlock.js';
-import { chooseActive, forgetActive, listRecords, recordProblem, rememberActive } from './remote/records.js';
+import { chooseActive, forgetActive, listRecords, lookupRememberedAgentId, recordProblem, rememberActive } from './remote/records.js';
 import { ShareRelayConnection } from './remote/share-connection.js';
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
@@ -100,12 +100,14 @@ let switcherMount = null;
 let pool = null;
 
 if (!isShareRoute) {
+  const initialScopeId = lookupRememberedAgentId(urlSlug, win.localStorage) || '';
   pool = createComputerPool({
     endpoint,
     keys,
     doc,
     win,
     relayBase,
+    initialScopeId,
     primaryConnection,
     primaryTransport,
     net,
@@ -270,6 +272,7 @@ function showPinUnlock(layer, records, {initialSlug = '', lead = null} = {}) {
 
 // Explain a terminal state of the connection over the board.
 function explain(reason, records, fallbackSlug = '') {
+  pool?.markReady?.('');
   const layer = overlay(doc);
   if (reason === 'revoked' || reason === 'keyLost') {
     showPinUnlock(layer, records, {initialSlug: urlSlug || fallbackSlug, lead: COPY.pin.reauthLead});

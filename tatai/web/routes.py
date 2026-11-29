@@ -522,9 +522,27 @@ def get_messages(self, path, match):
         # Taken before reading: if the transcript grows meanwhile, the list's newer stamp asks again.
         stamp = content_stamp(self.server, dict(self.server.sessions[session_id]))
     raw = read_transcript(self.server, session_id)
-    data = transcript_since(raw, parse_qs(urlsplit(self.path).query).get('since', [''])[0])
+    query = parse_qs(urlsplit(self.path).query)
+    since_param = query.get('since', [''])[0]
+    rev_param = query.get('rev', [''])[0]
+    stamp_param = query.get('stamp', [''])[0]
+    raw_messages = raw.get('messages') or []
+    unchanged = False
+    if since_param and rev_param and stamp_param:
+        try:
+            since_int = int(since_param)
+        except (TypeError, ValueError):
+            since_int = -1
+        if (since_int == len(raw_messages)
+                and rev_param == str(raw.get('revision', ''))
+                and stamp_param == str(stamp)):
+            unchanged = True
+    if unchanged:
+        data = dict(raw, messages=[], start=len(raw_messages), total=len(raw_messages), unchanged=True)
+    else:
+        data = transcript_since(raw, since_param)
     public_followup, outbox_items, _ = self._session_followup_payload(
-        session_id, messages=raw.get('messages') or []
+        session_id, messages=raw_messages
     )
     self.send_json(200, dict(data, stamp=stamp, followup=public_followup, queued_messages=self._public_queued_messages(session_id), outbox=outbox_items))
 
