@@ -69,11 +69,12 @@ def transcript_since(data, since):
     )
 
 
-def read_transcript(board, session_id):
-    from tatai.core import teams
-    if teams.is_team_session(session_id):
-        from tatai.core import team_orchestrator
-        return team_orchestrator.read_team_transcript(board, session_id)
+def read_raw_host_transcript(board, session_id):
+    """Read the underlying host transcript directly, bypassing multi-agent team ledger wrapping.
+
+    Essential when an existing single-agent session is upgraded in-place into a team session
+    and bound as a worker (`worker_session_id == root_session_id`).
+    """
     provider = session_hosts.owner(session_id)['provider']
     if provider == 'trae':
         from tatai.core.turn_metrics import attach_turn_metrics
@@ -100,6 +101,14 @@ def read_transcript(board, session_id):
     if followup_outbox.has_unlanded(session_id):
         followup_outbox.reconcile(session_id, result.get('messages') or [])
     return result
+
+
+def read_transcript(board, session_id):
+    from tatai.core import teams
+    if teams.is_team_session(session_id):
+        from tatai.core import team_orchestrator
+        return team_orchestrator.read_team_transcript(board, session_id)
+    return read_raw_host_transcript(board, session_id)
 
 
 def read_transcript_image(board, session_id, message_index, image_index):

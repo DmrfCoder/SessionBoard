@@ -257,20 +257,28 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 changed = True
             elif (current.get('status') == 'running' and item.get('idle') and not active_hook
                   and not active_bridge and now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)):
-                started = current.pop('turn_started_at', None)
-                if isinstance(item.get('last_turn_duration_ms'), int):
-                    current['last_turn_duration_ms'] = item['last_turn_duration_ms']
-                elif isinstance(started, (int, float)):
-                    current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
-                current.pop('current_turn_tokens', None)
-                current.pop('current_turn_usage', None)
-                current.update(status='completed', status_pending=False, app_unread=True)
-                antigravity_stops(board).pop(sid, None)
-                changed = True
-                if sidecar_running:
-                    sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
-                if sid in pending_cli_followups(board):
-                    dispatch_queued.append(sid)
+                from tatai.core import team_orchestrator
+                if team_orchestrator.is_team_run_active(sid):
+                    current.update(worker_status='completed', updated_at=now, last_activity_at=now)
+                    antigravity_stops(board).pop(sid, None)
+                    changed = True
+                    if sidecar_running:
+                        sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
+                else:
+                    started = current.pop('turn_started_at', None)
+                    if isinstance(item.get('last_turn_duration_ms'), int):
+                        current['last_turn_duration_ms'] = item['last_turn_duration_ms']
+                    elif isinstance(started, (int, float)):
+                        current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                    current.pop('current_turn_tokens', None)
+                    current.pop('current_turn_usage', None)
+                    current.update(status='completed', status_pending=False, app_unread=True)
+                    antigravity_stops(board).pop(sid, None)
+                    changed = True
+                    if sidecar_running:
+                        sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
+                    if sid in pending_cli_followups(board):
+                        dispatch_queued.append(sid)
             if current.get('status') == 'running':
                 if isinstance(item.get('turn_started_at'), (int, float)) and (
                     not current.get('turn_started_at') or item['turn_started_at'] > current['turn_started_at']

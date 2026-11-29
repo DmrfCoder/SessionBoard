@@ -453,19 +453,38 @@ async function openSessionTeamModal(sessionId) {
   document.body.append(backdrop);
 }
 
-async function continueTeamCheckpoint(sessionId, note = '') {
+async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = '') {
   if (!sessionId) return;
   try {
+    const body = {action: 'continue_checkpoint', note};
+    if (harnessOverride) body.harness_override = harnessOverride;
     const res = await fetch('/api/sessions/' + sessionId + '/team', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action: 'continue_checkpoint', note}),
+      body: JSON.stringify(body),
     });
     const data = await readJson(res);
     if (!res.ok) throw Error(data.error || '继续执行失败');
     if (typeof refresh === 'function') await refresh();
   } catch (err) {
     followup = {...(followup || {}), notice: '继续下一阶段失败：' + err.message};
+    if (typeof showTask === 'function') showTask();
+  }
+}
+
+async function retryTeamSession(sessionId) {
+  if (!sessionId) return;
+  try {
+    const res = await fetch('/api/sessions/' + sessionId + '/team', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action: 'retry'}),
+    });
+    const data = await readJson(res);
+    if (!res.ok) throw Error(data.error || '重试多模型协同失败');
+    if (typeof refresh === 'function') await refresh();
+  } catch (err) {
+    followup = {...(followup || {}), notice: '重试多模型协同失败：' + err.message};
     if (typeof showTask === 'function') showTask();
   }
 }
@@ -496,21 +515,99 @@ function renderChangedFilesBar(files, sessionId) {
 
 function renderTeamEventCard(item, sessionId) {
   const tm = item.team_meta || {};
-  if (tm.kind === 'checkpoint') {
+  if (tm.kind === 'plan') {
     const card = document.createElement('section');
-    card.className = 'team-checkpoint-card';
+    card.className = 'team-plan-card';
+    const head = document.createElement('div');
+    head.className = 'team-plan-head';
+    head.textContent = '本轮多模型协同分工计划';
+    card.append(head);
+    const stages = Array.isArray(tm.stages) ? tm.stages : [];
+    if (stages.length) {
+      const list = document.createElement('div');
+      list.className = 'team-plan-stages';
+      stages.forEach((st, i) => {
+        const row = document.createElement('div');
+        row.className = 'team-plan-stage';
+        const badge = document.createElement('span');
+        badge.className = 'tm-step-num';
+        badge.textContent = `第 ${i + 1} 棒`;
+        row.append(badge);
+        if (st.host) row.append(hostIcon(st.host));
+        const title = document.createElement('strong');
+        title.textContent = `${st.role_name || st.mention || '成员'} (@${st.mention || st.role_id || ''})`;
+        row.append(title);
+        if (st.phase_label) {
+          const ph = document.createElement('span');
+          ph.className = 'msg-team-model-tag';
+          ph.textContent = st.phase_label;
+          row.append(ph);
+        }
+        if (st.mandate) {
+          const m = document.createElement('div');
+          m.className = 'team-plan-mandate';
+          m.textContent = st.mandate;
+          row.append(m);
+        }
+        list.append(row);
+      });
+      card.append(list);
+    } else if (item.text) {
+      const desc = document.createElement('div');
+      desc.className = 'team-handoff-desc';
+      desc.textContent = item.text;
+      card.append(desc);
+    }
+    return card;
+  }
+
+  if (tm.kind === 'checkpoint') {
+    const cpKind = tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
+    const isHarnessPause = cpKind === 'harness_unavailable';
+    const card = document.createElement('section');
+    card.className = 'team-checkpoint-card' + (isHarnessPause ? ' is-warning' : '');
     const textWrap = document.createElement('div');
-    textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
+    textWrap.className = 'team-checkpoint-body';
+    if (isHarnessPause) {
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = `桌面原生通道未连接 · @${tm.blocked_role_mention || '成员'}`;
+      const detail = document.createElement('div');
+      detail.textContent = item.text || tm.reason || '当前角色要求的桌面原生通道暂不可用，请连接桌面端后重试。';
+      textWrap.append(title, detail);
+    } else {
+      textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
+    }
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
     const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-    if (task?.team?.status === 'paused_checkpoint') {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'send';
-      btn.textContent = `确认并交由 @${tm.next_role_mention || '下一角色'} 继续`;
-      btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
-      act.append(btn);
+    const activeCp = task?.team?.checkpoint;
+    const isCurrentPause = task?.team?.status === 'paused_checkpoint'
+      && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
+    if (isCurrentPause) {
+      if (isHarnessPause) {
+        const retryAppBtn = document.createElement('button');
+        retryAppBtn.type = 'button';
+        retryAppBtn.className = 'send';
+        retryAppBtn.textContent = '已打开桌面端，重试继续';
+        retryAppBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', ''));
+        act.append(retryAppBtn);
+        if (tm.can_fallback_cli) {
+          const cliBtn = document.createElement('button');
+          cliBtn.type = 'button';
+          cliBtn.className = 'subtle-button';
+          cliBtn.textContent = '本轮改用命令行通道继续';
+          cliBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', 'cli'));
+          act.append(cliBtn);
+        }
+      } else {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = `确认并交由 @${tm.next_role_mention || '下一角色'} 继续`;
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        act.append(btn);
+      }
     }
     card.append(textWrap, act);
     return card;
@@ -560,9 +657,11 @@ function decorateTeamAssistantHead(head, label, item, process) {
   );
   label.replaceChildren(pill);
 
+  const effHarness = tm.actual_harness || tm.harness;
   const hostModelText = [
     providerName(tm.host || 'codex'),
-    tm.harness === 'app' ? '桌面原生' : tm.harness === 'cli' ? 'CLI' : '',
+    effHarness === 'app' ? '桌面原生' : effHarness === 'cli' ? 'CLI' : '',
+    tm.phase_label || '',
     tm.model || '',
   ].filter(Boolean).join(' · ');
   if (hostModelText) {
@@ -627,14 +726,37 @@ function teamStateSummaryText(task) {
   const tm = task?.team;
   if (!tm?.enabled) return '';
   if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
-    return `阶段「${tm.checkpoint.completed_role_name}」已完成，可点击上方「确认并继续」交由 @${tm.checkpoint.next_role_mention}，或在下方补充说明。`;
+    if (tm.checkpoint.kind === 'harness_unavailable' || tm.checkpoint.blocked_role_mention) {
+      const who = tm.checkpoint.blocked_role_name || tm.checkpoint.blocked_role_mention || '当前角色';
+      return `协同已暂停：「${who}」所需的桌面原生通道未连接，请在上方选择重试桌面原生或本轮改用命令行通道继续。`;
+    }
+    return `阶段「${tm.checkpoint.completed_role_name || ''}」已完成，可点击上方「确认并继续」交由 @${tm.checkpoint.next_role_mention || '下一角色'}，或在下方补充说明。`;
   }
-  if (task.status === 'running' || tm.status === 'running') {
+  if (tm.status === 'failed') {
+    const errText = tm.last_error || '协同编排发生异常';
+    const tail = task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
+    return `多模型协同异常：${errText}${tail}`;
+  }
+  if (tm.status === 'stopped') {
+    return '已停止本轮多模型协同，可点击「重试」或直接输入新指令继续。';
+  }
+  if (tm.status === 'running') {
     const stepPart = tm.stage_index && tm.total_stages ? `（第 ${tm.stage_index}/${tm.total_stages} 步）` : '';
-    return `正在执行协同任务${stepPart}：当前由「${tm.active_role_name || '成员'}」（${providerName(tm.active_role_host || 'codex')}）处理中…`;
+    const revPart = tm.revision_count > 0 ? ` · 第 ${tm.revision_count} 次返修` : '';
+    const matchedRole = (Array.isArray(tm.roles) ? tm.roles : []).find((r) => r.id === tm.active_role_id);
+    const roleName = tm.active_role_name || matchedRole?.name || '';
+    const hostKey = tm.active_role_host || matchedRole?.host || '';
+    const chan = tm.active_harness === 'app' ? ' · 桌面原生' : tm.active_harness === 'cli' ? ' · CLI' : '';
+    if (roleName && hostKey) {
+      return `正在执行协同任务${stepPart}${revPart}：当前由「${roleName}」（${providerName(hostKey)}${chan}）处理中…`;
+    }
+    return `正在协调多模型任务${stepPart}${revPart}…`;
+  }
+  if (task.status === 'running') {
+    return '底层会话正在收尾中，完成后可继续发起多模型协同。';
   }
   if (tm.last_error) {
     return `上次协同执行异常：${tm.last_error}`;
   }
-  return `多 Agent 协同已开启（${tm.name} · ${tm.mode === 'pipeline' ? '顺序流水线' : '智能主控'}）：直接发送走编队流程，或点击角色胶囊单独 @点名。`;
+  return `多 Agent 协同已开启（${tm.name} · ${tm.mode === 'pipeline' ? '顺序流水线' : '智能主控'}）：直接发送走编队流程，可在提示词中自由指定分工顺序，或点击角色胶囊单独 @点名。`;
 }

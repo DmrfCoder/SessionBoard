@@ -86,7 +86,7 @@ function renderConversation(){
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,item] of serverMessages.entries()){
-    const tmKind=item.team_meta?.kind,isTeamCard=tmKind==='handoff'||tmKind==='checkpoint';
+    const tmKind=item.team_meta?.kind,isTeamCard=tmKind==='handoff'||tmKind==='checkpoint'||tmKind==='plan';
     const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
     if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey)last.items.push(item);
     else groups.push({key:'server-'+index,start:index,process,replySource,teamRoleKey,items:[item]});

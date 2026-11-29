@@ -52,10 +52,20 @@ def resolve_codex_cli():
         Path("/Applications/Codex.app/Contents/Resources"),
     ]
     for root in roots:
-        candidate = root / "codex-cli/bin/codex"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        for rel in ("codex-cli/bin/codex", "codex"):
+            candidate = root / rel
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     codex = shutil.which("codex")
+    if not codex:
+        for fallback in (
+            Path("/opt/homebrew/bin/codex"),
+            Path("/usr/local/bin/codex"),
+            Path.home() / ".local/bin/codex",
+        ):
+            if fallback.is_file() and os.access(fallback, os.X_OK):
+                codex = str(fallback)
+                break
     if not codex:
         raise BridgeError("找不到 Codex CLI；请确认 Codex App 或 CLI 已安装")
     return codex

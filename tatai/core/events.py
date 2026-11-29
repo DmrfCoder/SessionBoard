@@ -21,21 +21,8 @@ from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits
 from tatai.hosts.claude.state import claude_waits
 
 
-def content_stamp(board, task):
-    """Cheap marker of a session's conversation, including any bound CLI continuation files."""
+def _raw_host_stamp(board, task):
     session_id = task.get('session_id')
-    from tatai.core import teams
-    if session_id and teams.is_team_session(session_id):
-        tstamp = teams.ledger_stamp(session_id)
-        tinfo = teams.get_team_session(session_id)
-        wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
-        wpart = ''
-        if wsid and wsid != session_id:
-            wtask = getattr(board, 'sessions', {}).get(wsid)
-            if isinstance(wtask, dict) and not teams.is_team_session(wsid):
-                wpart = ':' + content_stamp(board, wtask)
-        outbox_part = followup_outbox.session_stamp(session_id)
-        return f"{tstamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     provider = task.get('provider', 'codex')
     paths = []
     if provider == 'claude':
@@ -76,7 +63,25 @@ def content_stamp(board, task):
             sizes.append(str(Path(path).stat().st_size))
         except OSError:
             continue
-    marker = '+'.join(sizes) if sizes else 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
+    return '+'.join(sizes) if sizes else 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
+
+
+def content_stamp(board, task):
+    """Cheap marker of a session's conversation, including any bound CLI continuation files."""
+    session_id = task.get('session_id')
+    from tatai.core import teams
+    if session_id and teams.is_team_session(session_id):
+        tstamp = teams.ledger_stamp(session_id)
+        tinfo = teams.get_team_session(session_id)
+        wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
+        wpart = ''
+        if wsid:
+            wtask = task if wsid == session_id else getattr(board, 'sessions', {}).get(wsid)
+            if isinstance(wtask, dict):
+                wpart = ':' + _raw_host_stamp(board, wtask)
+        outbox_part = followup_outbox.session_stamp(session_id)
+        return f"{tstamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
+    marker = _raw_host_stamp(board, task)
     base = '%s:%s' % (marker, task.get('status', ''))
     outbox_part = followup_outbox.session_stamp(session_id) if session_id else ''
     return f'{base}:o{outbox_part}' if outbox_part else base

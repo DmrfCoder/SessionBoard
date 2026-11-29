@@ -601,6 +601,12 @@ def all_hidden_worker_session_ids(data_dir=None):
         return set(_runtime_cache['hidden_workers'].keys())
 
 
+def list_team_session_ids(data_dir=None):
+    _refresh_cache(data_dir)
+    with _lock:
+        return list(_runtime_cache['team_ids'])
+
+
 def root_for_worker_session(worker_sid, data_dir=None):
     if not isinstance(worker_sid, str) or not worker_sid:
         return None
@@ -663,9 +669,11 @@ def public_session_info(root_session_id, data_dir=None):
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else None,
         'active_role_host': active_role['host'] if active_role else None,
+        'active_harness': st.get('active_harness'),
         'active_worker_sid': st.get('active_worker_sid'),
         'stage_index': st.get('stage_index'),
         'total_stages': st.get('total_stages'),
+        'revision_count': st.get('revision_count', 0),
         'hop_count': st.get('hop_count', 0),
         'checkpoint': st.get('checkpoint'),
         'last_error': st.get('last_error'),
@@ -970,16 +978,201 @@ def parse_delegations(text, roles):
 
 
 def parse_verdict(text):
-    """Return `('PASS' | 'REVISE', reason_str)` from `<tower-verdict>` or explicit verdict line."""
+    """Return `('PASS' | 'REVISE', reason_str)` from `<tower-verdict>` or explicit verdict wording."""
     if not isinstance(text, str) or not text.strip():
         return ('PASS', '')
-    match = VERDICT_TAG_RE.search(text)
-    if match:
-        return (match.group(1).upper(), match.group(2).strip())
-    tail = text[-600:]
-    if re.search(r'(?:评审结论|验收结论|结论|Verdict)\s*[：:]\s*REVISE\b', tail, re.IGNORECASE):
-        return ('REVISE', text.strip()[-1200:])
+    matches = list(VERDICT_TAG_RE.finditer(text))
+    if matches:
+        last = matches[-1]
+        return (last.group(1).upper(), last.group(2).strip())
+    tail = text[-1000:]
+    explicit = re.search(
+        r'(?:评审结论|验收结论|审查结论|最终结论|结论|Verdict)\s*[：:]\s*\*?\*?\s*(PASS|REVISE|FAIL|REJECT|通过|不通过|未通过|打回|需返修)\b',
+        tail,
+        re.IGNORECASE,
+    )
+    if explicit:
+        tok = explicit.group(1).upper()
+        if tok in {'REVISE', 'FAIL', 'REJECT', '不通过', '未通过', '打回', '需返修'}:
+            return ('REVISE', text.strip()[-1500:])
+        return ('PASS', '')
+    has_fail_cue = bool(re.search(
+        r'(?:验收不通过|评审不通过|未通过验收|打回返修|需要返修|需打回|存在(?:严重|阻塞|P0)[^。\n]{0,16}(?:问题|缺陷)|暂不通过|未能通过)',
+        tail,
+        re.IGNORECASE,
+    ))
+    has_pass_cue = bool(re.search(
+        r'(?:验收通过|评审通过|审查通过|全部通过|已通过验收|\bPASS\b)',
+        tail,
+        re.IGNORECASE,
+    ))
+    if has_fail_cue and not has_pass_cue:
+        return ('REVISE', text.strip()[-1500:])
     return ('PASS', '')
+
+
+_HOST_ALIASES = {
+    'codex': ('gpt', 'chatgpt', 'codex', 'openai'),
+    'antigravity': ('gemini', 'antigravity', 'agy', 'carbon', 'neon'),
+    'claude': ('claude', 'opus', 'sonnet', 'haiku', 'fable'),
+}
+_ORDERED_ITEM_RE = re.compile(r'^\s*(?:(\d+)\s*[\.、\)）]|[\(（](\d+)[\)）]|([①②③④⑤⑥⑦⑧⑨])|[-*•]\s+)(.*)$')
+_NEGATED_INTRO_RE = re.compile(r'^\s*(?:我不希望|不要让|别让|不要只|不是让).*[:：]\s*$')
+
+
+def _role_match_patterns(roles):
+    """Build unambiguous regex patterns mapping natural-language tokens (e.g. gpt/gemini/claude/@mention) to roles."""
+    host_counts = {}
+    for r in roles or []:
+        h = r.get('host') or ''
+        host_counts[h] = host_counts.get(h, 0) + 1
+    patterns = []
+    for r in roles or []:
+        tokens = set()
+        for field in (r.get('mention'), r.get('id'), r.get('name')):
+            tok = str(field or '').strip().lstrip('@')
+            if tok:
+                tokens.add(tok)
+        host = r.get('host') or ''
+        if host_counts.get(host, 0) == 1:
+            for alias in _HOST_ALIASES.get(host, ()):
+                tokens.add(alias)
+        model_low = str(r.get('model') or '').lower()
+        for alias in _HOST_ALIASES.get(host, ()):
+            if alias in model_low and sum(1 for other in roles if alias in str(other.get('model') or '').lower()) == 1:
+                tokens.add(alias)
+        regexes = []
+        for tok in sorted(tokens, key=len, reverse=True):
+            if re.fullmatch(r'[A-Za-z0-9_-]+', tok):
+                regexes.append(re.compile(r'(?<![A-Za-z0-9_])@?' + re.escape(tok) + r'(?![A-Za-z0-9_])', re.IGNORECASE))
+            else:
+                regexes.append(re.compile(r'@?' + re.escape(tok), re.IGNORECASE))
+        patterns.append((r, regexes))
+    return patterns
+
+
+def _match_roles_in_text(text, role_patterns):
+    """Return list of matched roles sorted by their earliest appearance position in `text`."""
+    hits = []
+    for role, regexes in role_patterns:
+        earliest = None
+        for rx in regexes:
+            m = rx.search(text)
+            if m and (earliest is None or m.start() < earliest):
+                earliest = m.start()
+        if earliest is not None:
+            hits.append((earliest, role))
+    hits.sort(key=lambda pair: pair[0])
+    return [role for _, role in hits]
+
+
+def parse_prompt_role_assignments(prompt, roles):
+    """Parse user-specified multi-model division of labor & natural execution order from a prompt.
+
+    Returns a dict:
+      - `user_goal`: cleaned original prompt text
+      - `role_mandates`: `{role_id: combined_mandate_text}`
+      - `stage_plan`: list of dicts `{'role_id': ..., 'review_gate': bool, 'phase_label': str}` (or empty if default)
+      - `custom_plan`: True when the prompt specifies explicit multi-role division/ordering
+    """
+    clean = (prompt or '').strip()
+    if not clean or not roles or len(roles) < 2:
+        return {'user_goal': clean, 'role_mandates': {}, 'stage_plan': [], 'custom_plan': False}
+
+    role_patterns = _role_match_patterns(roles)
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    role_mandates_lists = {}
+    ordered_steps = []
+    saw_numbered_or_list = False
+    after_colon_intro = False
+
+    for ln in lines:
+        if _NEGATED_INTRO_RE.match(ln):
+            after_colon_intro = True
+            continue
+        if ln.endswith(('：', ':')) and len(ln) <= 80:
+            after_colon_intro = True
+            continue
+        m_item = _ORDERED_ITEM_RE.match(ln)
+        is_list_item = bool(m_item)
+        body = (m_item.group(4) if m_item else ln).strip()
+        if is_list_item:
+            saw_numbered_or_list = True
+        matched = _match_roles_in_text(body, role_patterns)
+        if not matched:
+            continue
+        # Only treat single-role directives (or explicit list items) as role mandates;
+        # skip closing meta sentences like "你们两个互相配合完成优化和验收" (no specific role alias).
+        if len(matched) == 1:
+            target = matched[0]
+            role_mandates_lists.setdefault(target['id'], []).append(body)
+            if is_list_item or after_colon_intro:
+                if not ordered_steps or ordered_steps[-1] != target['id']:
+                    ordered_steps.append(target['id'])
+        elif is_list_item and len(matched) >= 2:
+            # Explicit list item mentioning primary role first (e.g. "1. 让gpt审查gemini写的代码")
+            target = matched[0]
+            role_mandates_lists.setdefault(target['id'], []).append(body)
+            if not ordered_steps or ordered_steps[-1] != target['id']:
+                ordered_steps.append(target['id'])
+
+    # Also handle single-line sequential phrasing like "先让GPT实机审查，再让Gemini制定通用方案优化"
+    if not ordered_steps and len(lines) == 1:
+        seq_parts = re.split(r'[，,；;。]+(?=\s*(?:然后|再|接着|随后|最后|并让|再由|由))', clean)
+        if len(seq_parts) >= 2:
+            for part in seq_parts:
+                matched = _match_roles_in_text(part, role_patterns)
+                if len(matched) == 1:
+                    rid = matched[0]['id']
+                    role_mandates_lists.setdefault(rid, []).append(part.strip())
+                    if not ordered_steps or ordered_steps[-1] != rid:
+                        ordered_steps.append(rid)
+
+    role_mandates = {rid: '\n'.join(items) for rid, items in role_mandates_lists.items() if items}
+    if not role_mandates:
+        return {'user_goal': clean, 'role_mandates': {}, 'stage_plan': [], 'custom_plan': False}
+
+    role_by_id = {r['id']: r for r in roles}
+    default_ids = [r['id'] for r in roles]
+    stage_plan = []
+    unique_ordered = list(dict.fromkeys(ordered_steps))
+    has_custom_order = len(unique_ordered) >= 2 and unique_ordered != default_ids[:len(unique_ordered)]
+
+    if len(unique_ordered) >= 2:
+        for idx, rid in enumerate(ordered_steps):
+            r = role_by_id[rid]
+            is_gate = bool(r.get('review_gate')) and idx > 0
+            label = '实机审查 / 问题发现' if (idx == 0 and r.get('review_gate')) else ('验收门禁' if is_gate else '方案与实现')
+            stage_plan.append({'role_id': rid, 'review_gate': is_gate, 'phase_label': label})
+        # If the user placed a review/verifier role FIRST (discovery) and an implementer role LAST
+        # (optimization/fix), close the collaboration loop by appending a final verification gate stage!
+        last_role = role_by_id[stage_plan[-1]['role_id']]
+        if not last_role.get('review_gate'):
+            lead_verifier = next(
+                (role_by_id[rid] for rid in unique_ordered if role_by_id[rid].get('review_gate')),
+                None,
+            )
+            if lead_verifier is not None:
+                stage_plan.append({
+                    'role_id': lead_verifier['id'],
+                    'review_gate': True,
+                    'phase_label': '复验闭环门禁',
+                })
+    else:
+        for idx, r in enumerate(roles):
+            is_gate = bool(r.get('review_gate')) and idx > 0
+            stage_plan.append({
+                'role_id': r['id'],
+                'review_gate': is_gate,
+                'phase_label': '验收门禁' if is_gate else '',
+            })
+
+    return {
+        'user_goal': clean,
+        'role_mandates': role_mandates,
+        'stage_plan': stage_plan,
+        'custom_plan': bool(role_mandates) and (has_custom_order or saw_numbered_or_list or len(role_mandates) >= 2),
+    }
 
 
 def parse_user_mention(prompt, roles):
@@ -997,17 +1190,20 @@ def parse_user_mention(prompt, roles):
     return (None, prompt.strip())
 
 
-def _summarize_delta_entries(entries, exclude_role_id=None):
-    lines = []
+MAX_DELTA_CHARS = 14000
+
+
+def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_CHARS):
+    formatted = []
     for e in entries:
         kind = e['entry_kind']
-        if kind == 'handoff':
+        if kind in {'handoff', 'plan'}:
             continue
         if kind == 'user':
             snippet = e['text'].strip()
             if len(snippet) > 1800:
                 snippet = snippet[:1800] + '…'
-            lines.append(f"[#{e['seq']} 用户]：{snippet}")
+            formatted.append(f"[#{e['seq']} 用户]：{snippet}")
         elif kind == 'role_reply':
             if exclude_role_id and e['role_id'] == exclude_role_id:
                 continue
@@ -1019,8 +1215,24 @@ def _summarize_delta_entries(entries, exclude_role_id=None):
                 snippet = snippet[:2400] + '…（完整产物请直接在本地工作区目录查看）'
             files = meta.get('changed_files') or []
             file_note = f"\n  变更/产出文件：{', '.join(files[:20])}" if files else ''
-            lines.append(f"[#{e['seq']} @{meta.get('mention') or e['role_id']} {rname} ({rmodel})]：\n{snippet}{file_note}")
-    return '\n\n'.join(lines)
+            formatted.append(f"[#{e['seq']} @{meta.get('mention') or e['role_id']} {rname} ({rmodel})]：\n{snippet}{file_note}")
+    if not formatted:
+        return ''
+    if not max_chars or max_chars <= 0:
+        return '\n\n'.join(formatted)
+    kept = []
+    total = 0
+    for block in reversed(formatted):
+        block_len = len(block) + 2
+        if kept and len(kept) >= 2 and (total + block_len) > max_chars:
+            break
+        kept.append(block)
+        total += block_len
+    kept.reverse()
+    omitted = len(formatted) - len(kept)
+    if omitted > 0:
+        kept.insert(0, f"（已省略更早的 {omitted} 条历史对话以控制上下文预算；完整细节请直接查阅工作区文件）")
+    return '\n\n'.join(kept)
 
 
 def build_worker_prompt_with_delta(
@@ -1032,6 +1244,9 @@ def build_worker_prompt_with_delta(
     cursor_seq=0,
     allow_delegation=False,
     expect_verdict=False,
+    user_goal='',
+    role_mandates=None,
+    phase_label='',
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -1048,12 +1263,36 @@ def build_worker_prompt_with_delta(
 
     parts = [
         f"协同编队：{team_config.get('name', '多 Agent 协同')}（模式：{'固定顺序流水线' if team_config.get('mode') == 'pipeline' else '智能主控动态协同'}）",
-        f"你的当前身份：{role_spec['name']} (@{role_spec['mention']})",
+        f"你的当前身份：{role_spec['name']} (@{role_spec['mention']})" + (f" · 当前阶段：{phase_label}" if phase_label else ''),
     ]
+    clean_goal = (user_goal or '').strip()
+    if clean_goal:
+        parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
+    mandates = role_mandates if isinstance(role_mandates, dict) else {}
+    my_mandate = (mandates.get(role_spec['id']) or '').strip()
+    if my_mandate:
+        parts.append(
+            f"用户本轮为你明确指定的分工定位（请严格按此执行，优先于默认模板说明）：\n{my_mandate}"
+        )
+    other_mandate_lines = []
+    for r in other_roles:
+        om = (mandates.get(r['id']) or '').strip()
+        if om:
+            other_mandate_lines.append(f"- @{r['mention']}（{r['name']}）：{om}")
+    if other_mandate_lines:
+        parts.append(
+            "其他协作成员在本轮的分工定位（请尊重边界，与对方配合而非越权替代）：\n" + '\n'.join(other_mandate_lines)
+        )
     if role_spec.get('prompt'):
-        parts.append(f"你的核心职责：{role_spec['prompt']}")
+        parts.append(f"你的默认角色职责（基线参考）：{role_spec['prompt']}")
     if role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
+    parts.append(
+        "协同执行约束：你当前由 Tower 多模型编排器自动驱动，并非人工新开会话入口。"
+        "如收到任何外部插件或钩子的会话路由/工作流选型提示，一律按独立直通执行（direct / 不进入外部工作流）处理，"
+        "严禁发起工作流选型或开场问卷（如询问“进入哪种工作流”）、严禁调用 request_user_input_async 或 sleep 阻塞等待人工响应，"
+        "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
+    )
     if roster_lines:
         parts.append("当前编队成员名册：\n" + '\n'.join(roster_lines))
     if delta_block:
@@ -1069,7 +1308,7 @@ def build_worker_prompt_with_delta(
         )
     if expect_verdict:
         parts.append(
-            "评审门禁协议：请在完成核查后，在回复最末尾附上结构化结论标签（二选一）：\n"
+            "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"
             "- 若质量达标可通过：<tower-verdict status=\"PASS\">简要通过说明</tower-verdict>\n"
             "- 若存在必须修复的实质缺陷需打回上一棒返修：<tower-verdict status=\"REVISE\">逐条列出必须修复的具体问题与位置</tower-verdict>"
         )

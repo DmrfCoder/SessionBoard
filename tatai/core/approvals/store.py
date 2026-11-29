@@ -204,6 +204,9 @@ class ApprovalStore:
     def pending(self, session_id=None):
         return self.list(session_id=session_id, state=model.PENDING)
 
+    def pending_count(self, session_id=None):
+        return len(self.pending(session_id=session_id))
+
     def options_for(self, ticket_id, decided_by):
         """The buttons a card should show for this source (the ticket's options, filtered by policy)."""
         with self._lock:

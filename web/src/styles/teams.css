@@ -88,8 +88,17 @@
 .team-handoff-arrow{color:var(--text-tertiary,#71717A);font-weight:400}
 .team-handoff-desc{color:var(--text-secondary,#52525B);font-size:12px;line-height:1.45}
 
+.team-plan-card{margin:8px 0;padding:11px 14px;border-radius:11px;background:#F8FAFC;border:1px solid #CBD5E1;display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--text-primary,#18181B)}
+.team-plan-head{font-weight:700;font-size:12.5px;color:#0F172A;display:flex;align-items:center;gap:6px}
+.team-plan-stages{display:flex;flex-direction:column;gap:6px}
+.team-plan-stage{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-radius:8px;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);font-size:12px}
+.team-plan-mandate{flex:1 0 100%;margin-top:2px;color:var(--text-secondary,#52525B);font-size:11.5px;line-height:1.45;padding-left:2px}
+
 .team-checkpoint-card{margin:8px 0;padding:11px 14px;border-radius:11px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;color:#1E3A8A}
-.team-checkpoint-actions{display:flex;gap:8px;align-items:center}
+.team-checkpoint-card.is-warning{background:#FFFBEB;border-color:#FCD34D;color:#92400E}
+.team-checkpoint-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 240px;line-height:1.5;white-space:pre-line}
+.team-checkpoint-title{font-weight:700;font-size:13px}
+.team-checkpoint-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 
 /* Composer @Role Mention Menu */
 .team-mention-menu{display:flex;flex-wrap:wrap;gap:6px;padding:7px 11px;border-bottom:1px solid var(--border-subtle,#ECEEF2);background:var(--bg-canvas,#F7F8FA);border-radius:11px 11px 0 0;align-items:center}

@@ -38,7 +38,7 @@ _antigravity_wake_lock = threading.Lock()
 _antigravity_last_wake = 0.0
 _LIBSYSTEM_PIDPATH = []
 _direct_bridge_cache_lock = threading.Lock()
-_direct_bridge_cache = {'ts': 0.0, 'value': False}
+_direct_bridge_cache = {'ts': None, 'value': False}
 _DIRECT_BRIDGE_CACHE_TTL = 2.0
 
 
@@ -255,7 +255,8 @@ def direct_bridge_available(*, gemini_home=None, home=None):
     if use_cache:
         now = time.monotonic()
         with _direct_bridge_cache_lock:
-            if now - _direct_bridge_cache['ts'] < _DIRECT_BRIDGE_CACHE_TTL:
+            cached_ts = _direct_bridge_cache['ts']
+            if cached_ts is not None and (now - cached_ts) < _DIRECT_BRIDGE_CACHE_TTL:
                 return _direct_bridge_cache['value']
     available = False
     if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is not None:
@@ -577,7 +578,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
             board.followups[sid] = {
                 'provider': 'antigravity',
                 'transport': 'app_sidecar',
-                'status': 'running',
+                'status': 'completed' if session_row['status'] == 'completed' else 'running',
                 'error': None,
                 'approval': None,
                 'updated_at': now,
@@ -611,15 +612,26 @@ def apply_antigravity_job_result(board, job, result):
                 if state and state.get('sidecar_job_id') == job_id and state.get('status') in {'starting', 'waiting_relay'}:
                     task = board.sessions.get(sid)
                     if task is not None:
-                        task.update(
-                            status='running',
-                            status_pending=False,
-                            needs_input=False,
-                            prompt_at=now,
-                            turn_started_at=now,
-                            updated_at=now,
-                            last_activity_at=now,
-                        )
+                        from tatai.core import team_orchestrator
+                        if team_orchestrator.is_team_run_active(sid):
+                            task.update(
+                                status='running',
+                                worker_status='running',
+                                status_pending=False,
+                                needs_input=False,
+                                updated_at=now,
+                                last_activity_at=now,
+                            )
+                        else:
+                            task.update(
+                                status='running',
+                                status_pending=False,
+                                needs_input=False,
+                                prompt_at=now,
+                                turn_started_at=now,
+                                updated_at=now,
+                                last_activity_at=now,
+                            )
                     state.update(status='running', notice=None, error=None, updated_at=now)
                     sync_req = state.get('client_request_id')
                     notify = True

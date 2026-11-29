@@ -209,6 +209,11 @@ class Board(ThreadingHTTPServer):
             restore_queued_cli_followups(self)
         except Exception:
             pass
+        try:
+            from tatai.core import team_orchestrator
+            team_orchestrator.reconcile_interrupted_team_sessions(self)
+        except Exception:
+            pass
 
     def save_observed_sessions(self):
         with self.lock:
@@ -318,14 +323,20 @@ class Board(ThreadingHTTPServer):
                 if when >= current.get('updated_at', 0):
                     _clear_settled_followup(self, session_id)
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
+                from tatai.core import team_orchestrator
                 if (not current.get('turn_id') or current['turn_id'] == turn_id) and when >= current.get('updated_at', 0):
-                    current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
-                    _clear_expired_archive_locked(self, session_id, current)
-                    completed_root = session_id in pending_cli_followups(self)
+                    if team_orchestrator.is_team_run_active(session_id):
+                        current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                    else:
+                        current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                        _clear_expired_archive_locked(self, session_id, current)
+                        completed_root = session_id in pending_cli_followups(self)
 
         persist_observed(self)
         if event in {'task_complete', 'turn_aborted'}:
-            _notify_feishu(self)
+            from tatai.core import team_orchestrator
+            if not team_orchestrator.is_team_run_active(session_id):
+                _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
 
@@ -363,16 +374,26 @@ class Board(ThreadingHTTPServer):
                     if state.get('confirmation_stage') == 'restating':
                         bind_board_turn(session_id, values['turn_id'])
             elif task and values.get('status') in {'completed', 'failed'}:
+                from tatai.core import team_orchestrator
+                team_root_busy = team_orchestrator.is_team_run_active(session_id)
                 now = time.time()
-                started = task.pop('turn_started_at', None)
-                task.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event='browser_followup', app_unread=(values.get('status') == 'completed'))
-                _clear_expired_archive_locked(self, session_id, task)
-                if isinstance(started, (int, float)):
-                    task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
-                if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
-                    task['last_error'] = values['error'][:300]
-                elif values.get('status') == 'completed':
-                    task.pop('last_error', None)
+                if team_root_busy:
+                    task.update(
+                        observed_by_board=True,
+                        worker_status=values.get('status'),
+                        updated_at=now,
+                        last_activity_at=now,
+                    )
+                else:
+                    started = task.pop('turn_started_at', None)
+                    task.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event='browser_followup', app_unread=(values.get('status') == 'completed'))
+                    _clear_expired_archive_locked(self, session_id, task)
+                    if isinstance(started, (int, float)):
+                        task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                    if values.get('status') == 'failed' and values.get('error') and not values.get('stopped'):
+                        task['last_error'] = values['error'][:300]
+                    elif values.get('status') == 'completed':
+                        task.pop('last_error', None)
                 stats_provider = task.get('provider')
                 try:
                     active_native = cli_continuations.active_native_id(session_id, task.get('native_session_id'))
@@ -382,7 +403,7 @@ class Board(ThreadingHTTPServer):
                     stats_path = claude_sessions.find_transcript(active_native)
                 elif stats_provider == 'antigravity' and active_native:
                     stats_path = antigravity_sessions.find_transcript(active_native)
-                if (values.get('status') == 'completed' or values.get('stopped')) and has_queued_followups(self, session_id):
+                if not team_root_busy and (values.get('status') == 'completed' or values.get('stopped')) and has_queued_followups(self, session_id):
                     dispatch_queued_next = True
             confirmation_stage = state.get('confirmation_stage')
             outbox_req_id = state.get('client_request_id')
@@ -437,7 +458,9 @@ class Board(ThreadingHTTPServer):
 
         persist_observed(self)
         if values.get('status') in {'completed', 'failed'}:
-            _notify_feishu(self)
+            from tatai.core import team_orchestrator
+            if not team_orchestrator.is_team_run_active(session_id):
+                _notify_feishu(self)
 
     def available_models(self):
         with self.lock:

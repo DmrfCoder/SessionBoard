@@ -230,11 +230,39 @@ class TeamHandlers:
                     self.send_json(400, {'error': '当前会话未处于阶段确认状态'})
                     return
                 note = (payload.get('note') or '').strip()
+                harness_override = str(payload.get('harness_override') or '').strip().lower()
+                if harness_override not in {'', 'cli', 'app'}:
+                    self.send_json(400, {'error': '无效的通道覆盖选项'})
+                    return
                 req_id = team_orchestrator.start_team_turn(
                     self.server,
                     session_id,
                     prompt=note,
                     resume_checkpoint=True,
+                    harness_override=harness_override or None,
+                )
+                self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
+                return
+
+            if action == 'retry':
+                if not teams.is_team_session(session_id):
+                    self.send_json(400, {'error': '当前会话尚未开启多 Agent 协作'})
+                    return
+                info = teams.get_team_session(session_id) or {}
+                st = info.get('state') or {}
+                retry_prompt = (payload.get('prompt') or st.get('last_user_prompt') or '').strip()
+                if not retry_prompt:
+                    entries = teams.list_ledger_entries(session_id)
+                    last_user = next((e for e in reversed(entries) if e.get('entry_kind') == 'user'), None)
+                    retry_prompt = (last_user.get('text') or '').strip() if last_user else ''
+                if not retry_prompt:
+                    self.send_json(400, {'error': '找不到可重试的上一条指令'})
+                    return
+                req_id = team_orchestrator.start_team_turn(
+                    self.server,
+                    session_id,
+                    prompt=retry_prompt,
+                    record_user_entry=False,
                 )
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
                 return

@@ -520,7 +520,7 @@ function processEntry(item,entryKey=''){
 
 function messageNode(item,msgKey=''){
   const sid=typeof selected!=='undefined'&&selected?selected:'';
-  if((item.team_meta?.kind==='handoff'||item.team_meta?.kind==='checkpoint')&&typeof renderTeamEventCard==='function'){
+  if((item.team_meta?.kind==='handoff'||item.team_meta?.kind==='checkpoint'||item.team_meta?.kind==='plan')&&typeof renderTeamEventCard==='function'){
     return renderTeamEventCard(item,sid)
   }
   const process=item.role==='assistant'&&item.phase!=='final_answer';

@@ -67,6 +67,24 @@ function retryableTurnError(task){
   if(typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)&&queuedMessages.length)return null;
   const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
 
+  if(task.team?.enabled){
+    if(task.team.status==='running'||task.team.status==='paused_checkpoint')return null;
+    const teamErr=typeof task.team.last_error==='string'?task.team.last_error.trim():'';
+    if(task.team.status==='failed'||teamErr||(activeFollowup?.status==='failed'&&!activeFollowup?.stopped)){
+      return {
+        source:'team_failed',
+        mode:'retry_team',
+        error:teamErr||activeFollowup?.error||'多模型协同执行失败',
+        prompt:'',
+        imageIds:[],
+        retryOf:'',
+        model:'',
+        effort:'',
+      }
+    }
+    return null
+  }
+
   if(activeFollowup?.status==='failed'){
     if(activeFollowup.stopped||activeFollowup.delivery_uncertain)return null;
     const matchedOpt=(activeFollowup.client_request_id&&optList.find(x=>x.state==='failed'&&x.requestId===activeFollowup.client_request_id))
@@ -103,13 +121,12 @@ function retryableTurnError(task){
   }
 
   const hostErr=typeof task.last_error==='string'?task.last_error.trim():'';
-  const teamErr=task.team?.enabled&&typeof task.team.last_error==='string'?task.team.last_error.trim():'';
   const tailErr=trailingTranscriptSystemError(msgs);
-  if(hostErr||teamErr||tailErr){
+  if(hostErr||tailErr){
     return {
       source:'host_error',
       mode:'continue',
-      error:hostErr||teamErr||tailErr.error,
+      error:hostErr||tailErr.error,
       prompt:RETRY_INTERRUPTED_TURN_PROMPT,
       imageIds:[],
       retryOf:'',
@@ -145,6 +162,12 @@ function retryFailedTurn(){
   const task=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   const info=retryableTurnError(task);
   if(!info)return;
+  if(info.source==='team_failed'&&typeof retryTeamSession==='function'){
+    if(task?.team?.last_error)task.team.last_error='';
+    if(task&&task.last_error)task.last_error='';
+    retryTeamSession(id);
+    return
+  }
   if(info.source==='optimistic'&&info.optimisticItem){
     const target=info.optimisticItem;
     target.retryOf=target.requestId;
@@ -806,7 +829,7 @@ function renderComposer(task){
     $('relay-state').className='relay-state connected';
     $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
-    state.classList.toggle('error',!!task.team.last_error||isFollowupError);
+    state.classList.toggle('error',task.team.status==='failed'||!!task.team.last_error||isFollowupError);
     state.textContent=stopNotice||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
     renderClaudeComposer(task,action);
   }else if(trae){

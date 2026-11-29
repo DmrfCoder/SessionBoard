@@ -1248,22 +1248,33 @@ class AntigravityHandlers:
                                        last_event='background_wait')
                         changed = True
                     elif name == 'Stop':
-                        started = current.pop('turn_started_at', None)
-                        current.pop('current_turn_tokens', None)
-                        current.pop('current_turn_usage', None)
+                        from tatai.core import team_orchestrator
+                        team_root_busy = team_orchestrator.is_team_run_active(sid)
                         current.pop('desktop_awaiting_question', None)
                         current.pop('answered_desktop_question_step', None)
                         current.pop('board_driven_turn', None)
                         current.pop('standby_until', None)
                         current.pop('active_subagents', None)
-                        current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
-                                       last_activity_at=now, last_event=name, app_unread=not event.get('user_canceled'))
-                        if event.get('error'):
-                            current['last_error'] = event['error']
+                        if team_root_busy:
+                            current.update(
+                                worker_status='completed',
+                                needs_input=False,
+                                updated_at=now,
+                                last_activity_at=now,
+                                last_event=name,
+                            )
                         else:
-                            current.pop('last_error', None)
-                        if isinstance(started, (int, float)):
-                            current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                            started = current.pop('turn_started_at', None)
+                            current.pop('current_turn_tokens', None)
+                            current.pop('current_turn_usage', None)
+                            current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
+                                           last_activity_at=now, last_event=name, app_unread=not event.get('user_canceled'))
+                            if event.get('error'):
+                                current['last_error'] = event['error']
+                            else:
+                                current.pop('last_error', None)
+                            if isinstance(started, (int, float)):
+                                current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
                         stats_path = (getattr(self.server, 'antigravity_transcripts', {}).get(sid)
                                       or antigravity_sessions.find_transcript(event['native_session_id']))
                         if (fstate.get('transport') == 'app_sidecar'
