@@ -305,6 +305,7 @@ document.addEventListener('pointerdown',dismissDetailMoreIfOutside);
 document.addEventListener('click',dismissDetailMoreIfOutside);
 
 $('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
+$('queued-toggle')?.addEventListener('click',()=>{if(typeof toggleQueuedPanelCollapsed==='function')toggleQueuedPanelCollapsed()});
 $('retry-turn-btn')?.addEventListener('click',()=>{if(typeof retryFailedTurn==='function')retryFailedTurn()});
 $('reopen-question-btn')?.addEventListener('click',()=>{
   if($('reopen-question-btn')?.dataset?.mode==='nudge-question'){

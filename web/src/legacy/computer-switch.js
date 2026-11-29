@@ -359,6 +359,9 @@ function handleComputerSwitched(detail){
   restoreComputerNodeCaches(nextId);
   confirmationBySession.clear();
   optimisticBySession.clear();
+  if(typeof queuedMessages!=='undefined')queuedMessages=[];
+  if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
   readingIds.clear();
   if(typeof markedReadStamps!=='undefined'&&markedReadStamps?.clear)markedReadStamps.clear();
 

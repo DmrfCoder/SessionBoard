@@ -313,6 +313,41 @@ class AntigravitySessionTests(unittest.TestCase):
         phased_inc = agy_sessions.with_phases(state['items'], open_turn=False)
         self.assertEqual([m['phase'] for m in phased_inc], [m['phase'] for m in phased_done])
 
+    def test_read_image_sniffs_real_mime_when_transcript_declares_png_for_jpeg(self):
+        cid = '71797210-2b7a-5ef4-8f12-3f1c55237d28'
+        brain = self.root / 'antigravity' / 'brain' / cid
+        uploaded = brain / '.user_uploaded'
+        uploaded.mkdir(parents=True, exist_ok=True)
+        jpeg_bytes = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9'
+        jpg_path = uploaded / 'desktop_shot.jpg'
+        jpg_path.write_bytes(jpeg_bytes)
+        bad_path = uploaded / 'not_an_image.jpg'
+        bad_path.write_bytes(b'plain text payload')
+
+        transcript = brain / '.system_generated' / 'logs' / 'transcript.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        self.write_jsonl(transcript, [
+            {
+                'step_index': 0,
+                'source': 'USER_EXPLICIT',
+                'type': 'USER_INPUT',
+                'created_at': '2026-11-29T01:00:00Z',
+                'content': '<USER_REQUEST>\n看下这两张图\n</USER_REQUEST>',
+                'media': [
+                    {'uri': jpg_path.as_uri(), 'mime_type': 'image/png'},
+                    {'uri': bad_path.as_uri(), 'mime_type': 'image/png'},
+                ],
+            },
+        ])
+
+        msgs, _ = agy_sessions.read_messages(transcript)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(len(msgs[0]['images']), 2)
+
+        res = agy_sessions.read_image(jpg_path.as_uri(), 'image/png', gemini_home=self.root)
+        self.assertEqual(res, ('image/jpeg', jpeg_bytes))
+        self.assertIsNone(agy_sessions.read_image(bad_path.as_uri(), 'image/png', gemini_home=self.root))
+
 
 if __name__ == '__main__':
     unittest.main()

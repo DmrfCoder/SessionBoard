@@ -56,7 +56,13 @@ async function loadMessages(){
     if(merged===null){fullReload=true;messagesAgain=true;return}
     let outboxChanged=false;
     let metricsChanged=false;
+    let queuedChanged=false;
     if('followup' in data){followup=data.followup||null}
+    if('queued_messages' in data&&typeof queuedMessages!=='undefined'){
+      const nextQueued=Array.isArray(data.queued_messages)?data.queued_messages:[];
+      if(JSON.stringify(queuedMessages)!==JSON.stringify(nextQueued))queuedChanged=true;
+      queuedMessages=nextQueued
+    }
     if('current_turn_metrics' in data&&typeof currentTurnMetrics!=='undefined'){
       const nextMetrics=data.current_turn_metrics||null;
       if(JSON.stringify(currentTurnMetrics)!==JSON.stringify(nextMetrics))metricsChanged=true;
@@ -69,7 +75,7 @@ async function loadMessages(){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
       if(outboxChanged||pruned||metricsChanged)renderConversation();
-      if(('followup' in data||metricsChanged)&&typeof showTask==='function')showTask();
+      if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
       showSync();
       maybeMarkSelectedRead(true);
       return

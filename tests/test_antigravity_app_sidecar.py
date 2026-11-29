@@ -583,13 +583,18 @@ sys.exit(1)
         self.assertEqual(f_run['outbox'][0]['requestId'], 'req_online_02')
         self.assertEqual(f_run['outbox'][0]['state'], 'delivered')
 
-        # 3) While running, queue a follow-up and cancel it, then queue another and verify Stop auto-dispatches via Sidecar!
+        # 3) While an App-sidecar turn is running, a follow-up queues cleanly and can be deleted by request_id without touching the running turn
         st_q1, res_q1 = self.browser('POST', f'/api/sessions/{sid}/followup', {
             'prompt': '要取消的排队追问', 'client_request_id': 'req_busy_cancel_1',
         })
-        # Note: a followup is already running on this session, so 409 is returned while another board followup is active;
-        # finish the first board followup, start a native Desktop turn, then test busy queue & cancel!
-        self.assertEqual(st_q1, 409)
+        self.assertEqual((st_q1, res_q1.get('queued')), (202, True))
+        self.assertEqual([q['request_id'] for q in res_q1.get('queued_messages', [])], ['req_busy_cancel_1'])
+        st_q1_del, res_q1_del = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'cancel': True, 'request_id': 'req_busy_cancel_1',
+        })
+        self.assertEqual(st_q1_del, 200)
+        self.assertEqual(res_q1_del.get('queued_messages'), [])
+        self.assertEqual(res_q1_del['followup']['status'], 'running')
 
         # Write transcript lines for req_online_02 and fire Stop -> completes & reconciles outbox!
         self._write_transcript(self.native, [

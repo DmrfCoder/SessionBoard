@@ -81,6 +81,9 @@ function select(id,markAsRead=false,opts=null){
   serverMessages=[];
   if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
+  if(typeof queuedMessages!=='undefined')queuedMessages=[];
+  if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
   quote=null;
   questionGroups=[];
   questionSignature="";
@@ -142,8 +145,41 @@ let backPending=false,backFallbackTimer=0;
 
 function initNavigation(){
   const initialId=pathSelection(),preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
-  history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',location.pathname+location.search);
+  const detailUrl=location.pathname+location.search;
+  const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
+  if(initialId&&mobile&&!preservedFromList){
+    history.replaceState({sbNav:'list',syntheticBase:true},'',boardPath('/'));
+    history.pushState({sbNav:'detail',fromList:true,taskId:initialId},'',detailUrl)
+  }else{
+    history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',detailUrl)
+  }
   select(initialId,!!initialId)
+}
+
+function exitMobileBoard(){
+  closeTransientOverlays();
+  const win=typeof window!=='undefined'?window:null;
+  try{if(win?.h5sdk?.biz?.navigation?.close){win.h5sdk.biz.navigation.close();return}}catch(e){}
+  try{if(win?.tt?.closeWindow){win.tt.closeWindow();return}}catch(e){}
+  try{if(win?.Lark?.closeWindow){win.Lark.closeWindow();return}}catch(e){}
+  try{if(win?.WeixinJSBridge?.call){win.WeixinJSBridge.call('closeWindow');return}}catch(e){}
+  try{if(win&&typeof win.close==='function')win.close()}catch(e){}
+  if(typeof setTimeout==='function'){
+    setTimeout(()=>{
+      if(typeof document!=='undefined'&&document.hidden)return;
+      const syncEl=typeof $==='function'?$('sync-state'):null;
+      if(!syncEl)return;
+      syncEl.textContent='当前容器限制网页自动关闭，请点击顶部原生 × 退出';
+      syncEl.className='sync-state';
+      syncEl.hidden=false;
+      setTimeout(()=>{
+        if(syncEl.textContent==='当前容器限制网页自动关闭，请点击顶部原生 × 退出'){
+          syncEl.hidden=true;
+          if(typeof showSync==='function')showSync()
+        }
+      },2600)
+    },220)
+  }
 }
 
 function navigateToTask(id,markAsRead=true){

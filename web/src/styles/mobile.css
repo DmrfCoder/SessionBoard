@@ -118,6 +118,13 @@
 
   /* Unified Mobile Floating Composer */
   .composer-area{flex:none;max-height:calc(var(--board-viewport-height,100dvh) * .65);overflow-y:visible;padding:6px 12px calc(10px + env(safe-area-inset-bottom));background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 20%)}
+  .queued-panel{margin-bottom:6px;border-radius:14px}
+  .queued-toggle{padding:7px 11px}
+  .queued-list{max-height:152px}
+  .queued-item{padding:8px 8px 8px 10px;gap:8px}
+  .queued-thumb{width:32px;height:32px}
+  .queued-item-text{font-size:13.5px;-webkit-line-clamp:2}
+  .queued-act-btn{width:30px;height:30px}
   .composer-card{border-radius:20px;border-color:var(--border-default);box-shadow:0 4px 18px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.03)}
   .composer-toolbar{padding:5px 12px;gap:4px 8px;background:#FAFAFB}
   .compose-box textarea{min-height:38px;max-height:112px;padding:10px 14px 4px;font-size:16px;line-height:1.45}
@@ -154,6 +161,7 @@
   .keyboard-open .settings-toggle{display:none!important}
   .keyboard-open .compose-box .send{order:3;height:34px;padding:0 13px;border-radius:999px;font-size:12.5px}
   .keyboard-open .question-panel{max-height:calc(var(--board-viewport-height,100dvh) * .42)}
+  .keyboard-open .queued-list{max-height:92px}
 
   .file-preview-modal{padding:0}.file-preview-sheet{width:100%;height:100%;max-height:100%;border-radius:0}.file-preview-body{padding:14px}.file-preview-head{padding:10px;gap:6px}.preview-gallery{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
   #messages .markdown img:not(.inline-code-image-thumb):not(.attachments img),#messages .process-content img:not(.inline-code-image-thumb):not(.attachments img){max-width:min(168px,100%);max-height:144px}
@@ -174,7 +182,7 @@
   .lightbox-prev{left:8px}
   .lightbox-next{right:8px}
 }
-@media(max-width:760px){.detail-title-input,.row-title-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
+@media(max-width:760px){.detail-title-input,.row-title-input,.queued-edit-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
 @media(max-width:600px){
   .file-preview-head{gap:6px;padding:8px 10px;flex-wrap:wrap}
   .file-preview-heading{min-width:110px}

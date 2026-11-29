@@ -91,6 +91,7 @@ function renderDraftComposer(){
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
   if($('retry-turn-btn'))$('retry-turn-btn').hidden=true;
+  if($('queued-panel')){$('queued-panel').hidden=true;$('queued-panel').dataset.sig=''}
   if(draft.host==='team'&&typeof Tatai!=='undefined'&&Tatai.approvals?.hidePermissionControl)Tatai.approvals.hidePermissionControl();
   else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()

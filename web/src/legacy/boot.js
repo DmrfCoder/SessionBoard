@@ -2,7 +2,7 @@
 
 $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
-$('mobile-back').addEventListener('click',navigateBackToList);
+$('mobile-back').addEventListener('click',typeof exitMobileBoard==='function'?exitMobileBoard:navigateBackToList);
 addEventListener('popstate',handlePopState);
 if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
 refresh();

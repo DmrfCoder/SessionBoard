@@ -629,6 +629,80 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertIs(c_usage.get('installed'), False)
             self.assertIs(c_usage.get('cliMissing'), True)
 
+    def test_multi_message_queue_edit_promote_delete_and_auto_dispatch(self):
+        self.hook('PreInvocation', invocationNum=1)
+        sid = session_hosts.canonical('antigravity', self.native)
+
+        # Queue two messages while the native Desktop turn is still running
+        st1, r1 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '第一条排队任务',
+            'client_request_id': 'req_queue_one',
+        })
+        self.assertEqual(st1, 202)
+        self.assertTrue(r1.get('queued'))
+        self.assertEqual([q['request_id'] for q in r1['queued_messages']], ['req_queue_one'])
+
+        st2, r2 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '第二条排队任务',
+            'client_request_id': 'req_queue_two',
+        })
+        self.assertEqual(st2, 202)
+        self.assertTrue(r2.get('queued'))
+        self.assertEqual([q['request_id'] for q in r2['queued_messages']], ['req_queue_one', 'req_queue_two'])
+
+        # GET /followup and GET /messages both expose the full ordered queue
+        _, f_data = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual([q['text'] for q in f_data['queued_messages']], ['第一条排队任务', '第二条排队任务'])
+        _, m_data = self.browser('GET', f'/api/sessions/{sid}/messages')
+        self.assertEqual([q['text'] for q in m_data['queued_messages']], ['第一条排队任务', '第二条排队任务'])
+
+        # Edit second queued message in place
+        st_edit, r_edit = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'edit_queued': 'req_queue_two',
+            'prompt': '第二条已修改',
+        })
+        self.assertEqual(st_edit, 200)
+        self.assertEqual([q['text'] for q in r_edit['queued_messages']], ['第一条排队任务', '第二条已修改'])
+
+        # Send-now promotes second message to queue head and asks client to interrupt running turn
+        st_now, r_now = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'send_now': 'req_queue_two',
+        })
+        self.assertEqual(st_now, 200)
+        self.assertTrue(r_now.get('need_interrupt'))
+        self.assertEqual([q['request_id'] for q in r_now['queued_messages']], ['req_queue_two', 'req_queue_one'])
+
+        # Delete first message by explicit request_id while keeping promoted item intact
+        st_del, r_del = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'cancel': True,
+            'request_id': 'req_queue_one',
+        })
+        self.assertEqual(st_del, 200)
+        self.assertEqual([q['request_id'] for q in r_del['queued_messages']], ['req_queue_two'])
+
+        # Completing the native turn auto-dispatches the promoted, edited message
+        launched_prompts = []
+
+        def fake_build_cmd(*args, **kwargs):
+            prompt_val = kwargs.get('prompt') if 'prompt' in kwargs else (args[1] if len(args) > 1 else '')
+            launched_prompts.append(str(prompt_val or ''))
+            return ['/usr/local/bin/agy', '-p', str(prompt_val or '')]
+
+        class FakeQueuedRunner(cli_turn_runner.CliTurnRunner):
+            def start(self_runner):
+                pass
+
+        with patch.object(cli_turn_runner, 'build_antigravity_command', side_effect=fake_build_cmd), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeQueuedRunner):
+            self.hook('Stop', executionNum=1, terminationReason='SUCCESS')
+            deadline = time.time() + 3.0
+            while not launched_prompts and time.time() < deadline:
+                time.sleep(0.03)
+        self.assertEqual(len(launched_prompts), 1)
+        self.assertIn('第二条已修改', launched_prompts[0])
+        _, after_dispatch = self.browser('GET', f'/api/sessions/{sid}/followup')
+        self.assertEqual(after_dispatch['queued_messages'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

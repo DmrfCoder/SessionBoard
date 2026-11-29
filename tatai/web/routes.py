@@ -518,7 +518,7 @@ def get_messages(self, path, match):
     public_followup, outbox_items, _ = self._session_followup_payload(
         session_id, messages=raw.get('messages') or []
     )
-    self.send_json(200, dict(data, stamp=stamp, followup=public_followup, outbox=outbox_items))
+    self.send_json(200, dict(data, stamp=stamp, followup=public_followup, queued_messages=self._public_queued_messages(session_id), outbox=outbox_items))
 
 
 def get_transcript_image(self, path, match):
@@ -562,7 +562,11 @@ def get_followup(self, path, match):
     if not known:
         self.send_json(404, {'error': 'task not observed'})
         return
-    self.send_json(200, {'followup': public, 'outbox': outbox})
+    self.send_json(200, {
+        'followup': public,
+        'queued_messages': self._public_queued_messages(sid),
+        'outbox': outbox,
+    })
 
 
 def get_questions(self, path, match):

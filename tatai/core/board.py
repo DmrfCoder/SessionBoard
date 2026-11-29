@@ -25,7 +25,7 @@ import session_hosts
 from tatai import identity, paths
 from tatai import storage
 from tatai.core.dispatch import dispatch_ready_cli_followups
-from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
@@ -329,6 +329,7 @@ class Board(ThreadingHTTPServer):
         stats_provider = None
         stats_path = None
         cleaned_model = None
+        dispatch_queued_next = False
         if 'model' in values:
             cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
             if cleaned_model:
@@ -377,6 +378,8 @@ class Board(ThreadingHTTPServer):
                     stats_path = claude_sessions.find_transcript(active_native)
                 elif stats_provider == 'antigravity' and active_native:
                     stats_path = antigravity_sessions.find_transcript(active_native)
+                if (values.get('status') == 'completed' or values.get('stopped')) and has_queued_followups(self, session_id):
+                    dispatch_queued_next = True
             confirmation_stage = state.get('confirmation_stage')
             outbox_req_id = state.get('client_request_id')
             outbox_status = state.get('status')
@@ -398,6 +401,8 @@ class Board(ThreadingHTTPServer):
                 )
             except (sqlite3.Error, OSError):
                 pass
+        if dispatch_queued_next:
+            threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
         if stats_path:
             stats = dict(claude_sessions.turn_stats(stats_path) if stats_provider == 'claude' else antigravity_sessions.turn_stats(stats_path))
             if 'model' in stats:

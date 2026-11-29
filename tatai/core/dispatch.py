@@ -13,7 +13,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core.followup_state import _is_cli_runner, pending_cli_followups
+from tatai.core.followup_state import _is_cli_runner, pending_cli_followups, pop_next_cli_followup
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, expire_stale_sidecar_jobs
 from tatai.hosts.antigravity.state import effective_antigravity_transport
@@ -288,17 +288,25 @@ def launch_cli_followup_spec(board, session_id, spec):
 
 
 def dispatch_ready_cli_followups(board):
-    """Auto-start any follow-up queued while its Desktop App session was mid-turn."""
+    """Auto-start the next queued follow-up for any session whose active turn has finished."""
     ready = []
     with board.lock:
         queued = pending_cli_followups(board)
-        for sid, spec in list(queued.items()):
+        for sid in list(queued.keys()):
             task = board.sessions.get(sid)
             if not task:
                 queued.pop(sid, None)
                 continue
+            fstate = board.followups.get(sid)
+            if isinstance(fstate, dict) and (
+                fstate.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'}
+                or fstate.get('confirmation_pending')
+            ):
+                continue
             if task.get('status') == 'completed':
-                ready.append((sid, queued.pop(sid)))
+                spec, _rest = pop_next_cli_followup(board, sid)
+                if spec is not None:
+                    ready.append((sid, spec))
     for sid, spec in ready:
         try:
             use_sidecar = spec.get('transport') == 'app_sidecar'

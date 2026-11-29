@@ -65,7 +65,10 @@ function renderConversation(){
     if(t>=1e9)nextRealServerTime=t
   }
   // Settled follow-ups stay at their chronological position; active in-flight ones stay at the end.
+  // Queued follow-ups are rendered in the dedicated #queued-panel card above the composer when present.
+  const hideQueuedInStream=!!(typeof renderQueuedPanel==='function'&&typeof $==='function'&&$('queued-panel')&&!(typeof isShareGuest==='function'&&isShareGuest())&&currentTask?.provider!=='trae');
   for(const item of optimisticItems(selected)){
+    if(hideQueuedInStream&&(item.state==='queued'||(item.willQueue&&(item.state==='pending'||item.state==='sending'))))continue;
     const group={key:'pending-'+item.requestId,optimistic:item};
     const itemTime=parseMsgTimeSec(item.createdAt);
     if(!SETTLED_STATES.has(item.state)){

@@ -64,6 +64,7 @@ function retryableTurnError(task){
   if(activeFollowup?.confirmation_pending)return null;
   const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
   if(optList.some(x=>['pending','sending','queued'].includes(x.state)))return null;
+  if(typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)&&queuedMessages.length)return null;
   const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
 
   if(activeFollowup?.status==='failed'){
@@ -294,28 +295,357 @@ function claudeStateText(task){
   return activeFollowup?.notice||'';
 }
 
+let queuedEditDraft='';
+const QUEUED_SEND_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10"/><path d="M9 4l4 4-4 4"/></svg>';
+const QUEUED_EDIT_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/></svg>';
+const QUEUED_DEL_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10"/><path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5"/><path d="M4.5 4.5l.6 8.2a1.3 1.3 0 0 0 1.3 1.3h3.2a1.3 1.3 0 0 0 1.3-1.3l.6-8.2"/></svg>';
+
+function currentQueuedItems(task){
+  const sid=task?.session_id||(typeof selected!=='undefined'?selected:'');
+  if(!sid||(typeof draft!=='undefined'&&draft))return [];
+  if(typeof isShareGuest==='function'&&isShareGuest())return [];
+  if(task?.provider==='trae')return [];
+  const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
+  const optById=new Map(optList.map(x=>[x.requestId,x]));
+  const serverList=typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)?queuedMessages:[];
+  const out=[];
+  const seen=new Set();
+  for(const row of serverList){
+    if(!row||!row.request_id)continue;
+    seen.add(row.request_id);
+    const local=optById.get(row.request_id);
+    out.push({
+      request_id:row.request_id,
+      text:typeof row.text==='string'?row.text:(local?.text||''),
+      images:Array.isArray(row.images)?row.images:(Array.isArray(local?.images)?local.images:[]),
+      localPhotos:Array.isArray(local?.photos)?local.photos:[],
+      quote:row.quote||local?.quote||null,
+      pendingSend:false,
+    });
+  }
+  for(const item of optList){
+    if(!item||!item.requestId||seen.has(item.requestId))continue;
+    const isLocalPendingQueue=!!(item.willQueue&&(item.state==='pending'||item.state==='sending'));
+    const isFallbackQueued=item.state==='queued'&&serverList.length===0;
+    if(!isLocalPendingQueue&&!isFallbackQueued)continue;
+    seen.add(item.requestId);
+    out.push({
+      request_id:item.requestId,
+      text:typeof item.text==='string'?item.text:'',
+      images:Array.isArray(item.images)?item.images:[],
+      localPhotos:Array.isArray(item.photos)?item.photos:[],
+      quote:item.quote||null,
+      pendingSend:isLocalPendingQueue,
+    });
+  }
+  return out;
+}
+
+function toggleQueuedPanelCollapsed(){
+  if(typeof queuedCollapsed==='undefined')return;
+  queuedCollapsed=!queuedCollapsed;
+  const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===selected):null;
+  renderQueuedPanel(current);
+}
+
+function buildQueuedThumbs(entry){
+  const localPhotos=Array.isArray(entry.localPhotos)?entry.localPhotos:[];
+  const serverImages=Array.isArray(entry.images)?entry.images:[];
+  const count=Math.max(localPhotos.length,serverImages.length);
+  if(!count)return null;
+  const strip=document.createElement('div');
+  strip.className='queued-thumbs';
+  const visible=Math.min(count,4);
+  for(let i=0;i<visible;i++){
+    const photo=localPhotos[i];
+    const meta=serverImages[i];
+    const thumb=document.createElement('button');
+    thumb.type='button';
+    thumb.className='queued-thumb';
+    const alt=meta?.alt||photo?.file?.name||('图片 '+(i+1));
+    thumb.title=alt;
+    thumb.setAttribute('aria-label',alt);
+    const img=document.createElement('img');
+    img.alt=alt;
+    img.decoding='async';
+    if(photo?.url){
+      img.src=photo.url;
+      thumb.addEventListener('click',()=>{if(typeof openLightbox==='function')openLightbox(photo.url,alt)});
+    }else if(meta?.url){
+      if(typeof attachManagedImage==='function'){
+        attachManagedImage(img,thumb,meta.url,{lazy:false});
+      }else{
+        img.src=meta.url;
+      }
+      thumb.addEventListener('click',()=>{
+        const shown=img.currentSrc||img.src||'';
+        if(shown&&typeof openLightbox==='function')openLightbox(shown,alt);
+        else if(typeof Tatai!=='undefined'&&Tatai.net?.image&&typeof openLightbox==='function')Tatai.net.image(meta.url,url=>openLightbox(url,alt));
+      });
+    }
+    thumb.append(img);
+    strip.append(thumb);
+  }
+  if(count>visible){
+    const more=document.createElement('span');
+    more.className='queued-thumb-more';
+    more.textContent='+'+(count-visible);
+    strip.append(more);
+  }
+  return strip;
+}
+
+function renderQueuedPanel(task){
+  const panel=$('queued-panel');
+  if(!panel)return false;
+  const items=currentQueuedItems(task);
+  if(!items.length){
+    panel.hidden=true;
+    panel.dataset.sig='';
+    if(typeof queuedEditingId!=='undefined'&&queuedEditingId){queuedEditingId=null;queuedEditDraft=''}
+    return false;
+  }
+  if(typeof queuedEditingId!=='undefined'&&queuedEditingId&&!items.some(x=>x.request_id===queuedEditingId)){
+    queuedEditingId=null;
+    queuedEditDraft='';
+  }
+  const collapsed=typeof queuedCollapsed!=='undefined'?!!queuedCollapsed:false;
+  const editingId=typeof queuedEditingId!=='undefined'?queuedEditingId:null;
+  const busyId=typeof queuedBusyId!=='undefined'?queuedBusyId:null;
+  const countEl=$('queued-count'),toggleBtn=$('queued-toggle'),listEl=$('queued-list'),subEl=$('queued-sub');
+  if(countEl)countEl.textContent=String(items.length);
+  if(subEl)subEl.textContent='本轮结束后自动发送';
+  if(toggleBtn)toggleBtn.setAttribute('aria-expanded',String(!collapsed));
+  panel.classList.toggle('is-collapsed',collapsed);
+  panel.hidden=false;
+  if(listEl)listEl.hidden=collapsed;
+  const sig=JSON.stringify([
+    collapsed,
+    editingId,
+    busyId,
+    items.map(x=>[x.request_id,x.text,x.pendingSend,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url)]),
+  ]);
+  if(panel.dataset.sig===sig)return true;
+  panel.dataset.sig=sig;
+  if(!listEl||collapsed)return true;
+  const rows=items.map(entry=>{
+    const row=document.createElement('div');
+    row.className='queued-item'+(entry.pendingSend?' is-pending':'')+(editingId===entry.request_id?' is-editing':'');
+    row.dataset.requestId=entry.request_id;
+    const thumbs=buildQueuedThumbs(entry);
+    if(thumbs)row.append(thumbs);
+    if(editingId===entry.request_id){
+      const editWrap=document.createElement('div');
+      editWrap.className='queued-edit-wrap';
+      const ta=document.createElement('textarea');
+      ta.className='queued-edit-input';
+      ta.rows=2;
+      ta.value=queuedEditDraft!==''?queuedEditDraft:entry.text;
+      ta.placeholder='编辑排队消息内容…';
+      ta.disabled=busyId===entry.request_id;
+      ta.addEventListener('input',()=>{queuedEditDraft=ta.value});
+      ta.addEventListener('keydown',ev=>{
+        if(ev.key==='Escape'){
+          ev.preventDefault();
+          queuedEditingId=null;
+          queuedEditDraft='';
+          renderQueuedPanel(task);
+        }else if(ev.key==='Enter'&&(ev.metaKey||ev.ctrlKey)){
+          ev.preventDefault();
+          saveEditedQueuedMessage(entry.request_id,ta.value);
+        }
+      });
+      const btns=document.createElement('div');
+      btns.className='queued-edit-actions';
+      const cancelBtn=document.createElement('button');
+      cancelBtn.type='button';
+      cancelBtn.className='queued-edit-cancel';
+      cancelBtn.textContent='取消';
+      cancelBtn.disabled=busyId===entry.request_id;
+      cancelBtn.addEventListener('click',()=>{
+        queuedEditingId=null;
+        queuedEditDraft='';
+        renderQueuedPanel(task);
+      });
+      const saveBtn=document.createElement('button');
+      saveBtn.type='button';
+      saveBtn.className='queued-edit-save';
+      saveBtn.textContent=busyId===entry.request_id?'保存中…':'保存';
+      saveBtn.disabled=busyId===entry.request_id;
+      saveBtn.addEventListener('click',()=>saveEditedQueuedMessage(entry.request_id,ta.value));
+      btns.append(cancelBtn,saveBtn);
+      editWrap.append(ta,btns);
+      row.append(editWrap);
+      if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>{ta.focus();ta.setSelectionRange?.(ta.value.length,ta.value.length)});
+    }else{
+      const textWrap=document.createElement('div');
+      textWrap.className='queued-item-text'+(entry.text?'':' is-empty');
+      const display=entry.text||(entry.images.length||entry.localPhotos.length?'（仅图片消息）':'（空消息）');
+      textWrap.textContent=display;
+      textWrap.title=entry.text||display;
+      row.append(textWrap);
+      const actions=document.createElement('div');
+      actions.className='queued-item-actions';
+      const isBusy=entry.pendingSend||busyId===entry.request_id;
+      const sendNowBtn=document.createElement('button');
+      sendNowBtn.type='button';
+      sendNowBtn.className='queued-act-btn is-send';
+      sendNowBtn.dataset.queuedAct='send-now';
+      sendNowBtn.setAttribute('aria-label','立即发送');
+      sendNowBtn.title='立即发送（中断当前轮并立刻执行这条）';
+      sendNowBtn.innerHTML=QUEUED_SEND_SVG;
+      sendNowBtn.disabled=isBusy;
+      sendNowBtn.addEventListener('click',()=>sendQueuedMessageNow(entry.request_id));
+      const editBtn=document.createElement('button');
+      editBtn.type='button';
+      editBtn.className='queued-act-btn is-edit';
+      editBtn.dataset.queuedAct='edit';
+      editBtn.setAttribute('aria-label','编辑排队消息');
+      editBtn.title='编辑';
+      editBtn.innerHTML=QUEUED_EDIT_SVG;
+      editBtn.disabled=isBusy;
+      editBtn.addEventListener('click',()=>{
+        queuedEditingId=entry.request_id;
+        queuedEditDraft=entry.text||'';
+        renderQueuedPanel(task);
+      });
+      const delBtn=document.createElement('button');
+      delBtn.type='button';
+      delBtn.className='queued-act-btn is-del';
+      delBtn.dataset.queuedAct='delete';
+      delBtn.setAttribute('aria-label','删除排队消息');
+      delBtn.title='删除';
+      delBtn.innerHTML=QUEUED_DEL_SVG;
+      delBtn.disabled=isBusy;
+      delBtn.addEventListener('click',()=>deleteQueuedMessage(entry.request_id));
+      actions.append(sendNowBtn,editBtn,delBtn);
+      row.append(actions);
+    }
+    return row;
+  });
+  listEl.replaceChildren(...rows);
+  return true;
+}
+
+function applyQueuedActionResponse(id,data){
+  if(selected!==id||!data||typeof data!=='object')return;
+  if('followup' in data)followup=data.followup||null;
+  if(typeof queuedMessages!=='undefined'&&Array.isArray(data.queued_messages))queuedMessages=data.queued_messages;
+  if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox);
+}
+
+async function deleteQueuedMessage(reqId){
+  const id=selected;
+  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+  showTask();
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true,request_id:reqId})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'删除失败');
+    if(typeof queuedEditingId!=='undefined'&&queuedEditingId===reqId){queuedEditingId=null;queuedEditDraft=''}
+    applyQueuedActionResponse(id,data);
+    if(typeof optimisticItems==='function'){
+      const opt=optimisticItems(id);
+      const idx=opt.findIndex(x=>x.requestId===reqId);
+      if(idx>=0){
+        for(const photo of opt[idx].photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
+        opt.splice(idx,1);
+      }
+    }
+    if(typeof renderConversation==='function')renderConversation();
+  }catch(e){
+    if(selected===id)followup={...(followup||{}),notice:e.message};
+  }finally{
+    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
+    if(selected===id)showTask();
+  }
+}
+
+async function saveEditedQueuedMessage(reqId,nextText){
+  const id=selected;
+  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
+  const cleaned=String(nextText||'').trim();
+  const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  const entry=currentQueuedItems(current).find(x=>x.request_id===reqId);
+  if(!cleaned&&!(entry?.images?.length||entry?.localPhotos?.length)){
+    if(selected===id){followup={...(followup||{}),notice:'排队消息内容不能为空'};showTask()}
+    return;
+  }
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+  showTask();
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({edit_queued:reqId,prompt:cleaned})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'保存失败');
+    if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
+    queuedEditDraft='';
+    applyQueuedActionResponse(id,data);
+    if(typeof optimisticItems==='function'){
+      const opt=optimisticItems(id).find(x=>x.requestId===reqId);
+      if(opt)opt.text=cleaned;
+    }
+  }catch(e){
+    if(selected===id)followup={...(followup||{}),notice:e.message};
+  }finally{
+    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
+    if(selected===id)showTask();
+  }
+}
+
+async function sendQueuedMessageNow(reqId){
+  const id=selected;
+  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+  showTask();
+  let needInterrupt=false;
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({send_now:reqId})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'插队发送失败');
+    if(typeof queuedEditingId!=='undefined'&&queuedEditingId===reqId){queuedEditingId=null;queuedEditDraft=''}
+    applyQueuedActionResponse(id,data);
+    needInterrupt=!!data.need_interrupt;
+    if(typeof renderConversation==='function')renderConversation();
+  }catch(e){
+    if(selected===id)followup={...(followup||{}),notice:e.message};
+  }finally{
+    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
+    if(selected===id)showTask();
+  }
+  if(needInterrupt&&selected===id&&typeof interruptCurrent==='function'){
+    await interruptCurrent();
+  }
+}
+
 function renderClaudeComposer(task,action){
   const provider=task?.provider||'codex',hostLabel=provider==='antigravity'?'Antigravity':provider==='claude'?'Claude':'Codex';
   const agyApp=provider==='antigravity'&&!antigravityUsesCli();
+  const hasQueuedPanel=!!(typeof $==='function'&&$('queued-panel'));
+  const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
   const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
-  const blocked=busy||!task||cliActive||!!followup?.confirmation_pending;
+  const confirmPending=!!followup?.confirmation_pending;
+  const needsApproval=followup?.status==='needs_approval';
+  const canQueueWhileBusy=hasQueuedPanel&&!confirmPending&&!needsApproval;
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
-  // Running with nothing typed: the button stops the turn; typing while native App runs turns it back into "发送" (queued auto-relay).
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
-  const stoppable=(cliActive||(task?.status==='running'&&!waiting&&!typed));
+  const runningNow=cliActive||task?.status==='running';
+  const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting);
+  const showLegacyCancel=waiting&&!hasQueuedPanel;
+  const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(task?.status==='running'&&!typed));
   const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
   const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
-  const confirmPending=!!followup?.confirmation_pending;
-  action.dataset.mode=waiting?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
-  action.classList.toggle('stop-mode',waiting||stoppable);
-  action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!waiting));
-  action.textContent=showBusyLabel?'发送中…':waiting?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
-  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；若桌面端正在执行，输入内容后此按钮可排队下一条追问':'';
+  const blocked=busy||!task||confirmPending||(!allowQueueSend&&(cliActive||needsApproval));
+  action.dataset.mode=showLegacyCancel?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
+  action.classList.toggle('stop-mode',showLegacyCancel||stoppable);
+  action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!showLegacyCancel));
+  action.textContent=showBusyLabel?'发送中…':showLegacyCancel?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
+  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问':'';
   if(agyApp){
-    $('prompt').placeholder=waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，可先写下一条…':cliActive?'回复中，可先写好下一条…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
-    $('prompt').placeholder=waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'回复中，可先写好下一条…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
   }
 }
 
@@ -344,6 +674,7 @@ function renderShareGuestComposer(task){
   if($('permission-readonly-note'))$('permission-readonly-note').hidden=true;
   if($('approval'))$('approval').hidden=true;
   if($('confirmation-review'))$('confirmation-review').hidden=true;
+  if($('queued-panel')){$('queued-panel').hidden=true;$('queued-panel').dataset.sig=''}
   $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
   if(ro)ro.hidden=!viewOnly;
   if(card)card.hidden=viewOnly;
@@ -543,6 +874,10 @@ function renderComposer(task){
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForTask==='function')Tatai.approvals.renderPermissionForTask(task,{antigravityUsesCli:antigravityUsesCli()});
+  const queuedShown=renderQueuedPanel(task);
+  if(queuedShown&&state&&typeof state.textContent==='string'&&state.textContent.startsWith('已排队')){
+    state.textContent='';
+  }
   syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
   syncSettingChips();

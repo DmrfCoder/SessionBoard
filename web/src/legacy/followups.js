@@ -7,6 +7,9 @@ async function refreshFollowup(){
     const data=await fetchBoardJson('/api/sessions/'+id+'/followup');
     if(selected!==id)return;
     followup=data.followup;
+    if(typeof queuedMessages!=='undefined'){
+      queuedMessages=Array.isArray(data.queued_messages)?data.queued_messages:(Array.isArray(followup?.queued_messages)?followup.queued_messages:[]);
+    }
     const optimistic=optimisticItems(id),provider=selectedProvider();
     if(Array.isArray(data.outbox)){
       const changed=reconcileOutbox(id,data.outbox);
@@ -206,14 +209,24 @@ async function sendFollowup(item){
     item.fromServer=true;
     item.fromOutbox=true;
     item.retryOf='';
+    item.willQueue=!!data.queued;
     const defaultStatus=data.queued?'waiting_session':'starting';
     const nextFollowup=('followup' in data)?(data.followup||null):{status:defaultStatus,client_request_id:item.requestId};
-    if(selected===id)followup=nextFollowup;
+    if(selected===id){
+      followup=nextFollowup;
+      if(typeof queuedMessages!=='undefined'){
+        if(Array.isArray(data.queued_messages))queuedMessages=data.queued_messages;
+        else if(Array.isArray(nextFollowup?.queued_messages))queuedMessages=nextFollowup.queued_messages;
+      }
+    }
     if(queuedHost){
       if(data.delivery_uncertain){
         const uncertain={status:'failed',delivery_uncertain:true,client_request_id:item.requestId,error:'上次请求可能已送达，请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'};
         if(selected===id)followup=uncertain;
         updateClaudeDelivery(item,uncertain,provider)
+      }else if(data.queued){
+        item.state='queued';
+        item.error=''
       }else{
         updateClaudeDelivery(item,nextFollowup||{status:defaultStatus,client_request_id:item.requestId},provider)
       }
@@ -228,6 +241,7 @@ async function sendFollowup(item){
       await refreshFollowup()
     }
   }catch(e){
+    item.willQueue=false;
     if((!postedFollowup||clientRejected)&&prevRequestId!==item.requestId){
       item.requestId=prevRequestId;
       item.retryOf='';

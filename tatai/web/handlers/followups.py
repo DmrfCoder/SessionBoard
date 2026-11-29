@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import secrets
 import time
+from urllib.parse import quote as url_quote
 import uuid
 
 import antigravity_followups as antigravity_queue
@@ -18,8 +19,17 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core.dispatch import launch_cli_followup_spec, resolve_session_confirmation
-from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
+from tatai.core.dispatch import dispatch_ready_cli_followups, launch_cli_followup_spec, resolve_session_confirmation
+from tatai.core.followup_state import (
+    MAX_QUEUED_FOLLOWUPS,
+    _clear_settled_followup,
+    enqueue_cli_followup,
+    pending_cli_followups,
+    promote_queued_cli_followup,
+    queued_followups_list,
+    remove_queued_cli_followup,
+    update_queued_cli_followup,
+)
 from tatai.core.outbox import build_session_outbox
 from tatai.core.prompts import editable_prompt, image_prompt, quoted_followup, with_reply_language
 from tatai.core.transcripts import read_transcript
@@ -110,6 +120,33 @@ class FollowupHandlers:
             'tool_policy': principal.share_tool_policy or 'readonly',
         }
 
+    def _public_queued_messages(self, sid):
+        """Return JSON-safe summary list of queued follow-up specs for `sid`."""
+        with self.server.lock:
+            specs = queued_followups_list(self.server, sid)
+        items = []
+        for spec in specs:
+            req_id = spec.get('request_id')
+            if not req_id:
+                continue
+            raw_paths = spec.get('image_paths') or []
+            image_ids = [Path(p).name for p in raw_paths if isinstance(p, (str, Path)) and str(p).strip()]
+            images = [
+                {'url': f'/api/sessions/{sid}/uploads/{url_quote(img_id, safe="")}', 'alt': img_id}
+                for img_id in image_ids
+            ]
+            items.append({
+                'request_id': req_id,
+                'text': spec.get('clean_prompt') or '',
+                'image_ids': image_ids,
+                'images': images,
+                'quote': spec.get('quote') or None,
+                'model': spec.get('model') or '',
+                'effort': spec.get('effort') or '',
+                'created_at': spec.get('created_at') or 0,
+            })
+        return items
+
     def _session_followup_payload(self, sid, *, messages=None):
         """Return `(public_followup, outbox_items, known)` for `sid` without redundant transcript reads."""
         with self.server.lock:
@@ -139,6 +176,9 @@ class FollowupHandlers:
             public = self.claude_public_followup(sid, public)
         elif owner_provider == 'antigravity':
             public = self.antigravity_public_followup(sid, public)
+        queued_items = self._public_queued_messages(sid)
+        if isinstance(public, dict):
+            public['queued_messages'] = queued_items
         outbox = build_session_outbox(self.server, sid, state_snap, messages=messages)
         return public, outbox, True
 
@@ -302,32 +342,153 @@ class FollowupHandlers:
                     state['confirmation_pending'] = False
         self.send_json(200, {'enabled': enabled})
 
-    def _cancel_queued_cli_followup(self, session_id, provider):
+    def _cancel_queued_cli_followup(self, session_id, provider, request_id=None):
+        explicit_id = request_id if isinstance(request_id, str) and request_id.strip() else None
         with self.server.lock:
-            spec = pending_cli_followups(self.server).pop(session_id, None)
+            spec, remaining = remove_queued_cli_followup(self.server, session_id, request_id=explicit_id)
             canceled_id = spec['request_id'] if spec else None
-            if canceled_id is None and provider == 'antigravity':
+            if canceled_id is None and explicit_id is None and provider == 'antigravity':
                 state = self.server.followups.get(session_id)
                 if (state and state.get('transport') == 'app_sidecar'
                         and state.get('status') in {'waiting_relay', 'starting'}
                         and antigravity_sidecar(self.server).cancel_unclaimed(state.get('sidecar_job_id'))):
                     canceled_id = state.get('client_request_id')
-            if canceled_id is None and provider == 'claude':
+            if canceled_id is None and explicit_id is None and provider == 'claude':
                 legacy = claude_queue.cancel(session_id)
                 canceled_id = legacy['request_id'] if legacy else None
-            elif canceled_id is None and provider == 'antigravity':
+            elif canceled_id is None and explicit_id is None and provider == 'antigravity':
                 legacy = antigravity_queue.cancel(session_id)
                 canceled_id = legacy['request_id'] if legacy else None
             if canceled_id is None:
                 self.send_json(409, {'error': '没有可取消的排队追问（正在执行的追问请直接点击停止）'})
                 return
-            if (pending_board_request(session_id) or {}).get('phase') == 'restating':
+            if not remaining and (pending_board_request(session_id) or {}).get('phase') == 'restating':
                 cancel_board_request(session_id)
             state = self.server.followups.get(session_id)
-            if state and state.get('client_request_id') == canceled_id:
-                state.update(status='canceled', notice='已取消排队的追问', updated_at=time.time())
+            if state and state.get('status') == 'waiting_session':
+                if remaining:
+                    head = remaining[0]
+                    state.update(
+                        client_request_id=head.get('request_id'),
+                        original_prompt=head.get('clean_prompt') or '',
+                        image_paths=[str(p) for p in (head.get('image_paths') or [])],
+                        updated_at=time.time(),
+                    )
+                elif state.get('client_request_id') == canceled_id:
+                    state.update(status='canceled', notice='已取消排队的追问', updated_at=time.time())
         followup_outbox.sync_from_followup(session_id, canceled_id, status='canceled')
-        self.send_json(200, {'ok': True, 'canceled': canceled_id})
+        if explicit_id is not None:
+            followup_outbox.dismiss(session_id, canceled_id)
+        public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+        self.send_json(200, {
+            'ok': True,
+            'canceled': canceled_id,
+            'followup': public_followup,
+            'queued_messages': self._public_queued_messages(session_id),
+            'outbox': outbox_items,
+        })
+
+    def _edit_queued_cli_followup(self, session_id, provider, payload):
+        req_id = payload.get('edit_queued')
+        new_prompt = payload.get('prompt')
+        if not isinstance(req_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', req_id):
+            self.send_json(400, {'error': '无效的排队消息 ID'})
+            return
+        if not isinstance(new_prompt, str) or len(new_prompt) > MAX_PROMPT_CHARS:
+            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
+            return
+        cleaned = new_prompt.strip()
+        image_tool = 'Read' if provider == 'claude' else ('read_file' if provider == 'antigravity' else None)
+        with self.server.lock:
+            existing = next((s for s in queued_followups_list(self.server, session_id) if s.get('request_id') == req_id), None)
+            if existing is None:
+                self.send_json(409, {'error': '该排队消息已发出或不存在'})
+                return
+            img_paths = list(existing.get('image_paths') or [])
+            if not cleaned and not img_paths:
+                self.send_json(400, {'error': '追问内容不能为空'})
+                return
+            quote_val = existing.get('quote')
+            if image_tool:
+                base_q = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths, tool=image_tool), quote_val))
+            else:
+                base_q = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths), quote_val))
+            if existing.get('guest_tool_policy') == 'readonly':
+                base_q = _GUEST_READONLY_GUIDANCE + base_q
+            if len(base_q) > MAX_QUESTION_CHARS:
+                self.send_json(400, {'error': '追问内容过长'})
+                return
+            req_prompt = make_confirmation_prompt(base_q) if existing.get('stage') == 'restating' else base_q
+            is_sidecar = existing.get('transport') == 'app_sidecar'
+            def _apply(spec):
+                spec['clean_prompt'] = cleaned
+                spec['raw_prompt'] = req_prompt
+                spec['prompt'] = antigravity_queue.delivery_text(req_prompt, req_id) if is_sidecar else req_prompt
+            updated = update_queued_cli_followup(self.server, session_id, req_id, _apply)
+            state = self.server.followups.get(session_id)
+            if updated and state and state.get('status') == 'waiting_session' and state.get('client_request_id') == req_id:
+                state.update(original_prompt=cleaned, updated_at=time.time())
+            img_ids = [Path(p).name for p in img_paths if isinstance(p, (str, Path)) and str(p).strip()]
+            model = updated.get('model') if updated else None
+            effort = updated.get('effort') if updated else None
+        if updated:
+            followup_outbox.upsert(
+                req_id,
+                session_id,
+                provider,
+                cleaned,
+                image_ids=img_ids,
+                quote=quote_val,
+                model=model,
+                effort=effort,
+                state='queued',
+            )
+        public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+        self.send_json(200, {
+            'ok': True,
+            'edited': req_id,
+            'followup': public_followup,
+            'queued_messages': self._public_queued_messages(session_id),
+            'outbox': outbox_items,
+        })
+
+    def _send_now_queued_cli_followup(self, session_id, provider, payload):
+        req_id = payload.get('send_now')
+        if not isinstance(req_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', req_id):
+            self.send_json(400, {'error': '无效的排队消息 ID'})
+            return
+        dispatch_now = False
+        with self.server.lock:
+            promoted = promote_queued_cli_followup(self.server, session_id, req_id)
+            if promoted is None:
+                self.send_json(409, {'error': '该排队消息已发出或不存在'})
+                return
+            state = self.server.followups.get(session_id)
+            task = self.server.sessions.get(session_id)
+            if state and state.get('status') == 'waiting_session':
+                state.update(
+                    client_request_id=promoted.get('request_id'),
+                    original_prompt=promoted.get('clean_prompt') or '',
+                    image_paths=[str(p) for p in (promoted.get('image_paths') or [])],
+                    updated_at=time.time(),
+                )
+            busy_followup = bool(
+                isinstance(state, dict)
+                and (state.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'} or state.get('confirmation_pending'))
+            )
+            dispatch_now = bool(task and task.get('status') == 'completed' and not busy_followup)
+        if dispatch_now:
+            dispatch_ready_cli_followups(self.server)
+        public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+        self.send_json(200, {
+            'ok': True,
+            'promoted': req_id,
+            'dispatched': dispatch_now,
+            'need_interrupt': not dispatch_now,
+            'followup': public_followup,
+            'queued_messages': self._public_queued_messages(session_id),
+            'outbox': outbox_items,
+        })
 
     def _handle_cli_host_followup(self, session_id, provider):
         image_tool = 'Read' if provider == 'claude' else 'read_file'
@@ -356,7 +517,19 @@ class FollowupHandlers:
             if self._guest_followup_context(session_id) is not None:
                 self.send_json(403, {'error': '访客无权取消排队任务'})
                 return
-            self._cancel_queued_cli_followup(session_id, provider)
+            self._cancel_queued_cli_followup(session_id, provider, request_id=payload.get('request_id'))
+            return
+        if 'edit_queued' in payload:
+            if self._guest_followup_context(session_id) is not None:
+                self.send_json(403, {'error': '访客无权编辑排队任务'})
+                return
+            self._edit_queued_cli_followup(session_id, provider, payload)
+            return
+        if 'send_now' in payload:
+            if self._guest_followup_context(session_id) is not None:
+                self.send_json(403, {'error': '访客无权插队发送'})
+                return
+            self._send_now_queued_cli_followup(session_id, provider, payload)
             return
         if 'dismiss' in payload or 'dismiss_request_id' in payload:
             if self._guest_followup_context(session_id) is not None:
@@ -456,8 +629,11 @@ class FollowupHandlers:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
             previous = self.server.followups.get(session_id)
-            if previous and (previous.get('status') in {'waiting_session', 'waiting_relay', 'running', 'starting'} or previous.get('confirmation_pending')):
-                self.send_json(409, {'error': '已有一条追问在排队、执行或等待确认'})
+            if previous and previous.get('confirmation_pending'):
+                self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                return
+            if len(queued_followups_list(self.server, session_id)) >= MAX_QUEUED_FOLLOWUPS:
+                self.send_json(409, {'error': f'最多同时排队 {MAX_QUEUED_FOLLOWUPS} 条追问'})
                 return
             stage = None
             request_prompt = question
@@ -473,6 +649,12 @@ class FollowupHandlers:
                 {'guest_tool_policy': guest_ctx['tool_policy'], 'guest_name': guest_ctx['guest_name']}
                 if guest_ctx else {}
             )
+            active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})
+            should_queue = bool(
+                task.get('status') == 'running'
+                or active_in_flight
+                or (previous and previous.get('status') == 'waiting_session')
+            )
             if use_app_sidecar:
                 sidecar_envelope = antigravity_queue.delivery_text(request_prompt, request_id)
                 spec = {
@@ -482,32 +664,36 @@ class FollowupHandlers:
                     'prompt': sidecar_envelope,
                     'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
+                    'quote': quote,
                     'model': None,
                     'effort': None,
                     'stage': stage,
                     'image_paths': image_paths,
+                    'created_at': now,
                     **guest_extra,
                 }
-                if task.get('status') == 'running':
-                    pending_cli_followups(self.server)[session_id] = spec
-                    self.server.followups[session_id] = {
-                        'status': 'waiting_session',
-                        'notice': '已排队：Antigravity 当前这一轮结束时自动在桌面端原会话继续。',
-                        'error': None,
-                        'approval': None,
-                        'updated_at': now,
-                        'submitted_at': now,
-                        'client_request_id': request_id,
-                        'confirmation_stage': stage,
-                        'confirmation_pending': False,
-                        'original_prompt': prompt,
-                        'model': None,
-                        'effort': None,
-                        'image_paths': saved_image_paths,
-                        'provider': 'antigravity',
-                        'transport': 'app_sidecar',
-                        **guest_extra,
-                    }
+                if should_queue:
+                    q_items = enqueue_cli_followup(self.server, session_id, spec)
+                    if not active_in_flight:
+                        head = q_items[0]
+                        self.server.followups[session_id] = {
+                            'status': 'waiting_session',
+                            'notice': '已排队：Antigravity 当前这一轮结束时自动在桌面端原会话继续。',
+                            'error': None,
+                            'approval': None,
+                            'updated_at': now,
+                            'submitted_at': head.get('created_at') or now,
+                            'client_request_id': head.get('request_id') or request_id,
+                            'confirmation_stage': head.get('stage'),
+                            'confirmation_pending': False,
+                            'original_prompt': head.get('clean_prompt') or prompt,
+                            'model': None,
+                            'effort': None,
+                            'image_paths': [str(p) for p in (head.get('image_paths') or [])],
+                            'provider': 'antigravity',
+                            'transport': 'app_sidecar',
+                            **guest_extra,
+                        }
                     outbox_state = 'queued'
                 else:
                     antigravity_stops(self.server).pop(session_id, None)
@@ -542,32 +728,37 @@ class FollowupHandlers:
                     'provider': provider,
                     'request_id': request_id,
                     'prompt': request_prompt,
+                    'raw_prompt': request_prompt,
                     'clean_prompt': prompt,
+                    'quote': quote,
                     'model': model,
                     'effort': effort,
                     'stage': stage,
                     'image_paths': image_paths,
+                    'created_at': now,
                     **guest_extra,
                 }
-                if task.get('status') == 'running':
-                    pending_cli_followups(self.server)[session_id] = spec
-                    self.server.followups[session_id] = {
-                        'status': 'waiting_session',
-                        'notice': f'已排队：{host_label} 当前这一轮结束时立即通过 CLI 自动接力执行。',
-                        'error': None,
-                        'approval': None,
-                        'updated_at': now,
-                        'submitted_at': now,
-                        'client_request_id': request_id,
-                        'confirmation_stage': stage,
-                        'confirmation_pending': False,
-                        'original_prompt': prompt,
-                        'model': model,
-                        'effort': effort,
-                        'image_paths': saved_image_paths,
-                        'provider': provider,
-                        **guest_extra,
-                    }
+                if should_queue:
+                    q_items = enqueue_cli_followup(self.server, session_id, spec)
+                    if not active_in_flight:
+                        head = q_items[0]
+                        self.server.followups[session_id] = {
+                            'status': 'waiting_session',
+                            'notice': f'已排队：{host_label} 当前这一轮结束时立即通过 CLI 自动接力执行。',
+                            'error': None,
+                            'approval': None,
+                            'updated_at': now,
+                            'submitted_at': head.get('created_at') or now,
+                            'client_request_id': head.get('request_id') or request_id,
+                            'confirmation_stage': head.get('stage'),
+                            'confirmation_pending': False,
+                            'original_prompt': head.get('clean_prompt') or prompt,
+                            'model': head.get('model'),
+                            'effort': head.get('effort'),
+                            'image_paths': [str(p) for p in (head.get('image_paths') or [])],
+                            'provider': provider,
+                            **guest_extra,
+                        }
                     outbox_state = 'queued'
                 else:
                     if provider == 'claude':
@@ -653,6 +844,7 @@ class FollowupHandlers:
             'client_request_id': request_id,
             'queued': not launch_now,
             'followup': public_followup,
+            'queued_messages': self._public_queued_messages(session_id),
             'outbox': outbox_items,
         })
 
@@ -754,7 +946,29 @@ class FollowupHandlers:
             if not known:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
-            self._cancel_queued_cli_followup(session_id, 'codex')
+            self._cancel_queued_cli_followup(session_id, 'codex', request_id=payload.get('request_id'))
+            return
+        if 'edit_queued' in payload and provider == 'codex':
+            if guest_ctx is not None:
+                self.send_json(403, {'error': '访客无权编辑排队任务'})
+                return
+            with self.server.lock:
+                known = session_id in self.server.sessions
+            if not known:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            self._edit_queued_cli_followup(session_id, 'codex', payload)
+            return
+        if 'send_now' in payload and provider == 'codex':
+            if guest_ctx is not None:
+                self.send_json(403, {'error': '访客无权插队发送'})
+                return
+            with self.server.lock:
+                known = session_id in self.server.sessions
+            if not known:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            self._send_now_queued_cli_followup(session_id, 'codex', payload)
             return
         if 'dismiss' in payload or 'dismiss_request_id' in payload:
             if guest_ctx is not None:
@@ -915,8 +1129,11 @@ class FollowupHandlers:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
             previous = self.server.followups.get(session_id)
-            if previous and (previous.get('status') in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'} or previous.get('confirmation_pending')):
-                self.send_json(409, {'error': '已有一条追问在排队、执行或等待确认'})
+            if previous and (previous.get('status') == 'needs_approval' or previous.get('confirmation_pending')):
+                self.send_json(409, {'error': '已有一条追问在等待批准或确认'})
+                return
+            if len(queued_followups_list(self.server, session_id)) >= MAX_QUEUED_FOLLOWUPS:
+                self.send_json(409, {'error': f'最多同时排队 {MAX_QUEUED_FOLLOWUPS} 条追问'})
                 return
             if not guest_ctx and read_enabled(session_id):
                 if pending_board_request(session_id):
@@ -932,38 +1149,49 @@ class FollowupHandlers:
                 {'guest_tool_policy': guest_ctx['tool_policy'], 'guest_name': guest_ctx['guest_name']}
                 if guest_ctx else {}
             )
+            now = time.time()
             spec = {
                 'provider': 'codex',
                 'request_id': request_id,
                 'prompt': request_prompt,
+                'raw_prompt': request_prompt,
                 'clean_prompt': prompt,
+                'quote': quote,
                 'model': model,
                 'effort': effort,
                 'stage': confirmation_stage,
                 'image_paths': image_paths,
+                'created_at': now,
                 **guest_extra,
             }
-            now = time.time()
             saved_image_paths = [str(p) for p in image_paths]
-            if task.get('status') == 'running':
-                pending_cli_followups(self.server)[session_id] = spec
-                self.server.followups[session_id] = {
-                    'provider': 'codex',
-                    'status': 'waiting_session',
-                    'notice': '已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。',
-                    'error': None,
-                    'approval': None,
-                    'updated_at': now,
-                    'submitted_at': now,
-                    'client_request_id': request_id,
-                    'confirmation_stage': confirmation_stage,
-                    'confirmation_pending': False,
-                    'original_prompt': prompt,
-                    'model': model,
-                    'effort': effort,
-                    'image_paths': saved_image_paths,
-                    **guest_extra,
-                }
+            active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})
+            should_queue = bool(
+                task.get('status') == 'running'
+                or active_in_flight
+                or (previous and previous.get('status') == 'waiting_session')
+            )
+            if should_queue:
+                q_items = enqueue_cli_followup(self.server, session_id, spec)
+                if not active_in_flight:
+                    head = q_items[0]
+                    self.server.followups[session_id] = {
+                        'provider': 'codex',
+                        'status': 'waiting_session',
+                        'notice': '已排队：Codex 当前这一轮结束时立即通过 App Server 自动接力执行。',
+                        'error': None,
+                        'approval': None,
+                        'updated_at': now,
+                        'submitted_at': head.get('created_at') or now,
+                        'client_request_id': head.get('request_id') or request_id,
+                        'confirmation_stage': head.get('stage'),
+                        'confirmation_pending': False,
+                        'original_prompt': head.get('clean_prompt') or prompt,
+                        'model': head.get('model'),
+                        'effort': head.get('effort'),
+                        'image_paths': [str(p) for p in (head.get('image_paths') or [])],
+                        **guest_extra,
+                    }
             else:
                 self.server.followups[session_id] = {
                     'provider': 'codex',
@@ -1016,6 +1244,7 @@ class FollowupHandlers:
             'client_request_id': request_id,
             'queued': not launch_now,
             'followup': public_followup,
+            'queued_messages': self._public_queued_messages(session_id),
             'outbox': outbox_items,
         })
 

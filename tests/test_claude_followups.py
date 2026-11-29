@@ -230,14 +230,18 @@ class ClaudeFollowupTests(unittest.TestCase):
         self.assertEqual((status, res['queued']), (202, True))
         self.assertEqual(self.state()['status'], 'waiting_session')
 
-        # Duplicate request ID returns duplicate=True; concurrent second request returns 409; invalid model returns 400
+        # Duplicate request ID returns duplicate=True; a second distinct message appends to the queue; invalid model returns 400
         dup_status, dup_val = self.followup()
         self.assertEqual((dup_status, dup_val['duplicate']), (202, True))
-        self.assertEqual(self.followup(request_id='req-00000002')[0], 409)
+        st2, res2 = self.followup(request_id='req-00000002')
+        self.assertEqual((st2, res2['queued']), (202, True))
+        self.assertEqual(len(res2['queued_messages']), 2)
         self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup',
                                    {'prompt': 'x', 'client_request_id': 'req-00000003', 'model': 'gpt-5'})[0], 400)
 
-        # Cancel queued follow-up before Desktop App finishes
+        # Cancel second queued item by ID, then cancel remaining queued follow-up before Desktop App finishes
+        self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup', {'cancel': True, 'request_id': 'req-00000002'})[0], 200)
+        self.assertEqual(self.state()['status'], 'waiting_session')
         self.assertEqual(self.call('POST', f'/api/sessions/{self.sid}/followup', {'cancel': True})[0], 200)
         self.assertEqual(self.state()['status'], 'canceled')
 

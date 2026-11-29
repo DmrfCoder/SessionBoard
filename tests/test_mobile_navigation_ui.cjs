@@ -594,28 +594,29 @@ test('Double-tapping ‹ 任务 only pops once and broken WebView falls back aft
   assert.equal(h2.hist.location.pathname + h2.hist.location.search, '/board/');
 });
 
-test('Direct deep link (/?task=<uuid>) returns to list via replaceState without exiting WebView', async () => {
+test('Direct deep link (/?task=<uuid>) seeds [List, Detail] so native back returns to list without exiting WebView', async () => {
   const h = createHarness({mobile: true, initialUrl: `/board/?task=${TASK_A}`});
-  assert.equal(h.hist.entries.length, 1);
-  assert.equal(h.hist.index, 0);
-  assert.deepEqual(h.hist.history.state, {sbNav: 'detail', fromList: false, taskId: TASK_A});
+  assert.equal(h.hist.entries.length, 2, 'mobile deep link must seed a synthetic List base beneath Detail');
+  assert.equal(h.hist.index, 1);
+  assert.deepEqual(h.hist.entries[0].state, {sbNav: 'list', syntheticBase: true});
+  assert.equal(h.hist.entries[0].url, '/board/');
+  assert.deepEqual(h.hist.history.state, {sbNav: 'detail', fromList: true, taskId: TASK_A});
   assert.equal(vm.runInContext('selected', h.scope), TASK_A);
   assert.equal(h.shell.classList.contains('mobile-detail'), true);
 
-  // Jumping to another task while in a deep-linked detail preserves fromList: false
+  // Jumping to another task while in a deep-linked detail replaces index 1 and keeps fromList: true
   h.scope.navigateToTask(TASK_B, true);
-  assert.equal(h.hist.entries.length, 1);
-  assert.deepEqual(h.hist.history.state, {sbNav: 'detail', fromList: false, taskId: TASK_B});
+  assert.equal(h.hist.entries.length, 2);
+  assert.equal(h.hist.index, 1);
+  assert.deepEqual(h.hist.history.state, {sbNav: 'detail', fromList: true, taskId: TASK_B});
 
-  // Tapping ‹ 任务 must use replaceState rather than history.back()
-  h.controls.get('mobile-back').dispatch('click');
+  // Pressing Feishu/browser native Back returns cleanly to Session List without exiting WebView
+  h.hist.nativeBack();
   await flushMicrotasks();
-  assert.equal(h.hist.backCalls, 0);
   assert.equal(h.hist.exitedWebView, false);
-  assert.equal(h.hist.entries.length, 1);
+  assert.equal(h.hist.entries.length, 2);
   assert.equal(h.hist.index, 0);
   assert.equal(h.hist.location.pathname + h.hist.location.search, '/board/');
-  assert.deepEqual(h.hist.history.state, {sbNav: 'list'});
   assert.equal(vm.runInContext('selected', h.scope), null);
   assert.equal(h.shell.classList.contains('mobile-detail'), false);
 
@@ -624,10 +625,36 @@ test('Direct deep link (/?task=<uuid>) returns to list via replaceState without 
   assert.equal(h.hist.entries.length, 2);
   assert.equal(h.hist.index, 1);
   assert.deepEqual(h.hist.history.state, {sbNav: 'detail', fromList: true, taskId: TASK_C});
+  const backsBefore = h.hist.backCalls;
   h.controls.get('mobile-back').dispatch('click');
   await flushMicrotasks();
-  assert.equal(h.hist.backCalls, 1);
+  assert.equal(h.hist.backCalls, backsBefore + 1);
   assert.equal(h.hist.index, 0);
+});
+
+test('exitMobileBoard invokes Feishu container close bridge or falls back gracefully, and mobile-back renders × icon', () => {
+  const h = createHarness({mobile: true, initialUrl: `/board/?task=${TASK_A}`});
+  let feishuClosed = 0;
+  h.scope.window = {h5sdk: {biz: {navigation: {close() { feishuClosed++; }}}}};
+  h.scope.exitMobileBoard();
+  assert.equal(feishuClosed, 1, 'should call Feishu h5sdk.biz.navigation.close when available');
+
+  let windowClosed = 0;
+  const syncEl = h.scope.$('sync-state');
+  h.scope.window = {close() { windowClosed++; }};
+  h.scope.exitMobileBoard();
+  assert.equal(windowClosed, 1, 'should call window.close() when no container bridge is present');
+  h.flushTimers(220);
+  assert.equal(syncEl.hidden, false, 'should show fallback hint when container blocks script close');
+  assert.match(syncEl.textContent, /顶部原生 × 退出/);
+
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const repoRoot = path.resolve(__dirname, '..');
+  const html = fs.readFileSync(path.join(repoRoot, 'web', 'src', 'index.html'), 'utf8');
+  assert.match(html, /id="mobile-back"[^>]*aria-label="退出看板"/);
+  const bootJs = fs.readFileSync(path.join(repoRoot, 'web', 'src', 'legacy', 'boot.js'), 'utf8');
+  assert.match(bootJs, /\$\('mobile-back'\)\.addEventListener\('click',[^\n]*exitMobileBoard/);
 });
 
 test('Draft flows (.project-new, #create-new-task, sendDraft, and stale forward) maintain clean 2-level stack', async () => {

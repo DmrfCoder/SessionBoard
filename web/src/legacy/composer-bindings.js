@@ -63,7 +63,9 @@ $('form').addEventListener('submit',event=>{
   if(!id||(!prompt&&!pendingPhotos.length)||busy)return;
   if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return;
   const isGuest=typeof isShareGuest==='function'&&isShareGuest();
-  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const currentTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  const willQueue=!!($('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&(currentTask?.status==='running'||['starting','running','waiting_relay','waiting_session'].includes(followup?.status)));
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   pendingPhotos=[];

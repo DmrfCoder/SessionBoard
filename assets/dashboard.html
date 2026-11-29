@@ -191,6 +191,7 @@
 .detail{display:flex;flex-direction:column;min-width:0;min-height:0;overflow-x:hidden;background:var(--bg-surface);position:relative}
 .detail-head{position:relative;z-index:30;min-height:58px;padding:8px 20px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;gap:12px;flex:none;background:rgba(255,255,255,.94);backdrop-filter:blur(12px)}
 .mobile-back{display:none;align-items:center;justify-content:center;width:32px;height:32px;margin-left:-6px;border:0;border-radius:8px;background:transparent;color:var(--text-primary);font-size:22px;line-height:1;cursor:pointer;flex:none}
+.mobile-back svg{width:17px;height:17px;display:block;pointer-events:none}
 .mobile-back:hover{background:var(--bg-muted)}
 .detail-title-wrap{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .detail-title-line{display:flex;align-items:center;gap:5px;min-width:0}
@@ -460,6 +461,49 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .question-notice:empty{margin-top:0}
 .question-panel .question-notice+.question-submit{margin-top:8px}
 
+.queued-panel{margin-bottom:8px;border:1px solid var(--border-default);border-radius:14px;background:var(--bg-canvas);overflow:hidden;box-shadow:0 2px 10px rgba(15,23,42,.04)}
+.queued-panel[hidden]{display:none!important}
+.queued-head{display:flex;align-items:center}
+.queued-toggle{width:100%;border:0;background:transparent;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;color:var(--text-primary);font:inherit;text-align:left;transition:background .12s ease}
+.queued-toggle:hover{background:var(--bg-hover)}
+.queued-title-row{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+.queued-title{font-size:12.5px;font-weight:620;color:var(--text-primary);white-space:nowrap}
+.queued-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font-size:11px;font-weight:680;line-height:1;flex:none}
+.queued-sub{font-size:11.5px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queued-chevron{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;color:var(--text-tertiary);flex:none;transition:transform .16s ease}
+.queued-chevron svg{width:14px;height:14px}
+.queued-panel.is-collapsed .queued-chevron{transform:rotate(-90deg)}
+.queued-list{border-top:1px solid var(--border-subtle);background:var(--bg-surface);max-height:216px;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+.queued-list[hidden]{display:none!important}
+.queued-item{display:flex;align-items:center;gap:10px;padding:9px 10px 9px 12px;min-width:0}
+.queued-item+.queued-item{border-top:1px solid var(--border-subtle)}
+.queued-item.is-pending{opacity:.72}
+.queued-item.is-editing{align-items:flex-start}
+.queued-thumbs{display:flex;align-items:center;gap:5px;flex:none}
+.queued-thumb{position:relative;width:36px;height:36px;padding:0;border:1px solid var(--border-default);border-radius:7px;overflow:hidden;background:var(--bg-canvas);cursor:pointer;flex:none;display:inline-flex;align-items:center;justify-content:center}
+.queued-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.queued-thumb.is-img-loading::after{content:"";width:12px;height:12px;border:1.5px solid var(--border-strong);border-top-color:var(--status-run);border-radius:50%;animation:img-spin .75s linear infinite}
+.queued-thumb.is-img-loading img{opacity:0}
+.queued-thumb-more{font-size:11px;font-weight:620;color:var(--text-tertiary);padding:0 3px}
+.queued-item-text{flex:1;min-width:0;font-size:13px;line-height:1.48;color:var(--text-primary);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.queued-item-text.is-empty{color:var(--text-tertiary);font-style:italic}
+.queued-item-actions{display:flex;align-items:center;gap:2px;flex:none}
+.queued-act-btn{width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text-tertiary);display:inline-grid;place-items:center;cursor:pointer;transition:background .12s ease,color .12s ease}
+.queued-act-btn svg{width:14.5px;height:14.5px;pointer-events:none}
+.queued-act-btn:hover:not(:disabled){background:var(--bg-hover);color:var(--text-primary)}
+.queued-act-btn.is-send:hover:not(:disabled){background:var(--blue-50);color:#1D4ED8}
+.queued-act-btn.is-del:hover:not(:disabled){background:var(--red-50);color:var(--status-err)}
+.queued-act-btn:disabled{opacity:.42;cursor:not-allowed}
+.queued-edit-wrap{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.queued-edit-input{box-sizing:border-box;width:100%;min-height:54px;max-height:140px;padding:7px 9px;border:1px solid var(--accent-ink);border-radius:9px;background:var(--bg-surface);color:var(--text-primary);font:inherit;font-size:13px;line-height:1.48;resize:vertical;outline:none;box-shadow:0 0 0 2.5px rgba(24,24,27,.07)}
+.queued-edit-actions{display:flex;justify-content:flex-end;gap:6px}
+.queued-edit-cancel,.queued-edit-save{height:27px;padding:0 11px;border-radius:7px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:background .12s ease,border-color .12s ease}
+.queued-edit-cancel{border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary)}
+.queued-edit-cancel:hover:not(:disabled){background:var(--bg-hover);color:var(--text-primary)}
+.queued-edit-save{border:0;background:var(--accent-ink);color:#fff}
+.queued-edit-save:hover:not(:disabled){background:var(--accent-ink-hover)}
+.queued-edit-cancel:disabled,.queued-edit-save:disabled{opacity:.5;cursor:default}
+
 .composer-card{border:1px solid var(--border-default);border-radius:16px;background:var(--bg-surface);box-shadow:var(--shadow-composer);overflow:hidden;transition:border-color .15s ease,box-shadow .15s ease}
 .composer-card:focus-within{border-color:var(--accent-ink);box-shadow:0 0 0 3px rgba(24,24,27,.06),0 8px 24px rgba(15,23,42,.07)}
 .composer-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;padding:6px 14px;background:var(--bg-canvas);border-bottom:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-secondary)}
@@ -564,7 +608,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .ios-switch-wrap input:disabled+.ios-switch-track{opacity:.5}
 
 /* Drafting state */
-.drafting #relay-state,.drafting #question-panel,.drafting #reopen-question-btn,.drafting #retry-turn-btn,.drafting .confirm-row{display:none!important}
+.drafting #relay-state,.drafting #question-panel,.drafting #queued-panel,.drafting #reopen-question-btn,.drafting #retry-turn-btn,.drafting .confirm-row{display:none!important}
 .drafting .composer-toolbar:has(.followup-state:empty):has(#permission-control[hidden]){display:none!important}
 .drafting:not(.draft-claude) .settings-toggle,.drafting:not(.draft-claude) #settings-panel{display:none!important}
 .draft-intro{max-width:520px;margin:9vh auto 0;text-align:center;color:var(--text-secondary)}
@@ -805,6 +849,13 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 
   /* Unified Mobile Floating Composer */
   .composer-area{flex:none;max-height:calc(var(--board-viewport-height,100dvh) * .65);overflow-y:visible;padding:6px 12px calc(10px + env(safe-area-inset-bottom));background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 20%)}
+  .queued-panel{margin-bottom:6px;border-radius:14px}
+  .queued-toggle{padding:7px 11px}
+  .queued-list{max-height:152px}
+  .queued-item{padding:8px 8px 8px 10px;gap:8px}
+  .queued-thumb{width:32px;height:32px}
+  .queued-item-text{font-size:13.5px;-webkit-line-clamp:2}
+  .queued-act-btn{width:30px;height:30px}
   .composer-card{border-radius:20px;border-color:var(--border-default);box-shadow:0 4px 18px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.03)}
   .composer-toolbar{padding:5px 12px;gap:4px 8px;background:#FAFAFB}
   .compose-box textarea{min-height:38px;max-height:112px;padding:10px 14px 4px;font-size:16px;line-height:1.45}
@@ -841,6 +892,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .keyboard-open .settings-toggle{display:none!important}
   .keyboard-open .compose-box .send{order:3;height:34px;padding:0 13px;border-radius:999px;font-size:12.5px}
   .keyboard-open .question-panel{max-height:calc(var(--board-viewport-height,100dvh) * .42)}
+  .keyboard-open .queued-list{max-height:92px}
 
   .file-preview-modal{padding:0}.file-preview-sheet{width:100%;height:100%;max-height:100%;border-radius:0}.file-preview-body{padding:14px}.file-preview-head{padding:10px;gap:6px}.preview-gallery{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
   #messages .markdown img:not(.inline-code-image-thumb):not(.attachments img),#messages .process-content img:not(.inline-code-image-thumb):not(.attachments img){max-width:min(168px,100%);max-height:144px}
@@ -861,7 +913,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .lightbox-prev{left:8px}
   .lightbox-next{right:8px}
 }
-@media(max-width:760px){.detail-title-input,.row-title-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
+@media(max-width:760px){.detail-title-input,.row-title-input,.queued-edit-input,.question-panel textarea,.question-panel input:not([type=checkbox]):not([type=radio]),.modal select,.modal textarea,.modal input:not([type=checkbox]):not([type=radio]),.folder-new input,.composer-options select,.claude-controls select,.draft-options select{font-size:16px}}
 @media(max-width:600px){
   .file-preview-head{gap:6px;padding:8px 10px;flex-wrap:wrap}
   .file-preview-heading{min-width:110px}
@@ -1799,7 +1851,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 </head>
 <body><main class="shell" id="shell">
   <aside class="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><span class="sidebar-search-icon" aria-hidden="true">⌕</span><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、项目、目录或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div><nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav><footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap" id="quota-bar-wrap"><div class="quota-backdrop" id="quota-backdrop" hidden></div><div class="quotas" id="quotas-detail" hidden><div class="quota" id="codex-quota" title="Codex 账号的用量窗口，约每分钟更新；不是固定 Token 总量"><div class="quota-title" data-host="codex">Codex 剩余</div><div class="quota-windows" id="quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="claude-quota" title="Claude 账号的用量窗口，通过 claude /usage 或状态栏同步"><div class="quota-title" data-host="claude">Claude 剩余</div><div class="quota-windows" id="claude-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div><div class="quota" id="antigravity-quota" title="Antigravity 账号的剩余配额窗口，通过官方 agy 状态栏同步"><div class="quota-title" data-host="antigravity">Antigravity 剩余</div><div class="quota-windows" id="antigravity-quota-windows"><span class="quota-unavailable">正在读取…</span></div></div></div><button class="quota-strip" id="quota-summary-bar" type="button" aria-expanded="false" aria-controls="quotas-detail" title="点击展开详细重置倒计时与手动刷新"><span class="quota-pill" id="quota-pill-codex" data-host="codex"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-claude" data-host="claude"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></span><span class="quota-divider" aria-hidden="true"></span><span class="quota-pill" id="quota-pill-antigravity" data-host="antigravity"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></span></button></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button></div></footer></aside>
-  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="返回任务列表">‹</button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><header class="detail-head" id="detail-head" hidden><button class="mobile-back" id="mobile-back" type="button" aria-label="退出看板" title="退出看板"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4.5 4.5 13.5 13.5M13.5 4.5 4.5 13.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span id="detail-usage"></span></div></div><div class="detail-actions"><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="跳到最新消息" title="跳到最新消息"><span class="scroll-bottom-arrow" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v10.5"/><path d="m4.5 9.8 4.5 4.5 4.5-4.5"/></svg></span><span class="scroll-bottom-label" id="scroll-bottom-label" hidden>有新消息</span></button><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -1810,6 +1862,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       <div class="permission-readonly-note" id="permission-readonly-note" role="note" hidden></div>
       <div class="permission-panel" id="permission-panel" hidden role="region" aria-label="本会话权限档位"></div>
       <div class="share-readonly-footer" id="share-readonly-footer" hidden>当前为仅查看分享链接，你可以实时浏览对话内容；如需参与讨论，请联系机主开启可对话权限。</div>
+      <section class="queued-panel" id="queued-panel" hidden aria-label="排队待发消息"><div class="queued-head"><button class="queued-toggle" id="queued-toggle" type="button" aria-expanded="true" aria-controls="queued-list"><span class="queued-title">排队消息</span><span class="queued-count" id="queued-count">0</span><span class="queued-sub">本轮结束后自动发送</span><span class="queued-chevron" aria-hidden="true">⌄</span></button></div><div class="queued-list" id="queued-list"></div></section>
       <div class="composer-card" id="composer-card">
         <div class="composer-toolbar" id="composer-toolbar"><div class="relay-state connected" id="relay-state" role="status" title="当前任务的追问执行通道">本机 CLI：就绪</div><div class="followup-state" id="followup-state" role="status"></div><button class="retry-turn-btn" id="retry-turn-btn" type="button" hidden>重试</button><button class="reopen-question-btn" id="reopen-question-btn" type="button" hidden>展开待回答问题</button><div class="composer-toolbar-controls"><div class="permission-control" id="permission-control" hidden><button class="permission-pill" id="permission-pill" type="button" aria-expanded="false" aria-controls="permission-panel" aria-label="当前会话权限档位"><span class="permission-dot" aria-hidden="true"></span><span class="permission-pill-label" id="permission-pill-label">每次询问</span><span class="permission-override-tag" id="permission-override-tag" hidden>本会话</span><span class="chevron" id="permission-pill-chevron" aria-hidden="true">⌄</span></button></div></div></div>
         <div class="quote-preview" id="quote-preview" hidden><div class="quote-preview-text" id="quote-preview-text"></div><button type="button" id="clear-quote" aria-label="取消引用">取消引用</button></div>
@@ -13366,7 +13419,7 @@ function createConversationScroller(view, content){
 const conversationScroller=createConversationScroller(conversation,messages),messageNodes=new Map(),sessionNodeCaches=new Map(),SESSION_NODE_CACHE_LIMIT=8;
 let selectionGeneration=0;
 const dateTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}), idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,busy=false,busySlow=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
+let tasks=[],selected=null,shownRevision=-1,renderedCount=0,lastWasProcess=false,lastSelectedRunning=null,listSignature='',followup=null,queuedMessages=[],queuedCollapsed=false,queuedEditingId=null,queuedBusyId=null,busy=false,busySlow=false,pendingRead=false,antigravityStatus=null,transportSwitching=false;
 let serverMessages=[],currentTurnMetrics=null,quote=null,interruptBusy=false,interruptNotice='',confirmationBySession=new Map(),optimisticBySession=new Map(),pendingPhotos=[],readingIds=new Set();
 const finalOnlyKey='codex-session-board-final-only:';
 let finalOnly=false;
@@ -17091,6 +17144,7 @@ function retryableTurnError(task){
   if(activeFollowup?.confirmation_pending)return null;
   const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
   if(optList.some(x=>['pending','sending','queued'].includes(x.state)))return null;
+  if(typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)&&queuedMessages.length)return null;
   const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
 
   if(activeFollowup?.status==='failed'){
@@ -17321,28 +17375,357 @@ function claudeStateText(task){
   return activeFollowup?.notice||'';
 }
 
+let queuedEditDraft='';
+const QUEUED_SEND_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10"/><path d="M9 4l4 4-4 4"/></svg>';
+const QUEUED_EDIT_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/></svg>';
+const QUEUED_DEL_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10"/><path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5"/><path d="M4.5 4.5l.6 8.2a1.3 1.3 0 0 0 1.3 1.3h3.2a1.3 1.3 0 0 0 1.3-1.3l.6-8.2"/></svg>';
+
+function currentQueuedItems(task){
+  const sid=task?.session_id||(typeof selected!=='undefined'?selected:'');
+  if(!sid||(typeof draft!=='undefined'&&draft))return [];
+  if(typeof isShareGuest==='function'&&isShareGuest())return [];
+  if(task?.provider==='trae')return [];
+  const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
+  const optById=new Map(optList.map(x=>[x.requestId,x]));
+  const serverList=typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)?queuedMessages:[];
+  const out=[];
+  const seen=new Set();
+  for(const row of serverList){
+    if(!row||!row.request_id)continue;
+    seen.add(row.request_id);
+    const local=optById.get(row.request_id);
+    out.push({
+      request_id:row.request_id,
+      text:typeof row.text==='string'?row.text:(local?.text||''),
+      images:Array.isArray(row.images)?row.images:(Array.isArray(local?.images)?local.images:[]),
+      localPhotos:Array.isArray(local?.photos)?local.photos:[],
+      quote:row.quote||local?.quote||null,
+      pendingSend:false,
+    });
+  }
+  for(const item of optList){
+    if(!item||!item.requestId||seen.has(item.requestId))continue;
+    const isLocalPendingQueue=!!(item.willQueue&&(item.state==='pending'||item.state==='sending'));
+    const isFallbackQueued=item.state==='queued'&&serverList.length===0;
+    if(!isLocalPendingQueue&&!isFallbackQueued)continue;
+    seen.add(item.requestId);
+    out.push({
+      request_id:item.requestId,
+      text:typeof item.text==='string'?item.text:'',
+      images:Array.isArray(item.images)?item.images:[],
+      localPhotos:Array.isArray(item.photos)?item.photos:[],
+      quote:item.quote||null,
+      pendingSend:isLocalPendingQueue,
+    });
+  }
+  return out;
+}
+
+function toggleQueuedPanelCollapsed(){
+  if(typeof queuedCollapsed==='undefined')return;
+  queuedCollapsed=!queuedCollapsed;
+  const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===selected):null;
+  renderQueuedPanel(current);
+}
+
+function buildQueuedThumbs(entry){
+  const localPhotos=Array.isArray(entry.localPhotos)?entry.localPhotos:[];
+  const serverImages=Array.isArray(entry.images)?entry.images:[];
+  const count=Math.max(localPhotos.length,serverImages.length);
+  if(!count)return null;
+  const strip=document.createElement('div');
+  strip.className='queued-thumbs';
+  const visible=Math.min(count,4);
+  for(let i=0;i<visible;i++){
+    const photo=localPhotos[i];
+    const meta=serverImages[i];
+    const thumb=document.createElement('button');
+    thumb.type='button';
+    thumb.className='queued-thumb';
+    const alt=meta?.alt||photo?.file?.name||('图片 '+(i+1));
+    thumb.title=alt;
+    thumb.setAttribute('aria-label',alt);
+    const img=document.createElement('img');
+    img.alt=alt;
+    img.decoding='async';
+    if(photo?.url){
+      img.src=photo.url;
+      thumb.addEventListener('click',()=>{if(typeof openLightbox==='function')openLightbox(photo.url,alt)});
+    }else if(meta?.url){
+      if(typeof attachManagedImage==='function'){
+        attachManagedImage(img,thumb,meta.url,{lazy:false});
+      }else{
+        img.src=meta.url;
+      }
+      thumb.addEventListener('click',()=>{
+        const shown=img.currentSrc||img.src||'';
+        if(shown&&typeof openLightbox==='function')openLightbox(shown,alt);
+        else if(typeof Tatai!=='undefined'&&Tatai.net?.image&&typeof openLightbox==='function')Tatai.net.image(meta.url,url=>openLightbox(url,alt));
+      });
+    }
+    thumb.append(img);
+    strip.append(thumb);
+  }
+  if(count>visible){
+    const more=document.createElement('span');
+    more.className='queued-thumb-more';
+    more.textContent='+'+(count-visible);
+    strip.append(more);
+  }
+  return strip;
+}
+
+function renderQueuedPanel(task){
+  const panel=$('queued-panel');
+  if(!panel)return false;
+  const items=currentQueuedItems(task);
+  if(!items.length){
+    panel.hidden=true;
+    panel.dataset.sig='';
+    if(typeof queuedEditingId!=='undefined'&&queuedEditingId){queuedEditingId=null;queuedEditDraft=''}
+    return false;
+  }
+  if(typeof queuedEditingId!=='undefined'&&queuedEditingId&&!items.some(x=>x.request_id===queuedEditingId)){
+    queuedEditingId=null;
+    queuedEditDraft='';
+  }
+  const collapsed=typeof queuedCollapsed!=='undefined'?!!queuedCollapsed:false;
+  const editingId=typeof queuedEditingId!=='undefined'?queuedEditingId:null;
+  const busyId=typeof queuedBusyId!=='undefined'?queuedBusyId:null;
+  const countEl=$('queued-count'),toggleBtn=$('queued-toggle'),listEl=$('queued-list'),subEl=$('queued-sub');
+  if(countEl)countEl.textContent=String(items.length);
+  if(subEl)subEl.textContent='本轮结束后自动发送';
+  if(toggleBtn)toggleBtn.setAttribute('aria-expanded',String(!collapsed));
+  panel.classList.toggle('is-collapsed',collapsed);
+  panel.hidden=false;
+  if(listEl)listEl.hidden=collapsed;
+  const sig=JSON.stringify([
+    collapsed,
+    editingId,
+    busyId,
+    items.map(x=>[x.request_id,x.text,x.pendingSend,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url)]),
+  ]);
+  if(panel.dataset.sig===sig)return true;
+  panel.dataset.sig=sig;
+  if(!listEl||collapsed)return true;
+  const rows=items.map(entry=>{
+    const row=document.createElement('div');
+    row.className='queued-item'+(entry.pendingSend?' is-pending':'')+(editingId===entry.request_id?' is-editing':'');
+    row.dataset.requestId=entry.request_id;
+    const thumbs=buildQueuedThumbs(entry);
+    if(thumbs)row.append(thumbs);
+    if(editingId===entry.request_id){
+      const editWrap=document.createElement('div');
+      editWrap.className='queued-edit-wrap';
+      const ta=document.createElement('textarea');
+      ta.className='queued-edit-input';
+      ta.rows=2;
+      ta.value=queuedEditDraft!==''?queuedEditDraft:entry.text;
+      ta.placeholder='编辑排队消息内容…';
+      ta.disabled=busyId===entry.request_id;
+      ta.addEventListener('input',()=>{queuedEditDraft=ta.value});
+      ta.addEventListener('keydown',ev=>{
+        if(ev.key==='Escape'){
+          ev.preventDefault();
+          queuedEditingId=null;
+          queuedEditDraft='';
+          renderQueuedPanel(task);
+        }else if(ev.key==='Enter'&&(ev.metaKey||ev.ctrlKey)){
+          ev.preventDefault();
+          saveEditedQueuedMessage(entry.request_id,ta.value);
+        }
+      });
+      const btns=document.createElement('div');
+      btns.className='queued-edit-actions';
+      const cancelBtn=document.createElement('button');
+      cancelBtn.type='button';
+      cancelBtn.className='queued-edit-cancel';
+      cancelBtn.textContent='取消';
+      cancelBtn.disabled=busyId===entry.request_id;
+      cancelBtn.addEventListener('click',()=>{
+        queuedEditingId=null;
+        queuedEditDraft='';
+        renderQueuedPanel(task);
+      });
+      const saveBtn=document.createElement('button');
+      saveBtn.type='button';
+      saveBtn.className='queued-edit-save';
+      saveBtn.textContent=busyId===entry.request_id?'保存中…':'保存';
+      saveBtn.disabled=busyId===entry.request_id;
+      saveBtn.addEventListener('click',()=>saveEditedQueuedMessage(entry.request_id,ta.value));
+      btns.append(cancelBtn,saveBtn);
+      editWrap.append(ta,btns);
+      row.append(editWrap);
+      if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>{ta.focus();ta.setSelectionRange?.(ta.value.length,ta.value.length)});
+    }else{
+      const textWrap=document.createElement('div');
+      textWrap.className='queued-item-text'+(entry.text?'':' is-empty');
+      const display=entry.text||(entry.images.length||entry.localPhotos.length?'（仅图片消息）':'（空消息）');
+      textWrap.textContent=display;
+      textWrap.title=entry.text||display;
+      row.append(textWrap);
+      const actions=document.createElement('div');
+      actions.className='queued-item-actions';
+      const isBusy=entry.pendingSend||busyId===entry.request_id;
+      const sendNowBtn=document.createElement('button');
+      sendNowBtn.type='button';
+      sendNowBtn.className='queued-act-btn is-send';
+      sendNowBtn.dataset.queuedAct='send-now';
+      sendNowBtn.setAttribute('aria-label','立即发送');
+      sendNowBtn.title='立即发送（中断当前轮并立刻执行这条）';
+      sendNowBtn.innerHTML=QUEUED_SEND_SVG;
+      sendNowBtn.disabled=isBusy;
+      sendNowBtn.addEventListener('click',()=>sendQueuedMessageNow(entry.request_id));
+      const editBtn=document.createElement('button');
+      editBtn.type='button';
+      editBtn.className='queued-act-btn is-edit';
+      editBtn.dataset.queuedAct='edit';
+      editBtn.setAttribute('aria-label','编辑排队消息');
+      editBtn.title='编辑';
+      editBtn.innerHTML=QUEUED_EDIT_SVG;
+      editBtn.disabled=isBusy;
+      editBtn.addEventListener('click',()=>{
+        queuedEditingId=entry.request_id;
+        queuedEditDraft=entry.text||'';
+        renderQueuedPanel(task);
+      });
+      const delBtn=document.createElement('button');
+      delBtn.type='button';
+      delBtn.className='queued-act-btn is-del';
+      delBtn.dataset.queuedAct='delete';
+      delBtn.setAttribute('aria-label','删除排队消息');
+      delBtn.title='删除';
+      delBtn.innerHTML=QUEUED_DEL_SVG;
+      delBtn.disabled=isBusy;
+      delBtn.addEventListener('click',()=>deleteQueuedMessage(entry.request_id));
+      actions.append(sendNowBtn,editBtn,delBtn);
+      row.append(actions);
+    }
+    return row;
+  });
+  listEl.replaceChildren(...rows);
+  return true;
+}
+
+function applyQueuedActionResponse(id,data){
+  if(selected!==id||!data||typeof data!=='object')return;
+  if('followup' in data)followup=data.followup||null;
+  if(typeof queuedMessages!=='undefined'&&Array.isArray(data.queued_messages))queuedMessages=data.queued_messages;
+  if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox);
+}
+
+async function deleteQueuedMessage(reqId){
+  const id=selected;
+  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+  showTask();
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true,request_id:reqId})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'删除失败');
+    if(typeof queuedEditingId!=='undefined'&&queuedEditingId===reqId){queuedEditingId=null;queuedEditDraft=''}
+    applyQueuedActionResponse(id,data);
+    if(typeof optimisticItems==='function'){
+      const opt=optimisticItems(id);
+      const idx=opt.findIndex(x=>x.requestId===reqId);
+      if(idx>=0){
+        for(const photo of opt[idx].photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
+        opt.splice(idx,1);
+      }
+    }
+    if(typeof renderConversation==='function')renderConversation();
+  }catch(e){
+    if(selected===id)followup={...(followup||{}),notice:e.message};
+  }finally{
+    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
+    if(selected===id)showTask();
+  }
+}
+
+async function saveEditedQueuedMessage(reqId,nextText){
+  const id=selected;
+  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
+  const cleaned=String(nextText||'').trim();
+  const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  const entry=currentQueuedItems(current).find(x=>x.request_id===reqId);
+  if(!cleaned&&!(entry?.images?.length||entry?.localPhotos?.length)){
+    if(selected===id){followup={...(followup||{}),notice:'排队消息内容不能为空'};showTask()}
+    return;
+  }
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+  showTask();
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({edit_queued:reqId,prompt:cleaned})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'保存失败');
+    if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
+    queuedEditDraft='';
+    applyQueuedActionResponse(id,data);
+    if(typeof optimisticItems==='function'){
+      const opt=optimisticItems(id).find(x=>x.requestId===reqId);
+      if(opt)opt.text=cleaned;
+    }
+  }catch(e){
+    if(selected===id)followup={...(followup||{}),notice:e.message};
+  }finally{
+    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
+    if(selected===id)showTask();
+  }
+}
+
+async function sendQueuedMessageNow(reqId){
+  const id=selected;
+  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+  showTask();
+  let needInterrupt=false;
+  try{
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({send_now:reqId})});
+    const data=await readJson(response);
+    if(!response.ok)throw Error(data.error||'插队发送失败');
+    if(typeof queuedEditingId!=='undefined'&&queuedEditingId===reqId){queuedEditingId=null;queuedEditDraft=''}
+    applyQueuedActionResponse(id,data);
+    needInterrupt=!!data.need_interrupt;
+    if(typeof renderConversation==='function')renderConversation();
+  }catch(e){
+    if(selected===id)followup={...(followup||{}),notice:e.message};
+  }finally{
+    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
+    if(selected===id)showTask();
+  }
+  if(needInterrupt&&selected===id&&typeof interruptCurrent==='function'){
+    await interruptCurrent();
+  }
+}
+
 function renderClaudeComposer(task,action){
   const provider=task?.provider||'codex',hostLabel=provider==='antigravity'?'Antigravity':provider==='claude'?'Claude':'Codex';
   const agyApp=provider==='antigravity'&&!antigravityUsesCli();
+  const hasQueuedPanel=!!(typeof $==='function'&&$('queued-panel'));
+  const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
   const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
-  const blocked=busy||!task||cliActive||!!followup?.confirmation_pending;
+  const confirmPending=!!followup?.confirmation_pending;
+  const needsApproval=followup?.status==='needs_approval';
+  const canQueueWhileBusy=hasQueuedPanel&&!confirmPending&&!needsApproval;
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
-  // Running with nothing typed: the button stops the turn; typing while native App runs turns it back into "发送" (queued auto-relay).
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
-  const stoppable=(cliActive||(task?.status==='running'&&!waiting&&!typed));
+  const runningNow=cliActive||task?.status==='running';
+  const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting);
+  const showLegacyCancel=waiting&&!hasQueuedPanel;
+  const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(task?.status==='running'&&!typed));
   const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
   const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
-  const confirmPending=!!followup?.confirmation_pending;
-  action.dataset.mode=waiting?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
-  action.classList.toggle('stop-mode',waiting||stoppable);
-  action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!waiting));
-  action.textContent=showBusyLabel?'发送中…':waiting?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
-  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；若桌面端正在执行，输入内容后此按钮可排队下一条追问':'';
+  const blocked=busy||!task||confirmPending||(!allowQueueSend&&(cliActive||needsApproval));
+  action.dataset.mode=showLegacyCancel?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
+  action.classList.toggle('stop-mode',showLegacyCancel||stoppable);
+  action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!showLegacyCancel));
+  action.textContent=showBusyLabel?'发送中…':showLegacyCancel?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
+  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问':'';
   if(agyApp){
-    $('prompt').placeholder=waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，可先写下一条…':cliActive?'回复中，可先写好下一条…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
-    $('prompt').placeholder=waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'回复中，可先写好下一条…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
   }
 }
 
@@ -17371,6 +17754,7 @@ function renderShareGuestComposer(task){
   if($('permission-readonly-note'))$('permission-readonly-note').hidden=true;
   if($('approval'))$('approval').hidden=true;
   if($('confirmation-review'))$('confirmation-review').hidden=true;
+  if($('queued-panel')){$('queued-panel').hidden=true;$('queued-panel').dataset.sig=''}
   $('detail-id').replaceChildren(hostIcon(task?.provider),document.createTextNode(providerName(task?.provider)));
   if(ro)ro.hidden=!viewOnly;
   if(card)card.hidden=viewOnly;
@@ -17570,6 +17954,10 @@ function renderComposer(task){
   preview.hidden=!quote;
   $('quote-preview-text').textContent=quote?((quote.role==='user'?'使用者':providerName(task?.provider))+'：'+quote.text):'';
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForTask==='function')Tatai.approvals.renderPermissionForTask(task,{antigravityUsesCli:antigravityUsesCli()});
+  const queuedShown=renderQueuedPanel(task);
+  if(queuedShown&&state&&typeof state.textContent==='string'&&state.textContent.startsWith('已排队')){
+    state.textContent='';
+  }
   syncRetryTurnButton(task);
   syncQuestionReopenButton(task);
   syncSettingChips();
@@ -19417,7 +19805,10 @@ function renderConversation(){
     if(t>=1e9)nextRealServerTime=t
   }
   // Settled follow-ups stay at their chronological position; active in-flight ones stay at the end.
+  // Queued follow-ups are rendered in the dedicated #queued-panel card above the composer when present.
+  const hideQueuedInStream=!!(typeof renderQueuedPanel==='function'&&typeof $==='function'&&$('queued-panel')&&!(typeof isShareGuest==='function'&&isShareGuest())&&currentTask?.provider!=='trae');
   for(const item of optimisticItems(selected)){
+    if(hideQueuedInStream&&(item.state==='queued'||(item.willQueue&&(item.state==='pending'||item.state==='sending'))))continue;
     const group={key:'pending-'+item.requestId,optimistic:item};
     const itemTime=parseMsgTimeSec(item.createdAt);
     if(!SETTLED_STATES.has(item.state)){
@@ -19627,7 +20018,13 @@ async function loadMessages(){
     if(merged===null){fullReload=true;messagesAgain=true;return}
     let outboxChanged=false;
     let metricsChanged=false;
+    let queuedChanged=false;
     if('followup' in data){followup=data.followup||null}
+    if('queued_messages' in data&&typeof queuedMessages!=='undefined'){
+      const nextQueued=Array.isArray(data.queued_messages)?data.queued_messages:[];
+      if(JSON.stringify(queuedMessages)!==JSON.stringify(nextQueued))queuedChanged=true;
+      queuedMessages=nextQueued
+    }
     if('current_turn_metrics' in data&&typeof currentTurnMetrics!=='undefined'){
       const nextMetrics=data.current_turn_metrics||null;
       if(JSON.stringify(currentTurnMetrics)!==JSON.stringify(nextMetrics))metricsChanged=true;
@@ -19640,7 +20037,7 @@ async function loadMessages(){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
       if(outboxChanged||pruned||metricsChanged)renderConversation();
-      if(('followup' in data||metricsChanged)&&typeof showTask==='function')showTask();
+      if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
       showSync();
       maybeMarkSelectedRead(true);
       return
@@ -20188,6 +20585,9 @@ async function refreshFollowup(){
     const data=await fetchBoardJson('/api/sessions/'+id+'/followup');
     if(selected!==id)return;
     followup=data.followup;
+    if(typeof queuedMessages!=='undefined'){
+      queuedMessages=Array.isArray(data.queued_messages)?data.queued_messages:(Array.isArray(followup?.queued_messages)?followup.queued_messages:[]);
+    }
     const optimistic=optimisticItems(id),provider=selectedProvider();
     if(Array.isArray(data.outbox)){
       const changed=reconcileOutbox(id,data.outbox);
@@ -20387,14 +20787,24 @@ async function sendFollowup(item){
     item.fromServer=true;
     item.fromOutbox=true;
     item.retryOf='';
+    item.willQueue=!!data.queued;
     const defaultStatus=data.queued?'waiting_session':'starting';
     const nextFollowup=('followup' in data)?(data.followup||null):{status:defaultStatus,client_request_id:item.requestId};
-    if(selected===id)followup=nextFollowup;
+    if(selected===id){
+      followup=nextFollowup;
+      if(typeof queuedMessages!=='undefined'){
+        if(Array.isArray(data.queued_messages))queuedMessages=data.queued_messages;
+        else if(Array.isArray(nextFollowup?.queued_messages))queuedMessages=nextFollowup.queued_messages;
+      }
+    }
     if(queuedHost){
       if(data.delivery_uncertain){
         const uncertain={status:'failed',delivery_uncertain:true,client_request_id:item.requestId,error:'上次请求可能已送达，请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'};
         if(selected===id)followup=uncertain;
         updateClaudeDelivery(item,uncertain,provider)
+      }else if(data.queued){
+        item.state='queued';
+        item.error=''
       }else{
         updateClaudeDelivery(item,nextFollowup||{status:defaultStatus,client_request_id:item.requestId},provider)
       }
@@ -20409,6 +20819,7 @@ async function sendFollowup(item){
       await refreshFollowup()
     }
   }catch(e){
+    item.willQueue=false;
     if((!postedFollowup||clientRejected)&&prevRequestId!==item.requestId){
       item.requestId=prevRequestId;
       item.retryOf='';
@@ -20961,7 +21372,9 @@ $('form').addEventListener('submit',event=>{
   if(!id||(!prompt&&!pendingPhotos.length)||busy)return;
   if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return;
   const isGuest=typeof isShareGuest==='function'&&isShareGuest();
-  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const currentTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+  const willQueue=!!($('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&(currentTask?.status==='running'||['starting','running','waiting_relay','waiting_session'].includes(followup?.status)));
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   pendingPhotos=[];
@@ -21714,6 +22127,7 @@ function renderDraftComposer(){
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);
   if($('retry-turn-btn'))$('retry-turn-btn').hidden=true;
+  if($('queued-panel')){$('queued-panel').hidden=true;$('queued-panel').dataset.sig=''}
   if(draft.host==='team'&&typeof Tatai!=='undefined'&&Tatai.approvals?.hidePermissionControl)Tatai.approvals.hidePermissionControl();
   else if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.renderPermissionForDraft==='function')Tatai.approvals.renderPermissionForDraft(draft,{antigravityUsesCli:antigravityUsesCli()});
   syncSettingChips()
@@ -22597,6 +23011,7 @@ document.addEventListener('pointerdown',dismissDetailMoreIfOutside);
 document.addEventListener('click',dismissDetailMoreIfOutside);
 
 $('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
+$('queued-toggle')?.addEventListener('click',()=>{if(typeof toggleQueuedPanelCollapsed==='function')toggleQueuedPanelCollapsed()});
 $('retry-turn-btn')?.addEventListener('click',()=>{if(typeof retryFailedTurn==='function')retryFailedTurn()});
 $('reopen-question-btn')?.addEventListener('click',()=>{
   if($('reopen-question-btn')?.dataset?.mode==='nudge-question'){
@@ -22730,6 +23145,9 @@ function select(id,markAsRead=false,opts=null){
   serverMessages=[];
   if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
+  if(typeof queuedMessages!=='undefined')queuedMessages=[];
+  if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
   quote=null;
   questionGroups=[];
   questionSignature="";
@@ -22791,8 +23209,41 @@ let backPending=false,backFallbackTimer=0;
 
 function initNavigation(){
   const initialId=pathSelection(),preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
-  history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',location.pathname+location.search);
+  const detailUrl=location.pathname+location.search;
+  const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
+  if(initialId&&mobile&&!preservedFromList){
+    history.replaceState({sbNav:'list',syntheticBase:true},'',boardPath('/'));
+    history.pushState({sbNav:'detail',fromList:true,taskId:initialId},'',detailUrl)
+  }else{
+    history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',detailUrl)
+  }
   select(initialId,!!initialId)
+}
+
+function exitMobileBoard(){
+  closeTransientOverlays();
+  const win=typeof window!=='undefined'?window:null;
+  try{if(win?.h5sdk?.biz?.navigation?.close){win.h5sdk.biz.navigation.close();return}}catch(e){}
+  try{if(win?.tt?.closeWindow){win.tt.closeWindow();return}}catch(e){}
+  try{if(win?.Lark?.closeWindow){win.Lark.closeWindow();return}}catch(e){}
+  try{if(win?.WeixinJSBridge?.call){win.WeixinJSBridge.call('closeWindow');return}}catch(e){}
+  try{if(win&&typeof win.close==='function')win.close()}catch(e){}
+  if(typeof setTimeout==='function'){
+    setTimeout(()=>{
+      if(typeof document!=='undefined'&&document.hidden)return;
+      const syncEl=typeof $==='function'?$('sync-state'):null;
+      if(!syncEl)return;
+      syncEl.textContent='当前容器限制网页自动关闭，请点击顶部原生 × 退出';
+      syncEl.className='sync-state';
+      syncEl.hidden=false;
+      setTimeout(()=>{
+        if(syncEl.textContent==='当前容器限制网页自动关闭，请点击顶部原生 × 退出'){
+          syncEl.hidden=true;
+          if(typeof showSync==='function')showSync()
+        }
+      },2600)
+    },220)
+  }
 }
 
 function navigateToTask(id,markAsRead=true){
@@ -23845,6 +24296,9 @@ function handleComputerSwitched(detail){
   restoreComputerNodeCaches(nextId);
   confirmationBySession.clear();
   optimisticBySession.clear();
+  if(typeof queuedMessages!=='undefined')queuedMessages=[];
+  if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
+  if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
   readingIds.clear();
   if(typeof markedReadStamps!=='undefined'&&markedReadStamps?.clear)markedReadStamps.clear();
 
@@ -23987,7 +24441,7 @@ if(typeof addEventListener==='function'){
 
 $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
-$('mobile-back').addEventListener('click',navigateBackToList);
+$('mobile-back').addEventListener('click',typeof exitMobileBoard==='function'?exitMobileBoard:navigateBackToList);
 addEventListener('popstate',handlePopState);
 if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
 refresh();

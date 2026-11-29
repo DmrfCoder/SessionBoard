@@ -48,6 +48,35 @@ IMAGE_TYPES = {
     'image/webp': lambda data: data.startswith(b'RIFF') and data[8:12] == b'WEBP',
     'image/gif': lambda data: data.startswith((b'GIF87a', b'GIF89a')),
 }
+
+
+def _normalize_image_mime(mime_type):
+    if not isinstance(mime_type, str):
+        return ''
+    cleaned = mime_type.split(';', 1)[0].strip().lower()
+    if cleaned == 'image/jpg':
+        return 'image/jpeg'
+    return cleaned
+
+
+def _detect_image_mime(data, declared_mime=None):
+    """Verify bytes are a supported image and return their true MIME type.
+
+    Antigravity Desktop occasionally records `mime_type: "image/png"` in transcripts
+    even when it persists a JPEG `.jpg` under `.user_uploaded/`. Sniffing against the
+    allowlisted image magic bytes ensures valid images load while still rejecting
+    non-image files.
+    """
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return None
+    norm = _normalize_image_mime(declared_mime)
+    preferred = IMAGE_TYPES.get(norm)
+    if preferred is not None and preferred(data):
+        return norm
+    for candidate_mime, validator in IMAGE_TYPES.items():
+        if validator(data):
+            return candidate_mime
+    return None
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TEMPORARY_ROOTS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
 BACKGROUND_TASK_RE = re.compile(r'background task with task id:\s*([0-9a-fA-F-]+/task-\d+)')
@@ -496,7 +525,7 @@ def parse_line(record, pending_questions=None):
         for item in record.get('media') if isinstance(record.get('media'), list) else []:
             if not isinstance(item, dict):
                 continue
-            mime = item.get('mime_type') or item.get('mimeType')
+            mime = _normalize_image_mime(item.get('mime_type') or item.get('mimeType'))
             uri = item.get('uri')
             if mime in IMAGE_TYPES and isinstance(uri, str) and uri.strip():
                 images.append((uri.strip(), mime))
@@ -782,8 +811,8 @@ def with_phases(messages, open_turn=False):
 
 def read_image(uri, mime_type, gemini_home=None):
     """Safely read an attached user media file inside Antigravity's brain directory."""
-    validator = IMAGE_TYPES.get(mime_type)
-    if validator is None or not isinstance(uri, str):
+    norm_mime = _normalize_image_mime(mime_type)
+    if norm_mime not in IMAGE_TYPES or not isinstance(uri, str):
         return None
     raw_path = unquote(urlsplit(uri).path) if uri.startswith('file://') else uri
     if '\x00' in raw_path:
@@ -799,9 +828,12 @@ def read_image(uri, mime_type, gemini_home=None):
         data = resolved.read_bytes()
     except (OSError, RuntimeError, ValueError):
         return None
-    if len(data) > MAX_IMAGE_BYTES or not validator(data):
+    if len(data) > MAX_IMAGE_BYTES:
         return None
-    return (mime_type, data)
+    detected_mime = _detect_image_mime(data, norm_mime)
+    if detected_mime is None:
+        return None
+    return (detected_mime, data)
 
 
 def receipt_matches(path, request_id):
