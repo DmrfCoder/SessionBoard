@@ -21792,7 +21792,13 @@ function renderConversation(){
     const staleSec=isLive?liveStaleSec:0;
     const groupSubs=isLive?liveSubagents:[];
     if(isLive&&groupSubs.length)attachedLiveSubagents=true;
-    const signatures=(group.items||[group.optimistic]).map(item=>JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload'||key==='_uploadedBlob'||key==='_uploadedType'||key==='_uploadTransport')?undefined:value));
+    const teamPauseSig = currentTask?.team
+      ? `${currentTask.team.status || ''}:${currentTask.team.checkpoint?.checkpoint_id || ''}`
+      : '';
+    const signatures=(group.items||[group.optimistic]).map(item=>{
+      const base=JSON.stringify(item,(key,value)=>(key==='file'||key==='preUpload'||key==='_uploadedBlob'||key==='_uploadedType'||key==='_uploadTransport')?undefined:value);
+      return item?.team_meta?.kind==='checkpoint'?`${base}|cp:${teamPauseSig}`:base;
+    });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
