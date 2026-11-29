@@ -610,9 +610,14 @@ class AntigravityHttpTests(unittest.TestCase):
         claude_adapter = reg.get('claude')
         agy_adapter = reg.get('antigravity')
         codex_adapter = reg.get('codex')
-        with patch.object(claude_adapter, 'is_installed', return_value=False), \
+        # A stray unconfigured CLI (is_installed=True, configured=False, 0 sessions) is hidden too,
+        # while installed+configured hosts or hosts with sessions are shown.
+        with patch.object(claude_adapter, 'is_installed', return_value=True), \
+                patch.object(claude_adapter, 'hook_status', return_value={'configured': False, 'connected': False}), \
                 patch.object(agy_adapter, 'is_installed', return_value=True), \
-                patch.object(codex_adapter, 'is_installed', return_value=True):
+                patch.object(agy_adapter, 'hook_status', return_value={'configured': True, 'connected': True}), \
+                patch.object(codex_adapter, 'is_installed', return_value=True), \
+                patch.object(codex_adapter, 'hook_status', return_value={'configured': True, 'connected': False}):
             status, listing = self.browser('GET', '/api/sessions')
             self.assertEqual(status, 200)
             self.assertEqual(

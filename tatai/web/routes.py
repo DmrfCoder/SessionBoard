@@ -267,7 +267,7 @@ def get_sessions(self, path, match):
 
 
 def _host_installed(server, host_id, sessions=None):
-    """Pure-filesystem check whether `host_id` is installed or has observed sessions on this machine."""
+    """Return True when `host_id` is installed and actively integrated (or has sessions) on this machine."""
     if sessions is not None:
         if any((item.get('provider') or 'codex') == host_id for item in sessions):
             return True
@@ -281,11 +281,18 @@ def _host_installed(server, host_id, sessions=None):
     try:
         registry = getattr(server, 'host_registry', None) or host_registry.get_registry()
         adapter = registry.get(host_id)
-        if adapter is not None and callable(getattr(adapter, 'is_installed', None)):
-            return bool(adapter.is_installed())
+        if adapter is None:
+            return False
+        if callable(getattr(adapter, 'is_installed', None)) and not adapter.is_installed():
+            return False
+        hook_fn = getattr(adapter, 'hook_status', None)
+        if callable(hook_fn):
+            hstat = hook_fn(data_dir=paths.DATA_DIR, board=server)
+            if isinstance(hstat, dict) and (hstat.get('configured') or hstat.get('connected')):
+                return True
+        return False
     except Exception:
         return True
-    return True
 
 
 def _installed_hosts_map(server, sessions=None):
