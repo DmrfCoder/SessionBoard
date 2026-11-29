@@ -641,16 +641,17 @@ function renderClaudeComposer(task,action){
   const agyApp=provider==='antigravity'&&!antigravityUsesCli();
   const hasQueuedPanel=!!(typeof $==='function'&&$('queued-panel'));
   const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
+  const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
   const confirmPending=!!followup?.confirmation_pending;
   const needsApproval=followup?.status==='needs_approval';
-  const canQueueWhileBusy=hasQueuedPanel&&!confirmPending&&!needsApproval;
+  const canQueueWhileBusy=(hasQueuedPanel||hasActiveQuestion)&&!confirmPending&&!needsApproval;
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
   const runningNow=cliActive||task?.status==='running';
-  const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting);
-  const showLegacyCancel=waiting&&!hasQueuedPanel;
+  const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting||hasActiveQuestion);
+  const showLegacyCancel=waiting&&!hasQueuedPanel&&!allowQueueSend;
   const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(task?.status==='running'&&!typed));
   const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
   const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
@@ -659,11 +660,11 @@ function renderClaudeComposer(task,action){
   action.classList.toggle('stop-mode',showLegacyCancel||stoppable);
   action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!showLegacyCancel));
   action.textContent=showBusyLabel?'发送中…':showLegacyCancel?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
-  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问':'';
+  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
   if(agyApp){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
+    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
+    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
   }
 }
 

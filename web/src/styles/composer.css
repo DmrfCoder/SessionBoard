@@ -1,7 +1,10 @@
 /* ================= UNIFIED COMPOSER ================= */
 .composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
-.sync-state{display:inline-block;font-size:11.5px;color:#92400E;background:var(--amber-50);border:1px solid #FDE68A;border-radius:7px;padding:3px 10px;margin-bottom:7px}
+.sync-state{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:#92400E;background:var(--amber-50);border:1px solid #FDE68A;border-radius:7px;padding:3px 10px;margin-bottom:7px}
+.sync-state[hidden]{display:none}
+.sync-state.loading{color:#1D4ED8;background:var(--blue-50);border-color:#BFDBFE}
+.sync-state.loading::before{content:"";width:10px;height:10px;flex:none;border:1.5px solid #93C5FD;border-top-color:#2563EB;border-radius:50%;animation:img-spin .75s linear infinite}
 .sync-state.error{color:var(--status-err);background:var(--red-50);border-color:#FECACA}
 
 div.approval{border:1px solid #FCD34D;background:var(--amber-50);border-radius:12px;padding:12px 14px;margin-bottom:10px;color:#78350F;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}

@@ -12,10 +12,15 @@ $('quota-summary-bar')?.addEventListener('click',event=>{
   detail.hidden=!expanded;
   bar.setAttribute('aria-expanded',String(expanded))
 });
-$('quota-backdrop')?.addEventListener('click',event=>{
-  event?.stopPropagation?.();
-  if(typeof closeQuotaPopover==='function')closeQuotaPopover()
-});
+const dismissQuotaBackdrop=event=>{
+  if(typeof isQuotaPopoverOpen==='function'&&!isQuotaPopoverOpen())return;
+  if(typeof closeQuotaPopover==='function')closeQuotaPopover();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  else{event?.preventDefault?.();event?.stopPropagation?.()}
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
+};
+$('quota-backdrop')?.addEventListener('pointerdown',dismissQuotaBackdrop);
+$('quota-backdrop')?.addEventListener('click',dismissQuotaBackdrop);
 if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
   const dismissQuotaIfOutside=event=>{
     if(typeof isQuotaPopoverOpen!=='function'||!isQuotaPopoverOpen())return;
@@ -23,10 +28,13 @@ if(typeof document!=='undefined'&&typeof document.addEventListener==='function')
     const detail=$('quotas-detail'),bar=$('quota-summary-bar');
     if(detail&&(detail===target||detail.contains?.(target)))return;
     if(bar&&(bar===target||bar.contains?.(target)))return;
-    closeQuotaPopover()
+    closeQuotaPopover();
+    if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+    else{event?.preventDefault?.();event?.stopPropagation?.()}
+    if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
   };
-  document.addEventListener('pointerdown',dismissQuotaIfOutside);
-  document.addEventListener('click',dismissQuotaIfOutside);
+  document.addEventListener('pointerdown',dismissQuotaIfOutside,true);
+  document.addEventListener('click',dismissQuotaIfOutside,true);
 }
 if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
   window.addEventListener('resize',()=>{if(typeof isQuotaPopoverOpen==='function'&&isQuotaPopoverOpen()&&typeof positionQuotaPopover==='function')positionQuotaPopover()})
@@ -64,7 +72,8 @@ $('form').addEventListener('submit',event=>{
   if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return;
   const isGuest=typeof isShareGuest==='function'&&isShareGuest();
   const currentTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  const willQueue=!!($('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&(currentTask?.status==='running'||['starting','running','waiting_relay','waiting_session'].includes(followup?.status)));
+  const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
+  const willQueue=!!(!hasActiveQuestion&&$('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&(currentTask?.status==='running'||['starting','running','waiting_relay','waiting_session'].includes(followup?.status)));
   const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);

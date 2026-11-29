@@ -34,7 +34,16 @@ $('settings-toggle').addEventListener('click',()=>{
   if(expanded)syncSettingChips()
 });
 
-$('settings-backdrop')?.addEventListener('click',()=>closeSettings());
+const dismissSettingsBackdrop=event=>{
+  const panel=$('settings-panel');
+  if(!panel||panel.hidden)return;
+  closeSettings();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  else{event?.preventDefault?.();event?.stopPropagation?.()}
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
+};
+$('settings-backdrop')?.addEventListener('pointerdown',dismissSettingsBackdrop);
+$('settings-backdrop')?.addEventListener('click',dismissSettingsBackdrop);
 
 $('agy-transport-switch')?.addEventListener('click',()=>switchAntigravityTransport($('agy-transport-switch').dataset.targetMode));
 
@@ -42,7 +51,16 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Escape'&&!$('settings-panel').hidden){closeSettings();$('settings-toggle').focus()}
 });
 
-document.addEventListener('pointerdown',event=>{
+const dismissSettingsIfOutside=event=>{
   const panel=$('settings-panel');
-  if(!panel.hidden&&!panel.contains(event.target)&&!$('settings-toggle').contains(event.target))closeSettings()
-});
+  if(!panel||panel.hidden)return;
+  const toggle=$('settings-toggle');
+  if(panel===event?.target||panel.contains?.(event.target))return;
+  if(toggle&&(toggle===event?.target||toggle.contains?.(event.target)))return;
+  closeSettings();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  else{event?.preventDefault?.();event?.stopPropagation?.()}
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
+};
+document.addEventListener('pointerdown',dismissSettingsIfOutside,true);
+document.addEventListener('click',dismissSettingsIfOutside,true);

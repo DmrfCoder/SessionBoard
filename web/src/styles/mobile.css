@@ -8,18 +8,21 @@
   .shell.mobile-detail .sidebar{display:none}
   .shell.mobile-detail .detail{display:flex}
 
-  /* Sidebar List View: omit redundant Tower brand icon/name under native WebView title bar; show live online status pill + Search / Settings icon / + New on row 1 */
+  /* Sidebar List View: native bar already shows online status (🟢 Tower), so hide redundant "connected" pill on mobile and keep Search / Settings / + New crisp on row 1 */
   .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;padding:8px 14px 6px;background:var(--bg-surface)}
   .brand-row{display:contents}
   .mark.brand-icon,.brand-row h1{display:none}
   .brand-title-wrap{order:1;flex:1;min-width:0;display:flex;align-items:center}
+  .brand-title-wrap:has(.connection:not(.loading):not(.error)){display:none}
   .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap{display:none}
-  .connection{display:inline-flex;align-items:center;gap:6px;width:auto;height:26px;padding:0 10px;border-radius:999px;background:#F0FDF4;border:1px solid #BBF7D0;color:#15803D;font-size:11.5px;font-weight:620;line-height:1;overflow:visible;white-space:nowrap}
+  .connection{display:none;align-items:center;gap:6px;width:auto;height:26px;padding:0 10px;border-radius:999px;background:#F0FDF4;border:1px solid #BBF7D0;color:#15803D;font-size:11.5px;font-weight:620;line-height:1;overflow:visible;white-space:nowrap}
   .connection::before{content:"";width:6.5px;height:6.5px;border-radius:50%;background:#16A34A;box-shadow:0 0 0 2px rgba(22,163,74,.18);flex:none}
-  .connection.loading{background:#F4F4F5;border-color:#E4E4E7;color:var(--text-secondary)}
+  .connection.loading{display:inline-flex;background:#F4F4F5;border-color:#E4E4E7;color:var(--text-secondary)}
   .connection.loading::before{background:#9CA3AF;box-shadow:none;animation:computer-pulse 1.2s ease-in-out infinite}
-  .connection.error{background:var(--red-50);border-color:#FECACA;color:var(--status-err)}
+  .connection.error{display:inline-flex;background:var(--red-50);border-color:#FECACA;color:var(--status-err)}
   .connection.error::before{background:var(--status-err);box-shadow:0 0 0 2px rgba(220,38,38,.18)}
+  .brand:has(.connection:not(.loading):not(.error)):not(:has(#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle{flex:1;width:auto;justify-content:flex-start;padding:0 12px;gap:6px}
+  .brand:has(.connection:not(.loading):not(.error)):not(:has(#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle::after{content:"搜索会话";font-size:13px;font-weight:450;color:var(--text-tertiary)}
   .new-task-button{order:5;height:32px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:620}
   .listlabel{padding:2px 14px 6px;gap:4px;background:var(--bg-surface);border-bottom:0}
   .view-bar{gap:8px}
@@ -178,6 +181,7 @@
   .markdown td .inline-code-image-card:not(.is-fallback),.process-content td .inline-code-image-card:not(.is-fallback){max-width:88px;margin:0}
   .markdown td .inline-code-image-thumb,.process-content td .inline-code-image-thumb{max-width:84px;max-height:112px}
   .lightbox{padding:56px 12px 64px}
+  .lightbox-neighbor{max-width:calc(100% - 24px);max-height:calc(100% - 120px)}
   .lightbox-nav{width:38px;height:38px;font-size:24px;background:rgba(15,23,42,.46)}
   .lightbox-prev{left:8px}
   .lightbox-next{right:8px}

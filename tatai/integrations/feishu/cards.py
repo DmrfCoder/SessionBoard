@@ -597,17 +597,68 @@ def completion_card(data, superseded=False):
 
 # -- question (single-select 1-tap, multi-select & multi-question interactive confirm) ---------
 
+_RECOMMENDED_PREFIX_RE = re.compile(r'^(?:\(\s*Recommended\s*\)|\[\s*Recommended\s*\]|（\s*推荐\s*）|\(\s*推荐\s*\))\s*', re.I)
+_LONG_OPTION_THRESHOLD = 16
+
+
+def _split_recommended_label(raw_label):
+    text = clip(raw_label, 360)
+    m = _RECOMMENDED_PREFIX_RE.match(text)
+    if m:
+        rest = text[m.end():].strip()
+        return (rest or text), True
+    return text, False
+
+
 def _render_option_guide(options):
-    """Crisp bulleted option descriptions when options provide descriptions."""
+    """Render full option text in Markdown whenever any option is long or has a description.
+
+    Returns ``(markdown_element_or_None, use_numbered_buttons)``.
+    When any option label exceeds ``_LONG_OPTION_THRESHOLD`` characters (which would truncate on
+    mobile Feishu buttons), every option is printed in full as a numbered list so the user can
+    read 100% of every choice before tapping the corresponding numbered button below.
+    """
+    needs_numbered = any(len(clip(o.get('label') or o.get('id'), 360)) > _LONG_OPTION_THRESHOLD for o in options)
     lines = []
-    for o in options:
-        desc = clip(o.get('description'), 120)
-        if desc:
-            label = clip(o.get('label') or o.get('id'), 40)
-            lines.append(f'- **{_escape_md_angles(label)}**：{_escape_md_angles(desc)}')
+    if needs_numbered:
+        for idx, o in enumerate(options):
+            clean_label, is_rec = _split_recommended_label(o.get('label') or o.get('id'))
+            rec_tag = '（推荐）' if is_rec else ''
+            desc = clip(o.get('description'), 180)
+            entry = f'{idx + 1}. **{rec_tag}{_escape_md_angles(clean_label)}**'
+            if desc:
+                entry += f'\n    {_escape_md_angles(desc)}'
+            lines.append(entry)
+    else:
+        for o in options:
+            desc = clip(o.get('description'), 120)
+            if desc:
+                label = clip(o.get('label') or o.get('id'), 40)
+                lines.append(f'- **{_escape_md_angles(label)}**：{_escape_md_angles(desc)}')
     if not lines:
-        return None
-    return {'tag': 'markdown', 'content': '\n'.join(lines)[:900]}
+        return None, needs_numbered
+    return {'tag': 'markdown', 'content': '\n'.join(lines)[:1800]}, needs_numbered
+
+
+def _option_button_text(opt, index, numbered, *, selected=False, multi_mode=False):
+    raw = opt.get('label') or opt.get('id')
+    if numbered:
+        _, is_rec = _split_recommended_label(raw)
+        prefix = '选项' if multi_mode else '选择'
+        base = f'{prefix} {index + 1}（推荐）' if is_rec else f'{prefix} {index + 1}'
+    else:
+        base = clip(raw, 36)
+    return ('✓ ' + base) if selected else base
+
+
+def _question_context_blocks(data):
+    raw_ctx = _clean_multiline(data.get('context') or data.get('summary') or '')
+    if not raw_ctx:
+        return []
+    single_q = _clean_multiline(data.get('question') or '')
+    if single_q and raw_ctx == single_q:
+        return []
+    return markdown_elements(raw_ctx, limit=1600, more_hint=bool(_safe_url(data.get('url'))))
 
 
 def _is_interactive_multi(data):
@@ -654,10 +705,15 @@ def question_card(data):
             elements.append(_buttons(buttons))
         return _card(_header(card_title, 'grey'), elements, '已处理：' + short_title)
 
+    ctx_blocks = _question_context_blocks(data)
+
     if multi_mode:
         qs = [q for q in (data.get('questions') or []) if isinstance(q, dict)][:MAX_QUESTIONS]
         selected_map = data.get('selected') if isinstance(data.get('selected'), dict) else {}
         elements = [_meta('等待决策 · 选完后点击下方「确认提交」')]
+        if ctx_blocks:
+            elements.append({'tag': 'hr'})
+            elements.extend(ctx_blocks)
         all_answered = True
         has_any_other = False
         has_any_interactive_q = False
@@ -675,7 +731,7 @@ def question_card(data):
             concrete = [o for o in raw_opts if not (o.get('is_other') or o.get('isOther'))][:MAX_OPTIONS]
             if len(concrete) < len(raw_opts):
                 has_any_other = True
-            guide = _render_option_guide(concrete)
+            guide, numbered = _render_option_guide(concrete)
             if guide is not None:
                 elements.append(guide)
 
@@ -686,11 +742,10 @@ def question_card(data):
                 if not sel_ids:
                     all_answered = False
                 q_buttons = []
-                for opt in concrete:
+                for oi, opt in enumerate(concrete):
                     oid = str(opt.get('id'))
-                    label = clip(opt.get('label') or oid, 36)
                     chosen = oid in sel_ids
-                    btn_text = ('✓ ' + label) if chosen else label
+                    btn_text = _option_button_text(opt, oi, numbered, selected=chosen, multi_mode=True)
                     q_buttons.append(_button(
                         btn_text,
                         'primary_filled' if chosen else 'default',
@@ -721,7 +776,12 @@ def question_card(data):
         return _card(_header(card_title, 'orange'), elements, '待决策：' + short_title)
 
     # Single-question single-select (instant 1-tap selection & confirmation)
-    elements = [_meta('等待决策'), {'tag': 'hr'}]
+    elements = [_meta('等待决策')]
+    if ctx_blocks:
+        elements.append({'tag': 'hr'})
+        elements.extend(ctx_blocks)
+    elements.append({'tag': 'hr'})
+    elements.append(_label('需要你回答'))
     q_blocks = markdown_elements(data.get('question'), limit=900, more_hint=False)
     if q_blocks:
         elements.extend(q_blocks)
@@ -729,12 +789,12 @@ def question_card(data):
         elements.append(_plain(data.get('question'), 800))
     raw_opts = [o for o in (data.get('options') or []) if isinstance(o, dict)]
     concrete = [o for o in raw_opts if not (o.get('is_other') or o.get('isOther'))][:MAX_OPTIONS]
-    guide = _render_option_guide(concrete)
+    guide, numbered = _render_option_guide(concrete)
     if guide is not None:
         elements.append(guide)
     if data.get('has_other') or len(concrete) < len(raw_opts):
         elements.append(_meta('如需填写自定义回答，请点击「打开会话」'))
-    buttons = [_button(o.get('label') or o.get('id'), 'primary' if i == 0 else 'default',
+    buttons = [_button(_option_button_text(o, i, numbered, multi_mode=False), 'primary' if i == 0 else 'default',
                        value=action_value('question', request_id, str(o.get('id'))))
                for i, o in enumerate(concrete)]
     buttons += _open_button(data.get('url'))

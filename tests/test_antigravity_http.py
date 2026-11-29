@@ -703,6 +703,47 @@ class AntigravityHttpTests(unittest.TestCase):
         _, after_dispatch = self.browser('GET', f'/api/sessions/{sid}/followup')
         self.assertEqual(after_dispatch['queued_messages'], [])
 
+    def test_direct_followup_resolves_pending_question_without_stopping(self):
+        self.hook('PreInvocation', invocationNum=1)
+        sid = session_hosts.canonical('antigravity', self.native)
+        with self.board.lock:
+            self.board.followups[sid] = {
+                'provider': 'antigravity',
+                'status': 'running',
+                'transport': 'app_sidecar',
+                'client_request_id': 'req_turn_1',
+            }
+        # Model calls ask_question during board-driven turn -> opens pending question wait
+        hook_res = self.hook('PreToolUse', toolCall={
+            'name': 'ask_question',
+            'args': {
+                'questions': [{
+                    'question': '落地范围选哪个？',
+                    'options': ['方案 A', '方案 B'],
+                }],
+            },
+        })
+        wait_ticket = hook_res.get('wait')
+        self.assertIsNotNone(wait_ticket)
+        self.assertEqual(wait_ticket['kind'], 'question')
+
+        # User ignores options and sends a direct follow-up without pressing Stop
+        st, body = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '两个方案都先不做，改查一下线上慢 SQL',
+            'client_request_id': 'req_direct_skip_q',
+        })
+        self.assertEqual(st, 202)
+        self.assertTrue(body.get('answered_question'))
+        self.assertFalse(body.get('queued'))
+        self.assertEqual(body.get('queued_messages'), [])
+
+        # Polling the PreToolUse wait immediately delivers the user's direct follow-up instruction
+        w_res = self.poll_wait(wait_ticket['ticket'])
+        self.assertTrue(w_res.get('done'))
+        out = w_res.get('output') or {}
+        self.assertEqual(out.get('decision'), 'deny')
+        self.assertIn('两个方案都先不做，改查一下线上慢 SQL', out.get('reason') or '')
+
 
 if __name__ == '__main__':
     unittest.main()

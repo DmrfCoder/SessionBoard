@@ -48,10 +48,14 @@ async function loadMessages(){
   fullReload=false;
   const controller=new AbortController();
   messagesAbort=controller;
+  if(typeof messagesLoading!=='undefined')messagesLoading=true;
+  showSync();
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(have?'?since='+have:''),{signal:controller.signal});
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
+    if(typeof messagesLoading!=='undefined')messagesLoading=false;
+    if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
     let outboxChanged=false;
@@ -92,19 +96,30 @@ async function loadMessages(){
     maybeMarkSelectedRead(true)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
+    if(typeof messagesLoading!=='undefined')messagesLoading=false;
+    if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     syncFailed=true;
     showSync();
     if(shownRevision<0&&!optimisticItems(id).length)messages.replaceChildren(empty('暂时无法读取对话。'))
+  }finally{
+    if(selected===id&&generation===selectionGeneration&&typeof messagesLoading!=='undefined'&&messagesLoading){
+      messagesLoading=false;
+      showSync()
+    }
   }
 }
 
 function syncText(){
   if(!selected||draft)return'';
   if(syncFailed)return'同步失败，正在重试…';
+  const loadingNow=typeof messagesLoading!=='undefined'&&!!messagesLoading;
+  const initialPending=typeof sessionInitialSyncPending!=='undefined'&&!!sessionInitialSyncPending;
   const task=tasks.find(x=>x.session_id===selected);
-  if(!task?.content_stamp||task.content_stamp===shownStamp){staleSince=0;return''}
-  if(!staleSince){staleSince=Date.now();setTimeout(showSync,1300)}
-  return Date.now()-staleSince>1200?'正在同步最新内容…':''
+  const stale=!!(task?.content_stamp&&task.content_stamp!==shownStamp);
+  if(loadingNow&&(initialPending||stale||shownRevision<0))return'正在加载最新消息…';
+  if(!stale){staleSince=0;return''}
+  if(!staleSince){staleSince=Date.now();setTimeout(showSync,450)}
+  return Date.now()-staleSince>400?'正在同步最新内容…':''
 }
 
 function showSync(){
@@ -113,7 +128,8 @@ function showSync(){
   const text=syncText();
   el.textContent=text;
   el.hidden=!text;
-  el.classList.toggle('error',syncFailed&&!!text)
+  el.classList.toggle('error',syncFailed&&!!text);
+  el.classList.toggle('loading',!syncFailed&&!!text)
 }
 
 // Unread sessions that changed (plus running, pending-outbox, and recently active ones) are fetched in the background, so opening one shows its latest turn at once.

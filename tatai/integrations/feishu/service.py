@@ -212,6 +212,28 @@ def _final_assistant_message(messages):
     return None
 
 
+def _latest_turn_assistant_text(messages):
+    """Collect the model's full explanation text from the current turn before asking a question."""
+    parts = []
+    for msg in reversed(messages or ()):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get('role') == 'user':
+            break
+        if msg.get('role') != 'assistant' or msg.get('tool_only'):
+            continue
+        text = str(msg.get('text') or '').strip()
+        if not text:
+            continue
+        if not parts or parts[-1] != text:
+            parts.append(text)
+    if parts:
+        parts.reverse()
+        return '\n\n'.join(parts)
+    fallback = _final_assistant_message(messages)
+    return str((fallback or {}).get('text') or '').strip()
+
+
 def _completion_key(task, final_msg):
     err = str(task.get('last_error') or '')
     if final_msg is not None:
@@ -2057,6 +2079,14 @@ class FeishuService:
         except Exception:
             return None
 
+    def _read_question_context(self, sid):
+        try:
+            transcript = read_transcript(self.board, sid)
+            raw = _latest_turn_assistant_text(transcript.get('messages') or [])
+            return _card_summary(raw, 2400) if raw else ''
+        except Exception:
+            return ''
+
     def seed_existing(self):
         """Record existing completed sessions on first enable so historical turns are never re-sent."""
         sessions = self._visible_sessions()
@@ -2249,6 +2279,7 @@ class FeishuService:
             cwd=task.get('cwd'),
         )
         device = self._card_device_label()
+        question_context = None
         for item in pending_items:
             tkey = item['ticket_key']
             active_q_keys.add(tkey)
@@ -2257,6 +2288,8 @@ class FeishuService:
             with self._state_lock:
                 if tkey in self._question_by_ticket:
                     continue
+            if question_context is None:
+                question_context = self._read_question_context(sid)
             questions = item['questions']
             if not questions:
                 continue
@@ -2325,6 +2358,8 @@ class FeishuService:
                 'url': session_url(self.board, sid),
                 'state': 'pending',
             }
+            if question_context:
+                card_data['context'] = question_context
             if interactive_multi:
                 card_data['questions'] = [
                     {

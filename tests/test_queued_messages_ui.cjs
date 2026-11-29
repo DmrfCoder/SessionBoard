@@ -265,6 +265,17 @@ test('typing while agent is actively running switches send button to queue mode'
   assert.equal(f.getEl('send').dataset.mode, 'send');
   assert.equal(f.getEl('send').textContent, '发送');
   assert.equal(f.getEl('send').disabled, false);
+
+  // When a board-answerable question card is waiting, typing allows direct follow-up without stopping
+  f.scope.questionGroups = [{id: 'q1', questions: [{id: 'q0', question: '选哪个？', options: ['A', 'B']}]}];
+  f.getEl('prompt').value = '';
+  f.scope.renderComposer(f.task);
+  assert.match(f.getEl('prompt').placeholder, /不想选？可直接输入追问/);
+  f.getEl('prompt').value = '都不选，直接按这个思路改';
+  f.scope.renderComposer(f.task);
+  assert.equal(f.getEl('send').dataset.mode, 'send');
+  assert.equal(f.getEl('send').textContent, '发送');
+  assert.equal(f.getEl('send').disabled, false);
 });
 
 test('queued panel inline edit, delete, and send-now actions invoke backend endpoints cleanly', async () => {

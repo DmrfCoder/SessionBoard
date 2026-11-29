@@ -723,3 +723,107 @@ test('swipe gallery is scoped strictly to same-message photos and composer #pend
   h.nextBtn.dispatch('click');
   assert.equal(h.image.src, '/fp/2.png', 'explicit button nav still works');
 });
+
+test('continuous 3-slide carousel moves adjacent neighbor in lockstep during drag and smoothly settles on release', () => {
+  const h = createHarness({viewW: 400, viewH: 800, imgW: 360, imgH: 240});
+  const prevImg = h.getEl('lightbox-prev-img');
+  const nextImg = h.getEl('lightbox-next-img');
+  prevImg.hidden = true;
+  nextImg.hidden = true;
+  const rafQueue = [];
+  const timerQueue = [];
+  h.scope.requestAnimationFrame = fn => { rafQueue.push(fn); return rafQueue.length; };
+  h.scope.setTimeout = (fn, ms) => { timerQueue.push({fn, ms}); return timerQueue.length; };
+  h.scope.clearTimeout = () => {};
+
+  h.scope.openLightbox('/c/1.png', '图 1', [
+    {src: '/c/1.png', alt: '图 1'},
+    {src: '/c/2.png', alt: '图 2'},
+    {src: '/c/3.png', alt: '图 3'},
+  ], 0, {swipe: true});
+
+  // Neighbor preloaded off-screen to the right at +416px (400 + 16)
+  assert.equal(prevImg.hidden, true);
+  assert.equal(nextImg.hidden, false);
+  assert.equal(nextImg.src, '/c/2.png');
+  assert.equal(nextImg.style.transform, 'translate3d(416px,0,0)');
+
+  // Dragging left by -100px moves current to -100px and next neighbor into view at +316px
+  h.box.dispatch('touchstart', {target: h.image, touches: [{clientX: 280, clientY: 400}]});
+  h.box.dispatch('touchmove', {target: h.image, touches: [{clientX: 180, clientY: 402}]});
+  assert.equal(h.image.style.transform, 'translate3d(-100px,0,0)');
+  assert.equal(nextImg.style.transform, 'translate3d(316px,0,0)');
+
+  // Releasing swaps active image to /c/2.png starting at +316px while outgoing /c/1.png starts at -100px
+  h.box.dispatch('touchend', {target: h.image, touches: [], changedTouches: [{clientX: 180, clientY: 402}]});
+  assert.equal(h.image.src, '/c/2.png');
+  assert.equal(h.image.style.transform, 'translate3d(316px,0,0)', 'incoming slide must hand off from exact release position');
+  assert.equal(prevImg.src, '/c/1.png');
+  assert.equal(prevImg.style.transform, 'translate3d(-100px,0,0)', 'outgoing slide must hand off from exact release position');
+  assert.equal(rafQueue.length, 1);
+
+  // Next frame triggers GPU settle transition to 0px / -416px
+  rafQueue.shift()();
+  assert.equal(h.box.classList.contains('is-settling'), true);
+  assert.equal(h.image.style.transform, 'translate3d(0px,0,0)');
+  assert.equal(prevImg.style.transform, 'translate3d(-416px,0,0)');
+
+  // Settle completion cleans up transition class, resets active transform, and preloads both neighbors (1 & 3)
+  assert.equal(timerQueue.length, 1);
+  timerQueue.shift().fn();
+  assert.equal(h.box.classList.contains('is-settling'), false);
+  assert.equal(h.image.style.transform, '');
+  assert.equal(prevImg.src, '/c/1.png');
+  assert.equal(prevImg.style.transform, 'translate3d(-416px,0,0)');
+  assert.equal(nextImg.src, '/c/3.png');
+  assert.equal(nextImg.style.transform, 'translate3d(416px,0,0)');
+});
+
+test('outside pointerdown closes detail-more popover and swallows trailing click to prevent click-through', () => {
+  const h = createHarness();
+  const wrap = h.getEl('detail-more-wrap');
+  wrap.contains = () => false;
+  const menu = h.getEl('detail-more-menu');
+  const btn = h.getEl('detail-more-btn');
+  menu.hidden = true;
+  h.scope.toggleDetailMore();
+  assert.equal(menu.hidden, false);
+
+  const outsideTarget = makeEl('a', {id: 'task-underneath'});
+  let immediateStopped = false;
+  const pdEv = h.dispatchDoc('pointerdown', {
+    type: 'pointerdown',
+    target: outsideTarget,
+    clientX: 120,
+    clientY: 220,
+    stopImmediatePropagation() { immediateStopped = true; },
+  });
+  assert.equal(menu.hidden, true, 'outside pointerdown must close detail-more menu');
+  assert.equal(pdEv.defaultPrevented, true, 'outside pointerdown must preventDefault');
+  assert.equal(pdEv.propagationStopped, true, 'outside pointerdown must stopPropagation');
+  assert.equal(immediateStopped, true);
+
+  // Trailing synthetic click 60ms later at the same tap position must be swallowed
+  h.advanceTime(60);
+  let clickImmediateStopped = false;
+  const clickEv = h.dispatchDoc('click', {
+    type: 'click',
+    target: outsideTarget,
+    clientX: 122,
+    clientY: 221,
+    stopImmediatePropagation() { clickImmediateStopped = true; },
+  });
+  assert.equal(clickEv.defaultPrevented, true, 'trailing click after outside dismiss must be swallowed');
+  assert.equal(clickEv.propagationStopped, true);
+  assert.equal(clickImmediateStopped, true);
+
+  // Subsequent intentional tap after guard clears works normally
+  h.advanceTime(50);
+  const nextClick = h.dispatchDoc('click', {
+    type: 'click',
+    target: outsideTarget,
+    clientX: 122,
+    clientY: 221,
+  });
+  assert.equal(nextClick.defaultPrevented, false, 'subsequent intentional tap must not be blocked');
+});

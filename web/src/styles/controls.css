@@ -85,13 +85,12 @@
 
 .lightbox{position:fixed;inset:0;z-index:60;background:rgba(9,9,11,.92);display:flex;align-items:center;justify-content:center;padding:24px;overflow:hidden;overscroll-behavior:contain;touch-action:none;user-select:none;-webkit-user-select:none}
 .lightbox img{max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;box-shadow:0 20px 56px rgba(0,0,0,.55);background:#fff;cursor:zoom-out;transform-origin:center center;will-change:transform;user-select:none;-webkit-user-drag:none}
+.lightbox-neighbor{position:absolute;max-width:calc(100% - 48px);max-height:calc(100% - 48px);pointer-events:none;z-index:1}
+.lightbox-neighbor[hidden]{display:none!important}
 .lightbox.is-zoomed img{cursor:grab}.lightbox.is-zoomed.is-panning img{cursor:grabbing}
-.lightbox.is-swiping img{transition:none}
-.lightbox.is-snap-back img{transition:transform .2s cubic-bezier(.22,1,.36,1)}
-@keyframes lightbox-slide-next{from{opacity:.78;transform:translate3d(28px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}
-@keyframes lightbox-slide-prev{from{opacity:.78;transform:translate3d(-28px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}
-.lightbox.is-slide-next img{animation:lightbox-slide-next .18s cubic-bezier(.22,1,.36,1)}
-.lightbox.is-slide-prev img{animation:lightbox-slide-prev .18s cubic-bezier(.22,1,.36,1)}
+.lightbox.is-swiping img,.lightbox.is-swiping .lightbox-neighbor{transition:none!important}
+.lightbox.is-settling img,.lightbox.is-settling .lightbox-neighbor{transition:transform .28s cubic-bezier(.22,1,.36,1)!important}
+.lightbox.is-snap-back img{transition:transform .24s cubic-bezier(.22,1,.36,1)}
 .lightbox.actual{align-items:flex-start;justify-content:flex-start}.lightbox.actual img{max-width:none;max-height:none;margin:auto;cursor:zoom-out}
 .lightbox-close{position:fixed;top:14px;right:16px;z-index:3;width:40px;height:40px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:24px;line-height:1;cursor:pointer}.lightbox-close:hover{background:rgba(255,255,255,.28)}
 .lightbox-nav{position:fixed;top:50%;transform:translateY(-50%);z-index:2;width:44px;height:44px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:28px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}

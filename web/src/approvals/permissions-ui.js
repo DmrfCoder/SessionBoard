@@ -390,7 +390,7 @@ export function createPermissionUI({
       }
     });
 
-    doc.addEventListener('pointerdown', (event) => {
+    const dismissPermissionOutside = (event) => {
       if (!panelOpen && !readonlyNoteOpen) return;
       const target = event.target;
       const panel = byId('permission-panel');
@@ -398,7 +398,15 @@ export function createPermissionUI({
       const noteEl = byId('permission-readonly-note');
       if (panel?.contains?.(target) || pillEl?.contains?.(target) || noteEl?.contains?.(target)) return;
       closePanel();
-    });
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      event?.stopImmediatePropagation?.();
+      if (event?.type === 'pointerdown' && typeof globalThis.armPopoverClickGuard === 'function') {
+        globalThis.armPopoverClickGuard(event);
+      }
+    };
+    doc.addEventListener('pointerdown', dismissPermissionOutside, true);
+    doc.addEventListener('click', dismissPermissionOutside, true);
   }
 
   function renderSession(task, {permissionsSnapshot = null, antigravityUsesCli = false} = {}) {

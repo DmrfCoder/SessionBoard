@@ -563,6 +563,35 @@ class CardTests(unittest.TestCase):
         self.assertIn('打开会话', button_texts(card))
         self.assertIn('Codex', json.dumps(card, ensure_ascii=False))
 
+    def test_question_card_includes_full_context_and_untruncated_long_options(self):
+        long_opt_1 = '(Recommended) 同意这套完整方案（四级软惩罚求解器 + 表头修正 + 线上异步全局巡检 + 严重异常飞书提醒），先本地实现并跑历史真实数据回放给我看结果再上线'
+        long_opt_2 = '同意这套完整方案，巡检结果先只落后台库不发飞书提醒，先本地实现并跑回放结果给我看'
+        ctx = '### 整体组合方案说明\n\n- **四级热态软惩罚求解器**：零新增失败\n- **线上异步全局巡检**：发现异常自动告警 <at id=all></at>'
+        card = cards.question_card({
+            'request_id': 'req_long_q',
+            'device': '工作mac',
+            'project': 'jofun-eat',
+            'title': 'eat问题优化',
+            'model': 'gemini-4-carbon-high',
+            'context': ctx,
+            'question': '确认采用「线上异步全局巡检」后，本次落地的范围与推进节奏选哪个？',
+            'options': [
+                {'id': '0', 'label': long_opt_1},
+                {'id': '1', 'label': long_opt_2},
+            ],
+            'url': 'https://jofun.net/tower/work/?task=s1',
+        })
+        self.assert_wellformed(card)
+        self.assert_user_text_is_plain(card, '<at id=all>')
+        body_json = json.dumps(card['body'], ensure_ascii=False)
+        self.assertIn('整体组合方案说明', body_json)
+        self.assertIn('四级热态软惩罚求解器', body_json)
+        self.assertIn('严重异常飞书提醒），先本地实现并跑历史真实数据回放给我看结果再上线', body_json)
+        self.assertIn('巡检结果先只落后台库不发飞书提醒，先本地实现并跑回放结果给我看', body_json)
+        btn_labels = button_texts(card)
+        self.assertEqual(btn_labels, ['选择 1（推荐）', '选择 2', '打开会话'])
+        self.assertEqual([v['c'] for v in callback_values(card)], ['0', '1'])
+
     def test_question_card_handled_form(self):
         card = cards.question_card({'request_id': 'req_7', 'question': 'Q', 'title': 't', 'state': 'answered',
                                     'answer': '方案 A', 'answered_via': 'feishu',

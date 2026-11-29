@@ -23,7 +23,7 @@ function fixture(responses){
       const answer=()=>next instanceof Error?reject(next):resolve({ok:true,json:async()=>next,text:async()=>JSON.stringify(next)});
       if(next?.delay)setTimeout(answer,next.delay);else answer()})}};
   vm.createContext(scope);
-  vm.runInContext('var shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null;',scope);
+  vm.runInContext('var shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0,messagesLoading=false,sessionInitialSyncPending=false,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null;',scope);
   vm.runInContext(code,scope);
   return {scope,calls,saved,listeners,docListeners};
 }
@@ -122,6 +122,17 @@ function fixture(responses){
     assert.equal(scope.syncText(),'正在同步最新内容…');
     vm.runInContext('shownStamp="9:completed"',scope);
     assert.equal(scope.syncText(),'','caught up: no notice');
+
+    // Opening a session shows loading indicator in #sync-state while fresh messages are fetching, then hides on arrival
+    let resolveFresh;
+    const loadingFix = fixture([new Promise(r => { resolveFresh = r; })]);
+    vm.runInContext('sessionInitialSyncPending=true', loadingFix.scope);
+    const loadingPromise = loadingFix.scope.refreshMessages();
+    assert.equal(loadingFix.scope.syncEl.hidden, false, 'loading pill must appear while fetching fresh messages on open');
+    assert.equal(loadingFix.scope.syncEl.textContent, '正在加载最新消息…');
+    resolveFresh({revision: 2, stamp: '9:completed', messages: [{role: 'user', text: 'hi'}]});
+    await loadingPromise;
+    assert.equal(loadingFix.scope.syncEl.hidden, true, 'loading pill must hide once fresh messages land');
   }
   {
     // Returning to the page refreshes at once; pushed events refresh too, including after a reconnect.

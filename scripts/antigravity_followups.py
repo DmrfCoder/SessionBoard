@@ -281,6 +281,15 @@ def terminate_invocation_output(reason):
 
 def answer_question_output(questions, answers):
     """Return user answers through PreToolUse deny reason so ask_question does not block in UI."""
+    if isinstance(answers, dict) and isinstance(answers.get('__direct_followup__'), str) and answers['__direct_followup__'].strip():
+        return {
+            'decision': 'deny',
+            'reason': (
+                '用户跳过了提问选项卡片，直接发来了新的追问指示'
+                '（无需再次调用 ask_question 询问同一问题，请直接按以下用户追问继续执行）：\n\n'
+                + answers['__direct_followup__'].strip()
+            ),
+        }
     lines = ['用户在会话看板已回答你的提问（无需再次调用 ask_question 询问同一问题，请直接按以下答复继续执行）：']
     for item in questions or []:
         if not isinstance(item, dict):

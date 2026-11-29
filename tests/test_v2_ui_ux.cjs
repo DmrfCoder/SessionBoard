@@ -793,16 +793,30 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
   for (const fn of docListeners.get('pointerdown') || []) fn({target: insideNode});
   assert.equal(getEl('quotas-detail').hidden, false, 'clicking inside popover must not close it');
 
-  for (const fn of docListeners.get('pointerdown') || []) fn({target: outsideNode});
+  let outsidePrevented = false, outsideStopped = false;
+  for (const fn of docListeners.get('pointerdown') || []) fn({
+    type: 'pointerdown',
+    target: outsideNode,
+    preventDefault() { outsidePrevented = true; },
+    stopPropagation() { outsideStopped = true; },
+  });
   assert.equal(getEl('quotas-detail').hidden, true, 'clicking outside popover must close it');
   assert.equal(getEl('quota-backdrop').hidden, true);
   assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'false');
+  assert.equal(outsidePrevented, true, 'outside dismiss must prevent click-through default action');
+  assert.equal(outsideStopped, true, 'outside dismiss must stop click-through propagation');
 
-  // Backdrop click also closes cleanly
+  // Backdrop click also closes cleanly without propagating
   getEl('quota-summary-bar').dispatch('click');
   assert.equal(getEl('quotas-detail').hidden, false);
-  getEl('quota-backdrop').dispatch('click');
+  const bdEv = getEl('quota-backdrop').dispatch('click');
   assert.equal(getEl('quotas-detail').hidden, true);
+  assert.equal(bdEv.defaultPrevented, true);
+  assert.equal(bdEv.propagationStopped, true);
+
+  // Mobile CSS hides redundant connected pill when online while preserving loading/error states
+  assert.match(html, /\.brand-title-wrap:has\(\.connection:not\(\.loading\):not\(\.error\)\)\{display:none\}/);
+  assert.match(html, /\.connection\.error\{display:inline-flex/);
 
   // Item 6: mobile list-view tabBadge format includes online status indicator
   const tabBadgeMod = await import('../web/src/tab-badge.js');

@@ -18,7 +18,7 @@ try{conversationStore=idbConversationStore()}catch(e){}
 const messageCache=createMessageCache(conversationStore,60);
 
 // Freshness of the open conversation: the list's content_stamp says what the board has, shownStamp what is on screen.
-let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0;
+let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0,messagesLoading=false,sessionInitialSyncPending=false;
 
 let refreshBusy=null,refreshAgain=false,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null,prefetching=false;
 let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';

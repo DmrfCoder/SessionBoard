@@ -41,8 +41,8 @@ from tatai.hosts.antigravity.app import (
     wake_antigravity_app,
     wake_antigravity_app_async,
 )
-from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, effective_antigravity_transport, restore_antigravity_followup
-from tatai.hosts.claude.state import claude_stops, restore_claude_followup
+from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops, antigravity_waits, effective_antigravity_transport, restore_antigravity_followup
+from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS
@@ -614,6 +614,7 @@ class FollowupHandlers:
         sidecar_native_id = None
         sidecar_cwd = None
         sidecar_envelope = None
+        resolved_q = False
         with self.server.lock:
             if f'{session_id}:{request_id}' in self.server.followup_requests:
                 state = self.server.followups.get(session_id)
@@ -624,6 +625,47 @@ class FollowupHandlers:
                     public = self.antigravity_public_followup(session_id, public)
                 self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'outbox': followup_outbox.list_unlanded(session_id)})
                 return
+            task = self.server.sessions.get(session_id)
+            if not task:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            previous = self.server.followups.get(session_id)
+            if previous and previous.get('confirmation_pending'):
+                self.send_json(409, {'error': '请先确认或取消上一次需求'})
+                return
+            # If the session is paused waiting on a board-answerable question card, let the user
+            # send a direct follow-up without pressing Stop first by answering the wait immediately.
+            q_waits = antigravity_waits(self.server) if provider == 'antigravity' else claude_waits(self.server)
+            pending_q = q_waits.pending(session_id, 'question') if q_waits is not None else []
+            if pending_q:
+                direct_payload = {'__direct_followup__': question}
+                for ticket in pending_q:
+                    if q_waits.resolve(session_id, 'question', ticket['id'], direct_payload):
+                        resolved_q = True
+                if resolved_q:
+                    now_q = time.time()
+                    task['needs_input'] = False
+                    task['last_activity_at'] = now_q
+                    task['updated_at'] = now_q
+                    self.server.record_followup_request(session_id, request_id)
+                    if session_id in getattr(self.server, 'archived_sessions', {}) and callable(getattr(self.server, 'set_archived', None)):
+                        self.server.set_archived(session_id, False)
+        if resolved_q:
+            svc = getattr(self.server, '_feishu_service', None)
+            if svc is not None:
+                svc.notify_question_answered(session_id)
+            public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+            self.send_json(202, {
+                'ok': True,
+                'client_request_id': request_id,
+                'queued': False,
+                'answered_question': True,
+                'followup': public_followup,
+                'queued_messages': self._public_queued_messages(session_id),
+                'outbox': outbox_items,
+            })
+            return
+        with self.server.lock:
             task = self.server.sessions.get(session_id)
             if not task:
                 self.send_json(404, {'error': '任务未被看板收录'})
@@ -1123,6 +1165,68 @@ class FollowupHandlers:
             return
 
         launch_now = False
+        codex_direct_q = None
+        codex_bridge_ref = None
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            if not task:
+                self.send_json(404, {'error': '任务未被看板收录'})
+                return
+            previous = self.server.followups.get(session_id)
+            if previous and (previous.get('status') == 'needs_approval' or previous.get('confirmation_pending')):
+                self.send_json(409, {'error': '已有一条追问在等待批准或确认'})
+                return
+            cand_bridge = previous.get('bridge') if isinstance(previous, dict) else None
+            if _is_app_bridge(cand_bridge):
+                bpq = cand_bridge.pending_questions()
+                if isinstance(bpq, list) and bpq:
+                    codex_bridge_ref = cand_bridge
+                    codex_direct_q = bpq[0]
+            if codex_direct_q is None and getattr(self.server, 'questions', None) is not None:
+                try:
+                    spq_res = self.server.questions.for_session(session_id)
+                    spq = spq_res.get('questions') if isinstance(spq_res, dict) else []
+                except Exception:
+                    spq = []
+                if isinstance(spq, list) and spq:
+                    codex_direct_q = spq[0]
+        if codex_direct_q is not None and isinstance(codex_direct_q, dict) and codex_direct_q.get('questions'):
+            ans_map = {str(q['id']): request_question for q in codex_direct_q['questions'] if isinstance(q, dict) and q.get('id')}
+            if ans_map:
+                ans_payload = {
+                    'question_id': codex_direct_q.get('id'),
+                    'turn_id': codex_direct_q.get('turn_id'),
+                    'answers': ans_map,
+                    'client_request_id': request_id,
+                }
+                try:
+                    if codex_bridge_ref is not None:
+                        codex_bridge_ref.answer_question(ans_payload)
+                        ans_ok = True
+                    else:
+                        ans_res = self.server.questions.answer(session_id, ans_payload)
+                        ans_ok = bool(ans_res and ans_res.get('ok'))
+                except Exception:
+                    ans_ok = False
+                if ans_ok:
+                    with self.server.lock:
+                        self.server.record_followup_request(session_id, request_id)
+                        _clear_settled_followup(self.server, session_id)
+                    svc = getattr(self.server, '_feishu_service', None)
+                    if svc is not None:
+                        svc.notify_question_answered(session_id)
+                    public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+                    self.send_json(202, {
+                        'ok': True,
+                        'client_request_id': request_id,
+                        'queued': False,
+                        'answered_question': True,
+                        'followup': public_followup,
+                        'queued_messages': self._public_queued_messages(session_id),
+                        'outbox': outbox_items,
+                    })
+                    return
+
         with self.server.lock:
             task = self.server.sessions.get(session_id)
             if not task:

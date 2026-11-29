@@ -72,7 +72,8 @@ function reconcileOutbox(id,outbox){
   }
   for(const item of list){
     if(serverIds.has(item.requestId))continue;
-    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
+    const activeAnswered=!!(item.answeredQuestion&&Array.isArray(tasks)&&tasks.find(t=>t.session_id===id)?.status==='running');
+    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||activeAnswered||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
     if(keepLocal)next.push(item);else{
       if(typeof rememberSessionLocalPhotos==='function')rememberSessionLocalPhotos(id,item);
       for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url)
@@ -206,10 +207,11 @@ async function sendFollowup(item){
       throw Error(data.error||'提交失败')
     }
     if(data.delivery_uncertain&&!queuedHost)throw Error('上次请求可能已送达，未再次发送。请核查任务消息后决定是否重新发起。');
-    item.fromServer=true;
-    item.fromOutbox=true;
+    item.fromServer=!data.answered_question;
+    item.fromOutbox=!data.answered_question;
     item.retryOf='';
     item.willQueue=!!data.queued;
+    item.answeredQuestion=!!data.answered_question;
     const defaultStatus=data.queued?'waiting_session':'starting';
     const nextFollowup=('followup' in data)?(data.followup||null):{status:defaultStatus,client_request_id:item.requestId};
     if(selected===id){
@@ -219,7 +221,11 @@ async function sendFollowup(item){
         else if(Array.isArray(nextFollowup?.queued_messages))queuedMessages=nextFollowup.queued_messages;
       }
     }
-    if(queuedHost){
+    if(data.answered_question){
+      item.state='sent';
+      item.error='';
+      if(selected===id&&typeof refreshQuestions==='function')refreshQuestions();
+    }else if(queuedHost){
       if(data.delivery_uncertain){
         const uncertain={status:'failed',delivery_uncertain:true,client_request_id:item.requestId,error:'上次请求可能已送达，请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'};
         if(selected===id)followup=uncertain;

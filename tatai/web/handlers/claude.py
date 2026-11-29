@@ -508,8 +508,16 @@ class ClaudeHandlers:
                 getattr(self.server, '_claude_active_subagents', {}).pop(sid, None)
             elif ticket['result'] is not None:
                 result = ticket['result']
-                output = (claude_queue.permission_output(result) if kind == 'permission'
-                          else claude_queue.answer_output(ticket['detail'].get('tool_input'), result))
+                if kind == 'permission':
+                    output = claude_queue.permission_output(result)
+                elif isinstance(result, dict) and isinstance(result.get('__direct_followup__'), str) and result['__direct_followup__'].strip():
+                    output = claude_queue.deny_tool_output(
+                        '用户跳过了提问选项卡片，直接发来了新的追问指示'
+                        '（无需再次调用 AskUserQuestion 询问同一问题，请直接按以下用户追问继续执行）：\n\n'
+                        + result['__direct_followup__'].strip()
+                    )
+                else:
+                    output = claude_queue.answer_output(ticket['detail'].get('tool_input'), result)
                 done = True
             if done:
                 waits.close(ticket_id)

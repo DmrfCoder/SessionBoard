@@ -429,7 +429,10 @@
 /* ================= UNIFIED COMPOSER ================= */
 .composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
-.sync-state{display:inline-block;font-size:11.5px;color:#92400E;background:var(--amber-50);border:1px solid #FDE68A;border-radius:7px;padding:3px 10px;margin-bottom:7px}
+.sync-state{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:#92400E;background:var(--amber-50);border:1px solid #FDE68A;border-radius:7px;padding:3px 10px;margin-bottom:7px}
+.sync-state[hidden]{display:none}
+.sync-state.loading{color:#1D4ED8;background:var(--blue-50);border-color:#BFDBFE}
+.sync-state.loading::before{content:"";width:10px;height:10px;flex:none;border:1.5px solid #93C5FD;border-top-color:#2563EB;border-radius:50%;animation:img-spin .75s linear infinite}
 .sync-state.error{color:var(--status-err);background:var(--red-50);border-color:#FECACA}
 
 div.approval{border:1px solid #FCD34D;background:var(--amber-50);border-radius:12px;padding:12px 14px;margin-bottom:10px;color:#78350F;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
@@ -654,13 +657,12 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 
 .lightbox{position:fixed;inset:0;z-index:60;background:rgba(9,9,11,.92);display:flex;align-items:center;justify-content:center;padding:24px;overflow:hidden;overscroll-behavior:contain;touch-action:none;user-select:none;-webkit-user-select:none}
 .lightbox img{max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;box-shadow:0 20px 56px rgba(0,0,0,.55);background:#fff;cursor:zoom-out;transform-origin:center center;will-change:transform;user-select:none;-webkit-user-drag:none}
+.lightbox-neighbor{position:absolute;max-width:calc(100% - 48px);max-height:calc(100% - 48px);pointer-events:none;z-index:1}
+.lightbox-neighbor[hidden]{display:none!important}
 .lightbox.is-zoomed img{cursor:grab}.lightbox.is-zoomed.is-panning img{cursor:grabbing}
-.lightbox.is-swiping img{transition:none}
-.lightbox.is-snap-back img{transition:transform .2s cubic-bezier(.22,1,.36,1)}
-@keyframes lightbox-slide-next{from{opacity:.78;transform:translate3d(28px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}
-@keyframes lightbox-slide-prev{from{opacity:.78;transform:translate3d(-28px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}
-.lightbox.is-slide-next img{animation:lightbox-slide-next .18s cubic-bezier(.22,1,.36,1)}
-.lightbox.is-slide-prev img{animation:lightbox-slide-prev .18s cubic-bezier(.22,1,.36,1)}
+.lightbox.is-swiping img,.lightbox.is-swiping .lightbox-neighbor{transition:none!important}
+.lightbox.is-settling img,.lightbox.is-settling .lightbox-neighbor{transition:transform .28s cubic-bezier(.22,1,.36,1)!important}
+.lightbox.is-snap-back img{transition:transform .24s cubic-bezier(.22,1,.36,1)}
 .lightbox.actual{align-items:flex-start;justify-content:flex-start}.lightbox.actual img{max-width:none;max-height:none;margin:auto;cursor:zoom-out}
 .lightbox-close{position:fixed;top:14px;right:16px;z-index:3;width:40px;height:40px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:24px;line-height:1;cursor:pointer}.lightbox-close:hover{background:rgba(255,255,255,.28)}
 .lightbox-nav{position:fixed;top:50%;transform:translateY(-50%);z-index:2;width:44px;height:44px;border:0;border-radius:50%;background:rgba(255,255,255,.16);color:#fff;font-size:28px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
@@ -745,18 +747,21 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .shell.mobile-detail .sidebar{display:none}
   .shell.mobile-detail .detail{display:flex}
 
-  /* Sidebar List View: omit redundant Tower brand icon/name under native WebView title bar; show live online status pill + Search / Settings icon / + New on row 1 */
+  /* Sidebar List View: native bar already shows online status (🟢 Tower), so hide redundant "connected" pill on mobile and keep Search / Settings / + New crisp on row 1 */
   .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;padding:8px 14px 6px;background:var(--bg-surface)}
   .brand-row{display:contents}
   .mark.brand-icon,.brand-row h1{display:none}
   .brand-title-wrap{order:1;flex:1;min-width:0;display:flex;align-items:center}
+  .brand-title-wrap:has(.connection:not(.loading):not(.error)){display:none}
   .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap{display:none}
-  .connection{display:inline-flex;align-items:center;gap:6px;width:auto;height:26px;padding:0 10px;border-radius:999px;background:#F0FDF4;border:1px solid #BBF7D0;color:#15803D;font-size:11.5px;font-weight:620;line-height:1;overflow:visible;white-space:nowrap}
+  .connection{display:none;align-items:center;gap:6px;width:auto;height:26px;padding:0 10px;border-radius:999px;background:#F0FDF4;border:1px solid #BBF7D0;color:#15803D;font-size:11.5px;font-weight:620;line-height:1;overflow:visible;white-space:nowrap}
   .connection::before{content:"";width:6.5px;height:6.5px;border-radius:50%;background:#16A34A;box-shadow:0 0 0 2px rgba(22,163,74,.18);flex:none}
-  .connection.loading{background:#F4F4F5;border-color:#E4E4E7;color:var(--text-secondary)}
+  .connection.loading{display:inline-flex;background:#F4F4F5;border-color:#E4E4E7;color:var(--text-secondary)}
   .connection.loading::before{background:#9CA3AF;box-shadow:none;animation:computer-pulse 1.2s ease-in-out infinite}
-  .connection.error{background:var(--red-50);border-color:#FECACA;color:var(--status-err)}
+  .connection.error{display:inline-flex;background:var(--red-50);border-color:#FECACA;color:var(--status-err)}
   .connection.error::before{background:var(--status-err);box-shadow:0 0 0 2px rgba(220,38,38,.18)}
+  .brand:has(.connection:not(.loading):not(.error)):not(:has(#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle{flex:1;width:auto;justify-content:flex-start;padding:0 12px;gap:6px}
+  .brand:has(.connection:not(.loading):not(.error)):not(:has(#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle::after{content:"搜索会话";font-size:13px;font-weight:450;color:var(--text-tertiary)}
   .new-task-button{order:5;height:32px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:620}
   .listlabel{padding:2px 14px 6px;gap:4px;background:var(--bg-surface);border-bottom:0}
   .view-bar{gap:8px}
@@ -915,6 +920,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .markdown td .inline-code-image-card:not(.is-fallback),.process-content td .inline-code-image-card:not(.is-fallback){max-width:88px;margin:0}
   .markdown td .inline-code-image-thumb,.process-content td .inline-code-image-thumb{max-width:84px;max-height:112px}
   .lightbox{padding:56px 12px 64px}
+  .lightbox-neighbor{max-width:calc(100% - 24px);max-height:calc(100% - 120px)}
   .lightbox-nav{width:38px;height:38px;font-size:24px;background:rgba(15,23,42,.46)}
   .lightbox-prev{left:8px}
   .lightbox-next{right:8px}
@@ -1878,7 +1884,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       <div class="compose-note" title="模型和思考深度默认沿用当前任务；点击左下角模型胶囊可调整本轮设置">Enter 发送 · Shift + Enter 换行</div>
     </div></div></section>
 </main>
-<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img id="lightbox-image" alt=""><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><label class="folder-trust" id="folder-trust-wrap" hidden><input type="checkbox" id="folder-trust"><span>我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件</span></label><div class="folder-hint" id="folder-hint"></div></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><label class="folder-trust" id="folder-trust-wrap" hidden><input type="checkbox" id="folder-trust"><span>我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件</span></label><div class="folder-hint" id="folder-hint"></div></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
 <div id="console-modal-root"></div>
 <script src="/assets/vendor/marked.umd.js"></script>
 <script src="/assets/vendor/purify.min.js"></script>
@@ -3024,7 +3030,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
           byId("permission-pill")?.focus?.();
         }
       });
-      doc2.addEventListener("pointerdown", (event) => {
+      const dismissPermissionOutside = (event) => {
         if (!panelOpen && !readonlyNoteOpen) return;
         const target = event.target;
         const panel = byId("permission-panel");
@@ -3032,7 +3038,15 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         const noteEl = byId("permission-readonly-note");
         if (panel?.contains?.(target) || pillEl?.contains?.(target) || noteEl?.contains?.(target)) return;
         closePanel();
-      });
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        event?.stopImmediatePropagation?.();
+        if (event?.type === "pointerdown" && typeof globalThis.armPopoverClickGuard === "function") {
+          globalThis.armPopoverClickGuard(event);
+        }
+      };
+      doc2.addEventListener("pointerdown", dismissPermissionOutside, true);
+      doc2.addEventListener("click", dismissPermissionOutside, true);
     }
     function renderSession(task, { permissionsSnapshot = null, antigravityUsesCli = false } = {}) {
       bindEvents();
@@ -13440,7 +13454,7 @@ try{conversationStore=idbConversationStore()}catch(e){}
 const messageCache=createMessageCache(conversationStore,60);
 
 // Freshness of the open conversation: the list's content_stamp says what the board has, shownStamp what is on screen.
-let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0;
+let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0,messagesLoading=false,sessionInitialSyncPending=false;
 
 let refreshBusy=null,refreshAgain=false,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null,prefetching=false;
 let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
@@ -14474,7 +14488,16 @@ $('settings-toggle').addEventListener('click',()=>{
   if(expanded)syncSettingChips()
 });
 
-$('settings-backdrop')?.addEventListener('click',()=>closeSettings());
+const dismissSettingsBackdrop=event=>{
+  const panel=$('settings-panel');
+  if(!panel||panel.hidden)return;
+  closeSettings();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  else{event?.preventDefault?.();event?.stopPropagation?.()}
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
+};
+$('settings-backdrop')?.addEventListener('pointerdown',dismissSettingsBackdrop);
+$('settings-backdrop')?.addEventListener('click',dismissSettingsBackdrop);
 
 $('agy-transport-switch')?.addEventListener('click',()=>switchAntigravityTransport($('agy-transport-switch').dataset.targetMode));
 
@@ -14482,10 +14505,19 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Escape'&&!$('settings-panel').hidden){closeSettings();$('settings-toggle').focus()}
 });
 
-document.addEventListener('pointerdown',event=>{
+const dismissSettingsIfOutside=event=>{
   const panel=$('settings-panel');
-  if(!panel.hidden&&!panel.contains(event.target)&&!$('settings-toggle').contains(event.target))closeSettings()
-});
+  if(!panel||panel.hidden)return;
+  const toggle=$('settings-toggle');
+  if(panel===event?.target||panel.contains?.(event.target))return;
+  if(toggle&&(toggle===event?.target||toggle.contains?.(event.target)))return;
+  closeSettings();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  else{event?.preventDefault?.();event?.stopPropagation?.()}
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
+};
+document.addEventListener('pointerdown',dismissSettingsIfOutside,true);
+document.addEventListener('click',dismissSettingsIfOutside,true);
 // Host icons and the label of assistant messages.
 
 const HOST_ICONS={
@@ -17727,16 +17759,17 @@ function renderClaudeComposer(task,action){
   const agyApp=provider==='antigravity'&&!antigravityUsesCli();
   const hasQueuedPanel=!!(typeof $==='function'&&$('queued-panel'));
   const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
+  const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
   const confirmPending=!!followup?.confirmation_pending;
   const needsApproval=followup?.status==='needs_approval';
-  const canQueueWhileBusy=hasQueuedPanel&&!confirmPending&&!needsApproval;
+  const canQueueWhileBusy=(hasQueuedPanel||hasActiveQuestion)&&!confirmPending&&!needsApproval;
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
   const runningNow=cliActive||task?.status==='running';
-  const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting);
-  const showLegacyCancel=waiting&&!hasQueuedPanel;
+  const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting||hasActiveQuestion);
+  const showLegacyCancel=waiting&&!hasQueuedPanel&&!allowQueueSend;
   const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(task?.status==='running'&&!typed));
   const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
   const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
@@ -17745,11 +17778,11 @@ function renderClaudeComposer(task,action){
   action.classList.toggle('stop-mode',showLegacyCancel||stoppable);
   action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!showLegacyCancel));
   action.textContent=showBusyLabel?'发送中…':showLegacyCancel?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
-  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问':'';
+  action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
   if(agyApp){
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
+    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
+    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
   }
 }
 
@@ -20034,10 +20067,14 @@ async function loadMessages(){
   fullReload=false;
   const controller=new AbortController();
   messagesAbort=controller;
+  if(typeof messagesLoading!=='undefined')messagesLoading=true;
+  showSync();
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(have?'?since='+have:''),{signal:controller.signal});
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
+    if(typeof messagesLoading!=='undefined')messagesLoading=false;
+    if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
     let outboxChanged=false;
@@ -20078,19 +20115,30 @@ async function loadMessages(){
     maybeMarkSelectedRead(true)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
+    if(typeof messagesLoading!=='undefined')messagesLoading=false;
+    if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     syncFailed=true;
     showSync();
     if(shownRevision<0&&!optimisticItems(id).length)messages.replaceChildren(empty('暂时无法读取对话。'))
+  }finally{
+    if(selected===id&&generation===selectionGeneration&&typeof messagesLoading!=='undefined'&&messagesLoading){
+      messagesLoading=false;
+      showSync()
+    }
   }
 }
 
 function syncText(){
   if(!selected||draft)return'';
   if(syncFailed)return'同步失败，正在重试…';
+  const loadingNow=typeof messagesLoading!=='undefined'&&!!messagesLoading;
+  const initialPending=typeof sessionInitialSyncPending!=='undefined'&&!!sessionInitialSyncPending;
   const task=tasks.find(x=>x.session_id===selected);
-  if(!task?.content_stamp||task.content_stamp===shownStamp){staleSince=0;return''}
-  if(!staleSince){staleSince=Date.now();setTimeout(showSync,1300)}
-  return Date.now()-staleSince>1200?'正在同步最新内容…':''
+  const stale=!!(task?.content_stamp&&task.content_stamp!==shownStamp);
+  if(loadingNow&&(initialPending||stale||shownRevision<0))return'正在加载最新消息…';
+  if(!stale){staleSince=0;return''}
+  if(!staleSince){staleSince=Date.now();setTimeout(showSync,450)}
+  return Date.now()-staleSince>400?'正在同步最新内容…':''
 }
 
 function showSync(){
@@ -20099,7 +20147,8 @@ function showSync(){
   const text=syncText();
   el.textContent=text;
   el.hidden=!text;
-  el.classList.toggle('error',syncFailed&&!!text)
+  el.classList.toggle('error',syncFailed&&!!text);
+  el.classList.toggle('loading',!syncFailed&&!!text)
 }
 
 // Unread sessions that changed (plus running, pending-outbox, and recently active ones) are fetched in the background, so opening one shows its latest turn at once.
@@ -20674,7 +20723,8 @@ function reconcileOutbox(id,outbox){
   }
   for(const item of list){
     if(serverIds.has(item.requestId))continue;
-    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
+    const activeAnswered=!!(item.answeredQuestion&&Array.isArray(tasks)&&tasks.find(t=>t.session_id===id)?.status==='running');
+    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||activeAnswered||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
     if(keepLocal)next.push(item);else{
       if(typeof rememberSessionLocalPhotos==='function')rememberSessionLocalPhotos(id,item);
       for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url)
@@ -20808,10 +20858,11 @@ async function sendFollowup(item){
       throw Error(data.error||'提交失败')
     }
     if(data.delivery_uncertain&&!queuedHost)throw Error('上次请求可能已送达，未再次发送。请核查任务消息后决定是否重新发起。');
-    item.fromServer=true;
-    item.fromOutbox=true;
+    item.fromServer=!data.answered_question;
+    item.fromOutbox=!data.answered_question;
     item.retryOf='';
     item.willQueue=!!data.queued;
+    item.answeredQuestion=!!data.answered_question;
     const defaultStatus=data.queued?'waiting_session':'starting';
     const nextFollowup=('followup' in data)?(data.followup||null):{status:defaultStatus,client_request_id:item.requestId};
     if(selected===id){
@@ -20821,7 +20872,11 @@ async function sendFollowup(item){
         else if(Array.isArray(nextFollowup?.queued_messages))queuedMessages=nextFollowup.queued_messages;
       }
     }
-    if(queuedHost){
+    if(data.answered_question){
+      item.state='sent';
+      item.error='';
+      if(selected===id&&typeof refreshQuestions==='function')refreshQuestions();
+    }else if(queuedHost){
       if(data.delivery_uncertain){
         const uncertain={status:'failed',delivery_uncertain:true,client_request_id:item.requestId,error:'上次请求可能已送达，请在 '+hostVerifyName(provider)+' 中核对原会话，避免重复发送'};
         if(selected===id)followup=uncertain;
@@ -21345,10 +21400,15 @@ $('quota-summary-bar')?.addEventListener('click',event=>{
   detail.hidden=!expanded;
   bar.setAttribute('aria-expanded',String(expanded))
 });
-$('quota-backdrop')?.addEventListener('click',event=>{
-  event?.stopPropagation?.();
-  if(typeof closeQuotaPopover==='function')closeQuotaPopover()
-});
+const dismissQuotaBackdrop=event=>{
+  if(typeof isQuotaPopoverOpen==='function'&&!isQuotaPopoverOpen())return;
+  if(typeof closeQuotaPopover==='function')closeQuotaPopover();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  else{event?.preventDefault?.();event?.stopPropagation?.()}
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
+};
+$('quota-backdrop')?.addEventListener('pointerdown',dismissQuotaBackdrop);
+$('quota-backdrop')?.addEventListener('click',dismissQuotaBackdrop);
 if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
   const dismissQuotaIfOutside=event=>{
     if(typeof isQuotaPopoverOpen!=='function'||!isQuotaPopoverOpen())return;
@@ -21356,10 +21416,13 @@ if(typeof document!=='undefined'&&typeof document.addEventListener==='function')
     const detail=$('quotas-detail'),bar=$('quota-summary-bar');
     if(detail&&(detail===target||detail.contains?.(target)))return;
     if(bar&&(bar===target||bar.contains?.(target)))return;
-    closeQuotaPopover()
+    closeQuotaPopover();
+    if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+    else{event?.preventDefault?.();event?.stopPropagation?.()}
+    if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event)
   };
-  document.addEventListener('pointerdown',dismissQuotaIfOutside);
-  document.addEventListener('click',dismissQuotaIfOutside);
+  document.addEventListener('pointerdown',dismissQuotaIfOutside,true);
+  document.addEventListener('click',dismissQuotaIfOutside,true);
 }
 if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
   window.addEventListener('resize',()=>{if(typeof isQuotaPopoverOpen==='function'&&isQuotaPopoverOpen()&&typeof positionQuotaPopover==='function')positionQuotaPopover()})
@@ -21397,7 +21460,8 @@ $('form').addEventListener('submit',event=>{
   if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return;
   const isGuest=typeof isShareGuest==='function'&&isShareGuest();
   const currentTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  const willQueue=!!($('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&(currentTask?.status==='running'||['starting','running','waiting_relay','waiting_session'].includes(followup?.status)));
+  const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
+  const willQueue=!!(!hasActiveQuestion&&$('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&(currentTask?.status==='running'||['starting','running','waiting_relay','waiting_session'].includes(followup?.status)));
   const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
@@ -22182,13 +22246,110 @@ function toggleDetailMore(){
   btn.setAttribute('aria-expanded',String(detailMoreOpen))
 }
 
+let popoverClickGuard=null;
+
+function armPopoverClickGuard(event){
+  popoverClickGuard={
+    until:Date.now()+420,
+    x:Number.isFinite(event?.clientX)?event.clientX:null,
+    y:Number.isFinite(event?.clientY)?event.clientY:null,
+  };
+}
+
+function consumePopoverDismissEvent(event){
+  event?.preventDefault?.();
+  event?.stopPropagation?.();
+  event?.stopImmediatePropagation?.();
+}
+
+function shouldSwallowPopoverClick(event){
+  if(!popoverClickGuard)return false;
+  const g=popoverClickGuard;
+  if(Date.now()>g.until){popoverClickGuard=null;return false}
+  const hasPos=g.x!==null&&g.y!==null&&Number.isFinite(event?.clientX)&&Number.isFinite(event?.clientY);
+  if(!hasPos||Math.hypot(event.clientX-g.x,event.clientY-g.y)<=32){
+    popoverClickGuard=null;
+    return true;
+  }
+  return false;
+}
+
 // Images in the conversation and the pending ones open over the page: tap/click to close, pinch or wheel to zoom and drag to pan.
-let lightboxGallery=[],lightboxIndex=0,lightboxSwipeEnabled=false;
+let lightboxGallery=[],lightboxIndex=0,lightboxSwipeEnabled=false,lightboxSettleTimer=0;
 let lightboxScale=1,lightboxTx=0,lightboxTy=0,lightboxSuppressClickUntil=0,lightboxSafariGesture=null;
 
-function clearLightboxSwipeClasses(){
+function lightboxSlideStride(){
   const box=$('lightbox');
-  box?.classList?.remove?.('is-swiping','is-snap-back','is-slide-next','is-slide-prev');
+  const w=box?.clientWidth||(typeof window!=='undefined'?window.innerWidth:0)||400;
+  return Math.max(240,w)+16;
+}
+
+function hideLightboxNeighbors(){
+  for(const id of ['lightbox-prev-img','lightbox-next-img']){
+    const el=$(id);
+    if(!el)continue;
+    el.hidden=true;
+    if(el.style)el.style.transform='';
+  }
+}
+
+function syncLightboxNeighbors(){
+  const prevEl=$('lightbox-prev-img'),nextEl=$('lightbox-next-img');
+  if(!prevEl&&!nextEl)return;
+  if(!lightboxSwipeEnabled||lightboxGallery.length<=1||lightboxScale>1.02){
+    hideLightboxNeighbors();
+    return;
+  }
+  const stride=lightboxSlideStride();
+  if(prevEl){
+    const prevItem=lightboxIndex>0?lightboxGallery[lightboxIndex-1]:null;
+    if(prevItem?.src){
+      prevEl.src=prevItem.src;
+      prevEl.hidden=false;
+      if(prevEl.style)prevEl.style.transform='translate3d('+(-stride)+'px,0,0)';
+    }else{
+      prevEl.hidden=true;
+      prevEl.removeAttribute?.('src');
+      if(prevEl.style)prevEl.style.transform='';
+    }
+  }
+  if(nextEl){
+    const nextItem=lightboxIndex<lightboxGallery.length-1?lightboxGallery[lightboxIndex+1]:null;
+    if(nextItem?.src){
+      nextEl.src=nextItem.src;
+      nextEl.hidden=false;
+      if(nextEl.style)nextEl.style.transform='translate3d('+stride+'px,0,0)';
+    }else{
+      nextEl.hidden=true;
+      nextEl.removeAttribute?.('src');
+      if(nextEl.style)nextEl.style.transform='';
+    }
+  }
+}
+
+function positionLightboxCarousel(dx){
+  const stride=lightboxSlideStride();
+  const r=v=>Math.round(v*100)/100;
+  const image=$('lightbox-image'),prevEl=$('lightbox-prev-img'),nextEl=$('lightbox-next-img');
+  if(image?.style)image.style.transform='translate3d('+r(dx)+'px,0,0)';
+  if(prevEl&&!prevEl.hidden&&prevEl.style)prevEl.style.transform='translate3d('+r(dx-stride)+'px,0,0)';
+  if(nextEl&&!nextEl.hidden&&nextEl.style)nextEl.style.transform='translate3d('+r(dx+stride)+'px,0,0)';
+}
+
+function clearLightboxSwipeClasses(){
+  if(lightboxSettleTimer){clearTimeout(lightboxSettleTimer);lightboxSettleTimer=0}
+  const box=$('lightbox');
+  box?.classList?.remove?.('is-swiping','is-settling','is-snap-back','is-slide-next','is-slide-prev');
+}
+
+function finishLightboxSettle(){
+  const hadTimer=!!lightboxSettleTimer;
+  clearLightboxSwipeClasses();
+  if(lightboxScale<=1.02){
+    const image=$('lightbox-image');
+    if(image?.style&&hadTimer)image.style.transform='';
+    syncLightboxNeighbors();
+  }
 }
 
 function resetLightboxZoom(){
@@ -22202,6 +22363,7 @@ function resetLightboxZoom(){
   box?.classList?.remove?.('is-zoomed');
   box?.classList?.remove?.('is-panning');
   clearLightboxSwipeClasses();
+  syncLightboxNeighbors();
 }
 
 function applyLightboxTransform(activePinch=false){
@@ -22230,6 +22392,7 @@ function applyLightboxTransform(activePinch=false){
       :'translate3d('+Math.round(lightboxTx*100)/100+'px,'+Math.round(lightboxTy*100)/100+'px,0) scale('+Math.round(lightboxScale*1000)/1000+')';
   }
   box?.classList?.toggle?.('is-zoomed',lightboxScale>1.02);
+  if(lightboxScale>1.02)hideLightboxNeighbors();
 }
 
 function renderLightboxCurrent(){
@@ -22287,15 +22450,35 @@ function stepLightbox(delta,opts=null){
   }
   lightboxIndex=nextIndex;
   renderLightboxCurrent();
-  if(opts?.fromSwipe){
-    const box=$('lightbox');
-    const cls=delta>0?'is-slide-next':'is-slide-prev';
-    if(box?.classList){
-      box.classList.remove('is-slide-next','is-slide-prev');
-      void box.offsetWidth;
-      box.classList.add(cls);
-      if(typeof setTimeout==='function')setTimeout(()=>box.classList?.remove?.(cls),240);
-    }
+  if(opts?.fromSwipe&&typeof requestAnimationFrame==='function'){
+    const box=$('lightbox'),image=$('lightbox-image');
+    const prevEl=$('lightbox-prev-img'),nextEl=$('lightbox-next-img');
+    const stride=lightboxSlideStride();
+    const startDx=Number.isFinite(opts.dragDx)?opts.dragDx:0;
+    const incomingStart=(delta>0?stride:-stride)+startDx;
+    const outEl=delta>0?prevEl:nextEl;
+    const unusedEl=delta>0?nextEl:prevEl;
+    const outEnd=delta>0?-stride:stride;
+    clearLightboxSwipeClasses();
+    if(unusedEl)unusedEl.hidden=true;
+    if(image?.style)image.style.transform='translate3d('+Math.round(incomingStart*100)/100+'px,0,0)';
+    if(outEl&&!outEl.hidden&&outEl.style)outEl.style.transform='translate3d('+Math.round(startDx*100)/100+'px,0,0)';
+    if(box)void box.offsetWidth;
+    requestAnimationFrame(()=>{
+      if(!box||box.hidden||lightboxScale>1.02)return;
+      box.classList?.add?.('is-settling');
+      if(image?.style)image.style.transform='translate3d(0px,0,0)';
+      if(outEl&&!outEl.hidden&&outEl.style)outEl.style.transform='translate3d('+outEnd+'px,0,0)';
+      if(typeof setTimeout==='function'){
+        lightboxSettleTimer=setTimeout(()=>{
+          lightboxSettleTimer=0;
+          if(box.hidden||lightboxScale>1.02)return;
+          box.classList?.remove?.('is-settling');
+          if(image?.style)image.style.transform='';
+          syncLightboxNeighbors();
+        },295);
+      }
+    });
   }
   return true;
 }
@@ -22305,10 +22488,13 @@ function closeLightbox(fromHistory=false){
   if(box.hidden)return;
   box.hidden=true;
   lightboxSuppressClickUntil=0;
-  resetLightboxZoom();
   lightboxGallery=[];
   lightboxIndex=0;
   lightboxSwipeEnabled=false;
+  resetLightboxZoom();
+  hideLightboxNeighbors();
+  $('lightbox-prev-img')?.removeAttribute?.('src');
+  $('lightbox-next-img')?.removeAttribute?.('src');
   $('lightbox-image')?.removeAttribute?.('src');
   const prev=$('lightbox-prev'),next=$('lightbox-next'),cap=$('lightbox-caption');
   if(prev)prev.hidden=true;
@@ -22766,6 +22952,11 @@ function closeFilePreview(fromHistory=false){
 }
 // Event wiring of the image lightbox.
 
+document.addEventListener('click',event=>{
+  if(typeof shouldSwallowPopoverClick==='function'&&shouldSwallowPopoverClick(event)){
+    if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  }
+},true);
 document.addEventListener('click',handleAttachmentLightboxClick,true);
 
 function isLightboxControl(target){
@@ -22819,15 +23010,19 @@ $('lightbox')?.addEventListener?.('touchstart',event=>{
   if(count===0)return;
   if(count>=2){
     lightboxSafariGesture=null;
-    box.classList?.remove?.('is-panning','is-swiping','is-snap-back');
+    if(typeof finishLightboxSettle==='function')finishLightboxSettle();
+    box.classList?.remove?.('is-panning','is-swiping','is-settling','is-snap-back');
     if(lightboxScale<=1.02&&$('lightbox-image')?.style)$('lightbox-image').style.transform='';
+    if(typeof hideLightboxNeighbors==='function')hideLightboxNeighbors();
     startLightboxPinch(touches);
     return;
   }
   if(isLightboxControl(event.target)){lightboxTouch=null;return}
+  if(typeof finishLightboxSettle==='function')finishLightboxSettle();
   const t=touches[0];
   const canSwipe=lightboxScale<=1.02&&!box.classList?.contains('actual')&&typeof lightboxSwipeEnabled!=='undefined'&&lightboxSwipeEnabled&&typeof lightboxGallery!=='undefined'&&lightboxGallery.length>1;
-  box.classList?.remove?.('is-snap-back','is-slide-next','is-slide-prev');
+  box.classList?.remove?.('is-snap-back','is-settling','is-slide-next','is-slide-prev');
+  if(canSwipe&&typeof syncLightboxNeighbors==='function')syncLightboxNeighbors();
   lightboxTouch={
     mode:lightboxScale>1.02?'pan':(canSwipe?'swipe':'none'),
     startX:t.clientX,
@@ -22837,6 +23032,7 @@ $('lightbox')?.addEventListener?.('touchstart',event=>{
     startTy:lightboxTy,
     axis:null,
     dx:0,
+    visualDx:0,
     pinched:false,
     moved:false,
   };
@@ -22902,8 +23098,12 @@ $('lightbox')?.addEventListener?.('touchmove',event=>{
     lightboxTouch.dx=dx;
     const atEdge=(lightboxIndex===0&&dx>0)||(lightboxIndex===lightboxGallery.length-1&&dx<0);
     const visualDx=atEdge?dx*0.28:dx;
-    const image=$('lightbox-image');
-    if(image?.style)image.style.transform='translate3d('+Math.round(visualDx*100)/100+'px,0,0)';
+    lightboxTouch.visualDx=visualDx;
+    if(typeof positionLightboxCarousel==='function')positionLightboxCarousel(visualDx);
+    else{
+      const image=$('lightbox-image');
+      if(image?.style)image.style.transform='translate3d('+Math.round(visualDx*100)/100+'px,0,0)';
+    }
   }
 },{passive:false});
 
@@ -22957,17 +23157,31 @@ function finishLightboxTouch(event,cancelled=false){
     const horiz=touch.axis==='x'||Math.abs(dx)>Math.abs(dy)*1.15;
     const passed=horiz&&(Math.abs(dx)>=40||(Math.abs(dx)>=24&&velocity>=0.35));
     if(passed){
-      swiped=stepLightbox(dx<0?1:-1,{clamp:true,fromSwipe:true});
+      const dragDx=touch.axis==='x'?(touch.visualDx||dx):0;
+      swiped=stepLightbox(dx<0?1:-1,{clamp:true,fromSwipe:true,dragDx});
     }
   }
   if(!swiped&&touch.mode==='swipe'&&touch.axis==='x'){
     const image=$('lightbox-image');
     if(image?.style&&image.style.transform){
-      if(!cancelled){
-        box.classList?.add?.('is-snap-back');
-        if(typeof setTimeout==='function')setTimeout(()=>box.classList?.remove?.('is-snap-back'),220);
+      if(!cancelled&&typeof requestAnimationFrame==='function'){
+        box.classList?.add?.('is-settling');
+        if(typeof positionLightboxCarousel==='function')positionLightboxCarousel(0);
+        else image.style.transform='translate3d(0px,0,0)';
+        if(typeof setTimeout==='function'){
+          lightboxSettleTimer=setTimeout(()=>{
+            lightboxSettleTimer=0;
+            box.classList?.remove?.('is-settling');
+            if(lightboxScale<=1.02){
+              image.style.transform='';
+              if(typeof syncLightboxNeighbors==='function')syncLightboxNeighbors();
+            }
+          },280);
+        }
+      }else{
+        image.style.transform='';
+        if(typeof syncLightboxNeighbors==='function')syncLightboxNeighbors();
       }
-      image.style.transform='';
     }
   }
   if(lightboxScale<1.02&&(lightboxScale!==1||lightboxTx!==0||lightboxTy!==0)){
@@ -23112,10 +23326,13 @@ $('open-app')?.addEventListener('click',()=>{closeDetailMore()});
 const dismissDetailMoreIfOutside=event=>{
   if(!detailMoreOpen)return;
   const wrap=$('detail-more-wrap');
-  if(wrap&&!wrap.contains?.(event.target))closeDetailMore()
+  if(wrap&&(wrap===event?.target||wrap.contains?.(event.target)))return;
+  closeDetailMore();
+  if(typeof consumePopoverDismissEvent==='function')consumePopoverDismissEvent(event);
+  if(event?.type==='pointerdown'&&typeof armPopoverClickGuard==='function')armPopoverClickGuard(event);
 };
-document.addEventListener('pointerdown',dismissDetailMoreIfOutside);
-document.addEventListener('click',dismissDetailMoreIfOutside);
+document.addEventListener('pointerdown',dismissDetailMoreIfOutside,true);
+document.addEventListener('click',dismissDetailMoreIfOutside,true);
 
 $('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
 $('queued-toggle')?.addEventListener('click',()=>{if(typeof toggleQueuedPanelCollapsed==='function')toggleQueuedPanelCollapsed()});
@@ -23194,6 +23411,8 @@ function select(id,markAsRead=false,opts=null){
   staleSince=0;
   shownStamp=null;
   fullReload=false;
+  if(typeof messagesLoading!=='undefined')messagesLoading=false;
+  if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   conversationScroller.reset();
   if(selected&&selected!==id&&typeof sessionNodeCaches!=='undefined'&&messageNodes.size){
     sessionNodeCaches.delete(selected);
@@ -23296,7 +23515,10 @@ function select(id,markAsRead=false,opts=null){
       || task?.needs_input
       || (Array.isArray(task?.pending_outbox)&&task.pending_outbox.length>0)
     );
-    if(!skipFresh||task?.status==='running')refreshMessages();
+    if(!skipFresh||task?.status==='running'){
+      if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
+      refreshMessages();
+    }else if(typeof showSync==='function')showSync();
     if(needInteractiveSync){
       refreshFollowup();
       refreshQuestions();
@@ -23307,6 +23529,7 @@ function select(id,markAsRead=false,opts=null){
     }
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
+    if(typeof showSync==='function')showSync();
     messages.replaceChildren(empty('请选择左侧任务'));showTask()
   }
 }

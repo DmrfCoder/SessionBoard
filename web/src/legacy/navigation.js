@@ -23,6 +23,8 @@ function select(id,markAsRead=false,opts=null){
   staleSince=0;
   shownStamp=null;
   fullReload=false;
+  if(typeof messagesLoading!=='undefined')messagesLoading=false;
+  if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   conversationScroller.reset();
   if(selected&&selected!==id&&typeof sessionNodeCaches!=='undefined'&&messageNodes.size){
     sessionNodeCaches.delete(selected);
@@ -125,7 +127,10 @@ function select(id,markAsRead=false,opts=null){
       || task?.needs_input
       || (Array.isArray(task?.pending_outbox)&&task.pending_outbox.length>0)
     );
-    if(!skipFresh||task?.status==='running')refreshMessages();
+    if(!skipFresh||task?.status==='running'){
+      if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
+      refreshMessages();
+    }else if(typeof showSync==='function')showSync();
     if(needInteractiveSync){
       refreshFollowup();
       refreshQuestions();
@@ -136,6 +141,7 @@ function select(id,markAsRead=false,opts=null){
     }
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
+    if(typeof showSync==='function')showSync();
     messages.replaceChildren(empty('请选择左侧任务'));showTask()
   }
 }
