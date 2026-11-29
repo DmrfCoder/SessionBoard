@@ -640,7 +640,7 @@ function unarchivedPool(){
 
 function matchesStatusFilter(task){
   if(statusFilter==='all'||statusFilter==='archived')return true;
-  if(statusFilter==='running')return task.status==='running';
+  if(statusFilter==='running')return task.status==='running'&&!isTaskPending(task);
   if(statusFilter==='pending')return isTaskPending(task);
   if(statusFilter==='unread')return !!task.unread;
   return true
@@ -816,7 +816,7 @@ function listTools(){
   const archivedAll=tasks.filter(t=>!!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
   const statusCounts={
     all:activeByHost.length,
-    running:activeByHost.filter(t=>t.status==='running').length,
+    running:activeByHost.filter(t=>t.status==='running'&&!isTaskPending(t)).length,
     pending:activeByHost.filter(isTaskPending).length,
     unread:activeByHost.filter(t=>!!t.unread).length,
     archived:archivedAll.length

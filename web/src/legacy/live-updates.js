@@ -32,7 +32,13 @@ function broadcastSessionRead(sessionId,stamp){
 // Changes are pushed while the stream is up (then a slow safety poll); without it, poll quickly as before.
 function schedulePoll(){
   clearTimeout(pollTimer);
-  pollTimer=setTimeout(async()=>{await refresh();schedulePoll()},liveEvents?10000:2000)
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  pollTimer=setTimeout(async()=>{
+    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
+    await refresh();
+    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
+    schedulePoll()
+  },liveEvents?10000:2000)
 }
 
 function kick(){
@@ -55,14 +61,17 @@ let lastEventAt=0,resumeQueued=false;
 function connectEvents(){
   ensureReadSyncChannel();
   if(!Tatai.net.canStream())return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
     let last=null,missed=false;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
-    source.onopen=()=>{lastEventAt=Date.now()};
-    source.addEventListener?.('ping',()=>{lastEventAt=Date.now()});
+    source.onopen=()=>{if(stale(source))return;lastEventAt=Date.now()};
+    source.addEventListener?.('ping',()=>{if(stale(source))return;lastEventAt=Date.now()});
     source.onmessage=e=>{
+      if(stale(source))return;
       lastEventAt=Date.now();
       const wasLive=liveEvents;
       liveEvents=true;
@@ -71,7 +80,7 @@ function connectEvents(){
       last=e.data;
       if(!wasLive)schedulePoll()
     };
-    source.onerror=()=>{if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
+    source.onerror=()=>{if(stale(source))return;if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
   }catch(e){liveEvents=false}
 }
 

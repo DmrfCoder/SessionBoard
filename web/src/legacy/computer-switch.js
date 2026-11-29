@@ -10,23 +10,44 @@ const BG_POLL_LIVE_MS=12000;
 const BG_POLL_FALLBACK_MS=4000;
 const MAX_NODE_CACHE_COMPUTERS=4;
 let computerSwitchTimer=0;
+let computerSwitchGen=0;
+let tasksOwnerComputerId='';
+
+function currentActiveComputerId(){
+  return (typeof Tatai!=='undefined'&&Tatai.computers&&typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'')||'';
+}
+
+function currentComputerEpoch(){
+  return computerSwitchGen+':'+currentActiveComputerId();
+}
+
+function isCurrentComputerEpoch(epoch){
+  return epoch===currentComputerEpoch();
+}
+
+function markTasksOwnedByActiveComputer(){
+  tasksOwnerComputerId=currentActiveComputerId();
+}
 
 function activeComputerScope(){
-  const id=typeof Tatai!=='undefined'&&Tatai.computers&&typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'';
+  const id=currentActiveComputerId();
   if(!id||id==='local')return '';
   return 'pc:'+id+':';
 }
 
 function summarizeTaskMetrics(listItems){
   const active=Array.isArray(listItems)?listItems.filter(t=>t&&!t.board_archived):[];
-  const running=active.filter(t=>t.status==='running').length;
+  const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input));
+  const pending=active.filter(isPend).length;
+  const running=active.filter(t=>t.status==='running'&&!isPend(t)).length;
   const unread=active.filter(t=>t.unread).length;
-  const pending=active.filter(t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question')).length;
   return {total:active.length,running,unread,pending};
 }
 
 function captureComputerSnapshot(compId){
   if(!compId)return;
+  if(tasksOwnerComputerId&&tasksOwnerComputerId!==compId)return;
+  if(!tasksOwnerComputerId&&(!Array.isArray(tasks)||!tasks.length))return;
   const prevSnap=computerSnapshots.get(compId);
   const metrics=summarizeTaskMetrics(tasks);
   computerSnapshots.set(compId,{
@@ -97,6 +118,8 @@ function renderComputerLoadingSkeleton(){
 function syncActiveComputerMetrics(){
   if(typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.reportActiveMetrics!=='function')return;
   if(!Array.isArray(tasks))return;
+  const activeNow=currentActiveComputerId();
+  if(tasksOwnerComputerId&&activeNow&&tasksOwnerComputerId!==activeNow)return;
   Tatai.computers.reportActiveMetrics(summarizeTaskMetrics(tasks));
 }
 
@@ -170,11 +193,11 @@ async function syncBackgroundComputer(compId){
   try{
     do{
       entry.again=false;
-      if(entry.stopped||Tatai.computers?.activeId?.()===compId)break;
+      if(entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
       const res=await transport.request('/api/sessions',{method:'GET',cache:'no-store'});
-      if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId)break;
+      if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
       const data=await res.json();
-      if(!data||!Array.isArray(data.sessions)||entry.stopped||Tatai.computers?.activeId?.()===compId)break;
+      if(!data||!Array.isArray(data.sessions)||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
 
       const prev=computerSnapshots.get(compId);
       const sessions=data.sessions;
@@ -316,10 +339,11 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   const prevId=detail.prevId,nextId=detail.id;
   if(prevId&&prevId!==nextId){
-    if(selected)promptDrafts.save(selected,$('prompt')?.value||'');
-    saveComputerNodeCaches(prevId);
+    if(selected&&(!tasksOwnerComputerId||tasksOwnerComputerId===prevId))promptDrafts.save(selected,$('prompt')?.value||'');
+    if(!tasksOwnerComputerId||tasksOwnerComputerId===prevId)saveComputerNodeCaches(prevId);
     captureComputerSnapshot(prevId);
   }
+  computerSwitchGen++;
 
   // Hand off live background sync: nextId becomes foreground, prevId moves into live background sync.
   stopBackgroundSync(nextId);
@@ -382,6 +406,7 @@ function handleComputerSwitched(detail){
   if(typeof closeQuotaPopover==='function')closeQuotaPopover();
   if(hasWarmSnap){
     tasks=snap.tasks.map(t=>({...t}));
+    tasksOwnerComputerId=nextId;
     antigravityStatus=snap.antigravityStatus||null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
     modelCatalog=Array.isArray(snap.modelCatalog)?[...snap.modelCatalog]:[];
@@ -416,6 +441,7 @@ function handleComputerSwitched(detail){
     }
   }else{
     tasks=[];
+    tasksOwnerComputerId='';
     antigravityStatus=null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(null);
     modelCatalog=[];

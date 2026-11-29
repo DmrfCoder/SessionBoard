@@ -699,10 +699,21 @@ class FollowupHandlers:
                 if guest_ctx else {}
             )
             active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})
+            paused_on_desktop_question = bool(
+                provider == 'antigravity'
+                and task.get('desktop_awaiting_question')
+                and not active_in_flight
+            )
+            if paused_on_desktop_question:
+                task.pop('desktop_awaiting_question', None)
+                task['needs_input'] = False
             should_queue = bool(
-                task.get('status') == 'running'
-                or active_in_flight
-                or (previous and previous.get('status') == 'waiting_session')
+                not paused_on_desktop_question
+                and (
+                    task.get('status') == 'running'
+                    or active_in_flight
+                    or (previous and previous.get('status') == 'waiting_session')
+                )
             )
             if use_app_sidecar:
                 sidecar_envelope = antigravity_queue.delivery_text(request_prompt, request_id)

@@ -846,11 +846,32 @@ export function mountComputerSwitcher({
     }, 20);
   }
 
+  let bannerTickTimer = 0;
+
+  function syncBannerTick(needsTick) {
+    if (!needsTick) {
+      if (bannerTickTimer) {
+        win.clearInterval?.(bannerTickTimer);
+        bannerTickTimer = 0;
+      }
+      return;
+    }
+    if (!bannerTickTimer && typeof win.setInterval === 'function') {
+      bannerTickTimer = win.setInterval(() => {
+        renderOfflineBanner();
+      }, 1000);
+      if (typeof bannerTickTimer?.unref === 'function') bannerTickTimer.unref();
+    }
+  }
+
   function renderOfflineBanner() {
     const active = manager.active();
     const items = manager.list();
     const detailSection = typeof doc.querySelector === 'function' ? doc.querySelector('section.detail') : null;
-    if (!detailSection) return;
+    if (!detailSection) {
+      syncBannerTick(false);
+      return;
+    }
 
     const needsBanner = Boolean(
       active
@@ -859,6 +880,7 @@ export function mountComputerSwitcher({
     );
 
     if (!needsBanner) {
+      syncBannerTick(false);
       if (bannerEl) {
         bannerEl.remove();
         bannerEl = null;
@@ -868,11 +890,16 @@ export function mountComputerSwitcher({
 
     const otherOnline = items.find((c) => c.id !== active.id && c.state === 'connected') || items.find((c) => c.id !== active.id);
     const isRevoked = active.state === 'revoked' || active.state === 'keyLost';
+    const retrySec = !isRevoked && Number(active.retryAt) > 0
+      ? Math.max(0, Math.round((Number(active.retryAt) - Date.now()) / 1000))
+      : 0;
+    const retrySuffix = retrySec > 0 ? `（${retrySec} 秒后重试）` : '';
+    syncBannerTick(!isRevoked && Number(active.retryAt) > Date.now());
     const text = isRevoked
       ? `「${active.name}」的免密授权已失效，需要重新输入 6 位密码验证。`
       : active.state === 'offline' || active.reason === 'offline'
-        ? `「${active.name}」当前不在线，正在后台自动等待恢复连接。`
-        : `正在重新连接「${active.name}」…`;
+        ? `「${active.name}」不在线：请确认电脑已开机、Tower 正在运行并已联网${retrySuffix}`
+        : `正在重新连接「${active.name}」…${retrySuffix}`;
 
     const actions = [];
     if (isRevoked) {
@@ -980,6 +1007,7 @@ export function mountComputerSwitcher({
     render: renderAll,
     dispose() {
       unsub?.();
+      syncBannerTick(false);
       closePopover();
       closeBindModal();
       if (bannerEl) bannerEl.remove();

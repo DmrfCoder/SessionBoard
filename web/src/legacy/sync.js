@@ -16,12 +16,18 @@ function maybeMarkSelectedRead(freshMessages=false){
 }
 
 function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
-  messagesBusy=(async()=>{
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const job=(async()=>{
     try{
-      do{messagesAgain=false;await loadMessages()}while(messagesAgain&&selected)
-    }finally{messagesBusy=null}
+      do{
+        messagesAgain=false;
+        await loadMessages();
+        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
+      }while(messagesAgain&&selected)
+    }finally{if(messagesBusy===job)messagesBusy=null}
   })();
-  return messagesBusy
+  messagesBusy=job;
+  return job
 }
 
 function pruneOptimisticForSelected(id){
@@ -135,6 +141,8 @@ function showSync(){
 // Unread sessions that changed (plus running, pending-outbox, and recently active ones) are fetched in the background, so opening one shows its latest turn at once.
 async function prefetchConversations(){
   if(prefetching||document.visibilityState==='hidden')return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   prefetching=true;
   try{
     const candidates=tasks
@@ -150,18 +158,21 @@ async function prefetchConversations(){
       .slice(0,12);
     let fetched=0;
     for(const task of candidates){
-      if(document.visibilityState==='hidden')break;
+      if(document.visibilityState==='hidden'||staleComputer())break;
       const id=task.session_id;
       if(id===selected)continue;
       const cached=await messageCache.load(id);
+      if(staleComputer())break;
       if(cached?.stamp===task.content_stamp)continue;
       const old=cached?.messages||[];
       let data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(old.length?'?since='+old.length:'')),merged=mergeMessages(old,data);
+      if(staleComputer())break;
       if(merged===null&&old.length){
         data=await fetchBoardJson('/api/sessions/'+id+'/messages');
+        if(staleComputer())break;
         merged=mergeMessages([],data)
       }
-      if(merged&&id!==selected){
+      if(merged&&id!==selected&&!staleComputer()){
         messageCache.save(id,merged,data.revision,data.stamp??null);
         if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
       }
@@ -172,12 +183,12 @@ async function prefetchConversations(){
 }
 
 async function refreshQuestions(){
-  const id=selected;
+  const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   if(!id||questionLoading)return;
   questionLoading=true;
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
-    if(selected!==id)return;
+    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     questionConnected=!!data.connected;
     if(data.connected){
       questionGroups=data.pending||[];
@@ -186,7 +197,7 @@ async function refreshQuestions(){
     renderQuestions();
     if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
   }catch(e){
-    if(selected===id&&questionGroups.length){
+    if(selected===id&&!(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))&&questionGroups.length){
       questionConnected=false;
       renderQuestions();
       $('question-notice').textContent='问题连接暂不可用，已保留填写内容'

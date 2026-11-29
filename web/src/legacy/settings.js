@@ -2,13 +2,18 @@
 
 async function loadModels(){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   try{
     const response=await fetch('/api/models',{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('model list');
-    modelCatalog=(await readJson(response)).models||[];
+    const data=await readJson(response);
+    if(stale())return;
+    modelCatalog=data.models||[];
     settingsSignature='';
     showTask()
-  }catch(e){modelCatalog=[];settingsSignature='';showTask()}
+  }catch(e){if(stale())return;modelCatalog=[];settingsSignature='';showTask()}
 }
 
 const CLAUDE_MODELS=[['','默认模型'],['fable','Fable'],['opus','Opus'],['sonnet','Sonnet'],['haiku','Haiku']],CLAUDE_EFFORTS=[['','自动'],['low','低'],['medium','中'],['high','高'],['xhigh','超高'],['max','最大']];

@@ -2168,8 +2168,79 @@ def _parse_ask_question_list(raw_questions):
     ]
 
 
+_ASK_QUESTION_ANSWER_MARKERS = (
+    '\nA1:',
+    '用户在会话看板已回答',
+    '用户跳过了提问选项卡片',
+    'User answered',
+)
+
+
+def _looks_like_ask_question_result(record):
+    if not isinstance(record, dict):
+        return False
+    if record.get('tool_name') == 'ask_question':
+        return True
+    content = record.get('content')
+    if isinstance(content, str):
+        if content.startswith('A1:') or any(m in content for m in _ASK_QUESTION_ANSWER_MARKERS):
+            return True
+    return False
+
+
+def _find_pending_ask_question_record(records):
+    """Find an unanswered PLANNER_RESPONSE ask_question at the tail of transcript records.
+
+    Handles both single-tool ask_question (the last record) and parallel tool calls
+    (e.g. update_focus + ask_question) where fast sibling tools already wrote GENERIC
+    results while ask_question is still awaiting the user's choice.
+    """
+    if not records:
+        return None
+    trailing_generic = 0
+    for rec in reversed(records[-8:]):
+        if not isinstance(rec, dict):
+            return None
+        rtype = rec.get('type')
+        if rtype == 'PLANNER_RESPONSE':
+            if rec.get('source') not in {'MODEL', None} or rec.get('status') == 'ERROR':
+                return None
+            tool_calls = rec.get('tool_calls')
+            if not isinstance(tool_calls, list) or not tool_calls:
+                return None
+            # If every tool call in this step already produced a result, ask_question is no longer pending.
+            if trailing_generic >= len(tool_calls):
+                return None
+            for call in tool_calls:
+                if not isinstance(call, dict) or call.get('name') != 'ask_question':
+                    continue
+                args = call.get('args')
+                if not isinstance(args, dict):
+                    continue
+                questions = _parse_ask_question_list(args.get('questions'))
+                if questions:
+                    step_idx = rec.get('step_index')
+                    return {
+                        'step_index': step_idx if isinstance(step_idx, int) and not isinstance(step_idx, bool) else 0,
+                        'questions': questions,
+                    }
+            return None
+        if rtype == 'GENERIC':
+            if _looks_like_ask_question_result(rec):
+                return None
+            trailing_generic += 1
+            if trailing_generic > 4:
+                return None
+            continue
+        if rtype in {'HOOK', 'EPHEMERAL_MESSAGE', 'METADATA'}:
+            continue
+        # USER_INPUT or any other record means the turn moved on.
+        return None
+    return None
+
+
 def pending_desktop_question(path):
-    """Return {'step_index': ..., 'questions': [...]} if the last transcript step is an unanswered ask_question."""
+    """Return {'step_index': ..., 'questions': [...]} if the transcript tail has an unanswered ask_question."""
     chosen = preferred_transcript(path)
     if chosen is None:
         return None
@@ -2184,42 +2255,62 @@ def pending_desktop_question(path):
             cached = _desktop_question_cache[cache_key]
             return copy.deepcopy(cached) if cached is not None else None
 
-    last_record = None
+    tail_records = []
     for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
         records, offset, _size = _read_tail_records(resolved, tail_bytes=window)
         if records:
-            last_record = records[-1]
-            break
+            tail_records = records
+            if any(isinstance(r, dict) and r.get('type') in {'PLANNER_RESPONSE', 'USER_INPUT'} for r in records[-8:]) or offset == 0:
+                break
         if offset == 0:
             break
 
-    result = None
-    if (isinstance(last_record, dict)
-            and last_record.get('type') == 'PLANNER_RESPONSE'
-            and last_record.get('source') in {'MODEL', None}
-            and last_record.get('status') != 'ERROR'):
-        tool_calls = last_record.get('tool_calls')
-        if isinstance(tool_calls, list):
-            for call in tool_calls:
-                if not isinstance(call, dict) or call.get('name') != 'ask_question':
-                    continue
-                args = call.get('args')
-                if not isinstance(args, dict):
-                    continue
-                questions = _parse_ask_question_list(args.get('questions'))
-                if questions:
-                    step_idx = last_record.get('step_index')
-                    result = {
-                        'step_index': step_idx if isinstance(step_idx, int) and not isinstance(step_idx, bool) else 0,
-                        'questions': questions,
-                    }
-                    break
+    result = _find_pending_ask_question_record(tail_records)
 
     with _lock:
         if len(_desktop_question_cache) >= _DESKTOP_QUESTION_CACHE_MAX:
             _desktop_question_cache.clear()
         _desktop_question_cache[cache_key] = copy.deepcopy(result) if result is not None else None
     return result
+
+
+_board_turn_cache = {}
+_BOARD_TURN_CACHE_MAX = 256
+
+
+def last_turn_is_board_followup(path):
+    """Return True if the latest USER_INPUT record in `path` came from a board follow-up."""
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return False
+    try:
+        resolved = chosen.resolve()
+        st = resolved.stat()
+    except OSError:
+        return False
+    cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
+    with _lock:
+        if cache_key in _board_turn_cache:
+            return _board_turn_cache[cache_key]
+    found = False
+    for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
+        records, offset, _size = _read_tail_records(resolved, tail_bytes=window)
+        matched_user = False
+        for rec in reversed(records):
+            if isinstance(rec, dict) and rec.get('type') == 'USER_INPUT':
+                matched_user = True
+                raw_text = rec.get('content')
+                if isinstance(raw_text, str):
+                    bfollow, req_id = extract_board_followup(raw_text)
+                    found = (bfollow is not None) or bool(req_id)
+                break
+        if matched_user or offset == 0:
+            break
+    with _lock:
+        if len(_board_turn_cache) >= _BOARD_TURN_CACHE_MAX:
+            _board_turn_cache.clear()
+        _board_turn_cache[cache_key] = found
+    return found
 
 
 def known_projects(config_dir=None):

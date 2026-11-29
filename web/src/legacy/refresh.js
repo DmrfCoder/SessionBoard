@@ -2,20 +2,29 @@
 
 function refresh(){
   if(refreshBusy){refreshAgain=true;return refreshBusy}
-  refreshBusy=(async()=>{
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const job=(async()=>{
     try{
-      do{refreshAgain=false;await refreshOnce()}while(refreshAgain)
-    }finally{refreshBusy=null}
+      do{
+        refreshAgain=false;
+        await refreshOnce(myEpoch);
+        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
+      }while(refreshAgain)
+    }finally{if(refreshBusy===job)refreshBusy=null}
   })();
-  return refreshBusy
+  refreshBusy=job;
+  return job
 }
 
 let lastSelectedSyncSig='';
 
-async function refreshOnce(){
+async function refreshOnce(expectedEpoch){
+  const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
+  const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
       const data=await fetchBoardJson('/api/share/session');
+      if(staleComputer())return;
       if(data.share&&typeof Tatai!=='undefined'&&Tatai.shareGuest?.updateShare){
         Tatai.shareGuest.updateShare(data.share);
       }
@@ -41,13 +50,16 @@ async function refreshOnce(){
       const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
       if(outboxChanged)renderConversation();
       await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      if(staleComputer())return;
       showSync();
     }catch(e){}
     return
   }
   try{
     const data=await fetchBoardJson('/api/sessions');
+    if(staleComputer())return;
     tasks=data.sessions;
+    if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
@@ -93,11 +105,13 @@ async function refreshOnce(){
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
       await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
+      if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
       prefetchConversations()
     }
   }catch(e){
+    if(staleComputer())return;
     $('connection').textContent='连接中断';
     $('connection').title=uiText('sidebar.disconnected','看板服务连接中断');
     $('connection').className='connection error';

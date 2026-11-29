@@ -807,7 +807,9 @@ async function runFullShellMatrix(t, { realRelay }) {
   await until(() => conn.status.state === 'waiting' && conn.status.reason === 'offline', 'offline state');
   assert.equal(conn.status.agentOnline, false);
   assert.match(page.doc.querySelector('.tatai-relay-line').textContent, /电脑不在线/);
-  assert.equal(page.doc.querySelector('.tatai-relay-banner').hidden, false);
+  const offlineBanner = page.doc.querySelector('#computer-status-banner');
+  assert.ok(offlineBanner && !offlineBanner.hidden, 'single inline #computer-status-banner should appear when computer is offline');
+  assert.equal(page.doc.querySelector('.tatai-relay-banner'), null, 'fixed .tatai-relay-banner must not duplicate #computer-status-banner');
   assert.equal(sse.readyState, 0, 'SSE returns to CONNECTING while computer is offline');
   await assert.rejects(net.request('/api/sessions'), (err) => err?.name === 'TypeError' && err.message === 'Failed to fetch');
 

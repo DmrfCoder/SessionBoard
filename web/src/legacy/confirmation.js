@@ -1,17 +1,17 @@
 // Confirm-before-executing flow.
 
 async function refreshConfirmation(){
-  const id=selected;
+  const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   if(!id)return;
   try{
     const response=await fetch('/api/sessions/'+id+'/confirmation',{cache:'no-store'});
     if(!response.ok)throw Error('HTTP '+response.status);
     const data=await readJson(response);
-    if(selected!==id)return;
+    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     confirmationBySession.set(id,{...data,enabled:!!data.enabled});
     showTask()
   }catch(e){
-    if(selected===id){
+    if(selected===id&&!(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))){
       confirmationBySession.set(id,{enabled:false,error:e.message});
       showTask()
     }

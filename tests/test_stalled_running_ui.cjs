@@ -508,7 +508,7 @@ test('4. Waiting sessions (question / approval / needs_input / status_pending) n
     {label: 'awaiting question', patch: {awaiting: 'question'}, expectedSidebar: '待回答', expectedDetail: '待回答'},
     {label: 'needs_approval', patch: {needs_approval: true}, expectedSidebar: '待审批', expectedDetail: '待审批'},
     {label: 'pending_approvals', patch: {pending_approvals: 2}, expectedSidebar: null, expectedDetail: '待审批（2）'},
-    {label: 'needs_input', patch: {needs_input: true}, expectedSidebar: '正在执行', expectedDetail: '等待你处理'},
+    {label: 'needs_input', patch: {needs_input: true}, expectedSidebar: '等待你处理', expectedDetail: '等待你处理'},
     {label: 'status_pending', patch: {status_pending: true}, expectedSidebar: '状态待核对', expectedDetail: '状态待核对'},
   ];
 

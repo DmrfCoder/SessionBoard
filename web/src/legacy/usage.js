@@ -363,6 +363,8 @@ async function loadClaudeUsage(force=false){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('claude-quota-windows');
   if(!container)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   const forced=force===true;
   if(claudeUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(claudeUsageRetryTimer);claudeUsageRetryTimer=0}
   if(forced){
@@ -371,8 +373,10 @@ async function loadClaudeUsage(force=false){
   }
   try{
     const response=await fetch('/api/claude-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('claude usage');
     const data=await readJson(response);
+    if(stale())return;
     if(typeof data.installed==='boolean')quotaInstalledHosts.claude=data.installed;
     quotaHasWindows.claude=Boolean(data.windows?.length);
     quotaCliMissing.claude=Boolean(data.cliMissing&&!data.windows?.length);
@@ -409,6 +413,7 @@ async function loadClaudeUsage(force=false){
     container.replaceChildren(hint,sync);
     syncQuotaVisibility()
   }catch(e){
+    if(stale())return;
     quotaHasWindows.claude=false;
     updateQuotaSummaryPill('claude',null,'--');
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
@@ -419,10 +424,14 @@ async function loadClaudeUsage(force=false){
 async function loadUsageLimits(){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('quota-windows');
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   try{
     const response=await fetch('/api/usage-limits',{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('usage limits');
     const data=await readJson(response);
+    if(stale())return;
     if(typeof data.installed==='boolean')quotaInstalledHosts.codex=data.installed;
     quotaHasWindows.codex=Boolean(data.windows?.length);
     quotaCliMissing.codex=Boolean(data.installed===false&&!data.windows?.length);
@@ -436,6 +445,7 @@ async function loadUsageLimits(){
     container.replaceChildren(...quotaLines(data.windows));
     syncQuotaVisibility()
   }catch(e){
+    if(stale())return;
     quotaHasWindows.codex=false;
     updateQuotaSummaryPill('codex',null,'--');
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
@@ -447,6 +457,8 @@ async function loadAntigravityUsage(force=false){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('antigravity-quota-windows');
   if(!container)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   const forced=force===true;
   if(agyUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(agyUsageRetryTimer);agyUsageRetryTimer=0}
   if(forced){
@@ -455,8 +467,10 @@ async function loadAntigravityUsage(force=false){
   }
   try{
     const response=await fetch('/api/antigravity-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('antigravity usage');
     const data=await readJson(response);
+    if(stale())return;
     if(typeof data.installed==='boolean')quotaInstalledHosts.antigravity=data.installed;
     quotaHasWindows.antigravity=Boolean(data.windows?.length);
     quotaCliMissing.antigravity=Boolean(data.cliMissing&&!data.windows?.length);
@@ -490,6 +504,7 @@ async function loadAntigravityUsage(force=false){
     container.replaceChildren(hint,sync);
     syncQuotaVisibility()
   }catch(e){
+    if(stale())return;
     quotaHasWindows.antigravity=false;
     updateQuotaSummaryPill('antigravity',null,'--');
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));

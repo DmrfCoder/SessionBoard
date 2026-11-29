@@ -6,7 +6,7 @@ import { COPY } from './copy.js';
 import { h } from './dom.js';
 import { describeStatus } from './status.js';
 
-export function mountStatusBar(doc, connection, {records = [], active = null, onSwitch = () => {}, onForget = () => {}, timers = globalThis} = {}) {
+export function mountStatusBar(doc, connection, {records = [], active = null, onSwitch = () => {}, onForget = () => {}, showBanner = true, timers = globalThis} = {}) {
   const summary = h(doc, 'summary', {class: 'tatai-relay-line'});
   const agent = h(doc, 'div', {class: 'tatai-relay-agent'});
   const retry = h(doc, 'button', {class: 'subtle-button', type: 'button', text: COPY.retryNow, onclick: () => connection.nudge()});
@@ -20,10 +20,10 @@ export function mountStatusBar(doc, connection, {records = [], active = null, on
     menu.append(h(doc, 'button', {class: 'subtle-button tatai-forget', type: 'button', text: COPY.forgetComputer, onclick: () => onForget(active)}));
   }
   const box = h(doc, 'details', {class: 'tatai-relay', id: 'tatai-relay-status'}, summary, menu);
-  const banner = h(doc, 'div', {class: 'tatai-relay-banner', role: 'status', hidden: true});
+  const banner = showBanner ? h(doc, 'div', {class: 'tatai-relay-banner', role: 'status', hidden: true}) : null;
   const anchor = doc.querySelector('.brand .counts');
   if (anchor) anchor.after(box); else doc.body.prepend(box);
-  doc.body.prepend(banner);
+  if (banner) doc.body.prepend(banner);
 
   const render = () => {
     const view = describeStatus(connection.status, {agentName: active?.agentName});
@@ -31,18 +31,22 @@ export function mountStatusBar(doc, connection, {records = [], active = null, on
     box.dataset.tone = view.tone;
     agent.textContent = view.agent;
     retry.hidden = !view.retry;
-    banner.dataset.tone = view.tone;
-    banner.textContent = view.detail ?? '';
-    banner.hidden = !view.detail;
+    if (banner) {
+      banner.dataset.tone = view.tone;
+      banner.textContent = view.detail ?? '';
+      banner.hidden = !view.detail;
+    }
   };
   render();
   const unsubscribe = connection.subscribe(render);
   // The retry countdown in the banner.
-  const timer = timers.setInterval(() => { if (connection.status.state === 'waiting') render(); }, 1000);
+  const timer = showBanner
+    ? timers.setInterval(() => { if (connection.status.state === 'waiting') render(); }, 1000)
+    : null;
   return () => {
     unsubscribe();
-    timers.clearInterval(timer);
+    if (timer !== null) timers.clearInterval(timer);
     box.remove();
-    banner.remove();
+    banner?.remove();
   };
 }

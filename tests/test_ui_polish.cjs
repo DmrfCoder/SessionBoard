@@ -922,3 +922,31 @@ test('compiled CSS in assets/dashboard.html enforces horizontal containment on b
   assert.ok(hasDecl(codeWrapPreBody, 'max-width', '100%'), '.code-block-wrap pre must enforce max-width:100%');
   assert.ok(hasDecl(codeWrapPreBody, 'overflow-x', 'auto'), '.code-block-wrap pre must enforce overflow-x:auto');
 });
+
+test('running session with needs_input renders amber pending badge in list and is not double-counted in 运行中', () => {
+  const tasks = [
+    {session_id: 'bbbb0001-0000-4000-8000-000000000001', provider: 'antigravity', project_name: 'eat', title: 'eat问题优化', status: 'running', needs_input: true, updated_at: 300, last_activity_at: 300},
+    {session_id: 'bbbb0002-0000-4000-8000-000000000002', provider: 'claude', project_name: 'notes', title: '便签交互优化', status: 'completed', updated_at: 290, last_activity_at: 290},
+  ];
+  const h = createHarness({tasks});
+  h.scope.renderList();
+
+  const listEl = h.getEl('list');
+  const statusBtns = listEl.querySelectorAll('.status-filter');
+  const runningBtn = statusBtns.find((b) => b.dataset.status === 'running');
+  const pendingBtn = statusBtns.find((b) => b.dataset.status === 'pending');
+  assert.ok(runningBtn && pendingBtn);
+  assert.equal(runningBtn.querySelector('.filter-count'), null, 'pending-input task must not be double-counted in 运行中');
+  assert.equal(pendingBtn.querySelector('.filter-count')?.textContent, '1', '待处理 must count needs_input task');
+
+  const firstRow = listEl.querySelector('a.task');
+  assert.ok(firstRow.querySelector('.ask-dot'), 'needs_input running row must render amber .ask-dot instead of blue spinner');
+  assert.equal(firstRow.querySelector('.spin-dot'), null, 'needs_input running row must not render blue .spin-dot');
+  assert.equal(firstRow.querySelector('.state-tag')?.textContent, '等待你处理');
+  assert.ok(firstRow.querySelector('.state-tag')?.classList.contains('approval'), 'state-tag must use amber approval style');
+
+  h.scope.setStatusFilter('running');
+  assert.equal(listEl.querySelectorAll('a.task').length, 0, '运行中 filter must not list paused needs_input task');
+  h.scope.setStatusFilter('pending');
+  assert.equal(listEl.querySelectorAll('a.task').length, 1, '待处理 filter must list needs_input task');
+});

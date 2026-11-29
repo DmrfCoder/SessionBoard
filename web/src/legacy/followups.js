@@ -1,11 +1,11 @@
 // Follow-up state of the open session and sending a follow-up.
 
 async function refreshFollowup(){
-  const id=selected;
+  const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   if(!id)return;
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/followup');
-    if(selected!==id)return;
+    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     followup=data.followup;
     if(typeof queuedMessages!=='undefined'){
       queuedMessages=Array.isArray(data.queued_messages)?data.queued_messages:(Array.isArray(followup?.queued_messages)?followup.queued_messages:[]);

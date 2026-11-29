@@ -36,7 +36,8 @@ from tatai.core.prompts import editable_prompt
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
-from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_status, antigravity_stops, antigravity_waits, get_antigravity_transport_mode, restore_antigravity_followup
+from tatai.hosts.antigravity.app import direct_bridge_available
+from tatai.hosts.antigravity.state import antigravity_is_headless, antigravity_launches, antigravity_prefs, antigravity_sidecar, antigravity_status, antigravity_stops, antigravity_waits, effective_antigravity_transport, get_antigravity_transport_mode, restore_antigravity_followup
 from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claude_status, claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
 from tatai.hosts.origins import effective_session_transport, resolve_session_origin
@@ -225,9 +226,16 @@ def get_sessions(self, path, match):
                                 awaiting_ticket=questions[0]['id'],
                                 awaiting_deadline=questions[0]['deadline'],
                                 needs_input=True)
+                    task.pop('desktop_awaiting_question', None)
                 else:
-                    task['needs_input'] = bool(task.get('status') == 'running' and task.get('desktop_awaiting_question'))
-                task.pop('desktop_awaiting_question', None)
+                    desktop_q = bool(task.get('status') == 'running' and task.get('desktop_awaiting_question'))
+                    if not desktop_q and task.get('status') == 'running':
+                        desktop_q = bool(_antigravity_pending_desktop_question(self.server, sid, task, tpath_hint))
+                    if desktop_q:
+                        task.update(awaiting='question', needs_input=True, desktop_awaiting_question=True)
+                    else:
+                        task['needs_input'] = False
+                        task.pop('desktop_awaiting_question', None)
             elif task['provider'] == 'codex':
                 state = self.server.followups.get(sid)
                 bridge = state.get('bridge') if state else None
@@ -569,6 +577,32 @@ def get_followup(self, path, match):
     })
 
 
+def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
+    if not isinstance(task, dict) or task.get('provider') != 'antigravity':
+        return None
+    if task.get('status') != 'running' and not task.get('desktop_awaiting_question'):
+        return None
+    tpath = tpath_hint or (getattr(server, 'antigravity_transcripts', None) or {}).get(sid)
+    if not tpath:
+        native = task.get('native_session_id')
+        if native:
+            tpath = antigravity_sessions.find_transcript(native)
+    return antigravity_sessions.pending_desktop_question(tpath) if tpath else None
+
+
+def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None):
+    try:
+        transport = effective_antigravity_transport(task, transcript_hint=tpath_hint)
+    except Exception:
+        transport = 'app'
+    if transport == 'app' and (direct_bridge_available() or antigravity_sidecar(server).is_connected()):
+        return True
+    try:
+        return bool(antigravity_launch.resolve_agy())
+    except Exception:
+        return False
+
+
 def get_questions(self, path, match):
     sid = match.group(1)
     from tatai.core import teams
@@ -588,6 +622,19 @@ def get_questions(self, path, match):
         return
     if owner_provider == 'antigravity':
         groups = [antigravity_queue.question_group(t) for t in antigravity_waits(self.server).pending(sid, 'question')]
+        if not groups:
+            with self.server.lock:
+                task_snap = dict(self.server.sessions.get(sid) or {})
+                tpath_hint = (getattr(self.server, 'antigravity_transcripts', None) or {}).get(sid)
+            pending_q = _antigravity_pending_desktop_question(self.server, sid, task_snap, tpath_hint)
+            if pending_q:
+                qid = f"desktop-{pending_q['step_index']}"
+                grp = antigravity_queue.question_group({'id': qid, 'detail': {'questions': pending_q['questions']}})
+                grp['desktop_only'] = True
+                grp['can_continue_from_board'] = _can_continue_antigravity_desktop_question(
+                    self.server, task_snap, tpath_hint
+                )
+                groups = [grp]
         self.send_json(200, {'connected': True, 'pending': groups})
         return
     if known and _is_app_bridge(bridge):

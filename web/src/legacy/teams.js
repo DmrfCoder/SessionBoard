@@ -16,10 +16,13 @@ function cloneTeamData(obj) {
 
 async function loadTeamCatalog(force = false) {
   if (teamCatalogLoaded && !force && teamCatalog.presets.length) return teamCatalog;
+  const myEpoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
+  const stale = () => typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch);
   try {
     const res = await fetch('/api/teams/catalog', {cache: 'no-store'});
-    if (!res.ok) return teamCatalog;
+    if (!res.ok || stale()) return teamCatalog;
     const data = await readJson(res);
+    if (stale()) return teamCatalog;
     teamCatalog = {
       presets: Array.isArray(data.presets) ? data.presets : [],
       roles: Array.isArray(data.roles) ? data.roles : [],

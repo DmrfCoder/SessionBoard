@@ -72,6 +72,7 @@ export function createComputerPool({
   let activeId = null;
   let primaryUsed = false;
   let probeTimer = 0;
+  let switchSeq = 0;
 
   function displayNameOf(entry) {
     const custom = (aliases[entry.id] || entry.record?.alias || '').trim();
@@ -95,6 +96,7 @@ export function createComputerPool({
       relayUrl: '',
       state,
       reason: st.reason || null,
+      retryAt: Number(st.retryAt) || 0,
       pairedAt: entry.record?.pairedAt || 0,
       totalCount: entry.metrics.total,
       runningCount: entry.metrics.running,
@@ -159,15 +161,22 @@ export function createComputerPool({
     if (!entry || entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
     try {
       const res = await entry.transport.request('/api/sessions', {method: 'GET'});
-      if (!res?.ok) return;
+      if (!res?.ok || entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
       const data = await res.json();
+      if (entry.id === activeId || entry.connection?.status?.state !== 'connected') return;
       const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
       const active = sessions.filter((s) => s && !s.board_archived);
+      const isPending = (s) => Boolean(
+        s.needs_approval
+        || Number(s.pending_approvals || 0) > 0
+        || s.awaiting === 'question'
+        || (s.status === 'running' && s.needs_input)
+      );
       entry.metrics = {
         total: active.length,
-        running: active.filter((s) => s.status === 'running').length,
+        running: active.filter((s) => s.status === 'running' && !isPending(s)).length,
         unread: active.filter((s) => s.unread).length,
-        pending: active.filter((s) => s.needs_approval || Number(s.pending_approvals || 0) > 0 || s.awaiting === 'question').length,
+        pending: active.filter(isPending).length,
       };
       notify();
     } catch {
@@ -260,8 +269,10 @@ export function createComputerPool({
     const nextPub = toPublicItem(nextEntry);
     notify();
 
+    const mySeq = ++switchSeq;
     const detail = {id: activeId, prevId, next: nextPub, prev: prevPub};
     for (const fn of switchListeners) {
+      if (mySeq !== switchSeq) break;
       try { await fn(detail); } catch {}
     }
     return nextPub;

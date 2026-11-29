@@ -906,3 +906,173 @@ test('background multi-device live sync keeps peer sessions & messages warm for 
   assert.equal(selectCalls.at(-1).opts?.skipNetworkIfFresh, true);
   assert.equal(peerEventHandler.closed, true, 'background SSE should hand off cleanly to foreground SSE on switch');
 });
+
+test('in-flight refresh() from Computer A never overwrites Computer B tasks, metrics, or connection after switching', async () => {
+  const switchSrc = fs.readFileSync(path.join(ROOT, 'web', 'src', 'legacy', 'computer-switch.js'), 'utf8');
+  const refreshSrc = fs.readFileSync(path.join(ROOT, 'web', 'src', 'legacy', 'refresh.js'), 'utf8');
+  const cacheSrc = fs.readFileSync(path.join(ROOT, 'web', 'src', 'legacy', 'message-cache.js'), 'utf8');
+
+  let activeCompId = 'comp-a';
+  const reported = [];
+  const { doc } = makeMiniDom();
+  const listEl = makeMiniNode('div', doc);
+  const shellEl = makeMiniNode('div', doc);
+  const connEl = makeMiniNode('span', doc);
+  const relayEl = makeMiniNode('span', doc);
+  const totalEl = makeMiniNode('span', doc);
+  const runEl = makeMiniNode('span', doc);
+  const msgEl = makeMiniNode('div', doc);
+  const els = new Map([
+    ['list', listEl], ['shell', shellEl], ['connection', connEl], ['relay-state', relayEl],
+    ['total', totalEl], ['running', runEl], ['messages', msgEl],
+  ]);
+
+  let resolveCompA;
+  let resolveCompB;
+  const computers = [
+    { id: 'comp-a', kind: 'remote', name: 'JinGangs-Mac-Mini', state: 'connected' },
+    { id: 'comp-b', kind: 'remote', name: '工作mac', state: 'connected' },
+  ];
+
+  const scope = {
+    console, Date, Math, Map, Set, Array, Object, String, Number, Boolean, JSON, Promise,
+    setTimeout, clearTimeout,
+    matchMedia: () => ({ matches: false }),
+    document: { visibilityState: 'visible', createElement: (t) => makeMiniNode(t, doc), addEventListener: () => {} },
+    addEventListener: () => {},
+    $: (id) => els.get(id) || null,
+    Tatai: {
+      computers: {
+        activeId: () => activeCompId,
+        list: () => computers,
+        transportFor: () => null,
+        subscribeSwitch: (fn) => { scope._onSwitch = fn; return () => {}; },
+        subscribe: () => () => {},
+        reportMetrics: (id, m) => reported.push({ id, ...m }),
+        reportActiveMetrics: (m) => reported.push({ id: activeCompId, ...m }),
+      },
+      tabBadge: { setConnectionStatus: () => {} },
+      capabilities: { detectFromSessions: () => {} },
+      approvals: { loadPermissions: () => {}, syncSession: async () => {} },
+      health: { refreshSummary: () => {} },
+      settings: { isOpen: () => false },
+    },
+    fetchBoardJson: (url) => {
+      if (url === '/api/sessions') {
+        const snapId = activeCompId;
+        return new Promise((resolve) => {
+          if (snapId === 'comp-a') resolveCompA = resolve;
+          else resolveCompB = resolve;
+        });
+      }
+      return Promise.resolve({});
+    },
+    uiText: (_k, fb) => fb,
+    list: listEl,
+    messages: msgEl,
+    promptDrafts: { save: () => {}, load: () => '' },
+    tasks: [],
+    selected: null,
+    draft: null,
+    hostFilter: 'all',
+    statusFilter: 'all',
+    showArchived: false,
+    taskSearchQuery: '',
+    antigravityStatus: null,
+    modelCatalog: [],
+    pollTimer: null,
+    kickTimer: null,
+    eventSource: null,
+    liveEvents: false,
+    messagesAbort: null,
+    messagesBusy: null,
+    messagesAgain: false,
+    refreshBusy: null,
+    refreshAgain: false,
+    syncFailed: false,
+    staleSince: 0,
+    shownStamp: null,
+    lastSelectedSyncSig: '',
+    lastSelectedRunning: null,
+    lastMessagesAt: 0,
+    serverMessages: [],
+    selectionGeneration: 1,
+    messageNodes: new Map(),
+    sessionNodeCaches: new Map(),
+    confirmationBySession: new Map(),
+    optimisticBySession: new Map(),
+    readingIds: new Set(),
+    listSignature: '',
+    empty: (t) => { const n = makeMiniNode('div', doc); n.textContent = t; return n; },
+    renderList: () => {},
+    showTask: () => {},
+    showSync: () => {},
+    select: (sid) => { scope.selected = sid; },
+    connectEvents: () => {},
+    schedulePoll: () => {},
+    refreshMessages: async () => {},
+    refreshFollowup: async () => {},
+    refreshQuestions: async () => {},
+    prefetchConversations: () => {},
+    loadModels: () => {},
+    loadUsageLimits: () => {},
+    loadClaudeUsage: () => {},
+    loadAntigravityUsage: () => {},
+  };
+
+  vm.createContext(scope);
+  vm.runInContext(cacheSrc + '\nvar messageCache = createMessageCache(null, 60);\n' + switchSrc + '\n' + refreshSrc, scope);
+
+  // 1) Start slow /api/sessions fetch while on Computer A (JinGangs-Mac-Mini)
+  const pA = scope.refresh();
+  assert.equal(typeof resolveCompA, 'function');
+
+  // 2) Before Computer A responds, switch to Computer B (工作mac)
+  activeCompId = 'comp-b';
+  scope._onSwitch({ id: 'comp-b', prevId: 'comp-a', next: computers[1], prev: computers[0] });
+  assert.equal(typeof resolveCompB, 'function');
+
+  // 3) Computer B responds first with its own 2 sessions
+  resolveCompB({
+    sessions: [
+      { session_id: 'work-1', provider: 'antigravity', title: 'tower建设', status: 'running' },
+      { session_id: 'work-2', provider: 'codex', title: '工作项目', status: 'completed' },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(scope.tasks.map((t) => t.session_id), ['work-1', 'work-2']);
+
+  // 4) NOW stale Computer A response arrives late with 3 foreign Claude/eat sessions!
+  resolveCompA({
+    sessions: [
+      { session_id: 'mini-1', provider: 'claude', title: '便签交互优化', status: 'running' },
+      { session_id: 'mini-2', provider: 'antigravity', title: 'eat问题优化', status: 'running', needs_input: true },
+      { session_id: 'mini-3', provider: 'claude', title: 'eat交互优化', status: 'running' },
+    ],
+  });
+  await pA;
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Computer B's tasks & metrics MUST remain completely intact!
+  assert.deepEqual(scope.tasks.map((t) => t.session_id), ['work-1', 'work-2'], 'stale Computer A response must NEVER overwrite Computer B tasks');
+  assert.ok(!reported.some((m) => m.id === 'comp-b' && m.total === 3), 'stale Computer A metrics must NEVER overwrite Computer B tab badge');
+  scope.stopAllBackgroundSync();
+});
+
+test('mountStatusBar respects showBanner=false so offline page never stacks duplicate banners', async () => {
+  const { mountStatusBar } = await import('../web/src/remote/status-bar.js');
+  const { doc } = makeMiniDom();
+  const conn = {
+    status: { state: 'waiting', reason: 'offline', agentOnline: false, agentName: '工作mac', retryAt: Date.now() + 9000 },
+    subscribe: () => () => {},
+    nudge: () => {},
+  };
+  const unmount = mountStatusBar(doc, conn, {
+    records: [{ agentId: 'a1', agentName: '工作mac' }],
+    active: { agentId: 'a1', agentName: '工作mac' },
+    showBanner: false,
+  });
+  assert.equal(doc.querySelector('.tatai-relay-banner'), null, 'showBanner=false must not mount fixed .tatai-relay-banner');
+  assert.ok(doc.querySelector('#tatai-relay-status'), 'sidebar status summary still mounts');
+  unmount();
+});

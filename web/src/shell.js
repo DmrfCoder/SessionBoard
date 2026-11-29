@@ -208,6 +208,7 @@ function remountStatusBar(conn, activeRec) {
   statusBarMount = mountStatusBar(doc, conn, {
     records,
     active: activeRec || {agentId: '', agentName: ''},
+    showBanner: !pool,
     onSwitch: (record) => {
       if (pool && record?.agentId) pool.switchTo(record.agentId);
       else { rememberActive(record.agentId); reload(record.slug || ''); }

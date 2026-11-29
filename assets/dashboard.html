@@ -5235,15 +5235,35 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         else slugInput.focus?.();
       }, 20);
     }
+    let bannerTickTimer = 0;
+    function syncBannerTick(needsTick) {
+      if (!needsTick) {
+        if (bannerTickTimer) {
+          win.clearInterval?.(bannerTickTimer);
+          bannerTickTimer = 0;
+        }
+        return;
+      }
+      if (!bannerTickTimer && typeof win.setInterval === "function") {
+        bannerTickTimer = win.setInterval(() => {
+          renderOfflineBanner();
+        }, 1e3);
+        if (typeof bannerTickTimer?.unref === "function") bannerTickTimer.unref();
+      }
+    }
     function renderOfflineBanner() {
       const active = manager.active();
       const items = manager.list();
       const detailSection = typeof doc2.querySelector === "function" ? doc2.querySelector("section.detail") : null;
-      if (!detailSection) return;
+      if (!detailSection) {
+        syncBannerTick(false);
+        return;
+      }
       const needsBanner = Boolean(
         active && active.kind === "remote" && ["offline", "waiting", "revoked", "keyLost"].includes(active.state)
       );
       if (!needsBanner) {
+        syncBannerTick(false);
         if (bannerEl) {
           bannerEl.remove();
           bannerEl = null;
@@ -5252,7 +5272,10 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       }
       const otherOnline = items.find((c) => c.id !== active.id && c.state === "connected") || items.find((c) => c.id !== active.id);
       const isRevoked = active.state === "revoked" || active.state === "keyLost";
-      const text = isRevoked ? `「${active.name}」的免密授权已失效，需要重新输入 6 位密码验证。` : active.state === "offline" || active.reason === "offline" ? `「${active.name}」当前不在线，正在后台自动等待恢复连接。` : `正在重新连接「${active.name}」…`;
+      const retrySec = !isRevoked && Number(active.retryAt) > 0 ? Math.max(0, Math.round((Number(active.retryAt) - Date.now()) / 1e3)) : 0;
+      const retrySuffix = retrySec > 0 ? `（${retrySec} 秒后重试）` : "";
+      syncBannerTick(!isRevoked && Number(active.retryAt) > Date.now());
+      const text = isRevoked ? `「${active.name}」的免密授权已失效，需要重新输入 6 位密码验证。` : active.state === "offline" || active.reason === "offline" ? `「${active.name}」不在线：请确认电脑已开机、Tower 正在运行并已联网${retrySuffix}` : `正在重新连接「${active.name}」…${retrySuffix}`;
       const actions = [];
       if (isRevoked) {
         actions.push(
@@ -5353,6 +5376,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       render: renderAll,
       dispose() {
         unsub?.();
+        syncBannerTick(false);
         closePopover();
         closeBindModal();
         if (bannerEl) bannerEl.remove();
@@ -14137,6 +14161,8 @@ async function loadClaudeUsage(force=false){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('claude-quota-windows');
   if(!container)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   const forced=force===true;
   if(claudeUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(claudeUsageRetryTimer);claudeUsageRetryTimer=0}
   if(forced){
@@ -14145,8 +14171,10 @@ async function loadClaudeUsage(force=false){
   }
   try{
     const response=await fetch('/api/claude-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('claude usage');
     const data=await readJson(response);
+    if(stale())return;
     if(typeof data.installed==='boolean')quotaInstalledHosts.claude=data.installed;
     quotaHasWindows.claude=Boolean(data.windows?.length);
     quotaCliMissing.claude=Boolean(data.cliMissing&&!data.windows?.length);
@@ -14183,6 +14211,7 @@ async function loadClaudeUsage(force=false){
     container.replaceChildren(hint,sync);
     syncQuotaVisibility()
   }catch(e){
+    if(stale())return;
     quotaHasWindows.claude=false;
     updateQuotaSummaryPill('claude',null,'--');
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
@@ -14193,10 +14222,14 @@ async function loadClaudeUsage(force=false){
 async function loadUsageLimits(){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('quota-windows');
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   try{
     const response=await fetch('/api/usage-limits',{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('usage limits');
     const data=await readJson(response);
+    if(stale())return;
     if(typeof data.installed==='boolean')quotaInstalledHosts.codex=data.installed;
     quotaHasWindows.codex=Boolean(data.windows?.length);
     quotaCliMissing.codex=Boolean(data.installed===false&&!data.windows?.length);
@@ -14210,6 +14243,7 @@ async function loadUsageLimits(){
     container.replaceChildren(...quotaLines(data.windows));
     syncQuotaVisibility()
   }catch(e){
+    if(stale())return;
     quotaHasWindows.codex=false;
     updateQuotaSummaryPill('codex',null,'--');
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
@@ -14221,6 +14255,8 @@ async function loadAntigravityUsage(force=false){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('antigravity-quota-windows');
   if(!container)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   const forced=force===true;
   if(agyUsageRetryTimer&&typeof clearTimeout==='function'){clearTimeout(agyUsageRetryTimer);agyUsageRetryTimer=0}
   if(forced){
@@ -14229,8 +14265,10 @@ async function loadAntigravityUsage(force=false){
   }
   try{
     const response=await fetch('/api/antigravity-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('antigravity usage');
     const data=await readJson(response);
+    if(stale())return;
     if(typeof data.installed==='boolean')quotaInstalledHosts.antigravity=data.installed;
     quotaHasWindows.antigravity=Boolean(data.windows?.length);
     quotaCliMissing.antigravity=Boolean(data.cliMissing&&!data.windows?.length);
@@ -14264,6 +14302,7 @@ async function loadAntigravityUsage(force=false){
     container.replaceChildren(hint,sync);
     syncQuotaVisibility()
   }catch(e){
+    if(stale())return;
     quotaHasWindows.antigravity=false;
     updateQuotaSummaryPill('antigravity',null,'--');
     container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
@@ -14274,13 +14313,18 @@ async function loadAntigravityUsage(force=false){
 
 async function loadModels(){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   try{
     const response=await fetch('/api/models',{cache:'no-store'});
+    if(stale())return;
     if(!response.ok)throw Error('model list');
-    modelCatalog=(await readJson(response)).models||[];
+    const data=await readJson(response);
+    if(stale())return;
+    modelCatalog=data.models||[];
     settingsSignature='';
     showTask()
-  }catch(e){modelCatalog=[];settingsSignature='';showTask()}
+  }catch(e){if(stale())return;modelCatalog=[];settingsSignature='';showTask()}
 }
 
 const CLAUDE_MODELS=[['','默认模型'],['fable','Fable'],['opus','Opus'],['sonnet','Sonnet'],['haiku','Haiku']],CLAUDE_EFFORTS=[['','自动'],['low','低'],['medium','中'],['high','高'],['xhigh','超高'],['max','最大']];
@@ -14590,10 +14634,13 @@ function cloneTeamData(obj) {
 
 async function loadTeamCatalog(force = false) {
   if (teamCatalogLoaded && !force && teamCatalog.presets.length) return teamCatalog;
+  const myEpoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
+  const stale = () => typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch);
   try {
     const res = await fetch('/api/teams/catalog', {cache: 'no-store'});
-    if (!res.ok) return teamCatalog;
+    if (!res.ok || stale()) return teamCatalog;
     const data = await readJson(res);
+    if (stale()) return teamCatalog;
     teamCatalog = {
       presets: Array.isArray(data.presets) ? data.presets : [],
       roles: Array.isArray(data.roles) ? data.roles : [],
@@ -15814,8 +15861,9 @@ function taskStatusLabel(task,detail=false){
   if(task?.team?.status==='paused_checkpoint')return '待确认阶段';
   if(task?.status_pending)return uiText('status.pendingCheck','状态待核对');
   if(task?.status==='running'){
+    if(task.needs_input)return uiText('status.waitingInput','等待你处理');
     if(task?.team?.enabled&&task.team.active_role_name)return '正在执行 · '+task.team.active_role_name;
-    return detail&&task.needs_input?uiText('status.waitingInput','等待你处理'):uiText('status.running','正在执行')
+    return uiText('status.running','正在执行')
   }
   if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
@@ -15823,7 +15871,8 @@ function taskStatusLabel(task,detail=false){
 
 function statusIcon(task){
   const icon=document.createElement('i');
-  const state=task.needs_approval||Number(task.pending_approvals)>0||task.awaiting?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
+  const needsAction=!!(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
   if(state.startsWith('done'))icon.innerHTML='<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -15833,13 +15882,15 @@ function statusIcon(task){
 function taskRow(task){
   const staleSec=runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
+  const pendingApprovals=Number(task.pending_approvals||0);
+  const needsAction=!!(task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
   a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
   a.href=boardPath('/?task='+encodeURIComponent(task.session_id));
   a.setAttribute('aria-current',task.session_id===selected?'true':'false');
   const top=document.createElement('div');
   top.className='task-top';
-  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting){
+  if(needsAction){
     const ind=document.createElement('span');
     ind.className='ask-dot';
     ind.setAttribute('aria-hidden','true');
@@ -15864,12 +15915,11 @@ function taskRow(task){
   top.append(title,time);
   const bottom=document.createElement('div');
   bottom.className='task-bottom';
-  const pendingApprovals=Number(task.pending_approvals||0);
   const dot=statusIcon(task);
   const compactMeta=compactRowUsage(task);
-  const isActionState=!!(task.needs_approval||pendingApprovals>0||task.awaiting||task.status_pending||task.status==='running');
+  const isActionState=!!(needsAction||task.status_pending||task.status==='running');
   const status=document.createElement('span');
-  status.className='state-tag'+(task.needs_approval||pendingApprovals>0||task.awaiting?' approval':task.status==='running'?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
+  status.className='state-tag'+(needsAction?' approval':task.status==='running'?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
   if(pendingApprovals>0&&task.awaiting==='question'){
     status.textContent=uiText('status.awaitingQuestion','待回答')
   }else if(isStalled){
@@ -16576,7 +16626,7 @@ function unarchivedPool(){
 
 function matchesStatusFilter(task){
   if(statusFilter==='all'||statusFilter==='archived')return true;
-  if(statusFilter==='running')return task.status==='running';
+  if(statusFilter==='running')return task.status==='running'&&!isTaskPending(task);
   if(statusFilter==='pending')return isTaskPending(task);
   if(statusFilter==='unread')return !!task.unread;
   return true
@@ -16752,7 +16802,7 @@ function listTools(){
   const archivedAll=tasks.filter(t=>!!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
   const statusCounts={
     all:activeByHost.length,
-    running:activeByHost.filter(t=>t.status==='running').length,
+    running:activeByHost.filter(t=>t.status==='running'&&!isTaskPending(t)).length,
     pending:activeByHost.filter(isTaskPending).length,
     unread:activeByHost.filter(t=>!!t.unread).length,
     archived:archivedAll.length
@@ -20028,12 +20078,18 @@ function maybeMarkSelectedRead(freshMessages=false){
 }
 
 function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
-  messagesBusy=(async()=>{
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const job=(async()=>{
     try{
-      do{messagesAgain=false;await loadMessages()}while(messagesAgain&&selected)
-    }finally{messagesBusy=null}
+      do{
+        messagesAgain=false;
+        await loadMessages();
+        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
+      }while(messagesAgain&&selected)
+    }finally{if(messagesBusy===job)messagesBusy=null}
   })();
-  return messagesBusy
+  messagesBusy=job;
+  return job
 }
 
 function pruneOptimisticForSelected(id){
@@ -20147,6 +20203,8 @@ function showSync(){
 // Unread sessions that changed (plus running, pending-outbox, and recently active ones) are fetched in the background, so opening one shows its latest turn at once.
 async function prefetchConversations(){
   if(prefetching||document.visibilityState==='hidden')return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   prefetching=true;
   try{
     const candidates=tasks
@@ -20162,18 +20220,21 @@ async function prefetchConversations(){
       .slice(0,12);
     let fetched=0;
     for(const task of candidates){
-      if(document.visibilityState==='hidden')break;
+      if(document.visibilityState==='hidden'||staleComputer())break;
       const id=task.session_id;
       if(id===selected)continue;
       const cached=await messageCache.load(id);
+      if(staleComputer())break;
       if(cached?.stamp===task.content_stamp)continue;
       const old=cached?.messages||[];
       let data=await fetchBoardJson('/api/sessions/'+id+'/messages'+(old.length?'?since='+old.length:'')),merged=mergeMessages(old,data);
+      if(staleComputer())break;
       if(merged===null&&old.length){
         data=await fetchBoardJson('/api/sessions/'+id+'/messages');
+        if(staleComputer())break;
         merged=mergeMessages([],data)
       }
-      if(merged&&id!==selected){
+      if(merged&&id!==selected&&!staleComputer()){
         messageCache.save(id,merged,data.revision,data.stamp??null);
         if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
       }
@@ -20184,12 +20245,12 @@ async function prefetchConversations(){
 }
 
 async function refreshQuestions(){
-  const id=selected;
+  const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   if(!id||questionLoading)return;
   questionLoading=true;
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
-    if(selected!==id)return;
+    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     questionConnected=!!data.connected;
     if(data.connected){
       questionGroups=data.pending||[];
@@ -20198,7 +20259,7 @@ async function refreshQuestions(){
     renderQuestions();
     if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
   }catch(e){
-    if(selected===id&&questionGroups.length){
+    if(selected===id&&!(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))&&questionGroups.length){
       questionConnected=false;
       renderQuestions();
       $('question-notice').textContent='问题连接暂不可用，已保留填写内容'
@@ -20239,7 +20300,13 @@ function broadcastSessionRead(sessionId,stamp){
 // Changes are pushed while the stream is up (then a slow safety poll); without it, poll quickly as before.
 function schedulePoll(){
   clearTimeout(pollTimer);
-  pollTimer=setTimeout(async()=>{await refresh();schedulePoll()},liveEvents?10000:2000)
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  pollTimer=setTimeout(async()=>{
+    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
+    await refresh();
+    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
+    schedulePoll()
+  },liveEvents?10000:2000)
 }
 
 function kick(){
@@ -20262,14 +20329,17 @@ let lastEventAt=0,resumeQueued=false;
 function connectEvents(){
   ensureReadSyncChannel();
   if(!Tatai.net.canStream())return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
     let last=null,missed=false;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
-    source.onopen=()=>{lastEventAt=Date.now()};
-    source.addEventListener?.('ping',()=>{lastEventAt=Date.now()});
+    source.onopen=()=>{if(stale(source))return;lastEventAt=Date.now()};
+    source.addEventListener?.('ping',()=>{if(stale(source))return;lastEventAt=Date.now()});
     source.onmessage=e=>{
+      if(stale(source))return;
       lastEventAt=Date.now();
       const wasLive=liveEvents;
       liveEvents=true;
@@ -20278,7 +20348,7 @@ function connectEvents(){
       last=e.data;
       if(!wasLive)schedulePoll()
     };
-    source.onerror=()=>{if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
+    source.onerror=()=>{if(stale(source))return;if(liveEvents){liveEvents=false;schedulePoll()}missed=true}
   }catch(e){liveEvents=false}
 }
 
@@ -20645,11 +20715,11 @@ function renderQuestions(){
 // Follow-up state of the open session and sending a follow-up.
 
 async function refreshFollowup(){
-  const id=selected;
+  const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   if(!id)return;
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/followup');
-    if(selected!==id)return;
+    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     followup=data.followup;
     if(typeof queuedMessages!=='undefined'){
       queuedMessages=Array.isArray(data.queued_messages)?data.queued_messages:(Array.isArray(followup?.queued_messages)?followup.queued_messages:[]);
@@ -20916,20 +20986,29 @@ async function sendFollowup(item){
 
 function refresh(){
   if(refreshBusy){refreshAgain=true;return refreshBusy}
-  refreshBusy=(async()=>{
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const job=(async()=>{
     try{
-      do{refreshAgain=false;await refreshOnce()}while(refreshAgain)
-    }finally{refreshBusy=null}
+      do{
+        refreshAgain=false;
+        await refreshOnce(myEpoch);
+        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
+      }while(refreshAgain)
+    }finally{if(refreshBusy===job)refreshBusy=null}
   })();
-  return refreshBusy
+  refreshBusy=job;
+  return job
 }
 
 let lastSelectedSyncSig='';
 
-async function refreshOnce(){
+async function refreshOnce(expectedEpoch){
+  const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
+  const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
       const data=await fetchBoardJson('/api/share/session');
+      if(staleComputer())return;
       if(data.share&&typeof Tatai!=='undefined'&&Tatai.shareGuest?.updateShare){
         Tatai.shareGuest.updateShare(data.share);
       }
@@ -20955,13 +21034,16 @@ async function refreshOnce(){
       const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
       if(outboxChanged)renderConversation();
       await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      if(staleComputer())return;
       showSync();
     }catch(e){}
     return
   }
   try{
     const data=await fetchBoardJson('/api/sessions');
+    if(staleComputer())return;
     tasks=data.sessions;
+    if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
@@ -21007,11 +21089,13 @@ async function refreshOnce(){
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
       await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
+      if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
       prefetchConversations()
     }
   }catch(e){
+    if(staleComputer())return;
     $('connection').textContent='连接中断';
     $('connection').title=uiText('sidebar.disconnected','看板服务连接中断');
     $('connection').className='connection error';
@@ -21639,17 +21723,17 @@ async function decide(decision,attempt=startApproval(decision)){
 // Confirm-before-executing flow.
 
 async function refreshConfirmation(){
-  const id=selected;
+  const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   if(!id)return;
   try{
     const response=await fetch('/api/sessions/'+id+'/confirmation',{cache:'no-store'});
     if(!response.ok)throw Error('HTTP '+response.status);
     const data=await readJson(response);
-    if(selected!==id)return;
+    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     confirmationBySession.set(id,{...data,enabled:!!data.enabled});
     showTask()
   }catch(e){
-    if(selected===id){
+    if(selected===id&&!(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))){
       confirmationBySession.set(id,{enabled:false,error:e.message});
       showTask()
     }
@@ -24244,23 +24328,44 @@ const BG_POLL_LIVE_MS=12000;
 const BG_POLL_FALLBACK_MS=4000;
 const MAX_NODE_CACHE_COMPUTERS=4;
 let computerSwitchTimer=0;
+let computerSwitchGen=0;
+let tasksOwnerComputerId='';
+
+function currentActiveComputerId(){
+  return (typeof Tatai!=='undefined'&&Tatai.computers&&typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'')||'';
+}
+
+function currentComputerEpoch(){
+  return computerSwitchGen+':'+currentActiveComputerId();
+}
+
+function isCurrentComputerEpoch(epoch){
+  return epoch===currentComputerEpoch();
+}
+
+function markTasksOwnedByActiveComputer(){
+  tasksOwnerComputerId=currentActiveComputerId();
+}
 
 function activeComputerScope(){
-  const id=typeof Tatai!=='undefined'&&Tatai.computers&&typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'';
+  const id=currentActiveComputerId();
   if(!id||id==='local')return '';
   return 'pc:'+id+':';
 }
 
 function summarizeTaskMetrics(listItems){
   const active=Array.isArray(listItems)?listItems.filter(t=>t&&!t.board_archived):[];
-  const running=active.filter(t=>t.status==='running').length;
+  const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input));
+  const pending=active.filter(isPend).length;
+  const running=active.filter(t=>t.status==='running'&&!isPend(t)).length;
   const unread=active.filter(t=>t.unread).length;
-  const pending=active.filter(t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question')).length;
   return {total:active.length,running,unread,pending};
 }
 
 function captureComputerSnapshot(compId){
   if(!compId)return;
+  if(tasksOwnerComputerId&&tasksOwnerComputerId!==compId)return;
+  if(!tasksOwnerComputerId&&(!Array.isArray(tasks)||!tasks.length))return;
   const prevSnap=computerSnapshots.get(compId);
   const metrics=summarizeTaskMetrics(tasks);
   computerSnapshots.set(compId,{
@@ -24331,6 +24436,8 @@ function renderComputerLoadingSkeleton(){
 function syncActiveComputerMetrics(){
   if(typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.reportActiveMetrics!=='function')return;
   if(!Array.isArray(tasks))return;
+  const activeNow=currentActiveComputerId();
+  if(tasksOwnerComputerId&&activeNow&&tasksOwnerComputerId!==activeNow)return;
   Tatai.computers.reportActiveMetrics(summarizeTaskMetrics(tasks));
 }
 
@@ -24404,11 +24511,11 @@ async function syncBackgroundComputer(compId){
   try{
     do{
       entry.again=false;
-      if(entry.stopped||Tatai.computers?.activeId?.()===compId)break;
+      if(entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
       const res=await transport.request('/api/sessions',{method:'GET',cache:'no-store'});
-      if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId)break;
+      if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
       const data=await res.json();
-      if(!data||!Array.isArray(data.sessions)||entry.stopped||Tatai.computers?.activeId?.()===compId)break;
+      if(!data||!Array.isArray(data.sessions)||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
 
       const prev=computerSnapshots.get(compId);
       const sessions=data.sessions;
@@ -24550,10 +24657,11 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   const prevId=detail.prevId,nextId=detail.id;
   if(prevId&&prevId!==nextId){
-    if(selected)promptDrafts.save(selected,$('prompt')?.value||'');
-    saveComputerNodeCaches(prevId);
+    if(selected&&(!tasksOwnerComputerId||tasksOwnerComputerId===prevId))promptDrafts.save(selected,$('prompt')?.value||'');
+    if(!tasksOwnerComputerId||tasksOwnerComputerId===prevId)saveComputerNodeCaches(prevId);
     captureComputerSnapshot(prevId);
   }
+  computerSwitchGen++;
 
   // Hand off live background sync: nextId becomes foreground, prevId moves into live background sync.
   stopBackgroundSync(nextId);
@@ -24616,6 +24724,7 @@ function handleComputerSwitched(detail){
   if(typeof closeQuotaPopover==='function')closeQuotaPopover();
   if(hasWarmSnap){
     tasks=snap.tasks.map(t=>({...t}));
+    tasksOwnerComputerId=nextId;
     antigravityStatus=snap.antigravityStatus||null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
     modelCatalog=Array.isArray(snap.modelCatalog)?[...snap.modelCatalog]:[];
@@ -24650,6 +24759,7 @@ function handleComputerSwitched(detail){
     }
   }else{
     tasks=[];
+    tasksOwnerComputerId='';
     antigravityStatus=null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(null);
     modelCatalog=[];

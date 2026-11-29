@@ -193,6 +193,9 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         row['current_turn_tokens'] = item['last_turn_tokens']
                     if isinstance(item.get('last_turn_usage'), dict):
                         row['current_turn_usage'] = dict(item['last_turn_usage'])
+                if item.get('transcript_path') and row['status'] == 'running' and not active_hook:
+                    if antigravity_sessions.pending_desktop_question(item['transcript_path']):
+                        row['desktop_awaiting_question'] = True
                 apply_session_origin(row, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir'))
                 _sync_subagent_fields(row, item)
                 board.sessions[sid] = row
@@ -280,9 +283,20 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if isinstance(item.get('last_turn_usage'), dict) and current.get('current_turn_usage') != item['last_turn_usage']:
                     current['current_turn_usage'] = dict(item['last_turn_usage'])
                     changed = True
+                if not active_hook and item.get('transcript_path'):
+                    has_desktop_q = bool(antigravity_sessions.pending_desktop_question(item['transcript_path']))
+                    if bool(current.get('desktop_awaiting_question')) != has_desktop_q:
+                        if has_desktop_q:
+                            current['desktop_awaiting_question'] = True
+                        else:
+                            current.pop('desktop_awaiting_question', None)
+                        changed = True
             else:
                 current.pop('current_turn_tokens', None)
                 current.pop('current_turn_usage', None)
+                if 'desktop_awaiting_question' in current:
+                    current.pop('desktop_awaiting_question', None)
+                    changed = True
             if _sync_subagent_fields(current, item):
                 changed = True
     if view_markers:

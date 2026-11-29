@@ -871,6 +871,96 @@ class AntigravityHttpTests(unittest.TestCase):
         followup_state.restore_queued_cli_followups(self.board)
         self.assertEqual(followup_state.queued_followups_list(self.board, old_sid), [])
 
+    def test_desktop_ask_question_surfaces_card_answers_and_survives_restart(self):
+        import json as _json
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        gemini_home = self.root / 'gemini'
+        tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        antigravity_state.set_antigravity_transport_mode('app', self.data)
+
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home):
+            self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))
+            sid = session_hosts.canonical('antigravity', self.native)
+
+            # Write a transcript ending with a parallel update_focus + ask_question step
+            # where update_focus already produced an "OK" GENERIC step while ask_question is unanswered.
+            q_payload = _json.dumps([{
+                'question': '请确认是否现在部署更新线上服务？',
+                'options': ['(Recommended) 立即部署', '先不部署'],
+                'is_multi_select': False,
+            }], ensure_ascii=False)
+            records = [
+                {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER', 'status': 'DONE',
+                 'content': '【看板追问】\n<session-board-request>req_board_long_01</session-board-request>\n帮我验证回放结果'},
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                 'content': '请 Review 以上回放结果：',
+                 'tool_calls': [
+                     {'name': 'update_focus', 'args': {'focus': 'Waiting for review'}},
+                     {'name': 'ask_question', 'args': {'questions': q_payload}},
+                 ]},
+                {'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE',
+                 'content': 'Created At: 2026-11-29T11:53:00+08:00\nCompleted At: 2026-11-29T11:53:00+08:00\nOK'},
+            ]
+            tpath.write_text('\n'.join(_json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+            with self.board.lock:
+                self.board.antigravity_transcripts[sid] = tpath
+                self.board.sessions[sid]['status'] = 'running'
+
+            # 1) pending_desktop_question detects the unanswered ask_question even after sibling update_focus OK
+            pq = antigravity_sessions.pending_desktop_question(tpath)
+            self.assertIsNotNone(pq)
+            self.assertEqual(pq['step_index'], 1)
+            self.assertEqual(pq['questions'][0]['question'], '请确认是否现在部署更新线上服务？')
+
+            # 2) GET /api/sessions marks awaiting='question', needs_input=True, desktop_awaiting_question=True
+            st_s, s_body = self.browser('GET', '/api/sessions')
+            self.assertEqual(st_s, 200)
+            row = next(r for r in s_body['sessions'] if r['session_id'] == sid)
+            self.assertEqual(row.get('awaiting'), 'question')
+            self.assertTrue(row.get('needs_input'))
+            self.assertTrue(row.get('desktop_awaiting_question'))
+
+            # 3) GET /api/sessions/<id>/questions surfaces the interactive desktop question card
+            with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
+                    patch('tatai.web.routes.direct_bridge_available', return_value=True):
+                st_q, q_body = self.browser('GET', f'/api/sessions/{sid}/questions')
+            self.assertEqual(st_q, 200)
+            self.assertTrue(q_body['connected'])
+            self.assertEqual(len(q_body['pending']), 1)
+            card = q_body['pending'][0]
+            self.assertEqual(card['id'], 'desktop-1')
+            self.assertTrue(card['desktop_only'])
+            self.assertTrue(card['can_continue_from_board'])
+            self.assertEqual(len(card['questions'][0]['options']), 2)
+
+            # 4) Submitting answer on desktop-1 dispatches continuation and clears desktop_awaiting_question
+            dispatched = []
+            with patch('tatai.web.handlers.antigravity.direct_bridge_available', return_value=True), \
+                    patch('tatai.web.handlers.antigravity.dispatch_antigravity_sidecar_followup',
+                          side_effect=lambda b, s, sp: dispatched.append((s, sp))):
+                st_a, a_body = self.browser('POST', f'/api/sessions/{sid}/questions', {
+                    'question_id': 'desktop-1',
+                    'turn_id': 'desktop-1',
+                    'answers': {'q0': '(Recommended) 立即部署'},
+                    'client_request_id': 'req_desktop_ans_01',
+                })
+            self.assertEqual(st_a, 200, a_body)
+            self.assertTrue(a_body.get('resolved'))
+            self.assertEqual(len(dispatched), 1)
+            self.assertIn('立即部署', dispatched[0][1]['clean_prompt'])
+
+            # 5) After a Tower restart wipes board.followups, PreToolUse(ask_question) on a board-initiated turn
+            #    STILL opens a live wait ticket (including when questions is JSON-string encoded)!
+            with self.board.lock:
+                self.board.followups.clear()
+                self.board.sessions[sid].pop('board_driven_turn', None)
+            res_hook = self.hook('PreToolUse', transcriptPath=str(tpath), toolCall={'name': 'ask_question', 'args': {'questions': q_payload}})
+            self.assertIsNotNone(res_hook.get('wait'), 'board-initiated turn must hold ask_question even after restart')
+            self.assertEqual(res_hook['wait']['kind'], 'question')
+
 
 if __name__ == '__main__':
     unittest.main()
