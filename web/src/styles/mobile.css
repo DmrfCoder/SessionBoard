@@ -68,10 +68,8 @@
   .project-children{margin:4px 0 0 8px;padding-left:6px}
   .task-swipe.in-project .task{padding:10px 10px}
 
-  /* Detail Header: native bar already shows full "Project · Session", so keep in-page bar a sleek single-row icon bar without backdrop-filter/overflow clipping */
+  /* Detail Header: native bar already shows "< × Project · Session", so keep in-page bar a sleek single-row icon bar without redundant close button */
   .detail-head{position:relative;z-index:30;height:44px;min-height:44px;padding:0 12px;gap:6px;flex-wrap:nowrap;align-items:center;background:var(--bg-surface);backdrop-filter:none;-webkit-backdrop-filter:none;border-bottom:1px solid var(--border-subtle)}
-  .mobile-back{display:inline-flex;width:32px;height:32px;margin-left:-6px;border-radius:999px;font-size:23px;color:var(--text-primary)}
-  .mobile-back:active{background:var(--bg-muted)}
   .detail-title-wrap{display:none;gap:1px}
   .detail-title{font-size:14.5px}
   .detail-meta{display:none}
@@ -149,7 +147,6 @@
   /* Mobile Typing (keyboard-open) ultra-compact single-row pill UX */
   .keyboard-open .detail-head{height:38px;min-height:38px;padding:4px 10px;gap:6px;flex-wrap:nowrap}
   .keyboard-open .detail-title-wrap{display:flex;flex:1;min-width:0}
-  .keyboard-open .mobile-back{width:28px;height:28px;font-size:20px}
   .keyboard-open .detail-title{font-size:14px}
   .keyboard-open .detail-meta,.keyboard-open .detail-actions{display:none!important}
   .keyboard-open .scroll-bottom-btn{display:none!important}

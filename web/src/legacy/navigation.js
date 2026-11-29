@@ -162,32 +162,6 @@ function initNavigation(){
   select(initialId,!!initialId)
 }
 
-function exitMobileBoard(){
-  closeTransientOverlays();
-  const win=typeof window!=='undefined'?window:null;
-  try{if(win?.h5sdk?.biz?.navigation?.close){win.h5sdk.biz.navigation.close();return}}catch(e){}
-  try{if(win?.tt?.closeWindow){win.tt.closeWindow();return}}catch(e){}
-  try{if(win?.Lark?.closeWindow){win.Lark.closeWindow();return}}catch(e){}
-  try{if(win?.WeixinJSBridge?.call){win.WeixinJSBridge.call('closeWindow');return}}catch(e){}
-  try{if(win&&typeof win.close==='function')win.close()}catch(e){}
-  if(typeof setTimeout==='function'){
-    setTimeout(()=>{
-      if(typeof document!=='undefined'&&document.hidden)return;
-      const syncEl=typeof $==='function'?$('sync-state'):null;
-      if(!syncEl)return;
-      syncEl.textContent='当前容器限制网页自动关闭，请点击顶部原生 × 退出';
-      syncEl.className='sync-state';
-      syncEl.hidden=false;
-      setTimeout(()=>{
-        if(syncEl.textContent==='当前容器限制网页自动关闭，请点击顶部原生 × 退出'){
-          syncEl.hidden=true;
-          if(typeof showSync==='function')showSync()
-        }
-      },2600)
-    },220)
-  }
-}
-
 function navigateToTask(id,markAsRead=true){
   if(!id){navigateBackToList();return}
   backPending=false;

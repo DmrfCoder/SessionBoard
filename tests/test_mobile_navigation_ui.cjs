@@ -632,29 +632,16 @@ test('Direct deep link (/?task=<uuid>) seeds [List, Detail] so native back retur
   assert.equal(h.hist.index, 0);
 });
 
-test('exitMobileBoard invokes Feishu container close bridge or falls back gracefully, and mobile-back renders × icon', () => {
-  const h = createHarness({mobile: true, initialUrl: `/board/?task=${TASK_A}`});
-  let feishuClosed = 0;
-  h.scope.window = {h5sdk: {biz: {navigation: {close() { feishuClosed++; }}}}};
-  h.scope.exitMobileBoard();
-  assert.equal(feishuClosed, 1, 'should call Feishu h5sdk.biz.navigation.close when available');
-
-  let windowClosed = 0;
-  const syncEl = h.scope.$('sync-state');
-  h.scope.window = {close() { windowClosed++; }};
-  h.scope.exitMobileBoard();
-  assert.equal(windowClosed, 1, 'should call window.close() when no container bridge is present');
-  h.flushTimers(220);
-  assert.equal(syncEl.hidden, false, 'should show fallback hint when container blocks script close');
-  assert.match(syncEl.textContent, /顶部原生 × 退出/);
-
+test('in-page mobile close button is removed because Feishu native header provides < and ×', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const repoRoot = path.resolve(__dirname, '..');
   const html = fs.readFileSync(path.join(repoRoot, 'web', 'src', 'index.html'), 'utf8');
-  assert.match(html, /id="mobile-back"[^>]*aria-label="退出看板"/);
+  assert.doesNotMatch(html, /id="mobile-back"/, 'in-page mobile × button must be removed');
   const bootJs = fs.readFileSync(path.join(repoRoot, 'web', 'src', 'legacy', 'boot.js'), 'utf8');
-  assert.match(bootJs, /\$\('mobile-back'\)\.addEventListener\('click',[^\n]*exitMobileBoard/);
+  assert.doesNotMatch(bootJs, /mobile-back/, 'boot.js must not bind removed #mobile-back');
+  const mobileCss = fs.readFileSync(path.join(repoRoot, 'web', 'src', 'styles', 'mobile.css'), 'utf8');
+  assert.doesNotMatch(mobileCss, /\.mobile-back\b/, 'mobile.css must not render .mobile-back');
 });
 
 test('Draft flows (.project-new, #create-new-task, sendDraft, and stale forward) maintain clean 2-level stack', async () => {

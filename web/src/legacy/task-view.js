@@ -151,7 +151,6 @@ function showTask(){
     if(navTitle)Tatai.tabBadge.setPageTitle(navTitle);
   }
   syncTitleEditorUI(guest?null:task);
-  if($('mobile-back'))$('mobile-back').hidden=guest;
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];
