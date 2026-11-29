@@ -101,15 +101,45 @@ function teamUsesClaude(teamCfg) {
   return Array.isArray(teamCfg?.roles) && teamCfg.roles.some((r) => r.host === 'claude');
 }
 
+const TEAM_AGY_FAMILIES = [
+  {id: '', label: '默认模型', efforts: ['medium', 'high', 'xhigh']},
+  {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high'},
+  {id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['medium', 'high'], defaultEffort: 'high'},
+  {id: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['high'], defaultEffort: 'high'},
+  {id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['xhigh'], defaultEffort: 'xhigh'},
+  {id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', efforts: ['high'], defaultEffort: 'high'},
+];
+
+function splitTeamAgyModelEffort(modelId, fallbackEffort = '') {
+  const raw = String(modelId || '').trim();
+  if (!raw) return {base: '', effort: fallbackEffort || ''};
+  for (const fam of TEAM_AGY_FAMILIES) {
+    if (!fam.id) continue;
+    if (raw === fam.id) return {base: fam.id, effort: fallbackEffort || fam.defaultEffort || ''};
+    for (const e of fam.efforts) {
+      if (raw === `${fam.id}-${e}`) return {base: fam.id, effort: e};
+    }
+  }
+  return {base: raw, effort: fallbackEffort || ''};
+}
+
+function composeTeamAgyModelId(base, effort) {
+  const cleanBase = String(base || '').trim();
+  if (!cleanBase) return '';
+  const fam = TEAM_AGY_FAMILIES.find((f) => f.id === cleanBase);
+  if (!fam) return cleanBase;
+  const eff = fam.efforts.includes(effort) ? effort : (fam.defaultEffort || fam.efforts[0] || '');
+  return eff ? `${cleanBase}-${eff}` : cleanBase;
+}
+
 function roleModelOptionsForHost(host) {
   if (host === 'claude') return [['', '默认模型'], ['fable', 'Fable'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']];
-  if (host === 'antigravity') return typeof AGY_MODELS !== 'undefined' ? AGY_MODELS : [['', '默认模型'], ['gemini-4-carbon-high', 'Gemini 4 Carbon · 高'], ['gemini-4-neon-xhigh', 'Gemini 4 Neon · 超高']];
+  if (host === 'antigravity') return TEAM_AGY_FAMILIES.map((f) => [f.id, f.label]);
   const cat = typeof modelCatalog !== 'undefined' && Array.isArray(modelCatalog) ? modelCatalog : [];
   return [['', '默认模型'], ...cat.map((m) => [m.id, m.label || m.id])];
 }
 
 function roleEffortOptionsForHost(host, modelId = '') {
-  if (host === 'antigravity') return null;
   const labels = {
     minimal: '极低',
     low: '低',
@@ -118,6 +148,14 @@ function roleEffortOptionsForHost(host, modelId = '') {
     xhigh: '超高',
     max: '最高',
   };
+  if (host === 'antigravity') {
+    const split = splitTeamAgyModelEffort(modelId);
+    const fam = TEAM_AGY_FAMILIES.find((f) => f.id === split.base);
+    const allowed = fam ? fam.efforts : ['medium', 'high', 'xhigh'];
+    return split.base
+      ? allowed.map((e) => [e, labels[e] || e])
+      : [['', '默认思考'], ...allowed.map((e) => [e, labels[e] || e])];
+  }
   if (host === 'claude') {
     return [['', '默认思考'], ['low', '低'], ['medium', '中'], ['high', '高'], ['max', '最高']];
   }
@@ -231,16 +269,29 @@ function buildCompactTeamEditor(teamCfg, onUpdate) {
     harSel.title = '选择客户端 Harness 执行通道（需要 GPT Computer Use 时选“桌面原生”）';
     harSel.addEventListener('change', () => { role.harness = harSel.value; });
 
+    const isAgy = role.host === 'antigravity';
+    const agySplit = isAgy ? splitTeamAgyModelEffort(role.model || '', role.effort || '') : null;
     const modSel = document.createElement('select');
     modSel.className = 'draft-role-select';
     const opts = roleModelOptionsForHost(role.host);
-    const hasCur = opts.some(([v]) => v === (role.model || ''));
-    for (const [mv, ml] of (hasCur || !role.model ? opts : [...opts, [role.model, role.model]])) {
+    const selectedModVal = isAgy ? agySplit.base : (role.model || '');
+    const hasCur = opts.some(([v]) => v === selectedModVal);
+    for (const [mv, ml] of (hasCur || !selectedModVal ? opts : [...opts, [selectedModVal, selectedModVal]])) {
       const o = new Option(ml, mv);
-      o.selected = (role.model || '') === mv;
+      o.selected = selectedModVal === mv;
       modSel.append(o);
     }
     modSel.addEventListener('change', () => {
+      if (isAgy) {
+        const fam = TEAM_AGY_FAMILIES.find((f) => f.id === modSel.value);
+        const nextEff = fam && fam.id
+          ? (fam.efforts.includes(agySplit.effort) ? agySplit.effort : (fam.defaultEffort || fam.efforts[0] || ''))
+          : (role.effort || '');
+        role.effort = nextEff;
+        role.model = composeTeamAgyModelId(modSel.value, nextEff);
+        onUpdate();
+        return;
+      }
       role.model = modSel.value;
       if (role.host === 'codex') onUpdate();
     });
@@ -252,13 +303,19 @@ function buildCompactTeamEditor(teamCfg, onUpdate) {
       effSel = document.createElement('select');
       effSel.className = 'draft-role-select';
       effSel.title = '选择推理思考深度';
-      const hasCurEff = effOpts.some(([v]) => v === (role.effort || ''));
-      for (const [ev, el] of (hasCurEff || !role.effort ? effOpts : [...effOpts, [role.effort, role.effort]])) {
+      const selectedEffVal = isAgy ? (agySplit.effort || '') : (role.effort || '');
+      const hasCurEff = effOpts.some(([v]) => v === selectedEffVal);
+      for (const [ev, el] of (hasCurEff || !selectedEffVal ? effOpts : [...effOpts, [selectedEffVal, selectedEffVal]])) {
         const o = new Option(el, ev);
-        o.selected = (role.effort || '') === ev;
+        o.selected = selectedEffVal === ev;
         effSel.append(o);
       }
-      effSel.addEventListener('change', () => { role.effort = effSel.value; });
+      effSel.addEventListener('change', () => {
+        role.effort = effSel.value;
+        if (isAgy && agySplit.base) {
+          role.model = composeTeamAgyModelId(agySplit.base, effSel.value);
+        }
+      });
     }
 
     const delBtn = document.createElement('button');

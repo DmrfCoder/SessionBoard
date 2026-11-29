@@ -43,6 +43,47 @@ const EFFORT_OPTIONS = [
   ['max', '最大'],
 ];
 
+const AGY_MODEL_FAMILIES = [
+  {id: '', label: '默认模型', efforts: ['medium', 'high', 'xhigh']},
+  {id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high'},
+  {id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['medium', 'high'], defaultEffort: 'high'},
+  {id: 'gemini-4-argon', label: 'Gemini 4 Argon', efforts: ['high'], defaultEffort: 'high'},
+  {id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: ['xhigh'], defaultEffort: 'xhigh'},
+  {id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', efforts: ['high'], defaultEffort: 'high'},
+];
+
+const EFFORT_LABEL_MAP = {
+  '': '默认思考',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '超高',
+  max: '最大',
+};
+
+function splitAgyModelEffort(modelId, fallbackEffort = '') {
+  const raw = String(modelId || '').trim();
+  if (!raw) return {base: '', effort: fallbackEffort || ''};
+  for (const fam of AGY_MODEL_FAMILIES) {
+    if (!fam.id) continue;
+    if (raw === fam.id) return {base: fam.id, effort: fallbackEffort || fam.defaultEffort || ''};
+    for (const e of fam.efforts) {
+      if (raw === `${fam.id}-${e}`) return {base: fam.id, effort: e};
+    }
+  }
+  return {base: raw, effort: fallbackEffort || ''};
+}
+
+function composeAgyModelId(base, effort) {
+  const cleanBase = String(base || '').trim();
+  if (!cleanBase) return '';
+  const fam = AGY_MODEL_FAMILIES.find((f) => f.id === cleanBase);
+  if (!fam) return cleanBase;
+  const eff = fam.efforts.includes(effort) ? effort : (fam.defaultEffort || fam.efforts[0] || '');
+  return eff ? `${cleanBase}-${eff}` : cleanBase;
+}
+
 const BUILTIN_MODEL_HINTS = {
   codex: [
     ['', '默认模型'],
@@ -54,17 +95,7 @@ const BUILTIN_MODEL_HINTS = {
     ['sonnet', 'Sonnet'],
     ['haiku', 'Haiku'],
   ],
-  antigravity: [
-    ['', '默认模型'],
-    ['gemini-4-carbon-high', 'Gemini 4 Carbon · 高'],
-    ['gemini-4-carbon-medium', 'Gemini 4 Carbon · 中'],
-    ['gemini-4-neon-xhigh', 'Gemini 4 Neon · 超高'],
-    ['gemini-4-neon-high', 'Gemini 4 Neon · 高'],
-    ['gemini-4-neon-medium', 'Gemini 4 Neon · 中'],
-    ['gemini-4-argon-high', 'Gemini 4 Argon · 高'],
-    ['gemini-4-hydrogen-xhigh', 'Gemini 4 Hydrogen · 超高'],
-    ['gemini-3.8-flash-high', 'Gemini 3.8 Flash · 高'],
-  ],
+  antigravity: AGY_MODEL_FAMILIES.map((f) => [f.id, f.label]),
 };
 
 function deepClone(obj) {
@@ -416,9 +447,22 @@ export function createTeamsTab({net, doc, onNotify}) {
 
     // Row 3: Model (preset dropdown + custom text input) & Effort
     const modelCatalogGlobal = Array.isArray(globalThis.modelCatalog) ? globalThis.modelCatalog : [];
+    const isAgy = role.host === 'antigravity';
+    const agySplit = isAgy ? splitAgyModelEffort(role.model || '', role.effort || '') : null;
     const hostModels = role.host === 'codex' && modelCatalogGlobal.length
       ? [['', '默认模型'], ...modelCatalogGlobal.map((m) => [m.id, m.label || m.name || m.id])]
       : (BUILTIN_MODEL_HINTS[role.host] || [['', '默认模型']]);
+
+    let effortOptionsForRole = EFFORT_OPTIONS;
+    let currentEffortVal = role.effort || '';
+    if (isAgy) {
+      const fam = AGY_MODEL_FAMILIES.find((f) => f.id === agySplit.base);
+      const allowed = fam ? fam.efforts : ['medium', 'high', 'xhigh'];
+      effortOptionsForRole = agySplit.base
+        ? allowed.map((e) => [e, EFFORT_LABEL_MAP[e] || e])
+        : [['', '默认思考'], ...allowed.map((e) => [e, EFFORT_LABEL_MAP[e] || e])];
+      currentEffortVal = agySplit.effort || '';
+    }
 
     const customModelInput = el(doc, 'input', {
       type: 'text',
@@ -441,8 +485,19 @@ export function createTeamsTab({net, doc, onNotify}) {
         doc,
         'label',
         {className: 'tm-field'},
-        el(doc, 'span', {className: 'tm-field-label'}, '常用模型快选'),
-        makeSelect(doc, hostModels, role.model || '', (v) => {
+        el(doc, 'span', {className: 'tm-field-label'}, '模型类型'),
+        makeSelect(doc, hostModels, isAgy ? agySplit.base : (role.model || ''), (v) => {
+          if (isAgy) {
+            const fam = AGY_MODEL_FAMILIES.find((f) => f.id === v);
+            const nextEff = fam && fam.id
+              ? (fam.efforts.includes(agySplit.effort) ? agySplit.effort : (fam.defaultEffort || fam.efforts[0] || ''))
+              : (role.effort || '');
+            role.effort = nextEff;
+            role.model = composeAgyModelId(v, nextEff);
+            dirty = true;
+            render();
+            return;
+          }
           role.model = v;
           customModelInput.value = v;
           dirty = true;
@@ -460,8 +515,12 @@ export function createTeamsTab({net, doc, onNotify}) {
         'label',
         {className: 'tm-field'},
         el(doc, 'span', {className: 'tm-field-label'}, '思考深度'),
-        makeSelect(doc, EFFORT_OPTIONS, role.effort || '', (v) => {
+        makeSelect(doc, effortOptionsForRole, currentEffortVal, (v) => {
           role.effort = v;
+          if (isAgy && agySplit.base) {
+            role.model = composeAgyModelId(agySplit.base, v);
+            customModelInput.value = role.model;
+          }
           dirty = true;
         }),
       ),
