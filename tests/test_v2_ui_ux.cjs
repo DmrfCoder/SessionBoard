@@ -817,6 +817,11 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
   // Mobile CSS hides redundant connected pill when online while preserving loading/error states
   assert.match(html, /\.brand-title-wrap:has\(\.connection:not\(\.loading\):not\(\.error\)\)\{display:none\}/);
   assert.match(html, /\.connection\.error\{display:inline-flex/);
+  // Loading spinner animations must reference the defined @keyframes status-spin (never nonexistent img-spin)
+  assert.match(html, /@keyframes status-spin\{/);
+  assert.match(html, /\.sync-state\.loading::before\{[^}]*animation:status-spin\b/);
+  assert.match(html, /\.queued-thumb\.is-img-loading::after\{[^}]*animation:status-spin\b/);
+  assert.doesNotMatch(html, /animation:img-spin\b/);
 
   // Item 6: mobile list-view tabBadge format includes online status indicator
   const tabBadgeMod = await import('../web/src/tab-badge.js');

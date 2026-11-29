@@ -1,11 +1,22 @@
 """The board's per-session follow-up state: replacing it in place, the CLI follow-ups queued until
 a session is idle, and whether a follow-up runs through a CLI or ACP runner."""
-import cli_turn_runner
+from pathlib import Path
+import time
 
+import antigravity_followups as antigravity_queue
+import cli_turn_runner
+import followup_outbox
+
+from tatai import paths
+from tatai.core.prompts import image_prompt, quoted_followup, with_reply_language
+from tatai.core.uploads import uploaded_image_path
 from tatai.hosts.antigravity import acp as agy_acp
+from tatai.hosts.antigravity.state import effective_antigravity_transport
+from tatai.storage import stores as storage
 
 
 MAX_QUEUED_FOLLOWUPS = 20
+QUEUED_FOLLOWUPS_KV_KEY = 'queued_cli_followups_v1'
 
 
 def pending_cli_followups(board):
@@ -23,6 +34,154 @@ def _normalize_queue_entry(entry):
     return []
 
 
+def _serialize_queued_spec(spec):
+    if not isinstance(spec, dict):
+        return None
+    out = {}
+    for k, v in spec.items():
+        if k == 'image_paths':
+            out[k] = [str(p) for p in (v or []) if isinstance(p, (str, Path)) and str(p).strip()]
+        elif isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+        elif isinstance(v, (dict, list)):
+            out[k] = v
+    return out if out.get('request_id') else None
+
+
+def persist_queued_cli_followups(board):
+    """Persist the per-session queued follow-up map into `runtime_kv` so restarts never drop queues."""
+    if not getattr(board, '_persist_queued', True):
+        return
+    try:
+        pending = pending_cli_followups(board)
+        payload = {}
+        for sid, entry in pending.items():
+            if not isinstance(sid, str) or not sid:
+                continue
+            items = [s for s in (_serialize_queued_spec(x) for x in _normalize_queue_entry(entry)) if s is not None]
+            if items:
+                payload[sid] = items[:MAX_QUEUED_FOLLOWUPS]
+        if payload:
+            storage.set_kv(paths.DATA_DIR, QUEUED_FOLLOWUPS_KV_KEY, payload)
+        else:
+            storage.delete_kv(paths.DATA_DIR, QUEUED_FOLLOWUPS_KV_KEY)
+    except Exception:
+        pass
+
+
+def _rebuild_spec_from_outbox(board, sid, row):
+    req_id = row.get('requestId')
+    if not isinstance(req_id, str) or not req_id:
+        return None
+    task = (getattr(board, 'sessions', None) or {}).get(sid) or {}
+    provider = row.get('provider') or task.get('provider') or 'codex'
+    if provider == 'trae':
+        return None
+    clean_prompt = str(row.get('text') or '').strip()
+    img_ids = [item for item in (row.get('imageIds') or []) if isinstance(item, str) and item.strip()]
+    image_paths = []
+    for img_id in img_ids:
+        try:
+            p = uploaded_image_path(sid, img_id)
+            if Path(p).is_file():
+                image_paths.append(str(p))
+        except Exception:
+            continue
+    if not clean_prompt and not image_paths:
+        return None
+    quote = row.get('quote') if isinstance(row.get('quote'), dict) else None
+    image_tool = 'Read' if provider == 'claude' else ('read_file' if provider == 'antigravity' else None)
+    if image_tool:
+        raw_prompt = with_reply_language(quoted_followup(image_prompt(clean_prompt, image_paths, tool=image_tool), quote))
+    else:
+        raw_prompt = with_reply_language(quoted_followup(image_prompt(clean_prompt, image_paths), quote))
+    spec = {
+        'provider': provider,
+        'request_id': req_id,
+        'prompt': raw_prompt,
+        'raw_prompt': raw_prompt,
+        'clean_prompt': clean_prompt,
+        'quote': quote,
+        'model': row.get('model') or None,
+        'effort': row.get('effort') or None,
+        'stage': None,
+        'image_paths': image_paths,
+        'created_at': float(row.get('createdAt') or time.time()),
+    }
+    if provider == 'antigravity':
+        agy_hint = (getattr(board, 'antigravity_transcripts', None) or {}).get(sid)
+        if effective_antigravity_transport(task, transcript_hint=agy_hint) == 'app':
+            spec['transport'] = 'app_sidecar'
+            spec['prompt'] = antigravity_queue.delivery_text(raw_prompt, req_id)
+            spec['model'] = None
+            spec['effort'] = None
+    return spec
+
+
+def restore_queued_cli_followups(board):
+    """Hydrate persisted queued follow-ups on startup and self-heal any orphan `queued` outbox rows."""
+    restored = {}
+    try:
+        saved = storage.get_kv(paths.DATA_DIR, QUEUED_FOLLOWUPS_KV_KEY, default={})
+    except Exception:
+        saved = {}
+    try:
+        unlanded_by_sid = followup_outbox.list_unlanded_by_session()
+    except Exception:
+        unlanded_by_sid = {}
+
+    known_sessions = getattr(board, 'sessions', None) or {}
+    changed = False
+
+    if isinstance(saved, dict):
+        for sid, entry in saved.items():
+            if not isinstance(sid, str) or sid not in known_sessions:
+                changed = True
+                continue
+            outbox_rows = unlanded_by_sid.get(sid) or []
+            outbox_by_id = {r.get('requestId'): r for r in outbox_rows if isinstance(r, dict) and r.get('requestId')}
+            kept = []
+            for spec in _normalize_queue_entry(entry):
+                rid = spec.get('request_id')
+                if not isinstance(rid, str) or not rid:
+                    changed = True
+                    continue
+                ob = outbox_by_id.get(rid)
+                # If outbox explicitly tracks this request in a non-queued state, skip stale entry.
+                if ob is not None and ob.get('state') != 'queued':
+                    changed = True
+                    continue
+                kept.append(spec)
+            if kept:
+                restored[sid] = kept[:MAX_QUEUED_FOLLOWUPS]
+            else:
+                changed = True
+
+    # Self-heal any unlanded `queued` rows in board_outbox that were lost before persistence existed.
+    for sid, rows in (unlanded_by_sid or {}).items():
+        if sid not in known_sessions or not isinstance(rows, list):
+            continue
+        existing_ids = {item.get('request_id') for item in restored.get(sid, [])}
+        for row in rows:
+            if not isinstance(row, dict) or row.get('state') != 'queued':
+                continue
+            rid = row.get('requestId')
+            if not rid or rid in existing_ids:
+                continue
+            spec = _rebuild_spec_from_outbox(board, sid, row)
+            if spec is not None:
+                bucket = restored.setdefault(sid, [])
+                if len(bucket) < MAX_QUEUED_FOLLOWUPS:
+                    bucket.append(spec)
+                    existing_ids.add(rid)
+                    changed = True
+
+    board.pending_cli_followups = restored
+    if changed:
+        persist_queued_cli_followups(board)
+    return restored
+
+
 def queued_followups_list(board, session_id):
     """Return the FIFO list of queued follow-up specs for `session_id` (caller holds `board.lock`)."""
     return list(_normalize_queue_entry(pending_cli_followups(board).get(session_id)))
@@ -38,6 +197,7 @@ def enqueue_cli_followup(board, session_id, spec):
     items = _normalize_queue_entry(pending.get(session_id))
     items.append(spec)
     pending[session_id] = items
+    persist_queued_cli_followups(board)
     return list(items)
 
 
@@ -46,7 +206,9 @@ def pop_next_cli_followup(board, session_id, request_id=None):
     pending = pending_cli_followups(board)
     items = _normalize_queue_entry(pending.get(session_id))
     if not items:
-        pending.pop(session_id, None)
+        if session_id in pending:
+            pending.pop(session_id, None)
+            persist_queued_cli_followups(board)
         return None, []
     idx = 0
     if request_id is not None:
@@ -58,6 +220,7 @@ def pop_next_cli_followup(board, session_id, request_id=None):
         pending[session_id] = items
     else:
         pending.pop(session_id, None)
+    persist_queued_cli_followups(board)
     return popped, list(items)
 
 
@@ -74,6 +237,7 @@ def update_queued_cli_followup(board, session_id, request_id, updater):
         if item.get('request_id') == request_id:
             updater(item)
             pending[session_id] = items
+            persist_queued_cli_followups(board)
             return item
     return None
 
@@ -88,6 +252,7 @@ def promote_queued_cli_followup(board, session_id, request_id):
     target = items.pop(idx)
     items.insert(0, target)
     pending[session_id] = items
+    persist_queued_cli_followups(board)
     return target
 
 

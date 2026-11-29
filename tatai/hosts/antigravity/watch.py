@@ -245,6 +245,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 current.update(status='completed', status_pending=False, last_event='host_idle_verified')
                 antigravity_stops(board).pop(sid, None)
                 changed = True
+                if sid in pending_cli_followups(board):
+                    dispatch_queued.append(sid)
             elif current.get('status') == 'completed' and (item.get('running') or active_cli_bridge) and not recent_stop:
                 current.update(status='running', status_pending=False)
                 if not current.get('turn_started_at'):

@@ -744,6 +744,63 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(out.get('decision'), 'deny')
         self.assertIn('两个方案都先不做，改查一下线上慢 SQL', out.get('reason') or '')
 
+    def test_queued_followups_persist_across_board_restart_and_auto_dispatch(self):
+        from tatai.core import dispatch as core_dispatch
+        from tatai.core import followup_state
+        from tatai.storage import stores as storage
+
+        self.hook('PreInvocation', invocationNum=1)
+        sid = session_hosts.canonical('antigravity', self.native)
+
+        st1, r1 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '重启后仍应自动发送第一条',
+            'client_request_id': 'req_persist_001',
+        })
+        self.assertEqual((st1, r1.get('queued')), (202, True))
+        st2, r2 = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '重启后仍应自动发送第二条',
+            'client_request_id': 'req_persist_002',
+        })
+        self.assertEqual((st2, r2.get('queued')), (202, True))
+
+        # 1) Simulate full restart: wipe in-memory pending_cli_followups and restore from runtime_kv
+        with self.board.lock:
+            self.board.pending_cli_followups.clear()
+        followup_state.restore_queued_cli_followups(self.board)
+        restored_ids = [item['request_id'] for item in followup_state.queued_followups_list(self.board, sid)]
+        self.assertEqual(restored_ids, ['req_persist_001', 'req_persist_002'])
+
+        # 2) Simulate pre-persistence upgrade: delete runtime_kv and verify self-healing from board_outbox
+        storage.delete_kv(self.data, followup_state.QUEUED_FOLLOWUPS_KV_KEY)
+        with self.board.lock:
+            self.board.pending_cli_followups.clear()
+        followup_state.restore_queued_cli_followups(self.board)
+        healed_ids = [item['request_id'] for item in followup_state.queued_followups_list(self.board, sid)]
+        self.assertEqual(healed_ids, ['req_persist_001', 'req_persist_002'])
+
+        # 3) Once session finishes, dispatch_ready_cli_followups automatically launches the restored head item
+        launched = []
+
+        def fake_build_cmd(*args, **kwargs):
+            prompt_val = kwargs.get('prompt') if 'prompt' in kwargs else (args[1] if len(args) > 1 else '')
+            launched.append(str(prompt_val or ''))
+            return ['/usr/local/bin/agy', '-p', str(prompt_val or '')]
+
+        class FakeRunner(cli_turn_runner.CliTurnRunner):
+            def start(self_runner):
+                pass
+
+        with self.board.lock:
+            self.board.sessions[sid]['status'] = 'completed'
+            self.board.followups.pop(sid, None)
+        with patch.object(cli_turn_runner, 'build_antigravity_command', side_effect=fake_build_cmd), \
+                patch.object(cli_turn_runner, 'CliTurnRunner', FakeRunner):
+            core_dispatch.dispatch_ready_cli_followups(self.board)
+        self.assertEqual(len(launched), 1)
+        self.assertIn('重启后仍应自动发送第一条', launched[0])
+        remaining_ids = [item['request_id'] for item in followup_state.queued_followups_list(self.board, sid)]
+        self.assertEqual(remaining_ids, ['req_persist_002'])
+
 
 if __name__ == '__main__':
     unittest.main()

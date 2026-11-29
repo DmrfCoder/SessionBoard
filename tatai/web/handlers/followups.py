@@ -359,6 +359,13 @@ class FollowupHandlers:
             elif canceled_id is None and explicit_id is None and provider == 'antigravity':
                 legacy = antigravity_queue.cancel(session_id)
                 canceled_id = legacy['request_id'] if legacy else None
+            elif canceled_id is None and explicit_id is not None:
+                orphan_queued = any(
+                    isinstance(r, dict) and r.get('requestId') == explicit_id and r.get('state') == 'queued'
+                    for r in (followup_outbox.list_unlanded(session_id) or [])
+                )
+                if orphan_queued:
+                    canceled_id = explicit_id
             if canceled_id is None:
                 self.send_json(409, {'error': '没有可取消的排队追问（正在执行的追问请直接点击停止）'})
                 return

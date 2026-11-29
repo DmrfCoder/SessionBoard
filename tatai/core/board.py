@@ -25,7 +25,7 @@ import session_hosts
 from tatai import identity, paths
 from tatai import storage
 from tatai.core.dispatch import dispatch_ready_cli_followups
-from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
@@ -205,6 +205,10 @@ class Board(ThreadingHTTPServer):
             load_custom_titles(self)
         except (OSError, ValueError):
             self.custom_titles = {}
+        try:
+            restore_queued_cli_followups(self)
+        except Exception:
+            pass
 
     def save_observed_sessions(self):
         with self.lock:
