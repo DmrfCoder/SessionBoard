@@ -150,6 +150,7 @@ def get_sessions(self, path, match):
                 for item in self.server.sessions.values()
                 if item['session_id'] not in child_ids
                 and item['session_id'] not in hidden_team_workers
+                and not item.get('is_team_worker')
                 and (
                     item.get('observed_by_board')
                     or item.get('created_by_board')

@@ -2052,12 +2052,23 @@ class FeishuService:
             child_ids = cli_continuations.all_child_ids()
         except Exception:
             child_ids = set()
+        try:
+            from tatai.core import teams
+            hidden_team_workers = teams.all_hidden_worker_session_ids()
+        except Exception:
+            hidden_team_workers = set()
         with self.board.lock:
             rollout_paths = getattr(self.board, 'rollout_paths', {})
             excluded_ids = getattr(self.board, 'excluded_sessions', ())
             items = []
             for sid, task in list(getattr(self.board, 'sessions', {}).items()):
-                if not isinstance(task, dict) or sid in child_ids or sid in excluded_ids:
+                if (
+                    not isinstance(task, dict)
+                    or sid in child_ids
+                    or sid in excluded_ids
+                    or sid in hidden_team_workers
+                    or task.get('is_team_worker')
+                ):
                     continue
                 if observed_sessions.is_ignored_background_session(task):
                     continue
@@ -2598,7 +2609,14 @@ class FeishuService:
 
     def _scan_task_completion(self, task, settings, channel):
         sid = task['session_id']
-        status = task.get('status')
+        try:
+            from tatai.core import team_orchestrator
+            if team_orchestrator.is_team_run_active(sid):
+                status = 'running'
+            else:
+                status = task.get('status')
+        except Exception:
+            status = task.get('status')
         if status == 'running':
             changed = False
             with self._state_lock:
