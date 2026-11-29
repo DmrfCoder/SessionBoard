@@ -637,7 +637,10 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         native = task.get('native_session_id')
         if native:
             tpath = antigravity_sessions.find_transcript(native)
-    return antigravity_sessions.pending_desktop_question(tpath) if tpath else None
+    pending_q = antigravity_sessions.pending_desktop_question(tpath) if tpath else None
+    if pending_q is not None and pending_q.get('step_index') == task.get('answered_desktop_question_step'):
+        return None
+    return pending_q
 
 
 def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None):

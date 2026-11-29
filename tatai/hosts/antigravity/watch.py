@@ -284,7 +284,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     current['current_turn_usage'] = dict(item['last_turn_usage'])
                     changed = True
                 if not active_hook and item.get('transcript_path'):
-                    has_desktop_q = bool(antigravity_sessions.pending_desktop_question(item['transcript_path']))
+                    pq = antigravity_sessions.pending_desktop_question(item['transcript_path'])
+                    has_desktop_q = bool(pq and pq.get('step_index') != current.get('answered_desktop_question_step'))
                     if bool(current.get('desktop_awaiting_question')) != has_desktop_q:
                         if has_desktop_q:
                             current['desktop_awaiting_question'] = True
@@ -294,6 +295,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
             else:
                 current.pop('current_turn_tokens', None)
                 current.pop('current_turn_usage', None)
+                current.pop('answered_desktop_question_step', None)
                 if 'desktop_awaiting_question' in current:
                     current.pop('desktop_awaiting_question', None)
                     changed = True

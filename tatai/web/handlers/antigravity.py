@@ -182,6 +182,7 @@ class AntigravityHandlers:
             live_task = self.server.sessions.get(session_id)
             if live_task is not None:
                 live_task.pop('desktop_awaiting_question', None)
+                live_task['answered_desktop_question_step'] = pending_q['step_index']
                 live_task['needs_input'] = False
                 live_task['board_driven_turn'] = True
                 live_task['last_activity_at'] = now
@@ -224,6 +225,11 @@ class AntigravityHandlers:
         svc = getattr(self.server, '_feishu_service', None)
         if svc is not None:
             svc.notify_question_answered(session_id)
+        events = getattr(self.server, 'events', None)
+        if events is not None:
+            with events:
+                self.server.event_seq = getattr(self.server, 'event_seq', 0) + 1
+                events.notify_all()
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，已自动继承上下文继续执行'})
 
     def handle_set_antigravity_transport(self):
@@ -1247,6 +1253,7 @@ class AntigravityHandlers:
                         current.pop('current_turn_tokens', None)
                         current.pop('current_turn_usage', None)
                         current.pop('desktop_awaiting_question', None)
+                        current.pop('answered_desktop_question_step', None)
                         current.pop('board_driven_turn', None)
                         current.pop('standby_until', None)
                         current.pop('active_subagents', None)

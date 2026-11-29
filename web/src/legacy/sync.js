@@ -225,7 +225,8 @@ async function refreshQuestions(){
     if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     questionConnected=!!data.connected;
     if(data.connected){
-      questionGroups=data.pending||[];
+      const rawPending=Array.isArray(data.pending)?data.pending:[];
+      questionGroups=rawPending.filter(g=>!(g&&typeof isDesktopQuestionAnswered==='function'&&isDesktopQuestionAnswered(id,g.id)));
       $('question-notice').textContent=''
     }
     renderQuestions();

@@ -1,6 +1,12 @@
 // Question cards for structured questions asked by the model.
 
 var dismissedQuestionBySession;
+const answeredDesktopQuestionKeys=new Set();
+
+function isDesktopQuestionAnswered(sessionId,groupId){
+  if(!sessionId||!groupId)return false;
+  return answeredDesktopQuestionKeys.has(sessionId+':'+groupId)
+}
 
 function questionGroupKey(groups){
   return Array.isArray(groups)&&groups.length?groups.map(g=>String(g?.id||'')).join('|'):''
@@ -227,7 +233,16 @@ function renderQuestions(){
             throw Error(data.error||'答案提交失败')
           }
           questionSends.set(sendKey,{state:'sent',notice:data.notice});
+          if(data.resolved&&String(group.id||'').startsWith('desktop-')){
+            answeredDesktopQuestionKeys.add(id+':'+group.id);
+          }
           if(selected===id){
+            if(data.resolved){
+              questionGroups=questionGroups.filter(g=>g&&g.id!==group.id);
+              questionSignature='';
+              renderQuestions();
+              if(typeof showTask==='function')showTask();
+            }
             $('question-notice').textContent=data.notice;
             await refreshQuestions();
             await refreshMessages();
