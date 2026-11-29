@@ -1317,6 +1317,131 @@ test('multi-computer drag-and-drop reorder persists locally and syncs across des
   ui.dispose();
 });
 
+test('multi-computer drag-reorder shifts sibling tabs live during drag and settles smoothly on drop', () => {
+  const { doc, win, slot } = makeMiniDom();
+  const winMap = new Map();
+  const origWinAdd = win.addEventListener.bind(win);
+  const origWinRem = win.removeEventListener.bind(win);
+  win.addEventListener = (type, fn, opts) => {
+    if (!winMap.has(type)) winMap.set(type, new Set());
+    winMap.get(type).add(fn);
+    return origWinAdd(type, fn, opts);
+  };
+  win.removeEventListener = (type, fn) => {
+    winMap.get(type)?.delete(fn);
+    return origWinRem(type, fn);
+  };
+  const emitWin = (type, ev) => {
+    for (const fn of [...(winMap.get(type) || [])]) fn(ev);
+  };
+  const rafQueue = [];
+  win.requestAnimationFrame = (fn) => {
+    rafQueue.push(fn);
+    return rafQueue.length;
+  };
+  win.cancelAnimationFrame = () => {};
+  const timerQueue = [];
+  win.setTimeout = (fn) => {
+    timerQueue.push(fn);
+    return timerQueue.length;
+  };
+  win.clearTimeout = () => {};
+
+  // Scenario 1: 2 equal-width tabs with 3px gap (device 2 dragged onto device 1)
+  let orderIds = ['dev1', 'dev2'];
+  let reorderCalls = 0;
+  const subs = new Set();
+  const fakeMgr = {
+    mode: 'local',
+    list: () => orderIds.map((id) => ({ id, kind: id === 'dev1' ? 'local' : 'remote', name: id, state: 'connected' })),
+    active: () => ({ id: 'dev1', kind: 'local', name: 'dev1', state: 'connected' }),
+    activeId: () => 'dev1',
+    switchTo: async () => {},
+    reorder: (next) => {
+      reorderCalls += 1;
+      orderIds = [...next];
+      for (const fn of subs) fn(fakeMgr.list(), fakeMgr.activeId());
+      const rendered = queryAll(slot, '.computer-tab');
+      rendered.forEach((tab, i) => {
+        const left = i * 123;
+        tab.getBoundingClientRect = () => ({ left, right: left + 120, width: 120, top: 0, bottom: 29 });
+      });
+    },
+    subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+  };
+  const ui = mountComputerSwitcher({ manager: fakeMgr, doc, win });
+  let tabs = queryAll(slot, '.computer-tab');
+  tabs[0].getBoundingClientRect = () => ({ left: 0, right: 120, width: 120, top: 0, bottom: 29 });
+  tabs[1].getBoundingClientRect = () => ({ left: 123, right: 243, width: 120, top: 0, bottom: 29 });
+
+  // Grab dev2 near its right edge (clientX = 220) and drag left past halfway (dx = -80 -> clientX = 140)
+  tabs[1].dispatchEvent({ type: 'pointerdown', pointerType: 'mouse', button: 0, pointerId: 1, clientX: 220, clientY: 14 });
+  emitWin('pointermove', { pointerId: 1, clientX: 200, clientY: 14, preventDefault() {} }); // dx = -20: started drag, not yet swapped
+  assert.equal(tabs[0].style.transform, 'translateX(0px)', 'dev1 stays put before crossing swap threshold');
+  assert.equal(tabs[0].classList.contains('is-shifted'), false);
+
+  emitWin('pointermove', { pointerId: 1, clientX: 140, clientY: 14, preventDefault() {} }); // dx = -80: past midpoint!
+  assert.equal(reorderCalls, 0, 'manager.reorder must not commit until pointer release');
+  assert.equal(tabs[0].style.transform, 'translateX(123px)', 'dev1 automatically slides right into dev2 slot during drag');
+  assert.equal(tabs[0].classList.contains('is-shifted'), true);
+  assert.equal(tabs[1].style.transform, 'translateX(-80px) scale(1.03)');
+
+  // Drag back right (dx = -20) -> dev1 slides smoothly back to slot 0
+  emitWin('pointermove', { pointerId: 1, clientX: 200, clientY: 14, preventDefault() {} });
+  assert.equal(tabs[0].style.transform, 'translateX(0px)', 'dragging back restores dev1 to slot 0');
+  assert.equal(tabs[0].classList.contains('is-shifted'), false);
+
+  // Drag left again (dx = -100) and release -> commits [dev2, dev1] and smoothly settles dev2 from +23px to 0
+  emitWin('pointermove', { pointerId: 1, clientX: 120, clientY: 14, preventDefault() {} });
+  assert.equal(tabs[0].style.transform, 'translateX(123px)');
+  emitWin('pointerup', { pointerId: 1, clientX: 120, clientY: 14 });
+  assert.equal(reorderCalls, 1);
+  assert.deepEqual(orderIds, ['dev2', 'dev1']);
+  const settledTabs = queryAll(slot, '.computer-tab');
+  assert.equal(settledTabs[0].dataset.computerId, 'dev2');
+  assert.equal(settledTabs[0].classList.contains('is-settling'), true, 'dropped tab runs settle transition');
+  assert.equal(settledTabs[0].style.transform, 'translateX(23px) scale(1.03)', 'FLIP starts dropped tab at release visual offset');
+  while (rafQueue.length) rafQueue.shift()();
+  assert.equal(settledTabs[0].style.transform, '', 'next frame clears transform so dropped tab glides into final slot');
+  settledTabs[0].dispatchEvent({ type: 'transitionend', propertyName: 'transform' });
+  assert.equal(settledTabs[0].classList.contains('is-settling'), false);
+
+  // Scenario 2: Variable-width 4 tabs (wider tab 140px dragged left past narrower 70px tab, gap 3px)
+  orderIds = ['short', 'wide', 'mid', 'tail'];
+  for (const fn of subs) fn(fakeMgr.list(), fakeMgr.activeId());
+  tabs = queryAll(slot, '.computer-tab');
+  const varRects = [
+    { left: 0, right: 70, width: 70, top: 0, bottom: 29 },
+    { left: 73, right: 213, width: 140, top: 0, bottom: 29 },
+    { left: 216, right: 306, width: 90, top: 0, bottom: 29 },
+    { left: 309, right: 389, width: 80, top: 0, bottom: 29 },
+  ];
+  tabs.forEach((tab, i) => { tab.getBoundingClientRect = () => varRects[i]; });
+
+  // Drag 'wide' (index 1, 140px) left by dx = -50 -> 'short' shifts right by dragged width + gap = +143px
+  tabs[1].dispatchEvent({ type: 'pointerdown', pointerType: 'mouse', button: 0, pointerId: 2, clientX: 140, clientY: 14 });
+  emitWin('pointermove', { pointerId: 2, clientX: 90, clientY: 14, preventDefault() {} });
+  assert.equal(tabs[0].style.transform, 'translateX(143px)', 'variable-width sibling shifts by dragged tab width + gap');
+  assert.equal(tabs[2].style.transform, 'translateX(0px)');
+  assert.equal(tabs[3].style.transform, 'translateX(0px)');
+
+  // Now drag 'wide' right past 'mid' and 'tail' (dx = +160 -> dragLeft = 233 > mid(166, 249)=207.5+4)
+  emitWin('pointermove', { pointerId: 2, clientX: 300, clientY: 14, preventDefault() {} });
+  assert.equal(tabs[0].style.transform, 'translateX(0px)', 'slot 0 returns home when dragged tab moves right');
+  assert.equal(tabs[2].style.transform, 'translateX(-143px)', 'tab 2 shifts left by -(dragWidth + gap)');
+  assert.equal(tabs[3].style.transform, 'translateX(-143px)', 'tab 3 shifts left by -(dragWidth + gap)');
+
+  // Cancel drag -> restores order without committing
+  const callsBeforeCancel = reorderCalls;
+  emitWin('pointercancel', { pointerId: 2 });
+  assert.equal(reorderCalls, callsBeforeCancel, 'pointercancel must not commit reorder');
+  assert.deepEqual(orderIds, ['short', 'wide', 'mid', 'tail']);
+  assert.equal(tabs[2].style.transform, '');
+  assert.equal(tabs[3].style.transform, '');
+
+  ui.dispose();
+});
+
 test('cold-open boardSnapshotCache hydrates instantly and uncached initial load shows loading skeleton instead of empty state', async () => {
   const cacheSrc = fs.readFileSync(new URL('../web/src/legacy/message-cache.js', import.meta.url), 'utf8');
   const taskListSrc = fs.readFileSync(new URL('../web/src/legacy/task-list.js', import.meta.url), 'utf8');

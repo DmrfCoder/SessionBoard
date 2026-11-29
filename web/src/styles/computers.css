@@ -20,10 +20,11 @@
 .computer-tab:active{transform:scale(.98)}
 .computer-tab.is-active{background:var(--bg-surface);color:var(--text-primary);font-weight:660;box-shadow:0 1px 3px rgba(15,23,42,.08),0 0 0 .5px rgba(15,23,42,.06)}
 .computer-tab.is-draggable{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-.computer-tabs.is-reordering{overflow:visible;touch-action:none}
-.computer-tab.is-dragging{position:relative;z-index:6;cursor:grabbing;background:var(--bg-surface);color:var(--text-primary);box-shadow:0 8px 20px rgba(15,23,42,.18),0 0 0 1px rgba(37,99,235,.28);transition:none;opacity:.96}
-.computer-tab.is-drop-before{box-shadow:inset 2.5px 0 0 var(--status-run)}
-.computer-tab.is-drop-after{box-shadow:inset -2.5px 0 0 var(--status-run)}
+.computer-tabs.is-reordering{touch-action:none;cursor:grabbing}
+.computer-tabs.is-reordering.is-unclipped{overflow:visible}
+.computer-tabs.is-reordering .computer-tab:not(.is-dragging){transition:transform .2s cubic-bezier(.22,1,.36,1),background .14s ease,color .14s ease,box-shadow .14s ease;pointer-events:none;will-change:transform}
+.computer-tab.is-dragging{position:relative;z-index:6;cursor:grabbing;background:var(--bg-surface);color:var(--text-primary);box-shadow:0 8px 20px rgba(15,23,42,.18),0 0 0 1px rgba(37,99,235,.28);transition:none;opacity:.96;will-change:transform}
+.computer-tab.is-settling{position:relative;z-index:6;transition:transform .18s cubic-bezier(.22,1,.36,1),background .16s ease,color .16s ease,box-shadow .16s ease;will-change:transform}
 .computer-icon-act:disabled{opacity:.22!important;cursor:default;pointer-events:none}
 .computer-tab.is-offline:not(.is-active),.computer-tab.is-revoked:not(.is-active){opacity:.72}
 .computer-tab:focus-visible,.computer-strip-act:focus-visible,.computer-add-pill:focus-visible{outline:2px solid var(--status-run);outline-offset:1px}
@@ -183,4 +184,5 @@
 }
 @media(prefers-reduced-motion:reduce){
   .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line,.board-loading-spinner{animation:none}
+  .computer-tabs.is-reordering .computer-tab:not(.is-dragging),.computer-tab.is-settling{transition:none}
 }

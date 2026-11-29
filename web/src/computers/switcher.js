@@ -86,15 +86,73 @@ export function mountComputerSwitcher({
   let showAdvancedRelay = false;
 
   let triggerBtn = null;
+  let currentTabsEl = null;
   let popoverBackdrop = null;
   let popoverEl = null;
   let bindBackdrop = null;
   let bannerEl = null;
   let dragState = null;
+  let settleState = null;
   let pendingTriggerRerender = false;
   let suppressClickUntil = 0;
 
-  function clearDragState({commit = false} = {}) {
+  const formatPx = (value) => `${Math.round(value * 100) / 100}px`;
+
+  function clearSettleState() {
+    const ss = settleState;
+    if (!ss) return;
+    settleState = null;
+    if (ss.rafId) {
+      try { win.cancelAnimationFrame?.(ss.rafId); } catch {}
+    }
+    if (ss.timer) {
+      try { win.clearTimeout?.(ss.timer); } catch {}
+    }
+    try { ss.node?.removeEventListener?.('transitionend', ss.onEnd); } catch {}
+    ss.node?.classList?.remove?.('is-settling');
+    if (ss.node?.style) {
+      ss.node.style.transition = '';
+      ss.node.style.transform = '';
+    }
+  }
+
+  function settleTabNode(node, fromOffsetX, {fromScale = 1.03} = {}) {
+    clearSettleState();
+    if (!node || !node.style || typeof win.requestAnimationFrame !== 'function') return;
+    const reducedMotion = Boolean(win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+    if (reducedMotion) return;
+
+    node.classList?.add?.('is-settling');
+    node.style.transition = 'none';
+    node.style.transform = `translateX(${formatPx(fromOffsetX)}) scale(${fromScale})`;
+    try { void node.offsetWidth; } catch {}
+
+    const ss = {
+      node,
+      rafId: 0,
+      timer: 0,
+      onEnd: (ev) => {
+        if (ev?.propertyName && ev.propertyName !== 'transform') return;
+        if (settleState === ss) clearSettleState();
+      },
+    };
+    settleState = ss;
+    node.addEventListener?.('transitionend', ss.onEnd);
+    ss.rafId = win.requestAnimationFrame(() => {
+      if (settleState !== ss) return;
+      ss.rafId = 0;
+      node.style.transition = '';
+      node.style.transform = '';
+    });
+    if (typeof win.setTimeout === 'function') {
+      ss.timer = win.setTimeout(() => {
+        if (settleState === ss) clearSettleState();
+      }, 240);
+      if (typeof ss.timer?.unref === 'function') ss.timer.unref();
+    }
+  }
+
+  function clearDragState({commit = false, animateSettle = true} = {}) {
     const st = dragState;
     if (!st) return;
     dragState = null;
@@ -106,15 +164,23 @@ export function mountComputerSwitcher({
       win.removeEventListener?.('pointerup', st.onUp);
       win.removeEventListener?.('pointercancel', st.onCancel);
     } catch {}
-    st.tabsEl?.classList?.remove?.('is-reordering');
+    try { st.dragNode?.releasePointerCapture?.(st.pointerId); } catch {}
+    const wasDragging = Boolean(st.dragging);
+    const moved = Boolean(wasDragging && st.targetIndex !== null && st.targetIndex !== st.fromIndex);
+    const visualDx = Number(st.visualDx) || 0;
+    const dragVisualLeft = st.dragRect ? st.dragRect.left + visualDx : null;
+    const expectedSlotLeft = st.slotLefts ? st.slotLefts[st.targetIndex] : null;
+    const pickedId = st.orderedIds?.[st.fromIndex];
+
+    st.tabsEl?.classList?.remove?.('is-reordering', 'is-unclipped');
     for (const node of st.nodes || []) {
-      node.classList?.remove?.('is-dragging', 'is-drop-before', 'is-drop-after');
+      node.classList?.remove?.('is-dragging', 'is-shifted');
       if (node.style) {
         node.style.transform = '';
+        node.style.transition = '';
       }
     }
-    const moved = Boolean(st.dragging && st.targetIndex !== null && st.targetIndex !== st.fromIndex);
-    if (st.dragging) {
+    if (wasDragging) {
       suppressClickUntil = Date.now() + 320;
     }
     if (commit && moved && typeof manager.reorder === 'function') {
@@ -125,12 +191,25 @@ export function mountComputerSwitcher({
         nextIds.splice(insertAt, 0, picked);
         pendingTriggerRerender = false;
         manager.reorder(nextIds);
+        if (animateSettle && currentTabsEl) {
+          const newNode = [...(currentTabsEl.children || [])].find((n) => n?.dataset?.computerId === pickedId);
+          if (newNode) {
+            const newRect = typeof newNode.getBoundingClientRect === 'function' ? newNode.getBoundingClientRect() : null;
+            const targetLeft = newRect && newRect.width > 0 ? newRect.left : expectedSlotLeft;
+            const invertX = dragVisualLeft !== null && targetLeft !== null ? dragVisualLeft - targetLeft : 0;
+            settleTabNode(newNode, invertX);
+          }
+        }
         return;
       }
     }
     if (pendingTriggerRerender) {
       pendingTriggerRerender = false;
       renderTrigger();
+      return;
+    }
+    if (animateSettle && wasDragging && st.dragNode) {
+      settleTabNode(st.dragNode, visualDx);
     }
   }
 
@@ -152,13 +231,15 @@ export function mountComputerSwitcher({
     nodes.forEach((tabNode, fromIndex) => {
       tabNode.addEventListener?.('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0) return;
-        clearDragState({commit: false});
+        clearSettleState();
+        clearDragState({commit: false, animateSettle: false});
         const startX = Number(e.clientX) || 0;
         const startY = Number(e.clientY) || 0;
         const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
         const st = {
           pointerId: e.pointerId,
           tabsEl,
+          dragNode: tabNode,
           nodes,
           orderedIds: [...orderedIds],
           fromIndex,
@@ -168,56 +249,151 @@ export function mountComputerSwitcher({
           dragging: false,
           targetIndex: fromIndex,
           rects: null,
+          dragRect: null,
+          slotLefts: null,
+          shiftDist: 0,
+          minDx: -Infinity,
+          maxDx: Infinity,
+          visualDx: 0,
           holdTimer: 0,
           onMove: null,
           onUp: null,
           onCancel: null,
         };
 
+        const applySiblingShifts = () => {
+          const shiftDist = st.shiftDist;
+          nodes.forEach((n, i) => {
+            if (i === st.fromIndex) return;
+            let offset = 0;
+            if (shiftDist > 0) {
+              if (st.targetIndex < st.fromIndex && i >= st.targetIndex && i < st.fromIndex) {
+                offset = shiftDist;
+              } else if (st.targetIndex > st.fromIndex && i > st.fromIndex && i <= st.targetIndex) {
+                offset = -shiftDist;
+              }
+            }
+            if (n.style) {
+              n.style.transform = `translateX(${formatPx(offset)})`;
+            }
+            n.classList?.toggle?.('is-shifted', offset !== 0);
+          });
+        };
+
         const beginDrag = () => {
           if (dragState !== st || st.dragging) return;
           st.dragging = true;
-          st.rects = nodes.map((n) => (typeof n.getBoundingClientRect === 'function' ? n.getBoundingClientRect() : null));
+          const rects = nodes.map((n) => (typeof n.getBoundingClientRect === 'function' ? n.getBoundingClientRect() : null));
+          st.rects = rects;
+          const dragRect = rects[fromIndex];
+          st.dragRect = dragRect && dragRect.width > 0 ? dragRect : null;
+          let gap = 0;
+          for (let i = 0; i + 1 < rects.length; i++) {
+            const a = rects[i];
+            const b = rects[i + 1];
+            if (a && b) {
+              const aRight = a.right !== undefined ? a.right : a.left + a.width;
+              gap = Math.max(0, b.left - aRight);
+              break;
+            }
+          }
+          if (st.dragRect) {
+            const dragWidth = st.dragRect.width;
+            st.shiftDist = dragWidth + gap;
+            st.slotLefts = rects.map((r, k) => {
+              if (!r) return st.dragRect.left;
+              if (k < fromIndex) return r.left;
+              if (k > fromIndex) {
+                const rRight = r.right !== undefined ? r.right : r.left + r.width;
+                return rRight - dragWidth;
+              }
+              return st.dragRect.left;
+            });
+            st.minDx = st.slotLefts[0] - st.dragRect.left;
+            st.maxDx = st.slotLefts[st.slotLefts.length - 1] - st.dragRect.left;
+          }
+          const isScrollable = (tabsEl.scrollWidth || 0) > (tabsEl.clientWidth || 0) + 1;
           tabsEl.classList?.add?.('is-reordering');
+          if (!isScrollable) {
+            tabsEl.classList?.add?.('is-unclipped');
+          }
           tabNode.classList?.add?.('is-dragging');
+          if (tabNode.style) {
+            tabNode.style.transform = 'translateX(0px) scale(1.03)';
+          }
+          applySiblingShifts();
+          try { void tabsEl.offsetWidth; } catch {}
           try { tabNode.setPointerCapture?.(st.pointerId); } catch {}
           if (isTouch) {
             try { win.navigator?.vibrate?.(10); } catch {}
           }
         };
 
+        const clampVisualDx = (dx) => {
+          if (!Number.isFinite(st.minDx) || !Number.isFinite(st.maxDx)) return dx;
+          if (dx < st.minDx) return st.minDx - Math.min(8, (st.minDx - dx) * 0.18);
+          if (dx > st.maxDx) return st.maxDx + Math.min(8, (dx - st.maxDx) * 0.18);
+          return dx;
+        };
+
         const updateDropTarget = (clientX) => {
           if (!st.dragging) return;
           const dx = clientX - st.startX;
+          const visualDx = clampVisualDx(dx);
+          st.visualDx = visualDx;
           if (tabNode.style) {
-            tabNode.style.transform = `translateX(${Math.round(dx)}px) scale(1.03)`;
+            tabNode.style.transform = `translateX(${formatPx(visualDx)}) scale(1.03)`;
           }
-          const rects = st.rects || [];
-          let targetIdx = st.fromIndex;
-          let found = false;
-          for (let i = 0; i < rects.length; i++) {
-            const r = rects[i];
-            if (!r) continue;
-            const mid = r.left + r.width / 2;
-            if (clientX < mid) {
-              targetIdx = i > st.fromIndex ? i - 1 : i;
-              found = true;
-              break;
+          const slotLefts = st.slotLefts;
+          let targetIdx = st.targetIndex;
+          if (slotLefts && slotLefts.length === orderedIds.length && st.dragRect) {
+            const dragLeft = st.dragRect.left + dx;
+            while (targetIdx < slotLefts.length - 1) {
+              const span = slotLefts[targetIdx + 1] - slotLefts[targetIdx];
+              const hyst = Math.min(4, Math.max(0, span * 0.06));
+              const boundary = (slotLefts[targetIdx] + slotLefts[targetIdx + 1]) / 2;
+              if (dragLeft > boundary + hyst) {
+                targetIdx += 1;
+              } else {
+                break;
+              }
+            }
+            while (targetIdx > 0) {
+              const span = slotLefts[targetIdx] - slotLefts[targetIdx - 1];
+              const hyst = Math.min(4, Math.max(0, span * 0.06));
+              const boundary = (slotLefts[targetIdx - 1] + slotLefts[targetIdx]) / 2;
+              if (dragLeft < boundary - hyst) {
+                targetIdx -= 1;
+              } else {
+                break;
+              }
+            }
+          } else {
+            const rects = st.rects || [];
+            let found = false;
+            targetIdx = st.fromIndex;
+            for (let i = 0; i < rects.length; i++) {
+              const r = rects[i];
+              if (!r) continue;
+              const mid = r.left + r.width / 2;
+              if (clientX < mid) {
+                targetIdx = i > st.fromIndex ? i - 1 : i;
+                found = true;
+                break;
+              }
+            }
+            if (!found && rects.length) {
+              targetIdx = rects.length - 1;
             }
           }
-          if (!found && rects.length) {
-            targetIdx = rects.length - 1;
-          }
-          st.targetIndex = Math.max(0, Math.min(orderedIds.length - 1, targetIdx));
-          nodes.forEach((n, i) => {
-            n.classList?.remove?.('is-drop-before', 'is-drop-after');
-            if (i === st.fromIndex || st.targetIndex === st.fromIndex) return;
-            if (st.targetIndex < st.fromIndex && i === st.targetIndex) {
-              n.classList?.add?.('is-drop-before');
-            } else if (st.targetIndex > st.fromIndex && i === st.targetIndex) {
-              n.classList?.add?.('is-drop-after');
+          targetIdx = Math.max(0, Math.min(orderedIds.length - 1, targetIdx));
+          if (targetIdx !== st.targetIndex) {
+            st.targetIndex = targetIdx;
+            applySiblingShifts();
+            if (isTouch) {
+              try { win.navigator?.vibrate?.(6); } catch {}
             }
-          });
+          }
         };
 
         st.onMove = (ev) => {
@@ -230,12 +406,12 @@ export function mountComputerSwitcher({
           if (!st.dragging) {
             if (st.isTouch) {
               if (dx > 8 || dy > 8) {
-                clearDragState({commit: false});
+                clearDragState({commit: false, animateSettle: false});
               }
               return;
             }
             if (dy > 14 && dy > dx) {
-              clearDragState({commit: false});
+              clearDragState({commit: false, animateSettle: false});
               return;
             }
             if (dx >= 6) {
@@ -503,6 +679,8 @@ export function mountComputerSwitcher({
       bindTabDrag(tabsEl, items.map((c) => c.id));
     }
 
+    clearSettleState();
+    currentTabsEl = tabsEl;
     triggerBtn = manageBtn;
     slot.replaceChildren(strip);
     slot.hidden = false;
@@ -1223,7 +1401,8 @@ export function mountComputerSwitcher({
     closeBindModal,
     render: renderAll,
     dispose() {
-      clearDragState({commit: false});
+      clearSettleState();
+      clearDragState({commit: false, animateSettle: false});
       unsub?.();
       syncBannerTick(false);
       closePopover();
