@@ -374,8 +374,11 @@ def assemble_bundle_payload(project_root, output_dir, *, app_version='0.0.0', co
                 'ok = all(compileall.compile_dir(p, force=True, quiet=1) for p in sys.argv[1:]); '
                 'raise SystemExit(0 if ok else 1)'
             )
+            # Pass -B so importing stdlib modules (like compileall) never rewrites
+            # __pycache__ inside Contents/Resources/python after runtime-manifest.json
+            # is hashed, while compileall.compile_dir() still writes .pyc into payload/.
             res = subprocess.run(
-                [str(py), '-c', compile_script, *targets],
+                [str(py), '-B', '-c', compile_script, *targets],
                 capture_output=True,
                 text=True,
                 timeout=180,
