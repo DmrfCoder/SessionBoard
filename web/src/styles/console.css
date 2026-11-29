@@ -4,6 +4,7 @@
 @keyframes cn-modal-in{0%{opacity:0;transform:translateY(6px) scale(.985)}100%{opacity:1;transform:translateY(0) scale(1)}}
 
 .console-nav{display:flex;align-items:center;gap:6px;margin-top:0}
+.console-nav:not(:has(button:not([hidden]))){display:none}
 .console-nav-btn{flex:1 1 0;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 10px;border-radius:8.5px;border:1px solid var(--border-subtle);background:var(--bg-surface);color:var(--text-secondary);font-size:12px;font-weight:600;cursor:pointer;box-shadow:var(--shadow-xs);transition:background .14s,border-color .14s,color .14s;min-width:0;white-space:nowrap}
 .console-nav-btn:hover{background:var(--bg-hover);border-color:var(--border-default);color:var(--text-primary)}
 .console-nav-btn:focus-visible{outline:2px solid var(--status-run);outline-offset:1px}

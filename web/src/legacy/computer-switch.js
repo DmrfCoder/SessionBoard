@@ -38,6 +38,7 @@ function captureComputerSnapshot(compId){
     taskSearchQuery:typeof taskSearchQuery!=='undefined'?taskSearchQuery:'',
     listScrollTop:list?.scrollTop||0,
     antigravityStatus:antigravityStatus||null,
+    installedHosts:typeof quotaInstalledHosts!=='undefined'&&quotaInstalledHosts?{...quotaInstalledHosts}:(prevSnap?.installedHosts||null),
     modelCatalog:Array.isArray(modelCatalog)?[...modelCatalog]:[],
     runningCount:metrics.running,
     unreadCount:metrics.unread,
@@ -190,6 +191,7 @@ async function syncBackgroundComputer(compId){
         taskSearchQuery:prev?.taskSearchQuery||'',
         listScrollTop:prev?.listScrollTop||0,
         antigravityStatus:data.antigravity||prev?.antigravityStatus||null,
+        installedHosts:data.installed_hosts||prev?.installedHosts||null,
         modelCatalog:Array.isArray(prev?.modelCatalog)?prev.modelCatalog:[],
         runningCount:metrics.running,
         unreadCount:metrics.unread,
@@ -374,9 +376,11 @@ function handleComputerSwitched(detail){
     }
   }
 
+  if(typeof closeQuotaPopover==='function')closeQuotaPopover();
   if(hasWarmSnap){
     tasks=snap.tasks.map(t=>({...t}));
     antigravityStatus=snap.antigravityStatus||null;
+    if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
     modelCatalog=Array.isArray(snap.modelCatalog)?[...snap.modelCatalog]:[];
     hostFilter=snap.hostFilter||'all';
     statusFilter=snap.statusFilter||'all';
@@ -410,6 +414,7 @@ function handleComputerSwitched(detail){
   }else{
     tasks=[];
     antigravityStatus=null;
+    if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(null);
     modelCatalog=[];
     hostFilter='all';
     statusFilter='all';
@@ -440,9 +445,11 @@ function handleComputerSwitched(detail){
       connEl.textContent=okLabel;
       connEl.title=okLabel;
       connEl.className='connection';
+      if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('online');
     }else{
       connEl.textContent='正在同步「'+(detail.next?.name||'电脑')+'」…';
       connEl.className='connection loading';
+      if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('loading');
     }
   }
 

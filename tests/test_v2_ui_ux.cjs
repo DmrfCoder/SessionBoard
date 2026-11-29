@@ -701,3 +701,112 @@ test('5. Mobile typing (keyboard-open) UX: compact 38px prompt, slim header/pill
   sendBtn.disabled = true;
   assert.equal(sendBtn.dispatch('mousedown').defaultPrevented, false);
 });
+
+test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/backdrop, moves settings icon into brand row, aligns desktop host filters, and iconifies detail header without mobile clipping', async () => {
+  // Structural & CSS guarantees for items 1-7
+  assert.match(html, /<div class="brand-row">[\s\S]*?id="task-search-toggle"[\s\S]*?id="open-settings"[\s\S]*?<svg[\s\S]*?id="new-task"/);
+  assert.doesNotMatch(html, /<div class="console-nav" id="console-nav"[^>]*>[\s\S]*?id="open-settings"/);
+  assert.match(html, /\.console-nav:not\(:has\(button:not\(\[hidden\]\)\)\)\{display:none\}/);
+  assert.match(html, /<div class="view-bar"><div class="list-mode"[\s\S]*?<\/div><div class="host-filters-slot" id="host-filters-slot" hidden><\/div><\/div><div class="quick-utils" id="list-quick-utils"><\/div>/);
+  assert.match(html, /\.mark\.brand-icon,\.brand-row h1\{display:none\}/);
+  assert.match(html, /\.sidebar-footer\{[^}]*backdrop-filter:none;-webkit-backdrop-filter:none/);
+  assert.match(html, /\.detail-head\{[^}]*backdrop-filter:none;-webkit-backdrop-filter:none/);
+  assert.match(html, /\.detail-actions\{[^}]*overflow:visible/);
+  for (const id of ['share-session-btn', 'team-mode-btn', 'final-only-btn', 'chat-search-toggle', 'pin-task']) {
+    assert.match(html, new RegExp(`class="pill-toggle icon-action[^"]*" id="${id}"[\\s\\S]*?<svg[\\s\\S]*?<span class="sr-only"`));
+  }
+
+  // Runtime test for Items 1, 2, 3: uninstalled host hiding + divider cleanup + click-outside & backdrop dismissal
+  const elements = new Map();
+  const docListeners = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const el = makeEl('div', id);
+      if (id === 'quotas-detail' || id === 'quota-backdrop') el.hidden = true;
+      el.style = {};
+      el.contains = (target) => target === el || el.children.includes(target);
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+  const d1 = makeEl('span', 'd1');
+  const d2 = makeEl('span', 'd2');
+  getEl('quota-summary-bar').querySelectorAll = (sel) => sel === '.quota-divider' ? [d1, d2] : [];
+  getEl('quota-summary-bar').getBoundingClientRect = () => ({top: 760, bottom: 796});
+
+  const insideNode = makeEl('button', 'inside-sync');
+  getEl('quotas-detail').children.push(insideNode);
+  const outsideNode = makeEl('div', 'outside-area');
+
+  const payloads = {
+    '/api/usage-limits': {installed: true, windows: [{windowDurationMins: 10080, remainingPercent: 85}]},
+    '/api/claude-usage-limits': {installed: false, cliMissing: true, windows: [], sampledAt: null},
+    '/api/antigravity-usage-limits': {installed: true, cliMissing: true, windows: [], sampledAt: null},
+  };
+  const scope = {
+    Date, Math, Number, Object, Array, Map, Set, JSON,
+    numberFormat: new Intl.NumberFormat('zh-CN'),
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    window: {innerWidth: 390, innerHeight: 844, addEventListener() {}},
+    tasks: [{session_id: 's1', provider: 'antigravity', status: 'completed'}],
+    $: getEl,
+    document: {
+      createElement: makeEl,
+      querySelectorAll: () => [],
+      addEventListener(type, fn) { (docListeners.get(type) ?? docListeners.set(type, []).get(type)).push(fn); },
+    },
+    fetch: async (url) => ({ok: true, text: async () => JSON.stringify(payloads[url] || {})}),
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('api.js', 'usage.js', 'composer-bindings.js'), scope);
+
+  await Promise.all([
+    scope.loadUsageLimits(),
+    scope.loadClaudeUsage(false),
+    scope.loadAntigravityUsage(false),
+  ]);
+
+  assert.equal(getEl('quota-pill-codex').hidden, false);
+  assert.equal(getEl('quota-pill-claude').hidden, true, 'uninstalled claude pill must hide');
+  assert.equal(getEl('claude-quota').hidden, true, 'uninstalled claude detail row must hide');
+  assert.equal(getEl('quota-pill-antigravity').hidden, false);
+  assert.equal(d1.hidden, false, 'divider between visible codex and antigravity stays shown');
+  assert.equal(d2.hidden, true, 'redundant divider next to hidden claude must hide');
+
+  // Switching to a machine where Claude IS installed restores it immediately
+  scope.setInstalledHosts({codex: true, claude: true, antigravity: false});
+  scope.tasks = [{session_id: 's2', provider: 'claude', status: 'completed'}];
+  scope.syncQuotaVisibility();
+  assert.equal(getEl('quota-pill-claude').hidden, false);
+  assert.equal(getEl('quota-pill-antigravity').hidden, true);
+  assert.equal(d1.hidden, false);
+  assert.equal(d2.hidden, true);
+
+  // Mobile popover opens with computed bottom offset + backdrop, ignores inside click, closes on outside tap & backdrop tap
+  getEl('quota-summary-bar').dispatch('click');
+  assert.equal(getEl('quotas-detail').hidden, false);
+  assert.equal(getEl('quota-backdrop').hidden, false);
+  assert.equal(getEl('quotas-detail').style.bottom, '92px');
+  assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'true');
+
+  for (const fn of docListeners.get('pointerdown') || []) fn({target: insideNode});
+  assert.equal(getEl('quotas-detail').hidden, false, 'clicking inside popover must not close it');
+
+  for (const fn of docListeners.get('pointerdown') || []) fn({target: outsideNode});
+  assert.equal(getEl('quotas-detail').hidden, true, 'clicking outside popover must close it');
+  assert.equal(getEl('quota-backdrop').hidden, true);
+  assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'false');
+
+  // Backdrop click also closes cleanly
+  getEl('quota-summary-bar').dispatch('click');
+  assert.equal(getEl('quotas-detail').hidden, false);
+  getEl('quota-backdrop').dispatch('click');
+  assert.equal(getEl('quotas-detail').hidden, true);
+
+  // Item 6: mobile list-view tabBadge format includes online status indicator
+  const tabBadgeMod = await import('../web/src/tab-badge.js');
+  assert.equal(tabBadgeMod.formatTabTitle(0, 'Tower', '', {compact: true, connectionStatus: 'online'}), '🟢 Tower');
+  assert.equal(tabBadgeMod.formatTabTitle(0, 'Tower', '', {compact: true, connectionStatus: 'error'}), '🔴 Tower · 离线');
+  assert.equal(tabBadgeMod.formatTabTitle(0, 'Tower', 'SessionBoard · tower', {compact: true, connectionStatus: 'online'}), 'SessionBoard · tower');
+});

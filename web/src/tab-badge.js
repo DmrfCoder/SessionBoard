@@ -59,6 +59,12 @@ export function formatTabTitle(rawCount = 0, baseTitle = 'Tower', activeTitle = 
   const cleanActive = String(activeTitle || '').replace(/\s+/g, ' ').trim();
   const prefix = count > 0 ? `(${count > 99 ? '99+' : count}) ` : '';
   if (!cleanActive) {
+    if (options?.compact && options?.connectionStatus) {
+      const st = options.connectionStatus;
+      if (st === 'online') return `${prefix}🟢 ${cleanBase}`;
+      if (st === 'loading') return `${prefix}🟡 ${cleanBase}`;
+      if (st === 'error') return `${prefix}🔴 ${cleanBase} · 离线`;
+    }
     return `${prefix}${cleanBase}`;
   }
   if (options?.compact) {
@@ -76,6 +82,7 @@ export function createTabBadge({
   let mounted = false;
   let currentCount = 0;
   let currentPageTitle = '';
+  let currentConnectionStatus = '';
   let compactOverride = null;
   let svgLink = null;
   let altLink = null;
@@ -94,6 +101,7 @@ export function createTabBadge({
   function applyTitle() {
     const expectedTitle = formatTabTitle(currentCount, baseTitle, currentPageTitle, {
       compact: isCompactViewport(),
+      connectionStatus: currentConnectionStatus,
     });
     if (doc && doc.title !== expectedTitle) {
       doc.title = expectedTitle;
@@ -184,6 +192,14 @@ export function createTabBadge({
     return applyTitle();
   }
 
+  function setConnectionStatus(nextStatus = '') {
+    const normalized = nextStatus === 'online' || nextStatus === 'loading' || nextStatus === 'error' ? nextStatus : '';
+    if (!mounted) mount();
+    if (currentConnectionStatus === normalized) return doc?.title || '';
+    currentConnectionStatus = normalized;
+    return applyTitle();
+  }
+
   function syncFromTasks(tasks) {
     return setCount(countAttentionTasks(tasks));
   }
@@ -192,6 +208,7 @@ export function createTabBadge({
     mount,
     setCount,
     setPageTitle,
+    setConnectionStatus,
     syncFromTasks,
     getCount: () => currentCount,
     getPageTitle: () => currentPageTitle,

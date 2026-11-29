@@ -156,13 +156,14 @@ function handleAttachmentLightboxClick(event){
 }
 
 function hasOpenOverlay(){
-  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||detailMoreOpen||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden||(typeof Tatai!=='undefined'&&Tatai.approvals?.isPermissionPanelOpen?.()))
+  return !!((typeof filePreviewOpen!=='undefined'&&filePreviewOpen)||detailMoreOpen||(typeof isQuotaPopoverOpen==='function'&&isQuotaPopoverOpen())||!$('lightbox').hidden||!$('new-task-modal').hidden||!$('settings-panel').hidden||(typeof Tatai!=='undefined'&&Tatai.approvals?.isPermissionPanelOpen?.()))
 }
 
 function closeOverlays(fromHistory=false){
   closeLightbox(fromHistory);
   if(typeof closeFilePreview==='function')closeFilePreview(fromHistory);
   closeDetailMore();
+  if(typeof closeQuotaPopover==='function')closeQuotaPopover();
   $('new-task-modal').hidden=true;
   closeSettings();
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.closePermissionPanel==='function')Tatai.approvals.closePermissionPanel()

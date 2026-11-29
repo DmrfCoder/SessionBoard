@@ -62,6 +62,8 @@ async function refreshOnce(){
       }
     }
     antigravityStatus=data.antigravity||null;
+    if(data.installed_hosts&&typeof setInstalledHosts==='function')setInstalledHosts(data.installed_hosts);
+    else if(typeof syncQuotaVisibility==='function')syncQuotaVisibility();
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running').length;
@@ -69,6 +71,7 @@ async function refreshOnce(){
     $('connection').textContent=uiText('sidebar.connected','看板服务已连接');
     $('connection').title=uiText('sidebar.connected','看板服务已连接');
     $('connection').className='connection';
+    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('online');
     if(!selected&&!draft&&tasks.length&&matchMedia('(min-width:761px)').matches){
       const wanted=pathSelection();
       select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:tasks[0].session_id,true)
@@ -98,6 +101,7 @@ async function refreshOnce(){
     $('connection').textContent='连接中断';
     $('connection').title=uiText('sidebar.disconnected','看板服务连接中断');
     $('connection').className='connection error';
+    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('error');
     $('relay-state').textContent=uiText('sidebar.disconnected','看板服务连接中断');
     $('relay-state').className='relay-state disconnected';
     $('channel-dot')?.classList?.toggle?.('disconnected',true)

@@ -296,11 +296,13 @@ if(typeof window!=='undefined')window.addEventListener?.('blur',()=>{lightboxSaf
 
 $('detail-more-btn')?.addEventListener('click',event=>{event.stopPropagation();toggleDetailMore()});
 $('open-app')?.addEventListener('click',()=>{closeDetailMore()});
-document.addEventListener('pointerdown',event=>{
+const dismissDetailMoreIfOutside=event=>{
   if(!detailMoreOpen)return;
   const wrap=$('detail-more-wrap');
   if(wrap&&!wrap.contains?.(event.target))closeDetailMore()
-});
+};
+document.addEventListener('pointerdown',dismissDetailMoreIfOutside);
+document.addEventListener('click',dismissDetailMoreIfOutside);
 
 $('question-close')?.addEventListener('click',()=>{if(typeof dismissQuestionPanel==='function')dismissQuestionPanel()});
 $('retry-turn-btn')?.addEventListener('click',()=>{if(typeof retryFailedTurn==='function')retryFailedTurn()});
@@ -323,6 +325,7 @@ document.addEventListener('keydown',event=>{
   if(!$('lightbox').hidden){event.preventDefault();closeLightbox()}
   else if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen){event.preventDefault();closeFilePreview()}
   else if(detailMoreOpen){event.preventDefault();closeDetailMore()}
+  else if(typeof isQuotaPopoverOpen==='function'&&isQuotaPopoverOpen()){event.preventDefault();closeQuotaPopover()}
   else if(typeof titleEditSessionId!=='undefined'&&titleEditSessionId&&typeof cancelTitleEdit==='function'){event.preventDefault();cancelTitleEdit(true)}
   else if(typeof rowTitleEditSessionId!=='undefined'&&rowTitleEditSessionId&&typeof cancelRowTitleEdit==='function'){event.preventDefault();cancelRowTitleEdit(true)}
   else if($('question-panel')&&!$('question-panel').hidden&&typeof dismissQuestionPanel==='function'){event.preventDefault();dismissQuestionPanel()}

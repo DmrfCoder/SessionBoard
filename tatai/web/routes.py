@@ -262,7 +262,37 @@ def get_sessions(self, path, match):
                             wqs = wb.pending_questions() if _is_app_bridge(wb) else []
                             if wqs:
                                 task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
-    self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server)})
+    installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
+    self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts})
+
+
+def _host_installed(server, host_id, sessions=None):
+    """Pure-filesystem check whether `host_id` is installed or has observed sessions on this machine."""
+    if sessions is not None:
+        if any((item.get('provider') or 'codex') == host_id for item in sessions):
+            return True
+    else:
+        try:
+            with server.lock:
+                if any((item.get('provider') or 'codex') == host_id for item in server.sessions.values()):
+                    return True
+        except Exception:
+            pass
+    try:
+        registry = getattr(server, 'host_registry', None) or host_registry.get_registry()
+        adapter = registry.get(host_id)
+        if adapter is not None and callable(getattr(adapter, 'is_installed', None)):
+            return bool(adapter.is_installed())
+    except Exception:
+        return True
+    return True
+
+
+def _installed_hosts_map(server, sessions=None):
+    return {
+        host_id: _host_installed(server, host_id, sessions=sessions)
+        for host_id in ('codex', 'claude', 'antigravity')
+    }
 
 
 def get_hosts(self, path, match):
@@ -390,6 +420,7 @@ def _merge_usage_snapshot(snapshot, db_snap):
 
 def get_claude_usage_limits(self, path, match):
     force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    installed = _host_installed(self.server, 'claude')
     usage_dir = storage.resolve_patched_data_dir(paths.CLAUDE_USAGE_PATH, _INITIAL_CLAUDE_USAGE_PATH, paths.DATA_DIR)
     if force:
         snapshot = claude_statusline.sample_now(paths.DATA_DIR, force=True)
@@ -407,11 +438,15 @@ def get_claude_usage_limits(self, path, match):
         sampled_at = snapshot.get('sampledAt')
         windows = snapshot.get('windows') or []
         has_resets = any(isinstance(w, dict) and isinstance(w.get('resetsAt'), (int, float)) for w in windows)
-        if (not windows or not isinstance(sampled_at, (int, float))
-                or time.time() - sampled_at > claude_statusline.AUTO_PROBE_INTERVAL
-                or not has_resets):
+        if installed and (not windows or not isinstance(sampled_at, (int, float))
+                          or time.time() - sampled_at > claude_statusline.AUTO_PROBE_INTERVAL
+                          or not has_resets):
             if claude_statusline.trigger_background_sample(paths.DATA_DIR):
                 snapshot = dict(snapshot, sampling=True)
+    snapshot = dict(snapshot)
+    snapshot['installed'] = bool(installed or snapshot.get('windows'))
+    if not snapshot['installed']:
+        snapshot.setdefault('cliMissing', True)
     self.send_json(200, snapshot)
 
 
@@ -422,6 +457,7 @@ def get_antigravity_transport(self, path, match):
 
 def get_antigravity_usage_limits(self, path, match):
     force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    installed = _host_installed(self.server, 'antigravity')
     usage_dir = storage.resolve_patched_data_dir(paths.ANTIGRAVITY_USAGE_PATH, _INITIAL_ANTIGRAVITY_USAGE_PATH, paths.DATA_DIR)
     if force:
         snapshot = antigravity_statusline.sample_now(paths.DATA_DIR, force=True)
@@ -437,17 +473,27 @@ def get_antigravity_usage_limits(self, path, match):
         except Exception:
             pass
         sampled_at = snapshot.get('sampledAt')
-        if not snapshot.get('windows') or not isinstance(sampled_at, (int, float)) or time.time() - sampled_at > 600:
+        if installed and (not snapshot.get('windows') or not isinstance(sampled_at, (int, float)) or time.time() - sampled_at > 600):
             if antigravity_statusline.trigger_background_sample(paths.DATA_DIR):
                 snapshot = dict(snapshot, sampling=True)
+    snapshot = dict(snapshot)
+    snapshot['installed'] = bool(installed or snapshot.get('windows'))
+    if not snapshot['installed']:
+        snapshot.setdefault('cliMissing', True)
     self.send_json(200, snapshot)
 
 
 def get_usage_limits(self, path, match):
+    installed = _host_installed(self.server, 'codex')
     try:
-        self.send_json(200, self.server.available_usage_limits())
+        data = dict(self.server.available_usage_limits())
+        data['installed'] = bool(installed or data.get('windows'))
+        self.send_json(200, data)
     except Exception as exc:
-        self.send_json(503, {'error': str(exc)[:400]})
+        if not installed:
+            self.send_json(200, {'windows': [], 'installed': False})
+            return
+        self.send_json(503, {'error': str(exc)[:400], 'installed': True})
 
 
 def get_messages(self, path, match):

@@ -63,6 +63,7 @@
   function syncConsoleVisibility(caps){
     const supported=caps?caps.console===true:(Tatai.capabilities?.supportsConsole?.()??true);
     if(consoleNavEl)consoleNavEl.hidden=!supported;
+    if(openSettingsBtn)openSettingsBtn.hidden=!supported;
     if(openHealthBtn&&isRemoteView()){
       updateHealthIndicator({remote:true});
     }else if(openHealthBtn){

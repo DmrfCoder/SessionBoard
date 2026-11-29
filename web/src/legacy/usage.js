@@ -2,6 +2,115 @@
 
 // Pending follow-up polls while the board samples a host's quota in the background.
 let claudeUsageRetryTimer=0,agyUsageRetryTimer=0;
+const QUOTA_HOSTS=['codex','claude','antigravity'];
+let quotaInstalledHosts={codex:null,claude:null,antigravity:null};
+let quotaHasWindows={codex:false,claude:false,antigravity:false};
+let quotaCliMissing={codex:false,claude:false,antigravity:false};
+
+function resetQuotaVisibilityState(installedMap=null){
+  quotaHasWindows={codex:false,claude:false,antigravity:false};
+  quotaCliMissing={codex:false,claude:false,antigravity:false};
+  quotaInstalledHosts={
+    codex:typeof installedMap?.codex==='boolean'?installedMap.codex:null,
+    claude:typeof installedMap?.claude==='boolean'?installedMap.claude:null,
+    antigravity:typeof installedMap?.antigravity==='boolean'?installedMap.antigravity:null,
+  };
+  syncQuotaVisibility()
+}
+
+function setInstalledHosts(installedMap){
+  if(!installedMap||typeof installedMap!=='object')return;
+  for(const host of QUOTA_HOSTS){
+    if(typeof installedMap[host]==='boolean')quotaInstalledHosts[host]=installedMap[host];
+  }
+  syncQuotaVisibility()
+}
+
+function isQuotaHostVisible(host){
+  if(quotaHasWindows[host])return true;
+  if(typeof tasks!=='undefined'&&Array.isArray(tasks)&&tasks.some(t=>t&&(t.provider||'codex')===host))return true;
+  if(quotaInstalledHosts[host]===false)return false;
+  if(quotaInstalledHosts[host]===true)return true;
+  return !quotaCliMissing[host]
+}
+
+function syncQuotaVisibility(){
+  if(typeof $!=='function')return;
+  const visibleMap={};
+  let visibleCount=0;
+  for(const host of QUOTA_HOSTS){
+    const show=isQuotaHostVisible(host);
+    visibleMap[host]=show;
+    if(show)visibleCount++;
+    const pill=$('quota-pill-'+host);
+    if(pill)pill.hidden=!show;
+    const row=$(host==='codex'?'codex-quota':host+'-quota');
+    if(row)row.hidden=!show;
+  }
+  const bar=$('quota-summary-bar');
+  if(bar&&typeof bar.querySelectorAll==='function'){
+    const dividers=[...bar.querySelectorAll('.quota-divider')];
+    if(dividers.length===2){
+      dividers[0].hidden=!(visibleMap.codex&&(visibleMap.claude||visibleMap.antigravity));
+      dividers[1].hidden=!(visibleMap.claude&&visibleMap.antigravity);
+    }
+  }
+  const wrap=$('quota-bar-wrap');
+  if(wrap)wrap.hidden=visibleCount===0;
+  if(visibleCount===0)closeQuotaPopover()
+}
+
+function isQuotaPopoverOpen(){
+  const detail=typeof $==='function'?$('quotas-detail'):null;
+  return !!(detail&&!detail.hidden)
+}
+
+function positionQuotaPopover(){
+  const detail=typeof $==='function'?$('quotas-detail'):null;
+  const bar=typeof $==='function'?$('quota-summary-bar'):null;
+  if(!detail||!detail.style)return;
+  const narrow=typeof window!=='undefined'&&Number(window.innerWidth||0)>0&&window.innerWidth<=760;
+  if(!narrow){
+    detail.style.bottom='';
+    return
+  }
+  const rect=typeof bar?.getBoundingClientRect==='function'?bar.getBoundingClientRect():null;
+  const vh=typeof window!=='undefined'?Number(window.innerHeight||0):0;
+  if(rect&&vh>0&&rect.top>0){
+    const bottomPx=Math.max(56,Math.round(vh-rect.top+8));
+    detail.style.bottom=bottomPx+'px'
+  }else{
+    detail.style.bottom=''
+  }
+}
+
+function closeQuotaPopover(){
+  const detail=typeof $==='function'?$('quotas-detail'):null;
+  const bar=typeof $==='function'?$('quota-summary-bar'):null;
+  const backdrop=typeof $==='function'?$('quota-backdrop'):null;
+  if(detail){
+    detail.hidden=true;
+    if(detail.style)detail.style.bottom=''
+  }
+  if(backdrop)backdrop.hidden=true;
+  if(bar)bar.setAttribute?.('aria-expanded','false')
+}
+
+function openQuotaPopover(){
+  const detail=typeof $==='function'?$('quotas-detail'):null;
+  const bar=typeof $==='function'?$('quota-summary-bar'):null;
+  const backdrop=typeof $==='function'?$('quota-backdrop'):null;
+  if(!detail||!bar)return;
+  positionQuotaPopover();
+  detail.hidden=false;
+  if(backdrop)backdrop.hidden=false;
+  bar.setAttribute?.('aria-expanded','true')
+}
+
+function toggleQuotaPopover(){
+  if(isQuotaPopoverOpen())closeQuotaPopover();
+  else openQuotaPopover()
+}
 
 function durationText(ms){
   if(!Number.isFinite(ms))return '';
@@ -264,6 +373,9 @@ async function loadClaudeUsage(force=false){
     const response=await fetch('/api/claude-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
     if(!response.ok)throw Error('claude usage');
     const data=await readJson(response);
+    if(typeof data.installed==='boolean')quotaInstalledHosts.claude=data.installed;
+    quotaHasWindows.claude=Boolean(data.windows?.length);
+    quotaCliMissing.claude=Boolean(data.cliMissing&&!data.windows?.length);
     if(data.sampling&&!forced){claudeUsageRetryTimer=setTimeout(()=>loadClaudeUsage(false),3200)}
     const extra=Array.isArray(data.extraModels)&&data.extraModels.length?'（子模型周剩余：'+data.extraModels.map(m=>m.model+' '+numberFormat.format(Math.round(m.remainingPercent))+'%').join('、')+'）':'';
     const row=$('claude-quota');
@@ -277,11 +389,13 @@ async function loadClaudeUsage(force=false){
       age.textContent='更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · App 未提供重置时间');
       age.addEventListener('click',()=>loadClaudeUsage(true));
       container.replaceChildren(...quotaLines(data.windows),age);
+      syncQuotaVisibility();
       return
     }
     if(data.cliMissing){
       updateQuotaSummaryPill('claude',null,'--');
       container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'未安装 claude 命令行'}));
+      syncQuotaVisibility();
       return
     }
     updateQuotaSummaryPill('claude',null,data.sampling&&!data.authRequired?'…':data.authRequired?'未登录':'--');
@@ -292,10 +406,13 @@ async function loadClaudeUsage(force=false){
     sync.textContent='点此同步';
     sync.title='点击立即从 claude 读取最新配额';
     sync.addEventListener('click',()=>loadClaudeUsage(true));
-    container.replaceChildren(hint,sync)
+    container.replaceChildren(hint,sync);
+    syncQuotaVisibility()
   }catch(e){
+    quotaHasWindows.claude=false;
     updateQuotaSummaryPill('claude',null,'--');
-    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}))
+    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
+    syncQuotaVisibility()
   }
 }
 
@@ -306,12 +423,23 @@ async function loadUsageLimits(){
     const response=await fetch('/api/usage-limits',{cache:'no-store'});
     if(!response.ok)throw Error('usage limits');
     const data=await readJson(response);
-    if(!data.windows?.length)throw Error('no quota windows');
+    if(typeof data.installed==='boolean')quotaInstalledHosts.codex=data.installed;
+    quotaHasWindows.codex=Boolean(data.windows?.length);
+    quotaCliMissing.codex=Boolean(data.installed===false&&!data.windows?.length);
+    if(!data.windows?.length){
+      updateQuotaSummaryPill('codex',null,'--');
+      container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:data.installed===false?'未安装 Codex':'暂时无法读取配额'}));
+      syncQuotaVisibility();
+      return
+    }
     updateQuotaSummaryPill('codex',data.windows);
-    container.replaceChildren(...quotaLines(data.windows))
+    container.replaceChildren(...quotaLines(data.windows));
+    syncQuotaVisibility()
   }catch(e){
+    quotaHasWindows.codex=false;
     updateQuotaSummaryPill('codex',null,'--');
-    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}))
+    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
+    syncQuotaVisibility()
   }
 }
 
@@ -329,6 +457,9 @@ async function loadAntigravityUsage(force=false){
     const response=await fetch('/api/antigravity-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
     if(!response.ok)throw Error('antigravity usage');
     const data=await readJson(response);
+    if(typeof data.installed==='boolean')quotaInstalledHosts.antigravity=data.installed;
+    quotaHasWindows.antigravity=Boolean(data.windows?.length);
+    quotaCliMissing.antigravity=Boolean(data.cliMissing&&!data.windows?.length);
     if(data.sampling&&!forced){agyUsageRetryTimer=setTimeout(()=>loadAntigravityUsage(false),3500)}
     if(data.windows?.length){
       updateQuotaSummaryPill('antigravity',data.windows);
@@ -339,11 +470,13 @@ async function loadAntigravityUsage(force=false){
       age.textContent='更新于 '+quotaAge(data.sampledAt)+(data.windows.some(window=>Number.isFinite(window.resetsAt))?'':' · 未提供重置时间');
       age.addEventListener('click',()=>loadAntigravityUsage(true));
       container.replaceChildren(...quotaLines(data.windows),age);
+      syncQuotaVisibility();
       return
     }
     if(data.cliMissing){
       updateQuotaSummaryPill('antigravity',null,'--');
       container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'未安装 agy 命令行'}));
+      syncQuotaVisibility();
       return
     }
     updateQuotaSummaryPill('antigravity',null,data.sampling&&!data.authRequired?'…':'未登录');
@@ -354,9 +487,12 @@ async function loadAntigravityUsage(force=false){
     sync.textContent='点此同步';
     sync.title='完成 agy 登录后点击立即读取剩余额度';
     sync.addEventListener('click',()=>loadAntigravityUsage(true));
-    container.replaceChildren(hint,sync)
+    container.replaceChildren(hint,sync);
+    syncQuotaVisibility()
   }catch(e){
+    quotaHasWindows.antigravity=false;
     updateQuotaSummaryPill('antigravity',null,'--');
-    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}))
+    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
+    syncQuotaVisibility()
   }
 }

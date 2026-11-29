@@ -3,7 +3,34 @@
 $('photo-picker').addEventListener('click',()=>$('photo-input').click());
 for(const title of document.querySelectorAll('.quota-title[data-host]'))title.replaceChildren(hostIcon(title.dataset.host),document.createTextNode(title.dataset.label||'剩余'));
 for(const iconSlot of document.querySelectorAll('.quota-pill-icon[data-host]'))iconSlot.replaceChildren(hostIcon(iconSlot.dataset.host));
-$('quota-summary-bar')?.addEventListener('click',()=>{const detail=$('quotas-detail'),bar=$('quota-summary-bar');if(!detail||!bar)return;const expanded=detail.hidden;detail.hidden=!expanded;bar.setAttribute('aria-expanded',String(expanded))});
+$('quota-summary-bar')?.addEventListener('click',event=>{
+  event?.stopPropagation?.();
+  if(typeof toggleQuotaPopover==='function'){toggleQuotaPopover();return}
+  const detail=$('quotas-detail'),bar=$('quota-summary-bar');
+  if(!detail||!bar)return;
+  const expanded=detail.hidden;
+  detail.hidden=!expanded;
+  bar.setAttribute('aria-expanded',String(expanded))
+});
+$('quota-backdrop')?.addEventListener('click',event=>{
+  event?.stopPropagation?.();
+  if(typeof closeQuotaPopover==='function')closeQuotaPopover()
+});
+if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
+  const dismissQuotaIfOutside=event=>{
+    if(typeof isQuotaPopoverOpen!=='function'||!isQuotaPopoverOpen())return;
+    const target=event?.target;
+    const detail=$('quotas-detail'),bar=$('quota-summary-bar');
+    if(detail&&(detail===target||detail.contains?.(target)))return;
+    if(bar&&(bar===target||bar.contains?.(target)))return;
+    closeQuotaPopover()
+  };
+  document.addEventListener('pointerdown',dismissQuotaIfOutside);
+  document.addEventListener('click',dismissQuotaIfOutside);
+}
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+  window.addEventListener('resize',()=>{if(typeof isQuotaPopoverOpen==='function'&&isQuotaPopoverOpen()&&typeof positionQuotaPopover==='function')positionQuotaPopover()})
+}
 for(const button of document.querySelectorAll('.list-mode button'))button.addEventListener('click',()=>setListMode(button.dataset.mode));
 
 $('photo-input').addEventListener('change',event=>{

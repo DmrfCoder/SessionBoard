@@ -604,6 +604,26 @@ class AntigravityHttpTests(unittest.TestCase):
             next(item for item in resumed_listing['sessions'] if item['session_id'] == sid).get('last_error')
         )
 
+    def test_sessions_and_usage_endpoints_report_installed_hosts(self):
+        from tatai.hosts import registry as host_registry
+        reg = host_registry.get_registry()
+        claude_adapter = reg.get('claude')
+        agy_adapter = reg.get('antigravity')
+        codex_adapter = reg.get('codex')
+        with patch.object(claude_adapter, 'is_installed', return_value=False), \
+                patch.object(agy_adapter, 'is_installed', return_value=True), \
+                patch.object(codex_adapter, 'is_installed', return_value=True):
+            status, listing = self.browser('GET', '/api/sessions')
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                listing.get('installed_hosts'),
+                {'codex': True, 'claude': False, 'antigravity': True},
+            )
+            c_status, c_usage = self.browser('GET', '/api/claude-usage-limits')
+            self.assertEqual(c_status, 200)
+            self.assertIs(c_usage.get('installed'), False)
+            self.assertIs(c_usage.get('cliMissing'), True)
+
 
 if __name__ == '__main__':
     unittest.main()

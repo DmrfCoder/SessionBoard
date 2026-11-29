@@ -147,8 +147,8 @@
 .computer-popover-error{margin:0 10px 8px;padding:7px 10px;border-radius:8px;background:var(--red-50);border:1px solid #FECACA;color:var(--status-err);font-size:11.5px;font-weight:560;line-height:1.4}
 
 @media(max-width:760px){
-  .computer-switcher-slot{order:2;flex:1;min-width:0;margin-top:0}
-  .computer-switcher-slot.has-multi{order:5;flex:1 0 100%;margin-top:6px}
+  .computer-switcher-slot{order:1;flex:1;min-width:0;margin-top:0}
+  .computer-switcher-slot.has-multi{order:6;flex:1 0 100%;margin-top:6px}
   .computer-strip{padding:2.5px;border-radius:11px;background:#F4F4F5;border-color:transparent}
   .computer-strip.is-single{border-radius:999px;padding:2px 4px 2px 3px}
   .computer-strip.is-single .computer-tab{height:28px;border-radius:999px;padding:0 8px;background:transparent;box-shadow:none}

@@ -632,6 +632,8 @@ class HostAdapter:
             self._cached_at = 0.0
             self._cached_cli_path = None
             self._cached_cli_at = 0.0
+            self._cached_installed = None
+            self._cached_installed_at = 0.0
 
     def _extra_cli_candidates(self, *, home, applications_dirs):
         return ()
@@ -677,6 +679,53 @@ class HostAdapter:
                 self._cached_cli_path = binary
                 self._cached_cli_at = now
         return binary
+
+    def is_installed(
+        self,
+        *,
+        home=None,
+        path=None,
+        applications_dirs=None,
+        system_bin_dirs=None,
+    ):
+        """Pure-filesystem check whether either the CLI binary or desktop App bundle exists (no subprocesses)."""
+        overrides, _eff_runner, eff_home, eff_path, eff_apps, eff_sys = self._resolve_params(
+            home=home,
+            path=path,
+            applications_dirs=applications_dirs,
+            system_bin_dirs=system_bin_dirs,
+        )
+        now = time.monotonic()
+        if not overrides:
+            with self._cache_lock:
+                if self._cached_detection is not None and (now - self._cached_at) < self._cache_ttl:
+                    return bool(self._cached_detection.get('installed'))
+                cached_inst = getattr(self, '_cached_installed', None)
+                cached_inst_at = getattr(self, '_cached_installed_at', 0.0)
+                if cached_inst is not None and (now - cached_inst_at) < 30.0:
+                    return bool(cached_inst)
+        resolved_home = Path(eff_home) if eff_home is not None else Path.home()
+        eff_app_dirs = _default_applications_dirs(resolved_home) if eff_apps is None else tuple(Path(d) for d in eff_apps)
+        app_found = probe_app_bundle(self.app_bundles, applications_dirs=eff_app_dirs, home=resolved_home) if self.app_bundles else None
+        if app_found is not None:
+            installed = True
+        else:
+            cli_path, _cli_source = probe_cli_binary(
+                self.cli_binaries,
+                path=eff_path,
+                home=resolved_home,
+                system_bin_dirs=eff_sys,
+                applications_dirs=eff_app_dirs,
+                app_bundle_relpaths=self.app_bundle_cli_relpaths,
+                extra_candidates=self._extra_cli_candidates(home=resolved_home, applications_dirs=eff_app_dirs),
+                fallback_candidates=self._fallback_cli_candidates(home=resolved_home, applications_dirs=eff_app_dirs),
+            )
+            installed = bool(cli_path)
+        if not overrides:
+            with self._cache_lock:
+                self._cached_installed = installed
+                self._cached_installed_at = now
+        return installed
 
     def _detect_uncached(self, *, runner, home, path, applications_dirs, system_bin_dirs, data_dir=None):
         resolved_home = Path(home) if home is not None else Path.home()
