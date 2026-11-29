@@ -45,7 +45,7 @@ function validate(request) {
   if (!request || !authorized(request.token)) throw new Error('Unauthorized local request');
   const { threadId, prompt, model, effort } = request;
   if (typeof threadId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId)) throw new Error('Invalid thread ID');
-  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 16000) throw new Error('Invalid prompt');
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 96000) throw new Error('Invalid prompt');
   if (model != null && (typeof model !== 'string' || !model.trim() || model.length > 100)) throw new Error('Invalid model');
   if (effort != null && !efforts.has(effort)) throw new Error('Invalid effort');
   const requestId = request.requestId;
@@ -237,7 +237,7 @@ const server = net.createServer(client => {
   client.on('data', async chunk => {
     if (handled) return;
     data = Buffer.concat([data, chunk]);
-    if (data.length > 128 * 1024) {
+    if (data.length > 384 * 1024) {
       handled = true;
       client.end('{"ok":false,"sent":false,"error":"Request is too large"}\n');
       return;
