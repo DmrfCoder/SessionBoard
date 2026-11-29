@@ -30,6 +30,7 @@ from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
+from tatai.core.followup_state import _is_cli_runner
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
@@ -632,6 +633,9 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         return None
     if task.get('status') != 'running' and not task.get('desktop_awaiting_question'):
         return None
+    fstate = (getattr(server, 'followups', None) or {}).get(sid) or {}
+    if _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
+        return None
     tpath = tpath_hint or (getattr(server, 'antigravity_transcripts', None) or {}).get(sid)
     if not tpath:
         native = task.get('native_session_id')
@@ -644,12 +648,8 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
 
 
 def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None):
-    try:
-        transport = effective_antigravity_transport(task, transcript_hint=tpath_hint)
-    except Exception:
-        transport = 'app'
-    if transport == 'app' and (direct_bridge_available() or antigravity_sidecar(server).is_connected()):
-        return True
+    # Continuing past a blocked native desktop `ask_question` requires CLI/ACP handoff (`agy`),
+    # because `agentapi send-message` only queues behind the unanswered native tool call.
     try:
         return bool(antigravity_launch.resolve_agy())
     except Exception:

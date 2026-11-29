@@ -2279,7 +2279,7 @@ _BOARD_TURN_CACHE_MAX = 256
 
 
 def last_turn_is_board_followup(path):
-    """Return True if the latest USER_INPUT record in `path` came from a board follow-up."""
+    """Return True if the latest user turn in `path` came from a board follow-up (USER_INPUT or App-bridge SYSTEM_MESSAGE)."""
     chosen = preferred_transcript(path)
     if chosen is None:
         return False
@@ -2297,13 +2297,24 @@ def last_turn_is_board_followup(path):
         records, offset, _size = _read_tail_records(resolved, tail_bytes=window)
         matched_user = False
         for rec in reversed(records):
-            if isinstance(rec, dict) and rec.get('type') == 'USER_INPUT':
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get('type')
+            if rtype == 'USER_INPUT':
                 matched_user = True
                 raw_text = rec.get('content')
                 if isinstance(raw_text, str):
                     bfollow, req_id = extract_board_followup(raw_text)
                     found = (bfollow is not None) or bool(req_id)
                 break
+            if rtype == 'SYSTEM_MESSAGE':
+                raw_text = rec.get('content')
+                if isinstance(raw_text, str):
+                    bfollow, req_id = extract_board_followup(raw_text)
+                    if (bfollow is not None) or bool(req_id):
+                        matched_user = True
+                        found = True
+                        break
         if matched_user or offset == 0:
             break
     with _lock:

@@ -283,19 +283,32 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if isinstance(item.get('last_turn_usage'), dict) and current.get('current_turn_usage') != item['last_turn_usage']:
                     current['current_turn_usage'] = dict(item['last_turn_usage'])
                     changed = True
-                if not active_hook and item.get('transcript_path'):
+                if not active_hook and not active_cli_bridge and item.get('transcript_path'):
                     pq = antigravity_sessions.pending_desktop_question(item['transcript_path'])
-                    has_desktop_q = bool(pq and pq.get('step_index') != current.get('answered_desktop_question_step'))
+                    answered_step = current.get('answered_desktop_question_step')
+                    if answered_step is not None and (not pq or pq.get('step_index') != answered_step):
+                        current.pop('answered_desktop_question_step', None)
+                        answered_step = None
+                    has_desktop_q = bool(pq and pq.get('step_index') != answered_step)
                     if bool(current.get('desktop_awaiting_question')) != has_desktop_q:
                         if has_desktop_q:
                             current['desktop_awaiting_question'] = True
                         else:
                             current.pop('desktop_awaiting_question', None)
                         changed = True
+                elif active_cli_bridge and current.get('desktop_awaiting_question'):
+                    current.pop('desktop_awaiting_question', None)
+                    changed = True
             else:
                 current.pop('current_turn_tokens', None)
                 current.pop('current_turn_usage', None)
-                current.pop('answered_desktop_question_step', None)
+                answered_step = current.get('answered_desktop_question_step')
+                if answered_step is not None and item.get('transcript_path'):
+                    pq = antigravity_sessions.pending_desktop_question(item['transcript_path'])
+                    if not pq or pq.get('step_index') != answered_step:
+                        current.pop('answered_desktop_question_step', None)
+                elif answered_step is not None:
+                    current.pop('answered_desktop_question_step', None)
                 if 'desktop_awaiting_question' in current:
                     current.pop('desktop_awaiting_question', None)
                     changed = True

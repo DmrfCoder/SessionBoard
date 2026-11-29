@@ -9,6 +9,7 @@ import time
 import uuid
 
 import antigravity_followups as antigravity_queue
+import antigravity_launch
 import antigravity_sessions
 import cli_continuations
 import cli_turn_runner
@@ -176,7 +177,13 @@ class AntigravityHandlers:
         request_id = payload.get('client_request_id')
         if not isinstance(request_id, str) or not antigravity_queue.REQUEST_ID.fullmatch(request_id):
             request_id = 'ans_' + uuid.uuid4().hex[:16]
-        transport = effective_antigravity_transport(task, transcript_hint=tpath)
+        # A pending native desktop `ask_question` blocks the desktop conversation's tool-result loop:
+        # `agentapi send-message` only queues a SYSTEM_MESSAGE behind it without ever waking the turn.
+        # Continue via CLI/ACP handoff (`launch_antigravity_followup`) so the answer executes immediately
+        # and merges seamlessly into the same board session.
+        if not antigravity_launch.resolve_agy():
+            self.send_json(503, {'error': '当前会话正等待 Antigravity 桌面端原生提问弹窗作答（App 直连无法替桌面端提交原生弹窗），且本机未找到 agy CLI 接力，请先在 Antigravity 桌面端点击回答'})
+            return
         now = time.time()
         with self.server.lock:
             live_task = self.server.sessions.get(session_id)
@@ -190,36 +197,28 @@ class AntigravityHandlers:
             _clear_settled_followup(self.server, session_id)
             self.server.record_followup_request(session_id, request_id)
         try:
-            if transport == 'app' and (direct_bridge_available() or antigravity_sidecar(self.server).is_connected()):
-                spec = {
-                    'provider': 'antigravity',
-                    'transport': 'app_sidecar',
-                    'request_id': request_id,
-                    'prompt': antigravity_queue.delivery_text(raw_prompt, request_id),
-                    'raw_prompt': raw_prompt,
-                    'clean_prompt': clean_reply,
-                    'stage': None,
-                    'image_paths': [],
-                    'created_at': now,
-                }
-                dispatch_antigravity_sidecar_followup(self.server, session_id, spec)
-            else:
-                launch_antigravity_followup(
-                    self.server,
-                    session_id,
-                    clean_prompt=clean_reply,
-                    cwd=task.get('cwd'),
-                    effort=None,
-                    image_paths=[],
-                    model=None,
-                    native=task.get('native_session_id') or session_id,
-                    prompt=raw_prompt,
-                    read_only=False,
-                    request_id=request_id,
-                    stage=None,
-                    task=task,
-                )
+            launch_antigravity_followup(
+                self.server,
+                session_id,
+                clean_prompt=clean_reply,
+                cwd=task.get('cwd'),
+                effort=None,
+                image_paths=[],
+                model=None,
+                native=task.get('native_session_id') or session_id,
+                prompt=raw_prompt,
+                read_only=False,
+                request_id=request_id,
+                stage=None,
+                task=task,
+            )
         except Exception as exc:
+            with self.server.lock:
+                live_task = self.server.sessions.get(session_id)
+                if live_task is not None and live_task.get('answered_desktop_question_step') == pending_q['step_index']:
+                    live_task.pop('answered_desktop_question_step', None)
+                    live_task['desktop_awaiting_question'] = True
+                    live_task['needs_input'] = True
             self.send_json(503, {'error': f'提交答案并继续执行失败：{str(exc)[:300]}'})
             return
         svc = getattr(self.server, '_feishu_service', None)

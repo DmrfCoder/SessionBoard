@@ -9,6 +9,8 @@ from urllib.parse import quote as url_quote
 import uuid
 
 import antigravity_followups as antigravity_queue
+import antigravity_launch
+import antigravity_sessions
 from app_controls import StaleTurnError, interrupt_app_turn
 from app_questions import QuestionError
 from app_server_bridge import BridgeError
@@ -581,6 +583,16 @@ class FollowupHandlers:
         except (ValueError, TypeError, AttributeError):
             self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
             return
+        desktop_q_for_followup = None
+        if use_app_sidecar:
+            tpath_f = agy_hint or antigravity_sessions.find_transcript(task_snap.get('native_session_id'))
+            desktop_q_for_followup = antigravity_sessions.pending_desktop_question(tpath_f) if tpath_f else None
+            if desktop_q_for_followup is not None:
+                if antigravity_launch.resolve_agy():
+                    use_app_sidecar = False
+                else:
+                    self.send_json(409, {'error': '当前会话正等待 Antigravity 桌面端原生提问弹窗作答（App 直连无法跳过弹窗），且本机未找到 agy CLI 接力，请先在 Antigravity 桌面端点击回答'})
+                    return
         if not use_app_sidecar:
             try:
                 cli_turn_runner.validate_model_effort(provider, model, effort)
@@ -701,11 +713,13 @@ class FollowupHandlers:
             active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})
             paused_on_desktop_question = bool(
                 provider == 'antigravity'
-                and task.get('desktop_awaiting_question')
+                and (task.get('desktop_awaiting_question') or desktop_q_for_followup is not None)
                 and not active_in_flight
             )
             if paused_on_desktop_question:
                 task.pop('desktop_awaiting_question', None)
+                if desktop_q_for_followup is not None:
+                    task['answered_desktop_question_step'] = desktop_q_for_followup['step_index']
                 task['needs_input'] = False
             should_queue = bool(
                 not paused_on_desktop_question

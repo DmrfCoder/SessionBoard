@@ -924,8 +924,10 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertTrue(row.get('desktop_awaiting_question'))
 
             # 3) GET /api/sessions/<id>/questions surfaces the interactive desktop question card
+            #    and ties `can_continue_from_board` to `agy` CLI/ACP availability (not agentapi send-message).
             with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
-                    patch('tatai.web.routes.direct_bridge_available', return_value=True):
+                    patch('tatai.web.routes.direct_bridge_available', return_value=True), \
+                    patch('tatai.web.routes.antigravity_launch.resolve_agy', return_value='/usr/local/bin/agy'):
                 st_q, q_body = self.browser('GET', f'/api/sessions/{sid}/questions')
             self.assertEqual(st_q, 200)
             self.assertTrue(q_body['connected'])
@@ -936,11 +938,31 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertTrue(card['can_continue_from_board'])
             self.assertEqual(len(card['questions'][0]['options']), 2)
 
-            # 4) Submitting answer on desktop-1 dispatches continuation and clears desktop_awaiting_question
-            dispatched = []
-            with patch('tatai.web.handlers.antigravity.direct_bridge_available', return_value=True), \
+            with patch.object(agy_app, 'direct_bridge_available', return_value=True), \
+                    patch('tatai.web.routes.direct_bridge_available', return_value=True), \
+                    patch('tatai.web.routes.antigravity_launch.resolve_agy', return_value=None):
+                st_q_no_agy, q_body_no_agy = self.browser('GET', f'/api/sessions/{sid}/questions')
+            self.assertEqual(st_q_no_agy, 200)
+            self.assertFalse(q_body_no_agy['pending'][0]['can_continue_from_board'])
+
+            # 4) Submitting answer on desktop-1 dispatches CLI/ACP handoff (never agentapi send-message),
+            #    records answered_desktop_question_step, and clears desktop_awaiting_question.
+            with patch('tatai.web.handlers.antigravity.antigravity_launch.resolve_agy', return_value=None):
+                st_no_agy, no_agy_body = self.browser('POST', f'/api/sessions/{sid}/questions', {
+                    'question_id': 'desktop-1',
+                    'turn_id': 'desktop-1',
+                    'answers': {'q0': '(Recommended) 立即部署'},
+                    'client_request_id': 'req_desktop_ans_no_agy',
+                })
+            self.assertEqual(st_no_agy, 503, no_agy_body)
+
+            dispatched_cli = []
+            dispatched_sidecar = []
+            with patch('tatai.web.handlers.antigravity.antigravity_launch.resolve_agy', return_value='/usr/local/bin/agy'), \
                     patch('tatai.web.handlers.antigravity.dispatch_antigravity_sidecar_followup',
-                          side_effect=lambda b, s, sp: dispatched.append((s, sp))):
+                          side_effect=lambda *a, **kw: dispatched_sidecar.append((a, kw))), \
+                    patch('tatai.web.handlers.antigravity.launch_antigravity_followup',
+                          side_effect=lambda b, s, **kw: dispatched_cli.append((s, kw))):
                 st_a, a_body = self.browser('POST', f'/api/sessions/{sid}/questions', {
                     'question_id': 'desktop-1',
                     'turn_id': 'desktop-1',
@@ -949,8 +971,12 @@ class AntigravityHttpTests(unittest.TestCase):
                 })
             self.assertEqual(st_a, 200, a_body)
             self.assertTrue(a_body.get('resolved'))
-            self.assertEqual(len(dispatched), 1)
-            self.assertIn('立即部署', dispatched[0][1]['clean_prompt'])
+            self.assertEqual(dispatched_sidecar, [], 'desktop ask_question must not dispatch over agentapi send-message')
+            self.assertEqual(len(dispatched_cli), 1)
+            self.assertIn('立即部署', dispatched_cli[0][1]['clean_prompt'])
+            with self.board.lock:
+                self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)
+                self.assertFalse(self.board.sessions[sid].get('desktop_awaiting_question'))
 
             # 5) After a Tower restart wipes board.followups, PreToolUse(ask_question) on a board-initiated turn
             #    STILL opens a live wait ticket (including when questions is JSON-string encoded)!
@@ -960,6 +986,198 @@ class AntigravityHttpTests(unittest.TestCase):
             res_hook = self.hook('PreToolUse', transcriptPath=str(tpath), toolCall={'name': 'ask_question', 'args': {'questions': q_payload}})
             self.assertIsNotNone(res_hook.get('wait'), 'board-initiated turn must hold ask_question even after restart')
             self.assertEqual(res_hook['wait']['kind'], 'question')
+
+    def test_last_turn_is_board_followup_recognizes_app_bridge_system_message(self):
+        gemini_home = self.root / 'gemini'
+        tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        q_payload = json.dumps([{
+            'question': '是否部署线上？',
+            'options': ['(Recommended) 立即部署', '暂不部署'],
+            'is_multi_select': False,
+        }], ensure_ascii=False)
+
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home):
+            self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))
+            sid = session_hosts.canonical('antigravity', self.native)
+
+            # App-bridge follow-up arrives via `agentapi send-message` as a SYSTEM_MESSAGE,
+            # followed by an unrelated background-task SYSTEM_MESSAGE.
+            records = [
+                {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+                 'content': '早期桌面端用户输入'},
+                {'step_index': 1, 'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM', 'status': 'DONE',
+                 'content': '【看板追问】\n<session-board-request>req_app_bridge_01</session-board-request>\n帮我验证回放'},
+                {'step_index': 2, 'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM', 'status': 'DONE',
+                 'content': '[Background Task Completed] build finished'},
+                {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                 'content': '回放完成'},
+            ]
+            tpath.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+            self.assertTrue(antigravity_sessions.last_turn_is_board_followup(tpath))
+
+            # Even after a Tower restart clears in-memory followups and board_driven_turn,
+            # PreToolUse(ask_question) MUST hold a live board wait ticket instead of allowing a desktop modal.
+            with self.board.lock:
+                self.board.followups.clear()
+                self.board.sessions[sid].pop('board_driven_turn', None)
+            res_hook = self.hook('PreToolUse', transcriptPath=str(tpath), toolCall={'name': 'ask_question', 'args': {'questions': q_payload}})
+            self.assertIsNotNone(res_hook.get('wait'), 'SYSTEM_MESSAGE board follow-up must hold ask_question on the board')
+            self.assertEqual(res_hook['wait']['kind'], 'question')
+
+            # Once a plain desktop USER_INPUT arrives later, last_turn_is_board_followup flips back to False.
+            records.append({'step_index': 4, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE', 'content': '我在桌面端继续问你'})
+            tpath.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+            self.assertFalse(antigravity_sessions.last_turn_is_board_followup(tpath))
+
+    def test_regular_followup_bypasses_app_sidecar_when_desktop_question_pending(self):
+        gemini_home = self.root / 'gemini'
+        tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        antigravity_state.set_antigravity_transport_mode('app', self.data)
+        q_payload = json.dumps([{
+            'question': '继续部署吗？',
+            'options': ['(Recommended) 部署', '取消'],
+            'is_multi_select': False,
+        }], ensure_ascii=False)
+
+        with patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home):
+            self.hook('PreInvocation', invocationNum=1, transcriptPath=str(tpath))
+            sid = session_hosts.canonical('antigravity', self.native)
+            records = [
+                {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE', 'content': '检查发布状态'},
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                 'content': '请确认', 'tool_calls': [{'name': 'ask_question', 'args': {'questions': q_payload}}]},
+            ]
+            tpath.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+            with self.board.lock:
+                self.board.antigravity_transcripts[sid] = tpath
+                self.board.sessions[sid]['status'] = 'running'
+                self.board.sessions[sid]['desktop_awaiting_question'] = True
+
+            # Without `agy` CLI, regular follow-up must return 409 instead of silently queueing behind desktop modal.
+            with patch.object(antigravity_app, 'direct_bridge_available', return_value=True), \
+                    patch('tatai.web.handlers.followups.direct_bridge_available', return_value=True), \
+                    patch('tatai.web.handlers.followups.antigravity_launch.resolve_agy', return_value=None):
+                st_err, err_body = self.browser('POST', f'/api/sessions/{sid}/followup', {
+                    'prompt': '立即部署线上服务',
+                    'client_request_id': 'req_bypass_no_agy_01',
+                })
+            self.assertEqual(st_err, 409, err_body)
+
+            # With `agy` CLI available, regular follow-up automatically bypasses App sidecar and uses CLI/ACP handoff.
+            dispatched_cli = []
+            dispatched_sidecar = []
+            with patch.object(antigravity_app, 'direct_bridge_available', return_value=True), \
+                    patch('tatai.web.handlers.followups.direct_bridge_available', return_value=True), \
+                    patch('tatai.web.handlers.followups.antigravity_launch.resolve_agy', return_value='/usr/local/bin/agy'), \
+                    patch('tatai.web.handlers.followups.start_direct_antigravity_send',
+                          side_effect=lambda *a, **kw: dispatched_sidecar.append((a, kw))), \
+                    patch('tatai.core.dispatch.launch_antigravity_followup',
+                          side_effect=lambda b, s, **kw: dispatched_cli.append((s, kw))):
+                st_ok, ok_body = self.browser('POST', f'/api/sessions/{sid}/followup', {
+                    'prompt': '立即部署线上服务',
+                    'client_request_id': 'req_bypass_ok_01',
+                })
+            self.assertIn(st_ok, (200, 202), ok_body)
+            self.assertEqual(dispatched_sidecar, [], 'must bypass agentapi send-message when desktop ask_question is pending')
+            self.assertEqual(len(dispatched_cli), 1)
+            self.assertEqual(dispatched_cli[0][1]['clean_prompt'], '立即部署线上服务')
+            with self.board.lock:
+                self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)
+                self.assertFalse(self.board.sessions[sid].get('desktop_awaiting_question'))
+
+    def test_sync_keeps_answered_desktop_question_suppressed_while_root_transcript_frozen(self):
+        from tatai.hosts.antigravity.watch import sync_antigravity_sessions
+        from tatai.web import routes as web_routes
+
+        gemini_home = self.root / 'gemini'
+        tpath = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        q_payload = json.dumps([{
+            'question': '是否部署？',
+            'options': ['是', '否'],
+            'is_multi_select': False,
+        }], ensure_ascii=False)
+        records = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE', 'content': '测试'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'content': '请确认', 'tool_calls': [{'name': 'ask_question', 'args': {'questions': q_payload}}]},
+        ]
+        tpath.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+        sid = session_hosts.canonical('antigravity', self.native)
+
+        with self.board.lock:
+            self.board.antigravity_transcripts[sid] = tpath
+            self.board.sessions[sid] = {
+                'session_id': sid,
+                'provider': 'antigravity',
+                'native_session_id': self.native,
+                'cwd': str(self.workspace),
+                'status': 'running',
+                'answered_desktop_question_step': 1,
+                'updated_at': time.time() - 60,
+                'last_activity_at': time.time() - 60,
+            }
+
+        def _scan_item(*, running=False, idle=False):
+            return ([{
+                'native_session_id': self.native,
+                'cwd': str(self.workspace),
+                'title': '测试',
+                'transcript_path': str(tpath),
+                'running': running,
+                'idle': idle,
+                'updated_at': time.time() - 60,
+            }], set())
+
+        # 1) Root still running at step 1 -> desktop_awaiting_question stays False, answered step retained
+        with patch.object(antigravity_sessions, 'discover_sessions', return_value=_scan_item(running=True)):
+            sync_antigravity_sessions(self.board, gemini_home=gemini_home)
+        with self.board.lock:
+            self.assertFalse(self.board.sessions[sid].get('desktop_awaiting_question'))
+            self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)
+
+        # 2) Root flips to idle/completed while transcript still frozen at step 1 -> answered step MUST be retained
+        with patch.object(antigravity_sessions, 'discover_sessions', return_value=_scan_item(idle=True)):
+            sync_antigravity_sessions(self.board, gemini_home=gemini_home)
+        with self.board.lock:
+            self.assertEqual(self.board.sessions[sid].get('status'), 'completed')
+            self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)
+
+        # 3) Root later flips back to running while transcript still frozen at step 1 -> still suppressed
+        with patch.object(antigravity_sessions, 'discover_sessions', return_value=_scan_item(running=True)):
+            sync_antigravity_sessions(self.board, gemini_home=gemini_home)
+        with self.board.lock:
+            self.assertEqual(self.board.sessions[sid].get('status'), 'running')
+            self.assertFalse(self.board.sessions[sid].get('desktop_awaiting_question'))
+
+        # 4) Even without answered_desktop_question_step, an active CLI bridge suppresses desktop question
+        class _FakeCliRunner:
+            def is_running(self):
+                return True
+        with self.board.lock:
+            self.board.sessions[sid].pop('answered_desktop_question_step', None)
+            self.board.sessions[sid]['desktop_awaiting_question'] = True
+            self.board.followups[sid] = {'status': 'running', 'bridge': _FakeCliRunner()}
+        with patch('tatai.web.routes._is_cli_runner', return_value=True):
+            with patch.object(antigravity_sessions, 'discover_sessions', return_value=_scan_item(running=True)):
+                sync_antigravity_sessions(self.board, gemini_home=gemini_home)
+            with self.board.lock:
+                self.assertFalse(self.board.sessions[sid].get('desktop_awaiting_question'))
+                snap = dict(self.board.sessions[sid])
+            self.assertIsNone(web_routes._antigravity_pending_desktop_question(self.board, sid, snap, tpath))
+
+        # 5) Once desktop user answers on desktop and root transcript moves past step 1, answered step clears
+        with self.board.lock:
+            self.board.followups.pop(sid, None)
+            self.board.sessions[sid]['answered_desktop_question_step'] = 1
+        records.append({'step_index': 2, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE', 'content': '已在桌面端作答'})
+        tpath.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n', encoding='utf-8')
+        with patch.object(antigravity_sessions, 'discover_sessions', return_value=_scan_item(running=True)):
+            sync_antigravity_sessions(self.board, gemini_home=gemini_home)
+        with self.board.lock:
+            self.assertNotIn('answered_desktop_question_step', self.board.sessions[sid])
 
 
 if __name__ == '__main__':
