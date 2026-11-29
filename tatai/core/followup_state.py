@@ -17,6 +17,7 @@ from tatai.storage import stores as storage
 
 MAX_QUEUED_FOLLOWUPS = 20
 QUEUED_FOLLOWUPS_KV_KEY = 'queued_cli_followups_v1'
+ORPHAN_OUTBOX_HEAL_MAX_AGE_S = 6 * 3600
 
 
 def pending_cli_followups(board):
@@ -45,6 +46,18 @@ def _serialize_queued_spec(spec):
             out[k] = v
         elif isinstance(v, (dict, list)):
             out[k] = v
+    return out if out.get('request_id') else None
+
+
+def _deserialize_queued_spec(spec):
+    if not isinstance(spec, dict):
+        return None
+    out = dict(spec)
+    raw_images = out.get('image_paths')
+    if isinstance(raw_images, list):
+        out['image_paths'] = [Path(p) for p in raw_images if isinstance(p, (str, Path)) and str(p).strip()]
+    else:
+        out['image_paths'] = []
     return out if out.get('request_id') else None
 
 
@@ -82,9 +95,9 @@ def _rebuild_spec_from_outbox(board, sid, row):
     image_paths = []
     for img_id in img_ids:
         try:
-            p = uploaded_image_path(sid, img_id)
-            if Path(p).is_file():
-                image_paths.append(str(p))
+            p = Path(uploaded_image_path(sid, img_id))
+            if p.is_file():
+                image_paths.append(p)
         except Exception:
             continue
     if not clean_prompt and not image_paths:
@@ -119,8 +132,9 @@ def _rebuild_spec_from_outbox(board, sid, row):
 
 
 def restore_queued_cli_followups(board):
-    """Hydrate persisted queued follow-ups on startup and self-heal any orphan `queued` outbox rows."""
+    """Hydrate persisted queued follow-ups on startup and self-heal any recent orphan `queued` outbox rows."""
     restored = {}
+    now = time.time()
     try:
         saved = storage.get_kv(paths.DATA_DIR, QUEUED_FOLLOWUPS_KV_KEY, default={})
     except Exception:
@@ -141,11 +155,12 @@ def restore_queued_cli_followups(board):
             outbox_rows = unlanded_by_sid.get(sid) or []
             outbox_by_id = {r.get('requestId'): r for r in outbox_rows if isinstance(r, dict) and r.get('requestId')}
             kept = []
-            for spec in _normalize_queue_entry(entry):
-                rid = spec.get('request_id')
-                if not isinstance(rid, str) or not rid:
+            for raw_spec in _normalize_queue_entry(entry):
+                spec = _deserialize_queued_spec(raw_spec)
+                if spec is None:
                     changed = True
                     continue
+                rid = spec.get('request_id')
                 ob = outbox_by_id.get(rid)
                 # If outbox explicitly tracks this request in a non-queued state, skip stale entry.
                 if ob is not None and ob.get('state') != 'queued':
@@ -157,10 +172,13 @@ def restore_queued_cli_followups(board):
             else:
                 changed = True
 
-    # Self-heal any unlanded `queued` rows in board_outbox that were lost before persistence existed.
+    # Self-heal recent (or active-session) unlanded `queued` rows in board_outbox
+    # that were stranded before queue persistence existed, while avoiding resurrecting
+    # ancient zombie rows on already-completed sessions from days ago.
     for sid, rows in (unlanded_by_sid or {}).items():
         if sid not in known_sessions or not isinstance(rows, list):
             continue
+        task_status = (known_sessions.get(sid) or {}).get('status')
         existing_ids = {item.get('request_id') for item in restored.get(sid, [])}
         for row in rows:
             if not isinstance(row, dict) or row.get('state') != 'queued':
@@ -168,7 +186,14 @@ def restore_queued_cli_followups(board):
             rid = row.get('requestId')
             if not rid or rid in existing_ids:
                 continue
-            spec = _rebuild_spec_from_outbox(board, sid, row)
+            created_at = row.get('createdAt')
+            is_recent = isinstance(created_at, (int, float)) and (now - float(created_at)) <= ORPHAN_OUTBOX_HEAL_MAX_AGE_S
+            if task_status != 'running' and not is_recent:
+                continue
+            try:
+                spec = _rebuild_spec_from_outbox(board, sid, row)
+            except Exception:
+                continue
             if spec is not None:
                 bucket = restored.setdefault(sid, [])
                 if len(bucket) < MAX_QUEUED_FOLLOWUPS:

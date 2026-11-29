@@ -13,7 +13,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core.followup_state import _is_cli_runner, pending_cli_followups, pop_next_cli_followup
+from tatai.core.followup_state import _is_cli_runner, pending_cli_followups, persist_queued_cli_followups, pop_next_cli_followup
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, expire_stale_sidecar_jobs
 from tatai.hosts.antigravity.state import effective_antigravity_transport
@@ -292,10 +292,12 @@ def dispatch_ready_cli_followups(board):
     ready = []
     with board.lock:
         queued = pending_cli_followups(board)
+        pruned = False
         for sid in list(queued.keys()):
             task = board.sessions.get(sid)
             if not task:
                 queued.pop(sid, None)
+                pruned = True
                 continue
             fstate = board.followups.get(sid)
             if isinstance(fstate, dict) and (
@@ -307,6 +309,8 @@ def dispatch_ready_cli_followups(board):
                 spec, _rest = pop_next_cli_followup(board, sid)
                 if spec is not None:
                     ready.append((sid, spec))
+        if pruned:
+            persist_queued_cli_followups(board)
     for sid, spec in ready:
         try:
             use_sidecar = spec.get('transport') == 'app_sidecar'

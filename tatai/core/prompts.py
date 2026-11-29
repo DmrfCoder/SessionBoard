@@ -20,7 +20,7 @@ def with_reply_language(text):
 def image_prompt(question, paths, tool='view_image'):
     if not paths:
         return question
-    payload = {'images': [{'id': path.name, 'path': str(path)} for path in paths]}
+    payload = {'images': [{'id': Path(path).name, 'path': str(path)} for path in paths]}
     return (question or '请查看并描述附件图片。') + BOARD_IMAGES_MARKER + f'以下是本轮用户上传的图片。请先使用 {tool} 读取这些本机文件，再回答用户：\n' + json.dumps(payload, ensure_ascii=False) + '\n</codex-board-images>'
 
 

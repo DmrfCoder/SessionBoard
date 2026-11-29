@@ -801,6 +801,76 @@ class AntigravityHttpTests(unittest.TestCase):
         remaining_ids = [item['request_id'] for item in followup_state.queued_followups_list(self.board, sid)]
         self.assertEqual(remaining_ids, ['req_persist_002'])
 
+    def test_queued_followup_with_image_heals_and_edits_and_skips_ancient_orphans(self):
+        import time as _time
+        import followup_outbox
+        from tatai import paths
+        from tatai.core import followup_state
+        from tatai.storage import stores as storage
+
+        self.hook('PreInvocation', invocationNum=1)
+        sid = session_hosts.canonical('antigravity', self.native)
+
+        # Stage a real uploaded image file for this session (24-char upload token)
+        img_id = 'aVtDcwtPXlwrHFI_5hLnYgXA.jpg'
+        upload_dir = paths.UPLOADS_DIR / sid
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        (upload_dir / img_id).write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF')
+
+        st, body = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'prompt': '带图片的排队消息',
+            'image_ids': [img_id],
+            'client_request_id': 'req_img_queue_001',
+        })
+        self.assertEqual((st, body.get('queued')), (202, True))
+
+        # 1) Self-heal from board_outbox (with no runtime_kv) must handle Path objects without crashing
+        storage.delete_kv(self.data, followup_state.QUEUED_FOLLOWUPS_KV_KEY)
+        with self.board.lock:
+            self.board.pending_cli_followups.clear()
+        followup_state.restore_queued_cli_followups(self.board)
+        healed = followup_state.queued_followups_list(self.board, sid)
+        self.assertEqual([x['request_id'] for x in healed], ['req_img_queue_001'])
+        self.assertTrue(all(isinstance(p, Path) for p in healed[0].get('image_paths') or []))
+        self.assertIn(img_id, healed[0].get('prompt') or '')
+
+        # 2) Restore from runtime_kv JSON must also hydrate image_paths back to Path and allow editing
+        with self.board.lock:
+            self.board.pending_cli_followups.clear()
+        followup_state.restore_queued_cli_followups(self.board)
+        restored = followup_state.queued_followups_list(self.board, sid)
+        self.assertTrue(all(isinstance(p, Path) for p in restored[0].get('image_paths') or []))
+
+        st_edit, edit_body = self.browser('POST', f'/api/sessions/{sid}/followup', {
+            'edit_queued': 'req_img_queue_001',
+            'prompt': '重启后编辑带图排队消息',
+        })
+        self.assertEqual(st_edit, 200, edit_body)
+        self.assertEqual(edit_body.get('edited'), 'req_img_queue_001')
+
+        # 3) Ancient (> 6h) untracked orphan queued row on an already-completed session must NOT auto-resurrect
+        old_sid = 'old-completed-session-id'
+        with self.board.lock:
+            self.board.sessions[old_sid] = {
+                'session_id': old_sid,
+                'provider': 'antigravity',
+                'native_session_id': 'old-native',
+                'status': 'completed',
+                'updated_at': _time.time() - 7200,
+            }
+        followup_outbox.upsert(
+            'req_ancient_orphan_001',
+            old_sid,
+            'antigravity',
+            '两天前的僵尸排队消息',
+            state='queued',
+            now=_time.time() - 48 * 3600,
+        )
+        with self.board.lock:
+            self.board.pending_cli_followups.clear()
+        followup_state.restore_queued_cli_followups(self.board)
+        self.assertEqual(followup_state.queued_followups_list(self.board, old_sid), [])
+
 
 if __name__ == '__main__':
     unittest.main()
