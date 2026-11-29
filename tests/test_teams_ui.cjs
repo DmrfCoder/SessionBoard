@@ -210,6 +210,71 @@ vm.runInContext(composerSrc, sandbox);
   assert.equal(fetchCalls[0].url, '/api/sessions/team-1/team');
   assert.deepEqual(fetchCalls[0].opts.body, {action: 'retry'});
 
+  // 5. Inline `@` mention autocomplete popover: trigger, filter, ArrowDown + Enter insertion, email non-trigger
+  const elsById = {};
+  const cardEl = makeEl('div');
+  cardEl.id = 'composer-card';
+  const promptEl = makeEl('textarea');
+  promptEl.id = 'prompt';
+  promptEl.setSelectionRange = (s, e) => { promptEl.selectionStart = s; promptEl.selectionEnd = e; };
+  promptEl.focus = () => {};
+  elsById['composer-card'] = cardEl;
+  elsById['prompt'] = promptEl;
+  const origAppend = cardEl.append.bind(cardEl);
+  cardEl.append = (...nodes) => {
+    for (const n of nodes) if (n?.id) elsById[n.id] = n;
+    return origAppend(...nodes);
+  };
+  sandbox.$ = (id) => elsById[id] || null;
+  sandbox.tasks = [{
+    session_id: 'team-1',
+    provider: 'antigravity',
+    status: 'completed',
+    team: {
+      enabled: true,
+      mode: 'pipeline',
+      roles: [
+        {id: 'coder', mention: 'coder', name: '编码工程师', host: 'antigravity', model: 'gemini-4-carbon-high'},
+        {id: 'planner', mention: 'planner', name: '方案架构师', host: 'antigravity', model: 'gemini-4-neon-high'},
+        {id: 'designer', mention: 'designer', name: '实机验收官', host: 'codex', model: ''},
+      ],
+    },
+  }];
+
+  // Email address must NOT trigger popover
+  promptEl.value = 'contact user@example.com';
+  promptEl.selectionStart = promptEl.value.length;
+  sandbox.updateTeamMentionPopover();
+  assert.equal(elsById['team-mention-popover']?.hidden ?? true, true);
+
+  // Typing `@` on line 2 opens popover with all 3 roles
+  promptEl.value = '1. 请审查\n2. 请 @';
+  promptEl.selectionStart = promptEl.value.length;
+  promptEl.selectionEnd = promptEl.value.length;
+  sandbox.updateTeamMentionPopover();
+  const pop = elsById['team-mention-popover'];
+  assert.ok(pop && !pop.hidden);
+  assert.equal(collectButtons(pop).length, 3);
+
+  // ArrowDown selects 2nd role (`@planner`), Enter inserts `@planner ` right at cursor and prevents form submit
+  let prevented = false;
+  assert.equal(sandbox.handleTeamMentionKeydown({key: 'ArrowDown', preventDefault() { prevented = true; }}), true);
+  assert.equal(prevented, true);
+  prevented = false;
+  assert.equal(sandbox.handleTeamMentionKeydown({key: 'Enter', shiftKey: false, isComposing: false, preventDefault() { prevented = true; }}), true);
+  assert.equal(prevented, true);
+  assert.equal(promptEl.value, '1. 请审查\n2. 请 @planner ');
+  assert.equal(pop.hidden, true);
+
+  // Typing `@cod` filters down to `@coder` (mention) and `@designer` (host: codex)
+  promptEl.value = '3. @cod';
+  promptEl.selectionStart = promptEl.value.length;
+  promptEl.selectionEnd = promptEl.value.length;
+  sandbox.updateTeamMentionPopover();
+  assert.equal(collectButtons(pop).length, 2);
+  assert.equal(sandbox.handleTeamMentionKeydown({key: 'Escape', preventDefault() {}}), true);
+  assert.equal(pop.hidden, true);
+
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {
   console.error(err);

@@ -679,7 +679,188 @@ function decorateTeamAssistantHead(head, label, item, process) {
   return true;
 }
 
-// ----- Composer @Role Quick Mention Bar ---------------------------------------------------------------------
+// ----- Composer @Role Quick Mention Bar & Inline `@` Autocomplete Popover -----------------------------------
+
+let teamMentionPopoverState = {open: false, items: [], selectedIndex: 0, range: null};
+
+function activeTeamRolesForComposer() {
+  if (typeof draft !== 'undefined' && draft && (!selected || !tasks?.some?.((x) => x.session_id === selected))) {
+    if (draft.host === 'team' && Array.isArray(draft.team?.roles) && draft.team.roles.length) {
+      return draft.team.roles;
+    }
+    return [];
+  }
+  const task = typeof selected !== 'undefined' && selected && Array.isArray(tasks)
+    ? tasks.find((x) => x.session_id === selected)
+    : null;
+  if (task?.team?.enabled && Array.isArray(task.team.roles) && task.team.roles.length) {
+    return task.team.roles;
+  }
+  return [];
+}
+
+function findActiveAtMention(text, cursor) {
+  if (typeof text !== 'string') return null;
+  const pos = typeof cursor === 'number' && cursor >= 0 ? Math.min(cursor, text.length) : text.length;
+  const before = text.slice(0, pos);
+  const m = /(?:^|[\s([（【「『,，。；;：:、])@([a-zA-Z0-9_\u4e00-\u9fff-]{0,32})$/.exec(before);
+  if (!m) return null;
+  const query = m[1] || '';
+  return {start: pos - query.length - 1, end: pos, query};
+}
+
+function closeTeamMentionPopover() {
+  teamMentionPopoverState = {open: false, items: [], selectedIndex: 0, range: null};
+  const pop = $('team-mention-popover');
+  if (pop) {
+    pop.hidden = true;
+    pop.replaceChildren();
+  }
+}
+
+function insertTeamMentionAtCursor(role, range = null) {
+  const input = $('prompt');
+  if (!input || input.disabled || !role) return;
+  const val = String(input.value || '');
+  const curStart = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
+  const curEnd = typeof input.selectionEnd === 'number' ? input.selectionEnd : curStart;
+  const start = range ? range.start : curStart;
+  const end = range ? range.end : curEnd;
+  const before = val.slice(0, start);
+  const after = val.slice(end);
+  const needLeadSpace = !range && before.length > 0 && !/[\s([（【「『,，。；;：:、]$/.test(before);
+  const insertText = (needLeadSpace ? ' ' : '') + `@${role.mention} `;
+  const nextVal = before + insertText + (after.startsWith(' ') ? after.slice(1) : after);
+  const nextPos = before.length + insertText.length;
+  input.value = nextVal;
+  if (typeof input.setSelectionRange === 'function') {
+    try { input.setSelectionRange(nextPos, nextPos); } catch (e) {}
+  }
+  closeTeamMentionPopover();
+  if (typeof promptDrafts !== 'undefined' && promptDrafts?.save) {
+    if (typeof selected !== 'undefined' && selected) promptDrafts.save(selected, nextVal);
+    else if (typeof draft !== 'undefined' && draft) promptDrafts.save('new:' + draft.root, nextVal);
+  }
+  if (typeof schedulePromptResize === 'function') schedulePromptResize();
+  if (typeof input.focus === 'function') input.focus();
+}
+
+function renderTeamMentionPopover() {
+  const card = $('composer-card');
+  if (!card) return;
+  let pop = $('team-mention-popover');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'team-mention-popover';
+    pop.className = 'team-mention-popover';
+    pop.setAttribute('role', 'listbox');
+    pop.hidden = true;
+    card.append(pop);
+  }
+  const {open, items, selectedIndex, range} = teamMentionPopoverState;
+  if (!open || !items.length) {
+    pop.hidden = true;
+    pop.replaceChildren();
+    return;
+  }
+  pop.hidden = false;
+  const head = document.createElement('div');
+  head.className = 'team-mention-popover-head';
+  head.textContent = '选择协同角色（↑↓ 切换，回车插入）';
+  const nodes = [head];
+  items.forEach((r, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'team-mention-option' + (idx === selectedIndex ? ' is-active' : '');
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
+    const main = document.createElement('span');
+    main.className = 'team-mention-option-main';
+    main.append(hostIcon(r.host), document.createTextNode(`@${r.mention} ${r.name}`));
+    const meta = document.createElement('span');
+    meta.className = 'team-mention-option-meta';
+    meta.textContent = [providerName(r.host), r.model || ''].filter(Boolean).join(' · ');
+    btn.append(main, meta);
+    btn.addEventListener('mousedown', (ev) => { ev.preventDefault(); });
+    btn.addEventListener('click', () => insertTeamMentionAtCursor(r, range));
+    nodes.push(btn);
+  });
+  pop.replaceChildren(...nodes);
+}
+
+function updateTeamMentionPopover() {
+  const input = $('prompt');
+  if (!input || input.disabled) {
+    closeTeamMentionPopover();
+    return;
+  }
+  const roles = activeTeamRolesForComposer();
+  if (!roles.length) {
+    closeTeamMentionPopover();
+    return;
+  }
+  const range = findActiveAtMention(input.value || '', input.selectionStart);
+  if (!range) {
+    closeTeamMentionPopover();
+    return;
+  }
+  const q = range.query.toLowerCase();
+  const matched = q
+    ? roles.filter((r) => [r.mention, r.name, r.host, r.model].some((f) => String(f || '').toLowerCase().includes(q)))
+    : roles.slice();
+  if (!matched.length) {
+    closeTeamMentionPopover();
+    return;
+  }
+  const prevIdx = teamMentionPopoverState.open ? teamMentionPopoverState.selectedIndex : 0;
+  teamMentionPopoverState = {
+    open: true,
+    items: matched,
+    selectedIndex: Math.max(0, Math.min(prevIdx, matched.length - 1)),
+    range,
+  };
+  renderTeamMentionPopover();
+}
+
+function handleTeamMentionKeydown(event) {
+  if (!teamMentionPopoverState.open || !teamMentionPopoverState.items.length) return false;
+  const count = teamMentionPopoverState.items.length;
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    teamMentionPopoverState.selectedIndex = (teamMentionPopoverState.selectedIndex + 1) % count;
+    renderTeamMentionPopover();
+    return true;
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    teamMentionPopoverState.selectedIndex = (teamMentionPopoverState.selectedIndex - 1 + count) % count;
+    renderTeamMentionPopover();
+    return true;
+  }
+  if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    const picked = teamMentionPopoverState.items[teamMentionPopoverState.selectedIndex] || teamMentionPopoverState.items[0];
+    insertTeamMentionAtCursor(picked, teamMentionPopoverState.range);
+    return true;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeTeamMentionPopover();
+    return true;
+  }
+  return false;
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('pointerdown', (ev) => {
+    if (!teamMentionPopoverState.open) return;
+    const pop = $('team-mention-popover');
+    const input = $('prompt');
+    const target = ev.target;
+    if ((pop && pop.contains?.(target)) || (input && target === input)) return;
+    closeTeamMentionPopover();
+  });
+}
 
 function renderTeamMentionBar(task) {
   let bar = $('team-mention-menu');
@@ -695,12 +876,13 @@ function renderTeamMentionBar(task) {
   if (!task?.team?.enabled || !Array.isArray(task.team.roles) || !task.team.roles.length) {
     bar.hidden = true;
     bar.replaceChildren();
+    closeTeamMentionPopover();
     return;
   }
   bar.hidden = false;
   const hint = document.createElement('span');
   hint.className = 'team-mention-hint';
-  hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（点击可单独 @点名追问）：' : '协同成员（点击可直接 @点名）：';
+  hint.textContent = task.team.mode === 'pipeline' ? '流水线成员（输入 @ 或点击插入）：' : '协同成员（输入 @ 或点击插入）：';
   bar.replaceChildren(hint);
 
   for (const r of task.team.roles) {
@@ -709,15 +891,8 @@ function renderTeamMentionBar(task) {
     chip.className = 'team-mention-item';
     chip.title = `${r.name} · ${providerName(r.host)}${r.model ? ' / ' + r.model : ''}\n${r.prompt || ''}`;
     chip.append(hostIcon(r.host), document.createTextNode(`@${r.mention} ${r.name}`));
-    chip.addEventListener('click', () => {
-      const input = $('prompt');
-      if (!input || input.disabled) return;
-      const prefix = `@${r.mention} `;
-      const cur = input.value;
-      input.value = cur.replace(/^\s*@[a-zA-Z0-9_\u4e00-\u9fff-]*\s*/, '') ? prefix + cur.replace(/^\s*@[a-zA-Z0-9_\u4e00-\u9fff-]*\s*/, '') : prefix;
-      if (typeof schedulePromptResize === 'function') schedulePromptResize();
-      input.focus();
-    });
+    chip.addEventListener('mousedown', (ev) => { ev.preventDefault(); });
+    chip.addEventListener('click', () => insertTeamMentionAtCursor(r));
     bar.append(chip);
   }
 }

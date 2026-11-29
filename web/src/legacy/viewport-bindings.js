@@ -30,7 +30,14 @@ $('prompt').addEventListener('input',()=>{
     const current=tasks.find(x=>x.session_id===selected);
     if(current&&current.provider!=='trae')renderClaudeComposer(current,$('send'))
   }else if(draft)promptDrafts.save('new:'+draft.root,$('prompt').value);
+  if(typeof updateTeamMentionPopover==='function')updateTeamMentionPopover();
   schedulePromptResize()
+});
+$('prompt').addEventListener('click',()=>{if(typeof updateTeamMentionPopover==='function')updateTeamMentionPopover()});
+$('prompt').addEventListener('keyup',event=>{
+  if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)&&typeof updateTeamMentionPopover==='function'){
+    updateTeamMentionPopover()
+  }
 });
 
 addEventListener('resize',schedulePromptResize);
@@ -45,6 +52,7 @@ document.addEventListener('focusout',schedulePromptResize);
 addEventListener('orientationchange',schedulePromptResize);
 
 $('prompt').addEventListener('keydown',event=>{
+  if(typeof handleTeamMentionKeydown==='function'&&handleTeamMentionKeydown(event))return;
   if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){
     event.preventDefault();
     const send=$('send');
