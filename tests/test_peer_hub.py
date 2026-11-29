@@ -263,9 +263,10 @@ class PeerHubEndToEndTest(unittest.TestCase):
             message='peer background session probe did not populate metrics',
         )
         snap = hub.list_peers()[0]
-        self.assertEqual(snap['runningCount'], 1)
+        self.assertEqual(snap['runningCount'], 0)
         self.assertEqual(snap['unreadCount'], 1)
         self.assertEqual(snap['pendingCount'], 1)
+        self.assertEqual(snap['attentionCount'], 2)
 
         # 4. Transparent E2EE HTTP GET and POST proxy
         status, _hdrs, body = hub.proxy_http(self.peer_agent_id, 'GET', '/api/sessions', (('accept', 'application/json'),))

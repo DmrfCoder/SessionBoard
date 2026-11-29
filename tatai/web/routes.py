@@ -44,7 +44,7 @@ from tatai.hosts.origins import effective_session_transport, resolve_session_ori
 from tatai.hosts import registry as host_registry
 from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate_next_path
 from tatai.web.handlers.codex import _is_app_bridge
-from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions
+from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import APPLE_TOUCH_ICON_PNG, FAVICON_ICO, PAGE, VENDOR_SCRIPTS
 from tatai.web.summary import get_service_activity, get_summary
@@ -271,7 +271,39 @@ def get_sessions(self, path, match):
                             if wqs:
                                 task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
-    self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts})
+    ui_prefs = load_ui_preferences(self.server)
+    self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts, 'ui_preferences': ui_prefs})
+
+
+def get_ui_preferences(self, path, match):
+    self.send_json(200, load_ui_preferences(self.server))
+
+
+def post_ui_preferences(self, path, match):
+    try:
+        payload = self.read_browser_json(4096)
+    except PermissionError:
+        self.send_json(403, {'error': 'forbidden'})
+        return
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        self.send_json(400, {'error': 'invalid json'})
+        return
+    if not isinstance(payload, dict) or 'computer_order' not in payload:
+        self.send_json(400, {'error': 'computer_order required'})
+        return
+    try:
+        prefs, updated = save_ui_preferences(
+            self.server,
+            computer_order=payload.get('computer_order'),
+            computer_order_updated_at=payload.get('computer_order_updated_at'),
+        )
+    except ValueError as exc:
+        self.send_json(400, {'error': str(exc)})
+        return
+    except (OSError, PermissionError) as exc:
+        self.send_json(500, {'error': str(exc)})
+        return
+    self.send_json(200, dict(prefs, ok=True, updated=updated))
 
 
 def _host_installed(server, host_id, sessions=None):
@@ -1111,6 +1143,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/remote/pairing/requests', get_remote_pairing_requests),
     (lambda path: path == '/api/remote/devices', get_remote_devices),
     (lambda path: path == '/api/peers', get_peers),
+    (lambda path: path == '/api/ui-preferences', get_ui_preferences),
     (lambda path: PEER_PROXY_RE.fullmatch(path), get_peer_proxy),
     (lambda path: path == '/api/shares', get_shares),
     (lambda path: path == '/api/share/session', get_share_session),
@@ -1158,6 +1191,7 @@ POST_ROUTES = [
     (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
     (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
     (lambda path: path == '/api/peers/bind', post_peers_bind),
+    (lambda path: path == '/api/ui-preferences', post_ui_preferences),
     (lambda path: PEER_RENAME_RE.fullmatch(path), post_peer_rename),
     (lambda path: PEER_REMOVE_RE.fullmatch(path), post_peer_remove),
     (lambda path: PEER_RECONNECT_RE.fullmatch(path), post_peer_reconnect),

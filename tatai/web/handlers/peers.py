@@ -16,6 +16,7 @@ from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
 from tatai.remote.peer_hub import PeerError
 from tatai.remote.routes import safe_path
 from tatai.remote.settings import DEFAULT_RELAY_URL
+from tatai.web.handlers.sessions import load_ui_preferences
 
 _SAFE_RESPONSE_HEADERS = frozenset({
     'content-type',
@@ -64,7 +65,7 @@ class PeerHandlers:
         if not name:
             name = '本机电脑'
 
-        total = running = unread = pending = 0
+        total = running = unread = pending = attention = 0
         try:
             with self.server.lock:
                 archived = getattr(self.server, 'archived_sessions', {}) or {}
@@ -78,12 +79,25 @@ class PeerHandlers:
                     if is_arch:
                         continue
                     total += 1
-                    if task.get('status') == 'running':
-                        running += 1
-                    if task.get('status') == 'completed' and task.get('app_unread', False) and last_act > read_markers.get(sid, 0):
-                        unread += 1
-                    if task.get('needs_approval') or task.get('awaiting') == 'question':
+                    is_pend = bool(
+                        task.get('needs_approval')
+                        or int(task.get('pending_approvals') or 0) > 0
+                        or task.get('awaiting') == 'question'
+                        or (task.get('status') == 'running' and task.get('needs_input'))
+                    )
+                    is_unread = bool(
+                        task.get('status') == 'completed'
+                        and task.get('app_unread', False)
+                        and last_act > read_markers.get(sid, 0)
+                    )
+                    if is_pend:
                         pending += 1
+                    elif task.get('status') == 'running':
+                        running += 1
+                    if is_unread:
+                        unread += 1
+                    if is_unread or is_pend or task.get('awaiting') or task.get('needs_input'):
+                        attention += 1
         except Exception:
             pass
 
@@ -102,6 +116,7 @@ class PeerHandlers:
             'runningCount': running,
             'unreadCount': unread,
             'pendingCount': pending,
+            'attentionCount': attention,
         }
 
     def handle_peers_list(self):
@@ -114,6 +129,7 @@ class PeerHandlers:
             'local': local_info,
             'peers': peers,
             'default_relay_url': local_info['relayUrl'],
+            'ui_preferences': load_ui_preferences(self.server),
         })
 
     def handle_peers_bind(self):

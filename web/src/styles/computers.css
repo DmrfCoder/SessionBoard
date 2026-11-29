@@ -19,6 +19,12 @@
 .computer-tab:hover:not(.is-active){background:rgba(255,255,255,.58);color:var(--text-primary)}
 .computer-tab:active{transform:scale(.98)}
 .computer-tab.is-active{background:var(--bg-surface);color:var(--text-primary);font-weight:660;box-shadow:0 1px 3px rgba(15,23,42,.08),0 0 0 .5px rgba(15,23,42,.06)}
+.computer-tab.is-draggable{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.computer-tabs.is-reordering{overflow:visible;touch-action:none}
+.computer-tab.is-dragging{position:relative;z-index:6;cursor:grabbing;background:var(--bg-surface);color:var(--text-primary);box-shadow:0 8px 20px rgba(15,23,42,.18),0 0 0 1px rgba(37,99,235,.28);transition:none;opacity:.96}
+.computer-tab.is-drop-before{box-shadow:inset 2.5px 0 0 var(--status-run)}
+.computer-tab.is-drop-after{box-shadow:inset -2.5px 0 0 var(--status-run)}
+.computer-icon-act:disabled{opacity:.22!important;cursor:default;pointer-events:none}
 .computer-tab.is-offline:not(.is-active),.computer-tab.is-revoked:not(.is-active){opacity:.72}
 .computer-tab:focus-visible,.computer-strip-act:focus-visible,.computer-add-pill:focus-visible{outline:2px solid var(--status-run);outline-offset:1px}
 .computer-switcher-icon{display:inline-flex;width:14px;height:14px;color:var(--text-secondary);flex:none}
@@ -138,8 +144,18 @@
 .computer-banner-btn.is-primary{background:var(--accent-ink);border-color:var(--accent-ink);color:#fff}
 .computer-banner-btn.is-accent{border-color:#BFDBFE;background:#EFF6FF;color:#1D4ED8}
 
-/* Switch Skeleton Shimmer & Inline Popover Error */
-.computer-skeleton-list{display:flex;flex-direction:column;gap:8px;padding:6px 4px}
+/* Switch Skeleton Shimmer, Initial Loading States & Inline Popover Error */
+.computer-skeleton-list,.board-loading-list{display:flex;flex-direction:column;gap:8px;padding:6px 4px}
+.board-loading-list{padding:10px 8px}
+.board-loading-head{display:flex;align-items:center;gap:8px;padding:2px 4px 4px;font-size:12px;font-weight:580;color:var(--text-tertiary)}
+.board-loading-spinner{width:14px;height:14px;border-radius:50%;border:2px solid rgba(37,99,235,.22);border-top-color:var(--status-run);flex:none;animation:status-spin .75s linear infinite}
+.conv-loading-shell{max-width:680px;margin:48px auto 0;padding:0 20px;display:flex;flex-direction:column;gap:18px}
+.conv-loading-head{display:inline-flex;align-items:center;justify-content:center;gap:9px;align-self:center;padding:7px 14px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font-size:12.5px;font-weight:580}
+.conv-loading-skeleton{display:flex;flex-direction:column;gap:12px}
+.conv-skeleton-bubble{padding:14px 16px;border-radius:14px;border:1px solid var(--border-subtle);background:var(--bg-surface);display:flex;flex-direction:column;gap:8px}
+.conv-skeleton-bubble.is-user{align-self:flex-end;width:min(62%,320px);background:var(--bg-muted);border-color:transparent}
+.conv-skeleton-bubble.is-ai{align-self:flex-start;width:min(88%,540px)}
+.conv-skeleton-bubble.is-ai-short{align-self:flex-start;width:min(68%,400px)}
 .computer-skeleton-row{padding:11px 12px;border-radius:10px;background:var(--bg-surface);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:7px}
 .computer-skeleton-line{height:11px;border-radius:6px;background:linear-gradient(90deg,#F1F3F5 25%,#E5E7EB 50%,#F1F3F5 75%);background-size:200% 100%;animation:img-shimmer 1.3s ease-in-out infinite}
 .computer-skeleton-line.is-title{width:76%;height:12px}
@@ -166,5 +182,5 @@
   .computer-bind-modal{width:100%;max-height:90dvh;overflow-y:auto;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
 }
 @media(prefers-reduced-motion:reduce){
-  .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}
+  .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line,.board-loading-spinner{animation:none}
 }

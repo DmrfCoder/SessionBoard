@@ -113,7 +113,9 @@ def board_signature(board):
     approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
     perms = getattr(board, 'permissions', None)
     perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
-    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig, approvals_sig, perms_sig], default=str).encode('utf-8')).hexdigest()[:16]
+    ui_prefs = getattr(board, 'ui_preferences', None)
+    ui_prefs_sig = int(ui_prefs.get('computer_order_updated_at') or 0) if isinstance(ui_prefs, dict) else 0
+    return hashlib.sha1(json.dumps([rows, waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig], default=str).encode('utf-8')).hexdigest()[:16]
 
 
 EVENT_INTERVAL = 0.5

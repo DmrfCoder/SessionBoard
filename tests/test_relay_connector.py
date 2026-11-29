@@ -917,8 +917,17 @@ class WhitelistTest(unittest.TestCase):
         self.assertOnly('GET', S + '/messages')
         self.assertEqual(decide('GET', S + '/messages?since=0'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42'), 200)
-        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1'):
+        self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted'), 200)
+        self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=123+456:running:o9'), 200)
+        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2', '?since=1&rev=abc'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
+
+    def test_row_ui_preferences(self):
+        self.assertEqual(decide('GET', '/api/ui-preferences'), 200)
+        self.assertNoQuery('GET', '/api/ui-preferences')
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 256), 200)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 4097), 413)
+        self.assertEqual(decide('PUT', '/api/ui-preferences', 'application/json', 64), 403)
 
     def test_row_get_images(self):
         self.assertOnly('GET', S + '/images/3/0')
@@ -1059,7 +1068,8 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/feishu/status', (), None, 0, None),
             ('GET', '/api/feishu/settings', (), None, 0, None),
             ('GET', '/api/teams/catalog', (), None, 0, None),
-            ('GET', s + '/messages', ('since',), None, 0, None),
+            ('GET', '/api/ui-preferences', (), None, 0, None),
+            ('GET', s + '/messages', ('rev', 'since', 'stamp'), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
             ('GET', s + '/file', ('base', 'path'), None, 0, None),
@@ -1067,6 +1077,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/followup', (), None, 0, None), ('GET', s + '/questions', (), None, 0, None),
             ('GET', s + '/confirmation', (), None, 0, None),
             ('POST', '/api/threads', (), j, 256 * k, None),
+            ('POST', '/api/ui-preferences', (), j, 4 * k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),

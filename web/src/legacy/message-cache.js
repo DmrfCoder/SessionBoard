@@ -122,3 +122,93 @@ function idbConversationStore(){
     })
   }
 }
+
+const BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v1:';
+const BOARD_SNAPSHOT_MAX_TASKS=120;
+
+function slimTaskForCache(t){
+  if(!t||typeof t!=='object'||!t.session_id)return null;
+  const out={
+    session_id:t.session_id,
+    provider:t.provider||'codex',
+    project_name:t.project_name||'',
+    title:t.title||'',
+    cwd:t.cwd||'',
+    status:t.status||'completed',
+    unread:!!t.unread,
+    board_archived:!!t.board_archived,
+    last_activity_at:t.last_activity_at||0,
+    updated_at:t.updated_at||0,
+    content_stamp:t.content_stamp||'',
+  };
+  if(t.custom_title)out.custom_title=t.custom_title;
+  if(t.status_pending)out.status_pending=t.status_pending;
+  if(t.needs_approval)out.needs_approval=true;
+  if(t.pending_approvals)out.pending_approvals=t.pending_approvals;
+  if(t.awaiting)out.awaiting=t.awaiting;
+  if(t.needs_input)out.needs_input=true;
+  if(t.prompt_at)out.prompt_at=t.prompt_at;
+  if(t.turn_started_at)out.turn_started_at=t.turn_started_at;
+  if(t.created_at)out.created_at=t.created_at;
+  if(t.last_turn_tokens)out.last_turn_tokens=t.last_turn_tokens;
+  if(t.last_turn_duration_ms)out.last_turn_duration_ms=t.last_turn_duration_ms;
+  if(t.pinned){out.pinned=true;out.pinned_at=t.pinned_at||0}
+  if(t.model)out.model=t.model;
+  if(t.effort)out.effort=t.effort;
+  if(t.effective_transport)out.effective_transport=t.effective_transport;
+  if(t.last_error)out.last_error=t.last_error;
+  if(t.origin)out.origin=t.origin;
+  if(t.endpoint)out.endpoint=t.endpoint;
+  if(t.permission_tier)out.permission_tier=t.permission_tier;
+  if(t.team&&t.team.enabled)out.team={enabled:true,status:t.team.status||'',active_role_id:t.team.active_role_id||'',roles:Array.isArray(t.team.roles)?t.team.roles.map(r=>({id:r?.id||'',name:r?.name||''})):[]};
+  return out
+}
+
+function createBoardSnapshotCache(storage){
+  const keyFor=scope=>BOARD_SNAPSHOT_PREFIX+(scope||'local');
+  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&Tatai.computers;
+  function load(scope){
+    if(!storage||blockedUnscoped(scope))return null;
+    try{
+      const raw=storage.getItem(keyFor(scope));
+      if(!raw)return null;
+      const parsed=JSON.parse(raw);
+      if(!parsed||!Array.isArray(parsed.tasks))return null;
+      return {
+        tasks:parsed.tasks.filter(x=>x&&x.session_id),
+        selected:typeof parsed.selected==='string'?parsed.selected:null,
+        installedHosts:parsed.installedHosts&&typeof parsed.installedHosts==='object'?parsed.installedHosts:null,
+        savedAt:Number(parsed.savedAt)||0,
+      }
+    }catch(e){return null}
+  }
+  function save(scope,{tasks:listItems,selected:selId=null,installedHosts=null}={}){
+    if(!storage||blockedUnscoped(scope)||!Array.isArray(listItems))return;
+    try{
+      const slim=[];
+      for(const item of listItems){
+        const s=slimTaskForCache(item);
+        if(s)slim.push(s);
+        if(slim.length>=BOARD_SNAPSHOT_MAX_TASKS)break
+      }
+      const prev=load(scope);
+      const nextSelected=selId||(prev?.selected&&slim.some(t=>t.session_id===prev.selected)?prev.selected:null);
+      const nextHosts=installedHosts&&typeof installedHosts==='object'?installedHosts:(prev?.installedHosts||null);
+      storage.setItem(keyFor(scope),JSON.stringify({
+        tasks:slim,
+        selected:nextSelected,
+        installedHosts:nextHosts,
+        savedAt:Date.now(),
+      }))
+    }catch(e){}
+  }
+  function touchSelected(scope,selId){
+    if(!storage||!selId||blockedUnscoped(scope))return;
+    try{
+      const prev=load(scope);
+      if(!prev||prev.selected===selId)return;
+      storage.setItem(keyFor(scope),JSON.stringify({...prev,selected:selId}))
+    }catch(e){}
+  }
+  return {load,save,touchSelected}
+}

@@ -1704,6 +1704,12 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .computer-tab:hover:not(.is-active){background:rgba(255,255,255,.58);color:var(--text-primary)}
 .computer-tab:active{transform:scale(.98)}
 .computer-tab.is-active{background:var(--bg-surface);color:var(--text-primary);font-weight:660;box-shadow:0 1px 3px rgba(15,23,42,.08),0 0 0 .5px rgba(15,23,42,.06)}
+.computer-tab.is-draggable{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.computer-tabs.is-reordering{overflow:visible;touch-action:none}
+.computer-tab.is-dragging{position:relative;z-index:6;cursor:grabbing;background:var(--bg-surface);color:var(--text-primary);box-shadow:0 8px 20px rgba(15,23,42,.18),0 0 0 1px rgba(37,99,235,.28);transition:none;opacity:.96}
+.computer-tab.is-drop-before{box-shadow:inset 2.5px 0 0 var(--status-run)}
+.computer-tab.is-drop-after{box-shadow:inset -2.5px 0 0 var(--status-run)}
+.computer-icon-act:disabled{opacity:.22!important;cursor:default;pointer-events:none}
 .computer-tab.is-offline:not(.is-active),.computer-tab.is-revoked:not(.is-active){opacity:.72}
 .computer-tab:focus-visible,.computer-strip-act:focus-visible,.computer-add-pill:focus-visible{outline:2px solid var(--status-run);outline-offset:1px}
 .computer-switcher-icon{display:inline-flex;width:14px;height:14px;color:var(--text-secondary);flex:none}
@@ -1823,8 +1829,18 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 .computer-banner-btn.is-primary{background:var(--accent-ink);border-color:var(--accent-ink);color:#fff}
 .computer-banner-btn.is-accent{border-color:#BFDBFE;background:#EFF6FF;color:#1D4ED8}
 
-/* Switch Skeleton Shimmer & Inline Popover Error */
-.computer-skeleton-list{display:flex;flex-direction:column;gap:8px;padding:6px 4px}
+/* Switch Skeleton Shimmer, Initial Loading States & Inline Popover Error */
+.computer-skeleton-list,.board-loading-list{display:flex;flex-direction:column;gap:8px;padding:6px 4px}
+.board-loading-list{padding:10px 8px}
+.board-loading-head{display:flex;align-items:center;gap:8px;padding:2px 4px 4px;font-size:12px;font-weight:580;color:var(--text-tertiary)}
+.board-loading-spinner{width:14px;height:14px;border-radius:50%;border:2px solid rgba(37,99,235,.22);border-top-color:var(--status-run);flex:none;animation:status-spin .75s linear infinite}
+.conv-loading-shell{max-width:680px;margin:48px auto 0;padding:0 20px;display:flex;flex-direction:column;gap:18px}
+.conv-loading-head{display:inline-flex;align-items:center;justify-content:center;gap:9px;align-self:center;padding:7px 14px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font-size:12.5px;font-weight:580}
+.conv-loading-skeleton{display:flex;flex-direction:column;gap:12px}
+.conv-skeleton-bubble{padding:14px 16px;border-radius:14px;border:1px solid var(--border-subtle);background:var(--bg-surface);display:flex;flex-direction:column;gap:8px}
+.conv-skeleton-bubble.is-user{align-self:flex-end;width:min(62%,320px);background:var(--bg-muted);border-color:transparent}
+.conv-skeleton-bubble.is-ai{align-self:flex-start;width:min(88%,540px)}
+.conv-skeleton-bubble.is-ai-short{align-self:flex-start;width:min(68%,400px)}
 .computer-skeleton-row{padding:11px 12px;border-radius:10px;background:var(--bg-surface);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:7px}
 .computer-skeleton-line{height:11px;border-radius:6px;background:linear-gradient(90deg,#F1F3F5 25%,#E5E7EB 50%,#F1F3F5 75%);background-size:200% 100%;animation:img-shimmer 1.3s ease-in-out infinite}
 .computer-skeleton-line.is-title{width:76%;height:12px}
@@ -1851,7 +1867,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   .computer-bind-modal{width:100%;max-height:90dvh;overflow-y:auto;border-radius:20px 20px 0 0;border:0;padding-bottom:env(safe-area-inset-bottom);animation:computer-sheet-in .2s cubic-bezier(.16,1,.3,1)}
 }
 @media(prefers-reduced-motion:reduce){
-  .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line{animation:none}
+  .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line,.board-loading-spinner{animation:none}
 }
 </style>
 </head>
@@ -4134,6 +4150,66 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
     return found;
   };
 
+  // web/src/computers/order.js
+  var ORDER_STORAGE_KEY = "tatai.computer.order.v1";
+  var MAX_ORDER_ITEMS = 32;
+  var VALID_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+  function normalizeOrderList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const id = item.trim();
+      if (!id || !VALID_ID_RE.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= MAX_ORDER_ITEMS) break;
+    }
+    return out;
+  }
+  function readSavedOrder(storage) {
+    try {
+      const raw = storage?.getItem?.(ORDER_STORAGE_KEY);
+      if (!raw) return { order: [], updatedAt: 0 };
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return { order: [], updatedAt: 0 };
+      const order = normalizeOrderList(parsed.order);
+      const ts = Number(parsed.updatedAt);
+      return { order, updatedAt: Number.isFinite(ts) && ts > 0 ? Math.floor(ts) : 0 };
+    } catch {
+      return { order: [], updatedAt: 0 };
+    }
+  }
+  function writeSavedOrder(storage, order, updatedAt = Date.now()) {
+    try {
+      const clean = normalizeOrderList(order);
+      const ts = Number.isFinite(Number(updatedAt)) && Number(updatedAt) > 0 ? Math.floor(Number(updatedAt)) : Date.now();
+      storage?.setItem?.(ORDER_STORAGE_KEY, JSON.stringify({ order: clean, updatedAt: ts }));
+    } catch {
+    }
+  }
+  function ordersEqual(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  function applyComputerOrder(items, savedOrder, getKey) {
+    const list = Array.isArray(items) ? [...items] : [];
+    const cleanOrder = normalizeOrderList(savedOrder);
+    if (!cleanOrder.length || list.length <= 1) return list;
+    const rank = /* @__PURE__ */ new Map();
+    cleanOrder.forEach((id, idx) => rank.set(id, idx));
+    return list.map((item, idx) => {
+      const key = typeof getKey === "function" ? getKey(item) : item?.id;
+      const altKey = item?.id;
+      const pos = rank.has(key) ? rank.get(key) : rank.has(altKey) ? rank.get(altKey) : Number.MAX_SAFE_INTEGER;
+      return { item, idx, pos };
+    }).sort((a, b) => a.pos !== b.pos ? a.pos - b.pos : a.idx - b.idx).map((entry) => entry.item);
+  }
+
   // web/src/computers/local-manager.js
   var ACTIVE_KEY = "tatai.local.activeComputer";
   var DEFAULT_RELAY = "https://jofun.net/tower";
@@ -4164,13 +4240,111 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       totalCount: 0,
       runningCount: 0,
       unreadCount: 0,
-      pendingCount: 0
+      pendingCount: 0,
+      attentionCount: 0
     };
     let remotePeers = [];
     let defaultRelay = DEFAULT_RELAY;
     let activeId = "local";
     let pollTimer = 0;
     let disposed = false;
+    let savedOrder = readSavedOrder(storage);
+    const peerPrefsTs = /* @__PURE__ */ new Map();
+    const canonicalKey = (comp) => {
+      if (!comp) return "";
+      if (comp.kind === "local" || comp.id === "local") return comp.agentId || "local";
+      return comp.id;
+    };
+    function toCanonicalIds(uiIds) {
+      const out = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const rawId of Array.isArray(uiIds) ? uiIds : []) {
+        const comp = findById(rawId);
+        const key = comp ? canonicalKey(comp) : rawId === "local" ? localComputer.agentId || "local" : String(rawId || "").trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(key);
+      }
+      return normalizeOrderList(out);
+    }
+    function pushOrderToLocal(orderList, updatedAt) {
+      if (typeof directFetch2 !== "function") return;
+      try {
+        Promise.resolve(directFetch2(boardPath(base2, "/api/ui-preferences"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ computer_order: orderList, computer_order_updated_at: updatedAt })
+        })).catch(() => {
+        });
+      } catch {
+      }
+    }
+    function pushOrderToPeer(peerId, orderList, updatedAt) {
+      if (!peerId || peerId === "local") return;
+      const peer = findById(peerId);
+      if (!peer || peer.state !== "connected") return;
+      try {
+        const tr = transportFor(peerId);
+        if (tr && typeof tr.request === "function") {
+          Promise.resolve(tr.request("/api/ui-preferences", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ computer_order: orderList, computer_order_updated_at: updatedAt })
+          })).then((res) => {
+            if (res?.ok) peerPrefsTs.set(peerId, updatedAt);
+          }).catch(() => {
+          });
+        }
+      } catch {
+      }
+    }
+    function syncPreferences(prefs, sourceCompId = "local") {
+      if (!prefs || typeof prefs !== "object") return false;
+      const remoteOrder = normalizeOrderList(prefs.computer_order);
+      const remoteTs = Number(prefs.computer_order_updated_at);
+      const cleanTs = Number.isFinite(remoteTs) && remoteTs > 0 ? Math.floor(remoteTs) : 0;
+      if (sourceCompId) peerPrefsTs.set(sourceCompId, cleanTs);
+      if (cleanTs > savedOrder.updatedAt && remoteOrder.length) {
+        const changed = !ordersEqual(savedOrder.order, remoteOrder);
+        savedOrder = { order: remoteOrder, updatedAt: cleanTs };
+        writeSavedOrder(storage, remoteOrder, cleanTs);
+        if (sourceCompId && sourceCompId !== "local") {
+          pushOrderToLocal(remoteOrder, cleanTs);
+        }
+        for (const peer of remotePeers) {
+          if (peer.id !== sourceCompId && peer.state === "connected" && (peerPrefsTs.get(peer.id) || 0) < cleanTs) {
+            pushOrderToPeer(peer.id, remoteOrder, cleanTs);
+          }
+        }
+        if (changed) notify();
+        return changed;
+      }
+      if (savedOrder.updatedAt > cleanTs && savedOrder.order.length) {
+        if (sourceCompId === "local") {
+          pushOrderToLocal(savedOrder.order, savedOrder.updatedAt);
+        } else if (sourceCompId) {
+          pushOrderToPeer(sourceCompId, savedOrder.order, savedOrder.updatedAt);
+        }
+      }
+      return false;
+    }
+    function reorder(orderedUiIds) {
+      const currentList = allComputers();
+      const nextCanonical = toCanonicalIds([
+        ...Array.isArray(orderedUiIds) ? orderedUiIds : [],
+        ...currentList.map((c) => c.id)
+      ]);
+      if (!nextCanonical.length) return currentList;
+      const now = Math.max(Date.now(), (savedOrder.updatedAt || 0) + 1);
+      savedOrder = { order: nextCanonical, updatedAt: now };
+      writeSavedOrder(storage, nextCanonical, now);
+      notify();
+      pushOrderToLocal(nextCanonical, now);
+      for (const peer of remotePeers) {
+        if (peer.state === "connected") pushOrderToPeer(peer.id, nextCanonical, now);
+      }
+      return allComputers();
+    }
     const readSavedActive = () => {
       try {
         return storage?.getItem?.(ACTIVE_KEY) || "local";
@@ -4186,7 +4360,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       }
     };
     function allComputers() {
-      return [localComputer, ...remotePeers];
+      return applyComputerOrder([localComputer, ...remotePeers], savedOrder.order, canonicalKey);
     }
     function findById(id) {
       if (!id || id === "local") return localComputer;
@@ -4229,6 +4403,9 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         }
         if (typeof data?.default_relay_url === "string" && data.default_relay_url) {
           defaultRelay = data.default_relay_url;
+        }
+        if (data?.ui_preferences && typeof data.ui_preferences === "object") {
+          syncPreferences(data.ui_preferences, "local");
         }
         if (restoreSaved) {
           const saved = readSavedActive();
@@ -4359,14 +4536,16 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       }
       return findById(id);
     }
-    function reportMetrics(id, { total = 0, running = 0, unread = 0, pending = 0 } = {}) {
+    function reportMetrics(id, { total = 0, running = 0, unread = 0, pending = 0, attention = void 0 } = {}) {
       const cur = findById(id);
       if (!cur) return;
-      if (cur.totalCount === total && cur.runningCount === running && cur.unreadCount === unread && cur.pendingCount === pending) return;
+      const nextAttention = attention !== void 0 && Number.isFinite(Number(attention)) ? Math.max(0, Math.floor(Number(attention))) : unread + pending;
+      if (cur.totalCount === total && cur.runningCount === running && cur.unreadCount === unread && cur.pendingCount === pending && cur.attentionCount === nextAttention) return;
       cur.totalCount = total;
       cur.runningCount = running;
       cur.unreadCount = unread;
       cur.pendingCount = pending;
+      cur.attentionCount = nextAttention;
       notify();
     }
     function reportActiveMetrics(metrics = {}) {
@@ -4403,6 +4582,8 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       activeId: () => activeId,
       isActiveRemote: () => activeId !== "local",
       switchTo,
+      reorder,
+      syncPreferences,
       bind,
       rename,
       remove,
@@ -4441,6 +4622,8 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   var EDIT_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/></svg>';
   var REFRESH_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.4"/><path d="M13 2.75v2.75h-2.75"/></svg>';
   var CLOSE_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4.25 4.25 11.75 11.75M11.75 4.25 4.25 11.75"/></svg>';
+  var UP_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 9.75 8 6l3.75 3.75"/></svg>';
+  var DOWN_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 6.25 8 10l3.75-3.75"/></svg>';
   function makeEl3(doc2, tag, props = {}, ...children) {
     const node = doc2.createElement(tag);
     for (const [k, v] of Object.entries(props || {})) {
@@ -4517,6 +4700,183 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
     let popoverEl = null;
     let bindBackdrop = null;
     let bannerEl = null;
+    let dragState = null;
+    let pendingTriggerRerender = false;
+    let suppressClickUntil = 0;
+    function clearDragState({ commit = false } = {}) {
+      const st = dragState;
+      if (!st) return;
+      dragState = null;
+      if (st.holdTimer) {
+        win.clearTimeout?.(st.holdTimer);
+      }
+      try {
+        win.removeEventListener?.("pointermove", st.onMove);
+        win.removeEventListener?.("pointerup", st.onUp);
+        win.removeEventListener?.("pointercancel", st.onCancel);
+      } catch {
+      }
+      st.tabsEl?.classList?.remove?.("is-reordering");
+      for (const node of st.nodes || []) {
+        node.classList?.remove?.("is-dragging", "is-drop-before", "is-drop-after");
+        if (node.style) {
+          node.style.transform = "";
+        }
+      }
+      const moved = Boolean(st.dragging && st.targetIndex !== null && st.targetIndex !== st.fromIndex);
+      if (st.dragging) {
+        suppressClickUntil = Date.now() + 320;
+      }
+      if (commit && moved && typeof manager.reorder === "function") {
+        const nextIds = [...st.orderedIds];
+        const [picked] = nextIds.splice(st.fromIndex, 1);
+        if (picked !== void 0) {
+          const insertAt = Math.max(0, Math.min(nextIds.length, st.targetIndex));
+          nextIds.splice(insertAt, 0, picked);
+          pendingTriggerRerender = false;
+          manager.reorder(nextIds);
+          return;
+        }
+      }
+      if (pendingTriggerRerender) {
+        pendingTriggerRerender = false;
+        renderTrigger();
+      }
+    }
+    function moveComputerBy(id, delta) {
+      if (typeof manager.reorder !== "function") return;
+      const ids = manager.list().map((c) => c.id);
+      const idx = ids.indexOf(id);
+      if (idx < 0) return;
+      const target = idx + delta;
+      if (target < 0 || target >= ids.length) return;
+      const [picked] = ids.splice(idx, 1);
+      ids.splice(target, 0, picked);
+      manager.reorder(ids);
+    }
+    function bindTabDrag(tabsEl, orderedIds) {
+      if (orderedIds.length <= 1 || typeof manager.reorder !== "function") return;
+      const nodes = [...tabsEl.children || []];
+      nodes.forEach((tabNode, fromIndex) => {
+        tabNode.addEventListener?.("pointerdown", (e) => {
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          clearDragState({ commit: false });
+          const startX = Number(e.clientX) || 0;
+          const startY = Number(e.clientY) || 0;
+          const isTouch = e.pointerType === "touch" || e.pointerType === "pen";
+          const st = {
+            pointerId: e.pointerId,
+            tabsEl,
+            nodes,
+            orderedIds: [...orderedIds],
+            fromIndex,
+            startX,
+            startY,
+            isTouch,
+            dragging: false,
+            targetIndex: fromIndex,
+            rects: null,
+            holdTimer: 0,
+            onMove: null,
+            onUp: null,
+            onCancel: null
+          };
+          const beginDrag = () => {
+            if (dragState !== st || st.dragging) return;
+            st.dragging = true;
+            st.rects = nodes.map((n) => typeof n.getBoundingClientRect === "function" ? n.getBoundingClientRect() : null);
+            tabsEl.classList?.add?.("is-reordering");
+            tabNode.classList?.add?.("is-dragging");
+            try {
+              tabNode.setPointerCapture?.(st.pointerId);
+            } catch {
+            }
+            if (isTouch) {
+              try {
+                win.navigator?.vibrate?.(10);
+              } catch {
+              }
+            }
+          };
+          const updateDropTarget = (clientX) => {
+            if (!st.dragging) return;
+            const dx = clientX - st.startX;
+            if (tabNode.style) {
+              tabNode.style.transform = `translateX(${Math.round(dx)}px) scale(1.03)`;
+            }
+            const rects = st.rects || [];
+            let targetIdx = st.fromIndex;
+            let found = false;
+            for (let i = 0; i < rects.length; i++) {
+              const r = rects[i];
+              if (!r) continue;
+              const mid = r.left + r.width / 2;
+              if (clientX < mid) {
+                targetIdx = i > st.fromIndex ? i - 1 : i;
+                found = true;
+                break;
+              }
+            }
+            if (!found && rects.length) {
+              targetIdx = rects.length - 1;
+            }
+            st.targetIndex = Math.max(0, Math.min(orderedIds.length - 1, targetIdx));
+            nodes.forEach((n, i) => {
+              n.classList?.remove?.("is-drop-before", "is-drop-after");
+              if (i === st.fromIndex || st.targetIndex === st.fromIndex) return;
+              if (st.targetIndex < st.fromIndex && i === st.targetIndex) {
+                n.classList?.add?.("is-drop-before");
+              } else if (st.targetIndex > st.fromIndex && i === st.targetIndex) {
+                n.classList?.add?.("is-drop-after");
+              }
+            });
+          };
+          st.onMove = (ev) => {
+            if (dragState !== st) return;
+            if (st.pointerId !== void 0 && ev.pointerId !== void 0 && ev.pointerId !== st.pointerId) return;
+            const cx = Number(ev.clientX) || 0;
+            const cy = Number(ev.clientY) || 0;
+            const dx = Math.abs(cx - st.startX);
+            const dy = Math.abs(cy - st.startY);
+            if (!st.dragging) {
+              if (st.isTouch) {
+                if (dx > 8 || dy > 8) {
+                  clearDragState({ commit: false });
+                }
+                return;
+              }
+              if (dy > 14 && dy > dx) {
+                clearDragState({ commit: false });
+                return;
+              }
+              if (dx >= 6) {
+                beginDrag();
+              } else {
+                return;
+              }
+            }
+            ev.preventDefault?.();
+            updateDropTarget(cx);
+          };
+          st.onUp = (ev) => {
+            if (dragState !== st) return;
+            if (st.pointerId !== void 0 && ev.pointerId !== void 0 && ev.pointerId !== st.pointerId) return;
+            clearDragState({ commit: true });
+          };
+          st.onCancel = () => {
+            if (dragState !== st) return;
+            clearDragState({ commit: false });
+          };
+          dragState = st;
+          if (isTouch && typeof win.setTimeout === "function") {
+            st.holdTimer = win.setTimeout(() => beginDrag(), 240);
+          }
+          win.addEventListener?.("pointermove", st.onMove, { passive: false });
+          win.addEventListener?.("pointerup", st.onUp);
+          win.addEventListener?.("pointercancel", st.onCancel);
+        });
+      });
+    }
     function closePopover() {
       if (!popoverOpen) return;
       popoverOpen = false;
@@ -4601,6 +4961,10 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       if (popoverOpen) renderPopover();
     }
     function renderTrigger() {
+      if (dragState?.dragging) {
+        pendingTriggerRerender = true;
+        return;
+      }
       const rawItems = manager.list();
       const items = rawItems.length ? rawItems : [manager.active() || { id: "local", kind: "local", name: "本机电脑", state: "connected" }];
       const active = manager.active() || items[0];
@@ -4644,14 +5008,15 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
           "button",
           {
             type: "button",
-            class: `computer-tab${isCurrent ? " is-active" : ""}${comp.kind === "remote" ? " is-remote" : ""}${tone === "offline" || tone === "revoked" ? ` is-${tone}` : ""}`,
+            class: `computer-tab${isCurrent ? " is-active" : ""}${comp.kind === "remote" ? " is-remote" : ""}${isMulti && typeof manager.reorder === "function" ? " is-draggable" : ""}${tone === "offline" || tone === "revoked" ? ` is-${tone}` : ""}`,
             role: "tab",
             "aria-selected": String(isCurrent),
             dataset: { computerId: comp.id },
-            title: `${comp.name || "我的电脑"}（${kindLabel} · ${stateLabel(comp)}）${shortcutTip}`,
+            title: `${comp.name || "我的电脑"}（${kindLabel} · ${stateLabel(comp)}）${shortcutTip}${isMulti && typeof manager.reorder === "function" ? " · 拖拽可调整顺序" : ""}`,
             onclick: (ev) => {
               ev.preventDefault();
               ev.stopPropagation();
+              if (Date.now() < suppressClickUntil) return;
               if (isCurrent) {
                 if (!isMulti) {
                   togglePopover();
@@ -4722,6 +5087,9 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
         tabsEl,
         makeEl3(doc2, "div", { class: "computer-strip-actions" }, addBtn, manageBtn)
       );
+      if (isMulti) {
+        bindTabDrag(tabsEl, items.map((c) => c.id));
+      }
       triggerBtn = manageBtn;
       slot.replaceChildren(strip);
       slot.hidden = false;
@@ -4842,6 +5210,34 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
             })
           );
         } else {
+          if (items.length > 1 && typeof manager.reorder === "function") {
+            actions.append(
+              makeEl3(doc2, "button", {
+                type: "button",
+                class: "computer-icon-act computer-reorder-act",
+                html: UP_SVG,
+                disabled: idx === 0,
+                title: "向前移动",
+                "aria-label": `向前移动 ${comp.name || "电脑"}`,
+                onclick: (e) => {
+                  e.stopPropagation();
+                  moveComputerBy(comp.id, -1);
+                }
+              }),
+              makeEl3(doc2, "button", {
+                type: "button",
+                class: "computer-icon-act computer-reorder-act",
+                html: DOWN_SVG,
+                disabled: idx === items.length - 1,
+                title: "向后移动",
+                "aria-label": `向后移动 ${comp.name || "电脑"}`,
+                onclick: (e) => {
+                  e.stopPropagation();
+                  moveComputerBy(comp.id, 1);
+                }
+              })
+            );
+          }
           if (idx < 9) {
             actions.append(makeEl3(doc2, "kbd", { class: "computer-kbd", text: `⌥${idx + 1}` }));
           }
@@ -5375,6 +5771,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       closeBindModal,
       render: renderAll,
       dispose() {
+        clearDragState({ commit: false });
         unsub?.();
         syncBannerTick(false);
         closePopover();
@@ -6308,6 +6705,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
       projectUnarchiveTitle: "把这个项目的会话放回列表",
       localTask: "本地任务",
       untitledTask: "未命名任务",
+      loadingTasks: "正在加载会话列表…",
       archivedHint: "已归档会话仅在看板隐藏，点击「恢复」可立即放回列表"
     },
     filters: {
@@ -13043,12 +13441,38 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
     function syncFromTasks(tasks) {
       return setCount(countAttentionTasks(tasks));
     }
+    function syncFromComputers(computers2, activeId = "", activeTasks = null) {
+      const items = Array.isArray(computers2) ? computers2 : [];
+      if (!items.length) {
+        return Array.isArray(activeTasks) ? syncFromTasks(activeTasks) : setCount(0);
+      }
+      let total = 0;
+      let matchedActive = false;
+      for (const comp of items) {
+        if (!comp) continue;
+        if (activeId && comp.id === activeId && Array.isArray(activeTasks)) {
+          total += countAttentionTasks(activeTasks);
+          matchedActive = true;
+          continue;
+        }
+        if (comp.attentionCount !== void 0 && comp.attentionCount !== null && Number.isFinite(Number(comp.attentionCount))) {
+          total += Math.max(0, Math.floor(Number(comp.attentionCount)));
+        } else {
+          total += Math.max(0, Math.floor(Number(comp.unreadCount) || 0)) + Math.max(0, Math.floor(Number(comp.pendingCount) || 0));
+        }
+      }
+      if (!matchedActive && !activeId && Array.isArray(activeTasks)) {
+        total = countAttentionTasks(activeTasks);
+      }
+      return setCount(total);
+    }
     return {
       mount,
       setCount,
       setPageTitle,
       setConnectionStatus,
       syncFromTasks,
+      syncFromComputers,
       getCount: () => currentCount,
       getPageTitle: () => currentPageTitle
     };
@@ -13470,6 +13894,8 @@ const photoDrafts=typeof createPhotoDraftStore==='function'?createPhotoDraftStor
 let conversationStore=null;
 try{conversationStore=idbConversationStore()}catch(e){}
 const messageCache=createMessageCache(conversationStore,60);
+const boardSnapshotCache=typeof createBoardSnapshotCache==='function'?createBoardSnapshotCache(draftStorage):null;
+let initialTasksLoaded=false,tasksHydratedFromCache=false,hydratedSelectedId=null;
 
 // Freshness of the open conversation: the list's content_stamp says what the board has, shownStamp what is on screen.
 let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,fullReload=false,syncFailed=false,staleSince=0,lastMessagesAt=0,messagesLoading=false,sessionInitialSyncPending=false;
@@ -13825,6 +14251,96 @@ function idbConversationStore(){
       }
     })
   }
+}
+
+const BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v1:';
+const BOARD_SNAPSHOT_MAX_TASKS=120;
+
+function slimTaskForCache(t){
+  if(!t||typeof t!=='object'||!t.session_id)return null;
+  const out={
+    session_id:t.session_id,
+    provider:t.provider||'codex',
+    project_name:t.project_name||'',
+    title:t.title||'',
+    cwd:t.cwd||'',
+    status:t.status||'completed',
+    unread:!!t.unread,
+    board_archived:!!t.board_archived,
+    last_activity_at:t.last_activity_at||0,
+    updated_at:t.updated_at||0,
+    content_stamp:t.content_stamp||'',
+  };
+  if(t.custom_title)out.custom_title=t.custom_title;
+  if(t.status_pending)out.status_pending=t.status_pending;
+  if(t.needs_approval)out.needs_approval=true;
+  if(t.pending_approvals)out.pending_approvals=t.pending_approvals;
+  if(t.awaiting)out.awaiting=t.awaiting;
+  if(t.needs_input)out.needs_input=true;
+  if(t.prompt_at)out.prompt_at=t.prompt_at;
+  if(t.turn_started_at)out.turn_started_at=t.turn_started_at;
+  if(t.created_at)out.created_at=t.created_at;
+  if(t.last_turn_tokens)out.last_turn_tokens=t.last_turn_tokens;
+  if(t.last_turn_duration_ms)out.last_turn_duration_ms=t.last_turn_duration_ms;
+  if(t.pinned){out.pinned=true;out.pinned_at=t.pinned_at||0}
+  if(t.model)out.model=t.model;
+  if(t.effort)out.effort=t.effort;
+  if(t.effective_transport)out.effective_transport=t.effective_transport;
+  if(t.last_error)out.last_error=t.last_error;
+  if(t.origin)out.origin=t.origin;
+  if(t.endpoint)out.endpoint=t.endpoint;
+  if(t.permission_tier)out.permission_tier=t.permission_tier;
+  if(t.team&&t.team.enabled)out.team={enabled:true,status:t.team.status||'',active_role_id:t.team.active_role_id||'',roles:Array.isArray(t.team.roles)?t.team.roles.map(r=>({id:r?.id||'',name:r?.name||''})):[]};
+  return out
+}
+
+function createBoardSnapshotCache(storage){
+  const keyFor=scope=>BOARD_SNAPSHOT_PREFIX+(scope||'local');
+  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&Tatai.computers;
+  function load(scope){
+    if(!storage||blockedUnscoped(scope))return null;
+    try{
+      const raw=storage.getItem(keyFor(scope));
+      if(!raw)return null;
+      const parsed=JSON.parse(raw);
+      if(!parsed||!Array.isArray(parsed.tasks))return null;
+      return {
+        tasks:parsed.tasks.filter(x=>x&&x.session_id),
+        selected:typeof parsed.selected==='string'?parsed.selected:null,
+        installedHosts:parsed.installedHosts&&typeof parsed.installedHosts==='object'?parsed.installedHosts:null,
+        savedAt:Number(parsed.savedAt)||0,
+      }
+    }catch(e){return null}
+  }
+  function save(scope,{tasks:listItems,selected:selId=null,installedHosts=null}={}){
+    if(!storage||blockedUnscoped(scope)||!Array.isArray(listItems))return;
+    try{
+      const slim=[];
+      for(const item of listItems){
+        const s=slimTaskForCache(item);
+        if(s)slim.push(s);
+        if(slim.length>=BOARD_SNAPSHOT_MAX_TASKS)break
+      }
+      const prev=load(scope);
+      const nextSelected=selId||(prev?.selected&&slim.some(t=>t.session_id===prev.selected)?prev.selected:null);
+      const nextHosts=installedHosts&&typeof installedHosts==='object'?installedHosts:(prev?.installedHosts||null);
+      storage.setItem(keyFor(scope),JSON.stringify({
+        tasks:slim,
+        selected:nextSelected,
+        installedHosts:nextHosts,
+        savedAt:Date.now(),
+      }))
+    }catch(e){}
+  }
+  function touchSelected(scope,selId){
+    if(!storage||!selId||blockedUnscoped(scope))return;
+    try{
+      const prev=load(scope);
+      if(!prev||prev.selected===selId)return;
+      storage.setItem(keyFor(scope),JSON.stringify({...prev,selected:selId}))
+    }catch(e){}
+  }
+  return {load,save,touchSelected}
 }
 // Usage figures: the last turn of a session and the account quota windows.
 
@@ -16890,7 +17406,36 @@ function isListVisible(){
 }
 
 function hasListRows(){
-  return list.childElementCount>0&&!list.firstElementChild?.classList?.contains('sidebar-empty')
+  return list.childElementCount>0&&!list.firstElementChild?.classList?.contains('sidebar-empty')&&!list.firstElementChild?.classList?.contains('board-loading-list')
+}
+
+function loadingListNode(label){
+  const wrap=document.createElement('div');
+  wrap.className='board-loading-list';
+  wrap.setAttribute('role','status');
+  wrap.setAttribute('aria-live','polite');
+  const head=document.createElement('div');
+  head.className='board-loading-head';
+  const spin=document.createElement('span');
+  spin.className='board-loading-spinner';
+  spin.setAttribute('aria-hidden','true');
+  const text=document.createElement('span');
+  text.textContent=label||uiText('sidebar.loadingTasks','正在加载会话列表…');
+  head.append(spin,text);
+  wrap.append(head);
+  const widths=['78%','64%','84%','70%','60%','74%'];
+  for(const w of widths){
+    const row=document.createElement('div');
+    row.className='computer-skeleton-row';
+    const l1=document.createElement('div');
+    l1.className='computer-skeleton-line is-title';
+    l1.style.width=w;
+    const l2=document.createElement('div');
+    l2.className='computer-skeleton-line is-meta';
+    row.append(l1,l2);
+    wrap.append(row)
+  }
+  return wrap
 }
 
 function saveListScroll(){
@@ -16921,7 +17466,8 @@ function emptyListNode(){
 }
 
 function renderList(restoring=false,force=false){
-  if(typeof Tatai!=='undefined'&&Tatai.tabBadge)Tatai.tabBadge.syncFromTasks(tasks);
+  if(typeof syncTabBadgeTotal==='function')syncTabBadgeTotal();
+  else if(typeof Tatai!=='undefined'&&Tatai.tabBadge)Tatai.tabBadge.syncFromTasks(tasks);
   if(rowTitleEditSessionId&&!tasks.some(t=>t.session_id===rowTitleEditSessionId)){
     rowTitleEditRequestId++;
     rowTitleEditSessionId=null;
@@ -16930,17 +17476,18 @@ function renderList(restoring=false,force=false){
     rowTitleEditError=''
   }
   if(!force&&isRowTitleEditMounted())return;
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const tasksLoadingNow=typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!tasks.length;
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   if(!force&&signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
   listSignature=signature;
   activeSwipeWrap=null;
-  const tools=listTools();
-  const rows=listRows();
+  const tools=tasksLoadingNow?[]:listTools();
+  const rows=tasksLoadingNow?[]:listRows();
   restoringListScroll=true;
   try{
-    list.replaceChildren(...(tasks.length?[...tools,...(rows.length?rows:[emptyListNode()])]:[emptyListNode()]));
+    list.replaceChildren(...(tasksLoadingNow?[loadingListNode()]:(tasks.length?[...tools,...(rows.length?rows:[emptyListNode()])]:[emptyListNode()])));
     if(listVisible)list.scrollTop=savedListScrollTop
   }finally{restoringListScroll=false}
 }
@@ -19872,6 +20419,37 @@ function optimisticNode(item){
 
 let pendingCacheLoad=null;
 
+function loadingConversationNode(text){
+  if(typeof document==='undefined'||typeof document.createElement!=='function')return empty(text||'正在加载对话内容…');
+  const wrap=document.createElement('div');
+  wrap.className='conv-loading-shell';
+  wrap.setAttribute('role','status');
+  wrap.setAttribute('aria-live','polite');
+  const head=document.createElement('div');
+  head.className='conv-loading-head';
+  const spin=document.createElement('span');
+  spin.className='board-loading-spinner';
+  spin.setAttribute('aria-hidden','true');
+  const label=document.createElement('span');
+  label.className='conv-loading-text';
+  label.textContent=text||'正在加载对话内容…';
+  head.append(spin,label);
+  const skel=document.createElement('div');
+  skel.className='conv-loading-skeleton';
+  for(const cls of ['is-user','is-ai','is-ai-short']){
+    const card=document.createElement('div');
+    card.className='conv-skeleton-bubble '+cls;
+    const l1=document.createElement('div');
+    l1.className='computer-skeleton-line is-title';
+    const l2=document.createElement('div');
+    l2.className='computer-skeleton-line is-meta';
+    card.append(l1,l2);
+    skel.append(card)
+  }
+  wrap.append(head,skel);
+  return wrap
+}
+
 function applyCachedConversation(id,entry){
   if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
   serverMessages=entry.messages;
@@ -19888,7 +20466,7 @@ function showCachedConversation(id,generation=selectionGeneration){
     return Promise.resolve(true)
   }
   if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
-  else messages.replaceChildren(empty('正在读取对话…'));
+  else messages.replaceChildren(loadingConversationNode('正在加载对话内容…'));
   const loader=(async()=>{
     try{
       if(typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&typeof activeComputerScope==='function'&&!activeComputerScope()&&typeof Tatai.computers?.whenReady==='function'){
@@ -21102,6 +21680,8 @@ async function refreshOnce(expectedEpoch){
         Tatai.shareGuest.updateShare(data.share);
       }
       tasks=data.session?[data.session]:[];
+      if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
+      if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
       const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
       const current=tasks[0]||null;
       if(!current){
@@ -21132,7 +21712,12 @@ async function refreshOnce(expectedEpoch){
     const data=await fetchBoardJson('/api/sessions');
     if(staleComputer())return;
     tasks=data.sessions;
+    if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
+    if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
+    if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'){
+      boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks,selected,installedHosts:data.installed_hosts||null});
+    }
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
@@ -21149,6 +21734,9 @@ async function refreshOnce(expectedEpoch){
     antigravityStatus=data.antigravity||null;
     if(data.installed_hosts&&typeof setInstalledHosts==='function')setInstalledHosts(data.installed_hosts);
     else if(typeof syncQuotaVisibility==='function')syncQuotaVisibility();
+    if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
+      Tatai.computers.syncPreferences(data.ui_preferences,(typeof currentActiveComputerId==='function'?currentActiveComputerId():'')||'local');
+    }
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running').length;
@@ -21163,6 +21751,7 @@ async function refreshOnce(expectedEpoch){
     }else{
       renderList();
       showTask();
+      if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
       const current=tasks.find(x=>x.session_id===selected);
       const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
@@ -23663,6 +24252,9 @@ function select(id,markAsRead=false,opts=null){
     })
   }
   if(id){
+    if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
+      boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
+    }
     const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
@@ -23697,7 +24289,9 @@ function select(id,markAsRead=false,opts=null){
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
     if(typeof showSync==='function')showSync();
-    messages.replaceChildren(empty('请选择左侧任务'));showTask()
+    const loadingNow=typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&(!Array.isArray(tasks)||!tasks.length);
+    const placeholder=loadingNow&&typeof loadingConversationNode==='function'?loadingConversationNode('正在连接并加载会话…'):empty('请选择左侧任务');
+    messages.replaceChildren(placeholder);showTask()
   }
 }
 
@@ -23705,9 +24299,14 @@ function select(id,markAsRead=false,opts=null){
 let backPending=false,backFallbackTimer=0;
 
 function initNavigation(){
-  const initialId=pathSelection(),preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
-  const detailUrl=location.pathname+location.search;
+  let initialId=pathSelection();
+  const preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
   const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
+  if(!initialId&&!mobile&&Array.isArray(tasks)&&tasks.length){
+    const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
+    initialId=(pref&&tasks.some(x=>x&&x.session_id===pref))?pref:(tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null);
+  }
+  const detailUrl=location.pathname+location.search;
   if(initialId&&mobile&&!preservedFromList){
     history.replaceState({sbNav:'list',syntheticBase:true},'',boardPath('/'));
     history.pushState({sbNav:'detail',fromList:true,taskId:initialId},'',detailUrl)
@@ -24455,7 +25054,8 @@ function summarizeTaskMetrics(listItems){
   const pending=active.filter(isPend).length;
   const running=active.filter(t=>t.status==='running'&&!isPend(t)).length;
   const unread=active.filter(t=>t.unread).length;
-  return {total:active.length,running,unread,pending};
+  const attention=active.filter(t=>!!(t.unread||t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting||t.needs_input)).length;
+  return {total:active.length,running,unread,pending,attention};
 }
 
 function captureComputerSnapshot(compId){
@@ -24529,12 +25129,27 @@ function renderComputerLoadingSkeleton(){
   list.replaceChildren(wrap);
 }
 
+function syncTabBadgeTotal(){
+  if(typeof Tatai==='undefined'||!Tatai.tabBadge)return;
+  const compList=typeof Tatai.computers?.list==='function'?Tatai.computers.list():null;
+  const activeNow=currentActiveComputerId();
+  const hasOwnedTasks=Array.isArray(tasks)&&(!tasksOwnerComputerId||!activeNow||tasksOwnerComputerId===activeNow);
+  if(Array.isArray(compList)&&compList.length&&typeof Tatai.tabBadge.syncFromComputers==='function'){
+    Tatai.tabBadge.syncFromComputers(compList,activeNow,hasOwnedTasks?tasks:null);
+    return;
+  }
+  if(hasOwnedTasks&&typeof Tatai.tabBadge.syncFromTasks==='function'){
+    Tatai.tabBadge.syncFromTasks(tasks);
+  }
+}
+
 function syncActiveComputerMetrics(){
   if(typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.reportActiveMetrics!=='function')return;
   if(!Array.isArray(tasks))return;
   const activeNow=currentActiveComputerId();
   if(tasksOwnerComputerId&&activeNow&&tasksOwnerComputerId!==activeNow)return;
   Tatai.computers.reportActiveMetrics(summarizeTaskMetrics(tasks));
+  syncTabBadgeTotal();
 }
 
 function stopBackgroundSync(compId){
@@ -24646,8 +25261,14 @@ async function syncBackgroundComputer(compId){
         syncedAt:Date.now(),
       };
       computerSnapshots.set(compId,nextSnap);
+      if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'&&typeof computerCacheScope==='function'){
+        boardSnapshotCache.save(computerCacheScope(compId),{tasks:sessions,selected:nextSelected,installedHosts:data.installed_hosts||null});
+      }
       if(typeof Tatai!=='undefined'&&typeof Tatai.computers?.reportMetrics==='function'){
         Tatai.computers.reportMetrics(compId,metrics);
+      }
+      if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
+        Tatai.computers.syncPreferences(data.ui_preferences,compId);
       }
       await prefetchBackgroundMessages(compId,transport,sessions,nextSnap);
       if(!nextSnap.modelCatalog.length&&!entry.modelsLoaded){
@@ -24812,7 +25433,25 @@ function handleComputerSwitched(detail){
   readingIds.clear();
   if(typeof markedReadStamps!=='undefined'&&markedReadStamps?.clear)markedReadStamps.clear();
 
-  const snap=computerSnapshots.get(nextId);
+  let snap=computerSnapshots.get(nextId);
+  if(!snap&&nextId&&typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.load==='function'&&typeof computerCacheScope==='function'){
+    const persisted=boardSnapshotCache.load(computerCacheScope(nextId));
+    if(persisted&&Array.isArray(persisted.tasks)&&persisted.tasks.length){
+      snap={
+        tasks:persisted.tasks,
+        selected:persisted.selected,
+        installedHosts:persisted.installedHosts,
+        hostFilter:'all',
+        statusFilter:'all',
+        taskSearchQuery:'',
+        listScrollTop:0,
+        antigravityStatus:null,
+        modelCatalog:[],
+        savedAt:persisted.savedAt||0,
+        syncedAt:0,
+      };
+    }
+  }
   const hasWarmSnap=Boolean(snap);
   const isFreshSnap=Boolean(snap&&snap.syncedAt>0&&(Date.now()-snap.syncedAt)<BG_FRESH_MS);
   const shellEl=$('shell');
@@ -24865,6 +25504,8 @@ function handleComputerSwitched(detail){
   }else{
     tasks=[];
     tasksOwnerComputerId='';
+    if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=false;
+    if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     antigravityStatus=null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(null);
     modelCatalog=[];
@@ -24884,9 +25525,11 @@ function handleComputerSwitched(detail){
       searchToggle.classList?.remove?.('is-open','has-query');
     }
     select(null,false);
-    renderComputerLoadingSkeleton();
     const targetName=detail.next?.name||'远程电脑';
-    messages.replaceChildren(empty('正在连接「'+targetName+'」并读取会话…'));
+    if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+    else renderComputerLoadingSkeleton();
+    const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
+    messages.replaceChildren(loadingView);
   }
 
   // Keep connection indicator calm when switching to a background-synced computer.
@@ -24928,8 +25571,12 @@ if(typeof Tatai!=='undefined'&&Tatai.computers){
     Tatai.computers.subscribeSwitch(handleComputerSwitched);
   }
   if(typeof Tatai.computers.subscribe==='function'){
-    Tatai.computers.subscribe((computers,activeIdNow)=>reconcileBackgroundSync(computers,activeIdNow));
+    Tatai.computers.subscribe((computers,activeIdNow)=>{
+      reconcileBackgroundSync(computers,activeIdNow);
+      syncTabBadgeTotal();
+    });
     reconcileBackgroundSync(Tatai.computers.list?.(),Tatai.computers.activeId?.());
+    syncTabBadgeTotal();
   }
 }
 
@@ -24949,20 +25596,43 @@ if(typeof addEventListener==='function'){
     if(!event?.persisted)stopAllBackgroundSync();
   });
 }
-// Start-up: navigation, first loads, the event stream and periodic reloads.
+// Start-up: instant cache hydration, navigation, prioritized first loads, event stream and periodic reloads.
+
+function hydrateInitialBoardCache(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  if(typeof boardSnapshotCache==='undefined'||!boardSnapshotCache||typeof boardSnapshotCache.load!=='function')return;
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  const cached=boardSnapshotCache.load(scope);
+  if(!cached||!Array.isArray(cached.tasks)||!cached.tasks.length)return;
+  tasks=cached.tasks;
+  if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=true;
+  if(typeof hydratedSelectedId!=='undefined')hydratedSelectedId=cached.selected||null;
+  if(cached.installedHosts&&typeof setInstalledHosts==='function')setInstalledHosts(cached.installedHosts);
+  const totalEl=$('total'),runEl=$('running');
+  if(totalEl)totalEl.textContent=String(tasks.length);
+  if(runEl)runEl.textContent=String(tasks.filter(x=>x.status==='running').length);
+}
 
 $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
 addEventListener('popstate',handlePopState);
+hydrateInitialBoardCache();
 if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
-refresh();
+const initialRefreshJob=Promise.resolve(refresh());
 schedulePoll();
 connectEvents();
-loadModels();
-if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog();
-loadUsageLimits();
-loadClaudeUsage();
-loadAntigravityUsage();
+let secondaryLoaded=false;
+const loadSecondaryBoot=()=>{
+  if(secondaryLoaded)return;
+  secondaryLoaded=true;
+  loadModels();
+  if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog();
+  loadUsageLimits();
+  loadClaudeUsage();
+  loadAntigravityUsage()
+};
+initialRefreshJob.finally(loadSecondaryBoot);
+setTimeout(loadSecondaryBoot,160);
 setInterval(loadClaudeUsage,60000);
 setInterval(loadAntigravityUsage,60000);
 setInterval(loadModels,300000);

@@ -29,6 +29,8 @@ async function refreshOnce(expectedEpoch){
         Tatai.shareGuest.updateShare(data.share);
       }
       tasks=data.session?[data.session]:[];
+      if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
+      if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
       const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
       const current=tasks[0]||null;
       if(!current){
@@ -59,7 +61,12 @@ async function refreshOnce(expectedEpoch){
     const data=await fetchBoardJson('/api/sessions');
     if(staleComputer())return;
     tasks=data.sessions;
+    if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
+    if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
+    if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'){
+      boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks,selected,installedHosts:data.installed_hosts||null});
+    }
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
@@ -76,6 +83,9 @@ async function refreshOnce(expectedEpoch){
     antigravityStatus=data.antigravity||null;
     if(data.installed_hosts&&typeof setInstalledHosts==='function')setInstalledHosts(data.installed_hosts);
     else if(typeof syncQuotaVisibility==='function')syncQuotaVisibility();
+    if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
+      Tatai.computers.syncPreferences(data.ui_preferences,(typeof currentActiveComputerId==='function'?currentActiveComputerId():'')||'local');
+    }
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running').length;
@@ -90,6 +100,7 @@ async function refreshOnce(expectedEpoch){
     }else{
       renderList();
       showTask();
+      if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
       const current=tasks.find(x=>x.session_id===selected);
       const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';

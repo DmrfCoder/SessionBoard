@@ -874,7 +874,36 @@ function isListVisible(){
 }
 
 function hasListRows(){
-  return list.childElementCount>0&&!list.firstElementChild?.classList?.contains('sidebar-empty')
+  return list.childElementCount>0&&!list.firstElementChild?.classList?.contains('sidebar-empty')&&!list.firstElementChild?.classList?.contains('board-loading-list')
+}
+
+function loadingListNode(label){
+  const wrap=document.createElement('div');
+  wrap.className='board-loading-list';
+  wrap.setAttribute('role','status');
+  wrap.setAttribute('aria-live','polite');
+  const head=document.createElement('div');
+  head.className='board-loading-head';
+  const spin=document.createElement('span');
+  spin.className='board-loading-spinner';
+  spin.setAttribute('aria-hidden','true');
+  const text=document.createElement('span');
+  text.textContent=label||uiText('sidebar.loadingTasks','正在加载会话列表…');
+  head.append(spin,text);
+  wrap.append(head);
+  const widths=['78%','64%','84%','70%','60%','74%'];
+  for(const w of widths){
+    const row=document.createElement('div');
+    row.className='computer-skeleton-row';
+    const l1=document.createElement('div');
+    l1.className='computer-skeleton-line is-title';
+    l1.style.width=w;
+    const l2=document.createElement('div');
+    l2.className='computer-skeleton-line is-meta';
+    row.append(l1,l2);
+    wrap.append(row)
+  }
+  return wrap
 }
 
 function saveListScroll(){
@@ -905,7 +934,8 @@ function emptyListNode(){
 }
 
 function renderList(restoring=false,force=false){
-  if(typeof Tatai!=='undefined'&&Tatai.tabBadge)Tatai.tabBadge.syncFromTasks(tasks);
+  if(typeof syncTabBadgeTotal==='function')syncTabBadgeTotal();
+  else if(typeof Tatai!=='undefined'&&Tatai.tabBadge)Tatai.tabBadge.syncFromTasks(tasks);
   if(rowTitleEditSessionId&&!tasks.some(t=>t.session_id===rowTitleEditSessionId)){
     rowTitleEditRequestId++;
     rowTitleEditSessionId=null;
@@ -914,17 +944,18 @@ function renderList(restoring=false,force=false){
     rowTitleEditError=''
   }
   if(!force&&isRowTitleEditMounted())return;
-  const signature=listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const tasksLoadingNow=typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!tasks.length;
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   if(!force&&signature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
   listSignature=signature;
   activeSwipeWrap=null;
-  const tools=listTools();
-  const rows=listRows();
+  const tools=tasksLoadingNow?[]:listTools();
+  const rows=tasksLoadingNow?[]:listRows();
   restoringListScroll=true;
   try{
-    list.replaceChildren(...(tasks.length?[...tools,...(rows.length?rows:[emptyListNode()])]:[emptyListNode()]));
+    list.replaceChildren(...(tasksLoadingNow?[loadingListNode()]:(tasks.length?[...tools,...(rows.length?rows:[emptyListNode()])]:[emptyListNode()])));
     if(listVisible)list.scrollTop=savedListScrollTop
   }finally{restoringListScroll=false}
 }

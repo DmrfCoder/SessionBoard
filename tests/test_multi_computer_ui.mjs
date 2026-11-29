@@ -1147,6 +1147,259 @@ test('cold boot cache scope & computer epoch: slugMap resolves cacheScopeId sync
   assert.equal(scope.activeComputerScope(), 'pc:agent-mini-2:');
 });
 
+test('multi-computer tab badge sums unread/attention counts across ALL bound computers', async () => {
+  const { createTabBadge } = await import('../web/src/tab-badge.js');
+  const headChildren = [];
+  const doc = {
+    title: 'Tower',
+    head: {
+      children: headChildren,
+      append: (...nodes) => headChildren.push(...nodes),
+    },
+    createElement: (tag) => {
+      const attrs = new Map();
+      return {
+        tagName: tag.toUpperCase(),
+        setAttribute(k, v) { attrs.set(k, String(v)); this[k] = String(v); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+      };
+    },
+  };
+  const badge = createTabBadge({
+    document: doc,
+    window: { matchMedia: () => ({ matches: false }) },
+  });
+  badge.mount();
+
+  const computers = [
+    { id: 'pc-work', unreadCount: 2, pendingCount: 1, attentionCount: 3 },
+    { id: 'pc-mini', unreadCount: 1, pendingCount: 1, attentionCount: 2 },
+    { id: 'pc-lab', unreadCount: 1, pendingCount: 0 }, // fallback unread + pending = 1
+  ];
+  // Active computer uses live tasks (2 attention tasks), peers contribute 2 + 1 = 3 -> total 5
+  const activeTasks = [
+    { session_id: 's1', unread: true },
+    { session_id: 's2', needs_input: true },
+    { session_id: 's3', unread: false },
+  ];
+  assert.equal(badge.syncFromComputers(computers, 'pc-work', activeTasks), 5);
+  assert.equal(doc.title, '(5) Tower');
+  const svgHref = headChildren.find((n) => n.type === 'image/svg+xml')?.href || '';
+  assert.ok(decodeURIComponent(svgHref).includes('>5<'), 'favicon SVG badge must display total across all computers');
+
+  // Marking active computer read reduces total by 1 (now 1 + 2 + 1 = 4)
+  activeTasks[0].unread = false;
+  assert.equal(badge.syncFromComputers(computers, 'pc-work', activeTasks), 4);
+  assert.equal(doc.title, '(4) Tower');
+
+  // Background peer clears unread -> total drops to 2
+  computers[1].attentionCount = 0;
+  assert.equal(badge.syncFromComputers(computers, 'pc-work', activeTasks), 2);
+});
+
+test('multi-computer drag-and-drop reorder persists locally and syncs across desktop & mobile boards', async () => {
+  const { ORDER_STORAGE_KEY } = await import('../web/src/computers/order.js');
+
+  // 1) Local manager: reorder puts remote peer before local, persists to localStorage, pushes to local + peer /api/ui-preferences,
+  //    and adopts a newer order pushed back from mobile via syncPreferences().
+  const lsLocal = new Map();
+  const localStorageStub = {
+    getItem: (k) => (lsLocal.has(k) ? lsLocal.get(k) : null),
+    setItem: (k, v) => lsLocal.set(k, String(v)),
+    removeItem: (k) => lsLocal.delete(k),
+  };
+  const postedPrefs = [];
+  const peerPostedPrefs = [];
+  const directFetch = async (url, init = {}) => {
+    if (url === '/api/peers') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          local: { id: 'local', kind: 'local', name: '工作mac', agentName: '工作mac', agentId: 'agent-work-1', slug: 'workmac', state: 'connected' },
+          peers: [
+            { id: 'agent-mini-2', kind: 'remote', name: 'JinGangs-Mac-Mini', agentName: 'JinGangs-Mac-Mini', slug: 'macmini', state: 'connected' },
+          ],
+          default_relay_url: 'https://jofun.net/tower',
+          ui_preferences: { computer_order: [], computer_order_updated_at: 0 },
+        }),
+      };
+    }
+    if (url === '/api/ui-preferences' && init.method === 'POST') {
+      postedPrefs.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (url.includes('/api/peers/agent-mini-2/api/ui-preferences') && init.method === 'POST') {
+      peerPostedPrefs.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const localMgr = createLocalComputerManager({
+    directFetch,
+    localTransport: { name: 'local', dispose() {} },
+    net: { use() {}, isRelay: false },
+    storage: localStorageStub,
+  });
+  await localMgr.refreshPeers();
+  assert.deepEqual(localMgr.list().map((c) => c.id), ['local', 'agent-mini-2']);
+
+  // Drag remote peer before local!
+  localMgr.reorder(['agent-mini-2', 'local']);
+  assert.deepEqual(localMgr.list().map((c) => c.id), ['agent-mini-2', 'local']);
+  const savedLocal = JSON.parse(lsLocal.get(ORDER_STORAGE_KEY));
+  assert.deepEqual(savedLocal.order, ['agent-mini-2', 'agent-work-1'], 'local computer maps to canonical agentId for cross-device sync');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(postedPrefs.length, 1);
+  assert.deepEqual(postedPrefs[0].computer_order, ['agent-mini-2', 'agent-work-1']);
+  assert.equal(peerPostedPrefs.length, 1, 'reorder must also fan out to connected remote peers');
+
+  // Mobile reorders back with a newer timestamp -> local desktop board adopts immediately!
+  const newerTs = savedLocal.updatedAt + 5000;
+  localMgr.syncPreferences({ computer_order: ['agent-work-1', 'agent-mini-2'], computer_order_updated_at: newerTs }, 'agent-mini-2');
+  assert.deepEqual(localMgr.list().map((c) => c.id), ['local', 'agent-mini-2'], 'newer order from mobile must sync onto desktop board');
+
+  // Stale timestamp must NOT revert newer order
+  localMgr.syncPreferences({ computer_order: ['agent-mini-2', 'agent-work-1'], computer_order_updated_at: newerTs - 1000 }, 'local');
+  assert.deepEqual(localMgr.list().map((c) => c.id), ['local', 'agent-mini-2']);
+  localMgr.dispose();
+
+  // 2) Switcher UI: pointer drag on tabs + popover ↑/↓ buttons invoke manager.reorder()
+  const { doc, win, slot } = makeMiniDom();
+  const winMap = new Map();
+  const origWinAdd = win.addEventListener.bind(win);
+  const origWinRem = win.removeEventListener.bind(win);
+  win.addEventListener = (type, fn, opts) => {
+    if (!winMap.has(type)) winMap.set(type, new Set());
+    winMap.get(type).add(fn);
+    return origWinAdd(type, fn, opts);
+  };
+  win.removeEventListener = (type, fn) => {
+    winMap.get(type)?.delete(fn);
+    return origWinRem(type, fn);
+  };
+  const emitWin = (type, ev) => {
+    for (const fn of [...(winMap.get(type) || [])]) fn(ev);
+  };
+
+  let orderIds = ['c1', 'c2', 'c3'];
+  const subs = new Set();
+  const fakeMgr = {
+    mode: 'relay',
+    list: () => orderIds.map((id) => ({ id, kind: 'remote', name: id.toUpperCase(), state: 'connected' })),
+    active: () => ({ id: orderIds[0], kind: 'remote', name: orderIds[0].toUpperCase(), state: 'connected' }),
+    activeId: () => orderIds[0],
+    switchTo: async () => {},
+    reorder: (next) => {
+      orderIds = [...next];
+      for (const fn of subs) fn(fakeMgr.list(), fakeMgr.activeId());
+    },
+    subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+  };
+  const ui = mountComputerSwitcher({ manager: fakeMgr, doc, win });
+  const tabs = queryAll(slot, '.computer-tab');
+  assert.equal(tabs.length, 3);
+  tabs.forEach((tab, i) => {
+    tab.getBoundingClientRect = () => ({ left: i * 100, right: (i + 1) * 100, width: 100, top: 0, bottom: 30 });
+  });
+  // Drag tab 0 (c1) horizontally past midpoint of tab 2 (c3) -> clientX = 270 -> [c2, c3, c1]
+  tabs[0].dispatchEvent({ type: 'pointerdown', pointerType: 'mouse', button: 0, pointerId: 1, clientX: 50, clientY: 15 });
+  emitWin('pointermove', { pointerId: 1, clientX: 270, clientY: 15, preventDefault() {} });
+  emitWin('pointerup', { pointerId: 1, clientX: 270, clientY: 15 });
+  assert.deepEqual(orderIds, ['c2', 'c3', 'c1'], 'dragging tab 0 past tab 2 must reorder to [c2, c3, c1]');
+
+  // Test popover ↑/↓ reorder buttons directly
+  ui.openPopover();
+  const moveBtns = queryAll(doc.body, '.computer-reorder-act');
+  assert.ok(moveBtns.length >= 6, 'each computer row in popover exposes up/down reorder buttons');
+  moveBtns[1].click(); // move c2 down -> [c3, c2, c1]
+  assert.deepEqual(orderIds, ['c3', 'c2', 'c1']);
+  ui.dispose();
+});
+
+test('cold-open boardSnapshotCache hydrates instantly and uncached initial load shows loading skeleton instead of empty state', async () => {
+  const cacheSrc = fs.readFileSync(new URL('../web/src/legacy/message-cache.js', import.meta.url), 'utf8');
+  const taskListSrc = fs.readFileSync(new URL('../web/src/legacy/task-list.js', import.meta.url), 'utf8');
+  const convSrc = fs.readFileSync(new URL('../web/src/legacy/conversation.js', import.meta.url), 'utf8');
+
+  const ls = new Map();
+  const storage = {
+    getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+    setItem: (k, v) => ls.set(k, String(v)),
+    removeItem: (k) => ls.delete(k),
+  };
+  const { doc } = makeMiniDom();
+  const listEl = doc.createElement('div');
+  const scope = {
+    Map, Set, Array, Object, Number, String, Boolean, JSON, Date, Promise, Math,
+    setTimeout, clearTimeout, requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame: () => {},
+    document: doc,
+    localStorage: storage,
+    matchMedia: () => ({ matches: false }),
+    $: () => doc.createElement('div'),
+    list: listEl,
+    messages: doc.createElement('div'),
+    tasks: [],
+    selected: null,
+    draft: null,
+    listMode: 'recent',
+    hostFilter: 'all',
+    statusFilter: 'all',
+    showArchived: false,
+    taskSearchQuery: '',
+    collapsedProjects: new Set(),
+    collapsedProjectsKey: 'collapsed',
+    listNotice: '',
+    listSignature: '',
+    rowTitleEditSessionId: null,
+    rowTitleEditRequestId: 0,
+    rowTitleEditDraft: '',
+    rowTitleEditSaving: false,
+    rowTitleEditError: '',
+    activeSwipeWrap: null,
+    initialTasksLoaded: false,
+    isRowTitleEditMounted: () => false,
+    cancelRowTitleEdit: () => {},
+    uiText: (_k, fb) => fb,
+    empty: (t) => { const d = doc.createElement('div'); d.className = 'empty'; d.textContent = t; return d; },
+    listRows: () => [],
+  };
+  vm.createContext(scope);
+  vm.runInContext(cacheSrc + '\n' + taskListSrc + '\n' + convSrc, scope);
+
+  // 1) Before first /api/sessions lands (initialTasksLoaded=false, tasks=[]), renderList renders animated loading skeleton, NOT empty state!
+  scope.renderList();
+  assert.equal(listEl.children[0]?.className, 'board-loading-list', 'initial uncached load must render loading skeleton instead of empty text');
+  assert.equal(scope.hasListRows(), false);
+
+  // 2) Once initialTasksLoaded=true with genuinely 0 tasks, renderList transitions cleanly to .sidebar-empty
+  scope.initialTasksLoaded = true;
+  scope.renderList();
+  assert.equal(listEl.children[0]?.className, 'sidebar-empty', 'genuinely empty board after load must render empty state');
+
+  // 3) loadingConversationNode renders spinner + shimmer bubbles
+  const convLoader = scope.loadingConversationNode('正在加载对话内容…');
+  assert.equal(convLoader.className, 'conv-loading-shell');
+  assert.ok(queryAll(convLoader, '.board-loading-spinner').length === 1);
+  assert.ok(queryAll(convLoader, '.conv-skeleton-bubble').length === 3);
+
+  // 4) boardSnapshotCache persists slim tasks + selected session per computer scope
+  const snapCache = scope.createBoardSnapshotCache(storage);
+  snapCache.save('pc:agent-work:', {
+    tasks: [{ session_id: 'sid-1', provider: 'antigravity', title: 'tower建设', status: 'running', content_stamp: '99:running', hugeBlob: 'x'.repeat(5000) }],
+    selected: 'sid-1',
+    installedHosts: { codex: true, claude: false, antigravity: true },
+  });
+  const loaded = snapCache.load('pc:agent-work:');
+  assert.equal(loaded.tasks.length, 1);
+  assert.equal(loaded.tasks[0].title, 'tower建设');
+  assert.equal(loaded.tasks[0].hugeBlob, undefined, 'cache strips uncached extra fields');
+  assert.equal(loaded.selected, 'sid-1');
+  assert.deepEqual(loaded.installedHosts, { codex: true, claude: false, antigravity: true });
+  snapCache.touchSelected('pc:agent-work:', 'sid-2');
+  assert.equal(snapCache.load('pc:agent-work:').selected, 'sid-2');
+});
+
 test('mountStatusBar respects showBanner=false so offline page never stacks duplicate banners', async () => {
   const { mountStatusBar } = await import('../web/src/remote/status-bar.js');
   const { doc } = makeMiniDom();

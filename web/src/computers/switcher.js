@@ -9,6 +9,8 @@ const CHECK_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" st
 const EDIT_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/></svg>';
 const REFRESH_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.4"/><path d="M13 2.75v2.75h-2.75"/></svg>';
 const CLOSE_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4.25 4.25 11.75 11.75M11.75 4.25 4.25 11.75"/></svg>';
+const UP_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 9.75 8 6l3.75 3.75"/></svg>';
+const DOWN_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 6.25 8 10l3.75-3.75"/></svg>';
 
 function makeEl(doc, tag, props = {}, ...children) {
   const node = doc.createElement(tag);
@@ -88,6 +90,185 @@ export function mountComputerSwitcher({
   let popoverEl = null;
   let bindBackdrop = null;
   let bannerEl = null;
+  let dragState = null;
+  let pendingTriggerRerender = false;
+  let suppressClickUntil = 0;
+
+  function clearDragState({commit = false} = {}) {
+    const st = dragState;
+    if (!st) return;
+    dragState = null;
+    if (st.holdTimer) {
+      win.clearTimeout?.(st.holdTimer);
+    }
+    try {
+      win.removeEventListener?.('pointermove', st.onMove);
+      win.removeEventListener?.('pointerup', st.onUp);
+      win.removeEventListener?.('pointercancel', st.onCancel);
+    } catch {}
+    st.tabsEl?.classList?.remove?.('is-reordering');
+    for (const node of st.nodes || []) {
+      node.classList?.remove?.('is-dragging', 'is-drop-before', 'is-drop-after');
+      if (node.style) {
+        node.style.transform = '';
+      }
+    }
+    const moved = Boolean(st.dragging && st.targetIndex !== null && st.targetIndex !== st.fromIndex);
+    if (st.dragging) {
+      suppressClickUntil = Date.now() + 320;
+    }
+    if (commit && moved && typeof manager.reorder === 'function') {
+      const nextIds = [...st.orderedIds];
+      const [picked] = nextIds.splice(st.fromIndex, 1);
+      if (picked !== undefined) {
+        const insertAt = Math.max(0, Math.min(nextIds.length, st.targetIndex));
+        nextIds.splice(insertAt, 0, picked);
+        pendingTriggerRerender = false;
+        manager.reorder(nextIds);
+        return;
+      }
+    }
+    if (pendingTriggerRerender) {
+      pendingTriggerRerender = false;
+      renderTrigger();
+    }
+  }
+
+  function moveComputerBy(id, delta) {
+    if (typeof manager.reorder !== 'function') return;
+    const ids = manager.list().map((c) => c.id);
+    const idx = ids.indexOf(id);
+    if (idx < 0) return;
+    const target = idx + delta;
+    if (target < 0 || target >= ids.length) return;
+    const [picked] = ids.splice(idx, 1);
+    ids.splice(target, 0, picked);
+    manager.reorder(ids);
+  }
+
+  function bindTabDrag(tabsEl, orderedIds) {
+    if (orderedIds.length <= 1 || typeof manager.reorder !== 'function') return;
+    const nodes = [...(tabsEl.children || [])];
+    nodes.forEach((tabNode, fromIndex) => {
+      tabNode.addEventListener?.('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        clearDragState({commit: false});
+        const startX = Number(e.clientX) || 0;
+        const startY = Number(e.clientY) || 0;
+        const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
+        const st = {
+          pointerId: e.pointerId,
+          tabsEl,
+          nodes,
+          orderedIds: [...orderedIds],
+          fromIndex,
+          startX,
+          startY,
+          isTouch,
+          dragging: false,
+          targetIndex: fromIndex,
+          rects: null,
+          holdTimer: 0,
+          onMove: null,
+          onUp: null,
+          onCancel: null,
+        };
+
+        const beginDrag = () => {
+          if (dragState !== st || st.dragging) return;
+          st.dragging = true;
+          st.rects = nodes.map((n) => (typeof n.getBoundingClientRect === 'function' ? n.getBoundingClientRect() : null));
+          tabsEl.classList?.add?.('is-reordering');
+          tabNode.classList?.add?.('is-dragging');
+          try { tabNode.setPointerCapture?.(st.pointerId); } catch {}
+          if (isTouch) {
+            try { win.navigator?.vibrate?.(10); } catch {}
+          }
+        };
+
+        const updateDropTarget = (clientX) => {
+          if (!st.dragging) return;
+          const dx = clientX - st.startX;
+          if (tabNode.style) {
+            tabNode.style.transform = `translateX(${Math.round(dx)}px) scale(1.03)`;
+          }
+          const rects = st.rects || [];
+          let targetIdx = st.fromIndex;
+          let found = false;
+          for (let i = 0; i < rects.length; i++) {
+            const r = rects[i];
+            if (!r) continue;
+            const mid = r.left + r.width / 2;
+            if (clientX < mid) {
+              targetIdx = i > st.fromIndex ? i - 1 : i;
+              found = true;
+              break;
+            }
+          }
+          if (!found && rects.length) {
+            targetIdx = rects.length - 1;
+          }
+          st.targetIndex = Math.max(0, Math.min(orderedIds.length - 1, targetIdx));
+          nodes.forEach((n, i) => {
+            n.classList?.remove?.('is-drop-before', 'is-drop-after');
+            if (i === st.fromIndex || st.targetIndex === st.fromIndex) return;
+            if (st.targetIndex < st.fromIndex && i === st.targetIndex) {
+              n.classList?.add?.('is-drop-before');
+            } else if (st.targetIndex > st.fromIndex && i === st.targetIndex) {
+              n.classList?.add?.('is-drop-after');
+            }
+          });
+        };
+
+        st.onMove = (ev) => {
+          if (dragState !== st) return;
+          if (st.pointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== st.pointerId) return;
+          const cx = Number(ev.clientX) || 0;
+          const cy = Number(ev.clientY) || 0;
+          const dx = Math.abs(cx - st.startX);
+          const dy = Math.abs(cy - st.startY);
+          if (!st.dragging) {
+            if (st.isTouch) {
+              if (dx > 8 || dy > 8) {
+                clearDragState({commit: false});
+              }
+              return;
+            }
+            if (dy > 14 && dy > dx) {
+              clearDragState({commit: false});
+              return;
+            }
+            if (dx >= 6) {
+              beginDrag();
+            } else {
+              return;
+            }
+          }
+          ev.preventDefault?.();
+          updateDropTarget(cx);
+        };
+
+        st.onUp = (ev) => {
+          if (dragState !== st) return;
+          if (st.pointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== st.pointerId) return;
+          clearDragState({commit: true});
+        };
+
+        st.onCancel = () => {
+          if (dragState !== st) return;
+          clearDragState({commit: false});
+        };
+
+        dragState = st;
+        if (isTouch && typeof win.setTimeout === 'function') {
+          st.holdTimer = win.setTimeout(() => beginDrag(), 240);
+        }
+        win.addEventListener?.('pointermove', st.onMove, {passive: false});
+        win.addEventListener?.('pointerup', st.onUp);
+        win.addEventListener?.('pointercancel', st.onCancel);
+      });
+    });
+  }
 
   function closePopover() {
     if (!popoverOpen) return;
@@ -181,6 +362,10 @@ export function mountComputerSwitcher({
   }
 
   function renderTrigger() {
+    if (dragState?.dragging) {
+      pendingTriggerRerender = true;
+      return;
+    }
     const rawItems = manager.list();
     const items = rawItems.length
       ? rawItems
@@ -230,14 +415,15 @@ export function mountComputerSwitcher({
         'button',
         {
           type: 'button',
-          class: `computer-tab${isCurrent ? ' is-active' : ''}${comp.kind === 'remote' ? ' is-remote' : ''}${tone === 'offline' || tone === 'revoked' ? ` is-${tone}` : ''}`,
+          class: `computer-tab${isCurrent ? ' is-active' : ''}${comp.kind === 'remote' ? ' is-remote' : ''}${isMulti && typeof manager.reorder === 'function' ? ' is-draggable' : ''}${tone === 'offline' || tone === 'revoked' ? ` is-${tone}` : ''}`,
           role: 'tab',
           'aria-selected': String(isCurrent),
           dataset: {computerId: comp.id},
-          title: `${comp.name || '我的电脑'}（${kindLabel} · ${stateLabel(comp)}）${shortcutTip}`,
+          title: `${comp.name || '我的电脑'}（${kindLabel} · ${stateLabel(comp)}）${shortcutTip}${isMulti && typeof manager.reorder === 'function' ? ' · 拖拽可调整顺序' : ''}`,
           onclick: (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
+            if (Date.now() < suppressClickUntil) return;
             if (isCurrent) {
               if (!isMulti) {
                 togglePopover();
@@ -313,6 +499,9 @@ export function mountComputerSwitcher({
       tabsEl,
       makeEl(doc, 'div', {class: 'computer-strip-actions'}, addBtn, manageBtn),
     );
+    if (isMulti) {
+      bindTabDrag(tabsEl, items.map((c) => c.id));
+    }
 
     triggerBtn = manageBtn;
     slot.replaceChildren(strip);
@@ -433,6 +622,34 @@ export function mountComputerSwitcher({
           }),
         );
       } else {
+        if (items.length > 1 && typeof manager.reorder === 'function') {
+          actions.append(
+            makeEl(doc, 'button', {
+              type: 'button',
+              class: 'computer-icon-act computer-reorder-act',
+              html: UP_SVG,
+              disabled: idx === 0,
+              title: '向前移动',
+              'aria-label': `向前移动 ${comp.name || '电脑'}`,
+              onclick: (e) => {
+                e.stopPropagation();
+                moveComputerBy(comp.id, -1);
+              },
+            }),
+            makeEl(doc, 'button', {
+              type: 'button',
+              class: 'computer-icon-act computer-reorder-act',
+              html: DOWN_SVG,
+              disabled: idx === items.length - 1,
+              title: '向后移动',
+              'aria-label': `向后移动 ${comp.name || '电脑'}`,
+              onclick: (e) => {
+                e.stopPropagation();
+                moveComputerBy(comp.id, 1);
+              },
+            }),
+          );
+        }
         if (idx < 9) {
           actions.append(makeEl(doc, 'kbd', {class: 'computer-kbd', text: `⌥${idx + 1}`}));
         }
@@ -1006,6 +1223,7 @@ export function mountComputerSwitcher({
     closeBindModal,
     render: renderAll,
     dispose() {
+      clearDragState({commit: false});
       unsub?.();
       syncBannerTick(false);
       closePopover();

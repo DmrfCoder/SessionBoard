@@ -4,6 +4,7 @@
 // in-board 6-digit PIN binding, and graceful removal.
 
 import {createRelayTransport} from '../net/relay.js';
+import {applyComputerOrder, normalizeOrderList, ordersEqual, readSavedOrder, writeSavedOrder} from '../computers/order.js';
 import {RelayConnection} from './connection.js';
 import {findBoardBaseMeta, openLink} from './link.js';
 import {defaultDeviceName} from './pairing.js';
@@ -65,6 +66,8 @@ export function createComputerPool({
     try { return win.localStorage; } catch { return null; }
   })();
   const aliases = readAliases(storage);
+  let savedOrder = readSavedOrder(storage);
+  const entryPrefsTs = new Map();
   const entries = new Map();
   const order = [];
   const listeners = new Set();
@@ -113,11 +116,72 @@ export function createComputerPool({
       runningCount: entry.metrics.running,
       unreadCount: entry.metrics.unread,
       pendingCount: entry.metrics.pending,
+      attentionCount: entry.metrics.attention,
     };
   }
 
   function list() {
-    return order.map((id) => entries.get(id)).filter(Boolean).map(toPublicItem);
+    const raw = order.map((id) => entries.get(id)).filter(Boolean).map(toPublicItem);
+    return applyComputerOrder(raw, savedOrder.order, (item) => item.id);
+  }
+
+  function pushOrderToEntry(entry, orderList, updatedAt) {
+    if (!entry || entry.connection?.status?.state !== 'connected' || typeof entry.transport?.request !== 'function') return;
+    try {
+      Promise.resolve(entry.transport.request('/api/ui-preferences', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({computer_order: orderList, computer_order_updated_at: updatedAt}),
+      })).then((res) => {
+        if (res?.ok) entryPrefsTs.set(entry.id, updatedAt);
+      }).catch(() => {});
+    } catch {}
+  }
+
+  function syncPreferences(prefs, sourceEntryId = '') {
+    if (!prefs || typeof prefs !== 'object') return false;
+    const remoteOrder = normalizeOrderList(prefs.computer_order);
+    const remoteTs = Number(prefs.computer_order_updated_at);
+    const cleanTs = Number.isFinite(remoteTs) && remoteTs > 0 ? Math.floor(remoteTs) : 0;
+    if (sourceEntryId) entryPrefsTs.set(sourceEntryId, cleanTs);
+
+    if (cleanTs > savedOrder.updatedAt && remoteOrder.length) {
+      const changed = !ordersEqual(savedOrder.order, remoteOrder);
+      savedOrder = {order: remoteOrder, updatedAt: cleanTs};
+      writeSavedOrder(storage, remoteOrder, cleanTs);
+      for (const entry of entries.values()) {
+        if (entry.id !== sourceEntryId && entry.connection?.status?.state === 'connected' && (entryPrefsTs.get(entry.id) || 0) < cleanTs) {
+          pushOrderToEntry(entry, remoteOrder, cleanTs);
+        }
+      }
+      if (changed) notify();
+      return changed;
+    }
+
+    if (savedOrder.updatedAt > cleanTs && savedOrder.order.length && sourceEntryId) {
+      const target = entries.get(sourceEntryId);
+      if (target) pushOrderToEntry(target, savedOrder.order, savedOrder.updatedAt);
+    }
+    return false;
+  }
+
+  function reorder(orderedIds) {
+    const known = list().map((item) => item.id);
+    const nextOrder = normalizeOrderList([
+      ...(Array.isArray(orderedIds) ? orderedIds : []),
+      ...known,
+    ]);
+    if (!nextOrder.length) return list();
+    const now = Math.max(Date.now(), (savedOrder.updatedAt || 0) + 1);
+    savedOrder = {order: nextOrder, updatedAt: now};
+    writeSavedOrder(storage, nextOrder, now);
+    notify();
+    for (const entry of entries.values()) {
+      if (entry.connection?.status?.state === 'connected') {
+        pushOrderToEntry(entry, nextOrder, now);
+      }
+    }
+    return list();
   }
 
   function notify() {
@@ -152,7 +216,7 @@ export function createComputerPool({
       transport: tr,
       started: false,
       lastUsedAt: Date.now(),
-      metrics: {total: 0, running: 0, unread: 0, pending: 0},
+      metrics: {total: 0, running: 0, unread: 0, pending: 0, attention: 0},
     };
     conn.subscribe((status) => {
       if (status.agentName && entry.record.agentName !== status.agentName) {
@@ -188,7 +252,13 @@ export function createComputerPool({
         running: active.filter((s) => s.status === 'running' && !isPending(s)).length,
         unread: active.filter((s) => s.unread).length,
         pending: active.filter(isPending).length,
+        attention: active.filter((s) => Boolean(
+          s.unread || s.needs_approval || Number(s.pending_approvals || 0) > 0 || s.awaiting || s.needs_input
+        )).length,
       };
+      if (data?.ui_preferences && typeof data.ui_preferences === 'object') {
+        syncPreferences(data.ui_preferences, entry.id);
+      }
       notify();
     } catch {
       // background probe is strictly best-effort
@@ -390,16 +460,20 @@ export function createComputerPool({
     }
   }
 
-  function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0} = {}) {
+  function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0, attention = undefined} = {}) {
     const entry = entries.get(id);
     if (!entry) return;
+    const nextAttention = attention !== undefined && Number.isFinite(Number(attention))
+      ? Math.max(0, Math.floor(Number(attention)))
+      : (unread + pending);
     if (
       entry.metrics.total === total
       && entry.metrics.running === running
       && entry.metrics.unread === unread
       && entry.metrics.pending === pending
+      && entry.metrics.attention === nextAttention
     ) return;
-    entry.metrics = {total, running, unread, pending};
+    entry.metrics = {total, running, unread, pending, attention: nextAttention};
     notify();
   }
 
@@ -446,6 +520,8 @@ export function createComputerPool({
     activeConnection: () => entries.get(activeId)?.connection || primaryConnection,
     isActiveRemote: () => true,
     switchTo,
+    reorder,
+    syncPreferences,
     bind,
     rename,
     remove,

@@ -109,6 +109,9 @@ function select(id,markAsRead=false,opts=null){
     })
   }
   if(id){
+    if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
+      boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
+    }
     const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
@@ -143,7 +146,9 @@ function select(id,markAsRead=false,opts=null){
   }else{
     if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(null,null);
     if(typeof showSync==='function')showSync();
-    messages.replaceChildren(empty('请选择左侧任务'));showTask()
+    const loadingNow=typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&(!Array.isArray(tasks)||!tasks.length);
+    const placeholder=loadingNow&&typeof loadingConversationNode==='function'?loadingConversationNode('正在连接并加载会话…'):empty('请选择左侧任务');
+    messages.replaceChildren(placeholder);showTask()
   }
 }
 
@@ -151,9 +156,14 @@ function select(id,markAsRead=false,opts=null){
 let backPending=false,backFallbackTimer=0;
 
 function initNavigation(){
-  const initialId=pathSelection(),preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
-  const detailUrl=location.pathname+location.search;
+  let initialId=pathSelection();
+  const preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
   const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
+  if(!initialId&&!mobile&&Array.isArray(tasks)&&tasks.length){
+    const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
+    initialId=(pref&&tasks.some(x=>x&&x.session_id===pref))?pref:(tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null);
+  }
+  const detailUrl=location.pathname+location.search;
   if(initialId&&mobile&&!preservedFromList){
     history.replaceState({sbNav:'list',syntheticBase:true},'',boardPath('/'));
     history.pushState({sbNav:'detail',fromList:true,taskId:initialId},'',detailUrl)

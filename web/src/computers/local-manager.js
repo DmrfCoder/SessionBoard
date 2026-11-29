@@ -2,6 +2,7 @@
 // Talks strictly to local HTTP `/api/peers*` endpoints via DirectTransport (zero sockets in browser).
 
 import {createDirectTransport, boardPath, ImageCache, createIdbImageStore} from '../net/index.js';
+import {applyComputerOrder, normalizeOrderList, ordersEqual, readSavedOrder, writeSavedOrder} from './order.js';
 
 const ACTIVE_KEY = 'tatai.local.activeComputer';
 const DEFAULT_RELAY = 'https://jofun.net/tower';
@@ -35,12 +36,114 @@ export function createLocalComputerManager({
     runningCount: 0,
     unreadCount: 0,
     pendingCount: 0,
+    attentionCount: 0,
   };
   let remotePeers = [];
   let defaultRelay = DEFAULT_RELAY;
   let activeId = 'local';
   let pollTimer = 0;
   let disposed = false;
+  let savedOrder = readSavedOrder(storage);
+  const peerPrefsTs = new Map();
+
+  const canonicalKey = (comp) => {
+    if (!comp) return '';
+    if (comp.kind === 'local' || comp.id === 'local') return comp.agentId || 'local';
+    return comp.id;
+  };
+
+  function toCanonicalIds(uiIds) {
+    const out = [];
+    const seen = new Set();
+    for (const rawId of Array.isArray(uiIds) ? uiIds : []) {
+      const comp = findById(rawId);
+      const key = comp ? canonicalKey(comp) : (rawId === 'local' ? (localComputer.agentId || 'local') : String(rawId || '').trim());
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    }
+    return normalizeOrderList(out);
+  }
+
+  function pushOrderToLocal(orderList, updatedAt) {
+    if (typeof directFetch !== 'function') return;
+    try {
+      Promise.resolve(directFetch(boardPath(base, '/api/ui-preferences'), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({computer_order: orderList, computer_order_updated_at: updatedAt}),
+      })).catch(() => {});
+    } catch {}
+  }
+
+  function pushOrderToPeer(peerId, orderList, updatedAt) {
+    if (!peerId || peerId === 'local') return;
+    const peer = findById(peerId);
+    if (!peer || peer.state !== 'connected') return;
+    try {
+      const tr = transportFor(peerId);
+      if (tr && typeof tr.request === 'function') {
+        Promise.resolve(tr.request('/api/ui-preferences', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({computer_order: orderList, computer_order_updated_at: updatedAt}),
+        })).then((res) => {
+          if (res?.ok) peerPrefsTs.set(peerId, updatedAt);
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  function syncPreferences(prefs, sourceCompId = 'local') {
+    if (!prefs || typeof prefs !== 'object') return false;
+    const remoteOrder = normalizeOrderList(prefs.computer_order);
+    const remoteTs = Number(prefs.computer_order_updated_at);
+    const cleanTs = Number.isFinite(remoteTs) && remoteTs > 0 ? Math.floor(remoteTs) : 0;
+    if (sourceCompId) peerPrefsTs.set(sourceCompId, cleanTs);
+
+    if (cleanTs > savedOrder.updatedAt && remoteOrder.length) {
+      const changed = !ordersEqual(savedOrder.order, remoteOrder);
+      savedOrder = {order: remoteOrder, updatedAt: cleanTs};
+      writeSavedOrder(storage, remoteOrder, cleanTs);
+      if (sourceCompId && sourceCompId !== 'local') {
+        pushOrderToLocal(remoteOrder, cleanTs);
+      }
+      for (const peer of remotePeers) {
+        if (peer.id !== sourceCompId && peer.state === 'connected' && (peerPrefsTs.get(peer.id) || 0) < cleanTs) {
+          pushOrderToPeer(peer.id, remoteOrder, cleanTs);
+        }
+      }
+      if (changed) notify();
+      return changed;
+    }
+
+    if (savedOrder.updatedAt > cleanTs && savedOrder.order.length) {
+      if (sourceCompId === 'local') {
+        pushOrderToLocal(savedOrder.order, savedOrder.updatedAt);
+      } else if (sourceCompId) {
+        pushOrderToPeer(sourceCompId, savedOrder.order, savedOrder.updatedAt);
+      }
+    }
+    return false;
+  }
+
+  function reorder(orderedUiIds) {
+    const currentList = allComputers();
+    const nextCanonical = toCanonicalIds([
+      ...(Array.isArray(orderedUiIds) ? orderedUiIds : []),
+      ...currentList.map((c) => c.id),
+    ]);
+    if (!nextCanonical.length) return currentList;
+    const now = Math.max(Date.now(), (savedOrder.updatedAt || 0) + 1);
+    savedOrder = {order: nextCanonical, updatedAt: now};
+    writeSavedOrder(storage, nextCanonical, now);
+    notify();
+    pushOrderToLocal(nextCanonical, now);
+    for (const peer of remotePeers) {
+      if (peer.state === 'connected') pushOrderToPeer(peer.id, nextCanonical, now);
+    }
+    return allComputers();
+  }
 
   const readSavedActive = () => {
     try {
@@ -57,7 +160,7 @@ export function createLocalComputerManager({
   };
 
   function allComputers() {
-    return [localComputer, ...remotePeers];
+    return applyComputerOrder([localComputer, ...remotePeers], savedOrder.order, canonicalKey);
   }
 
   function findById(id) {
@@ -103,6 +206,9 @@ export function createLocalComputerManager({
       }
       if (typeof data?.default_relay_url === 'string' && data.default_relay_url) {
         defaultRelay = data.default_relay_url;
+      }
+      if (data?.ui_preferences && typeof data.ui_preferences === 'object') {
+        syncPreferences(data.ui_preferences, 'local');
       }
       if (restoreSaved) {
         const saved = readSavedActive();
@@ -233,19 +339,24 @@ export function createLocalComputerManager({
     return findById(id);
   }
 
-  function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0} = {}) {
+  function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0, attention = undefined} = {}) {
     const cur = findById(id);
     if (!cur) return;
+    const nextAttention = attention !== undefined && Number.isFinite(Number(attention))
+      ? Math.max(0, Math.floor(Number(attention)))
+      : (unread + pending);
     if (
       cur.totalCount === total
       && cur.runningCount === running
       && cur.unreadCount === unread
       && cur.pendingCount === pending
+      && cur.attentionCount === nextAttention
     ) return;
     cur.totalCount = total;
     cur.runningCount = running;
     cur.unreadCount = unread;
     cur.pendingCount = pending;
+    cur.attentionCount = nextAttention;
     notify();
   }
 
@@ -281,6 +392,8 @@ export function createLocalComputerManager({
     activeId: () => activeId,
     isActiveRemote: () => activeId !== 'local',
     switchTo,
+    reorder,
+    syncPreferences,
     bind,
     rename,
     remove,

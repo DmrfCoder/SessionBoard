@@ -267,7 +267,7 @@ class _PeerWorker:
         self.paired_at = float(record.get('paired_at') or 0.0)
         self.connected_at = None
         self.last_sync_at = None
-        self.metrics = {'total': 0, 'running': 0, 'unread': 0, 'pending': 0}
+        self.metrics = {'total': 0, 'running': 0, 'unread': 0, 'pending': 0, 'attention': 0}
 
         self._loop = None
         self._task = None
@@ -300,6 +300,7 @@ class _PeerWorker:
                 'runningCount': self.metrics['running'],
                 'unreadCount': self.metrics['unread'],
                 'pendingCount': self.metrics['pending'],
+                'attentionCount': self.metrics.get('attention', self.metrics['unread'] + self.metrics['pending']),
             }
 
     def update_record(self, **fields):
@@ -742,12 +743,18 @@ class _PeerWorker:
             if not isinstance(sessions, list):
                 return
             active = [s for s in sessions if isinstance(s, dict) and not s.get('board_archived')]
-            running = sum(1 for s in active if s.get('status') == 'running')
+            def _is_pend(s):
+                return bool(
+                    s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
+                    or s.get('awaiting') == 'question' or (s.get('status') == 'running' and s.get('needs_input'))
+                )
+            pending = sum(1 for s in active if _is_pend(s))
+            running = sum(1 for s in active if s.get('status') == 'running' and not _is_pend(s))
             unread = sum(1 for s in active if s.get('unread'))
-            pending = sum(
+            attention = sum(
                 1 for s in active
-                if s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
-                or s.get('awaiting') == 'question' or (s.get('status') == 'running' and s.get('needs_input'))
+                if s.get('unread') or s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
+                or s.get('awaiting') or s.get('needs_input')
             )
             with self._lock:
                 self.metrics = {
@@ -755,6 +762,7 @@ class _PeerWorker:
                     'running': running,
                     'unread': unread,
                     'pending': pending,
+                    'attention': attention,
                 }
                 self.last_sync_at = time.time()
         except Exception:

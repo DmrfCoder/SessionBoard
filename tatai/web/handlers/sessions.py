@@ -25,6 +25,133 @@ from tatai.core.workspace import chat_folder
 
 PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
 CUSTOM_TITLES_FILENAME = 'custom-titles.json'
+UI_PREFERENCES_FILENAME = 'ui-preferences.json'
+_UI_PREF_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+def normalize_computer_order(raw):
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError('computer_order')
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned or not _UI_PREF_ID_RE.fullmatch(cleaned) or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+        if len(out) >= 32:
+            break
+    return out
+
+
+def load_ui_preferences(board):
+    """Return the persisted board UI preferences (e.g. multi-computer tab order), lazily loaded from disk."""
+    prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
+    with board.lock:
+        prefs = getattr(board, 'ui_preferences', None)
+        loaded_path = getattr(board, '_ui_preferences_path', None)
+        if prefs is None or loaded_path != prefs_path:
+            prefs = {'computer_order': [], 'computer_order_updated_at': 0}
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            fd = -1
+            try:
+                fd = os.open(str(prefs_path), flags)
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 256 * 1024:
+                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                        fd = -1
+                        raw = json.load(handle)
+                    if isinstance(raw, dict):
+                        order = normalize_computer_order(raw.get('computer_order'))
+                        raw_ts = raw.get('computer_order_updated_at', 0)
+                        ts = int(raw_ts) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else 0
+                        prefs = {'computer_order': order, 'computer_order_updated_at': ts}
+            except (OSError, ValueError):
+                prefs = {'computer_order': [], 'computer_order_updated_at': 0}
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            board.ui_preferences = prefs
+            board._ui_preferences_path = prefs_path
+        return {
+            'computer_order': list(prefs.get('computer_order') or []),
+            'computer_order_updated_at': int(prefs.get('computer_order_updated_at') or 0),
+        }
+
+
+def save_ui_preferences(board, computer_order=None, computer_order_updated_at=None):
+    """Persist board UI preferences with last-write-wins timestamp semantics and notify watching streams."""
+    order = normalize_computer_order(computer_order)
+    if computer_order_updated_at is None:
+        incoming_ts = int(time.time() * 1000)
+    elif isinstance(computer_order_updated_at, (int, float)) and computer_order_updated_at > 0:
+        incoming_ts = int(computer_order_updated_at)
+    else:
+        raise ValueError('computer_order_updated_at')
+    prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
+    changed = False
+    with board.lock:
+        current = load_ui_preferences(board)
+        cur_ts = int(current.get('computer_order_updated_at') or 0)
+        cur_order = list(current.get('computer_order') or [])
+        if incoming_ts < cur_ts:
+            return current, False
+        if incoming_ts == cur_ts and order == cur_order:
+            return current, False
+        next_prefs = {
+            'computer_order': order,
+            'computer_order_updated_at': incoming_ts,
+        }
+        prefs_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            existing = os.lstat(str(prefs_path))
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+                raise PermissionError('refusing unsafe ui-preferences target')
+        except FileNotFoundError:
+            pass
+        temporary = prefs_path.with_name(f'.{prefs_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
+        descriptor = os.open(str(temporary), flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                descriptor = -1
+                json.dump(next_prefs, output, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
+        os.replace(temporary, prefs_path)
+        board.ui_preferences = next_prefs
+        board._ui_preferences_path = prefs_path
+        changed = True
+    if changed:
+        events = getattr(board, 'events', None)
+        if events is not None:
+            with events:
+                board.event_seq = getattr(board, 'event_seq', 0) + 1
+                events.notify_all()
+    return {
+        'computer_order': list(order),
+        'computer_order_updated_at': incoming_ts,
+    }, changed
 
 
 def normalize_custom_title(raw):

@@ -1194,6 +1194,40 @@ class CrossDeviceSyncTests(unittest.TestCase):
         self.assertEqual(delta['total'], count + 2)
         self.assertIn('第二轮回复', [m.get('text') for m in delta['messages']])
 
+    def test_ui_preferences_computer_order_persistence_and_lww(self):
+        st0, body0 = self.harness.request('GET', '/api/ui-preferences')
+        self.assertEqual(st0, 200)
+        self.assertEqual(body0['computer_order'], [])
+        self.assertEqual(body0['computer_order_updated_at'], 0)
+
+        seq_before = getattr(self.harness.board, 'event_seq', 0)
+        st1, body1 = self.harness.request('POST', '/api/ui-preferences', {
+            'computer_order': ['agent-mini-2', 'agent-work-1', 'agent-mini-2'],
+            'computer_order_updated_at': 2000,
+        })
+        self.assertEqual(st1, 200)
+        self.assertTrue(body1['ok'])
+        self.assertTrue(body1['updated'])
+        self.assertEqual(body1['computer_order'], ['agent-mini-2', 'agent-work-1'])
+        self.assertEqual(body1['computer_order_updated_at'], 2000)
+        self.assertGreater(getattr(self.harness.board, 'event_seq', 0), seq_before)
+
+        # Older timestamp must NOT overwrite newer persisted order (last-write-wins)
+        st_old, body_old = self.harness.request('POST', '/api/ui-preferences', {
+            'computer_order': ['agent-work-1', 'agent-mini-2'],
+            'computer_order_updated_at': 1500,
+        })
+        self.assertEqual(st_old, 200)
+        self.assertFalse(body_old['updated'])
+        self.assertEqual(body_old['computer_order'], ['agent-mini-2', 'agent-work-1'])
+
+        # Reloading from disk & /api/sessions both expose persisted ui_preferences
+        self.harness.board.ui_preferences = None
+        st_s, s_body = self.harness.request('GET', '/api/sessions')
+        self.assertEqual(st_s, 200)
+        self.assertEqual(s_body['ui_preferences']['computer_order'], ['agent-mini-2', 'agent-work-1'])
+        self.assertEqual(s_body['ui_preferences']['computer_order_updated_at'], 2000)
+
 
 if __name__ == '__main__':
     unittest.main()

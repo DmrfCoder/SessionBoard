@@ -70,6 +70,7 @@ export const ZH_CN = {
     projectUnarchiveTitle: '把这个项目的会话放回列表',
     localTask: '本地任务',
     untitledTask: '未命名任务',
+    loadingTasks: '正在加载会话列表…',
     archivedHint: '已归档会话仅在看板隐藏，点击「恢复」可立即放回列表',
   },
   filters: {

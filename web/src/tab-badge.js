@@ -204,12 +204,40 @@ export function createTabBadge({
     return setCount(countAttentionTasks(tasks));
   }
 
+  function syncFromComputers(computers, activeId = '', activeTasks = null) {
+    const items = Array.isArray(computers) ? computers : [];
+    if (!items.length) {
+      return Array.isArray(activeTasks) ? syncFromTasks(activeTasks) : setCount(0);
+    }
+    let total = 0;
+    let matchedActive = false;
+    for (const comp of items) {
+      if (!comp) continue;
+      if (activeId && comp.id === activeId && Array.isArray(activeTasks)) {
+        total += countAttentionTasks(activeTasks);
+        matchedActive = true;
+        continue;
+      }
+      if (comp.attentionCount !== undefined && comp.attentionCount !== null && Number.isFinite(Number(comp.attentionCount))) {
+        total += Math.max(0, Math.floor(Number(comp.attentionCount)));
+      } else {
+        total += Math.max(0, Math.floor(Number(comp.unreadCount) || 0))
+          + Math.max(0, Math.floor(Number(comp.pendingCount) || 0));
+      }
+    }
+    if (!matchedActive && !activeId && Array.isArray(activeTasks)) {
+      total = countAttentionTasks(activeTasks);
+    }
+    return setCount(total);
+  }
+
   return {
     mount,
     setCount,
     setPageTitle,
     setConnectionStatus,
     syncFromTasks,
+    syncFromComputers,
     getCount: () => currentCount,
     getPageTitle: () => currentPageTitle,
   };

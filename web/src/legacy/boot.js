@@ -1,17 +1,40 @@
-// Start-up: navigation, first loads, the event stream and periodic reloads.
+// Start-up: instant cache hydration, navigation, prioritized first loads, event stream and periodic reloads.
+
+function hydrateInitialBoardCache(){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  if(typeof boardSnapshotCache==='undefined'||!boardSnapshotCache||typeof boardSnapshotCache.load!=='function')return;
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  const cached=boardSnapshotCache.load(scope);
+  if(!cached||!Array.isArray(cached.tasks)||!cached.tasks.length)return;
+  tasks=cached.tasks;
+  if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=true;
+  if(typeof hydratedSelectedId!=='undefined')hydratedSelectedId=cached.selected||null;
+  if(cached.installedHosts&&typeof setInstalledHosts==='function')setInstalledHosts(cached.installedHosts);
+  const totalEl=$('total'),runEl=$('running');
+  if(totalEl)totalEl.textContent=String(tasks.length);
+  if(runEl)runEl.textContent=String(tasks.filter(x=>x.status==='running').length);
+}
 
 $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
 addEventListener('popstate',handlePopState);
+hydrateInitialBoardCache();
 if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
-refresh();
+const initialRefreshJob=Promise.resolve(refresh());
 schedulePoll();
 connectEvents();
-loadModels();
-if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog();
-loadUsageLimits();
-loadClaudeUsage();
-loadAntigravityUsage();
+let secondaryLoaded=false;
+const loadSecondaryBoot=()=>{
+  if(secondaryLoaded)return;
+  secondaryLoaded=true;
+  loadModels();
+  if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog();
+  loadUsageLimits();
+  loadClaudeUsage();
+  loadAntigravityUsage()
+};
+initialRefreshJob.finally(loadSecondaryBoot);
+setTimeout(loadSecondaryBoot,160);
 setInterval(loadClaudeUsage,60000);
 setInterval(loadAntigravityUsage,60000);
 setInterval(loadModels,300000);

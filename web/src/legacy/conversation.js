@@ -2,6 +2,37 @@
 
 let pendingCacheLoad=null;
 
+function loadingConversationNode(text){
+  if(typeof document==='undefined'||typeof document.createElement!=='function')return empty(text||'正在加载对话内容…');
+  const wrap=document.createElement('div');
+  wrap.className='conv-loading-shell';
+  wrap.setAttribute('role','status');
+  wrap.setAttribute('aria-live','polite');
+  const head=document.createElement('div');
+  head.className='conv-loading-head';
+  const spin=document.createElement('span');
+  spin.className='board-loading-spinner';
+  spin.setAttribute('aria-hidden','true');
+  const label=document.createElement('span');
+  label.className='conv-loading-text';
+  label.textContent=text||'正在加载对话内容…';
+  head.append(spin,label);
+  const skel=document.createElement('div');
+  skel.className='conv-loading-skeleton';
+  for(const cls of ['is-user','is-ai','is-ai-short']){
+    const card=document.createElement('div');
+    card.className='conv-skeleton-bubble '+cls;
+    const l1=document.createElement('div');
+    l1.className='computer-skeleton-line is-title';
+    const l2=document.createElement('div');
+    l2.className='computer-skeleton-line is-meta';
+    card.append(l1,l2);
+    skel.append(card)
+  }
+  wrap.append(head,skel);
+  return wrap
+}
+
 function applyCachedConversation(id,entry){
   if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
   serverMessages=entry.messages;
@@ -18,7 +49,7 @@ function showCachedConversation(id,generation=selectionGeneration){
     return Promise.resolve(true)
   }
   if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
-  else messages.replaceChildren(empty('正在读取对话…'));
+  else messages.replaceChildren(loadingConversationNode('正在加载对话内容…'));
   const loader=(async()=>{
     try{
       if(typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&typeof activeComputerScope==='function'&&!activeComputerScope()&&typeof Tatai.computers?.whenReady==='function'){
