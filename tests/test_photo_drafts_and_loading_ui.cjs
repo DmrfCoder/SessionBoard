@@ -1170,6 +1170,7 @@ test('compact thumbnail grid & inline image sizing CSS rules compile into assets
   assert.match(composerCss, /\.pending-photo\{[^}]*width:62px;height:62px/);
   assert.match(detailCss, /\.attachments\{[^}]*grid-template-columns:repeat\(auto-fill,minmax\(88px,98px\)\)/);
   assert.match(detailCss, /\.attachment img,#messages \.attachments \.attachment img\{[^}]*width:100%;height:88px;max-width:none;max-height:none;object-fit:cover;border:0/);
+  assert.match(detailCss, /\.attachment span\{display:none\}/);
   assert.match(detailCss, /#messages \.markdown img:not\(\.inline-code-image-thumb\):not\(\.attachments img\),#messages \.process-content img:not\(\.inline-code-image-thumb\):not\(\.attachments img\)\{[^}]*max-width:min\(220px,100%\);max-height:172px/);
   assert.match(mobileCss, /\.attachments\{[^}]*grid-template-columns:repeat\(auto-fill,minmax\(72px,82px\)\)/);
   assert.match(mobileCss, /\.attachment img,#messages \.attachments \.attachment img\{[^}]*height:74px/);
@@ -1179,6 +1180,7 @@ test('compact thumbnail grid & inline image sizing CSS rules compile into assets
   // Compiled dashboard.html must contain the compact grid and inline cap rules
   assert.match(dashboardHtml, /\.attachments\{[^}]*grid-template-columns:repeat\(auto-fill,minmax\(88px,98px\)\)/);
   assert.match(dashboardHtml, /\.attachment img,#messages \.attachments \.attachment img\{[^}]*width:100%;height:88px;max-width:none;max-height:none;object-fit:cover;border:0/);
+  assert.match(dashboardHtml, /\.attachment span\{display:none\}/);
   assert.match(dashboardHtml, /#messages \.markdown img:not\(\.inline-code-image-thumb\):not\(\.attachments img\),#messages \.process-content img:not\(\.inline-code-image-thumb\):not\(\.attachments img\)\{[^}]*max-height:172px/);
 });
 

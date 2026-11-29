@@ -387,16 +387,15 @@
 .message.user:has(.attachments .attachment:nth-child(4)){min-width:min(446px,82%)}
 .message.user:has(.attachments .attachment:nth-child(5)){min-width:min(552px,82%)}
 .message.user:has(.attachments .attachment:nth-child(2)) .bubble{width:100%}
-.attachment{display:flex;flex-direction:column;border:1px solid var(--border-subtle);background:var(--bg-surface);border-radius:8px;overflow:hidden;text-decoration:none;color:var(--text-secondary);position:relative}
+.attachment,.markdown a.attachment,.process-content a.attachment{display:flex;flex-direction:column;border:1px solid var(--border-subtle);background:var(--bg-surface);border-radius:8px;overflow:hidden;text-decoration:none;color:var(--text-secondary);position:relative}
 .attachment img,#messages .attachments .attachment img{display:block;width:100%;height:88px;max-width:none;max-height:none;object-fit:cover;border:0;border-radius:0;background:var(--bg-canvas)}
-.attachment span{display:block;padding:3px 6px;font-size:10.5px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
+.attachment span{display:none}
 .attachment:hover{border-color:var(--border-strong)}
-.attachment.is-img-loading{display:flex;flex-direction:column;justify-content:flex-end;min-height:106px;background:linear-gradient(90deg,#F3F4F6 25%,#E5E7EB 50%,#F3F4F6 75%);background-size:200% 100%;animation:img-shimmer 1.4s ease-in-out infinite}
-.attachment.is-img-loading::after{top:calc(50% - 11px)}
-.attachment.is-img-loading span{position:relative;z-index:2}
-.attachment.is-img-error{display:flex;flex-direction:column;justify-content:flex-end;min-height:90px;background:var(--bg-canvas)}
+.attachment.is-img-loading{display:flex;flex-direction:column;justify-content:center;min-height:88px;background:linear-gradient(90deg,#F3F4F6 25%,#E5E7EB 50%,#F3F4F6 75%);background-size:200% 100%;animation:img-shimmer 1.4s ease-in-out infinite}
+.attachment.is-img-loading::after{top:50%}
+.attachment.is-img-error{display:flex;flex-direction:column;justify-content:center;min-height:88px;background:var(--bg-canvas)}
 .attachment.is-img-error img{opacity:0;color:transparent}
-.attachment.is-img-error::after{content:"加载失败";position:absolute;top:calc(50% - 11px);left:50%;transform:translate(-50%,-50%);font-size:11px;color:var(--text-tertiary);white-space:nowrap;pointer-events:none;z-index:1}
+.attachment.is-img-error::after{content:"加载失败";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:11px;color:var(--text-tertiary);white-space:nowrap;pointer-events:none;z-index:1}
 #messages img,#pending-photos img{cursor:zoom-in}
 
 .moved-link{cursor:pointer;color:var(--status-run);text-decoration:underline}
@@ -823,7 +822,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .message.user:has(.attachments .attachment:nth-child(4)){min-width:min(376px,88%)}
   .message.user:has(.attachments .attachment:nth-child(5)){min-width:min(376px,88%)}
   .attachment img,#messages .attachments .attachment img{height:74px}
-  .attachment span{padding:2px 4px;font-size:10px}
+  .attachment.is-img-loading,.attachment.is-img-error{min-height:74px}
   .inline-code-image-card{max-width:min(108px,100%)}
   .inline-code-image-card .inline-code-image-thumb{max-width:100px;max-height:116px}
   .markdown td:has(.inline-code-image-card:not(.is-fallback)),.process-content td:has(.inline-code-image-card:not(.is-fallback)){width:96px;min-width:88px;padding:6px 7px}

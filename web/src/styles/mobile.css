@@ -153,7 +153,7 @@
   .message.user:has(.attachments .attachment:nth-child(4)){min-width:min(376px,88%)}
   .message.user:has(.attachments .attachment:nth-child(5)){min-width:min(376px,88%)}
   .attachment img,#messages .attachments .attachment img{height:74px}
-  .attachment span{padding:2px 4px;font-size:10px}
+  .attachment.is-img-loading,.attachment.is-img-error{min-height:74px}
   .inline-code-image-card{max-width:min(108px,100%)}
   .inline-code-image-card .inline-code-image-thumb{max-width:100px;max-height:116px}
   .markdown td:has(.inline-code-image-card:not(.is-fallback)),.process-content td:has(.inline-code-image-card:not(.is-fallback)){width:96px;min-width:88px;padding:6px 7px}
