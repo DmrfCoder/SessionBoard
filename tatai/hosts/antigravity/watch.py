@@ -12,6 +12,7 @@ import time
 import antigravity_sessions
 import cli_continuations
 from confirmation_gate import finish_board_restatement, pending_board_request
+import observed_sessions
 import session_hosts
 
 from tatai.core.followup_state import pending_cli_followups
@@ -108,6 +109,18 @@ def sync_antigravity_sessions(board, gemini_home=None):
         root_sid = cli_continuations.root_for_child(sid, 'antigravity') if sid in child_ids else None
         with board.lock:
             if sid in board.excluded_sessions:
+                continue
+            existing_row = board.sessions.get(sid)
+            if observed_sessions.is_ignored_background_session(
+                existing_row,
+                title=item.get('title'),
+                extra_titles=(item.get('summary_title'),),
+            ):
+                board.excluded_sessions.add(sid)
+                if board.sessions.pop(sid, None) is not None:
+                    board.followups.pop(sid, None)
+                    changed = True
+                schedule_hide_background_conversation(native_id)
                 continue
             read_markers = getattr(board, 'read_markers', None)
             if item.get('transcript_path'):

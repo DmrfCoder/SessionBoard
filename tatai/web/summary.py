@@ -165,6 +165,7 @@ def build_summary(board):
         else set()
     )
 
+    import observed_sessions
     from tatai.core import teams
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     with board.lock:
@@ -181,7 +182,13 @@ def build_summary(board):
             if not isinstance(item, dict):
                 continue
             sid = item.get('session_id')
-            if not sid or sid in child_ids or sid in hidden_team_workers or item.get('is_team_worker'):
+            if (
+                not sid
+                or sid in child_ids
+                or sid in hidden_team_workers
+                or item.get('is_team_worker')
+                or observed_sessions.is_ignored_background_session(item)
+            ):
                 continue
             provider = item.get('provider') or 'codex'
             visible = (
