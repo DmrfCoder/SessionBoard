@@ -1117,4 +1117,23 @@ test('multiple resolved session-approved commands collapse into a single process
   const failedTickets = [{...tickets[0], id: 'apr_fail_1', delivery: 'failed:host_offline'}];
   renderer.render(stream, failedTickets, {sessionId: 'sess-fail'});
   assert.equal(stream.querySelector('.approval-process-group').open, true);
+
+  // Older terminal approvals from prior turns are retired once a newer user message arrives
+  const timedTickets = [
+    {...tickets[0], id: 'apr_old_1', created_at: 1700000100, updated_at: 1700000105, decided_by: {via: 'remote', at: 1700000105}},
+    {...tickets[1], id: 'apr_old_2', created_at: 1700000110, updated_at: 1700000115, decided_by: {via: 'remote', at: 1700000115}},
+  ];
+  renderer.render(stream, timedTickets, {sessionId: 'sess-turns', latestUserMessageTime: 1700000200});
+  assert.equal(stream.hidden, true, 'old resolved approvals must not stay pinned below a newer user message');
+  assert.equal(stream.children.length, 0);
+
+  // New-turn approvals after the latest user message still render in the process pill
+  const mixedTurnTickets = [
+    ...timedTickets,
+    {...tickets[2], id: 'apr_new_1', created_at: 1700000205, updated_at: 1700000208, decided_by: {via: 'remote', at: 1700000208}},
+  ];
+  renderer.render(stream, mixedTurnTickets, {sessionId: 'sess-turns', latestUserMessageTime: 1700000200});
+  assert.equal(stream.hidden, false);
+  assert.equal(stream.querySelectorAll('.approval-card.is-terminal').length, 1);
+  assert.ok(stream.querySelector('[data-ticket-id="apr_new_1"]'));
 });

@@ -68,6 +68,7 @@ export function createApprovals({
   const refreshAgainSessions = new Set();
   const submittingIds = new Set();
   const expiredRefreshedIds = new Set();
+  const latestUserTimeBySession = new Map();
 
   let hooks = {
     onSessionsChanged: null,
@@ -143,7 +144,8 @@ export function createApprovals({
       return;
     }
     const list = ticketsBySession.get(selectedSessionId) || [];
-    cards.render(stream, list, {permissionsSnapshot, sessionId: selectedSessionId});
+    const latestUserMessageTime = latestUserTimeBySession.get(selectedSessionId) || 0;
+    cards.render(stream, list, {permissionsSnapshot, sessionId: selectedSessionId, latestUserMessageTime});
     syncTimer();
   }
 
@@ -533,6 +535,19 @@ export function createApprovals({
     return (ticketsBySession.get(sessionId) || []).slice();
   }
 
+  function setLatestUserMessageTime(sessionId, tsSec) {
+    if (!sessionId) return;
+    const num = Number(tsSec || 0);
+    const next = Number.isFinite(num) && num > 0 ? (num > 1e11 ? num / 1000 : num) : 0;
+    const prev = latestUserTimeBySession.get(sessionId) || 0;
+    if (Math.abs(next - prev) < 0.001) return;
+    if (next > 0) latestUserTimeBySession.set(sessionId, next);
+    else latestUserTimeBySession.delete(sessionId);
+    if (sessionId === selectedSessionId) {
+      renderCurrentStream();
+    }
+  }
+
   function dispose() {
     stopTimer();
     permissionUI.closePanel();
@@ -549,6 +564,7 @@ export function createApprovals({
     decideTicket,
     getSessionTickets,
     hasPendingTickets,
+    setLatestUserMessageTime,
     renderPermissionForTask,
     renderPermissionForDraft,
     getDraftPermissionHint,

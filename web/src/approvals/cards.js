@@ -33,6 +33,12 @@ function makeEl(doc, tag, className = '', text = '') {
   return el;
 }
 
+function ticketTimeSec(ticket) {
+  const raw = Number(ticket?.decided_by?.at || ticket?.updated_at || ticket?.created_at || 0);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return raw > 1e11 ? raw / 1000 : raw;
+}
+
 function formatDecisionTime(timestamp) {
   const num = Number(timestamp);
   if (!Number.isFinite(num) || num <= 0) return '';
@@ -675,11 +681,27 @@ export function createApprovalCardsRenderer({
 
     const permissionsSnapshot = options.permissionsSnapshot || null;
     const groupKey = String(options.sessionId || '__default__');
+    const latestUserTime = Number(options.latestUserMessageTime || 0);
+    const activeTerminal = latestUserTime > 0
+      ? terminal.filter((ticket) => {
+          const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+          if (deliveryFailed || noticeByTicket.get(ticket.id)?.text) return true;
+          const tSec = ticketTimeSec(ticket);
+          return tSec <= 0 || tSec >= latestUserTime - 2;
+        })
+      : terminal;
+
+    if (!pending.length && !restartCancelled.length && !activeTerminal.length) {
+      container.hidden = true;
+      container.replaceChildren();
+      return;
+    }
+
     const nodes = [];
     for (const ticket of pending) nodes.push(buildPendingCard(ticket, permissionsSnapshot));
     for (const ticket of restartCancelled) nodes.push(buildRestartCancelledCard(ticket, permissionsSnapshot));
-    if (terminal.length) {
-      nodes.push(buildTerminalProcessGroup(terminal, permissionsSnapshot, groupKey));
+    if (activeTerminal.length) {
+      nodes.push(buildTerminalProcessGroup(activeTerminal, permissionsSnapshot, groupKey));
     }
 
     container.hidden = false;

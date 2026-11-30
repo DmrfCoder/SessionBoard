@@ -121,6 +121,20 @@ function renderConversation(){
     groups[i].nextRealTime=t>=1e9?t:nextRealServerTime;
     if(t>=1e9)nextRealServerTime=t
   }
+  let latestUserTimeSec=0;
+  for(const m of items){
+    if(m?.role==='user'){
+      const ut=parseMsgTimeSec(m?.timestamp);
+      if(ut>latestUserTimeSec)latestUserTimeSec=ut;
+    }
+  }
+  for(const item of optimisticItems(selected)){
+    if(!SETTLED_STATES.has(item.state)){
+      const ot=parseMsgTimeSec(item.createdAt);
+      if(ot>latestUserTimeSec)latestUserTimeSec=ot;
+    }
+  }
+  try{globalThis.Tatai?.approvals?.setLatestUserMessageTime?.(selected,latestUserTimeSec)}catch(e){}
   // Settled follow-ups stay at their chronological position; active in-flight ones stay at the end.
   // Queued follow-ups are rendered in the dedicated #queued-panel card above the composer when present.
   const hideQueuedInStream=!!(typeof renderQueuedPanel==='function'&&typeof $==='function'&&$('queued-panel')&&!(typeof isShareGuest==='function'&&isShareGuest())&&currentTask?.provider!=='trae');
