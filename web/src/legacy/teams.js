@@ -551,6 +551,37 @@ async function openSessionTeamModal(sessionId) {
 
     const actions = document.createElement('div');
     actions.className = 'team-modal-actions';
+    if (isAlreadyTeam && !task?.is_team_root) {
+      const exitB = document.createElement('button');
+      exitB.type = 'button';
+      exitB.className = 'subtle-button';
+      exitB.disabled = submitting;
+      exitB.textContent = '退出多 Agent 模式';
+      exitB.style.marginRight = 'auto';
+      exitB.addEventListener('click', async () => {
+        submitting = true;
+        errText = '';
+        renderModal();
+        try {
+          const res = await fetch('/api/sessions/' + sessionId + '/team', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action: 'disable'}),
+          });
+          const data = await readJson(res);
+          if (!res.ok) throw new Error(data.error || '退出多 Agent 模式失败');
+          closeSessionTeamModal();
+          await refresh({silent: true});
+          if (selected === sessionId) await openTask(sessionId, true);
+          if (typeof showNotice === 'function') showNotice('已退出多 Agent 模式，恢复为单模型会话');
+        } catch (err) {
+          errText = err?.message || '退出失败';
+          submitting = false;
+          renderModal();
+        }
+      });
+      actions.append(exitB);
+    }
     const cancelB = document.createElement('button');
     cancelB.type = 'button';
     cancelB.className = 'subtle-button';

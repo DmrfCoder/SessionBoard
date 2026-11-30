@@ -1016,6 +1016,23 @@ def update_team_state(root_session_id, data_dir=None, **updates):
             conn.close()
 
 
+def disable_team_session(root_session_id, data_dir=None):
+    """Exit multi-agent mode for `root_session_id` and revert to single-model session."""
+    if not root_session_id:
+        return False
+    with _lock:
+        conn = _open_db(data_dir, write=True)
+        try:
+            with conn:
+                cur = conn.execute('DELETE FROM team_sessions WHERE root_session_id=?', (root_session_id,))
+                changed = cur.rowcount > 0
+            if changed:
+                _refresh_cache_locked(conn)
+            return changed
+        finally:
+            conn.close()
+
+
 def bind_worker_session(root_session_id, role_id, worker_session_id, provider, native_session_id=None, cursor_seq=0, data_dir=None):
     now = time.time()
     with _lock:

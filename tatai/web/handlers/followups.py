@@ -256,7 +256,14 @@ class FollowupHandlers:
             self.handle_antigravity_stop(session_id)
             return
         if provider == 'trae':
-            self.send_json(409, {'error': '请在 TRAE 原对话中终止当前任务'})
+            now = time.time()
+            with self.server.lock:
+                task = self.server.sessions.get(session_id)
+                if isinstance(task, dict) and task.get('status') == 'running':
+                    task.update(status='completed', status_pending=False, last_event='stopped_by_board', updated_at=now)
+            self.server.save_observed_sessions()
+            self.server.bump_event_seq()
+            self.send_json(200, {'ok': True, 'status': 'completed', 'notice': '已将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 中同步停止）'})
             return
         try:
             payload = self.read_browser_json(1024)

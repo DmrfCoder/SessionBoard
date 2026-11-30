@@ -2189,7 +2189,11 @@ def read_team_transcript(board, root_session_id):
             }
             img_ids = meta.get('image_ids') or []
             if img_ids:
-                msg['images'] = [f'/api/sessions/{root_session_id}/uploads/{iid}' for iid in img_ids]
+                msg['images'] = [
+                    {'url': f'/api/sessions/{root_session_id}/uploads/{iid}', 'alt': iid}
+                    for iid in img_ids
+                    if isinstance(iid, str) and iid
+                ]
             messages.append(msg)
         elif kind == 'plan':
             messages.append({

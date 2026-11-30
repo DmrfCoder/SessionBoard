@@ -244,6 +244,26 @@ class TeamHandlers:
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
                 return
 
+            if action == 'disable':
+                if not teams.is_team_session(session_id):
+                    self.send_json(400, {'error': '当前会话未处于多 Agent 协作模式'})
+                    return
+                if team_orchestrator.is_team_run_active(session_id):
+                    self.send_json(409, {'error': '请先停止当前正在运行的协同任务，再退出多 Agent 模式'})
+                    return
+                if task.get('is_team_root'):
+                    self.send_json(400, {'error': '从零新建的多 Agent 会话没有底层单模型原会话，如需单模型请直接新建普通会话'})
+                    return
+                teams.disable_team_session(session_id)
+                with self.server.lock:
+                    self.server.transcripts.pop(session_id, None)
+                    cur_t = self.server.sessions.get(session_id)
+                    if cur_t:
+                        cur_t['updated_at'] = time.time()
+                self.server.bump_event_seq()
+                self.send_json(200, {'ok': True, 'team': None})
+                return
+
             if action == 'retry':
                 if not teams.is_team_session(session_id):
                     self.send_json(400, {'error': '当前会话尚未开启多 Agent 协作'})

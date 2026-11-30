@@ -313,11 +313,31 @@ def refresh_display_metadata(board):
         time.sleep(20)
 
 
+def _trae_app_running():
+    """Return True if a TRAE desktop app main process is running on macOS; None if undetermined."""
+    import subprocess
+    try:
+        res = subprocess.run(
+            ['pgrep', '-f', '/Applications/Trae[^/]*.app/Contents/MacOS/'],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return res.returncode == 0
+    except OSError:
+        return None
+
+
 def reconcile_observed_status(board):
     """A restored running record remains running until its original host is read."""
     with board.lock:
         pending = [(sid, row.get('turn_id'), row.get('updated_at')) for sid, row in board.sessions.items()
             if row.get('status') == 'running' and row.get('status_pending') and codex_task(row)]
+        running_trae = [
+            (sid, row.get('updated_at'))
+            for sid, row in board.sessions.items()
+            if row.get('status') == 'running' and row.get('provider') == 'trae'
+        ]
     for sid, turn, updated in pending:
         try:
             native_session_idle(sid)
@@ -329,6 +349,18 @@ def reconcile_observed_status(board):
                     or current.get('turn_id') != turn or current.get('updated_at') != updated):
                 continue
             current.update(status='completed', status_pending=False, last_event='host_idle_verified', updated_at=time.time())
+    if running_trae and _trae_app_running() is False:
+        now = time.time()
+        changed_trae = False
+        with board.lock:
+            for sid, updated in running_trae:
+                current = board.sessions.get(sid)
+                if not current or current.get('status') != 'running' or current.get('updated_at') != updated:
+                    continue
+                current.update(status='completed', status_pending=False, last_event='host_exited', updated_at=now)
+                changed_trae = True
+        if changed_trae:
+            board.bump_event_seq()
     persist_observed(board)
 
 
