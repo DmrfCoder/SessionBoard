@@ -252,6 +252,33 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertEqual((status, value['status']), (202, 'stopping'))
         self.assertIn(self.sid, claude_state.claude_stops(self.board))
 
+    def test_stop_ends_a_board_cli_turn_lost_in_a_restart_at_once(self):
+        from tatai.hosts.claude import turns as claude_turns
+        self.hook('UserPromptSubmit', prompt='x')
+        started = claude_turns.SERVER_BOOTED_AT - 3600
+        self.board.sessions[self.sid].update(status='running', turn_id='claude-cli-req_mx1vdmq7_af3',
+                                             turn_started_at=started, prompt_at=started)
+        status, value = self.call('POST', f'/api/sessions/{self.sid}/interrupt', {},
+                                  origin=f'http://127.0.0.1:{paths.PORT}')
+        self.assertEqual((status, value['status']), (202, 'stopped'))
+        task = self.board.sessions[self.sid]
+        self.assertEqual((task['status'], task['last_event']), ('completed', 'orphaned_cli_turn'))
+        self.assertNotIn(self.sid, claude_state.claude_stops(self.board))
+
+    def test_restart_orphans_are_ended_but_live_or_new_turns_are_not(self):
+        from tatai.hosts.claude import turns as claude_turns
+        self.hook('UserPromptSubmit', prompt='x')
+        task = self.board.sessions[self.sid]
+        # Started after this server booted (its runner is this process's own): left alone.
+        task.update(status='running', turn_id='claude-cli-req_new_000000', turn_started_at=claude_turns.SERVER_BOOTED_AT + 1)
+        self.assertEqual(claude_turns.end_orphaned_cli_turns(self.board), [])
+        # A desktop App turn (not run by the board) is never touched.
+        task.update(turn_id='p1', turn_started_at=claude_turns.SERVER_BOOTED_AT - 3600)
+        self.assertEqual(claude_turns.end_orphaned_cli_turns(self.board), [])
+        task.update(turn_id='claude-cli-req_old_000000')
+        self.assertEqual(claude_turns.end_orphaned_cli_turns(self.board), [self.sid])
+        self.assertEqual((task['status'], task['last_error']), ('completed', claude_turns.ORPHANED_TURN_ERROR))
+
     def test_codex_only_maintenance_skips_claude_sessions(self):
         self.board.sessions[self.sid] = {'session_id': self.sid, 'provider': 'claude', 'status': 'running',
                                          'status_pending': True, 'updated_at': 1}

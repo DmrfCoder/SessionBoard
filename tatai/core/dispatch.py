@@ -337,6 +337,8 @@ def watch_waiting_followups(board):
     while True:
         try:
             retry_waiting_followups(board)
+            from tatai.hosts.claude.turns import end_orphaned_cli_turns
+            end_orphaned_cli_turns(board)
             dispatch_ready_cli_followups(board)
             expire_stale_sidecar_jobs(board)
         except Exception as exc:

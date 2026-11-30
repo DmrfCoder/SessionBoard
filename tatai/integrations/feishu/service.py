@@ -234,6 +234,9 @@ def _latest_turn_assistant_text(messages):
     return str((fallback or {}).get('text') or '').strip()
 
 
+_UNREADABLE = object()  # a transcript read that failed, as opposed to a turn without a final answer
+
+
 def _completion_key(task, final_msg):
     err = str(task.get('last_error') or '')
     if final_msg is not None:
@@ -2084,11 +2087,12 @@ class FeishuService:
         return items
 
     def _read_final_message(self, sid):
+        """The latest final answer, None when the turn has none, or _UNREADABLE when reading failed."""
         try:
             transcript = read_transcript(self.board, sid)
             return _final_assistant_message(transcript.get('messages') or [])
         except Exception:
-            return None
+            return _UNREADABLE
 
     def _read_question_context(self, sid):
         try:
@@ -2116,6 +2120,8 @@ class FeishuService:
                         changed = True
                 elif task.get('status') == 'completed':
                     final_msg = self._read_final_message(sid)
+                    if final_msg is _UNREADABLE:
+                        continue
                     key = _completion_key(task, final_msg)
                     if keys.get(sid) != key:
                         keys[sid] = key
@@ -2435,6 +2441,8 @@ class FeishuService:
         if task.get('status') == 'completed' and fstate.get('status') == 'completed' and fstate.get('confirmation_pending'):
             req_tag = str(fstate.get('client_request_id') or task.get('turn_id') or int(fstate.get('updated_at') or 0))
             final_msg = self._read_final_message(sid)
+            if final_msg is _UNREADABLE:
+                final_msg = None
             summary = _card_summary((final_msg or {}).get('text') or fstate.get('original_prompt') or '请确认上方模型对需求的复述后开始执行。', 2000)
             items.append({
                 'ckey': 'confirm:%s:%s' % (sid, req_tag),
@@ -2631,6 +2639,8 @@ class FeishuService:
             return
 
         final_msg = self._read_final_message(sid)
+        if final_msg is _UNREADABLE:
+            return  # e.g. a full disk failing reads: judge this turn on a later scan, never on a guess
         key = _completion_key(task, final_msg)
         now = self._clock()
         with self._state_lock:
@@ -2640,6 +2650,10 @@ class FeishuService:
                 return
             active = self._state.setdefault('active_sessions', [])
             was_active = sid in active
+            if previous is not None and not was_active and final_msg is None and not task.get('last_error'):
+                # An already-notified session whose answer briefly reads as missing (an empty or failing
+                # read) is not a new completion: re-keying it would send its old card again and again.
+                return
             started_at = self._state.get('started_at') or 0
             last_active = task.get('last_activity_at')
             historical_idle = isinstance(last_active, (int, float)) and 0 < last_active < now - 600

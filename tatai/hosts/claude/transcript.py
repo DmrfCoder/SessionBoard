@@ -1,4 +1,5 @@
 """Claude transcripts: the root session spliced with the board's CLI continuations."""
+from datetime import datetime
 import json
 from pathlib import Path
 
@@ -298,6 +299,40 @@ def _compute_claude_phased(formatted, open_turn, task=None):
     return messages, transcript_revision(messages, open_turn) + tool_total * 2 + mrev, cur_metrics
 
 
+def _item_epoch(item):
+    value = item.get('timestamp') if isinstance(item, dict) else None
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
+
+
+def _fork_splice_start(child_items, seg):
+    """Where a forked board CLI child's own turns begin inside its transcript.
+
+    `fork_msg_count` counts the root's items at fork time, which is right only when the
+    fork copies the whole history. After a compaction Claude forks just the tail since the
+    last compact boundary, so that count can lie past the child's end and hide every new
+    turn. The copied items keep their original timestamps, so the child's own turns are
+    the ones written at or after the fork.
+    """
+    start = max(0, int(seg.get('fork_msg_count') or 0))
+    created = seg.get('created_at')
+    if seg.get('mode') != 'fork' or not isinstance(created, (int, float)):
+        return start
+    if start <= len(child_items):
+        before = _item_epoch(child_items[start - 1]) if start else None
+        if before is None or before < created - 2:
+            return start  # the count lands right after the copied history: trust it
+    for index, item in enumerate(child_items):
+        stamp = _item_epoch(item)
+        if stamp is not None and stamp >= created - 2:
+            return index
+    return len(child_items)
+
+
 def read_claude_transcript(board, session_id):
     """Read and splice the root Claude transcript with any forked board CLI continuations."""
     with board.lock:
@@ -329,7 +364,7 @@ def read_claude_transcript(board, session_id):
             if child_path is None:
                 continue
             child_entry = _sync_claude_file_entry(board, f'claude:{cli_id}', child_path)
-            start = max(0, int(seg.get('fork_msg_count') or 0))
+            start = _fork_splice_start(child_entry['items'], seg)
             end = seg.get('child_end_msg')
             anchor = int(seg.get('app_anchor_count') or 0)
             seg_sigs.append((

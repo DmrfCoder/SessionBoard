@@ -1034,6 +1034,30 @@ class FeishuQuestionAndNotificationTests(_FeishuBoardFixture):
         self.assertEqual(c3['header']['template'], 'red')
         self.assertIn('build crashed', json.dumps(c3, ensure_ascii=False))
 
+    def test_flapping_transcript_reads_never_resend_an_old_completion(self):
+        # A full disk makes transcript reads fail on and off; each flip must not look like a new completion.
+        from tatai.integrations.feishu import service as feishu_service
+        sid = self.add_session(SID_CLAUDE, provider='claude', endpoint='claude_cli', status='running',
+                               title='核心构建', project='alpha-app')['session_id']
+        self.enable_feishu(categories={'completion': True, 'approval': True, 'question': True, 'error': False},
+                           endpoints=['claude_cli'], projects=['alpha-app'])
+        service = self.board.feishu_service()
+        service.scan_once()
+        answer = {'role': 'assistant', 'phase': 'final_answer', 'text': '完成了', 'timestamp': 't1'}
+        reads = [answer]
+        with patch.object(service, '_read_final_message', side_effect=lambda _sid: reads[0]):
+            self.now[0] += 20
+            with self.board.lock:
+                self.board.sessions[sid].update(status='completed', turn_id='turn_1', last_activity_at=self.now[0])
+            service.scan_once()
+            wait_until(lambda: len(self.platform.calls('POST', MSG_PATH)) == 1)
+            for value in (feishu_service._UNREADABLE, None, answer, None, feishu_service._UNREADABLE, answer):
+                reads[0] = value
+                self.now[0] += 30
+                service.scan_once()
+            time.sleep(0.2)
+            self.assertEqual(len(self.platform.calls('POST', MSG_PATH)), 1, 'one completion, one card')
+
     def test_multi_question_selection_confirmation_and_codex_app_question_in_feishu(self):
         sid_agy = self.add_session(SID_AGY, provider='antigravity', endpoint='antigravity_cli', status='running',
                                    title='多题决策测试')['session_id']

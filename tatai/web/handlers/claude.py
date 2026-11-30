@@ -261,10 +261,21 @@ class ClaudeHandlers:
                     followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
                 self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已立即终止当前 Claude CLI 任务。'})
                 return
+            orphaned = str(task.get('turn_id') or '').startswith('claude-cli-')
             if task.get('status') != 'running':
                 self.send_json(409, {'error': '当前没有正在执行的任务'})
                 return
-            claude_stops(self.server)[session_id] = time.time()
+            if not orphaned:
+                claude_stops(self.server)[session_id] = time.time()
+        if orphaned:
+            # A board CLI turn without a live runner: its process is gone, so there is nothing to wait for.
+            from tatai.hosts.claude.turns import end_orphaned_cli_turns
+            if end_orphaned_cli_turns(self.server, session_id=session_id):
+                self.send_json(202, {'ok': True, 'status': 'stopped',
+                                     'notice': '这一轮的后台进程已不在（看板或电脑重启过），已直接结束。'})
+                return
+            with self.server.lock:
+                claude_stops(self.server)[session_id] = time.time()
         self.send_json(202, {'ok': True, 'status': 'stopping',
                              'notice': '已请求停止：Claude 桌面会话做完当前这一步就会停下。'})
 

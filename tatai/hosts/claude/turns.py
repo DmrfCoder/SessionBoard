@@ -181,3 +181,44 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
     followup_outbox.sync_from_followup(session_id, request_id, status='running')
     runner.start()
     return runner
+
+
+# Board CLI turns live only as runner objects inside this server process: a turn that started before
+# this process booted has no runner and no `claude -p` any more (the board or the Mac restarted).
+SERVER_BOOTED_AT = time.time()
+ORPHANED_TURN_ERROR = '这一轮的后台进程已不在（看板或电脑重启过），没有完成；需要的话请重新发送。'
+
+
+def end_orphaned_cli_turns(board, *, session_id=None, now=None):
+    """End board CLI turns whose runner was lost in a restart, so stops and queued messages can proceed."""
+    from tatai.core.followup_state import _is_cli_runner
+    from tatai.core.observed import persist_observed
+
+    now = time.time() if now is None else now
+    ended = []
+    with board.lock:
+        for sid, task in list(board.sessions.items()):
+            if session_id is not None and sid != session_id:
+                continue
+            turn = str(task.get('turn_id') or '')
+            if task.get('provider') != 'claude' or task.get('status') != 'running' or not turn.startswith('claude-cli-'):
+                continue
+            followup = board.followups.get(sid)
+            if isinstance(followup, dict) and _is_cli_runner(followup.get('bridge')):
+                continue
+            started = task.get('turn_started_at') or task.get('prompt_at') or task.get('last_activity_at') or 0
+            if not isinstance(started, (int, float)) or started >= SERVER_BOOTED_AT:
+                continue  # started by this process: its runner is tracked elsewhere, leave it alone
+            task.pop('turn_started_at', None)
+            task.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
+                        last_event='orphaned_cli_turn', last_error=ORPHANED_TURN_ERROR)
+            claude_stops(board).pop(sid, None)
+            ended.append((sid, turn[len('claude-cli-'):]))
+    for sid, request_prefix in ended:
+        for item in followup_outbox.list_unlanded(sid):
+            request_id = item.get('requestId') or ''
+            if request_prefix and request_id[:16] == request_prefix:
+                followup_outbox.sync_from_followup(sid, request_id, status='failed', error=ORPHANED_TURN_ERROR)
+    if ended:
+        persist_observed(board)
+    return [sid for sid, _ in ended]
