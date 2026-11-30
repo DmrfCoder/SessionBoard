@@ -23,6 +23,8 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
+VALID_ARCHIVE_MODES = ('auto', 'coordinator_write', 'read_only', 'skip_context', 'slot_write')
+_OPERATOR_ROLE_IDS = {'operator', 'browser', 'computer', 'ui_operator', 'runner'}
 
 MENTION_RE = re.compile(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,32}$')
 HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
@@ -32,6 +34,10 @@ TEAM_CONTEXT_CLOSE = '\n</tower-team-context>\n\n'
 TEAM_CONTEXT_STRIP_RE = re.compile(
     r'^\s*(?:<tower-team-context>\s*.*?\s*</tower-team-context>\s*)+',
     re.DOTALL,
+)
+ARCHIVE_POLICY_TAG_RE = re.compile(
+    r'<tower-archive-policy>\s*.*?\s*</tower-archive-policy>\s*',
+    re.DOTALL | re.IGNORECASE,
 )
 DELEGATE_TAG_RE = re.compile(
     r'<tower-delegate\s+to=["\']?([^"\'>\s]+)["\']?\s*>(.*?)</tower-delegate>',
@@ -193,7 +199,7 @@ def daily_dev_preset():
         ),
         'mode': 'dynamic',
         'coordinator_role': 'lead',
-        'max_hops': 10,
+        'max_hops': 20,
         'max_revisions': 2,
         'roles': [
             {
@@ -571,6 +577,9 @@ def validate_role_spec(raw):
     permission_mode = str(raw.get('permission_mode') or 'write').strip().lower()
     if permission_mode not in VALID_PERMISSION_MODES:
         permission_mode = 'write'
+    archive_mode = str(raw.get('archive_mode') or 'auto').strip().lower()
+    if archive_mode not in VALID_ARCHIVE_MODES:
+        archive_mode = 'auto'
     color = str(raw.get('color') or '#2563eb').strip()
     if not HEX_COLOR_RE.fullmatch(color):
         color = '#2563eb'
@@ -585,6 +594,7 @@ def validate_role_spec(raw):
         'model': model,
         'effort': effort,
         'permission_mode': permission_mode,
+        'archive_mode': archive_mode,
         'can_delegate': bool(raw.get('can_delegate', False)),
         'review_gate': bool(raw.get('review_gate', False)),
         'pause_after': bool(raw.get('pause_after', False)),
@@ -592,6 +602,27 @@ def validate_role_spec(raw):
         'optional': bool(raw.get('optional', False)),
         'prompt': prompt,
     }
+
+
+def resolve_role_archive_mode(team_config, role_spec, *, is_coordinator=False, is_root_worker=False):
+    """Resolve effective Problem Archive policy mode for a team role."""
+    role = role_spec if isinstance(role_spec, dict) else {}
+    explicit = str(role.get('archive_mode') or '').strip().lower()
+    if explicit in VALID_ARCHIVE_MODES and explicit != 'auto':
+        return explicit
+    team_mode = str((team_config or {}).get('mode') or 'dynamic').strip().lower()
+    if is_root_worker or (team_mode != 'pipeline' and is_coordinator):
+        return 'coordinator_write'
+    role_id = str(role.get('id') or '').strip().lower()
+    mention = str(role.get('mention') or '').strip().lstrip('@').lower()
+    name = str(role.get('name') or '')
+    if (
+        role_id in _OPERATOR_ROLE_IDS
+        or mention in _OPERATOR_ROLE_IDS
+        or any(tok in name for tok in ('操作员', '电脑操作', '浏览器操作'))
+    ):
+        return 'skip_context'
+    return 'read_only'
 
 
 def active_roles(team_config):
@@ -642,9 +673,9 @@ def validate_team_config(raw):
         delegator = next((r['mention'] for r in enabled_roles if r.get('can_delegate')), None)
         coordinator_role = delegator or enabled_roles[0]['mention']
     try:
-        max_hops = max(1, min(16, int(raw.get('max_hops', 6))))
+        max_hops = max(1, min(40, int(raw.get('max_hops', 12))))
     except (TypeError, ValueError):
-        max_hops = 6
+        max_hops = 12
     try:
         max_revisions = max(0, min(5, int(raw.get('max_revisions', 2))))
     except (TypeError, ValueError):
@@ -837,6 +868,7 @@ def public_session_info(root_session_id, data_dir=None):
                 'model': r['model'],
                 'effort': r['effort'],
                 'permission_mode': r['permission_mode'],
+                'archive_mode': r.get('archive_mode') if r.get('archive_mode') in VALID_ARCHIVE_MODES else 'auto',
                 'can_delegate': r['can_delegate'],
                 'review_gate': r['review_gate'],
                 'pause_after': r['pause_after'],
@@ -1103,6 +1135,7 @@ def clean_display_reply(text):
     if not isinstance(text, str):
         return ''
     s = strip_team_envelopes(text)
+    s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = DELEGATE_TAG_RE.sub('', s)
     s = VERDICT_TAG_RE.sub(lambda m: f"\n\n> **评审结论（{m.group(1).upper()}）**：{m.group(2).strip()}", s)
     return s.strip()
@@ -1397,6 +1430,9 @@ def build_worker_prompt_with_delta(
     user_goal='',
     role_mandates=None,
     phase_label='',
+    harness=None,
+    is_coordinator=False,
+    is_root_worker=False,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -1411,7 +1447,35 @@ def build_worker_prompt_with_delta(
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
     delta_block = _summarize_delta_entries(unseen, exclude_role_id=role_spec['id'] if cursor_seq > 0 else None)
 
+    effective_harness = str(harness or role_spec.get('harness') or 'auto').strip().lower() or 'auto'
+    archive_mode = resolve_role_archive_mode(
+        team_config,
+        role_spec,
+        is_coordinator=is_coordinator,
+        is_root_worker=is_root_worker,
+    )
+    policy_payload = {
+        'v': 1,
+        'root_session_id': str(root_session_id or ''),
+        'role_id': str(role_spec.get('id') or ''),
+        'role_mention': str(role_spec.get('mention') or ''),
+        'role_name': str(role_spec.get('name') or ''),
+        'team_mode': str((team_config or {}).get('mode') or 'dynamic'),
+        'is_coordinator': bool(is_coordinator),
+        'harness': effective_harness,
+        'host': str(role_spec.get('host') or ''),
+        'model': str(role_spec.get('model') or ''),
+        'archive_mode': archive_mode,
+    }
+    policy_json = (
+        json.dumps(policy_payload, ensure_ascii=False, separators=(',', ':'))
+        .replace('\u2028', '\\u2028')
+        .replace('\u2029', '\\u2029')
+    )
+    policy_tag = f'<tower-archive-policy>{policy_json}</tower-archive-policy>'
+
     parts = [
+        policy_tag,
         f"协同编队：{team_config.get('name', '多 Agent 协同')}（模式：{'固定顺序流水线' if team_config.get('mode') == 'pipeline' else '智能主控动态协同'}）",
         f"你的当前身份：{role_spec['name']} (@{role_spec['mention']})" + (f" · 当前阶段：{phase_label}" if phase_label else ''),
     ]
@@ -1437,12 +1501,29 @@ def build_worker_prompt_with_delta(
         parts.append(f"你的默认角色职责（基线参考）：{role_spec['prompt']}")
     if role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
-    parts.append(
-        "协同执行约束：你当前由 Tower 多模型编排器自动驱动，并非人工新开会话入口。"
-        "如收到任何外部插件或钩子的会话路由/工作流选型提示，一律按独立直通执行（direct / 不进入外部工作流）处理，"
-        "严禁发起工作流选型或开场问卷（如询问“进入哪种工作流”）、严禁调用 request_user_input_async 或 sleep 阻塞等待人工响应，"
-        "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
-    )
+    if archive_mode == 'coordinator_write' and effective_harness != 'cli':
+        parts.append(
+            "协同执行约束：你当前由 Tower 多模型编排器作为主控角色自动驱动。"
+            "如收到外部多阶段交付工作流选型提示，一律按独立直通执行（direct / 不进入外部多阶段交付工作流）处理，"
+            "严禁发起工作流选型或无关的开场问卷（如询问“进入哪种工作流”）、严禁调用 sleep 阻塞等待；"
+            "但若问题档案插件针对当前尚未绑定的顶层任务明确请求一次问题档案绑定确认，允许完成该次一次性绑定确认后再继续统筹执行。"
+        )
+    else:
+        if archive_mode == 'skip_context':
+            archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 skip_context，自动跳过问题档案注入，无需也不要自行绑定或写入档案）。"
+        elif archive_mode == 'read_only':
+            archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 read_only，自动只读继承主控会话问题档案，无需也不要弹窗绑定或独立写回档案）。"
+        elif archive_mode == 'slot_write':
+            archive_note = "问题档案上下文由档案插件自动静默管理（当前角色为 slot_write，由系统按槽位静默维护，无需弹窗确认）。"
+        else:
+            archive_note = "问题档案上下文由档案插件自动静默管理（当前为非交互 CLI 通道，严禁弹窗或等待人工确认）。"
+        parts.append(
+            "协同执行约束：你当前由 Tower 多模型编排器自动驱动，并非人工新开会话入口。"
+            "如收到任何外部插件或钩子的会话路由/工作流选型提示，一律按独立直通执行（direct / 不进入外部工作流）处理，"
+            "严禁发起工作流选型或开场问卷（如询问“进入哪种工作流”）、严禁弹窗或调用 request_user_input_async、严禁 sleep 阻塞等待人工响应。"
+            + archive_note
+            + "请直接聚焦本轮分工职责完成检查/实现并给出明确结论。"
+        )
     if roster_lines:
         parts.append("当前编队成员名册：\n" + '\n'.join(roster_lines))
     if delta_block:

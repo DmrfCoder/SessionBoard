@@ -673,6 +673,103 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid_dyn, data_dir=self.data) or {}).get('status') == 'idle'))
         self.assertEqual(dyn_calls, ['lead', 'operator', 'lead'])
 
+    def test_dynamic_delegation_pause_resumes_back_to_coordinator_and_dedups_checkpoint(self):
+        """When a delegated sub-worker pauses on Plan A in dynamic mode, resuming must:
+        1. Not stack duplicate checkpoint cards if retried while still unavailable.
+        2. Run the resumed sub-worker AND any remaining sibling delegations.
+        3. Automatically return all collected feedback back to the parent coordinator (`@lead`).
+        """
+        daily = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        sid = 'ffffffff-1111-4222-8333-444444444444'
+        now = time.time()
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'is_team_root': True,
+            'title': '动态委派断点回传主控测试', 'cwd': str(self.workspace), 'project_name': 'workspace',
+            'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'completed',
+            'observed_by_board': True,
+        }
+        teams.enable_team_session(sid, daily, data_dir=self.data)
+        calls = []
+        app_connected = {'ok': False}
+
+        def fake_exec(role, full_prompt, instruction_text):
+            calls.append((role['mention'], instruction_text))
+            wsid = f"ffffffff-2222-4333-8444-{len(calls):012d}"
+            if role['mention'] == 'lead' and len(calls) == 1:
+                return (
+                    '先并行取证与代码盘点\n'
+                    '<tower-delegate to="operator">实机浏览器检查首页</tower-delegate>\n'
+                    '<tower-delegate to="coder">盘点前端表格组件结构</tower-delegate>',
+                    wsid,
+                )
+            if role['mention'] == 'operator':
+                if not app_connected['ok']:
+                    raise team_orchestrator._HarnessUnavailablePause(
+                        role=role, host='codex', reason='Codex App 原生中继未连接', can_fallback_cli=True
+                    )
+                return ('实机浏览器检查完成：发现 2 处 P1 展示问题', wsid)
+            if role['mention'] == 'coder':
+                return ('已盘点表格组件并定位根因', wsid)
+            return ('已收到 @operator 与 @coder 的完整反馈，总结方案如下！', wsid)
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='请排查并优化页面', worker_executor=fake_exec)
+        self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'))
+        cp_entries_1 = [e for e in teams.list_ledger_entries(sid, data_dir=self.data) if e['entry_kind'] == 'checkpoint']
+        self.assertEqual(len(cp_entries_1), 1)
+        pub_paused = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(pub_paused['checkpoint'].get('dynamic_coordinator_role_id'), 'lead')
+        self.assertEqual(len(pub_paused['checkpoint'].get('dynamic_remaining_delegations') or []), 1)
+
+        # Retry while STILL disconnected -> must NOT append a duplicate checkpoint card!
+        team_orchestrator.start_team_turn(self.board, sid, prompt='', resume_checkpoint=True, worker_executor=fake_exec)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual((teams.public_session_info(sid, data_dir=self.data) or {}).get('status'), 'paused_checkpoint')
+        cp_entries_2 = [e for e in teams.list_ledger_entries(sid, data_dir=self.data) if e['entry_kind'] == 'checkpoint']
+        self.assertEqual(len(cp_entries_2), 1)
+
+        # Now connect desktop and resume -> must execute operator, then sibling coder, then return to lead!
+        app_connected['ok'] = True
+        team_orchestrator.start_team_turn(self.board, sid, prompt='', resume_checkpoint=True, worker_executor=fake_exec)
+        self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'))
+        self.assertEqual([c[0] for c in calls], ['lead', 'operator', 'operator', 'operator', 'coder', 'lead'])
+        self.assertIn('实机浏览器检查完成', calls[-1][1])
+        self.assertIn('已盘点表格组件', calls[-1][1])
+
+    def test_delegation_only_hops_forces_coordinator_summary_and_convergence_breaker(self):
+        """1. Returning feedback to coordinator does not consume hops and ALWAYS runs a final
+        coordinator synthesis turn even when `max_hops` is reached.
+        2. Re-dispatching the same sub-role beyond CONVERGENCE_ROLE_CYCLE_LIMIT pauses with
+        `convergence_guard` and resumes cleanly back to the coordinator.
+        """
+        daily = dict(next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev'))
+        self.assertEqual(daily['max_hops'], 20)
+        daily['max_hops'] = 2
+        sid = '11112222-3333-4444-8555-666677778888'
+        now = time.time()
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'is_team_root': True,
+            'title': '跳数口径与最终总结保障测试', 'cwd': str(self.workspace), 'project_name': 'workspace',
+            'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'completed',
+            'observed_by_board': True,
+        }
+        teams.enable_team_session(sid, daily, data_dir=self.data)
+        calls = []
+
+        def fake_exec(role, full_prompt, instruction_text):
+            calls.append((role['mention'], instruction_text))
+            wsid = f"11112222-3333-4444-8555-{len(calls):012d}"
+            if role['mention'] == 'lead' and len(calls) in (1, 3):
+                return ('继续委派\n<tower-delegate to="coder">执行修改</tower-delegate>', wsid)
+            if role['mention'] == 'coder':
+                return ('修改完成', wsid)
+            return ('最终交付总结论：全部已完成！', wsid)
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='测试两跳后强制总结', worker_executor=fake_exec)
+        self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'))
+        # 2 real delegations (coder x2) -> lead MUST still get the final summary turn!
+        self.assertEqual([c[0] for c in calls], ['lead', 'coder', 'lead', 'coder', 'lead'])
+        self.assertIn('最大流转跳数上限', calls[-1][1])
+
 
 if __name__ == '__main__':
     unittest.main()

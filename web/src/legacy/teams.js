@@ -711,8 +711,9 @@ function renderTeamEventCard(item, sessionId) {
   if (tm.kind === 'checkpoint') {
     const cpKind = tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
     const isHarnessPause = cpKind === 'harness_unavailable';
+    const isConvergencePause = cpKind === 'convergence_guard';
     const card = document.createElement('section');
-    card.className = 'team-checkpoint-card' + (isHarnessPause ? ' is-warning' : '');
+    card.className = 'team-checkpoint-card' + ((isHarnessPause || isConvergencePause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
     if (isHarnessPause) {
@@ -721,6 +722,13 @@ function renderTeamEventCard(item, sessionId) {
       title.textContent = `桌面原生通道未连接 · @${tm.blocked_role_mention || '成员'}`;
       const detail = document.createElement('div');
       detail.textContent = item.text || tm.reason || '当前角色要求的桌面原生通道暂不可用，请连接桌面端后重试。';
+      textWrap.append(title, detail);
+    } else if (isConvergencePause) {
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = `多轮未收敛 · 自动熔断保护（@${tm.next_role_mention || '成员'}）`;
+      const detail = document.createElement('div');
+      detail.textContent = item.text || tm.reason || '同一角色连续多轮仍未收敛，已自动暂停等待你的决策。';
       textWrap.append(title, detail);
     } else {
       textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
@@ -747,6 +755,13 @@ function renderTeamEventCard(item, sessionId) {
           cliBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', 'cli'));
           act.append(cliBtn);
         }
+      } else if (isConvergencePause) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = `继续执行下一轮（@${tm.next_role_mention || '成员'}）`;
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        act.append(btn);
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';

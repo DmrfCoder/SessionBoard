@@ -24,7 +24,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import teams
+from tatai.core import archive_bridge, teams
 from tatai.core.approvals.policy import TURBO as TIER_TURBO
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
 from tatai.core.observed import persist_observed
@@ -56,7 +56,9 @@ from tatai.hosts.codex.turns import launch_codex_followup
 _active_runs_lock = threading.Lock()
 _active_stop_events = {}  # root_session_id -> threading.Event
 
-WORKER_STEP_TIMEOUT = 1800.0  # 30 min max active compute per step (paused during user approval/question waits)
+WORKER_STEP_TIMEOUT = 7200.0  # 2h hard ceiling for actively progressing coding/testing steps
+WORKER_IDLE_TIMEOUT = 1800.0  # 30m inactivity/stall timeout when zero activity heartbeats arrive
+CONVERGENCE_ROLE_CYCLE_LIMIT = 4  # Pause and ask user if the same sub-role is re-dispatched > 4 times in one turn
 
 
 class _HarnessUnavailablePause(Exception):
@@ -322,6 +324,7 @@ def _launch_or_resume_codex_worker(
                     'cwd': cwd,
                     'created_by_board': True,
                     'observed_by_board': True,
+                    'is_team_worker': True,
                     'status_pending': False,
                     'origin': 'app',
                     'endpoint': 'codex_app',
@@ -391,6 +394,7 @@ def _launch_or_resume_codex_worker(
                 'cwd': cwd,
                 'created_by_board': True,
                 'observed_by_board': True,
+                'is_team_worker': True,
                 'status_pending': False,
                 'origin': 'board',
                 'endpoint': 'codex_cli',
@@ -548,6 +552,7 @@ def _launch_or_resume_claude_worker(
                 'status_pending': False,
                 'created_by_board': True,
                 'observed_by_board': True,
+                'is_team_worker': True,
                 'origin': 'board',
                 'endpoint': 'claude_cli',
             }
@@ -613,30 +618,25 @@ def _launch_or_resume_antigravity_worker(
     sidecar = antigravity_sidecar(board)
     direct = direct_bridge_available()
     app_ready = direct or sidecar.is_connected()
+    if use_app and not app_ready:
+        # Absorb brief sidecar reconnect blips before pausing.
+        for _ in range(10):
+            time.sleep(0.4)
+            direct = direct_bridge_available()
+            if direct or sidecar.is_connected():
+                app_ready = True
+                break
     cli_available = bool(antigravity_launch.resolve_agy())
-    if effective_harness == 'app' and not app_ready:
+    if use_app and not app_ready:
         raise _HarnessUnavailablePause(
             role=role,
             host='antigravity',
             reason=(
-                f"角色「{role['name']}」（@{role['mention']}）指定了 Antigravity 桌面直连通道，"
-                f"但当前 Antigravity 桌面桥接未连接（请打开 Antigravity 并启用「{identity.ANTIGRAVITY_SIDECAR_TITLE}」）。"
+                f"角色「{role['name']}」（@{role['mention']}）当前使用 Antigravity 桌面直连通道，"
+                f"但 Antigravity 桌面桥接暂未连接（请确认 Antigravity 桌面端已打开并启用「{identity.ANTIGRAVITY_SIDECAR_TITLE}」）。"
             ),
             can_fallback_cli=cli_available,
         )
-    if use_app and not app_ready and effective_harness == 'auto':
-        if cli_available:
-            use_app = False
-        else:
-            raise _HarnessUnavailablePause(
-                role=role,
-                host='antigravity',
-                reason=(
-                    f"Antigravity 桌面桥接未连接且本机未安装 agy 命令行，请先打开 Antigravity 桌面端"
-                    f"并启用「{identity.ANTIGRAVITY_SIDECAR_TITLE}」后重试。"
-                ),
-                can_fallback_cli=False,
-            )
 
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or [], tool='read_file'))
@@ -710,7 +710,10 @@ def _launch_or_resume_antigravity_worker(
             if not bound_sid:
                 raise RuntimeError('Antigravity 子会话未及时绑定 ID')
             with board.lock:
-                native_id = (board.sessions.get(bound_sid) or {}).get('native_session_id') or conv_id
+                bound_task = board.sessions.get(bound_sid)
+                if isinstance(bound_task, dict):
+                    bound_task['is_team_worker'] = True
+                native_id = (bound_task or {}).get('native_session_id') or conv_id
             teams.bind_worker_session(root_sid, role['id'], bound_sid, 'antigravity', native_id)
             return bound_sid, 0, 'app'
 
@@ -741,6 +744,7 @@ def _launch_or_resume_antigravity_worker(
                     'status_pending': False,
                     'created_by_board': True,
                     'observed_by_board': True,
+                    'is_team_worker': True,
                     'origin': 'board',
                     'endpoint': 'antigravity_cli',
                 }
@@ -832,7 +836,10 @@ def _launch_or_resume_antigravity_worker(
 def _await_worker_completion(board, worker_sid, stop_event, *, is_root_worker=False):
     """Wait for `worker_sid` to settle into `completed` or `failed`, respecting stop_event."""
     active_elapsed = 0.0
+    idle_elapsed = 0.0
+    last_activity_marker = None
     last_tick = time.monotonic()
+    waiting_relay_since = None
     # Give fresh launches a brief window to flip status to running
     time.sleep(0.35)
     while True:
@@ -841,10 +848,7 @@ def _await_worker_completion(board, worker_sid, stop_event, *, is_root_worker=Fa
         now_m = time.monotonic()
         dt = now_m - last_tick
         last_tick = now_m
-        if not _worker_waiting_on_human(board, worker_sid):
-            active_elapsed += dt
-        if active_elapsed > WORKER_STEP_TIMEOUT:
-            raise RuntimeError('当前角色执行超时')
+        waiting_human = _worker_waiting_on_human(board, worker_sid)
         with board.lock:
             wtask = board.sessions.get(worker_sid) or {}
             fstate = board.followups.get(worker_sid) or {}
@@ -853,12 +857,34 @@ def _await_worker_completion(board, worker_sid, stop_event, *, is_root_worker=Fa
             f_status = fstate.get('status')
             f_err = fstate.get('error')
             f_stopped = fstate.get('stopped')
+            activity_marker = (
+                wtask.get('last_activity_at'),
+                wtask.get('updated_at'),
+                fstate.get('updated_at'),
+            )
+        if activity_marker != last_activity_marker:
+            last_activity_marker = activity_marker
+            idle_elapsed = 0.0
+        if not waiting_human:
+            active_elapsed += dt
+            idle_elapsed += dt
+        if idle_elapsed > WORKER_IDLE_TIMEOUT:
+            raise RuntimeError('当前角色长时间无响应（已超时）')
+        if active_elapsed > WORKER_STEP_TIMEOUT:
+            raise RuntimeError('当前角色执行超时')
         if f_status == 'failed':
             if f_stopped or stop_event.is_set():
                 raise InterruptedError('协同任务已停止')
             raise RuntimeError(f_err or '子角色执行失败')
         if f_status == 'canceled':
             raise InterruptedError('协同任务已取消')
+        if f_status == 'waiting_relay':
+            if waiting_relay_since is None:
+                waiting_relay_since = now_m
+            elif now_m - waiting_relay_since >= 15.0:
+                raise RuntimeError(f_err or '桌面原生中继暂不可用，消息未发送')
+        else:
+            waiting_relay_since = None
         f_busy = f_status in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}
         if is_root_worker:
             still_busy = f_busy or (w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'})
@@ -867,6 +893,72 @@ def _await_worker_completion(board, worker_sid, stop_event, *, is_root_worker=Fa
         if not still_busy:
             return
         time.sleep(0.35)
+
+
+def _should_call_archive_bridge(worker_executor):
+    """Avoid real localhost HTTP calls from unit tests using `worker_executor` unless explicitly pointed at a test URL."""
+    if callable(worker_executor) and not os.environ.get('LARKAI_BACKEND_URL'):
+        return False
+    return True
+
+
+def _notify_role_delegation(
+    board,
+    root_sid,
+    team_cfg,
+    role,
+    worker_sid,
+    *,
+    archive_mode,
+    actual_harness,
+    cwd='',
+    worker_executor=None,
+):
+    if not worker_sid or not _should_call_archive_bridge(worker_executor):
+        return None
+    eff_harness = actual_harness or role.get('harness') or 'auto'
+    try:
+        resp = archive_bridge.notify_worker_delegation(
+            worker_sid,
+            root_session_id=root_sid,
+            role_spec=role,
+            archive_mode=archive_mode,
+            host=role.get('host') or '',
+            model=role.get('model') or '',
+            harness=eff_harness,
+            team_mode=(team_cfg or {}).get('mode') or 'dynamic',
+            workspace=cwd or '',
+        )
+    except Exception:
+        return None
+    if isinstance(resp, dict) and resp.get('l4_blocked'):
+        blocked_reason = str(resp.get('blocked_reason') or resp.get('reason') or '').strip()
+        detail = f"（原因：{blocked_reason}）" if blocked_reason else ''
+        warning_text = (
+            f"⚠️ 安全隔离提示：当前问题档案为 L4 高敏级别，"
+            f"已阻断向 @{role['mention']}（{role['name']}）注入 L4 问题档案上下文，"
+            f"因为其模型或执行通道不符合 L4 合规要求{detail}。"
+        )
+        teams.append_ledger_entry(
+            root_sid,
+            'system',
+            warning_text,
+            role_id=role['id'],
+            meta={
+                'event': 'l4_archive_blocked',
+                'l4_blocked': True,
+                'blocked_reason': blocked_reason,
+                'role_name': role['name'],
+                'mention': role['mention'],
+                'color': role.get('color') or '#dc2626',
+                'host': role.get('host') or '',
+                'harness': eff_harness,
+                'model': role.get('model') or '',
+                'worker_session_id': worker_sid,
+            },
+        )
+        board.bump_event_seq()
+    return resp
 
 
 def _execute_role_step(
@@ -896,6 +988,20 @@ def _execute_role_step(
     existing_worker = (info['workers'] if info else {}).get(role['id'])
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
 
+    coord_key = team_cfg.get('coordinator_role')
+    is_coordinator = (team_cfg.get('mode') != 'pipeline') and bool(
+        coord_key and (role.get('id') == coord_key or role.get('mention') == coord_key)
+    )
+    existing_worker_sid = (existing_worker or {}).get('worker_session_id')
+    is_root_worker = bool(existing_worker_sid and existing_worker_sid == root_sid)
+    planned_harness = harness_override or role.get('harness') or 'auto'
+    archive_mode = teams.resolve_role_archive_mode(
+        team_cfg,
+        role,
+        is_coordinator=is_coordinator,
+        is_root_worker=is_root_worker,
+    )
+
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -907,6 +1013,9 @@ def _execute_role_step(
         user_goal=user_goal,
         role_mandates=role_mandates,
         phase_label=phase_label,
+        harness=planned_harness,
+        is_coordinator=is_coordinator,
+        is_root_worker=is_root_worker,
     )
 
     with board.lock:
@@ -923,7 +1032,7 @@ def _execute_role_step(
         root_sid,
         status='running',
         active_role_id=role['id'],
-        active_harness=harness_override or role.get('harness') or 'auto',
+        active_harness=planned_harness,
         active_task_brief=brief_text,
         stage_index=step_index,
         total_stages=total_steps,
@@ -932,11 +1041,32 @@ def _execute_role_step(
     )
     board.bump_event_seq()
 
-    actual_harness = harness_override or role.get('harness') or 'auto'
+    actual_harness = planned_harness
     if callable(worker_executor):
         raw_reply, worker_sid = worker_executor(role, full_prompt, instruction_text)
         if worker_sid:
             teams.bind_worker_session(root_sid, role['id'], worker_sid, role['host'], worker_sid)
+            eff_archive_mode = (
+                teams.resolve_role_archive_mode(
+                    team_cfg,
+                    role,
+                    is_coordinator=is_coordinator,
+                    is_root_worker=True,
+                )
+                if (worker_sid == root_sid and not is_root_worker)
+                else archive_mode
+            )
+            _notify_role_delegation(
+                board,
+                root_sid,
+                team_cfg,
+                role,
+                worker_sid,
+                archive_mode=eff_archive_mode,
+                actual_harness=actual_harness,
+                cwd=cwd,
+                worker_executor=worker_executor,
+            )
     else:
         host = role['host']
         if host == 'codex':
@@ -964,6 +1094,27 @@ def _execute_role_step(
             active_harness=actual_harness,
         )
         board.bump_event_seq()
+        eff_archive_mode = (
+            teams.resolve_role_archive_mode(
+                team_cfg,
+                role,
+                is_coordinator=is_coordinator,
+                is_root_worker=True,
+            )
+            if (worker_sid == root_sid and not is_root_worker)
+            else archive_mode
+        )
+        _notify_role_delegation(
+            board,
+            root_sid,
+            team_cfg,
+            role,
+            worker_sid,
+            archive_mode=eff_archive_mode,
+            actual_harness=actual_harness,
+            cwd=cwd,
+            worker_executor=worker_executor,
+        )
         _await_worker_completion(board, worker_sid, stop_event, is_root_worker=(worker_sid == root_sid))
         raw_reply = _extract_latest_assistant_reply(board, worker_sid, baseline_count)
         if worker_sid == root_sid:
@@ -1081,6 +1232,11 @@ def _record_harness_pause_checkpoint(
     pending_instruction='',
     pending_stage_plan=None,
     dynamic_resume_role_id=None,
+    dynamic_coordinator_role_id=None,
+    dynamic_remaining_delegations=None,
+    dynamic_feedback_blocks=None,
+    dynamic_hops=0,
+    dynamic_handoff_logged=False,
     user_goal='',
     role_mandates=None,
     role_harness_overrides=None,
@@ -1100,6 +1256,11 @@ def _record_harness_pause_checkpoint(
         'pending_instruction': pending_instruction,
         'pending_stage_plan': pending_stage_plan or [],
         'dynamic_resume_role_id': dynamic_resume_role_id,
+        'dynamic_coordinator_role_id': dynamic_coordinator_role_id,
+        'dynamic_remaining_delegations': list(dynamic_remaining_delegations or []),
+        'dynamic_feedback_blocks': list(dynamic_feedback_blocks or []),
+        'dynamic_hops': int(dynamic_hops or 0),
+        'dynamic_handoff_logged': bool(dynamic_handoff_logged),
         'user_goal': user_goal,
         'role_mandates': role_mandates or {},
         'role_harness_overrides': dict(role_harness_overrides or {}),
@@ -1110,13 +1271,25 @@ def _record_harness_pause_checkpoint(
         if pause.can_fallback_cli
         else '请先打开并连接对应桌面端后，点击「重试继续」。'
     )
-    teams.append_ledger_entry(
-        root_sid,
-        'checkpoint',
-        f"{pause.reason}\n{hint}",
-        role_id=pause.role['id'],
-        meta=checkpoint,
+    existing_entries = teams.list_ledger_entries(root_sid) or []
+    last_entry = existing_entries[-1] if existing_entries else None
+    last_meta = (last_entry or {}).get('meta') or {}
+    duplicate_pause = (
+        isinstance(last_entry, dict)
+        and last_entry.get('entry_kind') == 'checkpoint'
+        and last_meta.get('kind') == 'harness_unavailable'
+        and last_meta.get('blocked_role_id') == pause.role['id']
     )
+    if duplicate_pause and last_meta.get('checkpoint_id'):
+        checkpoint['checkpoint_id'] = last_meta['checkpoint_id']
+    else:
+        teams.append_ledger_entry(
+            root_sid,
+            'checkpoint',
+            f"{pause.reason}\n{hint}",
+            role_id=pause.role['id'],
+            meta=checkpoint,
+        )
     teams.update_team_state(
         root_sid,
         status='paused_checkpoint',
@@ -1349,78 +1522,153 @@ def _run_dynamic_flow(
     user_goal='',
     role_mandates=None,
     harness_override=None,
+    resume_frame=None,
     root_req_id=None,
     image_paths=None,
     stop_event=None,
     worker_executor=None,
 ):
-    max_hops = team_cfg.get('max_hops', 6)
-    hops = 0
+    max_hops = team_cfg.get('max_hops', 12)
+    frame = dict(resume_frame) if isinstance(resume_frame, dict) else None
+    hops = int((frame or {}).get('hops') or 0)
     current_role = start_role
     current_prompt = instruction_text
-    first_step = True
+    first_step = frame is None
     step_harness_override = harness_override
+    pending_coordinator_summary = False
+    role_call_counts = {}
 
-    while hops <= max_hops:
-        can_del = bool(current_role.get('can_delegate')) and hops < max_hops and len(teams.active_roles(team_cfg)) > 1
-        active_override = step_harness_override
-        step_harness_override = None
-        try:
-            res = _execute_role_step(
-                board,
-                root_sid,
-                team_cfg,
-                current_role,
-                current_prompt,
-                image_paths=image_paths if first_step else None,
-                allow_delegation=can_del,
-                expect_verdict=False,
-                step_index=hops + 1,
-                total_steps=None,
-                user_goal=user_goal,
-                role_mandates=role_mandates,
-                harness_override=active_override,
-                root_req_id=root_req_id,
-                stop_event=stop_event,
-                worker_executor=worker_executor,
-            )
-        except _HarnessUnavailablePause as pause:
-            return _record_harness_pause_checkpoint(
-                board,
-                root_sid,
-                pause,
-                dynamic_resume_role_id=current_role['id'],
-                pending_instruction=current_prompt,
-                user_goal=user_goal,
-                role_mandates=role_mandates,
-            )
-        first_step = False
-        delegations = res['delegations']
-        if not delegations or not can_del:
-            return 'completed'
+    while hops <= max_hops or pending_coordinator_summary:
+        if frame is not None and frame.get('blocked_role') is not None:
+            # Resuming mid-delegation batch: run the previously blocked sub-worker and any
+            # remaining sibling delegations, then hand all collected feedback back to current_role.
+            delegations = [(frame['blocked_role'], frame.get('blocked_brief') or current_prompt)]
+            for rem_role, rem_brief in (frame.get('remaining_delegations') or []):
+                delegations.append((rem_role, rem_brief))
+            feedback_blocks = list(frame.get('feedback_blocks') or [])
+            resumed_first_handoff_logged = bool(frame.get('handoff_logged'))
+            resumed_first_override = step_harness_override
+            step_harness_override = None
+            res_changed_files = []
+            frame = None
+        else:
+            pending_coordinator_summary = False
+            can_del = bool(current_role.get('can_delegate')) and hops < max_hops and len(teams.active_roles(team_cfg)) > 1
+            active_override = step_harness_override
+            step_harness_override = None
+            try:
+                res = _execute_role_step(
+                    board,
+                    root_sid,
+                    team_cfg,
+                    current_role,
+                    current_prompt,
+                    image_paths=image_paths if first_step else None,
+                    allow_delegation=can_del,
+                    expect_verdict=False,
+                    step_index=hops + 1,
+                    total_steps=None,
+                    user_goal=user_goal,
+                    role_mandates=role_mandates,
+                    harness_override=active_override,
+                    root_req_id=root_req_id,
+                    stop_event=stop_event,
+                    worker_executor=worker_executor,
+                )
+            except _HarnessUnavailablePause as pause:
+                return _record_harness_pause_checkpoint(
+                    board,
+                    root_sid,
+                    pause,
+                    dynamic_resume_role_id=current_role['id'],
+                    dynamic_hops=hops,
+                    pending_instruction=current_prompt,
+                    user_goal=user_goal,
+                    role_mandates=role_mandates,
+                )
+            first_step = False
+            delegations = res['delegations']
+            if not delegations or not can_del:
+                return 'completed'
+            feedback_blocks = []
+            resumed_first_handoff_logged = False
+            resumed_first_override = None
+            res_changed_files = res['changed_files']
 
-        feedback_blocks = []
-        for target_role, brief in delegations:
+        last_executed_role = None
+        for idx_d, (target_role, brief) in enumerate(delegations):
             if hops >= max_hops:
                 break
-            hops += 1
-            teams.update_team_state(root_sid, hop_count=hops)
-            teams.append_ledger_entry(
-                root_sid,
-                'handoff',
-                brief[:280],
-                role_id=current_role['id'],
-                meta={
-                    'from_role': current_role['name'],
-                    'from_mention': current_role['mention'],
-                    'from_host': current_role['host'],
-                    'to_role': target_role['name'],
-                    'to_mention': target_role['mention'],
-                    'to_host': target_role['host'],
-                    'changed_files': res['changed_files'],
-                },
-            )
-            board.bump_event_seq()
+            skip_handoff_log = (idx_d == 0 and resumed_first_handoff_logged)
+            prior_calls = role_call_counts.get(target_role['id'], 0)
+            if not skip_handoff_log and prior_calls >= CONVERGENCE_ROLE_CYCLE_LIMIT:
+                remaining_ser = [
+                    {'role_id': r['id'], 'brief': b}
+                    for r, b in delegations[idx_d + 1:]
+                ]
+                checkpoint = {
+                    'checkpoint_id': uuid.uuid4().hex[:12],
+                    'kind': 'convergence_guard',
+                    'next_stage_index': 0,
+                    'next_role_id': target_role['id'],
+                    'next_role_name': target_role['name'],
+                    'next_role_mention': target_role['mention'],
+                    'reason': (
+                        f"角色「{target_role['name']}」（@{target_role['mention']}）在本轮已连续执行 "
+                        f"{prior_calls} 轮仍未收敛，为避免反复拉锯消耗额度已自动暂停。"
+                    ),
+                    'pending_instruction': brief,
+                    'dynamic_resume_role_id': target_role['id'],
+                    'dynamic_coordinator_role_id': current_role['id'],
+                    'dynamic_remaining_delegations': remaining_ser,
+                    'dynamic_feedback_blocks': list(feedback_blocks),
+                    'dynamic_hops': hops,
+                    'dynamic_handoff_logged': False,
+                    'user_goal': user_goal,
+                    'role_mandates': role_mandates or {},
+                }
+                teams.append_ledger_entry(
+                    root_sid,
+                    'checkpoint',
+                    checkpoint['reason'] + '\n可点击「继续执行下一轮」放行，或在下方直接输入指令让主控拍板收口。',
+                    role_id=target_role['id'],
+                    meta=checkpoint,
+                )
+                teams.update_team_state(
+                    root_sid,
+                    status='paused_checkpoint',
+                    active_role_id=None,
+                    active_worker_sid=None,
+                    active_harness=None,
+                    active_task_brief=None,
+                    checkpoint=checkpoint,
+                )
+                with board.lock:
+                    rt = board.sessions.get(root_sid)
+                    if rt:
+                        rt.update(status='completed', status_pending=False, updated_at=time.time(), last_activity_at=time.time())
+                board.bump_event_seq()
+                return 'paused'
+            if not skip_handoff_log:
+                hops += 1
+                teams.update_team_state(root_sid, hop_count=hops)
+                teams.append_ledger_entry(
+                    root_sid,
+                    'handoff',
+                    brief[:280],
+                    role_id=current_role['id'],
+                    meta={
+                        'from_role': current_role['name'],
+                        'from_mention': current_role['mention'],
+                        'from_host': current_role['host'],
+                        'to_role': target_role['name'],
+                        'to_mention': target_role['mention'],
+                        'to_host': target_role['host'],
+                        'changed_files': res_changed_files,
+                    },
+                )
+                board.bump_event_seq()
+            sub_override = resumed_first_override if idx_d == 0 else None
             try:
                 sub_res = _execute_role_step(
                     board,
@@ -1434,46 +1682,72 @@ def _run_dynamic_flow(
                     total_steps=None,
                     user_goal=user_goal,
                     role_mandates=role_mandates,
+                    harness_override=sub_override,
                     root_req_id=root_req_id,
                     stop_event=stop_event,
                     worker_executor=worker_executor,
                 )
             except _HarnessUnavailablePause as pause:
+                remaining_ser = [
+                    {'role_id': r['id'], 'brief': b}
+                    for r, b in delegations[idx_d + 1:]
+                ]
                 return _record_harness_pause_checkpoint(
                     board,
                     root_sid,
                     pause,
                     dynamic_resume_role_id=target_role['id'],
+                    dynamic_coordinator_role_id=current_role['id'],
+                    dynamic_remaining_delegations=remaining_ser,
+                    dynamic_feedback_blocks=feedback_blocks,
+                    dynamic_hops=hops,
+                    dynamic_handoff_logged=True,
                     pending_instruction=brief,
                     user_goal=user_goal,
                     role_mandates=role_mandates,
                 )
+            last_executed_role = target_role
+            role_call_counts[target_role['id']] = prior_calls + 1
             files_info = f"\n变更文件：{', '.join(sub_res['changed_files'])}" if sub_res['changed_files'] else ''
             verdict_info = f"\n评审结论：{sub_res['verdict']}" if sub_res['verdict'] else ''
             feedback_blocks.append(
                 f"[@{target_role['mention']} {target_role['name']} 执行反馈]{verdict_info}{files_info}\n{sub_res['clean_reply'][:3000]}"
             )
 
-        hops += 1
-        teams.update_team_state(root_sid, hop_count=hops)
+        if not feedback_blocks:
+            return 'completed'
+        return_from = last_executed_role or delegations[-1][0]
+        # Returning results to the coordinator does not consume a delegation hop.
         teams.append_ledger_entry(
             root_sid,
             'handoff',
             f"子任务执行完毕，回传结果至主控 @{current_role['mention']} 汇总推进",
-            role_id=delegations[-1][0]['id'],
+            role_id=return_from['id'],
             meta={
-                'from_role': delegations[-1][0]['name'],
-                'from_mention': delegations[-1][0]['mention'],
-                'from_host': delegations[-1][0]['host'],
+                'from_role': return_from['name'],
+                'from_mention': return_from['mention'],
+                'from_host': return_from['host'],
                 'to_role': current_role['name'],
                 'to_mention': current_role['mention'],
                 'to_host': current_role['host'],
             },
         )
+        board.bump_event_seq()
+        pending_coordinator_summary = True
+        if hops >= max_hops:
+            closing_hint = (
+                "\n\n（注意：本轮已达单轮最大流转跳数上限，请勿再发起新的 <tower-delegate> 委派，"
+                "请直接结合上述全部执行与验收结果，向用户输出清晰、完整的最终总结与遗留说明。）"
+            )
+        else:
+            closing_hint = (
+                "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
+                "若全部任务已达成，请直接输出给用户的最终总结。"
+            )
         current_prompt = (
             "你委派的专职角色已完成执行，结果如下：\n\n"
             + "\n\n---\n\n".join(feedback_blocks)
-            + "\n\n请检查上述结果：若还需要继续修改或委派其他角色请按协议继续；若全部任务已达成，请直接输出给用户的最终总结。"
+            + closing_hint
         )
     return 'completed'
 
@@ -1569,6 +1843,8 @@ def start_team_turn(
         outcome = 'completed'
         err_msg = None
         try:
+            prior_entries = teams.list_ledger_entries(root_session_id)
+            turn_start_seq = prior_entries[-1]['seq'] if prior_entries else 0
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
             cur_roles = teams.active_roles(cfg) or roles
@@ -1600,15 +1876,38 @@ def start_team_turn(
                         cur_roles[0],
                     )
                     resume_prompt = (cp.get('pending_instruction') or saved_goal or '请继续执行你的职责任务。') + extra
+                    coord_id = cp.get('dynamic_coordinator_role_id')
+                    start_for_resume = dyn_role
+                    resume_frame = None
+                    if coord_id:
+                        coord_role = next((r for r in cur_roles if r['id'] == coord_id), None)
+                        if coord_role is not None:
+                            start_for_resume = coord_role
+                            role_by_id = {r['id']: r for r in cur_roles}
+                            rem_dels = []
+                            for item in (cp.get('dynamic_remaining_delegations') or []):
+                                if isinstance(item, dict) and item.get('role_id') in role_by_id:
+                                    rem_dels.append((role_by_id[item['role_id']], str(item.get('brief') or '')))
+                            resume_frame = {
+                                'blocked_role': dyn_role,
+                                'blocked_brief': resume_prompt,
+                                'remaining_delegations': rem_dels,
+                                'feedback_blocks': list(cp.get('dynamic_feedback_blocks') or []),
+                                'hops': int(cp.get('dynamic_hops') or 0),
+                                'handoff_logged': bool(cp.get('dynamic_handoff_logged', True)),
+                            }
+                    elif cp.get('dynamic_hops'):
+                        resume_frame = {'hops': int(cp.get('dynamic_hops') or 0)}
                     outcome = _run_dynamic_flow(
                         board,
                         root_session_id,
                         cfg,
-                        dyn_role,
+                        start_for_resume,
                         resume_prompt,
                         user_goal=saved_goal,
                         role_mandates=saved_mandates,
                         harness_override=harness_override,
+                        resume_frame=resume_frame,
                         root_req_id=req_id,
                         image_paths=image_paths,
                         stop_event=stop_event,
@@ -1722,6 +2021,27 @@ def start_team_turn(
                         stop_event=stop_event,
                         worker_executor=worker_executor,
                     )
+            if outcome == 'completed' and cfg.get('mode') == 'pipeline' and _should_call_archive_bridge(worker_executor):
+                try:
+                    turn_entries = teams.list_ledger_entries(root_session_id, after_seq=turn_start_seq)
+                    last_reply = next(
+                        (e for e in reversed(turn_entries) if e.get('entry_kind') == 'role_reply'),
+                        None,
+                    )
+                    final_reply_text = teams.clean_display_reply((last_reply or {}).get('text') or '')
+                    if final_reply_text:
+                        with board.lock:
+                            root_cwd = (board.sessions.get(root_session_id) or {}).get('cwd') or ''
+                        summary_prompt = clean_text or st.get('last_user_prompt') or ''
+                        archive_bridge.notify_pipeline_summary(
+                            root_session_id,
+                            turn_id=req_id,
+                            prompt=summary_prompt,
+                            answer=final_reply_text,
+                            workspace=root_cwd,
+                        )
+                except Exception:
+                    pass
         except InterruptedError as exc:
             outcome = 'stopped'
             err_msg = str(exc) or '已停止'
@@ -1730,19 +2050,9 @@ def start_team_turn(
             err_msg = str(exc)[:400]
         finally:
             with _active_runs_lock:
-                _active_stop_events.pop(root_session_id, None)
+                if _active_stop_events.get(root_session_id) is stop_event:
+                    _active_stop_events.pop(root_session_id, None)
             done_at = time.time()
-            if outcome != 'paused_checkpoint':
-                teams.update_team_state(
-                    root_session_id,
-                    status='idle' if outcome == 'completed' else outcome,
-                    active_role_id=None,
-                    active_worker_sid=None,
-                    active_worker_baseline=0,
-                    active_harness=None,
-                    active_task_brief=None,
-                    last_error=err_msg if outcome == 'failed' else None,
-                )
             with board.lock:
                 task = board.sessions.get(root_session_id)
                 if task:
@@ -1769,13 +2079,30 @@ def start_team_turn(
                         error=err_msg,
                         updated_at=done_at,
                     )
-            followup_outbox.sync_from_followup(
-                root_session_id,
-                req_id,
-                status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
-                error=err_msg,
-            )
-            persist_observed(board)
+            try:
+                followup_outbox.sync_from_followup(
+                    root_session_id,
+                    req_id,
+                    status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
+                    error=err_msg,
+                )
+            except Exception:
+                pass
+            try:
+                persist_observed(board)
+            except Exception:
+                pass
+            if outcome != 'paused_checkpoint':
+                teams.update_team_state(
+                    root_session_id,
+                    status='idle' if outcome == 'completed' else outcome,
+                    active_role_id=None,
+                    active_worker_sid=None,
+                    active_worker_baseline=0,
+                    active_harness=None,
+                    active_task_brief=None,
+                    last_error=err_msg if outcome == 'failed' else None,
+                )
             board.bump_event_seq()
             notify = getattr(board, '_feishu_service', None)
             if notify is not None:
@@ -1894,6 +2221,18 @@ def read_team_transcript(board, root_session_id):
             if isinstance(meta.get('turn_metrics'), dict):
                 reply_msg['turn_metrics'] = dict(meta['turn_metrics'])
             messages.append(reply_msg)
+        elif kind == 'system':
+            messages.append({
+                'role': 'assistant',
+                'phase': 'final_answer',
+                'text': e['text'],
+                'timestamp': e['created_at'],
+                'team_meta': {
+                    **meta,
+                    'kind': 'system',
+                    'role_id': e['role_id'],
+                },
+            })
 
     # Append live streaming process/tool steps from the currently active worker (including upgraded root workers!).
     st = (info or {}).get('state') or {}
