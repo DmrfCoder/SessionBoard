@@ -5,6 +5,7 @@ Antigravity brain artifact paths for an observed session while strictly
 enforcing an allowlist of session/workspace roots plus a hard denylist for
 credentials, keys, and board secrets.
 """
+import base64
 from collections import deque
 import os
 from pathlib import Path
@@ -68,6 +69,65 @@ BOARD_SECRET_FILES = frozenset({
 BOARD_DB_EXTS = ('.sqlite3', '.sqlite3-wal', '.sqlite3-shm', '.db', '.db-wal', '.db-shm')
 
 MARKDOWN_EXTS = frozenset({'.md', '.markdown', '.mdx'})
+HTML_EXTS = frozenset({'.html', '.htm'})
+MAX_HTML_BYTES = 1024 * 1024
+MAX_HTML_ASSET_BYTES = 512 * 1024
+MAX_HTML_BUNDLE_BYTES = 4 * 1024 * 1024
+_HTML_LINK_TAG_RE = re.compile(r'<link\b([^>]*?)/?>', re.IGNORECASE | re.DOTALL)
+_HTML_SCRIPT_TAG_RE = re.compile(r'<script\b([^>]*?)>\s*</script\s*>', re.IGNORECASE | re.DOTALL)
+_HTML_ASSET_ATTR_RE = re.compile(
+    r'(<(?:img|source|video|audio)\b[^>]*?\bsrc\s*=\s*)(["\'])([^"\']+)\2',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_ATTR_RE = re.compile(r'([a-zA-Z_:][\w:.-]*)\s*(?:=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+)))?')
+_CSS_URL_RE = re.compile(r'url\(\s*(["\']?)([^)"\']+)\1\s*\)', re.IGNORECASE)
+_EXTERNAL_URL_RE = re.compile(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', re.IGNORECASE)
+_HTML_ASSET_SHIM = """<script>(function(){
+var pending={},seq=0;
+function isRel(u){return u&&!/^(?:[a-z][a-z0-9+.-]*:|\\/\\/|#)/i.test(u.trim());}
+function req(el,attr){
+  var raw=el.getAttribute(attr);
+  if(!isRel(raw)||el.dataset.towerAssetReq===raw)return;
+  el.dataset.towerAssetReq=raw;
+  var id=++seq;
+  pending[id]=function(url){if(url)el.setAttribute(attr,url);};
+  try{window.parent.postMessage({type:'tower-preview-asset',reqId:id,path:raw},'*');}catch(e){}
+}
+window.addEventListener('message',function(ev){
+  var d=ev&&ev.data;
+  if(!d||d.type!=='tower-preview-asset-reply')return;
+  var cb=pending[d.reqId];delete pending[d.reqId];
+  if(cb&&d.dataUrl)cb(d.dataUrl);
+});
+function scan(root){
+  if(!root||!root.querySelectorAll)return;
+  var imgs=root.querySelectorAll('img[src],source[src]');
+  for(var i=0;i<imgs.length;i++)req(imgs[i],'src');
+}
+window.addEventListener('error',function(ev){
+  var t=ev&&ev.target;
+  if(t&&(t.tagName==='IMG'||t.tagName==='SOURCE'))req(t,'src');
+},true);
+var mo=new MutationObserver(function(muts){
+  for(var i=0;i<muts.length;i++){
+    var m=muts[i];
+    if(m.type==='attributes'&&m.target&&(m.target.tagName==='IMG'||m.target.tagName==='SOURCE'))req(m.target,'src');
+    else if(m.addedNodes){
+      for(var j=0;j<m.addedNodes.length;j++){
+        var n=m.addedNodes[j];
+        if(n&&n.nodeType===1){
+          if(n.tagName==='IMG'||n.tagName==='SOURCE')req(n,'src');
+          scan(n);
+        }
+      }
+    }
+  }
+});
+document.addEventListener('DOMContentLoaded',function(){
+  scan(document);
+  if(document.body)mo.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});
+});
+})();</script>"""
 IMAGE_MIME = {
     '.png': 'image/png',
     '.jpg': 'image/jpeg',
@@ -687,6 +747,151 @@ def _read_regular_bounded(resolved, max_bytes):
         os.close(fd)
 
 
+def _parse_html_attrs(attr_str):
+    attrs = {}
+    for m in _HTML_ATTR_RE.finditer(attr_str or ''):
+        name = m.group(1).lower()
+        val = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ''))
+        attrs[name] = val
+    return attrs
+
+
+def _bundle_html_preview(
+    html_text,
+    html_path,
+    *,
+    allowed_roots=(),
+    safe_prefixes=None,
+    data_dir=None,
+    home=None,
+):
+    """Inline authorized relative CSS/JS/small image assets into HTML for sandboxed iframe preview."""
+    base_dir = html_path.parent
+    budget = [MAX_HTML_BUNDLE_BYTES - len(html_text.encode('utf-8', errors='ignore'))]
+
+    def resolve_rel(raw_ref, rel_base=None):
+        ref = (raw_ref or '').strip()
+        if not ref or _EXTERNAL_URL_RE.match(ref):
+            return None
+        clean_ref = unquote(ref.split('#', 1)[0].split('?', 1)[0]).strip()
+        if not clean_ref:
+            return None
+        cand = _resolve_safe((rel_base or base_dir) / clean_ref)
+        if not is_allowed_preview_path(
+            cand,
+            allowed_roots,
+            safe_prefixes=safe_prefixes,
+            data_dir=data_dir,
+            home=home,
+        ):
+            return None
+        try:
+            st = cand.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+        except OSError:
+            return None
+        return cand
+
+    def to_data_uri(cand, limit=MAX_HTML_ASSET_BYTES):
+        if cand is None or budget[0] <= 0:
+            return None
+        try:
+            st, data = _read_regular_bounded(cand, min(limit, budget[0]))
+        except OSError:
+            return None
+        if len(data) > limit or len(data) > budget[0]:
+            return None
+        mime = IMAGE_MIME.get(cand.suffix.lower()) or 'application/octet-stream'
+        b64 = base64.b64encode(data).decode('ascii')
+        budget[0] -= len(b64)
+        return f'data:{mime};base64,{b64}'
+
+    def inline_css_urls(css_text, css_dir):
+        def _repl(m):
+            quote_ch = m.group(1) or ''
+            ref = m.group(2)
+            cand = resolve_rel(ref, rel_base=css_dir)
+            uri = to_data_uri(cand)
+            return f'url({quote_ch}{uri}{quote_ch})' if uri else m.group(0)
+        return _CSS_URL_RE.sub(_repl, css_text)
+
+    def _replace_link(m):
+        attrs = _parse_html_attrs(m.group(1))
+        rel = (attrs.get('rel') or '').lower()
+        href = attrs.get('href') or ''
+        if not href:
+            return m.group(0)
+        if 'stylesheet' in rel.split():
+            cand = resolve_rel(href)
+            if cand is not None and budget[0] > 0:
+                try:
+                    _, raw = _read_regular_bounded(cand, min(MAX_HTML_ASSET_BYTES, budget[0]))
+                    if len(raw) <= MAX_HTML_ASSET_BYTES and len(raw) <= budget[0]:
+                        css = raw.decode('utf-8', errors='replace')
+                        css = inline_css_urls(css, cand.parent)
+                        css = css.replace('</style', '<\\/style')
+                        budget[0] -= len(css.encode('utf-8', errors='ignore'))
+                        return f'<style data-inlined="{href}">\n{css}\n</style>'
+                except OSError:
+                    pass
+        elif 'icon' in rel:
+            cand = resolve_rel(href)
+            uri = to_data_uri(cand, limit=128 * 1024)
+            if uri:
+                return f'<link rel="{rel}" href="{uri}">'
+        return m.group(0)
+
+    deferred_scripts = []
+
+    def _replace_script(m):
+        attrs = _parse_html_attrs(m.group(1))
+        src = attrs.get('src') or ''
+        if not src:
+            return m.group(0)
+        cand = resolve_rel(src)
+        if cand is None or budget[0] <= 0:
+            return m.group(0)
+        try:
+            _, raw = _read_regular_bounded(cand, min(MAX_HTML_ASSET_BYTES, budget[0]))
+            if len(raw) > MAX_HTML_ASSET_BYTES or len(raw) > budget[0]:
+                return m.group(0)
+            js = raw.decode('utf-8', errors='replace').replace('</script', '<\\/script')
+            budget[0] -= len(js.encode('utf-8', errors='ignore'))
+            script_type = attrs.get('type')
+            type_attr = f' type="{script_type}"' if script_type else ''
+            tag = f'<script{type_attr} data-inlined="{src}">\n{js}\n</script>'
+            if 'defer' in attrs or script_type == 'module':
+                deferred_scripts.append(tag)
+                return ''
+            return tag
+        except OSError:
+            return m.group(0)
+
+    def _replace_asset_attr(m):
+        prefix, qch, ref = m.group(1), m.group(2), m.group(3)
+        cand = resolve_rel(ref)
+        uri = to_data_uri(cand)
+        return f'{prefix}{qch}{uri}{qch}' if uri else m.group(0)
+
+    out = _HTML_LINK_TAG_RE.sub(_replace_link, html_text)
+    out = _HTML_SCRIPT_TAG_RE.sub(_replace_script, out)
+    out = _HTML_ASSET_ATTR_RE.sub(_replace_asset_attr, out)
+
+    if re.search(r'<head\b[^>]*>', out, re.IGNORECASE):
+        out = re.sub(r'(<head\b[^>]*>)', r'\1\n' + _HTML_ASSET_SHIM, out, count=1, flags=re.IGNORECASE)
+    else:
+        out = _HTML_ASSET_SHIM + '\n' + out
+
+    if deferred_scripts:
+        joined = '\n'.join(deferred_scripts)
+        if re.search(r'</body\s*>', out, re.IGNORECASE):
+            out = re.sub(r'(</body\s*>)', lambda _: joined + '\n</body>', out, count=1, flags=re.IGNORECASE)
+        else:
+            out = out + '\n' + joined
+    return out
+
+
 def build_preview_payload(
     resolved_path,
     session_id,
@@ -793,6 +998,37 @@ def build_preview_payload(
             payload['line_start'] = line_start
             payload['line_end'] = line_end or line_start
         return payload
+
+    if ext in HTML_EXTS:
+        st, chunk = _read_regular_bounded(resolved, MAX_HTML_BYTES)
+        size = st.st_size
+        truncated = len(chunk) > MAX_HTML_BYTES
+        text = chunk[:MAX_HTML_BYTES].decode('utf-8', errors='replace')
+        total_lines = len(text.splitlines()) if text else 0
+        bundled = _bundle_html_preview(
+            text,
+            resolved,
+            allowed_roots=allowed_roots,
+            safe_prefixes=prefixes,
+            data_dir=data_dir,
+            home=home,
+        )
+        return {
+            'kind': 'html',
+            'name': resolved.name,
+            'path': str(resolved),
+            'dir': parent_dir,
+            'size': size,
+            'language': 'html',
+            'content': text,
+            'bundled_html': bundled,
+            'total_lines': total_lines,
+            'line_start': line_start,
+            'line_end': line_end,
+            'truncated': truncated,
+            'raw_url': raw_url,
+            'download_url': download_url,
+        }
 
     if ext in IMAGE_EXTS and size <= MAX_IMAGE_BYTES:
         return {

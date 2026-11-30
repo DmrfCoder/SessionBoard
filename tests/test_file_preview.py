@@ -575,7 +575,8 @@ class FilePreviewHttpTests(unittest.TestCase):
 
         st_meta, _, meta = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(vis_file), safe="")}')
         self.assertEqual(st_meta, 200, meta)
-        self.assertEqual(meta['kind'], 'text')
+        self.assertEqual(meta['kind'], 'html')
+        self.assertIn('bundled_html', meta)
 
         st_raw, hdrs_raw, raw = self.get(f'/api/sessions/{self.sid}/file-raw?path={quote(str(vis_file), safe="")}')
         self.assertEqual(st_raw, 200, raw)

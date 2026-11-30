@@ -82,7 +82,7 @@ export async function build({src = SRC} = {}) {
 
 export const SHELL_CSP = [
   "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' blob: data:",
-  "connect-src 'self' wss://<relay-host>", "manifest-src 'self'", "object-src 'none'", "base-uri 'none'",
+  "frame-src 'self' blob:", "connect-src 'self' wss://<relay-host>", "manifest-src 'self'", "object-src 'none'", "base-uri 'none'",
   "form-action 'none'", "frame-ancestors 'none'",
 ].join('; ');
 

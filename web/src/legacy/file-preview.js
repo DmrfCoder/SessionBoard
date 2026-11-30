@@ -1,6 +1,6 @@
 // In-web file and folder preview modal.
 
-let filePreviewOpen=false,previewStack=[],previewCurrent=null,previewAbort=null,previewBlobUrls=[];
+let filePreviewOpen=false,previewStack=[],previewCurrent=null,previewAbort=null,previewBlobUrls=[],previewAssetMsgHandler=null;
 
 function formatByteSize(bytes){
   if(!Number.isFinite(bytes)||bytes<0)return '';
@@ -18,6 +18,10 @@ function previewIsRelayShell(){
 }
 
 function revokePreviewBlobs(){
+  if(previewAssetMsgHandler&&typeof window!=='undefined'){
+    try{window.removeEventListener('message',previewAssetMsgHandler)}catch{}
+    previewAssetMsgHandler=null;
+  }
   while(previewBlobUrls.length){
     const url=previewBlobUrls.pop();
     try{URL.revokeObjectURL(url)}catch{}
@@ -73,12 +77,12 @@ function configurePreviewCopyContent(data){
   btn.disabled=false;
   delete btn.dataset.copiedState;
   btn.textContent=uiText('filePreview.copyContent','复制全文');
-  btn.hidden=!(data&&(data.kind==='text'||data.kind==='markdown')&&typeof data.content==='string');
+  btn.hidden=!(data&&(data.kind==='text'||data.kind==='markdown'||data.kind==='html')&&typeof data.content==='string');
 }
 
 async function copyPreviewContent(){
   const btn=$('file-preview-copy-content'),cur=previewCurrent?.data;
-  if(!btn||!cur||(cur.kind!=='text'&&cur.kind!=='markdown')||typeof copyText!=='function')return false;
+  if(!btn||!cur||(cur.kind!=='text'&&cur.kind!=='markdown'&&cur.kind!=='html')||typeof copyText!=='function')return false;
   const resetAfter=()=>{
     clearTimeout(btn.resetTimer);
     btn.resetTimer=setTimeout(()=>{
@@ -300,6 +304,116 @@ function renderFilePreview(data,sid){
       openLink.href=rawUrl;
       frame.src=rawUrl;
     }
+    return;
+  }
+  if(data.kind==='html'){
+    const wrap=document.createElement('div');wrap.className='preview-html-wrap';
+    const bar=document.createElement('div');bar.className='preview-html-bar';
+    const modeSeg=document.createElement('div');modeSeg.className='preview-html-seg';modeSeg.setAttribute('role','tablist');
+    const previewTab=document.createElement('button');previewTab.type='button';previewTab.className='preview-html-tab';previewTab.textContent='页面预览';
+    const sourceTab=document.createElement('button');sourceTab.type='button';sourceTab.className='preview-html-tab';sourceTab.textContent='源码';
+    modeSeg.append(previewTab,sourceTab);
+
+    const vpSeg=document.createElement('div');vpSeg.className='preview-html-seg';
+    const vpAuto=document.createElement('button');vpAuto.type='button';vpAuto.className='preview-html-tab is-active';vpAuto.textContent='自适应';
+    const vpMobile=document.createElement('button');vpMobile.type='button';vpMobile.className='preview-html-tab';vpMobile.textContent='手机 390px';
+    vpSeg.append(vpAuto,vpMobile);
+
+    const openLink=document.createElement('a');openLink.className='subtle-button';openLink.target='_blank';openLink.rel='noopener noreferrer';openLink.textContent='新标签页打开 ↗';
+    const hint=document.createElement('span');hint.className='preview-html-meta';hint.textContent=formatByteSize(data.size);
+    bar.append(modeSeg,vpSeg,openLink,hint);
+
+    const stage=document.createElement('div');stage.className='preview-html-stage';
+    const frame=document.createElement('iframe');
+    frame.className='preview-html-frame';
+    frame.title=data.name||'HTML 预览';
+    frame.setAttribute('sandbox','allow-scripts allow-forms allow-modals allow-popups');
+    const htmlSource=typeof data.bundled_html==='string'&&data.bundled_html?data.bundled_html:String(data.content||'');
+    if(typeof Blob==='function'&&typeof URL?.createObjectURL==='function'){
+      const blobUrl=URL.createObjectURL(new Blob([htmlSource],{type:'text/html;charset=utf-8'}));
+      previewBlobUrls.push(blobUrl);
+      frame.src=blobUrl;
+      openLink.href=blobUrl;
+    }else{
+      frame.srcdoc=htmlSource;
+      openLink.hidden=true;
+    }
+    stage.append(frame);
+
+    const baseDir=data.dir||(typeof data.path==='string'&&data.path.includes('/')?data.path.slice(0,data.path.lastIndexOf('/')):'');
+    const assetCache=new Map();
+    if(typeof window!=='undefined'&&sid){
+      const onAssetMessage=event=>{
+        if(!filePreviewOpen||previewCurrent?.data!==data||event.source!==frame.contentWindow)return;
+        const msg=event.data;
+        if(!msg||msg.type!=='tower-preview-asset'||!msg.path||typeof msg.path!=='string')return;
+        const reqId=msg.reqId,relPath=msg.path.trim();
+        if(!relPath||relPath.length>1024)return;
+        const reply=dataUrl=>{
+          try{frame.contentWindow?.postMessage({type:'tower-preview-asset-reply',reqId,dataUrl},'*')}catch{}
+        };
+        if(assetCache.has(relPath)){reply(assetCache.get(relPath));return}
+        const rawUrl='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(relPath)+(baseDir?'&base='+encodeURIComponent(baseDir):'');
+        Tatai.net.request(rawUrl,{cache:'no-store',...(signal?{signal}:{})}).then(async resp=>{
+          if(!resp.ok)return null;
+          const blob=await resp.blob();
+          return await new Promise(resolve=>{
+            const reader=new FileReader();
+            reader.onload=()=>resolve(typeof reader.result==='string'?reader.result:null);
+            reader.onerror=()=>resolve(null);
+            reader.readAsDataURL(blob);
+          });
+        }).then(dataUrl=>{
+          if(!filePreviewOpen||previewCurrent?.data!==data||signal?.aborted)return;
+          if(dataUrl)assetCache.set(relPath,dataUrl);
+          reply(dataUrl||'');
+        }).catch(()=>reply(''));
+      };
+      previewAssetMsgHandler=onAssetMessage;
+      window.addEventListener('message',onAssetMessage);
+    }
+
+    const sourceWrap=document.createElement('div');sourceWrap.className='preview-html-source';sourceWrap.hidden=true;
+    if(data.truncated){const n=document.createElement('div');n.className='preview-notice';n.textContent='文件较大，仅展示前 1 MB 内容，可点击右上角下载完整文件。';sourceWrap.append(n)}
+    const codeBox=document.createElement('div');codeBox.className='preview-code';
+    const lines=String(data.content||'').split(/\r?\n/);
+    const start=Number.isInteger(data.line_start)?data.line_start:null,end=Number.isInteger(data.line_end)?data.line_end:start;
+    let firstHighlight=null;
+    for(let i=0;i<lines.length;i++){
+      const num=i+1,row=document.createElement('div');
+      const hi=start!==null&&num>=start&&num<=end;
+      row.className='preview-code-line'+(hi?' is-highlighted':'');row.dataset.line=String(num);
+      const no=document.createElement('span');no.className='preview-line-no';no.textContent=String(num);
+      const txt=document.createElement('span');txt.className='preview-line-text';txt.textContent=lines[i];
+      row.append(no,txt);codeBox.append(row);
+      if(hi&&!firstHighlight)firstHighlight=row;
+    }
+    sourceWrap.append(codeBox);
+
+    const setMode=mode=>{
+      const showPreview=mode==='preview';
+      previewTab.classList.toggle('is-active',showPreview);
+      sourceTab.classList.toggle('is-active',!showPreview);
+      previewTab.setAttribute('aria-selected',String(showPreview));
+      sourceTab.setAttribute('aria-selected',String(!showPreview));
+      stage.hidden=!showPreview;
+      vpSeg.hidden=!showPreview;
+      sourceWrap.hidden=showPreview;
+      if(!showPreview&&firstHighlight)firstHighlight.scrollIntoView?.({block:'center'});
+    };
+    const setViewport=mobile=>{
+      vpAuto.classList.toggle('is-active',!mobile);
+      vpMobile.classList.toggle('is-active',mobile);
+      stage.classList.toggle('is-mobile-viewport',mobile);
+    };
+    previewTab.addEventListener('click',()=>setMode('preview'));
+    sourceTab.addEventListener('click',()=>setMode('source'));
+    vpAuto.addEventListener('click',()=>setViewport(false));
+    vpMobile.addEventListener('click',()=>setViewport(true));
+    setMode(start!==null?'source':'preview');
+
+    wrap.append(bar,stage,sourceWrap);
+    body.append(wrap);
     return;
   }
   if(data.kind==='text'){
