@@ -143,7 +143,7 @@ export function createApprovals({
       return;
     }
     const list = ticketsBySession.get(selectedSessionId) || [];
-    cards.render(stream, list, {permissionsSnapshot});
+    cards.render(stream, list, {permissionsSnapshot, sessionId: selectedSessionId});
     syncTimer();
   }
 

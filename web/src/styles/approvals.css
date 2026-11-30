@@ -102,8 +102,14 @@
 .approval-deny-input:focus{border-color:#DC2626;box-shadow:0 0 0 3px rgba(220,38,38,.1)}
 .approval-inline-error{font-size:12px;font-weight:650;color:#B91C1C}
 .approval-deny-actions{display:flex;flex-wrap:wrap;gap:8px}
+.approval-process-group{min-width:0;max-width:100%}
+.approval-process-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--text-tertiary)}
+.approval-process-dot.is-approved{background:#10B981}
+.approval-process-dot.is-denied{background:#DC2626}
+.approval-process-dot.is-other{background:#94A3B8}
+.approval-process-list{display:flex;flex-direction:column;gap:6px;padding-left:10px;border-left:2px solid var(--border-subtle);margin-top:2px}
 details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(--border-subtle);border-radius:10px;padding:0}
-.approval-terminal-summary{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;list-style:none;font-size:12.5px}
+.approval-terminal-summary{display:flex;align-items:center;gap:8px;padding:7px 11px;cursor:pointer;list-style:none;font-size:12px}
 .approval-terminal-summary::-webkit-details-marker{display:none}
 .approval-terminal-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary);font-weight:600}
 .approval-via-pill{font-size:11px;font-weight:620;color:var(--text-secondary);background:var(--bg-muted);border-radius:999px;padding:1px 8px;white-space:nowrap;flex:none}

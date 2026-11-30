@@ -1078,3 +1078,43 @@ test('bridge.js, shell.js, dashboard.html, and web/src/approvals/* uphold dual-e
     assert.doesNotMatch(codeOnly, /\b(?:window\.|globalThis\.)?fetch\s*\(/, `${name} must route all HTTP through Tatai.net, never bare fetch()`);
   }
 });
+
+test('multiple resolved session-approved commands collapse into a single process pill instead of flooding top-level stream', async () => {
+  const {i18nMod} = await loadModules();
+  const cardsMod = await import(path.join(ROOT, 'web/src/approvals/cards.js'));
+  const {doc, stream} = makeFakeDoc();
+  const renderer = cardsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n()});
+
+  const tickets = Array.from({length: 5}, (_, idx) => ({
+    id: `apr_batch_${idx + 1}`,
+    session_id: 'sess-batch',
+    endpoint: 'codex_app',
+    kind: 'command',
+    tool: 'Bash',
+    title: `/bin/zsh -lc "git status --short #${idx + 1}"`,
+    state: 'approved',
+    decision: 'allow_session',
+    delivery: 'delivered',
+    decided_by: {via: 'remote'},
+  }));
+
+  renderer.render(stream, tickets, {sessionId: 'sess-batch'});
+  assert.equal(stream.children.length, 1, 'all terminal approvals collapse into one top-level process group');
+  const group = stream.querySelector('.approval-process-group');
+  assert.ok(group);
+  assert.equal(group.tagName, 'DETAILS');
+  assert.equal(group.open, false, 'process approval group is collapsed by default');
+  assert.match(group.querySelector('.approval-process-summary').textContent, /过程审批 · 已放行 5 条命令/);
+  assert.equal(group.querySelectorAll('.approval-card.is-terminal').length, 5);
+
+  // Toggling open persists across subsequent re-renders for the same session
+  group.open = true;
+  group.dispatchEvent({type: 'toggle'});
+  renderer.render(stream, tickets, {sessionId: 'sess-batch'});
+  assert.equal(stream.querySelector('.approval-process-group').open, true);
+
+  // Delivery failure auto-opens the group even on a fresh session
+  const failedTickets = [{...tickets[0], id: 'apr_fail_1', delivery: 'failed:host_offline'}];
+  renderer.render(stream, failedTickets, {sessionId: 'sess-fail'});
+  assert.equal(stream.querySelector('.approval-process-group').open, true);
+});

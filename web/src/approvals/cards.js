@@ -56,6 +56,7 @@ export function createApprovalCardsRenderer({
   const t = (key, vars, fallback) => (i18n && typeof i18n.t === 'function' ? i18n.t(key, vars, fallback) : (fallback ?? key));
 
   const expandedTerminalIds = new Set();
+  const expandedTerminalGroupSessions = new Set();
   const expandedCommandIds = new Set();
   const denyFormOpenIds = new Set();
   const denyDraftByTicket = new Map();
@@ -584,6 +585,71 @@ export function createApprovalCardsRenderer({
     return details;
   }
 
+  function buildTerminalProcessGroup(tickets, permissionsSnapshot, groupKey) {
+    const group = makeEl(doc, 'details', 'process-details approval-process-group');
+    group.dataset.terminalCount = String(tickets.length);
+
+    let approved = 0;
+    let denied = 0;
+    let other = 0;
+    let allCommands = true;
+    let needsAttention = false;
+
+    for (const ticket of tickets) {
+      if (ticket.state === 'approved') approved += 1;
+      else if (ticket.state === 'denied') denied += 1;
+      else other += 1;
+      if (ticket.kind && ticket.kind !== 'command') allCommands = false;
+      const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+      const hasNotice = Boolean(noticeByTicket.get(ticket.id)?.text);
+      if (deliveryFailed || hasNotice || expandedTerminalIds.has(ticket.id)) {
+        needsAttention = true;
+      }
+    }
+
+    group.open = expandedTerminalGroupSessions.has(groupKey) || needsAttention;
+    group.addEventListener('toggle', () => {
+      if (group.open) expandedTerminalGroupSessions.add(groupKey);
+      else expandedTerminalGroupSessions.delete(groupKey);
+    });
+
+    const summary = makeEl(doc, 'summary', 'process-summary approval-process-summary');
+    const dotClass = denied > 0 ? 'is-denied' : approved > 0 ? 'is-approved' : 'is-other';
+    summary.append(makeEl(doc, 'span', `approval-process-dot ${dotClass}`));
+
+    let summaryLabel = '';
+    if (approved === tickets.length) {
+      const noun = allCommands ? '条命令' : '条操作';
+      summaryLabel = t(
+        'approvals.processSummaryApproved',
+        {count: tickets.length},
+        `过程审批 · 已放行 ${tickets.length} ${noun}`,
+      );
+    } else {
+      const parts = [];
+      if (approved > 0) parts.push(`${approved} 条放行`);
+      if (denied > 0) parts.push(`${denied} 条拒绝`);
+      if (other > 0) parts.push(`${other} 条已结束`);
+      summaryLabel = t(
+        'approvals.processSummaryMixed',
+        {count: tickets.length, breakdown: parts.join(' · ')},
+        `过程审批 · 共 ${tickets.length} 条（${parts.join(' · ')}）`,
+      );
+    }
+    summary.append(makeEl(doc, 'span', 'process-summary-text', summaryLabel));
+    const chev = makeEl(doc, 'span', 'process-pill-chev', '›');
+    chev.setAttribute('aria-hidden', 'true');
+    summary.append(chev);
+    group.append(summary);
+
+    const listEl = makeEl(doc, 'div', 'approval-process-list');
+    for (const ticket of tickets) {
+      listEl.append(buildTerminalCard(ticket, permissionsSnapshot));
+    }
+    group.append(listEl);
+    return group;
+  }
+
   function render(container, tickets, options = {}) {
     lastContainer = container;
     lastTickets = Array.isArray(tickets) ? tickets : [];
@@ -608,10 +674,13 @@ export function createApprovalCardsRenderer({
     }
 
     const permissionsSnapshot = options.permissionsSnapshot || null;
+    const groupKey = String(options.sessionId || '__default__');
     const nodes = [];
     for (const ticket of pending) nodes.push(buildPendingCard(ticket, permissionsSnapshot));
     for (const ticket of restartCancelled) nodes.push(buildRestartCancelledCard(ticket, permissionsSnapshot));
-    for (const ticket of terminal) nodes.push(buildTerminalCard(ticket, permissionsSnapshot));
+    if (terminal.length) {
+      nodes.push(buildTerminalProcessGroup(terminal, permissionsSnapshot, groupKey));
+    }
 
     container.hidden = false;
     container.replaceChildren(...nodes);
