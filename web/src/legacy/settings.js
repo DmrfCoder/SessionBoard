@@ -11,9 +11,10 @@ async function loadModels(){
     const data=await readJson(response);
     if(stale())return;
     modelCatalog=data.models||[];
+    globalThis.modelCatalog=modelCatalog;
     settingsSignature='';
     showTask()
-  }catch(e){if(stale())return;modelCatalog=[];settingsSignature='';showTask()}
+  }catch(e){if(stale())return;modelCatalog=[];globalThis.modelCatalog=modelCatalog;settingsSignature='';showTask()}
 }
 
 const CLAUDE_MODELS=[['','默认模型'],['fable','Fable'],['opus','Opus'],['sonnet','Sonnet'],['haiku','Haiku']],CLAUDE_EFFORTS=[['','自动'],['low','低'],['medium','中'],['high','高'],['xhigh','超高'],['max','最大']];

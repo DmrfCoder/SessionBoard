@@ -465,6 +465,7 @@ function handleComputerSwitched(detail){
     antigravityStatus=snap.antigravityStatus||null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
     modelCatalog=Array.isArray(snap.modelCatalog)?[...snap.modelCatalog]:[];
+    globalThis.modelCatalog=modelCatalog;
     hostFilter=snap.hostFilter||'all';
     statusFilter=snap.statusFilter||'all';
     showArchived=statusFilter==='archived';

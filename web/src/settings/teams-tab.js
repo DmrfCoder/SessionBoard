@@ -173,6 +173,17 @@ export function createTeamsTab({net, doc, onNotify}) {
       render();
     }
     const res = await fetchTeamsCatalog(net);
+    if ((!Array.isArray(globalThis.modelCatalog) || !globalThis.modelCatalog.length) && net && typeof net.request === 'function') {
+      try {
+        const mres = await net.request('/api/models', {method: 'GET', cache: 'no-store'});
+        if (mres && mres.ok) {
+          const mdata = await mres.json();
+          if (Array.isArray(mdata?.models) && mdata.models.length) {
+            globalThis.modelCatalog = mdata.models;
+          }
+        }
+      } catch {}
+    }
     loading = false;
     if (!res.ok) {
       if (!initialized || !silent) {

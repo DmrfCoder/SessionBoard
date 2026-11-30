@@ -12576,6 +12576,18 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         render();
       }
       const res = await fetchTeamsCatalog(net2);
+      if ((!Array.isArray(globalThis.modelCatalog) || !globalThis.modelCatalog.length) && net2 && typeof net2.request === "function") {
+        try {
+          const mres = await net2.request("/api/models", { method: "GET", cache: "no-store" });
+          if (mres && mres.ok) {
+            const mdata = await mres.json();
+            if (Array.isArray(mdata?.models) && mdata.models.length) {
+              globalThis.modelCatalog = mdata.models;
+            }
+          }
+        } catch {
+        }
+      }
       loading = false;
       if (!res.ok) {
         if (!initialized || !silent) {
@@ -15210,9 +15222,10 @@ async function loadModels(){
     const data=await readJson(response);
     if(stale())return;
     modelCatalog=data.models||[];
+    globalThis.modelCatalog=modelCatalog;
     settingsSignature='';
     showTask()
-  }catch(e){if(stale())return;modelCatalog=[];settingsSignature='';showTask()}
+  }catch(e){if(stale())return;modelCatalog=[];globalThis.modelCatalog=modelCatalog;settingsSignature='';showTask()}
 }
 
 const CLAUDE_MODELS=[['','默认模型'],['fable','Fable'],['opus','Opus'],['sonnet','Sonnet'],['haiku','Haiku']],CLAUDE_EFFORTS=[['','自动'],['low','低'],['medium','中'],['high','高'],['xhigh','超高'],['max','最大']];
@@ -26719,6 +26732,7 @@ function handleComputerSwitched(detail){
     antigravityStatus=snap.antigravityStatus||null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
     modelCatalog=Array.isArray(snap.modelCatalog)?[...snap.modelCatalog]:[];
+    globalThis.modelCatalog=modelCatalog;
     hostFilter=snap.hostFilter||'all';
     statusFilter=snap.statusFilter||'all';
     showArchived=statusFilter==='archived';
