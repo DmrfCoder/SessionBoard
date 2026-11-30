@@ -56,8 +56,25 @@ def resolve_agentapi(env=None):
     return [found or 'agentapi'], bool(found)
 
 
-def extract_conversation_id(stdout, stderr=''):
+def extract_conversation_id(stdout, stderr='', exclude_ids=()):
     """Find a canonical lowercase UUID from agentapi new-conversation stdout/stderr."""
+    excluded = {str(x).lower() for x in (exclude_ids or ()) if x}
+
+    def _from_dict(obj):
+        if not isinstance(obj, dict):
+            return None
+        for key in ('conversation_id', 'conversationId', 'cascade_id', 'cascadeId', 'id', 'session_id', 'sessionId'):
+            value = obj.get(key)
+            if isinstance(value, str):
+                match = UUID_RE.search(value)
+                if match and match.group(0).lower() not in excluded:
+                    return match.group(0).lower()
+        for nested_key in ('result', 'data', 'conversation'):
+            found = _from_dict(obj.get(nested_key))
+            if found:
+                return found
+        return None
+
     for text in (stdout, stderr):
         if not isinstance(text, str) or not text.strip():
             continue
@@ -66,16 +83,13 @@ def extract_conversation_id(stdout, stderr=''):
             parsed = json.loads(text)
         except ValueError:
             parsed = None
-        if isinstance(parsed, dict):
-            for key in ('conversation_id', 'conversationId', 'id', 'session_id', 'sessionId'):
-                value = parsed.get(key)
-                if isinstance(value, str):
-                    match = UUID_RE.search(value)
-                    if match:
-                        return match.group(0).lower()
-        match = UUID_RE.search(text)
-        if match:
-            return match.group(0).lower()
+        found = _from_dict(parsed)
+        if found:
+            return found
+        for match in UUID_RE.finditer(text):
+            cand = match.group(0).lower()
+            if cand not in excluded:
+                return cand
     return None
 
 

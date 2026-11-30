@@ -572,6 +572,8 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
         }
         if launch_model and not session_row.get('model'):
             session_row['model'] = launch_model
+        if isinstance(info, dict) and info.get('is_team_worker'):
+            session_row['is_team_worker'] = True
         board.sessions[sid] = session_row
         antigravity_stops(board).pop(sid, None)
         if sid not in board.followups:

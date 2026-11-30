@@ -658,6 +658,7 @@ def _launch_or_resume_antigravity_worker(
                     'prompt': clean_prompt,
                     'launch_req_id': launch_req_id,
                     'transport': 'app_sidecar',
+                    'is_team_worker': True,
                     **({'model': model} if model else {}),
                 }
             sidecar.register_launch_request(launch_req_id, launch_id)
@@ -698,8 +699,22 @@ def _launch_or_resume_antigravity_worker(
                 raise RuntimeError('Antigravity 创建子会话失败：' + err)
             with board.lock:
                 bound_sid = (antigravity_launches(board).get(launch_id) or {}).get('session_id')
+            # Prefer the authoritative PreInvocation hook binding over regex-parsed stdout UUIDs,
+            # because echoed prompts can contain `root_sid` or `launch_id`.
+            for _ in range(10):
+                if bound_sid:
+                    break
+                time.sleep(0.3)
+                with board.lock:
+                    bound_sid = (antigravity_launches(board).get(launch_id) or {}).get('session_id')
             conv_id = result.get('conversation_id')
-            if not bound_sid and isinstance(conv_id, str) and UUID_TEXT.fullmatch(conv_id.lower()):
+            excluded_conv_ids = {str(root_sid or '').lower(), str(launch_id or '').lower()}
+            if (
+                not bound_sid
+                and isinstance(conv_id, str)
+                and UUID_TEXT.fullmatch(conv_id.lower())
+                and conv_id.lower() not in excluded_conv_ids
+            ):
                 bound_sid = _bind_antigravity_app_launch(board, launch_id, conv_id.lower())
             for _ in range(24):
                 if bound_sid:
