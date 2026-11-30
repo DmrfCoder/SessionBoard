@@ -1001,6 +1001,10 @@ def _execute_role_step(
         raise InterruptedError('协同任务已停止')
     info = teams.get_team_session(root_sid)
     existing_worker = (info['workers'] if info else {}).get(role['id'])
+    if existing_worker and (existing_worker.get('provider') or '').strip().lower() != (role.get('host') or '').strip().lower():
+        # Role host was switched (e.g. antigravity -> codex); start a fresh worker on the new host
+        # with full ledger delta instead of trying to resume an incompatible foreign session ID.
+        existing_worker = None
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
 
     coord_key = team_cfg.get('coordinator_role')
