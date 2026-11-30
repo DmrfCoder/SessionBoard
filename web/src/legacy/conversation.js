@@ -122,7 +122,7 @@ function renderConversation(){
     if(t>=1e9)nextRealServerTime=t
   }
   let latestUserTimeSec=0;
-  for(const m of items){
+  for(const m of serverMessages){
     if(m?.role==='user'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
