@@ -18,6 +18,7 @@ function previewIsRelayShell(){
 }
 
 function revokePreviewBlobs(){
+  document.querySelector?.('.file-preview-sheet')?.classList?.remove?.('is-html-fullscreen');
   if(previewAssetMsgHandler&&typeof window!=='undefined'){
     try{window.removeEventListener('message',previewAssetMsgHandler)}catch{}
     previewAssetMsgHandler=null;
@@ -319,9 +320,9 @@ function renderFilePreview(data,sid){
     const vpMobile=document.createElement('button');vpMobile.type='button';vpMobile.className='preview-html-tab';vpMobile.textContent='手机 390px';
     vpSeg.append(vpAuto,vpMobile);
 
-    const openLink=document.createElement('a');openLink.className='subtle-button';openLink.target='_blank';openLink.rel='noopener noreferrer';openLink.textContent='新标签页打开 ↗';
+    const fsBtn=document.createElement('button');fsBtn.type='button';fsBtn.className='subtle-button';fsBtn.textContent='全屏预览';
     const hint=document.createElement('span');hint.className='preview-html-meta';hint.textContent=formatByteSize(data.size);
-    bar.append(modeSeg,vpSeg,openLink,hint);
+    bar.append(modeSeg,vpSeg,fsBtn,hint);
 
     const stage=document.createElement('div');stage.className='preview-html-stage';
     const frame=document.createElement('iframe');
@@ -329,24 +330,23 @@ function renderFilePreview(data,sid){
     frame.title=data.name||'HTML 预览';
     frame.setAttribute('sandbox','allow-scripts allow-forms allow-modals allow-popups');
     const htmlSource=typeof data.bundled_html==='string'&&data.bundled_html?data.bundled_html:String(data.content||'');
-    if(typeof Blob==='function'&&typeof URL?.createObjectURL==='function'){
-      const blobUrl=URL.createObjectURL(new Blob([htmlSource],{type:'text/html;charset=utf-8'}));
-      previewBlobUrls.push(blobUrl);
-      frame.src=blobUrl;
-      openLink.href=blobUrl;
-    }else{
-      frame.srcdoc=htmlSource;
-      openLink.hidden=true;
-    }
     stage.append(frame);
 
     const baseDir=data.dir||(typeof data.path==='string'&&data.path.includes('/')?data.path.slice(0,data.path.lastIndexOf('/')):'');
     const assetCache=new Map();
-    if(typeof window!=='undefined'&&sid){
+    if(typeof window!=='undefined'){
+      let renderedIntoFrame=false;
+      const sendHtmlToFrame=()=>{
+        if(renderedIntoFrame)return;
+        renderedIntoFrame=true;
+        try{frame.contentWindow?.postMessage({type:'tower-preview-render',html:htmlSource},'*')}catch{}
+      };
       const onAssetMessage=event=>{
         if(!filePreviewOpen||previewCurrent?.data!==data||event.source!==frame.contentWindow)return;
         const msg=event.data;
-        if(!msg||msg.type!=='tower-preview-asset'||!msg.path||typeof msg.path!=='string')return;
+        if(!msg)return;
+        if(msg.type==='tower-preview-ready'){sendHtmlToFrame();return}
+        if(msg.type!=='tower-preview-asset'||!msg.path||typeof msg.path!=='string'||!sid)return;
         const reqId=msg.reqId,relPath=msg.path.trim();
         if(!relPath||relPath.length>1024)return;
         const reply=dataUrl=>{
@@ -371,7 +371,22 @@ function renderFilePreview(data,sid){
       };
       previewAssetMsgHandler=onAssetMessage;
       window.addEventListener('message',onAssetMessage);
+      frame.addEventListener('load',()=>{setTimeout(sendHtmlToFrame,30)});
+      try{
+        frame.src=new URL('preview-frame.html',window.location.href).href;
+      }catch{
+        frame.src='/preview-frame.html';
+      }
+    }else{
+      frame.srcdoc=htmlSource;
     }
+
+    const sheetEl=document.querySelector?.('.file-preview-sheet');
+    fsBtn.addEventListener('click',()=>{
+      if(!sheetEl)return;
+      const on=sheetEl.classList.toggle('is-html-fullscreen');
+      fsBtn.textContent=on?'退出全屏':'全屏预览';
+    });
 
     const sourceWrap=document.createElement('div');sourceWrap.className='preview-html-source';sourceWrap.hidden=true;
     if(data.truncated){const n=document.createElement('div');n.className='preview-notice';n.textContent='文件较大，仅展示前 1 MB 内容，可点击右上角下载完整文件。';sourceWrap.append(n)}

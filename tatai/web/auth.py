@@ -699,7 +699,7 @@ def authorize_request(method, path, principal, enforce):
         return None
 
     # Vendored static JS libraries and brand favicons contain no user data; remote_device was already blocked above.
-    if method == 'GET' and (path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png'}):
+    if method == 'GET' and (path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png', '/preview-frame.html'}):
         return None
 
     # Internal routes are strictly local_tool only.
