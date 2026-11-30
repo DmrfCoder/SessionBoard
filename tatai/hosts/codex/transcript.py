@@ -28,7 +28,7 @@ _TOOL_KIND_MAP = {
     'search': {'grep', 'glob', 'grep_search', 'find_by_name', 'find_files', 'ripgrep', 'search_files', 'search_code'},
     'web': {'web_search', 'websearch', 'webfetch', 'search_web', 'read_url_content', 'open_browser_url', 'browser_subagent', 'fetch_url'},
     'agent': {'agent', 'task', 'invoke_subagent', 'subagent', 'swarm', 'spawn_agent', 'send_message', 'manage_task', 'manage_subagents', 'schedule'},
-    'question': {'ask_question', 'askuserquestion', 'request_user_input'},
+    'question': {'ask_question', 'askuserquestion', 'request_user_input', 'request_user_input_async'},
 }
 
 

@@ -333,6 +333,37 @@ class AppServerBridge:
                     cleaned[qid] = [val.strip()]
                 else:
                     raise ValueError("答案不能为空，且每项最多 4000 字")
+            is_async = group.get("kind") == "async"
+            if is_async:
+                self._pending_question = None
+        if is_async:
+            replies = [
+                {
+                    "questionItemId": q["id"],
+                    "question": q["question"],
+                    "answer": ", ".join(cleaned[q["id"]]) if isinstance(cleaned[q["id"]], list) else str(cleaned[q["id"]]),
+                }
+                for q in group["questions"]
+            ]
+            text = (
+                "<send_user_message_question_reply>\n"
+                + json.dumps(replies, ensure_ascii=False)
+                + "\n</send_user_message_question_reply>"
+            )
+            with self._send_lock:
+                self.next_id += 1
+                steer_id = self.next_id
+            self.send({
+                "id": steer_id,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": self.task_id,
+                    "expectedTurnId": group["turn_id"],
+                    "input": [{"type": "text", "text": text, "text_elements": []}],
+                },
+            })
+            self.changed(status="running", awaiting_question=False)
+            return {"ok": True, "resolved": True, "notice": "答案已提交，任务继续执行"}
         try:
             self.question_reply.put_nowait(cleaned)
         except queue.Full as exc:
@@ -483,6 +514,45 @@ class AppServerBridge:
             for qid, val in answers.items()
         }
         self.send({"id": message["id"], "result": {"answers": formatted}})
+
+    def _handle_async_user_input(self, item, turn_id=None):
+        raw_questions = item.get("questions") or []
+        item_id = str(item.get("id") or f"async_{int(time.time() * 1000)}")
+        questions = []
+        for index, q in enumerate(raw_questions):
+            if not isinstance(q, dict):
+                continue
+            qid = json.dumps(["request_user_input_async", item_id, index], separators=(",", ":"))
+            options = []
+            for opt in (q.get("options") or []):
+                if isinstance(opt, str) and opt.strip():
+                    options.append({"label": opt.strip(), "description": ""})
+                elif isinstance(opt, dict) and isinstance(opt.get("label"), str) and opt["label"].strip():
+                    entry = {"label": opt["label"].strip(), "description": opt.get("description", "")}
+                    if opt.get("isOther") is True or opt.get("is_other") is True:
+                        entry["isOther"] = True
+                    options.append(entry)
+            qtext = str(q.get("title") or q.get("question") or q.get("header") or "请选择")
+            questions.append({
+                "id": qid,
+                "question": qtext,
+                "options": options,
+                "secret": False,
+                "multi": False,
+                "isOther": True,
+            })
+        if not questions:
+            return
+        group = {
+            "kind": "async",
+            "id": item_id,
+            "turn_id": turn_id or self.active_turn_id or item_id,
+            "questions": questions,
+            "expires_at": time.time() + float(self.DEFAULT_QUESTION_TIMEOUT),
+        }
+        with self._question_lock:
+            self._pending_question = group
+        self.changed(status="running", awaiting_question=True)
 
     # -- approvals ---------------------------------------------------------
 
@@ -778,13 +848,19 @@ class AppServerBridge:
                 self.latest_agent_text = (self.latest_agent_text + delta)[-8000:]
         elif method == "item/completed":
             item = params.get("item") or {}
-            if item.get("type") == "agentMessage" and isinstance(item.get("text"), str) and item["text"].strip():
-                self.latest_agent_text = item["text"].strip()[-8000:]
+            if item.get("type") == "agentMessage":
+                if isinstance(item.get("text"), str) and item["text"].strip():
+                    self.latest_agent_text = item["text"].strip()[-8000:]
+                raw_questions = item.get("questions")
+                if isinstance(raw_questions, list) and raw_questions:
+                    self._handle_async_user_input(item, params.get("turnId"))
         elif method == "turn/started":
             self.changed(status="running")
         elif method == "turn/completed" and params.get("threadId") in {None, self.task_id}:
             self.completed = True
             self.waiting_on_approval = False
+            with self._question_lock:
+                self._pending_question = None
             self._close_open_approvals(amodel.SUPERSEDED, amodel.REASON_TURN_ENDED)
             if self.approval_store is not None and self.board_session_id:
                 self.approval_store.close_turn(
