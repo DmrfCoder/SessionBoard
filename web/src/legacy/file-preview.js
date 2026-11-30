@@ -372,11 +372,9 @@ function renderFilePreview(data,sid){
       previewAssetMsgHandler=onAssetMessage;
       window.addEventListener('message',onAssetMessage);
       frame.addEventListener('load',()=>{setTimeout(sendHtmlToFrame,30)});
-      try{
-        frame.src=new URL('preview-frame.html',window.location.href).href;
-      }catch{
-        frame.src='/preview-frame.html';
-      }
+      const baseMeta=document.querySelector?.('meta[name="board-base-path"]')?.getAttribute?.('content')||'';
+      const cleanBase=baseMeta.replace(/\/+$/,'');
+      frame.src=(cleanBase?cleanBase:'')+'/preview-frame.html';
     }else{
       frame.srcdoc=htmlSource;
     }
