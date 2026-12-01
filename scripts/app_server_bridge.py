@@ -13,12 +13,16 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import selectors
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlparse
+import urllib.request
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -42,6 +46,137 @@ LEGACY_APPROVAL_METHODS = frozenset({"execCommandApproval", "applyPatchApproval"
 
 class BridgeError(Exception):
     pass
+
+
+def _read_aiden_gw_config():
+    """Read `[model_providers.aiden_gw]` base_url from ~/.codex/config.toml if configured."""
+    cfg = Path.home() / ".codex" / "config.toml"
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(r"^\s*\[model_providers\.aiden_gw\]\s*$", text, re.MULTILINE)
+    if not m:
+        return None
+    rest = text[m.end():]
+    next_sec = re.search(r"^\s*\[", rest, re.MULTILINE)
+    section = rest[:next_sec.start()] if next_sec else rest
+    bm = re.search(r'^\s*base_url\s*=\s*"([^"]+)"', section, re.MULTILINE)
+    if not bm:
+        return None
+    return bm.group(1).strip().rstrip("/")
+
+
+def _ensure_aiden_gateway_running(base_url):
+    """Ensure local `aiden x gateway` is listening when base_url points to loopback."""
+    parsed = urlparse(base_url or "")
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    def _open():
+        try:
+            with socket.create_connection((host, port), timeout=0.4):
+                return True
+        except OSError:
+            return False
+    if _open():
+        return True
+    aiden_bin = shutil.which("aiden") or ("/opt/homebrew/bin/aiden" if Path("/opt/homebrew/bin/aiden").exists() else None)
+    if not aiden_bin:
+        return False
+    try:
+        subprocess.Popen(
+            [aiden_bin, "x", "gateway"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        return False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if _open():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+_AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
+
+
+def aiden_gateway_models(existing_ids=()):
+    """Discover extra models exposed by local `[model_providers.aiden_gw]` without overriding official models."""
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return []
+    now = time.time()
+    raw_items = None
+    if _AIDEN_MODEL_CACHE["models"] and now - _AIDEN_MODEL_CACHE["ts"] < 120:
+        raw_items = _AIDEN_MODEL_CACHE["models"]
+    else:
+        try:
+            req = urllib.request.Request(f"{base_url}/models", headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(data, dict) and isinstance(data.get("data"), list):
+                    raw_items = [x for x in data["data"] if isinstance(x, dict) and isinstance(x.get("id"), str)]
+        except Exception:
+            raw_items = None
+        if raw_items is None:
+            cat = Path.home() / ".aiden" / "codex-app" / "model-catalog.json"
+            try:
+                data = json.loads(cat.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict) and isinstance(data.get("data"), list):
+                    raw_items = [x for x in data["data"] if isinstance(x, dict) and isinstance(x.get("id"), str)]
+                elif isinstance(data, list):
+                    raw_items = [x for x in data if isinstance(x, dict) and isinstance(x.get("id"), str)]
+            except Exception:
+                raw_items = None
+        if not raw_items:
+            raw_items = [{"id": "gemini-4-neon", "display_name": "gemini-4-neon", "reasoning_effort": "high"}]
+        _AIDEN_MODEL_CACHE["ts"] = now
+        _AIDEN_MODEL_CACHE["models"] = raw_items
+        _AIDEN_MODEL_CACHE["ids"] = {x["id"] for x in raw_items if x.get("id")}
+
+    official = set(existing_ids or ())
+    ordered = sorted(
+        raw_items,
+        key=lambda x: (0 if "gemini-4-neon" in x.get("id", "").lower() else 1, x.get("id", "")),
+    )
+    out = []
+    for item in ordered:
+        mid = item.get("id", "").strip()
+        if not mid or mid in official or item.get("visible") is False:
+            continue
+        display = (item.get("display_name") or mid).strip()
+        out.append({
+            "id": mid,
+            "name": f"{display} (Aiden)",
+            "efforts": ["low", "medium", "high", "xhigh"],
+            "default_effort": item.get("reasoning_effort") or "high",
+            "model_provider": "aiden_gw",
+        })
+    return out
+
+
+def resolve_model_provider(model_id):
+    """Return `'aiden_gw'` when `model_id` should route through the optional Aiden Gateway."""
+    mid = (model_id or "").strip()
+    if not mid:
+        return None
+    if not _read_aiden_gw_config():
+        return None
+    low = mid.lower()
+    if low.startswith(("gpt-", "o1", "o3", "o4", "codex-")):
+        return None
+    if low.startswith(("gemini-", "doubao-", "ark-", "dycoder", "aiu-", "team-gpt-")):
+        return "aiden_gw"
+    if mid in _AIDEN_MODEL_CACHE["ids"]:
+        return "aiden_gw"
+    return None
 
 
 def resolve_codex_cli():
@@ -912,9 +1047,17 @@ class AppServerBridge:
             env["SESSION_BOARD_CLI_RUNNER"] = "1"
             if self.board_session_id:
                 env["SESSION_BOARD_ROOT_SESSION"] = str(self.board_session_id)
+            model_provider = resolve_model_provider(self.model)
+            cmd = [codex]
+            if model_provider == "aiden_gw":
+                gw_url = _read_aiden_gw_config()
+                if gw_url:
+                    _ensure_aiden_gateway_running(gw_url)
+                cmd.extend(["-c", 'model_provider="aiden_gw"'])
+            cmd.extend(["app-server", "--listen", "stdio://"])
             with self.log_path.open("ab") as errors:
                 self.process = subprocess.Popen(
-                    [codex, "app-server", "--listen", "stdio://"],
+                    cmd,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                     bufsize=0, close_fds=True, env=env,
                 )
