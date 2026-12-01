@@ -1048,7 +1048,7 @@ class AppServerBridge:
             if self.board_session_id:
                 env["SESSION_BOARD_ROOT_SESSION"] = str(self.board_session_id)
             model_provider = resolve_model_provider(self.model)
-            cmd = [codex]
+            cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
             if model_provider == "aiden_gw":
                 gw_url = _read_aiden_gw_config()
                 if gw_url:
