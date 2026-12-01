@@ -468,6 +468,46 @@ def _find_codex_rollout(board, thread_id):
     return path
 
 
+def _item_epoch(item):
+    raw = (item or {}).get('timestamp')
+    if isinstance(raw, (int, float)):
+        return float(raw) / 1000.0 if raw > 1e11 else float(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            text = raw.strip()
+            if text.endswith('Z'):
+                text = text[:-1] + '+00:00'
+            return datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _fork_splice_start(child_items, seg):
+    """Where a forked Codex CLI child's own turns begin inside its rollout.
+
+    `fork_msg_count` counts the parent's items at fork time, which is right only when
+    `thread/fork` copies the full history into the child rollout. Newer Codex builds
+    write delta-only forked rollouts (`excludeTurns: true` / `forked_from_ordinal_exclusive`)
+    containing only the child's own turns, so `fork_msg_count` lies past `len(child_items)`
+    and would hide every reply in the child. Copied items preserve their original timestamps,
+    while the child's own turns are written at or after `seg['created_at']`.
+    """
+    start = max(0, int(seg.get('fork_msg_count') or 0))
+    created = seg.get('created_at')
+    if seg.get('mode') != 'fork' or not isinstance(created, (int, float)):
+        return start
+    if start <= len(child_items):
+        before = _item_epoch(child_items[start - 1]) if start else None
+        if before is None or before < created - 2:
+            return start
+    for index, item in enumerate(child_items):
+        stamp = _item_epoch(item)
+        if stamp is not None and stamp >= created - 2:
+            return index
+    return len(child_items)
+
+
 def _read_codex_transcript(board, session_id):
     with board.lock:
         task = dict((getattr(board, 'sessions', None) or {}).get(session_id) or {})
@@ -493,7 +533,7 @@ def _read_codex_transcript(board, session_id):
             if child_path is None:
                 continue
             child_entry = _sync_codex_file_entry(board, f'codex:{cli_id}', child_path)
-            start = max(0, int(seg.get('fork_msg_count') or 0))
+            start = _fork_splice_start(child_entry['items'], seg)
             end = seg.get('child_end_msg')
             anchor = int(seg.get('app_anchor_count') or 0)
             seg_sigs.append((
