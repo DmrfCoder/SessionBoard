@@ -8,7 +8,7 @@
             "type": "command",
             "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/run-python.sh\" -B \"${PLUGIN_ROOT}/scripts/hook_client.py\"",
             "timeout": 10,
-            "additionalContextLimit": 0
+            "additionalContextLimit": 16000
           }
         ]
       }

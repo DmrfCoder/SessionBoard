@@ -1,7 +1,9 @@
 """End-to-end HTTP, Turbo CLI continuation, and Hook lifecycle tests for Google Antigravity."""
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -15,6 +17,7 @@ import confirmation_gate
 import feishu_bridge
 import server
 from tatai.core import board as core_board
+from tatai.core import archive_bridge
 from tatai.web import handler as web_handler
 import claude_statusline
 import antigravity_statusline
@@ -100,6 +103,19 @@ class AntigravityHttpTests(unittest.TestCase):
             return body
         finally:
             conn.close()
+
+    def test_policy_reports_interrupt_only_after_manually_stopped_turn_is_idle(self):
+        sid = self.hook('PreInvocation')['session_id']
+        antigravity_state.antigravity_stops(self.board)[sid] = time.time()
+        from tatai.core import hook_bridge
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+            self.hook('Stop', fullyIdle=False)
+            post.assert_not_called()
+            self.assertIn(sid, antigravity_state.antigravity_stops(self.board))
+            self.assertEqual(self.board.sessions[sid]['status'], 'running')
+            self.hook('Stop', fullyIdle=True)
+            self.assertEqual(post.call_args.args[1]['hook_event_name'], 'Interrupt')
+            self.assertNotIn(sid, antigravity_state.antigravity_stops(self.board))
 
     def poll_wait(self, ticket_id):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
@@ -209,6 +225,52 @@ class AntigravityHttpTests(unittest.TestCase):
         # Next Desktop App prompt has no duplicate injection
         next_app = self.hook('PreInvocation', invocationNum=3)
         self.assertEqual(next_app['output'], {})
+
+    def test_late_hooks_keep_completed_reply_visible_until_new_invocation(self):
+        gemini_home = self.root / 'gemini'
+        gemini_patch = patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home)
+        gemini_patch.start()
+        self.addCleanup(gemini_patch.stop)
+        transcript = gemini_home / 'antigravity' / 'brain' / self.native / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True)
+        answer = '已完成修复并验证。'
+        rows = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '修复闪烁'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'content': answer},
+        ]
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        sid = self.hook('PreInvocation', executionNum=1, transcriptPath=str(transcript))['session_id']
+        self.hook('Stop', executionNum=1, fullyIdle=True, terminationReason='NO_TOOL_CALL')
+        task = self.board.sessions[sid]
+        finished = task['completed_at']
+        self.assertEqual(finished, task['updated_at'])
+
+        self.board.followups[sid] = {'status': 'running', 'transport': 'app_sidecar'}
+        self.board.update_followup(sid, status='completed')
+
+        def assert_completed_reply():
+            self.assertEqual(task['status'], 'completed')
+            self.assertEqual(task['turn_id'], 'exec-1')
+            self.assertEqual(task['last_event'], 'Stop')
+            self.assertEqual(task['updated_at'], finished)
+            self.assertEqual(task['completed_at'], finished)
+            self.assertFalse(task.get('desktop_awaiting_question'))
+            status, response = self.browser('GET', f'/api/sessions/{sid}/messages')
+            self.assertEqual(status, 200)
+            self.assertEqual([msg['phase'] for msg in response['messages'] if msg['text'] == answer],
+                             ['final_answer'])
+
+        assert_completed_reply()
+        for event, execution in [('PostInvocation', 2), ('PostToolUse', 2), ('SessionStart', 2),
+                                 ('PreToolUse', 2), ('PreToolUse', 1)]:
+            with self.subTest(event=event, execution=execution):
+                self.hook(event, executionNum=execution, toolCall={'name': 'read_file'}, modelName='gemini-new')
+                assert_completed_reply()
+        self.assertEqual(task['model'], 'gemini-new')
+        self.hook('PreInvocation', executionNum=2, invocationNum=1)
+        self.assertEqual(task['status'], 'running')
+        self.assertEqual(task['turn_id'], 'exec-2')
+        self.assertNotIn('completed_at', task)
 
     def test_busy_desktop_followup_queues_supports_cancel_and_auto_relays_on_stop(self):
         sid = self.hook('PreInvocation', invocationNum=1)['session_id']
@@ -431,6 +493,47 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertEqual(round(populated['windows'][0]['remainingPercent']), 75)
         self.assertEqual(round(populated['windows'][1]['remainingPercent']), 88)
 
+    def test_subagent_hooks_inherit_read_only_policy_and_update_parent_card(self):
+        child_native = 'd3333333-4444-4555-8666-777777777777'
+        intermediate = 'e4444444-5555-4666-8777-888888888888'
+        gemini_dir = self.root / 'gemini'
+        metadata = gemini_dir / 'antigravity' / 'conversation_summaries.db'
+        metadata.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(metadata)) as db:
+            db.execute('CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT)')
+            db.execute('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, '
+                       'parent_conversation_id TEXT, agent_name TEXT, title TEXT)')
+            db.execute('INSERT INTO conversation_parents VALUES (?,?)', (child_native, intermediate))
+            db.executemany('INSERT INTO conversation_summaries VALUES (?,?,?,?)',
+                           [(child_native, None, '画板', ''), (intermediate, self.native, '', '')])
+            db.commit()
+        with patch.object(archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post, \
+                patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_dir):
+            root = self.hook('PreInvocation', invocationNum=1)['session_id']
+            with self.board.lock:
+                self.assertEqual(self.board.sessions[root]['status'], 'running')
+                self.board.followups[root] = {'status': 'running', 'workflow_read_only': True}
+
+            tool = self.hook('PreToolUse', conversationId=child_native,
+                             toolCall={'name': 'write_to_file', 'args': {'Path': 'test.txt'}})
+            self.assertEqual(tool['output']['decision'], 'deny')
+            tool_payload = post.call_args.args[1]
+            self.assertTrue(tool_payload['workflow_read_only'])
+            self.assertEqual(self.board.sessions[root]['active_subagents'][0]['name'], '画板')
+
+            self.hook('Stop', conversationId=child_native, fullyIdle=True)
+            stop_payload = post.call_args.args[1]
+            self.assertNotIn('active_subagents', self.board.sessions[root])
+            self.assertEqual(self.board.sessions[root]['status'], 'running')
+            for name, payload in [('PreToolUse', tool_payload), ('Stop', stop_payload)]:
+                self.assertEqual(payload['hook_event_name'], name)
+                self.assertTrue(payload['subagent'])
+                self.assertFalse(payload['is_child_continuation'])
+                self.assertEqual(payload['native_session_id'], child_native)
+                self.assertEqual(payload['host_session_id'], root)
+                self.assertNotEqual(payload['session_id'], root)
+                self.assertNotIn(payload['session_id'], self.board.sessions)
+
     def test_hook_before_stdout_and_subagent_hooks_do_not_duplicate_cli_segment(self):
         import antigravity_hook_dispatch
         import io
@@ -508,14 +611,19 @@ class AntigravityHttpTests(unittest.TestCase):
                 self.assertTrue(popen_started.wait(timeout=2.0))
 
                 # 1) Primary CLI SessionStart Hook arrives BEFORE stdout NDJSON
-                h_cli = self.hook(
-                    'SessionStart',
-                    conversationId=child_native,
-                    transcriptPath=str(cli_transcript),
-                    cliRunner=True,
-                    rootSessionId=sid,
-                )
+                with patch.object(archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+                    h_cli = self.hook(
+                        'SessionStart',
+                        conversationId=child_native,
+                        transcriptPath=str(cli_transcript),
+                        cliRunner=True,
+                        rootSessionId=sid,
+                    )
+                    cli_payload = post.call_args.args[1]
                 self.assertEqual(h_cli['session_id'], sid)
+                self.assertTrue(cli_payload['is_child_continuation'])
+                self.assertFalse(cli_payload['subagent'])
+                self.assertEqual(cli_payload['host_session_id'], sid)
 
                 # 2) Subagent SessionStart Hooks (both with subagent transcript & un-tagged subagent UUID)
                 self.hook(
@@ -1120,7 +1228,7 @@ class AntigravityHttpTests(unittest.TestCase):
                 'last_activity_at': time.time() - 60,
             }
 
-        def _scan_item(*, running=False, idle=False):
+        def _scan_item(*, running=False, idle=False, turn_started_at=None):
             return ([{
                 'native_session_id': self.native,
                 'cwd': str(self.workspace),
@@ -1128,6 +1236,7 @@ class AntigravityHttpTests(unittest.TestCase):
                 'transcript_path': str(tpath),
                 'running': running,
                 'idle': idle,
+                'turn_started_at': turn_started_at,
                 'updated_at': time.time() - 60,
             }], set())
 
@@ -1145,8 +1254,10 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertEqual(self.board.sessions[sid].get('status'), 'completed')
             self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)
 
-        # 3) Root later flips back to running while transcript still frozen at step 1 -> still suppressed
-        with patch.object(antigravity_sessions, 'discover_sessions', return_value=_scan_item(running=True)):
+        # 3) A new turn starts while the transcript is still frozen at the answered question.
+        started_at = self.board.sessions[sid]['completed_at'] + 1
+        with patch.object(antigravity_sessions, 'discover_sessions',
+                          return_value=_scan_item(running=True, turn_started_at=started_at)):
             sync_antigravity_sessions(self.board, gemini_home=gemini_home)
         with self.board.lock:
             self.assertEqual(self.board.sessions[sid].get('status'), 'running')

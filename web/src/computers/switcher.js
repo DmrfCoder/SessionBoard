@@ -40,6 +40,7 @@ function makeEl(doc, tag, props = {}, ...children) {
 
 function stateTone(state) {
   if (state === 'connected') return 'online';
+  if (state === 'unpaired') return 'unpaired';
   if (state === 'connecting' || state === 'waiting' || state === 'idle') return 'connecting';
   if (state === 'revoked' || state === 'keyLost') return 'revoked';
   return 'offline';
@@ -48,6 +49,7 @@ function stateTone(state) {
 function stateLabel(comp) {
   if (!comp) return '';
   const st = comp.state;
+  if (st === 'unpaired' || comp.needsUnlock) return '待解锁 · 输入 6 位访问密码';
   if (st === 'connected') return comp.kind === 'local' ? '本机已就绪' : '已连接';
   if (st === 'connecting' || st === 'idle') return '正在连接…';
   if (st === 'waiting') return comp.reason === 'offline' ? '当前离线 · 自动重连中' : '重新连接中…';
@@ -76,6 +78,7 @@ export function mountComputerSwitcher({
   let bindModalOpen = false;
   let bindInitialSlug = '';
   let bindInitialAlias = '';
+  let bindExpectedAgentId = '';
   let bindLeadText = '';
   let renamingId = null;
   let renameDraft = '';
@@ -486,6 +489,7 @@ export function mountComputerSwitcher({
     bindError = '';
     bindInitialSlug = '';
     bindInitialAlias = '';
+    bindExpectedAgentId = '';
     bindLeadText = '';
     showAdvancedRelay = false;
     if (bindBackdrop) {
@@ -494,19 +498,30 @@ export function mountComputerSwitcher({
     }
   }
 
-  function openBindModal({slug = '', alias = '', lead = ''} = {}) {
+  function openBindModal({slug = '', alias = '', lead = '', expectedAgentId = ''} = {}) {
     closePopover();
     bindModalOpen = true;
     bindBusy = false;
     bindError = '';
     bindInitialSlug = String(slug || '');
     bindInitialAlias = String(alias || '');
+    bindExpectedAgentId = expectedAgentId;
     bindLeadText = String(lead || '');
     showAdvancedRelay = false;
     renderBindModal();
   }
 
   async function selectComputer(id) {
+    const target = manager.list().find((comp) => comp.id === id);
+    if (target && (target.state === 'unpaired' || target.needsUnlock)) {
+      openBindModal({
+        slug: target.slug,
+        alias: target.alias || target.name,
+        expectedAgentId: target.id,
+        lead: `输入「${target.name}」的 6 位访问密码，解锁后即可切换到这台电脑。`,
+      });
+      return;
+    }
     const activeId = manager.activeId();
     closePopover();
     if (id === activeId) return;
@@ -561,12 +576,15 @@ export function mountComputerSwitcher({
     let activeTabNode = null;
     items.forEach((comp, idx) => {
       const isCurrent = comp.id === activeId;
+      const needsUnlock = comp.state === 'unpaired' || comp.needsUnlock;
       const tone = stateTone(comp.state);
       const kindLabel = comp.kind === 'local' ? '本机' : '远程';
       const shortcutTip = idx < 9 ? ` · ⌥${idx + 1} 快切` : '';
 
       let badgeNode = null;
-      if ((comp.pendingCount || 0) > 0) {
+      if (needsUnlock) {
+        badgeNode = makeEl(doc, 'span', {class: 'computer-tab-unlock', text: '待解锁'});
+      } else if ((comp.pendingCount || 0) > 0) {
         badgeNode = makeEl(doc, 'span', {
           class: 'computer-tab-badge is-pending',
           text: String(comp.pendingCount),
@@ -611,7 +629,7 @@ export function mountComputerSwitcher({
             selectComputer(comp.id);
           },
         },
-        makeEl(doc, 'span', {class: `computer-dot is-${tone}`, 'aria-hidden': 'true'}),
+        !needsUnlock ? makeEl(doc, 'span', {class: `computer-dot is-${tone}`, 'aria-hidden': 'true'}) : null,
         !isMulti ? makeEl(doc, 'span', {class: 'computer-switcher-icon', html: LAPTOP_SVG}) : null,
         makeEl(doc, 'span', {class: 'computer-tab-name', text: comp.name || '我的电脑'}),
         badgeNode,
@@ -925,7 +943,7 @@ export function mountComputerSwitcher({
             'div',
             {class: 'computer-item-top'},
             makeEl(doc, 'span', {class: 'computer-item-name', text: comp.name || '我的电脑'}),
-            makeEl(doc, 'span', {class: `computer-kind-pill is-${comp.kind}`, text: comp.kind === 'local' ? '本机' : '远程'}),
+            makeEl(doc, 'span', {class: `computer-kind-pill is-${comp.kind}`, text: comp.kind === 'local' ? '本机' : comp.kind === 'discovered' ? '待解锁' : '远程'}),
             isCurrent ? makeEl(doc, 'span', {class: 'computer-check', html: CHECK_SVG}) : null,
           ),
           makeEl(doc, 'div', {class: 'computer-item-sub'}, ...sublineParts),
@@ -1021,12 +1039,14 @@ export function mountComputerSwitcher({
     let pinVal = '';
     let aliasVal = bindInitialAlias;
     let relayVal = manager.defaultRelayUrl?.() || 'https://jofun.net/tower';
+    const expectedAgentId = bindExpectedAgentId;
 
     const slugInput = makeEl(doc, 'input', {
       type: 'text',
       id: 'bind-computer-slug',
       class: 'computer-field-input',
       value: slugVal,
+      readOnly: Boolean(expectedAgentId),
       autocomplete: 'off',
       spellcheck: false,
       placeholder: '例如 home-mac 或粘贴完整链接 https://jofun.net/tower/home-mac',
@@ -1142,6 +1162,7 @@ export function mountComputerSwitcher({
               pin: cleanPin,
               alias: String(aliasVal || '').trim(),
               relayUrl: manager.canCustomizeRelay ? String(relayVal || '').trim() : undefined,
+              ...(expectedAgentId ? {expectedAgentId} : {}),
             });
             closeBindModal();
           } catch (err) {
@@ -1153,7 +1174,7 @@ export function mountComputerSwitcher({
         },
       },
       bindLeadText
-        ? makeEl(doc, 'div', {class: 'computer-bind-lead is-warn', text: bindLeadText})
+        ? makeEl(doc, 'div', {class: expectedAgentId ? 'computer-bind-lead' : 'computer-bind-lead is-warn', text: bindLeadText})
         : makeEl(doc, 'div', {
             class: 'computer-bind-lead',
             text: '在另一台电脑打开 Tower → 设置 → 远程访问，开启远程访问后即可查看专属链接/后缀与 6 位密码。密码仅用于首次端到端加密握手，之后自动免密切换。',
@@ -1210,7 +1231,7 @@ export function mountComputerSwitcher({
         doc,
         'div',
         {class: 'computer-bind-head'},
-        makeEl(doc, 'h3', {id: 'bind-computer-title', text: bindLeadText ? '重新验证远程电脑' : '绑定另一台电脑'}),
+        makeEl(doc, 'h3', {id: 'bind-computer-title', text: expectedAgentId ? '解锁远程电脑' : bindLeadText ? '重新验证远程电脑' : '绑定另一台电脑'}),
         makeEl(doc, 'button', {
           type: 'button',
           class: 'computer-bind-close',
@@ -1283,7 +1304,8 @@ export function mountComputerSwitcher({
       return;
     }
 
-    const otherOnline = items.find((c) => c.id !== active.id && c.state === 'connected') || items.find((c) => c.id !== active.id);
+    const alternatives = items.filter((c) => c.id !== active.id && c.state !== 'unpaired' && !c.needsUnlock);
+    const otherOnline = alternatives.find((c) => c.state === 'connected') || alternatives[0];
     const isRevoked = active.state === 'revoked' || active.state === 'keyLost';
     const retrySec = !isRevoked && Number(active.retryAt) > 0
       ? Math.max(0, Math.round((Number(active.retryAt) - Date.now()) / 1000))

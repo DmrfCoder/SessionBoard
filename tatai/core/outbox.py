@@ -70,6 +70,15 @@ def list_unlanded_by_session():
     return followup_outbox.list_unlanded_by_session()
 
 
+def _is_internal_team_followup(state, req_id):
+    """True for orchestrator-internal worker/feedback dispatches that must never surface as user bubbles."""
+    if state.get('internal_team_step'):
+        return True
+    if isinstance(req_id, str) and req_id.startswith('team_') and not req_id.startswith('team_req_'):
+        return True
+    return False
+
+
 def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
     """Return reconciled cross-device unlanded outbox items for `session_id`."""
     has_db_unlanded = followup_outbox.has_unlanded(session_id)
@@ -77,11 +86,12 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None):
     if (
         isinstance(state_snap, dict)
         and not state_snap.get('dismissed')
+        and not state_snap.get('internal_team_step')
         and state_snap.get('original_prompt')
         and state_snap.get('status') in {'waiting_session', 'waiting_relay', 'starting', 'running', 'failed', 'canceled'}
     ):
         req_id = _synthetic_followup_id(session_id, state_snap)
-        if not followup_outbox.has_request(session_id, req_id):
+        if not _is_internal_team_followup(state_snap, req_id) and not followup_outbox.has_request(session_id, req_id):
             synth_candidate = (req_id, state_snap)
     if messages is None and (has_db_unlanded or synth_candidate is not None):
         messages = read_transcript(board, session_id).get('messages') or []

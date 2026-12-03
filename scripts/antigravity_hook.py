@@ -35,8 +35,21 @@ MAX_INPUT = 2 * 1024 * 1024
 MAX_WAIT = 61 * 60
 POLL_INTERVAL = 1.0
 UNREACHABLE_GRACE = 60
+INITIAL_QUESTION_RETRY_GRACE = 20
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 REREGISTER_EVENTS = {'PreToolUse'}
+
+
+def _is_blocking_question_hook(event_name, payload):
+    if event_name != 'PreToolUse' or not isinstance(payload, dict):
+        return False
+    tool_call = payload.get('toolCall')
+    tool_name = (
+        (tool_call.get('name') if isinstance(tool_call, dict) else None)
+        or payload.get('tool_name')
+        or ''
+    )
+    return tool_name == 'ask_question'
 
 
 def arg_event(argv):
@@ -46,8 +59,52 @@ def arg_event(argv):
     return None
 
 
+def resolve_event(raw, explicit):
+    if explicit:
+        return explicit
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get('hookEventName'), str):
+            return parsed['hookEventName']
+    except ValueError:
+        pass
+    return None
+
+
 def default_output(event_name):
     return {'decision': 'allow'} if event_name in DECISION_EVENTS else {}
+
+
+def _fast_post_timeout(payload):
+    event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
+    return 5.0 if _is_blocking_question_hook(event_name, payload) else 3.0
+
+
+def _try_fast_post(payload, data_dir=None):
+    """Attempt an authenticated loopback POST before importing service_control.
+
+    Returns `(response_dict, token)` on HTTP 200, or `(None, None)` when disabled,
+    unconfigured, or unreachable so the caller falls back to `ensure_server`.
+    HTTP 400/403 errors propagate so bad payloads or rejected tokens are not spooled.
+    """
+    base_dir = DATA_DIR if data_dir is None else Path(data_dir)
+    if (base_dir / 'service-disabled.json').is_file():
+        return None, None
+    try:
+        token = (base_dir / 'token').read_text().strip()
+    except (OSError, UnicodeError):
+        return None, None
+    if not token:
+        return None, None
+    try:
+        value = post('/internal/antigravity-hooks', payload, token, timeout=_fast_post_timeout(payload))
+    except Exception as exc:
+        if str(exc).endswith(('HTTP 400', 'HTTP 403')):
+            raise
+        return None, None
+    if not isinstance(value, dict):
+        return None, None
+    return value, token
 
 
 def post(path, payload, token, timeout=5):
@@ -56,10 +113,10 @@ def post(path, payload, token, timeout=5):
         client.request('POST', path, body=json.dumps(payload, ensure_ascii=False).encode(),
                        headers={'Content-Type': 'application/json', 'X-Board-Token': token})
         response = client.getresponse()
-        value = json.loads(response.read(MAX_INPUT + 1))
+        raw_body = response.read(MAX_INPUT + 1)
         if response.status != 200:
             raise RuntimeError('board answered HTTP ' + str(response.status))
-        return value
+        return json.loads(raw_body)
     finally:
         client.close()
 
@@ -121,6 +178,14 @@ def _spool_observation(payload):
         return None
 
 
+def _resolve_response(value, token, parent, payload):
+    output = value.get('output') if isinstance(value.get('output'), dict) else None
+    wait = value.get('wait')
+    if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
+        output = wait_for(wait['ticket'], token, parent, payload=payload)
+    return output
+
+
 def main():
     parent = os.getppid()
     explicit = arg_event(sys.argv[1:])
@@ -131,6 +196,12 @@ def main():
             sys.stdout.flush()
         return 0
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    event_name = resolve_event(raw, explicit)
+    if (DATA_DIR / 'service-disabled.json').is_file():
+        if os.getppid() == parent:
+            sys.stdout.write(json.dumps(default_output(event_name), ensure_ascii=False))
+            sys.stdout.flush()
+        return 0
     output = None
     payload = None
     posted = False
@@ -159,17 +230,44 @@ def main():
                     payload['lsHttpPort'] = ls_port
             except ValueError:
                 pass
-        from service_control import ensure_server
-        if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
-            token = (DATA_DIR / 'token').read_text().strip()
-            value = post('/internal/antigravity-hooks', payload, token)
+        if os.getppid() != parent:
+            return 0
+        fast_value, fast_token = _try_fast_post(payload, data_dir=DATA_DIR)
+        if fast_value is not None:
             posted = True
-            output = value.get('output') if isinstance(value.get('output'), dict) else None
-            wait = value.get('wait')
-            if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
-                output = wait_for(wait['ticket'], token, parent, payload=payload)
+            output = _resolve_response(fast_value, fast_token, parent, payload)
         else:
-            _spool_observation(payload)
+            from service_control import ensure_server
+            retry_deadline = (
+                time.monotonic() + INITIAL_QUESTION_RETRY_GRACE
+                if _is_blocking_question_hook(event_name, payload)
+                else 0.0
+            )
+            while True:
+                if os.getppid() != parent:
+                    return 0
+                try:
+                    if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
+                        token = (DATA_DIR / 'token').read_text().strip()
+                        value = post('/internal/antigravity-hooks', payload, token)
+                        posted = True
+                        output = _resolve_response(value, token, parent, payload)
+                        break
+                    if retry_deadline and time.monotonic() < retry_deadline:
+                        time.sleep(0.5)
+                        continue
+                    _spool_observation(payload)
+                    break
+                except Exception as exc:
+                    if (
+                        retry_deadline
+                        and not posted
+                        and time.monotonic() < retry_deadline
+                        and not str(exc).endswith(('HTTP 400', 'HTTP 403'))
+                    ):
+                        time.sleep(0.5)
+                        continue
+                    raise
     except Exception as exc:
         if (
             not posted

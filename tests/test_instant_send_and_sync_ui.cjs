@@ -28,6 +28,7 @@ function makeClassList(initial = []) {
 }
 
 function makeEl(id = '', classes = []) {
+  const listeners = new Map();
   return {
     id,
     tag: 'div',
@@ -41,12 +42,31 @@ function makeEl(id = '', classes = []) {
     scrollTop: 0,
     dataset: {},
     children: [],
+    parentNode: null,
     classList: makeClassList(classes),
-    append(...nodes) { this.children.push(...nodes); },
-    replaceChildren(...nodes) { this.children = nodes; },
-    addEventListener() {},
+    get firstChild() { return this.children[0] || null; },
+    get nextSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] || null; },
+    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); },
+    insertBefore(node, before) {
+      node.remove?.();
+      node.parentNode = this;
+      this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, node);
+    },
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+    },
+    replaceChildren(...nodes) {
+      for (const child of [...this.children]) child.remove?.();
+      this.children = [];
+      this.append(...nodes);
+    },
+    addEventListener(name, handler) { listeners.set(name, handler); },
+    dispatchEvent(event) { return listeners.get(event.type)?.(event); },
     setAttribute() {},
     focus() {},
+    querySelector() { return null; },
   };
 }
 
@@ -110,18 +130,20 @@ function createFullBoardFixture({
     document: {
       visibilityState: 'visible',
       body: makeEl('body'),
+      querySelectorAll: () => [],
       createElement: (tag) => Object.assign(makeEl(), {tag}),
       createTextNode: (text) => ({tag: '#text', textContent: text}),
       addEventListener(name, fn) { docListeners[name] = fn; },
     },
     addEventListener(name, fn) { winListeners[name] = fn; },
-    conversationScroller: {reset() {}, beforeRender() {}, afterRender() {}},
+    conversationScroller: {reset() {}, beforeRender() {}, afterRender() {}, latest() {}},
     messageNodes: new Map(),
     promptDrafts: {load: () => '', save() {}},
     optimisticBySession: new Map(),
     clearPendingPhotos() { scope.pendingPhotos = []; },
+    renderPendingPhotos() {},
     schedulePromptResize() {},
-    empty: (text) => ({text}),
+    empty: (text) => Object.assign(makeEl(), {textContent: text}),
     selectedProvider: () => scope.tasks.find((x) => x.session_id === scope.selected)?.provider || 'codex',
     renderList() {},
     showTask() { scope.showTaskCalls++; },
@@ -143,6 +165,7 @@ function createFullBoardFixture({
     lastSelectedRunning: null,
     listSignature: '',
     followup: null,
+    queuedMessages: [],
     busy: false,
     pendingRead: false,
     antigravityStatus: null,
@@ -205,6 +228,7 @@ function createFullBoardFixture({
     'navigation.js',
   ), scope);
   scope.messageCache = scope.createMessageCache(store, 30);
+  const renderConversation = scope.renderConversation;
   scope.renderConversation = () => {
     renderSnapshots.push({
       at: Date.now(),
@@ -215,8 +239,168 @@ function createFullBoardFixture({
       })) : [],
     });
   };
-  return {scope, requests, renderSnapshots, docListeners, winListeners, getEl};
+  return {scope, requests, renderSnapshots, renderConversation, docListeners, winListeners, getEl};
 }
+
+test('composer renders follow-ups and follows the bottom synchronously, despite stale team worker status', () => {
+  for (const teamStatus of [null, 'idle', 'paused_checkpoint', 'failed', 'stopped', 'running']) {
+    const task = {session_id: SID_A, provider: teamStatus ? 'team' : 'codex', status: teamStatus ? 'running' : 'completed'};
+    if (teamStatus) task.team = {enabled: true, status: teamStatus};
+    const h = createFullBoardFixture({initialTasks: [task]});
+    const order = [];
+    h.scope.selected = SID_A;
+    h.scope.followup = teamStatus ? {status: 'running'} : null;
+    h.scope.conversationScroller.latest = () => order.push('follow bottom');
+    h.scope.renderQueuedPanel = () => {};
+    h.scope.renderConversation = () => {
+      order.push('render');
+      h.renderConversation();
+    };
+    h.scope.sendFollowup = (item) => {
+      assert.equal(item.willQueue, false, teamStatus);
+      assert.equal(h.scope.messages.children[0].children[1].children[0].textContent, '立即显示这条追问');
+      order.push('send');
+    };
+    vm.runInContext(legacy('composer-bindings.js'), h.scope);
+    h.getEl('prompt').value = '立即显示这条追问';
+    h.getEl('form').dispatchEvent({type: 'submit', preventDefault() {}});
+    assert.deepEqual(order, ['follow bottom', 'render', 'send']);
+    assert.equal(h.getEl('prompt').value, '');
+  }
+});
+
+test('an outbox queued receipt leaves immediate sends in the conversation and real queued sends in the queue panel', async () => {
+  for (const queued of [false, true]) {
+    const task = {session_id: SID_A, provider: 'codex', status: queued ? 'running' : 'completed'};
+    const row = {requestId: 'req-new-1', state: 'queued', text: '测试延迟回执', baselineCount: 0, baselineMatches: 0};
+    const queue = queued ? [{request_id: row.requestId, text: row.text}] : [];
+    let finishPost;
+    const post = new Promise(resolve => { finishPost = resolve; });
+    let markPostStarted;
+    const postStarted = new Promise(resolve => { markPostStarted = resolve; });
+    let messagesPayload = {messages: [], revision: 1, queued_messages: queue, outbox: [row]};
+    const json = data => ({ok: true, status: 202, text: async () => JSON.stringify(data)});
+    const h = createFullBoardFixture({initialTasks: [task], fetchHandler: (url, options) => {
+      if (url.endsWith('/followup') && options.method === 'POST') {
+        markPostStarted();
+        return post;
+      }
+      if (url.includes('/messages')) return json(messagesPayload);
+      throw Error(`Unexpected request: ${url}`);
+    }});
+    const {scope, renderConversation, getEl, requests} = h;
+    scope.selected = SID_A;
+    scope.uiText = (_key, fallback) => fallback;
+    scope.messageNode = message => Object.assign(makeEl(), {className: 'message user', textContent: message.text});
+    scope.refresh = () => {};
+    scope.refreshMessages = () => {};
+    vm.runInContext(legacy('composer.js', 'composer-bindings.js'), scope);
+    scope.renderComposer = current => scope.renderQueuedPanel(current);
+    scope.renderConversation = renderConversation;
+
+    let sending;
+    const sendFollowup = scope.sendFollowup;
+    scope.sendFollowup = item => { sending = sendFollowup(item); };
+    getEl('prompt').value = row.text;
+    getEl('form').dispatchEvent({type: 'submit', preventDefault() {}});
+    const optimisticBubbles = () => scope.messages.children.filter(node => node.className?.includes('message user optimistic'));
+    assert.equal(optimisticBubbles().length, queued ? 0 : 1, 'must render before the POST resolves');
+    assert.equal(getEl('queued-panel').hidden, !queued);
+
+    await postStarted;
+    assert.equal(requests.length, 1);
+    finishPost(json({queued, queued_messages: queue, outbox: [row]}));
+    await sending;
+    assert.equal(scope.optimisticItems(SID_A)[0].state, 'queued');
+    assert.equal(scope.optimisticItems(SID_A)[0].willQueue, queued);
+    assert.equal(optimisticBubbles().length, queued ? 0 : 1);
+    assert.equal(getEl('queued-panel').hidden, !queued);
+    if (queued) {
+      assert.equal(getEl('queued-list').children.length, 1);
+      delete scope.optimisticItems(SID_A)[0].willQueue;
+      scope.renderConversation();
+      assert.equal(optimisticBubbles().length, 0, 'server queue membership alone must hide the bubble');
+      assert.equal(getEl('queued-list').children.length, 1);
+    } else {
+      assert.equal(optimisticBubbles()[0].children[0].children[1].textContent, '发送中…');
+      messagesPayload = {...messagesPayload, outbox: []};
+      await scope.loadMessages();
+      assert.equal(optimisticBubbles().length, 1, 'an empty outbox before the transcript must retain the bubble');
+    }
+
+    messagesPayload = {messages: [{role: 'user', text: row.text, request_id: row.requestId}], revision: 2, queued_messages: [], outbox: [row]};
+    await scope.loadMessages();
+    assert.equal(scope.messages.children.length, 1);
+    assert.equal(scope.messages.firstChild.textContent, row.text);
+    assert.equal(optimisticBubbles().length, 0);
+    assert.equal(getEl('queued-panel').hidden, true);
+    assert.equal(scope.reconcileOutbox(SID_A, [row]), false, 'stale queued outbox cannot resurrect a landed bubble');
+  }
+});
+
+test('accepted outbox messages remain until the transcript arrives and stale outbox rows do not duplicate them', async () => {
+  const rows = ['sent', 'delivered'].map(state => ({
+    requestId: `req-${state}`, text: `消息 ${state}`, state, baselineCount: 0, baselineMatches: 0,
+  }));
+  let transcript = [];
+  const h = createFullBoardFixture({
+    initialTasks: [{session_id: SID_A, provider: 'codex', status: 'running'}],
+    fetchHandler: async () => ({ok: true, text: async () => JSON.stringify({messages: transcript, revision: transcript.length, outbox: []})}),
+  });
+  h.scope.selected = SID_A;
+  h.scope.reconcileOutbox(SID_A, rows);
+  await h.scope.loadMessages();
+  assert.equal(h.renderSnapshots.at(-1).serverCount, 0);
+  assert.equal(h.renderSnapshots.at(-1).optimistic.length, rows.length);
+
+  transcript = rows.map(row => ({role: 'user', text: row.text, request_id: row.requestId}));
+  await h.scope.loadMessages();
+  assert.equal(h.renderSnapshots.at(-1).serverCount, rows.length);
+  assert.equal(h.renderSnapshots.at(-1).optimistic.length, 0);
+  assert.equal(h.scope.reconcileOutbox(SID_A, rows), false);
+  assert.equal(h.scope.optimisticItems(SID_A).length, 0);
+});
+
+test('draft lays out text and image immediately and hands both to the new thread before any message fetch resolves', async () => {
+  let createResponse;
+  const createPending = new Promise(resolve => { createResponse = resolve; });
+  const waitingForSync = new Promise(() => {});
+  const order = [];
+  const h = createFullBoardFixture({
+    fetchHandler: (url) => {
+      if (url === '/api/drafts/draft-immediate/uploads') {
+        order.push('upload');
+        return {ok: true, text: async () => '{"image_id":"d-0.png"}'};
+      }
+      if (url === '/api/threads') return createPending;
+      return waitingForSync;
+    },
+  });
+  h.scope.conversationScroller.latest = () => order.push('follow bottom');
+  h.scope.conversationScroller.afterRender = () => order.push('render');
+  h.scope.draft = {host: 'codex', root: '/work/demo', name: 'demo', target: {folderPath: '/work/demo'}, id: 'draft-immediate'};
+  const photo = {file: {name: '图.png'}, type: 'image/png', url: 'blob:draft-preview'};
+  h.scope.pendingPhotos = [photo];
+  h.getEl('prompt').value = '第一条图文消息';
+
+  const send = h.scope.sendDraft();
+  const bubble = h.scope.messages.children[0];
+  assert.match(bubble.className, /message user optimistic/);
+  assert.equal(bubble.children[0].children[1].textContent, '正在创建会话…');
+  assert.equal(bubble.children[1].children[0].textContent, '第一条图文消息');
+  assert.equal(bubble.children[1].children[1].children[0].children[0].src, photo.url);
+  assert.equal(h.getEl('prompt').value, '');
+  assert.deepEqual(order, ['follow bottom', 'render', 'upload']);
+
+  createResponse({ok: true, text: async () => JSON.stringify({threadId: SID_A, pending: false})});
+  await send;
+  assert.equal(h.scope.selected, SID_A);
+  const firstRender = h.renderSnapshots.find(snapshot => snapshot.selected === SID_A);
+  assert.equal(firstRender.serverCount, 0);
+  assert.equal(firstRender.optimistic[0].text, '第一条图文消息');
+  assert.equal(firstRender.optimistic[0].state, 'sent');
+  assert.equal(h.scope.optimisticItems(SID_A)[0].photos[0], photo);
+});
 
 test('sendFollowup uploads up to 4 photos concurrently preserving index order and consumes POST 202 outbox without GET /followup', async () => {
   let inFlight = 0;

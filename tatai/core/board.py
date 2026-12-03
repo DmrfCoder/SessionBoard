@@ -13,7 +13,7 @@ import time
 
 import antigravity_sessions
 from app_questions import QuestionService
-from app_server_bridge import query_app_server
+from app_server_bridge import aiden_gateway_models, aiden_model_usage_limits, query_app_server
 import claude_sessions
 import cli_continuations
 from cli_turn_runner import _friendly_turn_error
@@ -25,11 +25,12 @@ import session_hosts
 from tatai import identity, paths
 from tatai import storage
 from tatai.core.dispatch import dispatch_ready_cli_followups
-from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups
+from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups, single_model_task_view
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import PERMISSIONS_FILENAME, PermissionSettings, create_board_approvals
 from tatai.core.prompts import editable_prompt
+from tatai.core.quota_usage import QuotaUsage
 from tatai.hosts.codex.app import cached_codex_suggestions
 from tatai.remote import routes as remote_routes
 from tatai.remote.settings import (
@@ -127,6 +128,8 @@ class Board(ThreadingHTTPServer):
                 if sid in self.excluded_sessions:
                     continue
                 if sid not in self.sessions or row['updated_at'] >= self.sessions[sid].get('updated_at', 0):
+                    if (self.sessions.get(sid) or {}).get('is_team_root'):
+                        row['is_team_root'] = True
                     self.sessions[sid] = row
             for sid, row in list(self.sessions.items()):
                 self.sessions[sid] = observed_sessions.metadata(row, restoring=True)
@@ -154,9 +157,14 @@ class Board(ThreadingHTTPServer):
         self.models_updated_at = 0
         self.usage_limits = None
         self.usage_updated_at = 0
+        self.aiden_usage_limits = None
+        self.aiden_usage_updated_at = 0
+        self.quota_usage = QuotaUsage()
         self.lock = threading.RLock()
+        self._team_native_resume_stop = threading.Event()
         self.transcript_lock = threading.RLock()
         self.usage_lock = threading.Lock()
+        self.aiden_usage_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.connector_token = load_or_create_connector_token(paths.DATA_DIR)
         self.auth = AuthManager(board_token=self.token, connector_token=self.connector_token)
@@ -246,7 +254,8 @@ class Board(ThreadingHTTPServer):
             task = self.sessions.get(session_id)
             if task is None:
                 return False
-            seen_at = task.get('last_activity_at', task.get('updated_at', 0))
+            _, view = single_model_task_view(self, task)
+            seen_at = view.get('last_activity_at', view.get('updated_at', 0))
             new_seen = max(self.read_markers.get(session_id, 0), seen_at)
             self.read_markers[session_id] = new_seen
             rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
@@ -283,12 +292,13 @@ class Board(ThreadingHTTPServer):
             marks = getattr(self, 'archived_sessions', None)
             if marks is None:
                 marks = self.archived_sessions = {}
+            archived_at = time.time() if archived else None
+            ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
+            storage.set_archived_session(ar_dir, session_id, archived_at, extra_sources=ar_extra)
             if archived:
-                marks[session_id] = time.time()
+                marks[session_id] = archived_at
             else:
                 marks.pop(session_id, None)
-            ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
-            storage.set_archived_session(ar_dir, session_id, marks.get(session_id) if archived else None, extra_sources=ar_extra)
         bump = getattr(self, 'bump_event_seq', None)
         if callable(bump):
             bump()
@@ -308,6 +318,7 @@ class Board(ThreadingHTTPServer):
                     current = {'session_id': session_id, 'title': '未命名任务', 'created_at': when}
                     self.sessions[session_id] = current
                 if when >= current.get('updated_at', 0):
+                    current.pop('completed_at', None)
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
                     _clear_settled_followup(self, session_id)
                     _clear_expired_archive_locked(self, session_id, current)
@@ -328,7 +339,7 @@ class Board(ThreadingHTTPServer):
                     if team_orchestrator.is_team_run_active(session_id):
                         current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                     else:
-                        current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                        current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                         _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
@@ -367,6 +378,7 @@ class Board(ThreadingHTTPServer):
                 prev_prompt = task.get('prompt_at')
                 next_prompt = max(prev_prompt, prompt_ts) if isinstance(prev_prompt, (int, float)) else prompt_ts
                 task.update(observed_by_board=True, status_pending=False, status='running', updated_at=now, last_activity_at=now, last_event='browser_followup', prompt_at=next_prompt)
+                task.pop('completed_at', None)
                 task.pop('last_error', None)
                 _clear_expired_archive_locked(self, session_id, task)
                 if values.get('turn_id'):
@@ -386,7 +398,13 @@ class Board(ThreadingHTTPServer):
                     )
                 else:
                     started = task.pop('turn_started_at', None)
-                    task.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event='browser_followup', app_unread=(values.get('status') == 'completed'))
+                    # A host Stop can be followed by a second completion from the same board request.
+                    if not (task.get('provider') == 'antigravity' and task.get('status') == 'completed'
+                            and task.get('completed_at')
+                            and (state.get('submitted_at') or 0) <= task['completed_at']):
+                        task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
+                    task.update(observed_by_board=True, status_pending=False, status='completed',
+                                app_unread=(values.get('status') == 'completed'))
                     _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -457,6 +475,10 @@ class Board(ThreadingHTTPServer):
                 pass
 
         persist_observed(self)
+        from tatai.core import teams
+        root_sid = teams.root_for_worker_session(session_id)
+        if root_sid and teams.resolve_single_model_target(root_sid) == session_id:
+            self.bump_event_seq()
         if values.get('status') in {'completed', 'failed'}:
             from tatai.core import team_orchestrator
             if not team_orchestrator.is_team_run_active(session_id):
@@ -475,6 +497,8 @@ class Board(ThreadingHTTPServer):
             efforts = [value.get('reasoningEffort') for value in item.get('supportedReasoningEfforts', [])]
             if isinstance(model_id, str) and model_id and (not item.get('hidden')):
                 models.append({'id': model_id, 'name': item.get('displayName') or model_id, 'efforts': [x for x in efforts if isinstance(x, str)], 'default_effort': item.get('defaultReasoningEffort')})
+        existing_ids = {m['id'] for m in models}
+        models.extend(aiden_gateway_models(existing_ids=existing_ids))
         with self.lock:
             if models:
                 self.models = models
@@ -501,6 +525,20 @@ class Board(ThreadingHTTPServer):
             self.usage_limits = {'windows': windows, 'updatedAt': time.time()}
             self.usage_updated_at = time.time()
             return self.usage_limits.copy()
+
+    def available_aiden_usage_limits(self, force=False):
+        """Read the Aiden Gateway gemini-4-neon 24h quota window, with a short cache."""
+        with self.aiden_usage_lock:
+            now = time.time()
+            if not force and self.aiden_usage_limits is not None:
+                ttl = 45 if self.aiden_usage_limits.get('windows') else 15
+                if now - self.aiden_usage_updated_at < ttl:
+                    return self.aiden_usage_limits.copy()
+            data = aiden_model_usage_limits(force=bool(force))
+            if data.get('windows') or self.aiden_usage_limits is None or force or not data.get('installed'):
+                self.aiden_usage_limits = data
+            self.aiden_usage_updated_at = time.time()
+            return self.aiden_usage_limits.copy()
 
     # ----- remote relay connector lifecycle -----------------------------------------------------------------
 
@@ -965,6 +1003,10 @@ class Board(ThreadingHTTPServer):
             hub.stop()
 
     def server_close(self):
+        with self.lock:
+            stop_resume = getattr(self, '_team_native_resume_stop', None)
+            if stop_resume is not None:
+                stop_resume.set()
         approvals = getattr(self, 'approvals', None)
         if approvals is not None and hasattr(approvals, 'close'):
             try:

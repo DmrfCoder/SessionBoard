@@ -221,14 +221,16 @@ def _launch_info(deadline):
 
 
 def _process_identity(pid,deadline):
-    values=[]
-    for field in ('uid=','lstart=','command='):
-        result=_run(['ps','-p',str(pid),'-o',field],deadline)
-        if result.returncode or not result.stdout.strip():return None
-        values.append(result.stdout.strip())
-    try:uid=int(values[0])
+    result=_run(['ps','-p',str(pid),'-o','uid=,lstart=,command='],deadline)
+    if result.returncode or not result.stdout.strip():return None
+    line=result.stdout.splitlines()[0].strip()
+    first=line.split(None,1)
+    try:uid=int(first[0])
     except ValueError as exc:raise ServiceControlError('Invalid process owner response') from exc
-    return {'pid':pid,'uid':uid,'started_at':values[1],'command':values[2]}
+    if len(first)<2:return None
+    match=re.match(r'^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+)$',first[1])
+    if not match:return None
+    return {'pid':pid,'uid':uid,'started_at':match[1],'command':match[2]}
 
 
 def _is_python_exe_name(path_str):
@@ -306,7 +308,6 @@ def _launch(command,deadline):
 
 def ensure_server(root=None,data_dir=None,timeout=2):
     """Hooks never create a detached competitor to an installed LaunchAgent or app supervisor."""
-    deadline=time.monotonic()+timeout
     try:
         data=_data_dir(data_dir)
         if (data/'service-disabled.json').is_file():
@@ -316,10 +317,12 @@ def ensure_server(root=None,data_dir=None,timeout=2):
             if owner_info.get('paused') is True:
                 raise _PausedByApp('Service is paused by app')
             root=_root(root);version=_expected_version(root)
+            deadline=time.monotonic()+timeout
             if _ready(root,version,deadline,False,data):
                 return True
             raise ServiceControlError('Board service is managed by the app and is not ready')
         root=_root(root);version=_expected_version(root)
+        deadline=time.monotonic()+timeout
         with startup_lock(data,_remaining(deadline)):
             plist=_plist_path();managed=plist.is_file()
             if managed:_validate_plist(plist,root)

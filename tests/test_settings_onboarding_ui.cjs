@@ -856,7 +856,7 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
     'detail-head', 'composer-area', 'detail-title', 'detail-status', 'detail-id', 'detail-usage',
     'open-app', 'copy-screen', 'send', 'settings-toggle', 'settings-summary', 'settings-panel',
     'settings-hint', 'agy-transport-row', 'agy-transport-current', 'agy-transport-switch',
-    'prompt', 'photo-picker', 'followup-state', 'relay-state', 'confirmation-review',
+    'prompt', 'photo-picker', 'photo-input', 'followup-state', 'relay-state', 'confirmation-review',
     'confirmation-review-text', 'approval', 'approval-detail', 'approve', 'decline',
     'approval-error', 'question-title', 'confirm-before', 'quote-preview', 'quote-preview-text',
     'model-chips', 'effort-chips', 'new-task-note', 'shell', 'messages', 'question-panel',
@@ -879,6 +879,8 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
     },
     Event: class Event { constructor(type) { this.type = type; } },
     messages: controls.get('messages'),
+    optimisticBySession: new Map(),
+    conversationScroller: {latest() {}, afterRender() {}},
     tasks: [],
     selected: null,
     draft: null,
@@ -918,6 +920,7 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
     showTask() {},
     schedulePromptResize() {},
     clearPendingPhotos() {},
+    renderPendingPhotos() {},
     navigateToTask() {},
     navigateBackToList() {},
     async refresh() {},
@@ -940,7 +943,7 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
     },
   };
   vm.createContext(scope);
-  vm.runInContext(legacy('settings.js', 'composer.js', 'new-task.js', 'draft.js', 'draft-composer.js', 'questions.js'), scope);
+  vm.runInContext(legacy('settings.js', 'composer.js', 'new-task.js', 'outbox.js', 'draft.js', 'draft-composer.js', 'questions.js'), scope);
 
   // G5: Codex draft unlocks model & effort picker and sends them in POST /api/threads
   scope.draft = {host: 'codex', name: 'Repo', root: '/work/repo', id: 'd1', sending: false, error: '', model: 'gpt-5.3-codex', effort: 'high'};

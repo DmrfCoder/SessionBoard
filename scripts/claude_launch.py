@@ -6,13 +6,14 @@ can attach to it with `screen -r`. It is never a continuation of an existing
 session: later board follow-ups reach it only through the official Hooks,
 exactly like a Claude App session.
 """
-import fcntl
+import ctypes
 import json
 import os
 import re
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import uuid
@@ -26,6 +27,25 @@ MODELS = ('fable', 'opus', 'sonnet', 'haiku')  # Claude Code aliases for the lat
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 ATTACHMENT_ALLOWANCE = 4000  # the board's image attachment note for up to four images
 
+# macOS `getattrlist(ATTR_CMN_FULLPATH)` resolves canonical on-disk letter case using a metadata-only
+# syscall without `open(path, O_RDONLY)`, which would otherwise trigger macOS TCC prompts and hang
+# background services indefinitely on ~/Documents, ~/Downloads, or ~/Desktop.
+_DARWIN_ATTRLIST_FULLPATH = struct.pack('=HHIIIII', 5, 0, 0x08000000, 0, 0, 0, 0)
+_DARWIN_GETATTRLIST = None
+_DARWIN_GETATTRLIST_LOADED = False
+
+
+def _darwin_getattrlist():
+    global _DARWIN_GETATTRLIST, _DARWIN_GETATTRLIST_LOADED
+    if not _DARWIN_GETATTRLIST_LOADED:
+        _DARWIN_GETATTRLIST_LOADED = True
+        if sys.platform == 'darwin':
+            try:
+                _DARWIN_GETATTRLIST = ctypes.CDLL('/usr/lib/libSystem.B.dylib').getattrlist
+            except (OSError, AttributeError):
+                _DARWIN_GETATTRLIST = None
+    return _DARWIN_GETATTRLIST
+
 
 def real_path(path):
     """The folder's path with its on-disk letter case (macOS paths are case-insensitive).
@@ -33,18 +53,29 @@ def real_path(path):
     Claude Code keys folder trust by the real path, so a folder recorded as
     `growthgt` but named `growthGt` on disk would ask for trust again.
     """
-    try:
-        descriptor = os.open(path, os.O_RDONLY)
-    except OSError:
+    if not path:
         return None
     try:
-        if hasattr(fcntl, 'F_GETPATH'):
-            return fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b'\0', 1)[0].decode()
-        return os.path.realpath(path)
-    except OSError:
+        if not os.path.exists(path):
+            return None
+        resolved = os.path.realpath(path)
+    except (OSError, TypeError, ValueError):
         return None
-    finally:
-        os.close(descriptor)
+    getattrlist_fn = _darwin_getattrlist()
+    if getattrlist_fn is not None:
+        try:
+            buf = ctypes.create_string_buffer(4096)
+            rc = getattrlist_fn(os.fsencode(resolved), _DARWIN_ATTRLIST_FULLPATH, buf, ctypes.sizeof(buf), 0)
+            if rc == 0:
+                _total, ref_off, ref_len = struct.unpack_from('=IiI', buf.raw, 0)
+                start = 4 + ref_off
+                if 0 <= start and ref_len > 0 and start + ref_len <= len(buf.raw):
+                    raw = buf.raw[start:start + ref_len].split(b'\0', 1)[0]
+                    if raw:
+                        return os.fsdecode(raw)
+        except (OSError, struct.error, ValueError):
+            pass
+    return resolved
 
 
 def trusted_projects(config_path=None):
@@ -55,14 +86,17 @@ def trusted_projects(config_path=None):
         return []
     projects = config.get('projects') if isinstance(config, dict) else None
     projects = projects if isinstance(projects, dict) else {}
+    home_real = real_path(str(Path.home()))
     result, seen = [], set()
     for recorded, item in projects.items():
-        if not isinstance(recorded, str) or not os.path.isabs(recorded) or not os.path.isdir(recorded):
+        if (not isinstance(recorded, str) or not isinstance(item, dict)
+                or item.get('hasTrustDialogAccepted') is not True
+                or not os.path.isabs(recorded) or not os.path.isdir(recorded)):
             continue
         path = real_path(recorded)
         trust = projects.get(path)
         if (not path or path in seen or not isinstance(trust, dict) or trust.get('hasTrustDialogAccepted') is not True
-                or path.startswith(TEMPORARY_ROOTS) or path == real_path(str(Path.home()))):
+                or path.startswith(TEMPORARY_ROOTS) or (home_real and path == home_real)):
             continue
         seen.add(path)
         result.append({'projectId': path, 'name': Path(path).name, 'rootPath': path,

@@ -1600,6 +1600,21 @@ class FeishuService:
                 return
             self._submit_work(self._sync_approval_updated, dict(ticket))
 
+    def _session_display_title(self, sid, task=None, fallback=''):
+        custom = None
+        if sid:
+            try:
+                from tatai.web.handlers.sessions import load_custom_titles
+                titles = load_custom_titles(self.board)
+                if isinstance(titles, dict):
+                    custom = titles.get(sid)
+            except Exception:
+                titles = getattr(self.board, 'custom_titles', None)
+                if isinstance(titles, dict):
+                    custom = titles.get(sid)
+        task_dict = task if isinstance(task, dict) else {}
+        return custom or task_dict.get('custom_title') or task_dict.get('title') or fallback
+
     def _ticket_context(self, ticket):
         sid = ticket.get('session_id') or ''
         with self.board.lock:
@@ -1610,7 +1625,7 @@ class FeishuService:
         detail = ticket.get('detail') if isinstance(ticket.get('detail'), dict) else {}
         cwd = detail.get('cwd') or task.get('cwd') or ''
         project_name = task.get('project_name') or ''
-        session_title = task.get('title') or ''
+        session_title = self._session_display_title(sid, task)
         model = task.get('model') or ''
         host = _host_label(task.get('provider'), endpoint=endpoint)
         url = session_url(self.board, sid) if sid else ''
@@ -2365,7 +2380,7 @@ class FeishuService:
             interactive_multi = (len(q_specs) > 1 or q_specs[0]['multi'])
             card_data = {
                 'request_id': request_id,
-                'title': task.get('title') or sid[:8],
+                'title': self._session_display_title(sid, task, fallback=sid[:8]),
                 'host': _host_label(task.get('provider'), endpoint=endpoint),
                 'provider': task.get('provider') or '',
                 'model': task.get('model') or '',
@@ -2492,7 +2507,7 @@ class FeishuService:
                 'request_id': request_id,
                 'mode': item['mode'],
                 'summary': item['summary'],
-                'title': task.get('title') or sid[:8],
+                'title': self._session_display_title(sid, task, fallback=sid[:8]),
                 'host': _host_label(task.get('provider'), endpoint=endpoint),
                 'provider': task.get('provider') or '',
                 'model': task.get('model') or '',
@@ -2713,7 +2728,7 @@ class FeishuService:
         host = _host_label(task.get('provider'), endpoint=endpoint)
         device = self._card_device_label()
         card_data = {
-            'title': task.get('title') or sid[:8],
+            'title': self._session_display_title(sid, task, fallback=sid[:8]),
             'host': host,
             'provider': task.get('provider') or '',
             'model': task.get('model') or '',
@@ -2761,7 +2776,7 @@ class FeishuService:
 
         if recent and prev_card.get('message_id') and prev_card['message_id'] != delivery.message_id:
             folded = {
-                'title': prev_card.get('title') or card_data['title'],
+                'title': card_data['title'] or prev_card.get('title'),
                 'host': prev_card.get('host') or host,
                 'provider': prev_card.get('provider') or card_data['provider'],
                 'model': prev_card.get('model') or card_data['model'],

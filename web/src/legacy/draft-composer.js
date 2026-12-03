@@ -15,6 +15,7 @@ function renderDraft(){
   $('detail-usage').textContent='';
   $('detail-usage').title='';
   $('detail-usage').classList?.remove?.('is-live');
+  if($('detail-context-usage'))$('detail-context-usage').hidden=true;
   if(typeof stopLiveTurnTimer==='function')stopLiveTurnTimer();
   $('open-app').hidden=true;
   $('copy-screen').hidden=true;

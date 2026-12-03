@@ -587,6 +587,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
                 'submitted_at': now,
                 'client_request_id': launch_req_id,
                 'original_prompt': prompt,
+                **({'internal_team_step': True} if isinstance(info, dict) and info.get('is_team_worker') else {}),
             }
     persist_observed(board)
     return sid
@@ -606,6 +607,10 @@ def apply_antigravity_job_result(board, job, result):
         if not sid:
             return
         if ok:
+            model = job.get('model')
+            if model:
+                from tatai.core import teams
+                teams.record_worker_app_model(sid, model, sent_at=job['created_at'])
             now = time.time()
             sync_req = None
             notify = False
@@ -614,6 +619,7 @@ def apply_antigravity_job_result(board, job, result):
                 if state and state.get('sidecar_job_id') == job_id and state.get('status') in {'starting', 'waiting_relay'}:
                     task = board.sessions.get(sid)
                     if task is not None:
+                        task.pop('completed_at', None)
                         from tatai.core import team_orchestrator
                         if team_orchestrator.is_team_run_active(sid):
                             task.update(
@@ -705,7 +711,11 @@ def start_direct_antigravity_send(
 
 def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     """Dispatch a prepared Antigravity follow-up spec to the Desktop App via direct hub or Sidecar fallback."""
-    direct = direct_bridge_available()
+    model = spec.get('team_step_model')
+    if model is not None and (not isinstance(model, str) or not sidecar_worker.MODEL_RE.fullmatch(model)):
+        raise ValueError('不支持的 Antigravity 模型名称')
+    # Resuming with an explicit model requires agentapi's sidecar-only --as-user mode.
+    direct = model is None and direct_bridge_available()
     sidecar = antigravity_sidecar(board)
     connected = True if direct else sidecar.is_connected()
     job_id = 'sc_' + secrets.token_hex(8)
@@ -739,10 +749,12 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'confirmation_stage': stage,
             'confirmation_pending': False,
             'original_prompt': clean_prompt,
-            'model': None,
-            'effort': None,
+            'model': model,
+            'effort': spec.get('effort') if model else None,
             'image_paths': saved_images,
+            **({'internal_team_step': True} if spec.get('internal_team_step') or (isinstance(request_id, str) and request_id.startswith('team_') and not request_id.startswith('team_req_')) else {}),
             **({'guest_tool_policy': spec['guest_tool_policy']} if spec.get('guest_tool_policy') else {}),
+            **({'workflow_read_only': True} if spec.get('workflow_read_only') else {}),
             **({'guest_name': spec['guest_name']} if spec.get('guest_name') else {}),
         })
     followup_outbox.sync_from_followup(session_id, request_id, status=status)
@@ -763,6 +775,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
         session_id=session_id,
         native_session_id=native_id,
         prompt=spec['prompt'],
+        model=model,
         request_id=request_id,
         now=now,
     )
@@ -847,14 +860,72 @@ def _discover_all_daemon_hubs(*, gemini_home=None, home=None, preferred_port=Non
     return found
 
 
-def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=None, timeout=1.5):
-    """Archive a headless background extractor/probe conversation in Antigravity so it stays out of the sidebar."""
+def cancel_antigravity_invocation(
+    native_id,
+    *,
+    preferred_port=None,
+    gemini_home=None,
+    home=None,
+    timeout=2.5,
+    urlopen=None,
+):
+    """Ask Antigravity's local Language Server hub to cancel an active invocation immediately."""
+    if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id.strip()):
+        return False
+    if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
+        return False
+    if gemini_home is None and home is None and urlopen is None and os.environ.get('TATAI_TEST_GUARD_LOG'):
+        return False
+    conv_id = native_id.strip().lower()
+    hubs = order_hubs_for_conversation(
+        conv_id,
+        discover_local_hubs(gemini_home=gemini_home, home=home),
+        gemini_home=gemini_home,
+        home=home,
+    )
+    seen_ports = {h.get('http_port') for h in hubs if isinstance(h, dict)}
+    for extra in _discover_all_daemon_hubs(gemini_home=gemini_home, home=home, preferred_port=preferred_port):
+        if extra['http_port'] not in seen_ports:
+            seen_ports.add(extra['http_port'])
+            hubs.append(extra)
+    if not hubs:
+        return False
+    from urllib import request as urllib_request
+    if urlopen is None:
+        urlopen = urllib_request.urlopen
+    body = json.dumps({'cascadeId': conv_id}).encode('utf-8')
+    for hub in hubs:
+        http_port = hub.get('http_port')
+        csrf_token = (hub.get('csrf_token') or '').strip()
+        if not http_port or not csrf_token:
+            continue
+        req = urllib_request.Request(
+            f'http://127.0.0.1:{http_port}/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation',
+            data=body,
+            headers={
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': csrf_token,
+            },
+            method='POST',
+        )
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                if 200 <= getattr(resp, 'status', 200) < 300:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=None, timeout=1.5, force=False):
+    """Archive a headless background extractor/probe or team-worker conversation in Antigravity so it stays out of the sidebar."""
     if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
         return False
     from urllib import request as urllib_request
     now = time.monotonic()
     with _bg_archive_lock:
-        if native_id in _ARCHIVED_BG_CONVERSATIONS:
+        if not force and native_id in _ARCHIVED_BG_CONVERSATIONS:
             return True
         inflight_at = _ARCHIVING_BG_INFLIGHT.get(native_id, 0.0)
         if now - inflight_at < 0.3:
@@ -896,18 +967,18 @@ def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=
             _ARCHIVING_BG_INFLIGHT.pop(native_id, None)
 
 
-def schedule_hide_background_conversation(native_id, *, preferred_port=None, gemini_home=None):
-    """Non-blocking wrapper to archive an ignored background conversation on Antigravity's local LS."""
+def schedule_hide_background_conversation(native_id, *, preferred_port=None, gemini_home=None, force=False):
+    """Non-blocking wrapper to archive an ignored background or team-worker conversation on Antigravity's local LS."""
     if not isinstance(native_id, str) or not UUID_TEXT.fullmatch(native_id):
         return
     with _bg_archive_lock:
-        if native_id in _ARCHIVED_BG_CONVERSATIONS:
+        if not force and native_id in _ARCHIVED_BG_CONVERSATIONS:
             return
         if time.monotonic() - _ARCHIVING_BG_INFLIGHT.get(native_id, 0.0) < 0.3:
             return
     threading.Thread(
         target=hide_background_conversation,
         args=(native_id,),
-        kwargs={'preferred_port': preferred_port, 'gemini_home': gemini_home},
+        kwargs={'preferred_port': preferred_port, 'gemini_home': gemini_home, 'force': force},
         daemon=True,
     ).start()

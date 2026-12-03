@@ -21,6 +21,7 @@ import claude_sessions
 import claude_statusline
 import server
 from tatai.web import handler as web_handler
+from tatai.web import routes as web_routes
 from tatai import paths
 import session_hosts as hosts
 
@@ -396,6 +397,7 @@ class ClaudeUsageParserAndPtyTests(unittest.TestCase):
             patch.object(claude_sessions, 'PLAN_USAGE_PATH', app_usage),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.usage),
+            patch.object(web_routes, '_host_installed', return_value=True),
         ]
         for p in patches:
             p.start()

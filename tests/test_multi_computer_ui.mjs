@@ -395,6 +395,99 @@ test('createComputerPool manages warm multi-computer switching, aliases, URL syn
   }
 });
 
+test('discovered computers are ordered, open PIN unlock, then upgrade to a paired tab', async (t) => {
+  const {doc, win} = makeMiniDom();
+  const requests = [];
+  const unlocks = [];
+  const kp = await globalThis.crypto.subtle.generateKey({name: 'ECDSA', namedCurve: 'P-256'}, false, ['sign', 'verify']);
+  const publicKey = new Uint8Array(65);
+  publicKey[0] = 4;
+  const keys = {agentPublic: publicKey, devicePublic: publicKey, devicePrivateKey: kp.privateKey};
+  const work = {...keys, agentId: 'agent-work', agentName: 'Work Mac', slug: 'work-mac', pairedAt: 1000};
+  const mini = {...keys, agentId: 'agent-mini', agentName: 'Mac mini', slug: 'jingang', pairedAt: 2000};
+  const primaryConnection = {
+    status: {state: 'connected'}, subscribe() {}, start() {}, stop() {},
+  };
+  const pool = createComputerPool({
+    endpoint: 'wss://jofun.net/tower/v1/client',
+    relayBase: '/tower',
+    keys: {},
+    doc,
+    win,
+    primaryConnection,
+    primaryTransport: {
+      request(path, options) {
+        requests.push({path, method: options.method, body: JSON.parse(options.body)});
+        return Promise.resolve({ok: true});
+      },
+      dispose() {},
+    },
+    net: {use() {}},
+    async unlock(options) {
+      unlocks.push({slug: options.slug, pin: options.pin, expectedAgentId: options.expectedAgentId});
+      return mini;
+    },
+  });
+  const origWS = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    addEventListener() {}
+    close() {}
+  };
+  t.after(() => { pool.dispose(); globalThis.WebSocket = origWS; });
+  const ui = mountComputerSwitcher({manager: pool, doc, win});
+  t.after(() => ui.dispose());
+  pool.init(work, [work]);
+  const discovered = {
+    agent_id: 'agent-mini', slug: 'jingang', alias: 'mac_mini', relay_url: 'https://jofun.net/tower',
+    access_pin: 'not-for-display', device_private_pkcs8: 'not-for-display',
+  };
+  const prefs = {
+    computer_order: ['agent-mini', 'agent-work'],
+    computer_order_updated_at: 42,
+    known_computers: [
+      {agent_id: 'agent-work', slug: 'work-mac'},
+      {agent_id: 'missing-slug'},
+      {agent_id: 'other-relay', slug: 'other-mac', relay_url: 'https://other.example/tower'},
+      discovered,
+      {...discovered, alias: 'duplicate'},
+    ],
+  };
+  assert.equal(pool.syncPreferences(prefs, 'agent-work'), true);
+  assert.deepEqual(pool.list().map((item) => item.id), ['agent-mini', 'agent-work']);
+  assert.equal(pool.syncPreferences(prefs, 'agent-work'), false);
+  assert.equal(await pool.switchTo('agent-mini'), null);
+  assert.equal(pool.transportFor('agent-mini'), null);
+  const locked = doc.querySelectorAll('.computer-tab')[0];
+  assert.equal(locked.querySelector('.computer-tab-unlock').textContent, '待解锁');
+  assert.equal(locked.classList.contains('is-offline'), false);
+  assert.match(locked.getAttribute('title'), /待解锁/);
+  locked.click();
+  assert.equal(pool.activeId(), 'agent-work');
+
+  const modal = doc.getElementById('computer-bind-backdrop');
+  assert.equal(doc.getElementById('bind-computer-slug').value, 'jingang');
+  assert.equal(doc.getElementById('bind-computer-alias').value, 'mac_mini');
+  const pin = doc.getElementById('bind-computer-pin');
+  assert.equal(pin._focused, 1);
+  assert.equal(pin.value, '');
+  pin.dispatchEvent({type: 'input', target: {value: '135790'}});
+  modal.querySelector('form').dispatchEvent({type: 'submit'});
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(unlocks, [{slug: 'jingang', pin: '135790', expectedAgentId: 'agent-mini'}]);
+  assert.equal(doc.getElementById('computer-bind-backdrop'), null);
+  assert.equal(pool.activeId(), 'agent-mini');
+  assert.deepEqual(pool.list().map((item) => item.kind), ['remote', 'remote']);
+  assert.equal(doc.querySelector('.computer-tab-unlock'), null);
+  assert.deepEqual(requests, [{
+    path: '/api/ui-preferences', method: 'POST',
+    body: {known_computers: [{
+      agent_id: 'agent-mini', slug: 'jingang', alias: 'mac_mini', agent_name: 'Mac mini',
+      relay_url: 'https://jofun.net/tower', paired_at: 2,
+    }]},
+  }]);
+});
+
 test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bind modal, offline banner, and shortcuts', async () => {
   const { doc, win, detail } = makeMiniDom();
   let items = [
@@ -524,6 +617,7 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
 
 test('legacy computer-switch.js isolates per-computer snapshots and cache scopes with zero bleed', () => {
   const src = fs.readFileSync(path.join(ROOT, 'web/src/legacy/computer-switch.js'), 'utf8');
+  const cacheSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/message-cache.js'), 'utf8');
   let activeCompId = 'local';
   const savedDrafts = [];
   const listEl = { scrollTop: 120, replaceChildren(el) { this._children = [el]; } };
@@ -549,6 +643,7 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
       },
     },
     tasks: [{ session_id: 'sid-a1', title: '本机会话 A1', status: 'completed' }],
+    tasksHydratedFromCache: false,
     selected: 'sid-a1',
     hostFilter: 'codex',
     statusFilter: 'all',
@@ -593,7 +688,7 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   };
 
   vm.createContext(scope);
-  vm.runInContext(src, scope);
+  vm.runInContext(cacheSrc + '\n' + src, scope);
 
   assert.equal(scope.activeComputerScope(), '');
   activeCompId = 'peer-B';
@@ -621,6 +716,24 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   assert.equal(listEl.scrollTop, 120);
   assert.equal(selectedCalls[selectedCalls.length - 1], 'sid-a1');
   assert.ok(renderCount >= 1);
+
+  // A peer loaded from disk must still hydrate after switching away before its list arrives.
+  scope.boardSnapshotCache = {
+    load: (key) => key === 'pc:peer-C:' ? {tasks: [{session_id: 'sid-c1', team: {enabled: true}}]} : null,
+  };
+  activeCompId = 'peer-C';
+  scope._onSwitch({id: 'peer-C', prevId: 'local'});
+  assert.equal(scope.selected, 'sid-c1');
+  assert.equal(scope.tasksHydratedFromCache, true);
+  const refreshAfterDiskRestore = refreshCount;
+  activeCompId = 'local';
+  scope._onSwitch({id: 'local', prevId: 'peer-C'});
+  assert.equal(scope.tasksHydratedFromCache, false);
+  activeCompId = 'peer-C';
+  scope._onSwitch({id: 'peer-C', prevId: 'local'});
+  assert.equal(scope.selected, 'sid-c1');
+  assert.equal(scope.tasksHydratedFromCache, true);
+  assert.equal(refreshCount, refreshAfterDiskRestore + 1);
 });
 
 test('web/src/computers/* preserves direct-only local security boundary (zero relay or WebSocket symbols)', () => {
@@ -1510,8 +1623,24 @@ test('cold-open boardSnapshotCache hydrates instantly and uncached initial load 
 
   // 4) boardSnapshotCache persists slim tasks + selected session per computer scope
   const snapCache = scope.createBoardSnapshotCache(storage);
+  const lead = {id: 'lead', mention: 'architect', name: '主控架构师', host: 'antigravity', color: '#2563eb',
+    model: 'gemini-4-neon-high', enabled: true, can_delegate: true};
+  const gate = {status: 'running', round: 1, max_rejections: 2, model: 'gpt-6.2-sol', effort: 'high', host: 'codex'};
+  const item = {item_key: 'smoke', text: '启动后通过体检', status: 'passed', source: 'user', evidence: 'HTTP 200'};
+  const team = {
+    enabled: true, name: '日常开发', mode: 'dynamic', status: 'running', active_role_id: '__final_gate__',
+    active_role_name: '终验门禁', active_role_host: 'codex', phase_label: '正在终验', revision_count: 1,
+    hosts: ['antigravity', 'codex'],
+    roles: [{...lead, prompt: 'private role prompt'},
+      {id: 'qa', name: '测试员', enabled: false, prompt: 'private QA prompt'}],
+    final_gate_state: {...gate, hard_issues: ['uncached gate details']},
+    acceptance_items: [{...item, updated_at: 42}, ...Array.from({length: 60}, (_, i) => ({
+      ...item, item_key: 'extra-' + i, text: '字'.repeat(600), evidence: '证'.repeat(900),
+    }))],
+  };
   snapCache.save('pc:agent-work:', {
-    tasks: [{ session_id: 'sid-1', provider: 'antigravity', title: 'tower建设', status: 'running', content_stamp: '99:running', hugeBlob: 'x'.repeat(5000) }],
+    tasks: [{ session_id: 'sid-1', provider: 'antigravity', title: 'tower建设', status: 'running',
+      content_stamp: '99:running', hugeBlob: 'x'.repeat(5000), team }],
     selected: 'sid-1',
     installedHosts: { codex: true, claude: false, antigravity: true },
   });
@@ -1519,6 +1648,20 @@ test('cold-open boardSnapshotCache hydrates instantly and uncached initial load 
   assert.equal(loaded.tasks.length, 1);
   assert.equal(loaded.tasks[0].title, 'tower建设');
   assert.equal(loaded.tasks[0].hugeBlob, undefined, 'cache strips uncached extra fields');
+  const {roles, acceptance_items: items, final_gate_state: cachedGate, ...cachedTeam} = loaded.tasks[0].team;
+  assert.deepEqual(cachedTeam, {
+    enabled: true, name: '日常开发', mode: 'dynamic', status: 'running', active_role_id: '__final_gate__',
+    active_role_name: '终验门禁', active_role_host: 'codex', phase_label: '正在终验',
+    revision_count: 1, hosts: ['antigravity', 'codex'],
+  });
+  assert.deepEqual(roles, [lead, {
+    id: 'qa', mention: 'qa', name: '测试员', host: '', color: '', model: '', enabled: false, can_delegate: false,
+  }]);
+  assert.deepEqual(cachedGate, gate);
+  assert.equal(items.length, 60);
+  assert.deepEqual(items[0], item);
+  assert.equal(items[59].text.length, 500);
+  assert.equal(items[59].evidence.length, 800);
   assert.equal(loaded.selected, 'sid-1');
   assert.deepEqual(loaded.installedHosts, { codex: true, claude: false, antigravity: true });
   snapCache.touchSelected('pc:agent-work:', 'sid-2');

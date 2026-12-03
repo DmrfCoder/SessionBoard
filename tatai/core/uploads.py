@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 import time
 
 from tatai import paths
@@ -24,6 +25,33 @@ def uploaded_image_path(session_id, image_id):
     if not path.is_file():
         raise ValueError('image missing')
     return path
+
+
+def followup_image_paths(session_id, image_ids, *, request_session_id=None):
+    """Make visible-session uploads available to the native session executing the turn."""
+    source_id = request_session_id or session_id
+    sources = [uploaded_image_path(source_id, image_id) for image_id in image_ids]
+    if source_id == session_id or not sources:
+        return sources
+    directory = paths.UPLOADS_DIR / session_id
+    targets = []
+    try:
+        directory.mkdir(mode=448, parents=True, exist_ok=True)
+        for source in sources:
+            target = directory / source.name
+            if not target.is_file():
+                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+                    temp_path = Path(tmp.name)
+                    try:
+                        tmp.write(source.read_bytes())
+                        tmp.close()
+                        os.replace(temp_path, target)
+                    finally:
+                        temp_path.unlink(missing_ok=True)
+            targets.append(target)
+    except OSError as exc:
+        raise ValueError('无法准备会话图片，请重新上传后再试') from exc
+    return targets
 
 
 def claude_can_read_upload(session_id, tool_input):

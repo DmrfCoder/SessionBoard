@@ -40,7 +40,13 @@ $('prompt').addEventListener('keyup',event=>{
   }
 });
 
+function refreshTeamFlowViewport(){
+  const current=selected&&tasks.find(task=>task.session_id===selected);
+  if(current?.team?.enabled)renderTeamFlowBar(current)
+}
+
 addEventListener('resize',schedulePromptResize);
+addEventListener('resize',refreshTeamFlowViewport);
 window.visualViewport?.addEventListener('resize',schedulePromptResize);
 
 // Page/address-bar scrolling must not remeasure the composer or reposition
@@ -50,6 +56,7 @@ window.visualViewport?.addEventListener('scroll',()=>{if(textEntryFocused())sche
 document.addEventListener('focusin',schedulePromptResize);
 document.addEventListener('focusout',schedulePromptResize);
 addEventListener('orientationchange',schedulePromptResize);
+addEventListener('orientationchange',refreshTeamFlowViewport);
 
 $('prompt').addEventListener('keydown',event=>{
   if(typeof handleTeamMentionKeydown==='function'&&handleTeamMentionKeydown(event))return;

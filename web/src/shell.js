@@ -14,6 +14,7 @@
 import { createApprovals } from './approvals/index.js';
 import { createCapabilities } from './capabilities.js';
 import { mountComputerSwitcher } from './computers/switcher.js';
+import {createQuotaUsage} from './quota-usage/index.js';
 import { createHealth } from './health/index.js';
 import { createI18n } from './i18n/index.js';
 import { createNet } from './net/transport.js';
@@ -33,6 +34,7 @@ import { ShareRelayConnection } from './remote/share-connection.js';
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
+import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import { createTabBadge } from './tab-badge.js';
 
 const win = globalThis;
@@ -171,7 +173,9 @@ win.Tatai = {
   i18n,
   approvals,
   settings,
+  teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   health,
+  quotaUsage: createQuotaUsage({net, document: doc}),
   tabBadge,
 };
 
@@ -206,7 +210,8 @@ tabBadge.mount();
 function remountStatusBar(conn, activeRec) {
   if (!doc || !conn) return;
   try { statusBarMount?.remove?.(); } catch {}
-  const records = pool ? pool.list().map((c) => ({agentId: c.id, agentName: c.name, slug: c.slug})) : [];
+  const records = pool ? pool.list().filter((c) => c.kind === 'remote')
+    .map((c) => ({agentId: c.id, agentName: c.name, slug: c.slug})) : [];
   statusBarMount = mountStatusBar(doc, conn, {
     records,
     active: activeRec || {agentId: '', agentName: ''},
@@ -300,7 +305,7 @@ function enterBoard(active, records) {
   primaryConnection.subscribe(async (status) => {
     if (!status.terminal || status.reason === 'stopped' || status.reason === 'removed' || status.reason === 'replaced' || explained) return;
     // When multiple computers are bound, the inline non-blocking banner lets users re-auth or switch without locking out the app.
-    if (pool && pool.list().length > 1) return;
+    if (pool.list().some((c) => c.kind === 'remote' && c.id !== active.agentId)) return;
     explained = true;
     const rest = await listRecords(keys).catch(() => []);
     explain(status.reason, rest.filter((r) => r.agentId !== active.agentId), active.slug || '');

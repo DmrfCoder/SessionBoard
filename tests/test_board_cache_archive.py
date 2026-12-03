@@ -98,6 +98,17 @@ class ArchiveTests(unittest.TestCase):
                 self.assertTrue(core_board.Board.set_archived(board, 's1', False))
                 self.assertEqual(storage.load_archived_sessions(Path(root)), {})
 
+    def test_archive_storage_failure_keeps_the_previous_board_state(self):
+        board = SimpleNamespace(lock=threading.RLock(), sessions={'s1': {}}, archived_sessions={})
+        with patch.object(storage, 'set_archived_session', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                core_board.Board.set_archived(board, 's1', True)
+            self.assertEqual(board.archived_sessions, {})
+            board.archived_sessions['s1'] = 123.0
+            with self.assertRaises(OSError):
+                core_board.Board.set_archived(board, 's1', False)
+            self.assertEqual(board.archived_sessions, {'s1': 123.0})
+
 
 if __name__ == '__main__':
     unittest.main()

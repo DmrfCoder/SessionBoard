@@ -6,9 +6,15 @@ async function refreshFollowup(){
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/followup');
     if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    const prevFollowupRunning=['starting','running'].includes(followup?.status);
     followup=data.followup;
+    const nextFollowupRunning=['starting','running'].includes(followup?.status);
+    let rendered=false;
+    let queueChanged=false;
     if(typeof queuedMessages!=='undefined'){
-      queuedMessages=Array.isArray(data.queued_messages)?data.queued_messages:(Array.isArray(followup?.queued_messages)?followup.queued_messages:[]);
+      const nextQueue=Array.isArray(data.queued_messages)?data.queued_messages:(Array.isArray(followup?.queued_messages)?followup.queued_messages:[]);
+      queueChanged=JSON.stringify(queuedMessages)!==JSON.stringify(nextQueue);
+      queuedMessages=nextQueue;
     }
     const optimistic=optimisticItems(id),provider=selectedProvider();
     if(Array.isArray(data.outbox)){
@@ -16,20 +22,23 @@ async function refreshFollowup(){
       const movedItem=followup?.status==='moved'?optimistic.find(item=>item.requestId===followup.client_request_id):null;
       if(movedItem&&movedItem.state!=='moved'){
         updateClaudeDelivery(movedItem,followup,provider);
-        renderConversation()
-      }else if(changed)renderConversation()
+        renderConversation();rendered=true
+      }else if(changed){renderConversation();rendered=true}
     }else{
       const matched=optimistic.find(item=>item.requestId===followup?.client_request_id);
       if(matched&&matched.state!=='uncertain'&&hookQueuedProvider(provider)){
         updateClaudeDelivery(matched,followup,provider);
-        renderConversation()
+        renderConversation();rendered=true
       }else{
         if(matched&&matched.state==='sending'){
           matched.state=followup?.status==='failed'?'failed':'sent';
-          renderConversation()
+          renderConversation();rendered=true
         }
         if(matched&&followup?.status==='failed')matched.error=followup.error||'提交失败'
       }
+    }
+    if(!rendered&&(queueChanged||prevFollowupRunning!==nextFollowupRunning||(!nextFollowupRunning&&typeof messageNodes!=='undefined'&&messageNodes?.has?.('live-thinking')))){
+      renderConversation()
     }
     showTask()
   }catch(e){}
@@ -42,8 +51,16 @@ function reconcileOutbox(id,outbox){
   const byId=new Map(list.map(x=>[x.requestId,x]));
   const retryingIds=new Set(list.filter(x=>x.state==='sending'&&x.retryOf).map(x=>x.retryOf));
   const serverIds=new Set(),next=[];
+  const knownMessages=selected===id&&typeof serverMessages!=='undefined'?serverMessages:(typeof messageCache!=='undefined'?messageCache?.peek?.(id)?.messages:null);
   for(const row of outbox){
     if(!row||!row.requestId||retryingIds.has(row.requestId))continue;
+    // An older outbox response may arrive after the corresponding transcript.
+    if(['queued','sent','delivered'].includes(row.state)){
+      const matched=Number.isInteger(row.baselineCount)||Number.isInteger(row.baselineMatches)
+        ?itemAppearsInMessages(row,knownMessages)
+        :knownMessages?.some(m=>m.role==='user'&&m.request_id===row.requestId);
+      if(matched)continue
+    }
     serverIds.add(row.requestId);
     const existing=byId.get(row.requestId);
     if(existing){
@@ -73,8 +90,12 @@ function reconcileOutbox(id,outbox){
   for(const item of list){
     if(serverIds.has(item.requestId))continue;
     const activeAnswered=!!(item.answeredQuestion&&Array.isArray(tasks)&&tasks.find(t=>t.session_id===id)?.status==='running');
-    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||activeAnswered||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
+    // An immediate POST can be accepted into the outbox before the host starts it.
+    const accepted=['sent','delivered'].includes(item.state)||(item.state==='queued'&&item.willQueue===false);
+    const appeared=accepted&&itemAppearsInMessages(item,knownMessages);
+    const keepLocal=item.state==='sending'||item.state==='pending'||item.state==='uncertain'||(accepted&&!appeared)||(activeAnswered&&!appeared)||(item.state==='failed'&&!item.fromServer)||(item.state==='moved'&&followup?.status==='moved'&&followup?.client_request_id===item.requestId);
     if(keepLocal)next.push(item);else{
+      if(appeared&&typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,knownMessages);
       if(typeof rememberSessionLocalPhotos==='function')rememberSessionLocalPhotos(id,item);
       for(const photo of item.photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url)
     }
@@ -161,8 +182,8 @@ async function sendFollowup(item){
     },380)
   }
   let requestPending=false,postedFollowup=false,clientRejected=false;
-  renderConversation();
   if(retried&&typeof conversationScroller!=='undefined'&&conversationScroller?.latest)conversationScroller.latest();
+  renderConversation();
   showTask();
   try{
     if(!item.imageIds)item.imageIds=[];
@@ -246,6 +267,7 @@ async function sendFollowup(item){
     }else{
       await refreshFollowup()
     }
+    if(selected===id&&typeof refreshMessages==='function')refreshMessages()
   }catch(e){
     item.willQueue=false;
     if((!postedFollowup||clientRejected)&&prevRequestId!==item.requestId){

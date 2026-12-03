@@ -38,6 +38,7 @@ function applyCachedConversation(id,entry){
   serverMessages=entry.messages;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
+  if(typeof pruneOptimisticForSelected==='function')pruneOptimisticForSelected(id);
   renderConversation();
   return true
 }
@@ -77,6 +78,10 @@ function showCachedConversation(id,generation=selectionGeneration){
   return loader
 }
 
+function conversationIsRunning(task,status){
+  return task?.team?.enabled?task.team.status==='running':task?.status==='running'||['starting','running'].includes(status)
+}
+
 function renderConversation(){
   if(!selected)return;
   const currentTask=tasks.find(x=>x.session_id===selected);
@@ -87,13 +92,14 @@ function renderConversation(){
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,item] of serverMessages.entries()){
-    const tmKind=item.team_meta?.kind,isTeamCard=tmKind==='handoff'||tmKind==='checkpoint'||tmKind==='plan';
+    const isTeamCard=['handoff','checkpoint','plan','gate','mode_divider'].includes(item.team_meta?.kind);
     const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
-    if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey)last.items.push(item);
+    if(item.kind==='compaction'&&last?.process)last.items.push(item);
+    else if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey)last.items.push(item);
     else groups.push({key:'server-'+index,start:index,process,replySource,teamRoleKey,items:[item]});
   }
-  const lastServerGroup=groups.at(-1);
-  const sessionRunning=currentTask?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
+  const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
+  const sessionRunning=conversationIsRunning(currentTask,typeof followup!=='undefined'?followup?.status:null);
   const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
   const parseMsgTimeSec=ts=>{
     if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;
@@ -136,10 +142,11 @@ function renderConversation(){
   }
   try{globalThis.Tatai?.approvals?.setLatestUserMessageTime?.(selected,latestUserTimeSec)}catch(e){}
   // Settled follow-ups stay at their chronological position; active in-flight ones stay at the end.
-  // Queued follow-ups are rendered in the dedicated #queued-panel card above the composer when present.
-  const hideQueuedInStream=!!(typeof renderQueuedPanel==='function'&&typeof $==='function'&&$('queued-panel')&&!(typeof isShareGuest==='function'&&isShareGuest())&&currentTask?.provider!=='trae');
+  // Only hide follow-ups that the queue panel actually displays.
+  const queuedIds=typeof currentQueuedItems==='function'&&$('queued-panel')
+    ?new Set(currentQueuedItems(currentTask).map(item=>item.request_id)):null;
   for(const item of optimisticItems(selected)){
-    if(hideQueuedInStream&&(item.state==='queued'||(item.willQueue&&(item.state==='pending'||item.state==='sending'))))continue;
+    if(queuedIds?.has(item.requestId))continue;
     const group={key:'pending-'+item.requestId,optimistic:item};
     const itemTime=parseMsgTimeSec(item.createdAt);
     if(!SETTLED_STATES.has(item.state)){
@@ -208,15 +215,30 @@ function renderConversation(){
       cached.signatures=signatures;
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
+      const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
       const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0],group.key);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
         updateProcessSummary(node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'')
+      }else if(teamStepOpen!==undefined){
+        const nextDetails=node.tagName==='DETAILS'?node:node.querySelector('.team-step-details');
+        if(nextDetails)nextDetails.open=teamStepOpen;
       }
       node.dataset.scrollKey=group.key;
       cached={node,signatures};
       messageNodes.set(group.key,cached);
+    }
+    if(group.process){
+      const details=cached.node.querySelector('.process-details');
+      const foldedEvents=cached.node.querySelector('.folded-compactions');
+      const events=group.items.filter(item=>item.kind==='compaction');
+      if(events.length){
+        const holder=foldedEvents||document.createElement('div');
+        holder.className='folded-compactions';
+        holder.replaceChildren(...events.map(compactionEventNode));
+        if(!foldedEvents)details.parentNode.insertBefore(holder,details.nextSibling);
+      }
     }
     nodes.push(cached.node);
   }

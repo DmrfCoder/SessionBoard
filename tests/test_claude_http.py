@@ -106,6 +106,17 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertFalse(hosts.DB.exists())
         self.assertEqual(self.call('POST', '/internal/claude-hooks', {**raw, 'session_id': 'not-a-uuid'})[0], 400)
 
+    def test_manual_stop_is_forwarded_as_interrupt(self):
+        self.hook('UserPromptSubmit', prompt='检查接口', prompt_id='p-stop')
+        claude_state.claude_stops(self.board)[self.sid] = time.time()
+        from tatai.core import hook_bridge
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': {}}) as post:
+            code, _ = self.hook('Stop', last_assistant_message='人工停止')
+            self.assertEqual(code, 200)
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[1]['hook_event_name'], 'Interrupt')
+        self.assertNotIn(self.sid, claude_state.claude_stops(self.board))
+
     def test_lifecycle_from_prompt_to_completion(self):
         status, value = self.hook('SessionStart', source='startup')
         self.assertEqual((status, value['output']), (200, None))

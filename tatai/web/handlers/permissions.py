@@ -181,16 +181,14 @@ class PermissionHandlers:
         tickets = store.list(session_id=session_id, state=state_filter)
         if session_id:
             from tatai.core import teams
-            tinfo = teams.get_team_session(session_id)
+            tinfo = teams.get_team_session(session_id) if teams.is_team_session(session_id) else None
             if tinfo:
-                seen_tids = {t['id'] for t in tickets}
-                for w in tinfo['workers'].values():
-                    wsid = w.get('worker_session_id')
-                    if wsid and wsid != session_id:
-                        for wt in store.list(session_id=wsid, state=state_filter):
-                            if wt['id'] not in seen_tids:
-                                seen_tids.add(wt['id'])
-                                tickets.append(dict(wt, session_id=session_id, worker_session_id=wsid))
+                workers = {w.get('worker_session_id') for w in tinfo['workers'].values()}
+            else:
+                workers = {teams.resolve_single_model_target(session_id)}
+            for wsid in workers - {None, '', session_id}:
+                tickets.extend(dict(wt, session_id=session_id, worker_session_id=wsid)
+                               for wt in store.list(session_id=wsid, state=state_filter))
         for ticket in tickets:
             ticket['actions'] = store.options_for(ticket['id'], decided_by)
         self.send_json(200, {'approvals': tickets, 'count': len(tickets)})

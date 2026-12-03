@@ -66,5 +66,48 @@ class TraeHTTPTests(unittest.TestCase):
         self.assertEqual(task['project_name'],'workspace')
         self.assertEqual(task['title'],'原始请求')
 
+    def test_stop_hook_completes_session_and_stray_pre_tool_use_ignored(self):
+        self.assertTrue(trae_hook_dispatch.blocked({'decision':'block','reason':'follow-up'}))
+        self.assertFalse(trae_hook_dispatch.blocked(None))
+        self.assertFalse(trae_hook_dispatch.blocked({}))
+        self.assertFalse(trae_hook_dispatch.blocked({'decision':'allow'}))
+        self.board.followups={}
+        self.board.event_seq=0
+        self.board.bump_event_seq=lambda: setattr(self.board,'event_seq',self.board.event_seq+1)
+        native_id='abcdef0123456789abcdef01'
+        st,val=self.post({'hook_event_name':'UserPromptSubmit','session_id':native_id,
+                          'prompt':'执行任务','cwd':'/isolated/workspace','agent_type':'solo_agent'})
+        self.assertEqual(st,200)
+        sid=val['session_id']
+        self.assertEqual(self.board.sessions[sid]['status'],'running')
+        st,val=self.post({'hook_event_name':'Stop','session_id':native_id,
+                          'last_assistant_message':'已完成','cwd':'/isolated/workspace','agent_type':'solo_agent'})
+        self.assertEqual(st,200)
+        self.assertEqual(self.board.sessions[sid]['status'],'completed')
+        # Stray PreToolUse after Stop (no open turn -> turn_id is None) must not revert status to running.
+        st,_=self.post({'hook_event_name':'PreToolUse','session_id':native_id,
+                        'cwd':'/isolated/workspace','agent_type':'solo_agent'})
+        self.assertEqual(st,200)
+        self.assertEqual(self.board.sessions[sid]['status'],'completed')
+
+    def test_reconcile_observed_status_converges_closed_trae_turn(self):
+        from tatai.hosts.codex import watch as codex_watch
+        self.board.event_seq=0
+        self.board.bump_event_seq=lambda: setattr(self.board,'event_seq',self.board.event_seq+1)
+        native_id='fedcba9876543210fedcba98'
+        ev=hosts.normalize_trae({'hook_event_name':'UserPromptSubmit','session_id':native_id,
+                                 'prompt':'挂起任务','cwd':'/isolated/workspace','agent_type':'solo_agent'})
+        sid=ev['session_id']
+        hosts.finish(hosts.normalize_trae({'hook_event_name':'Stop','session_id':native_id,
+                                           'last_assistant_message':'ok','cwd':'/isolated/workspace','agent_type':'solo_agent'}))
+        self.board.sessions[sid]={'session_id':sid,'provider':'trae','status':'running','updated_at':100.0}
+        with patch.object(codex_watch,'_trae_app_running',return_value=True), \
+             patch.object(codex_watch,'persist_observed') as persist_mock:
+            codex_watch.reconcile_observed_status(self.board)
+        self.assertEqual(self.board.sessions[sid]['status'],'completed')
+        self.assertEqual(self.board.sessions[sid]['last_event'],'host_turn_closed')
+        self.assertEqual(self.board.event_seq,1)
+        persist_mock.assert_called_once_with(self.board)
+
 
 if __name__=='__main__':unittest.main()

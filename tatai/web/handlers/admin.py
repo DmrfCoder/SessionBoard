@@ -24,6 +24,7 @@ from tatai import identity, paths, storage
 from tatai.hosts import registry as host_registry
 from tatai.hosts.adapter import STATUS_NOT_INSTALLED, STATUS_SUPPORTED, STATUS_UNVERIFIED
 from tatai.hosts.origins import PROVIDERS
+from tatai.install import guards as install_guards
 from tatai.integrations.feishu.errors import scrub as scrub_text
 
 VALID_HOSTS = frozenset(PROVIDERS)
@@ -873,6 +874,18 @@ class AdminHandlers:
         else:
             overall_status = 'ok'
 
+        active_team_runs = install_guards.list_active_team_runs(paths.DATA_DIR)
+        active_team_warning = (
+            install_guards.format_active_team_warning(active_team_runs) if active_team_runs else None
+        )
+        if active_team_runs:
+            issues.append({
+                'source': 'teams',
+                'severity': 'info',
+                'code': 'active_team_runs',
+                'message': active_team_warning,
+            })
+
         self.send_json(200, {
             'schema': 1,
             'checked_at': time.time(),
@@ -889,6 +902,8 @@ class AdminHandlers:
             'allow_hook_registration': allow_hook_reg,
             'app_location': app_location,
             'runtime': _runtime_summary(),
+            'active_team_runs': active_team_runs,
+            'active_team_warning': active_team_warning,
         })
 
     # ----- 2. POST /api/admin/hosts/<host>/{install,uninstall,repair} -------------------------------------
@@ -989,13 +1004,18 @@ class AdminHandlers:
         if callable(bump):
             bump()
         hooks = adapter.hook_status(data_dir=paths.DATA_DIR, board=self.server)
-        self.send_json(200, {
+        active_team_runs = install_guards.list_active_team_runs(paths.DATA_DIR)
+        response_payload = {
             'ok': True,
             'host': host,
             'action': action,
             'result': result if isinstance(result, dict) else {'detail': result},
             'hooks': hooks,
-        })
+            'active_team_runs': active_team_runs,
+        }
+        if active_team_runs:
+            response_payload['active_team_warning'] = install_guards.format_active_team_warning(active_team_runs)
+        self.send_json(200, response_payload)
 
     def handle_admin_host_install(self, host):
         self._handle_host_action(host, 'install')

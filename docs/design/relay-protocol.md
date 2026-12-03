@@ -741,6 +741,8 @@ sequenceDiagram
 | GET | `/api/projects` | `host=claude\|antigravity` | — | |
 | GET | `/api/folders` | `path=<编码后的绝对路径>` | — | 列出个人目录下的文件夹名；受开关 `remote.allow_folder_browse` 约束，**默认允许**（11.5） |
 | GET | `/api/usage-limits` | — | — | |
+| GET | `/api/aiden-usage-limits` | `refresh=1` | — | 可选强制刷新 Aiden 本地网关 gemini-4-neon 24h 额度 |
+| GET | `/api/quota-usage` | `host=codex/claude/antigravity`, `window=5h/24h/7d`, `model`（可打印字符，至多 150 字符）, `refresh=0/1` | — | 本机可统计用量与会话排名 |
 | GET | `/api/claude-usage-limits` | `refresh=1` | — | 可选强制刷新 Claude 额度 |
 | GET | `/api/antigravity-usage-limits` | `refresh=1` | — | |
 | GET | `/api/antigravity-transport` | — | — | |

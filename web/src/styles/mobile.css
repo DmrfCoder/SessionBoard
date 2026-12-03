@@ -32,10 +32,7 @@
   .host-filters{gap:5px;padding-bottom:1px}
   .host-filter{height:27px;padding:0 9px;font-size:11.5px}
   .task-list{padding:2px 0 18px}
-  /* Avoid backdrop-filter on mobile sidebar-footer so iOS WKWebView never clips the floating quota popover */
   .sidebar-footer{padding:9px 14px calc(10px + env(safe-area-inset-bottom));background:var(--bg-surface);backdrop-filter:none;-webkit-backdrop-filter:none;border-top:1px solid var(--border-subtle);gap:8px;z-index:30}
-  .quota-backdrop{display:block;position:fixed;inset:0;z-index:68;background:rgba(9,9,11,.28)}
-  .quotas{position:fixed;left:12px;right:12px;bottom:calc(62px + env(safe-area-inset-bottom));z-index:75;max-height:62dvh;overflow-y:auto;border-radius:14px;animation:computer-sheet-in .18s cubic-bezier(.16,1,.3,1)}
   .quota-strip{padding:4px 6px;border-radius:11px;min-height:36px}
   .quota-pill{font-size:11.5px;padding:3px 4px}
   .console-nav-btn{height:36px;border-radius:10px;font-size:12.5px}
@@ -73,6 +70,7 @@
   .detail-title-wrap{display:none;gap:1px}
   .detail-title{font-size:14.5px}
   .detail-meta{display:none}
+  .detail-head.is-editing-title .context-usage,.keyboard-open .context-usage{display:none}
   .detail-actions{flex:1;min-width:0;display:flex;flex-wrap:nowrap;align-items:center;justify-content:flex-end;gap:6px;overflow:visible;padding:0}
   .detail-actions .more-menu-wrap{position:relative;margin-left:0;flex:none}
   .detail-head.is-editing-title,.keyboard-open .detail-head.is-editing-title{height:auto;min-height:52px;padding:8px 14px;align-items:flex-start}

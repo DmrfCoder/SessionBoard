@@ -236,6 +236,7 @@ class ShareHandlers:
         self.send_json(200, {'ok': True, 'share_id': share_id, 'revoked': True})
 
     def handle_guest_share_session(self):
+        from tatai.core.followup_state import single_model_task_view
         principal = self.current_principal()
         if principal.kind != 'share_guest' or not principal.share_session_id:
             self.send_json(403, {'error': 'forbidden', 'message': '此接口仅面向已认证的会话访客'})
@@ -245,27 +246,28 @@ class ShareHandlers:
         if record is None:
             self.send_json(403, {'error': 'share_invalid', 'message': '该分享链接已失效或已被撤销'})
             return
+        from tatai.core import teams
+        native_sid = teams.resolve_single_model_target(sid) or sid
         approvals = board_approvals(self.server)
-        pending_count = sum(1 for t in approvals.pending() if t.get('session_id') == sid)
-        pending_outbox = list_unlanded_by_session().get(sid)
+        pending_count = sum(1 for t in approvals.pending() if t.get('session_id') == native_sid)
+        pending_outbox = list_unlanded_by_session().get(native_sid)
         custom_titles = load_custom_titles(self.server)
         agy_mode = get_antigravity_transport_mode()
-        from tatai.core import teams
         with self.server.lock:
             raw_task = self.server.sessions.get(sid)
             if raw_task is None:
                 self.send_json(404, {'error': '该会话已不存在'})
                 return
-            task = raw_task.copy()
+            _, task = single_model_task_view(self.server, raw_task)
             task.setdefault('provider', 'codex')
             if custom_titles.get(sid):
                 task['title'] = custom_titles[sid]
             tpath_hint = (
-                getattr(self.server, 'antigravity_transcripts', {}).get(sid) if task['provider'] == 'antigravity'
-                else getattr(self.server, 'claude_transcripts', {}).get(sid) if task['provider'] == 'claude'
+                getattr(self.server, 'antigravity_transcripts', {}).get(native_sid) if task['provider'] == 'antigravity'
+                else getattr(self.server, 'claude_transcripts', {}).get(native_sid) if task['provider'] == 'claude'
                 else None
             )
-            rpath_hint = getattr(self.server, 'rollout_paths', {}).get(sid) if task['provider'] == 'codex' else None
+            rpath_hint = getattr(self.server, 'rollout_paths', {}).get(native_sid) if task['provider'] == 'codex' else None
             origin_info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
             task['effective_transport'] = effective_session_transport(
                 task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint
@@ -275,19 +277,19 @@ class ShareHandlers:
             if pending_outbox:
                 task['pending_outbox'] = pending_outbox
             if task['provider'] == 'claude':
-                qs = claude_waits(self.server).pending(sid, 'question')
+                qs = claude_waits(self.server).pending(native_sid, 'question')
                 task['needs_approval'] = False
                 if qs:
                     task.update(awaiting='question', awaiting_ticket=qs[0]['id'],
                                 awaiting_deadline=qs[0]['deadline'], needs_input=True)
             elif task['provider'] == 'antigravity':
-                qs = antigravity_waits(self.server).pending(sid, 'question')
+                qs = antigravity_waits(self.server).pending(native_sid, 'question')
                 task['needs_approval'] = False
                 if qs:
                     task.update(awaiting='question', awaiting_ticket=qs[0]['id'],
                                 awaiting_deadline=qs[0]['deadline'], needs_input=True)
             elif task['provider'] == 'codex':
-                state = self.server.followups.get(sid)
+                state = self.server.followups.get(native_sid)
                 bridge = state.get('bridge') if state else None
                 bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')

@@ -5,23 +5,30 @@
 4. In-place upgrade of an existing single-agent session, runtime roster editing, hidden child workers, and desktop hook delta sync.
 """
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import sys
 import tempfile
+from threading import Barrier, Event, Lock
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import confirmation_gate
+import app_native_bridge
 import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import team_orchestrator, teams
+from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core.events import content_stamp
 from tatai.core.transcripts import read_transcript
-from tatai.web import handler as web_handler
+from tatai.hosts.antigravity import app as agy_app
+from tatai.web import handler as web_handler, routes
 
 
 def _wait_until(predicate, timeout=5.0):
@@ -33,6 +40,190 @@ def _wait_until(predicate, timeout=5.0):
     return bool(predicate())
 
 
+class WorkerReplyExtractionTests(unittest.TestCase):
+    def setUp(self):
+        self.worker_sid = 'worker'
+        self.board = SimpleNamespace(lock=Lock(), followups={})
+        time_patch = patch.object(team_orchestrator, 'time')
+        self.clock = time_patch.start()
+        self.addCleanup(time_patch.stop)
+        self.clock.monotonic.return_value = 0.0
+        transcript_patch = patch.object(team_orchestrator, 'read_raw_host_transcript')
+        self.read_transcript = transcript_patch.start()
+        self.addCleanup(transcript_patch.stop)
+
+    def extract(self, baseline=0, **kwargs):
+        return team_orchestrator._extract_latest_assistant_reply(
+            self.board, self.worker_sid, baseline, **kwargs,
+        )
+
+    def test_waits_for_final_after_workflow_trigger_and_tools(self):
+        messages = [
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '上一轮终稿'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '正在核验 Meego'},
+            {'role': 'user', 'text': '工作流触发'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '正在调研'},
+            {'role': 'assistant', 'phase': 'commentary', 'tool_only': True},
+        ]
+        final = {'role': 'assistant', 'phase': 'final_answer', 'text': '需求文档已提交'}
+        self.read_transcript.side_effect = [
+            {'messages': messages},
+            {'messages': messages + [final]},
+        ]
+        self.board.followups[self.worker_sid] = {
+            'bridge': SimpleNamespace(latest_agent_text='正在核验 Meego'),
+        }
+        self.clock.monotonic.side_effect = [0.0, 2.75]
+
+        self.assertEqual(self.extract(baseline=1), '需求文档已提交')
+        self.assertEqual(self.read_transcript.call_count, 2)
+        self.clock.sleep.assert_called_once_with(0.25)
+
+    def test_returns_last_tail_final_immediately_with_or_without_phase(self):
+        for final_phase in ({'phase': 'final_answer'}, {}):
+            with self.subTest(final_phase=final_phase):
+                self.read_transcript.reset_mock()
+                self.read_transcript.return_value = {'messages': [
+                    {'role': 'assistant', 'phase': 'final_answer', 'text': '旧回复'},
+                    {'role': 'user', 'text': '新请求'},
+                    {'role': 'assistant', 'phase': 'final_answer', 'text': '部分结果'},
+                    {'role': 'assistant', 'text': ' 完整结果 ', **final_phase},
+                    {'role': 'assistant', 'phase': 'final_answer', 'text': ' '},
+                ]}
+
+                self.assertEqual(self.extract(), '完整结果')
+                self.read_transcript.assert_called_once_with(self.board, self.worker_sid)
+                self.clock.sleep.assert_not_called()
+
+    def test_each_boundary_delays_an_earlier_final_until_timeout(self):
+        boundaries = [
+            {'role': 'user', 'text': '工作流触发'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '正在核验'},
+            {'role': 'assistant', 'phase': 'final_answer', 'tool_only': True, 'text': '工具输出'},
+            {'role': 'system', 'kind': 'compaction', 'text': '上下文已压缩'},
+        ]
+        for boundary in boundaries:
+            with self.subTest(boundary=boundary):
+                self.read_transcript.reset_mock()
+                self.clock.sleep.reset_mock()
+                self.clock.monotonic.side_effect = [0.0, 0.0, 0.125]
+                self.read_transcript.return_value = {'messages': [
+                    {'role': 'assistant', 'phase': 'final_answer', 'text': '已有回复'},
+                    boundary,
+                ]}
+
+                self.assertEqual(self.extract(flush_wait=0.125), '已有回复')
+                self.assertEqual(self.read_transcript.call_count, 2)
+                self.clock.sleep.assert_called_once_with(0.125)
+
+    def test_timeout_falls_back_to_assistant_text_then_bridge_then_empty(self):
+        history = {'role': 'assistant', 'phase': 'final_answer', 'text': '上一轮终稿'}
+        commentary = {'role': 'assistant', 'phase': 'commentary', 'text': '已核验部分信息'}
+        self.board.followups[self.worker_sid] = {
+            'bridge': SimpleNamespace(latest_agent_text='进程回复', latest_text='兼容回复'),
+        }
+        self.read_transcript.return_value = {'messages': [history, commentary]}
+        self.assertEqual(self.extract(baseline=1, flush_wait=0), '已核验部分信息')
+
+        self.read_transcript.return_value = {'messages': [history]}
+        self.assertEqual(self.extract(baseline=1, flush_wait=0), '进程回复')
+        self.board.followups[self.worker_sid]['bridge'].latest_agent_text = ' '
+        self.assertEqual(self.extract(baseline=1, flush_wait=0), '兼容回复')
+        self.board.followups.clear()
+        self.assertEqual(self.extract(baseline=1, flush_wait=0), '')
+        self.clock.sleep.assert_not_called()
+
+    def test_wait_directive_is_exclusive_and_hidden_from_display(self):
+        tag = '<TOWER-WAIT> SSH 回测\n 输出 </TOWER-WAIT>'
+        text = f'正在等待。\n{tag}'
+        self.assertEqual(teams.parse_wait_directive(text), 'SSH 回测 输出')
+        self.assertEqual(teams.clean_display_reply(text), '正在等待。')
+        for invalid in (
+            text + '正文', text + tag, '<tower-wait> </tower-wait>',
+            '<tower-delegate to="coder">继续</tower-delegate>\n' + text,
+            '<tower-verdict status="PASS">通过</tower-verdict>\n' + text,
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(teams.parse_wait_directive(invalid))
+
+    def test_wait_keeps_role_active_through_wakeup_until_final_or_handoff(self):
+        for root_sid, final in (
+            ('root', '回测完成'),
+            (self.worker_sid, '<tower-delegate to="coder">修复回测发现的问题</tower-delegate>'),
+        ):
+            with self.subTest(root_sid=root_sid, final=final):
+                wait_reply = '回测进行中\n<tower-wait>远端回测回执</tower-wait>'
+                messages = [{'role': 'assistant', 'phase': 'final_answer', 'text': wait_reply}]
+                self.read_transcript.side_effect = lambda *_: {'messages': list(messages)}
+                worker = {'status': 'completed', 'worker_status': 'completed'}
+                self.board.sessions = {self.worker_sid: worker}
+                self.board.followups[self.worker_sid] = {'bridge': SimpleNamespace(latest_agent_text=wait_reply)}
+                self.board.bump_event_seq = Mock()
+                stop = Event()
+                reply = {'role': 'assistant', 'phase': 'final_answer', 'text': final}
+                statuses = iter(('commentary', 'running', 'final', 'completed'))
+
+                def poll(_seconds):
+                    change = next(statuses)
+                    if change == 'commentary':
+                        messages.append({'role': 'assistant', 'phase': 'commentary', 'text': '收到宿主心跳'})
+                    elif change == 'running':
+                        worker.update(status='running', worker_status='running')
+                    elif change == 'final':
+                        messages.append(reply)
+                    else:
+                        worker.update(status='completed', worker_status='completed')
+                    return False
+
+                with patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False), \
+                     patch.object(teams, 'update_team_state') as state, \
+                     patch.object(stop, 'wait', side_effect=poll) as waited:
+                    result = team_orchestrator._await_worker_reply(self.board, root_sid, self.worker_sid, 0, stop)
+                self.assertEqual(result, final)
+                self.assertEqual(waited.call_count, 4)
+                state.assert_called_once_with(root_sid, active_task_brief='等待后台 · 远端回测回执',
+                                              active_worker_baseline=1)
+                self.board.bump_event_seq.assert_called_once()
+
+    def test_wait_stops_on_cancellation_or_timeout(self):
+        self.board.sessions = {}
+        self.board.bump_event_seq = Mock()
+        self.read_transcript.return_value = {'messages': [
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '<tower-wait>回测</tower-wait>'},
+        ]}
+        stop = Event()
+        with patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False), \
+             patch.object(teams, 'update_team_state'), patch.object(stop, 'wait', side_effect=lambda _: stop.set()):
+            with self.assertRaises(InterruptedError):
+                team_orchestrator._await_worker_reply(self.board, 'root', self.worker_sid, 0, stop)
+
+        for elapsed, expected in ((1801, '长时间无响应'), (7201, '执行超时')):
+            with self.subTest(elapsed=elapsed):
+                stop.clear()
+                self.clock.monotonic.return_value = 0.0
+                idle_timeout = 10_000 if elapsed > 7200 else 1800
+
+                def advance_clock(_seconds):
+                    self.clock.monotonic.return_value = elapsed
+                    return False
+
+                with patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False), \
+                     patch.object(team_orchestrator, 'WORKER_IDLE_TIMEOUT', idle_timeout), \
+                     patch.object(teams, 'update_team_state'), patch.object(stop, 'wait', side_effect=advance_clock):
+                    with self.assertRaisesRegex(RuntimeError, expected):
+                        team_orchestrator._await_worker_reply(self.board, 'root', self.worker_sid, 0, stop)
+
+    def test_wait_has_a_bounded_number_of_wakeups(self):
+        self.board.sessions = {}
+        self.board.bump_event_seq = Mock()
+        wait = {'role': 'assistant', 'text': '<tower-wait>仍在回测</tower-wait>'}
+        self.read_transcript.side_effect = [{'messages': [wait]}, {'messages': [wait, wait]}]
+        with patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False), \
+             patch.object(team_orchestrator, 'MAX_WORKER_WAITS', 1), patch.object(teams, 'update_team_state'):
+            with self.assertRaisesRegex(RuntimeError, '次数已达上限'):
+                team_orchestrator._await_worker_reply(self.board, 'root', self.worker_sid, 0, Event())
+
+
 class MultiAgentTeamsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -41,7 +232,11 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.workspace = self.root / 'workspace'
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
+        # Existing orchestration tests exercise fake workers without making real model calls.
         self.patches = [
+            patch.object(final_gate, 'evaluate', return_value={
+                'verdict': 'PASS', 'summary': '测试替身裁决', 'hard_issues': [], 'item_updates': [],
+            }),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
@@ -66,6 +261,400 @@ class MultiAgentTeamsTests(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
+
+    def test_native_readiness_uses_real_host_entry_points(self):
+        self.assertIs(team_orchestrator.relay_health, app_native_bridge.relay_health)
+        self.assertIs(team_orchestrator.direct_bridge_available, agy_app.direct_bridge_available)
+        for host in ('codex', 'antigravity'):
+            ready, status, detail = team_orchestrator.check_native_harness_ready(self.board, host)
+            self.assertIsInstance(ready, bool)
+            self.assertIsInstance(status, str)
+            self.assertIsInstance(detail, dict)
+        with patch.object(team_orchestrator, 'relay_health', return_value={'status': 'ready', 'app_connected': False}):
+            self.assertFalse(team_orchestrator.check_native_harness_ready(self.board, 'codex')[0])
+        with patch.object(team_orchestrator, 'relay_health', return_value={'status': 'ready', 'app_connected': True}):
+            self.assertTrue(team_orchestrator.check_native_harness_ready(self.board, 'codex')[0])
+
+    def test_per_delegation_cli_authorization_and_notice(self):
+        sid = '54d5a92f-a07d-48b0-8c61-73c79f4519ec'
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        teams.enable_team_session(sid, cfg)
+        roles = teams.active_roles(cfg)
+        operator = next(r for r in roles if r['mention'] == 'operator')
+        cases = (
+            ('to="operator"', False),
+            ('fallback=\'cli\' to="operator"', True),
+            ('to=\'operator\' fallback="cli"', True),
+            ('to="operator" fallback="auto"', False),
+        )
+        for attrs, permitted in cases:
+            with self.subTest(attrs=attrs):
+                text = f'<tower-delegate {attrs}>无头验收</tower-delegate>'
+                self.assertEqual(teams.parse_delegations(text, roles), [(operator, '无头验收', permitted, None)])
+                self.assertEqual(teams.clean_display_reply(text), '')
+        self.assertEqual(teams.parse_delegations('<tower-delegate to="operator" fallback="cli" fallback="cli">任务</tower-delegate>', roles), [])
+        for effort in teams.VALID_DELEGATE_EFFORTS:
+            self.assertEqual(
+                teams.parse_delegations(f'<tower-delegate to="operator" fallback="cli" effort=" {effort.upper()} ">任务</tower-delegate>', roles),
+                [(operator, '任务', True, effort)],
+            )
+        self.assertEqual(
+            teams.parse_delegations('<tower-delegate to="operator" effort="invalid">任务</tower-delegate>', roles),
+            [(operator, '任务', False, None)],
+        )
+
+        lead = next(r for r in roles if r['mention'] == cfg['coordinator_role'])
+        for connected, expected in ((True, 'app'), (False, 'cli')):
+            with self.subTest(connected=connected):
+                # The actual dynamic runner consumes the tag, selects a harness and saves the reply.
+                replies = iter((
+                    '<tower-delegate fallback="cli" to="operator">无头验收</tower-delegate>',
+                    '验收完成',
+                    '已汇总',
+                ))
+                with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(connected, 'test', {})), \
+                     patch.object(team_orchestrator, 'resolve_codex_cli', return_value='/test/codex'):
+                    result = team_orchestrator._run_dynamic_flow(
+                        self.board, sid, cfg, lead, '检查页面',
+                        worker_executor=lambda *_: (next(replies), None),
+                    )
+                self.assertEqual(result, 'completed')
+                meta = next(e['meta'] for e in reversed(teams.list_ledger_entries(sid))
+                            if e['entry_kind'] == 'role_reply' and e['role_id'] == operator['id'])
+                self.assertEqual(meta['actual_harness'], expected)
+                self.assertEqual(meta.get('harness_notice'), None if connected else team_orchestrator.CLI_FALLBACK_NOTICE)
+
+    def test_step_effort_override_uses_host_capabilities_and_copies_role(self):
+        apply = team_orchestrator.apply_step_effort_override
+        cases = (
+            ('codex', 'gpt-6.2-sol', 'high', 'minimal', 'gpt-6.2-sol', 'minimal'),
+            ('claude', 'opus', 'high', 'medium', 'opus', 'medium'),
+            ('claude', 'opus', 'high', 'minimal', 'opus', 'high'),
+            ('claude', 'incompatible-model', 'high', 'medium', 'incompatible-model', 'high'),
+            ('antigravity', 'gemini-4-neon-high', 'high', 'medium', 'gemini-4-neon-medium', 'medium'),
+            ('antigravity', 'gemini-4-carbon-medium', 'medium', 'xhigh', 'gemini-4-carbon-medium', 'medium'),
+            ('antigravity', 'gemini-4-argon-high', 'high', 'medium', 'gemini-4-argon-high', 'high'),
+            ('antigravity', 'gemini-4-argon-high', '', 'high', 'gemini-4-argon-high', ''),
+            ('antigravity', 'gemini-custom-high', 'high', 'medium', 'gemini-custom-high', 'high'),
+            ('antigravity', '', '', 'low', '', ''),
+        )
+        for host, model, effort, requested, effective_model, effective_effort in cases:
+            with self.subTest(host=host, model=model, requested=requested):
+                role = dict(host=host, model=model, effort=effort)
+                resolved = apply(role, requested)
+                self.assertIsNot(resolved, role)
+                self.assertEqual(resolved, dict(role, model=effective_model, effort=effective_effort))
+                self.assertEqual(role, dict(host=host, model=model, effort=effort))
+                self.assertEqual(apply(role, 'unsupported'), role)
+        self.assertEqual(
+            team_orchestrator.compose_agy_model_effort('gemini-4-carbon-medium', 'xhigh'),
+            ('gemini-4-carbon-medium', 'medium'),
+        )
+
+    def test_dynamic_orders_record_resolved_effort_and_keep_config_json(self):
+        sid = 'dynamic-effort-metadata'
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        for role in cfg['roles']:
+            if role['id'] == 'ops':
+                role.update(host='claude', model='opus', effort='high')
+        self.board.sessions[sid] = {'session_id': sid, 'cwd': str(self.workspace), 'provider': 'antigravity'}
+        teams.enable_team_session(sid, cfg)
+        planned_model = 'gpt-6.2-sol'
+
+        def read_config():
+            with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+                return db.execute("SELECT config_json FROM team_sessions WHERE root_session_id=?", (sid,)).fetchone()[0]
+
+        original = read_config()
+        instructions = (
+            ('coder', 'medium', planned_model, 'medium'),
+            ('coder', 'max', planned_model, 'high'),
+            ('ops', 'medium', 'opus', 'medium'),
+            ('ops', 'minimal', 'opus', 'high'),
+            ('reviewer', 'medium', 'gemini-4-neon-medium', 'medium'),
+            ('coder', None, planned_model, 'high'),
+        )
+        dispatch = '\n'.join(
+            f'<tower-delegate to="{target}"' + (f' effort="{effort}"' if effort else '') + '>执行任务</tower-delegate>'
+            for target, effort, *_ in instructions
+        )
+        actual = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                return (dispatch if not actual else '已汇总回执', None)
+            actual.append((role['id'], role['model'], role['effort']))
+            return ('任务回执', None)
+
+        with patch.object(self.board, 'available_models', return_value=[
+            {'id': planned_model, 'efforts': ['medium', 'high'], 'default_effort': 'high'},
+        ]):
+            team_orchestrator.start_team_turn(self.board, sid, prompt='执行派单', worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        expected_actual = [(role, model, effort) for role, _, model, effort in instructions]
+        # Steps 3 (`ops`) and 4 (`reviewer`) are adjacent non-write distinct roles and run concurrently.
+        self.assertEqual(actual[:3], expected_actual[:3])
+        self.assertCountEqual(actual[3:5], expected_actual[3:5])
+        self.assertEqual(actual[5:], expected_actual[5:])
+        self.assertEqual(read_config(), original)
+        entries = teams.list_ledger_entries(sid)
+        handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('to_mention') != 'lead']
+        replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] != 'lead']
+        self.assertEqual(len(handoffs), len(instructions))
+        self.assertEqual(len(replies), len(instructions))
+        for handoff, reply, (_, requested, model, effort) in zip(handoffs, replies, instructions):
+            self.assertEqual((handoff['effort_override'], handoff['effective_effort'], handoff['effective_model']),
+                             (requested, effort, model))
+            self.assertEqual((reply.get('effort_override'), reply['effective_effort'], reply['model']),
+                             (requested, effort, model))
+
+    def test_antigravity_native_model_restored_after_interrupted_reply_or_cli_turn(self):
+        import antigravity_app_sidecar as sidecar_worker
+
+        sid, worker_sid = 'native-team-effort', 'native-reviewer-effort'
+        cfg = teams.daily_dev_preset()
+        reviewer = next(r for r in cfg['roles'] if r['id'] == 'reviewer')
+        reviewer['harness'] = 'app'
+        reviewer['session_policy'] = 'reuse'
+        self.board.sessions[sid] = {'session_id': sid, 'cwd': str(self.workspace), 'provider': 'antigravity'}
+        self.board.sessions[worker_sid] = {
+            'session_id': worker_sid, 'cwd': str(self.workspace), 'provider': 'antigravity',
+            'native_session_id': worker_sid, 'endpoint': 'antigravity_app',
+        }
+        teams.enable_team_session(sid, cfg)
+        teams.bind_worker_session(sid, reviewer['id'], worker_sid, 'antigravity', worker_sid)
+        sidecar = team_orchestrator.antigravity_sidecar(self.board)
+        updated_role = team_orchestrator.apply_step_effort_override(reviewer, 'medium')
+
+        def run_step(role, **kwargs):
+            return team_orchestrator._execute_role_step(self.board, sid, cfg, role, '核验工作区', **kwargs)
+
+        seen = []
+
+        def acknowledge_app_delivery(board, _sid, _worker_sid, _baseline, _stop_event):
+            job = sidecar.poll(worker_id='test-sidecar', wait_seconds=0)
+            self.assertEqual(job['native_session_id'], worker_sid)
+
+            def fake_run(command, **_):
+                seen.append(command)
+                return SimpleNamespace(returncode=0, stdout='sent', stderr='')
+
+            result = sidecar_worker.execute_job(job, ['agentapi'], True, run=fake_run)
+            self.assertTrue(result['ok'])
+            handler = SimpleNamespace(server=board, read_plugin_json=Mock(return_value=result), send_json=Mock())
+            web_handler.Handler.handle_antigravity_sidecar_complete(handler)
+            handler.send_json.assert_called_once_with(200, {'ok': True})
+            self.assertEqual(teams.get_team_session(sid)['workers'][reviewer['id']]['app_model'], job['model'])
+            return '已核验'
+
+        with patch.object(team_orchestrator, 'direct_bridge_available', return_value=True), \
+             patch.object(agy_app, 'direct_bridge_available', return_value=True), \
+             patch.object(sidecar, 'is_connected', return_value=False) as connected, \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}), \
+             patch.object(team_orchestrator, '_await_worker_reply') as wait_reply, \
+             patch.object(team_orchestrator, 'launch_antigravity_followup') as cli_launch, \
+             patch.object(team_orchestrator, '_notify_role_delegation'):
+            # Non-root worker with direct_bridge online rotates to a fresh hidden sub-session on the
+            # requested model instead of pausing on missing external sidecar.
+            rotated_sid = '22222222-2222-4222-8222-222222222222'
+            with patch.object(
+                team_orchestrator,
+                'run_direct_agentapi_job',
+                return_value={'ok': True, 'conversation_id': rotated_sid, 'stdout': rotated_sid, 'stderr': ''},
+            ) as direct_new, patch.object(
+                team_orchestrator,
+                '_bind_antigravity_app_launch',
+                return_value=rotated_sid,
+            ):
+                wait_reply.return_value = '已通过直连新子会话核验'
+                run_step(updated_role, effort_override='medium')
+            self.assertEqual(direct_new.call_args.args[0]['kind'], 'new_conversation')
+            self.assertEqual(direct_new.call_args.args[0]['model'], updated_role['model'])
+            self.assertEqual(teams.get_team_session(sid)['workers'][reviewer['id']]['worker_session_id'], rotated_sid)
+            self.assertEqual(teams.get_team_session(sid)['workers'][reviewer['id']]['app_model'], updated_role['model'])
+            self.assertFalse(sidecar.pending_order)
+            # checkpoint_sidecar_missing must allow non-root worker resume via direct_bridge,
+            # while still requiring sidecar for root-session checkpoints.
+            self.assertFalse(team_orchestrator.checkpoint_sidecar_missing(
+                sid,
+                {'requires_sidecar': True, 'blocked_host': 'antigravity', 'blocked_role_id': reviewer['id']},
+                {'direct': True, 'sidecar': False},
+            ))
+            teams.bind_worker_session(sid, 'lead', sid, 'antigravity', sid)
+            self.assertTrue(team_orchestrator.checkpoint_sidecar_missing(
+                sid,
+                {'requires_sidecar': True, 'blocked_host': 'antigravity', 'blocked_role_id': 'lead'},
+                {'direct': True, 'sidecar': False},
+            ))
+
+            # Re-bind back to original worker_sid to verify sidecar-connected delivery & model restore.
+            teams.bind_worker_session(sid, reviewer['id'], worker_sid, 'antigravity', worker_sid)
+            connected.return_value = True
+
+            def interrupt_after_delivery(*args):
+                acknowledge_app_delivery(*args)
+                raise InterruptedError('投递确认后用户停止')
+
+            wait_reply.side_effect = interrupt_after_delivery
+            with self.assertRaisesRegex(InterruptedError, '投递确认后用户停止'):
+                run_step(updated_role, effort_override='medium')
+            self.assertEqual(len(teams.list_ledger_entries(sid)), 1)
+
+            wait_reply.side_effect = acknowledge_app_delivery
+            run_step(reviewer)
+            run_step(updated_role, effort_override='medium')
+
+            wait_reply.side_effect = None
+            wait_reply.return_value = 'CLI 已核验'
+            run_step(reviewer, harness_override='cli')
+            cli_launch.assert_called_once()
+            self.assertEqual(teams.list_ledger_entries(sid)[-1]['meta']['actual_harness'], 'cli')
+            self.assertEqual(teams.get_team_session(sid)['workers'][reviewer['id']]['app_model'], updated_role['model'])
+
+            wait_reply.side_effect = acknowledge_app_delivery
+            run_step(reviewer)
+            self.assertEqual([cmd[:5] for cmd in seen], [
+                ['agentapi', 'send-message', '--as-user', f'--model={model}', worker_sid]
+                for model in [updated_role['model'], reviewer['model']] * 2
+            ])
+
+    def test_antigravity_app_new_session_records_model_before_waiting_for_reply(self):
+        sid, worker_sid = 'native-team-first-order', 'native-new-reviewer'
+        cfg = teams.daily_dev_preset()
+        reviewer = next(r for r in cfg['roles'] if r['id'] == 'reviewer')
+        reviewer['harness'] = 'app'
+        self.board.sessions[sid] = {'session_id': sid, 'cwd': str(self.workspace), 'provider': 'antigravity'}
+        self.board.sessions[worker_sid] = {
+            'session_id': worker_sid, 'native_session_id': worker_sid,
+            'provider': 'antigravity', 'endpoint': 'antigravity_app',
+        }
+        teams.enable_team_session(sid, cfg)
+        role = team_orchestrator.apply_step_effort_override(reviewer, 'medium')
+
+        def launch(job, **_):
+            self.assertEqual((job['kind'], job['model']), ('new_conversation', role['model']))
+            team_orchestrator.antigravity_launches(self.board)[job['launch_id']]['session_id'] = worker_sid
+            return {'ok': True}
+
+        with patch.object(team_orchestrator, 'direct_bridge_available', return_value=True), \
+             patch.object(team_orchestrator, 'run_direct_agentapi_job', side_effect=launch), \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
+             patch.object(team_orchestrator, '_notify_role_delegation'), \
+             patch.object(team_orchestrator, '_await_worker_reply', side_effect=RuntimeError('等待回复超时')):
+            with self.assertRaisesRegex(RuntimeError, '等待回复超时'):
+                team_orchestrator._execute_role_step(self.board, sid, cfg, role, '核验', effort_override='medium')
+        self.assertEqual(teams.get_team_session(sid)['workers'][role['id']]['app_model'], role['model'])
+        self.assertFalse(teams.list_ledger_entries(sid))
+
+    def test_worker_model_migration_and_delivery_order(self):
+        sid = 'legacy-worker-model'
+        cfg = teams.validate_team_config(teams.daily_dev_preset())
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as conn, conn:
+            old_schema = teams._SCHEMA.replace('    app_model TEXT,\n', '').replace(
+                '    app_model_sent_at REAL NOT NULL DEFAULT 0,\n', '',
+            )
+            conn.executescript(old_schema)
+            conn.execute('INSERT INTO team_sessions VALUES(?,?,?,?)', (sid, json.dumps(cfg), '{}', 1))
+            conn.execute(
+                'INSERT INTO team_workers VALUES(?,?,?,?,?,?,?,?)',
+                (sid, 'reviewer', 'old-worker', 'antigravity', 'old-native', 17, 1, 1),
+            )
+        self.assertIsNone(teams.get_team_session(sid)['workers']['reviewer']['app_model'])
+        teams.record_worker_app_model('old-worker', 'latest', sent_at=3)
+        teams.record_worker_app_model('old-worker', 'late-ack-of-old-send', sent_at=2)
+        teams.bind_worker_session(sid, 'reviewer', 'old-worker', 'antigravity', 'old-native')
+        worker = teams.get_team_session(sid)['workers']['reviewer']
+        self.assertEqual((worker['app_model'], worker['cursor_seq']), ('latest', 17))
+        teams.bind_worker_session(sid, 'reviewer', 'different-worker', 'antigravity', 'new-native')
+        self.assertIsNone(teams.get_team_session(sid)['workers']['reviewer']['app_model'])
+
+    def test_native_resume_requires_consecutive_ready_polls_and_current_checkpoint(self):
+        sid = 'af59ac3d-31c0-45ee-9da4-9f5d38a1c5a6'
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        teams.enable_team_session(sid, cfg)
+        cp = {'kind': 'harness_unavailable', 'blocked_host': 'codex', 'checkpoint_id': 'cp-test',
+              'auto_resume_until': time.time() + 1800}
+        teams.update_team_state(sid, status='paused_checkpoint', checkpoint=cp)
+        candidates = {sid: cp}
+        running, release = Event(), Event()
+
+        def run(*args, **kwargs):
+            running.set()
+            self.assertTrue(release.wait(timeout=5))
+            return 'completed'
+
+        with patch.object(team_orchestrator, '_run_pipeline_flow', side_effect=run) as flow, \
+             patch.object(team_orchestrator, 'check_native_harness_ready',
+                          side_effect=[(True, 'ready', {}), (False, 'offline', {}),
+                                       (True, 'ready', {}), (True, 'ready', {})]) as health:
+            steady = set()
+            for _ in range(3):
+                steady = team_orchestrator._poll_native_resume(self.board, candidates, steady)
+                self.assertFalse(team_orchestrator.is_team_run_active(sid))
+            try:
+                team_orchestrator._poll_native_resume(self.board, candidates, steady)
+                self.assertTrue(running.wait(timeout=3))
+                team_orchestrator._poll_native_resume(self.board, candidates, steady)
+                self.assertEqual(health.call_count, 4)
+                self.assertEqual(flow.call_count, 1)
+                self.assertEqual(flow.call_args.kwargs['harness_override'], 'app')
+                with self.assertRaises(team_orchestrator.TeamBusyError):
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                    )
+            finally:
+                release.set()
+                self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {})) as health:
+            expired = dict(cp, auto_resume_until=time.time() - 1)
+            teams.update_team_state(sid, status='paused_checkpoint', checkpoint=expired)
+            self.assertFalse(team_orchestrator._poll_native_resume(self.board, {sid: expired}, set()))
+            health.assert_not_called()
+            for status, checkpoint in (('stopped', None), ('paused_checkpoint', dict(cp, checkpoint_id='new'))):
+                with self.subTest(status=status):
+                    teams.update_team_state(sid, status=status, checkpoint=checkpoint)
+                    self.assertFalse(team_orchestrator._poll_native_resume(self.board, candidates, steady))
+                    self.assertFalse(team_orchestrator.is_team_run_active(sid))
+
+    def test_startup_native_pause_watch_preserves_original_deadline(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        recent = 'af59ac3d-31c0-45ee-9da4-9f5d38a1c5a7'
+        expired = 'af59ac3d-31c0-45ee-9da4-9f5d38a1c5a8'
+        now = time.time()
+        for sid, paused_at in ((recent, now - 60), (expired, now - 1900)):
+            teams.enable_team_session(sid, cfg)
+            cp = {'kind': 'harness_unavailable', 'blocked_host': 'codex', 'checkpoint_id': 'legacy'}
+            with patch.object(teams, 'time', SimpleNamespace(time=lambda: paused_at)):
+                teams.append_ledger_entry(sid, 'checkpoint', '原生未连接', meta=cp)
+            teams.update_team_state(sid, status='paused_checkpoint', checkpoint=cp)
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch.assert_called_once_with(self.board, [recent])
+        cp = teams.get_team_session(expired)['state']['checkpoint']
+        self.assertEqual(cp['auto_resume_until'], cp['paused_at'] + 1800)
+        self.assertLess(cp['auto_resume_until'], now)
+
+    def test_workspace_snapshot_keeps_literal_utf8_paths_and_rename_destinations(self):
+        (self.workspace / '.git').mkdir()
+        paths_in_status = ['冷启动说明.md', ' 带空格 -> 名称.txt ', '双引号"与换行\n.txt']
+        for name in paths_in_status:
+            (self.workspace / name).write_text('内容', encoding='utf-8')
+        status = f'?? {paths_in_status[0]}\0R  {paths_in_status[1]}\0old name.txt\0 M {paths_in_status[2]}\0'
+        with patch.object(team_orchestrator.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = status.encode('utf-8')
+            snap = team_orchestrator._snapshot_workspace_files(str(self.workspace))
+        args = run.call_args.args[0]
+        self.assertIn('core.quotepath=false', args)
+        self.assertIn('-z', args)
+        self.assertEqual(set(snap), set(paths_in_status))
+        self.assertEqual([snap[name][0] for name in paths_in_status], ['??', 'R ', ' M'])
+        for name in paths_in_status:
+            st = (self.workspace / name).stat()
+            self.assertEqual(snap[name][1:], (st.st_mtime_ns, st.st_size))
 
     def test_catalog_seeds_and_supports_arbitrary_custom_roles_and_reset(self):
         cat = teams.load_catalog(self.data)
@@ -164,7 +753,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
         team_orchestrator.start_team_turn(
             self.board, sid, prompt='重构事件总线模块', worker_executor=fake_executor
         )
-        self.assertTrue(_wait_until(lambda: self.board.sessions[sid]['status'] == 'completed'))
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual(self.board.sessions[sid]['status'], 'completed')
 
         # Verify: planner(v1) -> plan-reviewer(REVISE) -> planner(v2) -> plan-reviewer(PASS) -> PAUSED at checkpoint!
         self.assertEqual([c[0] for c in calls], ['planner', 'plan-reviewer', 'planner', 'plan-reviewer'])
@@ -280,6 +870,184 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertIn('实机验收官', hook_delta['system_message'])
         # Consuming again immediately returns None (cursor already advanced!)
         self.assertIsNone(teams.consume_worker_delta_for_desktop_hook(sid, data_dir=self.data))
+
+    def _mode_switch_fixture(self, *, virtual, provider='codex'):
+        root_sid = ('a1111111-1111-4111-8111-111111111111' if virtual
+                    else 'a5555555-5555-4555-8555-555555555555')
+        native_id = 'a2222222-2222-4222-8222-222222222222' if virtual else root_sid
+        worker_sid = session_hosts.register(provider, native_id, str(self.workspace))
+        cfg = teams.daily_dev_preset()
+        now = time.time()
+        for sid in {root_sid, worker_sid}:
+            self.board.sessions[sid] = {
+                'session_id': sid, 'provider': 'codex', 'status': 'completed',
+                'created_at': now, 'updated_at': now, 'last_activity_at': now, 'observed_by_board': True,
+            }
+        self.board.sessions[root_sid]['is_team_root'] = virtual
+        self.board.sessions[worker_sid].update(provider=provider, native_session_id=native_id)
+        native = [
+            {'role': 'user', 'text': '协作前的问题'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '协作前的回答'},
+        ]
+        teams.enable_team_session(
+            root_sid, cfg, virtual_root=virtual,
+            baseline_messages=None if virtual else native,
+            bind_role_id='lead', bind_worker_sid=None if virtual else root_sid, bind_provider='codex',
+        )
+        if virtual:
+            teams.bind_worker_session(root_sid, 'lead', worker_sid, provider, native_id)
+            teams.append_ledger_entry(root_sid, 'user', '开始协作')
+        teams.append_ledger_entry(root_sid, 'role_reply', '主控交付', role_id='lead')
+        teams.append_ledger_entry(root_sid, 'role_reply', '审查回执', role_id='reviewer')
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.read_browser_json = Mock(return_value={'action': 'disable'})
+        handler.send_json = Mock()
+        handler.from_local_browser = Mock(return_value=False)
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='local_browser'))
+        return root_sid, worker_sid, cfg, native, handler
+
+    def test_mode_switch_preserves_container_and_upgraded_session_history(self):
+        for virtual in (True, False):
+            with self.subTest(virtual=virtual):
+                root_sid, worker_sid, _, native, handler = self._mode_switch_fixture(virtual=virtual)
+                before = teams.list_ledger_entries(root_sid)
+                teams.update_team_state(root_sid, status='paused_checkpoint', checkpoint={'kind': 'test'})
+                with patch('tatai.web.handlers.teams.read_raw_host_transcript', return_value={'messages': native}) as read_raw:
+                    handler.handle_session_team_action(root_sid)
+                    read_raw.assert_called_once_with(self.board, worker_sid)
+                handler.send_json.assert_called_once_with(200, {'ok': True, 'team': None})
+                self.assertFalse(teams.is_team_session(root_sid))
+                self.assertNotIn(root_sid, teams.list_team_session_ids())
+                self.assertTrue(teams.has_team_history(root_sid))
+                self.assertIsNone(teams.public_session_info(root_sid))
+                self.assertEqual(teams.resolve_single_model_target(root_sid), worker_sid)
+                state = teams.get_team_session(root_sid)['state']
+                self.assertEqual(state['single_model_baseline_count'], 2)
+                self.assertEqual(state['status'], 'idle')
+                self.assertIsNone(state['checkpoint'])
+                self.assertIsNone(state['active_role_id'])
+                self.assertIsNone(state['active_worker_sid'])
+                self.assertGreater(state['disabled_at'], 0)
+                self.assertFalse(teams.disable_team_session(root_sid))
+                after = teams.list_ledger_entries(root_sid)
+                self.assertEqual(after[:-1], before)
+                self.assertEqual(after[-1]['meta'], {'kind': 'mode_divider', 'mode': 'single'})
+                with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': native}):
+                    messages = read_transcript(self.board, root_sid)['messages']
+                self.assertEqual([m['text'] for m in messages[:-1]], [e['text'] for e in before])
+                self.assertEqual(messages[-1]['team_meta']['kind'], 'mode_divider')
+                self.assertEqual(worker_sid in teams.all_hidden_worker_session_ids(), virtual)
+                with self.assertRaisesRegex(RuntimeError, '未启用'):
+                    team_orchestrator.start_team_turn(self.board, root_sid, prompt='禁止启动编排')
+
+    def test_disabled_container_routes_single_model_interactions_and_reopens_with_delta(self):
+        root_sid, worker_sid, cfg, native, handler = self._mode_switch_fixture(virtual=True, provider='claude')
+        with patch('tatai.web.handlers.teams.read_raw_host_transcript', return_value={'messages': native}):
+            handler.handle_session_team_action(root_sid)
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+        match = Mock()
+        match.group.return_value = root_sid
+        self.assertIn(worker_sid, teams.all_hidden_worker_session_ids())
+        with patch.object(team_orchestrator, 'read_raw_host_transcript',
+                          side_effect=lambda board, sid: {'messages': native, 'revision': len(native)}):
+
+            stamp_before = content_stamp(self.board, self.board.sessions[root_sid])
+            sent = {'role': 'user', 'text': '单模型追问', 'request_id': 'single-1'}
+
+            def send_native(sid):
+                self.assertEqual(sid, worker_sid)
+                self.board.followups[sid] = {'status': 'running', 'client_request_id': 'single-1'}
+                self.board.update_followup(sid, status='running')
+                native.append(sent)
+                handler.send_json(202, {'ok': True, 'client_request_id': 'single-1'})
+
+            # Stub the native turn boundary; use the production board routes and dispatcher.
+            handler._handle_cli_host_followup = Mock(side_effect=lambda sid, provider, **kw: send_native(sid))
+            seq = self.board.event_seq
+            routes.post_followup(handler, '', match)
+            handler._handle_cli_host_followup.assert_called_once_with(
+                worker_sid, 'claude', request_session_id=root_sid,
+            )
+            self.assertGreater(self.board.event_seq, seq)
+            self.assertEqual(handler.send_json.call_args.args[0], 202)
+            self.assertNotEqual(stamp_before, content_stamp(self.board, self.board.sessions[root_sid]))
+            self.assertEqual(read_transcript(self.board, root_sid)['messages'][-1], sent)
+
+            with patch('tatai.web.handlers.followups.restore_claude_followup',
+                       return_value={'status': 'running', 'client_request_id': 'single-1'}):
+                routes.get_followup(handler, '', match)
+            self.assertEqual(handler.send_json.call_args.args[1]['followup']['client_request_id'], 'single-1')
+
+            handler.handle_claude_answer = Mock()
+            handler.handle_claude_stop = Mock()
+            routes.get_questions(handler, '', match)
+            self.assertTrue(handler.send_json.call_args.args[1]['connected'])
+            routes.post_questions(handler, '', match)
+            routes.post_interrupt(handler, '', match)
+            handler.handle_claude_answer.assert_called_once_with(worker_sid)
+            handler.handle_claude_stop.assert_called_once_with(worker_sid)
+            with patch.object(routes, '_installed_hosts_map', return_value={}), patch.object(routes, '_can_sync_known_computers', return_value=False):
+                routes.get_sessions(handler, '', None)
+            rows = handler.send_json.call_args.args[1]['sessions']
+            self.assertEqual([task['session_id'] for task in rows], [root_sid])
+            self.assertEqual(rows[0]['status'], 'running')
+            self.assertEqual(rows[0]['provider'], 'claude')
+            self.assertEqual(rows[0]['updated_at'], self.board.sessions[worker_sid]['updated_at'])
+            self.assertNotIn('team', rows[0])
+
+            handler.read_browser_json.return_value = {'action': 'enable', 'team': cfg}
+            handler.handle_session_team_action(root_sid)
+            self.assertEqual(handler.send_json.call_args.args[0], 409)
+            native.append({'role': 'assistant', 'phase': 'commentary', 'text': '', 'tool_steps': [{'title': '查询'}]})
+            native.append({'role': 'assistant', 'phase': 'final_answer', 'text': '单模型回复'})
+            self.board.update_followup(worker_sid, status='completed')
+            single_timeline = read_transcript(self.board, root_sid)['messages']
+            handler.handle_session_team_action(root_sid)
+
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+        self.assertTrue(teams.is_team_session(root_sid))
+        self.assertIsNone(teams.resolve_single_model_target(root_sid))
+        info = teams.get_team_session(root_sid)
+        self.assertNotIn('disabled_at', info['state'])
+        entries = teams.list_ledger_entries(root_sid)
+        self.assertEqual(info['workers']['lead']['cursor_seq'], entries[-1]['seq'])
+        self.assertEqual(info['workers']['lead']['worker_session_id'], worker_sid)
+        self.assertEqual(entries[-1]['meta'], {'kind': 'mode_divider', 'mode': 'team'})
+        timeline = read_transcript(self.board, root_sid)['messages']
+        self.assertEqual(timeline[:-1], single_timeline)
+        self.assertEqual([m['text'] for m in timeline].count('单模型追问'), 1)
+
+    def test_disabled_virtual_root_with_no_worker_has_clear_followup_fallback(self):
+        sid = 'a3333333-3333-4333-8333-333333333333'
+        teams.enable_team_session(sid, teams.daily_dev_preset(), virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid}
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='local_browser'))
+        handler.read_browser_json = Mock(return_value={'action': 'disable'})
+        handler.send_json = Mock()
+        handler.handle_session_team_action(sid)
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+        self.assertEqual(len(read_transcript(self.board, sid)['messages']), 1)
+        handler.handle_followup(sid)
+        status, response = handler.send_json.call_args.args
+        self.assertEqual(status, 409)
+        self.assertIn('尚未创建主控底层会话', response['error'])
+
+    def test_legacy_deleted_team_row_still_exposes_ledger_and_later_raw_messages(self):
+        sid = 'a4444444-4444-4444-8444-444444444444'
+        teams.append_ledger_entry(sid, 'user', '旧版协作历史')
+        cutoff = teams.list_ledger_entries(sid)[-1]['created_at']
+        native = [
+            {'role': 'user', 'text': '协作前重复记录', 'timestamp': cutoff - 1},
+            {'role': 'user', 'text': '退出后的消息', 'timestamp': cutoff + 1},
+        ]
+        self.assertFalse(teams.is_team_session(sid))
+        self.assertTrue(teams.has_team_history(sid))
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': native}):
+            self.assertEqual([m['text'] for m in read_transcript(self.board, sid)['messages']],
+                             ['旧版协作历史', '退出后的消息'])
 
     def test_approval_store_pending_count_and_worker_waiting_on_human(self):
         worker_sid = '55555555-6666-4777-8888-999999999999'
@@ -598,14 +1366,451 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertIn('未返回任何有效内容', pub['last_error'])
 
         # Startup recovery marks stale `running` team sessions as `failed`
-        teams.update_team_state(sid, status='running', active_role_id='coder', last_error=None, data_dir=self.data)
+        turn_id = 'workflow_restart-test'
+        followup_outbox.upsert(turn_id, sid, 'team', '检查', state='delivered')
+        followup_outbox.reconcile(sid, [{'role': 'user', 'request_id': turn_id}])
+        teams.update_team_state(sid, status='running', active_role_id='coder', last_error=None,
+                                turn_read_only=True, turn_id=turn_id, checkpoint={'turn_read_only': True})
         self.board.sessions[sid]['status'] = 'running'
         count = team_orchestrator.reconcile_interrupted_team_sessions(self.board)
         self.assertEqual(count, 1)
         pub_after = teams.public_session_info(sid, data_dir=self.data)
         self.assertEqual(pub_after['status'], 'failed')
+        state = teams.get_team_session(sid)['state']
+        self.assertFalse(state['turn_read_only'])
+        self.assertIsNone(state['turn_id'])
+        self.assertIsNone(state['checkpoint'])
+        self.assertEqual(followup_outbox.request_status(sid, turn_id), {'status': 'failed', 'landed': True})
         self.assertIn('重启', pub_after['last_error'])
         self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+
+    def test_daily_dev_v3_adds_roles_without_overwriting_customizations_or_live_sessions(self):
+        catalog = teams.load_catalog(self.data)
+        previous = next(p for p in catalog['presets'] if p['id'] == 'daily-dev')
+        previous.pop('final_gate')
+        previous['roles'] = [r for r in previous['roles'] if r['id'] not in ('researcher', 'ops')]
+        existing = {r['id']: r for r in previous['roles']}
+        existing['coder'].update(host='claude', model='sonnet', effort='max', enabled=False, prompt='用户编写规范')
+        existing['qa'].update(enabled=False, effort='low', prompt='用户的移动场景')
+        existing['lead']['prompt'] = '你是本编队的总控架构师、大白话需求翻译官与最终验收官：\n\n保留我的专用验收规则。'
+        existing['reviewer'].update(harness='app', model='用户模型', prompt='用户审查规范')
+        root_sid = 'existing-team'
+        teams.enable_team_session(root_sid, previous, data_dir=self.data)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v3'")
+            db.execute("DELETE FROM team_roles WHERE role_id IN ('ops', 'researcher')")
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(previous),))
+            db.execute("UPDATE team_sessions SET config_json=? WHERE root_session_id=?", (json.dumps(previous), root_sid))
+        after = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == 'daily-dev')
+        by_role = {r['id']: r for r in after['roles']}
+        self.assertEqual(list(by_role), ['lead', 'researcher', 'coder', 'ops', 'qa', 'operator', 'reviewer'])
+        for role_id in ('coder', 'qa'):
+            self.assertEqual(by_role[role_id], existing[role_id])
+        self.assertEqual(by_role['reviewer'], dict(existing['reviewer'], harness='auto'))
+        self.assertEqual(by_role['lead']['prompt'], existing['lead']['prompt'])
+        self.assertEqual(after['final_gate'], teams.DEFAULT_FINAL_GATE)
+        self.assertEqual(teams.get_team_session(root_sid, self.data)['config']['roles'], previous['roles'])
+        self.assertEqual(teams.get_team_session(root_sid, self.data)['config']['final_gate'], teams.DEFAULT_FINAL_GATE)
+        self.assertTrue({'researcher', 'ops', 'qa'} <= {r['id'] for r in teams.load_catalog(self.data)['roles']})
+
+    def test_daily_dev_v3_upgrades_only_factory_prompts_and_preserves_mention_conflicts(self):
+        catalog = teams.load_catalog(self.data)
+        preset = next(p for p in catalog['presets'] if p['id'] == 'daily-dev')
+        preset['roles'] = [role for role in preset['roles'] if role['id'] not in {'ops', 'researcher'}]
+        preset['roles'].append(dict(preset['roles'][1], id='custom-ops', mention='OPS'))
+        v1, v2 = teams._DAILY_DEV_LEGACY_LEAD_PROMPTS
+        for legacy, upgraded in ((v1, True), (v2, True), (v1 + '\n用户要求先验证', False)):
+            with self.subTest(upgraded=upgraded, prompt=legacy[:24]):
+                prompt = '\n' + legacy.replace('\n', '\n  \n') + '\t'
+                preset['roles'][0]['prompt'] = prompt
+                with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+                    db.execute("DELETE FROM team_meta WHERE key IN ('seed_daily_dev_v2', 'seed_daily_dev_v3')")
+                    db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(preset),))
+                migrated = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == 'daily-dev')
+                expected = teams.daily_dev_preset()['roles'][0]['prompt'] if upgraded else prompt
+                self.assertEqual(migrated['roles'][0]['prompt'], expected)
+                self.assertEqual([r['id'] for r in migrated['roles'] if r['mention'].casefold() == 'ops'], ['custom-ops'])
+                self.assertIn('researcher', [r['id'] for r in migrated['roles']])
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v3'")
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", ('{"roles":[null]}',))
+        teams.ensure_seeded(self.data)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+            stored = db.execute("SELECT spec_json FROM team_presets WHERE preset_id='daily-dev'").fetchone()[0]
+        self.assertEqual(stored, '{"roles":[null]}')
+
+    def test_acceptance_control_blocks_and_partial_stream_are_hidden(self):
+        self.assertEqual(teams.clean_display_reply(
+            '开始<TOWER-ACCEPTANCE data-id="x"><item>私有内容</item></TOWER-ACCEPTANCE >结束</tower-acceptance>'
+        ), '开始结束')
+        self.assertEqual(
+            teams.parse_acceptance_directives('<tower-acceptance data-id="x"><item>验收内容</item></tower-acceptance>'),
+            ['验收内容'],
+        )
+        for partial in ('<tower-accept', '<tower-acceptance data-id="x"', '<tower-acceptance >\n<item>半截内容',
+                        '</tower-acceptance'):
+            self.assertEqual(teams.clean_display_reply('可见内容' + partial), '可见内容')
+
+        sid = 'gate-hidden-protocol'
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace)}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        raw_reply = '最终可见内容<tower-acceptance debug><tower-delegate to="ops">不得派单</tower-delegate>'
+        self.assertEqual(teams.parse_delegations(raw_reply, teams.daily_dev_preset()['roles']), [])
+        worker = Mock(return_value=(raw_reply, None))
+        team_orchestrator.start_team_turn(self.board, sid, prompt='继续', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        worker.assert_called_once()
+        self.assertEqual(teams.list_acceptance_items(sid), [])
+        self.assertEqual(team_orchestrator.read_team_transcript(self.board, sid)['messages'][-1]['text'], '最终可见内容')
+        teams.update_team_state(sid, status='running', active_role_id='ops', active_worker_sid='ops-live')
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={
+            'messages': [{'role': 'assistant', 'phase': 'commentary', 'text': raw_reply}],
+        }):
+            live = team_orchestrator.read_team_transcript(self.board, sid)['messages'][-1]
+        self.assertEqual(live['team_meta']['kind'], 'role_live')
+        self.assertEqual(live['text'], '最终可见内容')
+
+    def test_acceptance_extraction_and_untrusted_coordinator_updates(self):
+        sid = 'acceptance'
+        cfg = teams.daily_dev_preset()
+        user_items = teams.extract_user_acceptance_items('请实施并验收。\n1. 耗时必须在30秒以内。\n- 必须覆盖三个案例。')
+        self.assertEqual(user_items, ['耗时必须在30秒以内。', '必须覆盖三个案例。'])
+        for query in ('OK！', '回测过没？', '真机实测覆盖多少？', '是否已经跑完全部回测？',
+                      '1. 请问现在回测到哪一步？\n2. 耗时是多少？'):
+            self.assertEqual(teams.extract_user_acceptance_items(query), [], query)
+        teams.upsert_acceptance_items(sid, user_items)
+        reply = ('交付草稿<tower-acceptance><item>耗时必须在30秒以内</item>'
+                 '<item>打包必须通过签名校验</item></tower-acceptance>')
+        self.assertEqual(teams.clean_display_reply(reply), '交付草稿')
+        self.assertEqual(teams.parse_acceptance_directives('<tower-acceptance>\n- 新项\n</tower-acceptance>'), ['新项'])
+        teams.upsert_acceptance_items(sid, teams.parse_acceptance_directives(reply), source='lead', updated_by='lead')
+        teams.upsert_acceptance_items(
+            sid, [{'text': user_items[0], 'status': 'passed', 'required': False}], source='lead', updated_by='lead',
+        )
+        first, _, last = teams.list_acceptance_items(sid)
+        self.assertEqual((first['source'], first['required'], first['status']), ('user', True, 'pending'))
+        self.assertEqual(last['source'], 'lead')
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, cfg['roles'][0], '继续', user_goal='保留目标', is_coordinator=True,
+        )
+        self.assertLess(prompt.index('保留目标'), prompt.index('外部持久任务验收清单'))
+        self.assertIn(first['item_key'], prompt)
+        teams.waive_acceptance_item(sid, first['item_key'], '显式豁免')
+        teams.apply_gate_acceptance_updates(sid, [
+            {'item_key': first['item_key'], 'status': 'failed', 'evidence': '回测超时'},
+            {'item_key': last['item_key'], 'status': 'passed', 'evidence': ''},
+        ])
+        first, _, last = teams.list_acceptance_items(sid)
+        self.assertEqual((first['status'], first['evidence'], last['status']), ('waived', '显式豁免', 'pending'))
+        stale = [first]
+        teams.reopen_acceptance_item(sid, first['item_key'])
+        teams.apply_gate_acceptance_updates(sid, [
+            {'item_key': first['item_key'], 'status': 'passed', 'evidence': '回测 28 秒'},
+        ], snapshot=stale)
+        self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'pending')
+        self.assertTrue(teams.delete_acceptance_item(sid, first['item_key']))
+
+    def test_cold_gate_pass_rework_fuse_and_error(self):
+        for index, (limit, verdicts, expected, do_repair) in enumerate((
+            (2, ['PASS'], ['PASS'], True),
+            (1, ['REJECT', 'PASS'], ['REJECT', 'PASS'], True),
+            (0, ['REJECT'], ['FUSE_WARNING'], True),
+            (1, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], True),
+            (2, ['REJECT', 'REJECT', 'REJECT'], ['REJECT', 'REJECT', 'FUSE_WARNING'], True),
+            (1, ['REJECT', 'PASS'], ['REJECT', 'FUSE_WARNING'], False),
+            (2, ['ERROR'], ['ERROR'], True),
+        )):
+            with self.subTest(expected=expected):
+                sid = f'gate-{index}'
+                cfg = teams.daily_dev_preset()
+                cfg['max_hops'] = 3 if limit == 2 else 1
+                cfg['final_gate']['max_rejections'] = limit
+                self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                            'cwd': str(self.workspace), 'status': 'completed'}
+                teams.enable_team_session(sid, cfg)
+                calls = []
+                issued = []
+
+                def worker(role, prompt, instruction):
+                    calls.append((role['id'], instruction))
+                    if role['id'] == 'ops':
+                        return ('原始回执：端到端耗时 28 秒，三个案例均运行', None)
+                    if len(calls) == 1:
+                        return ('派发回测<tower-delegate to="ops">跑全链路</tower-delegate>', None)
+                    if '终验门禁驳回单' in instruction and do_repair:
+                        self.assertIn('证据不足', instruction)
+                        self.assertIn('fallback="cli"', prompt)
+                        return ('主控安排补测<tower-delegate to="ops">补跑全链路</tower-delegate>', None)
+                    return (f'结单草稿 {len(calls)}：端到端 28 秒', None)
+
+                def audit(target, cwd, **kwargs):
+                    pub = teams.public_session_info(sid)
+                    self.assertEqual(pub['active_role_id'], '__final_gate__')
+                    self.assertEqual(pub['active_role_host'], 'codex')
+                    self.assertEqual(pub['phase_label'], '终验门禁核对中')
+                    self.assertEqual(self.board.followups[sid]['status'], 'running')
+                    transcript = team_orchestrator.read_team_transcript(self.board, sid)
+                    self.assertFalse(any('结单草稿' in msg['text'] for msg in transcript['messages']))
+                    self.assertIn('端到端耗时 28 秒', kwargs['receipts'][-1]['reply'])
+                    if issued:
+                        self.assertEqual(kwargs['items'][0]['status'], 'failed')
+                        self.assertEqual(len(kwargs['receipts']), len(issued) + 1 if do_repair else 1)
+                    issued.append(kwargs['draft'])
+                    verdict = verdicts[len(issued) - 1]
+                    if verdict == 'ERROR':
+                        return {'verdict': 'ERROR', 'error': '测试超时'}
+                    key = kwargs['items'][0]['item_key']
+                    reject = verdict == 'REJECT'
+                    return {
+                        'verdict': verdict, 'summary': '证据不足' if reject else '回执已核对',
+                        'hard_issues': [{
+                            'category': 'unmet_criterion', 'item_key': key, 'reason': '证据不足',
+                            'action_required': 'needs_execution',
+                        }] if reject else [],
+                        'item_updates': [{
+                            'item_key': key, 'status': 'failed' if reject else 'passed',
+                            'evidence': '需要补测' if reject else '实测 28 秒',
+                        }],
+                    }
+
+                with patch.object(final_gate, 'evaluate', side_effect=audit):
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='耗时必须在30秒以内。', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                pub = teams.public_session_info(sid)
+                self.assertEqual(pub['status'], 'idle', pub)
+                self.assertIsNone(pub['phase_label'])
+                self.assertEqual(pub['final_gate_state']['gate_verdict'], expected[-1])
+                check_status = {'PASS': 'passed', 'FUSE_WARNING': 'failed', 'ERROR': 'pending'}[expected[-1]]
+                self.assertEqual(pub['acceptance_items'][0]['status'], check_status)
+                messages = team_orchestrator.read_team_transcript(self.board, sid)['messages']
+                gates = [m['team_meta'] for m in messages if m.get('team_meta', {}).get('kind') == 'gate']
+                drafts = [m['text'] for m in messages if '结单草稿' in m['text']]
+                self.assertEqual([gate['gate_verdict'] for gate in gates], expected)
+                self.assertEqual([gate['round'] for gate in gates], list(range(1, len(expected) + 1)))
+                self.assertTrue(all(gate['max_rejections'] == limit for gate in gates))
+                self.assertEqual(drafts, issued[-1:])
+                if expected[-1] == 'FUSE_WARNING':
+                    self.assertIn('待人工裁决', self.board.sessions[sid]['last_error'])
+
+    def test_fact_only_turn_does_not_retry_existing_acceptance_checks(self):
+        sid = 'gate-fact-only'
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                    'cwd': str(self.workspace), 'status': 'completed'}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        teams.upsert_acceptance_items(sid, ['必须覆盖三条全链路场景'])
+        with patch.object(final_gate, 'evaluate') as evaluate:
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='请问现在回测到哪一步？',
+                worker_executor=lambda *args: ('原始记录只有一次失败的回测', None),
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        evaluate.assert_not_called()
+        items = teams.list_acceptance_items(sid)
+        self.assertEqual([item['status'] for item in items], ['pending'])
+        self.assertEqual(teams.list_ledger_entries(sid)[-1]['text'], '原始记录只有一次失败的回测')
+
+    def test_coordinator_reply_stays_visible_during_read_only_commit_and_waits_for_required_gate(self):
+        answer = '核对完成，请按已验证的结果结单。'
+        for read_only in (True, False):
+            with self.subTest(read_only=read_only):
+                sid = f'gate-reply-transition-{read_only}'
+                self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                            'cwd': str(self.workspace), 'status': 'completed'}
+                cfg = teams.daily_dev_preset()
+                self.assertTrue(cfg['final_gate']['enabled'])
+                teams.enable_team_session(sid, cfg, bind_role_id='lead', bind_worker_sid=sid,
+                                          bind_provider='antigravity', bind_native_id=sid)
+                teams.upsert_acceptance_items(sid, ['必须完成端到端核对'])
+                settled = False
+                samples = []
+                commit_notifications = []
+
+                def read_raw(board, worker_sid):
+                    if not settled:
+                        return {'messages': []}
+                    phase = 'final_answer' if board.sessions[worker_sid]['status'] == 'completed' else 'commentary'
+                    return {'messages': [{'role': 'assistant', 'phase': phase, 'text': answer}]}
+
+                def reply_phases():
+                    messages = team_orchestrator.read_team_transcript(self.board, sid)['messages']
+                    return [(msg['team_meta']['kind'], msg['phase']) for msg in messages if msg['text'] == answer]
+
+                def visible_replies():
+                    return [kind for kind, phase in reply_phases() if phase == 'final_answer']
+
+                bump_event_seq = self.board.bump_event_seq
+
+                def capture_commit_notification():
+                    bump_event_seq()
+                    state = teams.get_team_session(sid)['state']
+                    if state['status'] == 'running':
+                        replies = reply_phases()
+                        if ('role_reply', 'final_answer') in replies:
+                            commit_notifications.append(replies)
+
+                def settle_worker(*args):
+                    nonlocal settled
+                    settled = True
+                    self.board.sessions[sid]['status'] = 'completed'
+                    samples.append(visible_replies())
+                    return answer
+
+                extract_metrics = team_orchestrator._extract_step_turn_metrics
+
+                def capture_before_commit(*args, **kwargs):
+                    samples.append(visible_replies())
+                    return extract_metrics(*args, **kwargs)
+
+                def audit(*args, **kwargs):
+                    samples.append(visible_replies())
+                    return {'verdict': 'PASS', 'summary': '已核对', 'hard_issues': [], 'item_updates': []}
+
+                with patch.object(team_orchestrator, 'read_raw_host_transcript', side_effect=read_raw), \
+                     patch.object(team_orchestrator, '_launch_or_resume_antigravity_worker', return_value=(sid, 0, 'app')), \
+                     patch.object(team_orchestrator, '_await_worker_reply', side_effect=settle_worker), \
+                     patch.object(team_orchestrator, '_notify_role_delegation'), \
+                     patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=capture_before_commit), \
+                     patch.object(self.board, 'bump_event_seq', side_effect=capture_commit_notification), \
+                     patch.object(final_gate, 'evaluate', side_effect=audit) as evaluate:
+                    team_orchestrator.start_team_turn(self.board, sid, prompt='请按回执结单', turn_read_only=read_only)
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                    self.assertEqual(visible_replies(), ['role_reply'])
+                self.assertEqual(samples, [['role_live'], ['role_live']] if read_only else [[], [], []])
+                self.assertEqual(commit_notifications, [[('role_reply', 'final_answer')]])
+                self.assertEqual(evaluate.call_count, 0 if read_only else 1)
+                reply = next(msg for msg in team_orchestrator.read_team_transcript(self.board, sid)['messages']
+                             if msg['text'] == answer)
+                duration = reply['turn_metrics']['duration_ms']
+                self.assertIs(type(duration), int)
+                self.assertGreaterEqual(duration, 0)
+                self.assertEqual(reply['team_meta']['turn_metrics']['duration_ms'], duration)
+
+    def test_parallel_role_replies_persist_duration_without_token_usage(self):
+        sid = 'parallel-role-durations'
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                    'cwd': str(self.workspace), 'status': 'completed'}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        worker_ready = Barrier(2, timeout=3)
+
+        def worker(role, prompt, instruction):
+            if role['id'] in {'reviewer', 'researcher'}:
+                worker_ready.wait()
+                return (f"{role['id']} 已核对", None)
+            if '执行反馈' in instruction:
+                return ('已汇总两份回执。', None)
+            return ('<tower-delegate to="researcher">核对资料</tower-delegate>'
+                    '<tower-delegate to="reviewer">核对实现</tower-delegate>', None)
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='并行核对资料和实现', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        replies = [msg for msg in team_orchestrator.read_team_transcript(self.board, sid)['messages']
+                   if msg.get('team_meta', {}).get('kind') == 'role_reply'
+                   and msg['team_meta'].get('parallel_batch_id') is not None]
+        self.assertEqual({msg['team_meta']['role_id'] for msg in replies}, {'researcher', 'reviewer'})
+        for reply in replies:
+            duration = reply['turn_metrics']['duration_ms']
+            self.assertIs(type(duration), int)
+            self.assertGreaterEqual(duration, 0)
+            self.assertEqual(reply['team_meta']['turn_metrics']['duration_ms'], duration)
+
+    def test_closing_turn_recovers_recent_receipts_from_direct_roles_since_pass(self):
+        def worker(role, prompt, instruction):
+            if role['id'] != 'lead':
+                return (f"{role['id']} 原始回执：{instruction}", None)
+            return ('已完成验证，汇总结单。', None)
+
+        for count in (2, 7):
+            with self.subTest(count=count):
+                sid = f'gate-earlier-receipts-{count}'
+                self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                            'cwd': str(self.workspace), 'status': 'completed'}
+                teams.enable_team_session(sid, teams.daily_dev_preset())
+                teams.append_ledger_entry(sid, 'role_reply', '以前项目的回执', role_id='ops')
+                teams.append_ledger_entry(sid, 'gate', '此前通过', meta={'gate_verdict': 'PASS'})
+                teams.append_ledger_entry(sid, 'role_reply', '这是主控说明', role_id='lead')
+                teams.upsert_acceptance_items(sid, ['必须完成交互和全链路验证'])
+                with patch.object(final_gate, 'evaluate', return_value={
+                    'verdict': 'ERROR', 'error': '测试审查宿主',
+                }) as evaluate:
+                    for n in range(count):
+                        mention = 'ops' if n % 2 else 'qa'
+                        team_orchestrator.start_team_turn(self.board, sid, prompt=f'@{mention} 执行第 {n} 组', worker_executor=worker)
+                        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='回测过没？',
+                        worker_executor=lambda *args: ('记录中有待核对的回执。', None),
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                    evaluate.assert_not_called()
+                    team_orchestrator.start_team_turn(self.board, sid, prompt='请按已有回执结单', worker_executor=worker)
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                    evaluate.assert_called_once()
+                    receipts = evaluate.call_args.kwargs['receipts']
+                expected = [
+                    ('ops' if n % 2 else 'qa', f'执行第 {n} 组') for n in range(max(0, count - 6), count)
+                ]
+                self.assertEqual([(row['role'], row['reply']) for row in receipts],
+                                 [(role, f'{role} 原始回执：{work}') for role, work in expected])
+
+    def test_interrupt_clears_stale_gate_without_an_active_run(self):
+        sid = 'gate-stale-interrupt'
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        teams.update_team_state(
+            sid, status='running', active_role_id='__final_gate__', active_role_name='终验门禁',
+            active_role_host='codex', phase_label='终验核对中', hold_coordinator_draft=True,
+            final_gate_state={'status': 'running'},
+        )
+        self.assertTrue(team_orchestrator.interrupt_team_session(self.board, sid)['ok'])
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['status'], 'stopped')
+        for name in ('active_role_name', 'active_role_host', 'phase_label', 'final_gate_state'):
+            self.assertIsNone(state[name])
+        self.assertFalse(state['hold_coordinator_draft'])
+
+    def test_continue_checkpoint_requires_the_antigravity_sidecar_for_model_override(self):
+        sid = 'native-sidecar-checkpoint'
+        self.board.sessions[sid] = {'session_id': sid}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        teams.update_team_state(sid, status='paused_checkpoint', checkpoint={
+            'kind': 'harness_unavailable', 'checkpoint_id': 'requires-bridge',
+            'blocked_host': 'antigravity', 'requires_sidecar': True, 'can_fallback_cli': True,
+        })
+        handler = SimpleNamespace(server=self.board, read_browser_json=Mock(return_value={
+            'action': 'continue_checkpoint', 'checkpoint_id': 'requires-bridge', 'harness_override': 'app',
+        }), send_json=Mock())
+        with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(
+            True, 'ready', {'direct': True, 'sidecar': False},
+        )), patch.object(team_orchestrator, 'start_team_turn') as start:
+            web_handler.Handler.handle_session_team_action(handler, sid)
+            start.assert_not_called()
+            status, response = handler.send_json.call_args.args
+            self.assertEqual(status, 409)
+            self.assertIn('SessionBoard App Bridge', response['error'])
+            self.assertIn('本轮改用命令行通道继续', response['error'])
+
+    def test_acceptance_api_manual_actions_ignore_supplied_status(self):
+        sid = 'acceptance-api'
+        self.board.sessions[sid] = {'session_id': sid}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        handler = SimpleNamespace(server=self.board, read_browser_json=Mock(), send_json=Mock())
+
+        def action(name, **payload):
+            handler.read_browser_json.return_value = dict(action=name, **payload)
+            web_handler.Handler.handle_session_team_action(handler, sid)
+            status, response = handler.send_json.call_args.args
+            self.assertEqual(status, 200, response)
+            return response['team']['acceptance_items']
+
+        added, = action('acceptance_add', text='真机回测必须小于30秒', status='passed', source='lead')
+        self.assertEqual((added['status'], added['source']), ('pending', 'user'))
+        key = added['item_key']
+        waived, = action('acceptance_waive', item_key=key, reason='用户确认豁免')
+        self.assertEqual((waived['status'], waived['evidence']), ('waived', '用户确认豁免'))
+        reopened, = action('acceptance_reopen', item_key=key)
+        self.assertEqual((reopened['status'], reopened['evidence']), ('pending', ''))
+        self.assertEqual(action('acceptance_delete', item_key=key), [])
 
     def test_daily_dev_preset_and_optional_reviewer_toggle(self):
         cat = teams.load_catalog(self.data)
@@ -614,11 +1819,18 @@ class MultiAgentTeamsTests(unittest.TestCase):
         daily = cat['presets'][0]
         by_id = {r['id']: r for r in daily['roles']}
         self.assertEqual(by_id['lead']['model'], 'gemini-4-neon-xhigh')
-        self.assertEqual(by_id['coder']['model'], 'gemini-4-neon-medium')
-        self.assertEqual(by_id['reviewer']['model'], 'gpt-6.2-sol')
-        self.assertEqual(by_id['reviewer']['effort'], 'xhigh')
+        self.assertEqual(list(by_id), ['lead', 'researcher', 'coder', 'ops', 'qa', 'operator', 'reviewer'])
+        self.assertEqual(daily['max_role_cycles'], 6)
+        self.assertEqual(daily['final_gate'], teams.DEFAULT_FINAL_GATE)
+        self.assertEqual(by_id['coder']['model'], 'gpt-6.2-sol')
+        self.assertEqual(by_id['reviewer']['model'], 'gemini-4-neon-high')
+        self.assertEqual(by_id['reviewer']['effort'], 'high')
+        self.assertEqual(by_id['reviewer']['harness'], 'auto')
         self.assertTrue(by_id['reviewer']['optional'])
-        self.assertFalse(by_id['reviewer']['enabled'])
+        self.assertTrue(by_id['reviewer']['enabled'])
+        by_id['reviewer']['enabled'] = False
+        self.assertEqual(by_id['ops']['archive_mode'], 'read_only')
+        self.assertEqual(by_id['qa']['archive_mode'], 'skip_context')
         self.assertEqual(by_id['operator']['model'], 'gpt-6.1-terra')
         self.assertEqual(by_id['operator']['effort'], 'medium')
         self.assertEqual(by_id['operator']['harness'], 'app')
@@ -626,7 +1838,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         # Disabled `@reviewer` is omitted from active roles and delegation prompt
         sid = 'cccccccc-1111-4222-8333-444444444444'
         teams.enable_team_session(sid, daily, data_dir=self.data)
-        self.assertEqual([r['id'] for r in teams.active_roles(daily)], ['lead', 'coder', 'operator'])
+        self.assertEqual([r['id'] for r in teams.active_roles(daily)], ['lead', 'researcher', 'coder', 'ops', 'qa', 'operator'])
         prompt_off, _ = teams.build_worker_prompt_with_delta(
             sid, daily, by_id['lead'], '实现新功能', allow_delegation=True, data_dir=self.data
         )
@@ -691,15 +1903,25 @@ class MultiAgentTeamsTests(unittest.TestCase):
         teams.enable_team_session(sid, daily, data_dir=self.data)
         calls = []
         app_connected = {'ok': False}
+        observed_efforts = []
+        models = patch.object(self.board, 'available_models', return_value=[
+            {'id': 'gpt-6.1-terra', 'efforts': ['medium', 'high'], 'default_effort': 'medium'},
+            {'id': 'gpt-6.2-sol', 'efforts': ['medium', 'high'], 'default_effort': 'high'},
+        ])
+        models.start()
+        self.addCleanup(models.stop)
 
         def fake_exec(role, full_prompt, instruction_text):
+            self.assertEqual(role['permission_mode'], 'read_only')
+            self.assertIn('本轮为研发工作流只读阶段', full_prompt)
             calls.append((role['mention'], instruction_text))
+            observed_efforts.append((role['mention'], role['effort']))
             wsid = f"ffffffff-2222-4333-8444-{len(calls):012d}"
             if role['mention'] == 'lead' and len(calls) == 1:
                 return (
                     '先并行取证与代码盘点\n'
-                    '<tower-delegate to="operator">实机浏览器检查首页</tower-delegate>\n'
-                    '<tower-delegate to="coder">盘点前端表格组件结构</tower-delegate>',
+                    '<tower-delegate to="operator" effort="high">实机浏览器检查首页</tower-delegate>\n'
+                    '<tower-delegate to="coder" effort="medium">盘点前端表格组件结构</tower-delegate>',
                     wsid,
                 )
             if role['mention'] == 'operator':
@@ -712,8 +1934,18 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 return ('已盘点表格组件并定位根因', wsid)
             return ('已收到 @operator 与 @coder 的完整反馈，总结方案如下！', wsid)
 
-        team_orchestrator.start_team_turn(self.board, sid, prompt='请排查并优化页面', worker_executor=fake_exec)
+        original_request = 'workflow_readonly-checkpoint'
+        team_orchestrator.start_team_turn(self.board, sid, prompt='请排查并优化页面',
+                                          request_id=original_request, turn_read_only=True, worker_executor=fake_exec)
         self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'))
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 0)
+        paused = teams.get_team_session(sid)['state']
+        self.assertTrue(paused['turn_read_only'])
+        self.assertTrue(paused['checkpoint']['turn_read_only'])
+        self.assertEqual(paused['checkpoint']['workflow_turn_id'], original_request)
+        self.assertEqual(paused['checkpoint']['effort_override'], 'high')
+        self.assertEqual(paused['checkpoint']['dynamic_remaining_delegations'][0]['effort_override'], 'medium')
         cp_entries_1 = [e for e in teams.list_ledger_entries(sid, data_dir=self.data) if e['entry_kind'] == 'checkpoint']
         self.assertEqual(len(cp_entries_1), 1)
         pub_paused = teams.public_session_info(sid, data_dir=self.data)
@@ -721,7 +1953,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(len(pub_paused['checkpoint'].get('dynamic_remaining_delegations') or []), 1)
 
         # Retry while STILL disconnected -> must NOT append a duplicate checkpoint card!
-        team_orchestrator.start_team_turn(self.board, sid, prompt='', resume_checkpoint=True, worker_executor=fake_exec)
+        self.assertEqual(team_orchestrator.start_team_turn(
+            self.board, sid, prompt='', resume_checkpoint=True, worker_executor=fake_exec
+        ), original_request)
         self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
         self.assertEqual((teams.public_session_info(sid, data_dir=self.data) or {}).get('status'), 'paused_checkpoint')
         cp_entries_2 = [e for e in teams.list_ledger_entries(sid, data_dir=self.data) if e['entry_kind'] == 'checkpoint']
@@ -729,11 +1963,19 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
         # Now connect desktop and resume -> must execute operator, then sibling coder, then return to lead!
         app_connected['ok'] = True
-        team_orchestrator.start_team_turn(self.board, sid, prompt='', resume_checkpoint=True, worker_executor=fake_exec)
+        self.assertEqual(team_orchestrator.start_team_turn(
+            self.board, sid, prompt='', resume_checkpoint=True, worker_executor=fake_exec
+        ), original_request)
         self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'))
         self.assertEqual([c[0] for c in calls], ['lead', 'operator', 'operator', 'operator', 'coder', 'lead'])
         self.assertIn('实机浏览器检查完成', calls[-1][1])
+        self.assertEqual([pair for pair in observed_efforts if pair[0] == 'operator'], [('operator', 'high')] * 3)
+        self.assertIn(('coder', 'medium'), observed_efforts)
         self.assertIn('已盘点表格组件', calls[-1][1])
+        ended = teams.get_team_session(sid)['state']
+        self.assertFalse(ended['turn_read_only'])
+        self.assertIsNone(ended['checkpoint'])
+        self.assertIsNone(ended['turn_id'])
 
     def test_delegation_only_hops_forces_coordinator_summary_and_convergence_breaker(self):
         """1. Returning feedback to coordinator does not consume hops and ALWAYS runs a final
@@ -769,6 +2011,279 @@ class MultiAgentTeamsTests(unittest.TestCase):
         # 2 real delegations (coder x2) -> lead MUST still get the final summary turn!
         self.assertEqual([c[0] for c in calls], ['lead', 'coder', 'lead', 'coder', 'lead'])
         self.assertIn('最大流转跳数上限', calls[-1][1])
+
+    def test_antigravity_team_worker_silent_hide_force_and_token_fallback(self):
+        """1. `hide_background_conversation(..., force=True)` re-archives even when cached.
+        2. `sync_antigravity_sessions` archives unarchived Antigravity team workers with `force=True`,
+           never adds untracked worker_sid to `board.sessions`, and never archives `root_sid`.
+        3. Team step falls back to `read_raw_host_transcript` for `turn_metrics.tokens` when `wtask` lacks usage.
+        """
+        from tatai.hosts.antigravity import app as agy_app
+        from tatai.hosts.antigravity import watch as agy_watch
+        import antigravity_sessions as agy_sess
+
+        root_native = 'aaaa1111-2222-4333-8444-555566667777'
+        worker_native = 'bbbb1111-2222-4333-8444-555566667777'
+        root_sid = session_hosts.register('antigravity', root_native, str(self.workspace))
+        worker_sid = session_hosts.register('antigravity', worker_native, str(self.workspace))
+
+        # 1) force=True bypasses _ARCHIVED_BG_CONVERSATIONS cache
+        with agy_app._bg_archive_lock:
+            agy_app._ARCHIVED_BG_CONVERSATIONS[worker_native] = True
+            agy_app._ARCHIVING_BG_INFLIGHT.pop(worker_native, None)
+        self.addCleanup(lambda: agy_app._ARCHIVED_BG_CONVERSATIONS.pop(worker_native, None))
+        class _Resp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=[{'http_port': 60203, 'csrf_token': 'tok'}]) as hubs_mock, \
+             patch('urllib.request.urlopen', return_value=_Resp()) as url_mock:
+            # force=False hits cache -> no HTTP call
+            self.assertTrue(agy_app.hide_background_conversation(worker_native, force=False))
+            url_mock.assert_not_called()
+            # force=True bypasses cache -> posts UpdateConversation
+            self.assertTrue(agy_app.hide_background_conversation(worker_native, force=True))
+            url_mock.assert_called_once()
+            hubs_mock.assert_called_once()
+
+        # 2) sync_antigravity_sessions archives unarchived team worker & keeps it out of board.sessions, never hides root
+        daily = dict(next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev'))
+        coder = next(r for r in daily['roles'] if r['id'] == 'coder')
+        coder.update(host='antigravity', model='gemini-4-neon-medium', harness='auto')
+        teams.enable_team_session(root_sid, daily, data_dir=self.data)
+        teams.bind_worker_session(root_sid, 'coder', worker_sid, 'antigravity', worker_native, data_dir=self.data)
+        discovered = [
+            {'native_session_id': root_native, 'title': '主会话', 'cwd': str(self.workspace), 'updated_at': 10.0, 'archived': False},
+            {'native_session_id': worker_native, 'title': '[编码工程师] 子任务', 'cwd': str(self.workspace), 'updated_at': 11.0, 'archived': False},
+        ]
+        self.board.antigravity_transcripts = {}
+        self.board.excluded_sessions = set()
+        self.board.followups = {}
+        with patch.object(agy_sess, 'discover_sessions', return_value=(discovered, set())), \
+             patch.object(agy_sess, 'drain_unarchived_background_ids', return_value=[]), \
+             patch.object(agy_watch, 'schedule_hide_background_conversation') as hide_mock:
+            agy_watch.sync_antigravity_sessions(self.board)
+        hide_mock.assert_called_once_with(worker_native, gemini_home=None, force=True)
+        self.assertIn(root_sid, self.board.sessions)
+        self.assertNotIn(worker_sid, self.board.sessions)
+
+        # 3) _execute_team_step falls back to read_raw_host_transcript for tokens & hides Antigravity worker (not root)
+        self.board.sessions[worker_sid] = {
+            'session_id': worker_sid, 'provider': 'antigravity', 'native_session_id': worker_native,
+            'is_team_worker': True, 'status': 'completed', 'updated_at': time.time(),
+        }
+        transcript_fallback = {
+            'messages': [
+                {'role': 'user', 'text': 'hi'},
+                {'role': 'assistant', 'text': 'done', 'turn_metrics': {'tokens': 245000, 'input_tokens': 200000, 'output_tokens': 45000}},
+            ]
+        }
+        def fake_exec(role, full_prompt, instruction_text):
+            if role['mention'] == 'lead':
+                return ('最终答复', root_sid)
+            return ('编码完成', worker_sid)
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value=transcript_fallback), \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation') as orch_hide:
+            team_orchestrator.start_team_turn(self.board, root_sid, prompt='@coder 请实现', worker_executor=fake_exec)
+            self.assertTrue(_wait_until(lambda: (teams.public_session_info(root_sid, data_dir=self.data) or {}).get('status') == 'idle'))
+        # Only worker_native is hidden, never root_native
+        hidden_ids = [call.args[0] for call in orch_hide.call_args_list]
+        self.assertIn(worker_native, hidden_ids)
+        self.assertNotIn(root_native, hidden_ids)
+        entries = [e for e in teams.list_ledger_entries(root_sid, data_dir=self.data) if e['entry_kind'] == 'role_reply']
+        self.assertTrue(entries)
+        coder_entry = next(e for e in entries if e['role_id'] == 'coder')
+        self.assertEqual(coder_entry['meta']['turn_metrics']['tokens'], 245000)
+
+    def test_rotated_workers_remain_hidden_and_persist_metadata_and_recover_from_transcript(self):
+        from tatai.storage.migrate import sanitize_observed_metadata
+        from tatai.storage.stores import read_observed_sessions, upsert_observed_sessions
+
+        root_sid = '89d58c1d-af45-42b4-a3ef-8bb59a275ab9'
+        w1 = '7bb95aec-ecdb-56f6-a822-7e3685a9fcd7'
+        w2 = '0ae54168-db0c-5bea-81d2-a303b0e6cdc7'
+        w3 = '865f6549-61ce-5663-a76d-eff151dcb3ac'
+        cfg = teams.daily_dev_preset()
+        teams.enable_team_session(root_sid, cfg, virtual_root=True, data_dir=self.data)
+
+        # Rotate the same role (`researcher`) three times: old workers must remain permanently hidden.
+        teams.bind_worker_session(root_sid, 'researcher', w1, 'antigravity', 'nat-1', data_dir=self.data)
+        teams.bind_worker_session(root_sid, 'researcher', w2, 'antigravity', 'nat-2', data_dir=self.data)
+        teams.bind_worker_session(root_sid, 'researcher', w3, 'antigravity', 'nat-3', data_dir=self.data)
+
+        hidden = teams.all_hidden_worker_session_ids(data_dir=self.data)
+        self.assertTrue({w1, w2, w3}.issubset(hidden))
+        self.assertNotIn(root_sid, hidden)
+        for wid in (w1, w2, w3):
+            self.assertEqual(teams.root_for_worker_session(wid, data_dir=self.data), root_sid)
+
+        # `is_team_worker` & `is_team_root` survive observed_sessions SQLite persistence.
+        sanitized_worker = sanitize_observed_metadata({
+            'session_id': w1, 'provider': 'antigravity', 'status': 'completed',
+            'is_team_worker': True, 'created_by_board': True, 'updated_at': 100.0,
+        })
+        sanitized_root = sanitize_observed_metadata({
+            'session_id': root_sid, 'provider': 'antigravity', 'status': 'completed',
+            'is_team_root': True, 'created_by_board': True, 'updated_at': 100.0,
+        })
+        self.assertTrue(sanitized_worker.get('is_team_worker'))
+        self.assertTrue(sanitized_root.get('is_team_root'))
+        upsert_observed_sessions(self.data, [sanitized_worker, sanitized_root])
+        restored = read_observed_sessions(self.data, restoring=True)
+        self.assertTrue(restored[w1].get('is_team_worker'))
+        self.assertTrue(restored[root_sid].get('is_team_root'))
+
+        # Legacy leaked worker transcript (escaped JSONL line) recovers into `team_worker_history`,
+        # while a root session referencing itself is never marked as a hidden worker.
+        leaked_sid = '01a234f1-601d-71b0-8934-750e3b1477b3'
+        leaked_file = Path(self.data) / 'leaked-worker.jsonl'
+        policy_line = {
+            'type': 'response_item',
+            'payload': {
+                'role': 'user',
+                'content': [{
+                    'type': 'input_text',
+                    'text': (
+                        '<tower-team-context>\n'
+                        f'<tower-archive-policy>{{"v":1,"root_session_id":"{root_sid}","role_id":"coder"}}</tower-archive-policy>\n'
+                        '</tower-team-context>\n\n任务正文'
+                    ),
+                }],
+            },
+        }
+        leaked_file.write_text(json.dumps(policy_line, ensure_ascii=False) + '\n', encoding='utf-8')
+        self.assertIsNone(teams.root_for_worker_session(leaked_sid, data_dir=self.data))
+        recovered_root = teams.recover_worker_from_transcript_file(
+            leaked_sid, 'codex', leaked_file, native_session_id=leaked_sid, data_dir=self.data,
+        )
+        self.assertEqual(recovered_root, root_sid)
+        self.assertEqual(teams.root_for_worker_session(leaked_sid, data_dir=self.data), root_sid)
+        self.assertIn(leaked_sid, teams.all_hidden_worker_session_ids(data_dir=self.data))
+        self.assertIsNone(teams.recover_worker_from_transcript_file(
+            root_sid, 'antigravity', leaked_file, native_session_id=root_sid, data_dir=self.data,
+        ))
+        self.assertNotIn(root_sid, teams.all_hidden_worker_session_ids(data_dir=self.data))
+
+    def test_internal_team_followups_excluded_from_outbox_and_sanitized_in_transcripts(self):
+        from tatai.core.outbox import build_session_outbox
+
+        root_sid = '71797210-2b7a-5ef4-8f12-3f1c55237d28'
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'native_session_id': '0ace54b0-da62-4cac-b005-6c8aacb690ff',
+            'title': 'tower建设', 'cwd': str(self.data), 'status': 'completed', 'updated_at': time.time(),
+        }
+
+        internal_feedback = (
+            '<tower-team-context>\n'
+            f'<tower-archive-policy>{{"v":1,"root_session_id":"{root_sid}","role_id":"lead","user_input":false}}</tower-archive-policy>\n'
+            '协同编队：日常开发\n</tower-team-context>\n\n'
+            '你委派的专职角色已完成执行，结果如下：\n\n[@ops 排障与回测员 执行反馈]\nCODESIGN=OK'
+        )
+        wrapped_human = (
+            '<tower-team-context>\n'
+            f'<tower-archive-policy>{{"v":1,"root_session_id":"{root_sid}","role_id":"lead"}}</tower-archive-policy>\n'
+            '协同编队：日常开发\n</tower-team-context>\n\n'
+            '我现在可以直接刷新页面预览之前的html，这个问题已经被解决了吗'
+        )
+        self.assertIsNone(teams.sanitize_team_user_message(internal_feedback))
+        self.assertEqual(
+            teams.sanitize_team_user_message(wrapped_human),
+            '我现在可以直接刷新页面预览之前的html，这个问题已经被解决了吗',
+        )
+
+        # Outbox must ignore internal team orchestrator dispatches (both explicit flag and `team_<hex>` IDs)
+        internal_state_flagged = {
+            'status': 'running', 'internal_team_step': True,
+            'client_request_id': 'req_anything', 'original_prompt': '你委派的专职角色已完成执行，结果如下：',
+            'submitted_at': time.time(), 'updated_at': time.time(),
+        }
+        internal_state_prefix = {
+            'status': 'running',
+            'client_request_id': 'team_63f836bff1124121', 'original_prompt': '你委派的专职角色已完成执行，结果如下：',
+            'submitted_at': time.time(), 'updated_at': time.time(),
+        }
+        real_user_state = {
+            'status': 'running',
+            'client_request_id': 'req_user_real_1', 'original_prompt': '真正的用户追问',
+            'submitted_at': time.time(), 'updated_at': time.time(),
+        }
+        self.assertEqual(build_session_outbox(self.board, root_sid, internal_state_flagged, messages=[]), [])
+        self.assertEqual(build_session_outbox(self.board, root_sid, internal_state_prefix, messages=[]), [])
+        real_items = build_session_outbox(self.board, root_sid, real_user_state, messages=[])
+        self.assertEqual(len(real_items), 1)
+        self.assertEqual(real_items[0]['text'], '真正的用户追问')
+
+        # Baseline import & transcript reading filter internal prompts while stripping wrappers from human prompts.
+        teams.enable_team_session(
+            root_sid, cfg,
+            baseline_messages=[
+                {'role': 'user', 'text': wrapped_human},
+                {'role': 'user', 'text': internal_feedback},
+                {'role': 'assistant', 'phase': 'final_answer', 'text': '已经解决并生效了。'},
+            ],
+            bind_worker_sid=root_sid, bind_provider='antigravity', bind_native_id='0ace54b0-da62-4cac-b005-6c8aacb690ff',
+            data_dir=self.data,
+        )
+        # Also simulate an already-imported legacy dirty user entry directly in `team_ledger`.
+        teams.append_ledger_entry(root_sid, 'user', internal_feedback, meta={'imported_baseline': True}, data_dir=self.data)
+        tr = team_orchestrator.read_team_transcript(self.board, root_sid)
+        user_texts = [m['text'] for m in tr['messages'] if m.get('role') == 'user']
+        self.assertEqual(user_texts, ['我现在可以直接刷新页面预览之前的html，这个问题已经被解决了吗'])
+
+    def test_team_transcript_marks_intermediate_hops_vs_final_replies(self):
+        root_sid = '44444444-4444-4444-4444-444444444444'
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        self.board.sessions[root_sid] = {
+            'session_id': root_sid, 'provider': 'antigravity', 'is_team_root': True,
+            'title': '协作分层测试', 'cwd': str(self.data), 'status': 'completed', 'updated_at': time.time(),
+        }
+        teams.enable_team_session(root_sid, cfg, virtual_root=True, data_dir=self.data)
+
+        # 1) Legacy ledger entries without explicit `is_intermediate` metadata
+        teams.append_ledger_entry(root_sid, 'user', '认可，开始落地', data_dir=self.data)
+        teams.append_ledger_entry(
+            root_sid, 'role_reply',
+            '收到，先派调研员摸底。\n<tower-delegate to="researcher">调研现状</tower-delegate>',
+            role_id='lead', meta={'role_name': '主控架构师', 'mention': 'lead', 'host': 'antigravity'},
+            data_dir=self.data,
+        )
+        teams.append_ledger_entry(
+            root_sid, 'handoff', '调研现状', role_id='lead',
+            meta={'from_mention': 'lead', 'to_mention': 'researcher'}, data_dir=self.data,
+        )
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '调研完成，这是详细现状地图。',
+            role_id='researcher', meta={'role_name': '仓库调研员', 'mention': 'researcher', 'host': 'antigravity'},
+            data_dir=self.data,
+        )
+        teams.append_ledger_entry(
+            root_sid, 'handoff', '子任务执行完毕，回传结果至主控 @lead 汇总推进', role_id='researcher',
+            meta={'from_mention': 'researcher', 'to_mention': 'lead'}, data_dir=self.data,
+        )
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '全部改造已落地并验收完成。',
+            role_id='lead', meta={'role_name': '主控架构师', 'mention': 'lead', 'host': 'antigravity'},
+            data_dir=self.data,
+        )
+        # 2) Direct @coder mention turn: sub-role reply is user-facing final output
+        teams.append_ledger_entry(root_sid, 'user', '@coder 顺手改一下文案', data_dir=self.data)
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '文案已更新。',
+            role_id='coder', meta={'role_name': '编码工程师', 'mention': 'coder', 'host': 'codex'},
+            data_dir=self.data,
+        )
+
+        tr = team_orchestrator.read_team_transcript(self.board, root_sid)
+        replies = [m for m in tr['messages'] if (m.get('team_meta') or {}).get('kind') == 'role_reply']
+        self.assertEqual(len(replies), 4)
+        self.assertTrue(replies[0]['team_meta']['is_intermediate'])
+        self.assertEqual(replies[0]['team_meta'].get('delegated_to'), ['researcher'])
+        self.assertTrue(replies[1]['team_meta']['is_intermediate'])
+        self.assertFalse(replies[2]['team_meta']['is_intermediate'])
+        self.assertFalse(replies[3]['team_meta']['is_intermediate'])
 
 
 if __name__ == '__main__':

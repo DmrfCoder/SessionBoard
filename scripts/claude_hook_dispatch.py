@@ -66,6 +66,8 @@ def normalize(raw):
         'hook_event_name': name, 'provider': 'claude', 'session_id': sid,
         'native_session_id': native, 'cwd': cwd,
         'prompt_id': _text(raw.get('prompt_id'), 100),
+        'turn_id': _text(raw.get('turn_id'), 100),
+        'model': _text(raw.get('model'), 150),
         'prompt': prompt,
         'injected_prompt': bool(prompt and prompt.lstrip().startswith(INJECTED_PROMPT_PREFIXES)),
         'session_title': _text(raw.get('session_title'), 500),

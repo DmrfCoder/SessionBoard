@@ -10,10 +10,11 @@ from app_server_bridge import query_app_server
 import claude_launch
 import folder_picker
 
-from tatai import paths
+from tatai import identity, paths
 from tatai.core import team_orchestrator, teams
 from tatai.core.observed import persist_observed
-from tatai.core.transcripts import read_transcript
+from tatai.core.followup_state import session_busy, single_model_task_view
+from tatai.core.transcripts import read_raw_host_transcript
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
@@ -140,7 +141,7 @@ class TeamHandlers:
                 pass
             persist_observed(self.server)
 
-        teams.enable_team_session(session_id, team_cfg)
+        teams.enable_team_session(session_id, team_cfg, virtual_root=True)
         try:
             team_orchestrator.start_team_turn(
                 self.server,
@@ -181,9 +182,6 @@ class TeamHandlers:
         action = payload.get('action') or 'enable'
         try:
             if action == 'enable':
-                if task.get('status') == 'running' and not teams.is_team_session(session_id):
-                    self.send_json(409, {'error': '请等待当前单模型轮次执行完毕后再开启多 Agent 协作'})
-                    return
                 raw_team = payload.get('team')
                 if not isinstance(raw_team, dict):
                     raise ValueError('请选择或配置协同编队')
@@ -199,16 +197,38 @@ class TeamHandlers:
                 if already_team:
                     info = teams.update_team_session_config(session_id, team_cfg)
                 else:
-                    baseline = (read_transcript(self.server, session_id) or {}).get('messages') or []
-                    info = teams.enable_team_session(
-                        session_id,
-                        team_cfg,
-                        baseline_messages=baseline,
-                        bind_role_id=payload.get('bind_role_id'),
-                        bind_worker_sid=session_id,
-                        bind_provider=task.get('provider'),
-                        bind_native_id=task.get('native_session_id') or session_id,
-                    )
+                    previous = teams.get_team_session(session_id)
+                    target_sid = teams.resolve_single_model_target(session_id) or session_id
+                    with self.server.lock:
+                        if session_busy(self.server, target_sid):
+                            raise RuntimeError('请等待当前单模型轮次执行完毕后再开启多 Agent 协作')
+                    if teams.has_team_history(session_id):
+                        delta = team_orchestrator.read_single_model_delta(self.server, session_id, info=previous)
+                        baseline, delta_messages = None, delta.get('messages')
+                    else:
+                        baseline = read_raw_host_transcript(self.server, session_id).get('messages')
+                        delta_messages = None
+                    with self.server.lock:
+                        if session_busy(self.server, target_sid):
+                            raise RuntimeError('请等待当前单模型轮次执行完毕后再开启多 Agent 协作')
+                        _, single_view = single_model_task_view(self.server, self.server.sessions[session_id])
+                        info = teams.enable_team_session(
+                            session_id,
+                            team_cfg,
+                            baseline_messages=baseline,
+                            delta_messages=delta_messages,
+                            bind_role_id=payload.get('bind_role_id'),
+                            bind_worker_sid=None if task.get('is_team_root') else session_id,
+                            bind_provider=task.get('provider'),
+                            bind_native_id=task.get('native_session_id') or session_id,
+                            virtual_root=bool(task.get('is_team_root')),
+                        )
+                        if target_sid != session_id:
+                            self.server.sessions[session_id].update(
+                                updated_at=single_view['updated_at'],
+                                last_activity_at=single_view['last_activity_at'],
+                                app_unread=bool(single_view.get('app_unread')),
+                            )
                 followup_prompt = (payload.get('prompt') or '').strip()
                 if followup_prompt:
                     team_orchestrator.start_team_turn(self.server, session_id, prompt=followup_prompt)
@@ -225,6 +245,43 @@ class TeamHandlers:
                 self.send_json(200, {'ok': True, 'team': info})
                 return
 
+            if action in {'acceptance_add', 'acceptance_waive', 'acceptance_reopen', 'acceptance_delete'}:
+                if not teams.is_team_session(session_id):
+                    self.send_json(404, {'error': '当前会话尚未开启多 Agent 协作'})
+                    return
+                if action == 'acceptance_add':
+                    item_text = payload.get('text')
+                    if not isinstance(item_text, str) or not item_text.strip():
+                        raise ValueError('请输入验收要求')
+                    item_spec = {'text': item_text, 'required': payload.get('required')}
+                    if 'requires_human' in payload and payload.get('requires_human') is not None:
+                        if not isinstance(payload.get('requires_human'), bool):
+                            raise ValueError('无效的人工前置标识')
+                        item_spec['requires_human'] = payload.get('requires_human')
+                    teams.upsert_acceptance_items(
+                        session_id, [item_spec],
+                        source='user', updated_by='user',
+                    )
+                else:
+                    key = payload.get('item_key')
+                    if not isinstance(key, str) or not key:
+                        raise ValueError('缺少验收项标识')
+                    if action == 'acceptance_waive':
+                        reason = payload.get('reason', '')
+                        if not isinstance(reason, str):
+                            raise ValueError('无效的豁免原因')
+                        changed = teams.waive_acceptance_item(session_id, key, reason)
+                    elif action == 'acceptance_reopen':
+                        changed = teams.reopen_acceptance_item(session_id, key)
+                    else:
+                        changed = teams.delete_acceptance_item(session_id, key)
+                    if not changed:
+                        self.send_json(404, {'error': '验收项不存在'})
+                        return
+                self.server.bump_event_seq()
+                self.send_json(200, {'ok': True, 'team': teams.public_session_info(session_id)})
+                return
+
             if action == 'continue_checkpoint':
                 if not teams.is_team_session(session_id):
                     self.send_json(400, {'error': '当前会话未处于阶段确认状态'})
@@ -234,32 +291,70 @@ class TeamHandlers:
                 if harness_override not in {'', 'cli', 'app'}:
                     self.send_json(400, {'error': '无效的通道覆盖选项'})
                     return
+                tinfo = teams.get_team_session(session_id) or {}
+                tstate = tinfo.get('state') or {}
+                cp = (tstate.get('checkpoint') or {}) if tstate.get('status') == 'paused_checkpoint' else {}
+                checkpoint_id = payload.get('checkpoint_id')
+                if checkpoint_id is not None and (not isinstance(checkpoint_id, str) or checkpoint_id != cp.get('checkpoint_id')):
+                    raise team_orchestrator.TeamBusyError('该暂停检查点已变化，请刷新会话状态')
+                if harness_override != 'cli' and cp.get('kind') == 'harness_unavailable':
+                    host = cp.get('blocked_host')
+                    if host in team_orchestrator.NATIVE_HARNESS_HOSTS:
+                        ready, status, detail = team_orchestrator.check_native_harness_ready(self.server, host)
+                        sidecar_missing = team_orchestrator.checkpoint_sidecar_missing(session_id, cp, detail)
+                        if not ready or sidecar_missing:
+                            if sidecar_missing:
+                                reason = (
+                                    '此派单需要通过 Antigravity 桌面桥接指定模型，请开启或重连'
+                                    f'「{identity.ANTIGRAVITY_SIDECAR_TITLE}」后再重试'
+                                )
+                            elif host == 'codex':
+                                reason = (
+                                    f'仍未检测到本机 Codex App 原生中继连接（状态：{status}）。'
+                                    '若 Codex 桌面端刚打开或重启，请先在 Codex App 内点开或发送任意一条会话以激活插件后再重试'
+                                )
+                            else:
+                                reason = (
+                                    '仍未检测到 Antigravity 桌面桥接连接，请确认 Antigravity 桌面端已打开'
+                                    f'并启用「{identity.ANTIGRAVITY_SIDECAR_TITLE}」后再重试'
+                                )
+                            can_cli_hint = '，或点击「本轮改用命令行通道继续」' if cp.get('can_fallback_cli') else ''
+                            self.send_json(409, {'error': reason + can_cli_hint + '。'})
+                            return
+                        harness_override = 'app'
                 req_id = team_orchestrator.start_team_turn(
                     self.server,
                     session_id,
                     prompt=note,
                     resume_checkpoint=True,
+                    expected_checkpoint_id=cp.get('checkpoint_id'),
                     harness_override=harness_override or None,
                 )
                 self.send_json(202, {'ok': True, 'client_request_id': req_id, 'team': teams.public_session_info(session_id)})
                 return
 
             if action == 'disable':
-                if not teams.is_team_session(session_id):
+                current = teams.get_team_session(session_id)
+                if not current or current['state'].get('enabled', True) is not True:
                     self.send_json(400, {'error': '当前会话未处于多 Agent 协作模式'})
                     return
                 if team_orchestrator.is_team_run_active(session_id):
                     self.send_json(409, {'error': '请先停止当前正在运行的协同任务，再退出多 Agent 模式'})
                     return
-                if task.get('is_team_root'):
-                    self.send_json(400, {'error': '从零新建的多 Agent 会话没有底层单模型原会话，如需单模型请直接新建普通会话'})
-                    return
-                teams.disable_team_session(session_id)
+                target_sid = teams.coordinator_worker_sid(current) or session_id
+                native = read_raw_host_transcript(self.server, target_sid) if target_sid != session_id or not (
+                    task.get('is_team_root') or current['state'].get('virtual_root')
+                ) else {}
                 with self.server.lock:
-                    self.server.transcripts.pop(session_id, None)
+                    if team_orchestrator.is_team_run_active(session_id) or current['state'].get('status') == 'running':
+                        raise RuntimeError('请先停止当前正在运行的协同任务，再退出多 Agent 模式')
+                    if not teams.disable_team_session(session_id, baseline_count=len(native.get('messages') or [])):
+                        raise RuntimeError('当前会话模式已变化，请刷新后重试')
                     cur_t = self.server.sessions.get(session_id)
                     if cur_t:
                         cur_t['updated_at'] = time.time()
+                    if (self.server.followups.get(session_id) or {}).get('team_turn'):
+                        self.server.followups.pop(session_id, None)
                 self.server.bump_event_seq()
                 self.send_json(200, {'ok': True, 'team': None})
                 return

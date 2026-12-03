@@ -57,9 +57,10 @@ function captureComputerSnapshot(compId){
   if(!tasksOwnerComputerId&&(!Array.isArray(tasks)||!tasks.length))return;
   const prevSnap=computerSnapshots.get(compId);
   const metrics=summarizeTaskMetrics(tasks);
+  const hydratedFromCache=typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache;
   computerSnapshots.set(compId,{
     ...(prevSnap||{}),
-    tasks:Array.isArray(tasks)?tasks.map(t=>({...t})):[],
+    tasks:Array.isArray(tasks)?(typeof archiveSnapshotTasks==='function'?archiveSnapshotTasks(tasks):tasks.map(t=>({...t}))):[],
     selected:selected||null,
     hostFilter:typeof hostFilter!=='undefined'?hostFilter:'all',
     statusFilter:typeof statusFilter!=='undefined'?statusFilter:'all',
@@ -71,8 +72,9 @@ function captureComputerSnapshot(compId){
     runningCount:metrics.running,
     unreadCount:metrics.unread,
     totalCount:metrics.total,
+    hydratedFromCache,
     savedAt:Date.now(),
-    syncedAt:Date.now(),
+    syncedAt:hydratedFromCache?0:Date.now(),
   });
 }
 
@@ -232,10 +234,13 @@ async function syncBackgroundComputer(compId){
 
       const prev=computerSnapshots.get(compId);
       const sessions=data.sessions;
-      const metrics=summarizeTaskMetrics(sessions);
+      const visible=typeof applyPendingArchiveOverrides==='function'
+        ?applyPendingArchiveOverrides(sessions,{scope:computerCacheScope(compId)})
+        :sessions;
+      const metrics=summarizeTaskMetrics(visible);
       const nextSelected=prev?.selected&&sessions.some(x=>x&&x.session_id===prev.selected)
         ?prev.selected
-        :(sessions.find(x=>x&&!x.board_archived)?.session_id||sessions[0]?.session_id||null);
+        :(visible.find(x=>x&&!x.board_archived)?.session_id||visible[0]?.session_id||null);
       const nextSnap={
         ...(prev||{}),
         tasks:sessions.map(t=>({...t})),
@@ -250,6 +255,7 @@ async function syncBackgroundComputer(compId){
         runningCount:metrics.running,
         unreadCount:metrics.unread,
         totalCount:metrics.total,
+        hydratedFromCache:false,
         savedAt:prev?.savedAt||Date.now(),
         syncedAt:Date.now(),
       };
@@ -440,6 +446,7 @@ function handleComputerSwitched(detail){
         listScrollTop:0,
         antigravityStatus:null,
         modelCatalog:[],
+        hydratedFromCache:true,
         savedAt:persisted.savedAt||0,
         syncedAt:0,
       };
@@ -458,9 +465,13 @@ function handleComputerSwitched(detail){
     }
   }
 
-  if(typeof closeQuotaPopover==='function')closeQuotaPopover();
+  globalThis.Tatai?.quotaUsage?.close();
   if(hasWarmSnap){
-    tasks=snap.tasks.map(t=>({...t}));
+    const cachedTasks=snap.tasks.map(t=>({...t}));
+    tasks=typeof applyPendingArchiveOverrides==='function'
+      ?applyPendingArchiveOverrides(cachedTasks,{scope:computerCacheScope(nextId),authoritative:false})
+      :cachedTasks;
+    if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=!!snap.hydratedFromCache;
     tasksOwnerComputerId=nextId;
     antigravityStatus=snap.antigravityStatus||null;
     if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
@@ -551,8 +562,10 @@ function handleComputerSwitched(detail){
     });
   }
   if(!modelCatalog.length)loadModels();
-  if(typeof loadTeamCatalog==='function')loadTeamCatalog();
+  if(typeof resetTeamCatalogForActiveComputer==='function')resetTeamCatalogForActiveComputer();
+  if(typeof loadTeamCatalog==='function')loadTeamCatalog(true);
   loadUsageLimits();
+  if(typeof loadAidenUsage==='function')loadAidenUsage();
   loadClaudeUsage();
   loadAntigravityUsage();
   Tatai.approvals?.loadPermissions?.({force:true});
@@ -581,6 +594,7 @@ if(typeof document!=='undefined'&&typeof document.addEventListener==='function')
         connectBackgroundEvents(id);
         kickBgSync(id);
       }
+      if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog(true);
     }
   });
 }

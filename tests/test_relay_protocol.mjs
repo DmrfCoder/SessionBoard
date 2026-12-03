@@ -557,6 +557,21 @@ test('client link: relay PINGs are answered before a session, and ERROR(replaced
   assert.equal(closedWith, 4000 + ErrorCode.REPLACED);
 });
 
+test('PIN unlock rejects a reassigned discovered slug before starting the PIN handshake', async () => {
+  const store = new R.MemoryKeyStore();
+  const sent = [];
+  const client = new R.RelayClient({
+    link: {send: (bytes) => sent.push(R.envelope.parseEnvelope(bytes)), close() {}},
+    store,
+  });
+  const expectedAgentId = R.b64urlEncode(new Uint8Array(32).fill(7));
+  const unlock = client.unlockWithPin('jingang', '135790', 'Test browser', {expectedAgentId});
+  client.receive(R.envelope.encodeClientSlugOpened(new Uint8Array(32).fill(8)));
+  await rejectsWith(unlock, ErrorCode.HANDSHAKE_FAILED);
+  assert.deepEqual(sent.map((message) => message.type), [EnvelopeType.CLIENT_OPEN_SLUG]);
+  assert.deepEqual(await store.list(), []);
+});
+
 // ----- interop: JS device <-> Python agent ----------------------------------------------------------------
 
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) => ![

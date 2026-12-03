@@ -2,19 +2,26 @@
 
 // Pending follow-up polls while the board samples a host's quota in the background.
 let claudeUsageRetryTimer=0,agyUsageRetryTimer=0;
-const QUOTA_HOSTS=['codex','claude','antigravity'];
-let quotaInstalledHosts={codex:null,claude:null,antigravity:null};
-let quotaHasWindows={codex:false,claude:false,antigravity:false};
-let quotaCliMissing={codex:false,claude:false,antigravity:false};
+const QUOTA_HOSTS=['codex','aiden_neon','claude','antigravity'];
+let quotaInstalledHosts={codex:null,aiden_neon:false,claude:null,antigravity:null};
+let quotaHasWindows={codex:false,aiden_neon:false,claude:false,antigravity:false};
+let quotaCliMissing={codex:false,aiden_neon:true,claude:false,antigravity:false};
 
 function resetQuotaVisibilityState(installedMap=null){
-  quotaHasWindows={codex:false,claude:false,antigravity:false};
-  quotaCliMissing={codex:false,claude:false,antigravity:false};
+  quotaHasWindows={codex:false,aiden_neon:false,claude:false,antigravity:false};
+  quotaCliMissing={codex:false,aiden_neon:true,claude:false,antigravity:false};
   quotaInstalledHosts={
     codex:typeof installedMap?.codex==='boolean'?installedMap.codex:null,
+    aiden_neon:typeof installedMap?.aiden_neon==='boolean'?installedMap.aiden_neon:false,
     claude:typeof installedMap?.claude==='boolean'?installedMap.claude:null,
     antigravity:typeof installedMap?.antigravity==='boolean'?installedMap.antigravity:null,
   };
+  for(const host of QUOTA_HOSTS){
+    if(typeof $!=='function')break;
+    updateQuotaSummaryPill(host,null,'…');
+    const container=$(host==='codex'?'quota-windows':host+'-quota-windows');
+    if(container&&typeof document!=='undefined')container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在读取…'}));
+  }
   syncQuotaVisibility()
 }
 
@@ -28,6 +35,7 @@ function setInstalledHosts(installedMap){
 
 function isQuotaHostVisible(host){
   if(quotaHasWindows[host])return true;
+  if(host==='aiden_neon')return quotaInstalledHosts.aiden_neon===true;
   if(typeof tasks!=='undefined'&&Array.isArray(tasks)&&tasks.some(t=>t&&(t.provider||'codex')===host))return true;
   if(quotaInstalledHosts[host]===false)return false;
   if(quotaInstalledHosts[host]===true)return true;
@@ -36,80 +44,16 @@ function isQuotaHostVisible(host){
 
 function syncQuotaVisibility(){
   if(typeof $!=='function')return;
-  const visibleMap={};
   let visibleCount=0;
   for(const host of QUOTA_HOSTS){
     const show=isQuotaHostVisible(host);
-    visibleMap[host]=show;
     if(show)visibleCount++;
     const pill=$('quota-pill-'+host);
     if(pill)pill.hidden=!show;
-    const row=$(host==='codex'?'codex-quota':host+'-quota');
-    if(row)row.hidden=!show;
-  }
-  const bar=$('quota-summary-bar');
-  if(bar&&typeof bar.querySelectorAll==='function'){
-    const dividers=[...bar.querySelectorAll('.quota-divider')];
-    if(dividers.length===2){
-      dividers[0].hidden=!(visibleMap.codex&&(visibleMap.claude||visibleMap.antigravity));
-      dividers[1].hidden=!(visibleMap.claude&&visibleMap.antigravity);
-    }
+    globalThis.Tatai?.quotaUsage?.setHostVisible?.(host,show);
   }
   const wrap=$('quota-bar-wrap');
-  if(wrap)wrap.hidden=visibleCount===0;
-  if(visibleCount===0)closeQuotaPopover()
-}
-
-function isQuotaPopoverOpen(){
-  const detail=typeof $==='function'?$('quotas-detail'):null;
-  return !!(detail&&!detail.hidden)
-}
-
-function positionQuotaPopover(){
-  const detail=typeof $==='function'?$('quotas-detail'):null;
-  const bar=typeof $==='function'?$('quota-summary-bar'):null;
-  if(!detail||!detail.style)return;
-  const narrow=typeof window!=='undefined'&&Number(window.innerWidth||0)>0&&window.innerWidth<=760;
-  if(!narrow){
-    detail.style.bottom='';
-    return
-  }
-  const rect=typeof bar?.getBoundingClientRect==='function'?bar.getBoundingClientRect():null;
-  const vh=typeof window!=='undefined'?Number(window.innerHeight||0):0;
-  if(rect&&vh>0&&rect.top>0){
-    const bottomPx=Math.max(56,Math.round(vh-rect.top+8));
-    detail.style.bottom=bottomPx+'px'
-  }else{
-    detail.style.bottom=''
-  }
-}
-
-function closeQuotaPopover(){
-  const detail=typeof $==='function'?$('quotas-detail'):null;
-  const bar=typeof $==='function'?$('quota-summary-bar'):null;
-  const backdrop=typeof $==='function'?$('quota-backdrop'):null;
-  if(detail){
-    detail.hidden=true;
-    if(detail.style)detail.style.bottom=''
-  }
-  if(backdrop)backdrop.hidden=true;
-  if(bar)bar.setAttribute?.('aria-expanded','false')
-}
-
-function openQuotaPopover(){
-  const detail=typeof $==='function'?$('quotas-detail'):null;
-  const bar=typeof $==='function'?$('quota-summary-bar'):null;
-  const backdrop=typeof $==='function'?$('quota-backdrop'):null;
-  if(!detail||!bar)return;
-  positionQuotaPopover();
-  detail.hidden=false;
-  if(backdrop)backdrop.hidden=false;
-  bar.setAttribute?.('aria-expanded','true')
-}
-
-function toggleQuotaPopover(){
-  if(isQuotaPopoverOpen())closeQuotaPopover();
-  else openQuotaPopover()
+  if(wrap)wrap.hidden=visibleCount===0
 }
 
 function durationText(ms){
@@ -235,7 +179,7 @@ function turnMetricsBadgeText(metrics){
 
 function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
   if(!task)return null;
-  const running=task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status));
+  const running=task.team?(task.team.status==='running'):(task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
   if(!running)return null;
   const m=liveMetrics||selectedTurnMetrics(task);
   const startedMs=liveTurnStartMs(task,m);
@@ -284,19 +228,44 @@ function usageTooltip(task,nowMs=Date.now(),liveMetrics=null){
   return merged?turnUsageTooltip(merged,{sessionTotalTokens:task.total_tokens}):''
 }
 
+function contextTokensShort(tokens){
+  return tokens>=1000?Math.round(tokens/1000)+'K':exactTokensText(tokens)
+}
+
 function renderDetailUsage(task,nowMs=Date.now()){
   const el=typeof $==='function'?$('detail-usage'):null;
   if(!el)return;
   const text=usageText(task,nowMs);
   el.textContent=text;
   el.title=usageTooltip(task,nowMs);
-  el.classList?.toggle?.('is-live',!!(task&&task.status==='running'&&text))
+  el.classList?.toggle?.('is-live',!!(task&&task.status==='running'&&text));
+  const badge=$('detail-context-usage');
+  if(!badge)return;
+  const tokens=task?.context_tokens,limit=task?.context_limit;
+  badge.hidden=!Number.isFinite(tokens)||tokens<=0||!Number.isFinite(limit)||limit<=0;
+  if(badge.hidden)return;
+  const ratio=tokens/limit,percent=Math.floor(ratio*100+1e-9);
+  badge.className='context-usage'+(ratio>=0.85?' is-danger':ratio>=0.7?' is-warning':'');
+  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%)';
+  const sourceRole=(!task.team||task.team.enabled!==false)&&typeof task.context_source_role==='string'?task.context_source_role.trim():'';
+  badge.title='上下文 '+exactTokensText(tokens)+' / '+exactTokensText(limit)+' Token'
+    +(task.compaction_count>0?' · 已压缩 '+task.compaction_count+' 次':'')
+    +(sourceRole?' · 当前角色: '+sourceRole:'')
 }
 
-function quotaWindowName(minutes){
+function quotaWindowName(minutes,win=null){
+  if(typeof win?.windowLabel==='string'&&win.windowLabel.trim())return win.windowLabel.trim();
   if(minutes%1440===0)return minutes/1440+' 天';
   if(minutes%60===0)return minutes/60+' 小时';
   return minutes+' 分钟'
+}
+
+function formatQuotaPercent(value,precise=false){
+  const n=Number(value);
+  if(!Number.isFinite(n))return '0%';
+  if(!precise)return numberFormat.format(Math.round(n))+'%';
+  const rounded=Math.round(n*100)/100;
+  return (Number.isInteger(rounded)?numberFormat.format(rounded):String(rounded))+'%'
 }
 
 function resetIn(seconds,now=Date.now()/1000){
@@ -309,16 +278,21 @@ function resetIn(seconds,now=Date.now()/1000){
   return days+' 天'+(h?' '+h+' 小时':'')+'后重置'
 }
 
-function quotaLines(windows){
+function quotaLines(windows,opts={}){
+  const precise=opts?.precise===true;
   return windows.map(window=>{
     const remaining=Math.round(window.remainingPercent);
     const line=document.createElement('span');
     line.className='quota-window'+(remaining<=15?' alert':'');
     const value=document.createElement('strong');
-    value.textContent=numberFormat.format(remaining)+'%';
-    line.append(quotaWindowName(window.windowDurationMins)+' ',value);
+    value.textContent=formatQuotaPercent(window.remainingPercent,precise);
+    line.append(quotaWindowName(window.windowDurationMins,window)+' ',value);
     if(Number.isFinite(window.resetsAt)){
-      line.title='重置时间：'+new Date(window.resetsAt*1000).toLocaleString('zh-CN');
+      const tips=[];
+      if(Number.isFinite(window.windowStartAt))tips.push('窗口开始：'+new Date(window.windowStartAt*1000).toLocaleString('zh-CN'));
+      tips.push('重置时间：'+new Date(window.resetsAt*1000).toLocaleString('zh-CN'));
+      if(precise)tips.push('无周额度限制');
+      line.title=tips.join(' · ');
       const reset=document.createElement('span');
       reset.className='quota-reset';
       reset.textContent=resetIn(window.resetsAt);
@@ -333,7 +307,8 @@ function quotaAge(seconds){
   return minutes<1?'刚刚':minutes<60?minutes+' 分钟前':minutes<1440?Math.round(minutes/60)+' 小时前':Math.round(minutes/1440)+' 天前'
 }
 
-function quotaShortWindow(minutes){
+function quotaShortWindow(minutes,win=null){
+  if(typeof win?.shortWindowLabel==='string'&&win.shortWindowLabel.trim())return win.shortWindowLabel.trim();
   if(minutes%1440===0)return (minutes/1440)+'d';
   if(minutes%60===0)return (minutes/60)+'h';
   return minutes+'m'
@@ -342,21 +317,29 @@ function quotaShortWindow(minutes){
 function updateQuotaSummaryPill(host,windows,fallbackText=''){
   const pill=$('quota-pill-'+host),winEl=$('quota-pill-'+host+'-win'),valEl=$('quota-pill-'+host+'-val');
   if(!pill||!valEl)return;
+  const label=host==='claude'?'Claude':host==='antigravity'?'Antigravity':host==='aiden_neon'?'Gemini Neon (Aiden)':'Codex';
+  const action='查看 '+label+' 额度消耗';
   if(Array.isArray(windows)&&windows.length){
     let tight=windows[0];
     for(const w of windows){if(Number(w.remainingPercent)<Number(tight.remainingPercent))tight=w}
     const pct=Math.round(Number(tight.remainingPercent));
     const low=Number.isFinite(pct)&&pct<=15;
     pill.className='quota-pill'+(low?' low':'');
-    if(winEl)winEl.textContent=quotaShortWindow(tight.windowDurationMins);
+    if(winEl)winEl.textContent=quotaShortWindow(tight.windowDurationMins,tight);
     valEl.textContent=numberFormat.format(pct)+'%';
-    const label=host==='claude'?'Claude':host==='antigravity'?'Antigravity':'Codex';
-    pill.title=label+'：'+windows.map(w=>quotaWindowName(w.windowDurationMins)+' '+numberFormat.format(Math.round(w.remainingPercent))+'%').join(' · ');
+    globalThis.Tatai?.quotaUsage?.updateLimit(host,valEl.textContent);
+    const precise=host==='aiden_neon';
+    pill.setAttribute?.('aria-label',action+'，'+quotaWindowName(tight.windowDurationMins,tight)+'剩余 '+valEl.textContent);
+    const summary=windows.map(w=>quotaWindowName(w.windowDurationMins,w)+' '+formatQuotaPercent(w.remainingPercent,precise)+(precise&&Number.isFinite(w.resetsAt)?' · '+resetIn(w.resetsAt):'')).join(' · ');
+    pill.title=label+'：'+summary+(precise?'（无周额度限制）':'');
     return
   }
   pill.className='quota-pill unavailable';
   if(winEl)winEl.textContent='';
-  valEl.textContent=fallbackText||'--'
+  valEl.textContent=fallbackText||'--';
+  pill.title=action;
+  pill.setAttribute?.('aria-label',action);
+  globalThis.Tatai?.quotaUsage?.updateLimit(host,valEl.textContent)
 }
 
 async function loadClaudeUsage(force=false){
@@ -421,6 +404,75 @@ async function loadClaudeUsage(force=false){
   }
 }
 
+async function loadAidenUsage(force=false){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  const container=$('aiden_neon-quota-windows');
+  if(!container)return;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const stale=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
+  const forced=force===true;
+  if(forced){
+    container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'正在同步配额…'}));
+    updateQuotaSummaryPill('aiden_neon',null,'…')
+  }
+  try{
+    const response=await fetch('/api/aiden-usage-limits'+(forced?'?refresh=1':''),{cache:'no-store'});
+    if(stale())return;
+    if(response.status===404){
+      quotaInstalledHosts.aiden_neon=false;
+      quotaHasWindows.aiden_neon=false;
+      quotaCliMissing.aiden_neon=true;
+      syncQuotaVisibility();
+      return
+    }
+    if(!response.ok)throw Error('aiden usage');
+    const data=await readJson(response);
+    if(stale())return;
+    const installed=Boolean(data.installed||data.windows?.length);
+    quotaInstalledHosts.aiden_neon=installed;
+    quotaHasWindows.aiden_neon=Boolean(data.windows?.length);
+    quotaCliMissing.aiden_neon=!installed;
+    if(!installed){
+      updateQuotaSummaryPill('aiden_neon',null,'--');
+      syncQuotaVisibility();
+      return
+    }
+    if(data.windows?.length){
+      updateQuotaSummaryPill('aiden_neon',data.windows);
+      const age=document.createElement('button');
+      age.type='button';
+      age.className='quota-age quota-jump';
+      age.title='点击立即从 Aiden 本地网关刷新 gemini-4-neon 最新 24 小时额度（无周额度限制）';
+      age.textContent='更新于 '+quotaAge(data.updatedAt||Date.now()/1000);
+      age.addEventListener('click',()=>loadAidenUsage(true));
+      container.replaceChildren(...quotaLines(data.windows,{precise:true}),age);
+      syncQuotaVisibility();
+      return
+    }
+    updateQuotaSummaryPill('aiden_neon',null,'--');
+    const hint=Object.assign(document.createElement('span'),{
+      className:'quota-unavailable',
+      textContent:data.gatewayOffline?'Aiden 本地网关未启动':'暂时无法读取配额',
+    });
+    const sync=document.createElement('button');
+    sync.type='button';
+    sync.className='quota-jump';
+    sync.textContent='点此同步';
+    sync.title='点击连接 Aiden 本地网关并读取 gemini-4-neon 24 小时额度';
+    sync.addEventListener('click',()=>loadAidenUsage(true));
+    container.replaceChildren(hint,sync);
+    syncQuotaVisibility()
+  }catch(e){
+    if(stale())return;
+    quotaHasWindows.aiden_neon=false;
+    if(quotaInstalledHosts.aiden_neon===true){
+      updateQuotaSummaryPill('aiden_neon',null,'--');
+      container.replaceChildren(Object.assign(document.createElement('span'),{className:'quota-unavailable',textContent:'暂时无法读取配额'}));
+    }
+    syncQuotaVisibility()
+  }
+}
+
 async function loadUsageLimits(){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
   const container=$('quota-windows');
@@ -442,7 +494,10 @@ async function loadUsageLimits(){
       return
     }
     updateQuotaSummaryPill('codex',data.windows);
-    container.replaceChildren(...quotaLines(data.windows));
+    const age=Number.isFinite(data.updatedAt)?Object.assign(document.createElement('span'),{
+      className:'quota-age',textContent:'更新于 '+quotaAge(data.updatedAt),
+    }):null;
+    container.replaceChildren(...quotaLines(data.windows),...(age?[age]:[]));
     syncQuotaVisibility()
   }catch(e){
     if(stale())return;

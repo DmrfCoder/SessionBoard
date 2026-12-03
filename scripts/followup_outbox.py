@@ -42,6 +42,15 @@ CREATE INDEX IF NOT EXISTS idx_board_outbox_session
   ON board_outbox(session_id, landed, created_at);
 '''
 
+_WORKFLOW_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS workflow_outbox(
+  request_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  display_text TEXT NOT NULL,
+  read_only INTEGER NOT NULL DEFAULT 0
+);
+'''
+
 _cache_lock = threading.Lock()
 _write_gen = 0
 _stamp_cache = {'fp': None, 'by_session': {}, 'items_by_session': {}, 'raw_by_session': {}}
@@ -141,6 +150,15 @@ def _unlanded_snapshot():
     rows = _readonly_rows(
         'SELECT * FROM board_outbox WHERE landed=0 ORDER BY session_id, created_at, request_id'
     )
+    workflow = {}
+    if any(row['request_id'].startswith('workflow_') for row in rows):
+        workflow = {
+            row['request_id']: row for row in _readonly_rows(
+                'SELECT workflow_outbox.* FROM workflow_outbox JOIN board_outbox USING(request_id) WHERE board_outbox.landed=0'
+            )
+        }
+    for row in rows:
+        row.update(workflow.get(row['request_id'], {}))
     raw_by_session = {}
     items_by_session = {}
     for row in rows:
@@ -196,6 +214,21 @@ def has_unlanded(session_id):
     if not session_id:
         return False
     return session_id in _unlanded_stamps()
+
+
+def request_session(request_id):
+    rows = _readonly_rows('SELECT session_id FROM workflow_outbox WHERE request_id=?', (request_id,))
+    if not rows:
+        rows = _readonly_rows('SELECT session_id FROM board_outbox WHERE request_id=?', (request_id,))
+    return rows[0]['session_id'] if rows else None
+
+
+def request_status(session_id, request_id):
+    rows = _readonly_rows('SELECT state,landed FROM board_outbox WHERE session_id=? AND request_id=?',
+                          (session_id, request_id))
+    if rows:
+        return {'status': rows[0]['state'], 'landed': bool(rows[0]['landed'])}
+    return None
 
 
 def has_request(session_id, request_id):
@@ -254,7 +287,7 @@ def format_public(row):
         quote = None
     return {
         'requestId': row['request_id'],
-        'text': row['text'] or '',
+        'text': row.get('display_text') or row['text'] or '',
         'imageIds': image_ids,
         'images': [
             {'url': f'/api/sessions/{session_id}/uploads/{iid}', 'alt': f'图片 {i + 1}'}
@@ -289,6 +322,7 @@ def upsert(
     baseline_count=0,
     baseline_matches=0,
     retry_of=None,
+    workflow=None,
     now=None,
 ):
     """Persist an accepted board follow-up; atomically supersede `retry_of` if given."""
@@ -301,6 +335,8 @@ def upsert(
     stopped_int = 1 if stopped else 0
     err = str(error)[:800] if error else None
     with closing(_writable_db()) as db:
+        if workflow is not None:
+            db.executescript(_WORKFLOW_SCHEMA)
         db.execute('BEGIN IMMEDIATE')
         if isinstance(retry_of, str) and retry_of and retry_of != request_id:
             db.execute(
@@ -334,18 +370,27 @@ def upsert(
                 ts,
             ),
         )
+        if workflow is not None:
+            db.execute(
+                'INSERT OR IGNORE INTO workflow_outbox(request_id, session_id, display_text, read_only) VALUES(?,?,?,?)',
+                (request_id, session_id, workflow['display_text'], int(workflow['read_only'])),
+            )
         db.commit()
         saved = db.execute(
             'SELECT * FROM board_outbox WHERE request_id=?', (request_id,)
         ).fetchone()
     _bump_cache()
-    return format_public(dict(saved))
+    row = dict(saved)
+    if workflow is not None:
+        row['display_text'] = workflow['display_text']
+    return format_public(row)
 
 
 def update_state(request_id, session_id, *, state, stopped=False, error=None, now=None):
-    """Update an existing unlanded outbox row; no-op without DB creation if absent or unchanged."""
+    """Update a receipt, retaining terminal failures for landed workflow messages."""
     if not request_id or not session_id or state not in ALL_STATES:
         return None
+    keep_terminal = request_id.startswith('workflow_') and state in {'failed', 'canceled'}
     try:
         stopped_int = 1 if stopped else 0
         err = str(error)[:800] if error else None
@@ -361,7 +406,7 @@ def update_state(request_id, session_id, *, state, stopped=False, error=None, no
         if not rows:
             return None
         row = rows[0]
-        if int(row['landed'] or 0) != 0:
+        if int(row['landed'] or 0) != 0 and not keep_terminal:
             return None
         if (row['state'], int(row['stopped'] or 0), row['error']) == (state, stopped_int, err):
             return False
@@ -370,8 +415,8 @@ def update_state(request_id, session_id, *, state, stopped=False, error=None, no
             db.execute('BEGIN IMMEDIATE')
             cur = db.execute(
                 'UPDATE board_outbox SET state=?, stopped=?, error=?, updated_at=? '
-                'WHERE request_id=? AND session_id=? AND landed=0',
-                (state, stopped_int, err, ts, request_id, session_id),
+                'WHERE request_id=? AND session_id=? AND (landed=0 OR ?)',
+                (state, stopped_int, err, ts, request_id, session_id, keep_terminal),
             )
             db.commit()
             changed = cur.rowcount > 0
@@ -439,9 +484,17 @@ def list_unlanded(session_id):
     return [_clone_public(item) for item in items]
 
 
-def list_unlanded_by_session():
+def list_unlanded_by_session(*, for_recovery=False):
     """Return `{session_id: [public_outbox_item, ...]}` across all sessions (read-only, memory-cached)."""
-    items_by_session = _unlanded_snapshot()[1]
+    _, items_by_session, raw_by_session = _unlanded_snapshot()
+    if for_recovery:
+        return {
+            sid: [
+                dict(format_public(row), text=row['text'], workflow_read_only=bool(row.get('read_only')))
+                for row in rows
+            ]
+            for sid, rows in raw_by_session.items()
+        }
     return {
         sid: [_clone_public(item) for item in items]
         for sid, items in items_by_session.items()

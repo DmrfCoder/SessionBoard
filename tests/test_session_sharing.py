@@ -132,6 +132,7 @@ class ShareRouteIsolationTest(unittest.TestCase):
             '/api/host-icons/antigravity.png',
             f'/api/sessions/{SID_1}/messages',
             f'/api/sessions/{SID_1}/messages?since=5',
+            f'/api/sessions/{SID_1}/messages?since=5&rev=12&stamp=12345%3Arunning%3Ao1%3A1796105619.123456%3Aabcdef',
             f'/api/sessions/{SID_1}/followup',
             f'/api/sessions/{SID_1}/questions',
             f'/api/sessions/{SID_1}/images/0/0',
@@ -142,6 +143,7 @@ class ShareRouteIsolationTest(unittest.TestCase):
         # Forbidden read routes (other session, session list, approvals, file preview, shares, remote, admin).
         for path in (
             '/api/sessions',
+            '/api/ui-preferences',
             '/api/summary',
             '/api/models',
             '/api/projects',
@@ -178,6 +180,7 @@ class ShareRouteIsolationTest(unittest.TestCase):
 
         # Sensitive write routes ALWAYS 403 even in chat mode.
         for path in (
+            '/api/ui-preferences',
             f'/api/sessions/{SID_2}/followup',
             f'/api/sessions/{SID_1}/interrupt',
             f'/api/sessions/{SID_1}/approval',

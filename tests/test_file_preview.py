@@ -3,6 +3,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,6 +35,49 @@ PNG_BYTES = (
 )
 SVG_BYTES = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>'
 PDF_BYTES = b'%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n'
+
+
+class HtmlAssetShimTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is required to execute the HTML asset shim')
+    def test_scans_in_each_ready_state_and_requests_only_local_references(self):
+        script = file_preview._HTML_ASSET_SHIM.removeprefix('<script>').removesuffix('</script>')
+        check = subprocess.run(['node', '-e', r'''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const localPaths = ['figures/diagram.png', 'file:///work/diagram.png', 'FILE://localhost/work/diagram.png'];
+const otherPaths = ['https://example.invalid/a.png', '//example.invalid/a.png', 'file://remote/work/diagram.png',
+  'data:image/png;base64,AA==', 'blob:preview', '#image'];
+for (const readyState of ['loading', 'interactive', 'complete']) {
+  const requests = [];
+  const listeners = new Map();
+  const img = src => ({tagName: 'IMG', nodeType: 1, dataset: {}, getAttribute: () => src});
+  const images = localPaths.concat(otherPaths).map(img);
+  let onMutations, observedBody;
+  const document = {readyState, body: {}, querySelectorAll: () => images,
+    addEventListener: (type, callback) => listeners.set(type, callback)};
+  vm.runInNewContext(script, {
+    document,
+    window: {addEventListener() {}, parent: {postMessage: message => requests.push(message.path)}},
+    MutationObserver: class {
+      constructor(callback) { onMutations = callback; }
+      observe(body) { observedBody = body; }
+    },
+  });
+  if (readyState === 'loading') {
+    assert.equal(requests.length, 0);
+    assert.equal(observedBody, undefined);
+    listeners.get('DOMContentLoaded')();
+  } else {
+    assert.equal(listeners.has('DOMContentLoaded'), false);
+  }
+  assert.deepEqual(requests, localPaths);
+  assert.equal(observedBody, document.body);
+  onMutations([{addedNodes: [img('figures/dynamic.png')]}]);
+  assert.deepEqual(requests, [...localPaths, 'figures/dynamic.png']);
+}
+'''], input=script, capture_output=True, text=True, timeout=10)
+        self.assertEqual(check.returncode, 0, check.stderr)
 
 
 class FilePreviewHttpTests(unittest.TestCase):
@@ -557,6 +602,29 @@ class FilePreviewHttpTests(unittest.TestCase):
         st_dir, _, dir_data = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(self.workspace), safe="")}')
         self.assertEqual(st_dir, 200)
         self.assertNotIn('hang.pipe', [e['name'] for e in dir_data['entries']])
+
+    def test_html_keeps_large_subdirectory_image_for_authorized_raw_preview(self):
+        report = self.workspace / 'reports' / 'index.html'
+        relative_image = 'figures/diagram 01.png'
+        image = report.parent / relative_image
+        image.parent.mkdir(parents=True)
+        content = PNG_BYTES.ljust(file_preview.MAX_HTML_ASSET_BYTES + 100, b'\0')
+        image.write_bytes(content)
+        report.write_text(f'<html><head></head><body><img src="{relative_image}"></body></html>', encoding='utf-8')
+
+        status, _, meta = self.get(f'/api/sessions/{self.sid}/file?path={quote(str(report), safe="")}')
+        self.assertEqual(status, 200, meta)
+        self.assertIn(file_preview._HTML_ASSET_SHIM, meta['bundled_html'])
+        self.assertIn(f'src="{relative_image}"', meta['bundled_html'])
+        for path in (relative_image, image.as_uri(), image.as_uri().replace('file:///', 'file://localhost/', 1)):
+            with self.subTest(path=path):
+                status, headers, raw = self.get(
+                    f'/api/sessions/{self.sid}/file-raw?path={quote(path, safe="")}'
+                    f'&base={quote(str(report.parent), safe="")}'
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['content-type'], 'image/png')
+                self.assertEqual(raw, content)
 
     def test_codex_visualizations_allowed_while_host_auth_credentials_blocked(self):
         vis_file = (

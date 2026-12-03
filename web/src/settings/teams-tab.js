@@ -4,9 +4,13 @@
 
 import {fetchTeamsCatalog, saveTeamsCatalog} from './api.js';
 import {clear, el, noticeBox} from './dom.js';
+import {defaultFinalGate, renderFinalGateEditor} from './final-gate.js';
 
 const COLOR_OPTIONS = [
   ['#2563eb', '皇家蓝'],
+  ['#1e3a8a', '深靛蓝'],
+  ['#0284c7', '天蓝'],
+  ['#16a34a', '草绿'],
   ['#059669', '翡翠绿'],
   ['#7c3aed', '深紫罗兰'],
   ['#d97757', '琥珀橙'],
@@ -14,6 +18,7 @@ const COLOR_OPTIONS = [
   ['#db2777', '玫瑰红'],
   ['#d97706', '暖金黄'],
   ['#dc2626', '珊瑚红'],
+  ['#ea580c', '烈焰橙'],
 ];
 
 const HOST_OPTIONS = [
@@ -34,13 +39,46 @@ const PERM_OPTIONS = [
   ['standard', '标准审批执行'],
 ];
 
+const TEAM_LEVEL_OPTIONS = [
+  ['', '不指定职级'],
+  ['3-1', '3-1 高级架构师'],
+  ['2-2', '2-2 方向骨干'],
+  ['2-1', '2-1 独立研发'],
+  ['1-2', '1-2 校招执行'],
+];
+
+const SESSION_POLICY_OPTIONS = [
+  ['auto', '自动分层（推荐：只读冷启，执行同轮复用/跨轮高水位重置）'],
+  ['reuse', '持续复用原会话'],
+  ['fresh', '每次派单新开会话'],
+];
+
+function normalizeSessionPolicy(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return v === 'reuse' || v === 'fresh' ? v : 'auto';
+}
+
+function normalizeTeamDefaults(list, {isPresetList = false} = {}) {
+  if (!Array.isArray(list)) return [];
+  for (const entry of list) {
+    const roles = isPresetList ? entry?.roles : [entry];
+    if (!Array.isArray(roles)) continue;
+    for (const role of roles) {
+      if (!role || typeof role !== 'object') continue;
+      role.session_policy = normalizeSessionPolicy(role.session_policy);
+      role.level = TEAM_LEVEL_OPTIONS.some(([value]) => value === role.level) ? role.level : '';
+    }
+  }
+  return list;
+}
+
 const EFFORT_OPTIONS = [
   ['', '自动'],
   ['low', '低'],
   ['medium', '中'],
   ['high', '高'],
   ['xhigh', '超高'],
-  ['max', '最大'],
+  ['max', '极高'],
 ];
 
 const AGY_MODEL_FAMILIES = [
@@ -54,12 +92,12 @@ const AGY_MODEL_FAMILIES = [
 
 const EFFORT_LABEL_MAP = {
   '': '默认思考',
-  minimal: '极低',
+  minimal: '极简',
   low: '低',
   medium: '中',
   high: '高',
   xhigh: '超高',
-  max: '最大',
+  max: '极高',
 };
 
 function splitAgyModelEffort(modelId, fallbackEffort = '') {
@@ -112,7 +150,9 @@ function makeBlankRole(index = 1) {
     harness: 'auto',
     model: '',
     effort: 'high',
+    level: '',
     permission_mode: 'write',
+    session_policy: 'auto',
     can_delegate: false,
     review_gate: false,
     pause_after: false,
@@ -120,9 +160,10 @@ function makeBlankRole(index = 1) {
   };
 }
 
-function makeSelect(doc, options, currentVal, onChange, className = 'cn-select') {
+function makeSelect(doc, options, currentVal, onChange, className = 'cn-select', extraOpts = null) {
   const sel = el(doc, 'select', {
     className,
+    ...(extraOpts || {}),
     on: {change: () => onChange(sel.value)},
   });
   const hasCurrent = options.some(([val]) => val === (currentVal || ''));
@@ -205,8 +246,8 @@ export function createTeamsTab({net, doc, onNotify}) {
     }
     lastServerSig = nextSig;
     initialized = true;
-    presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [];
-    roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : [];
+    presets = normalizeTeamDefaults(Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [], {isPresetList: true});
+    roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : []);
     hostHints = res.data?.host_hints || {};
     if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
     render();
@@ -224,8 +265,8 @@ export function createTeamsTab({net, doc, onNotify}) {
       render();
       return;
     }
-    presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : presets;
-    roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : roleLibrary;
+    presets = normalizeTeamDefaults(Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : presets, {isPresetList: true});
+    roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : roleLibrary);
     lastServerSig = JSON.stringify({presets, roles: roleLibrary});
     dirty = false;
     if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
@@ -247,8 +288,8 @@ export function createTeamsTab({net, doc, onNotify}) {
       render();
       return;
     }
-    presets = Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [];
-    roleLibrary = Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : [];
+    presets = normalizeTeamDefaults(Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [], {isPresetList: true});
+    roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : []);
     lastServerSig = JSON.stringify({presets, roles: roleLibrary});
     dirty = false;
     activePresetIdx = 0;
@@ -274,6 +315,9 @@ export function createTeamsTab({net, doc, onNotify}) {
     const card = el(doc, 'div', {className: 'tm-role-card' + (isEnabled ? '' : ' is-disabled'), dataset: {tone: role.color || '#2563eb'}});
     const titleStrong = el(doc, 'strong', {}, role.name || role.mention);
     const mentionChip = el(doc, 'span', {className: 'tm-mention-chip'}, `@${role.mention}`);
+    const levelBadge = role.level
+      ? el(doc, 'span', {className: 'team-level-badge', dataset: {level: role.level}}, role.level)
+      : null;
     const disabledBadge = isEnabled ? null : el(doc, 'span', {className: 'tm-disabled-chip'}, '已关闭（可选开启）');
 
     const head = el(
@@ -287,6 +331,7 @@ export function createTeamsTab({net, doc, onNotify}) {
         el(doc, 'span', {className: 'tm-step-num'}, preset.mode === 'pipeline' ? `第 ${rIdx + 1} 棒` : `成员 ${rIdx + 1}`),
         titleStrong,
         mentionChip,
+        levelBadge,
         disabledBadge,
       ),
       el(
@@ -541,6 +586,40 @@ export function createTeamsTab({net, doc, onNotify}) {
     );
     card.append(row3);
 
+    // Row 3b: Session context policy and level
+    const policyRow = el(
+      doc,
+      'label',
+      {className: 'tm-field tm-field-full'},
+      el(doc, 'span', {className: 'tm-field-label'}, '会话上下文策略'),
+      makeSelect(
+        doc,
+        SESSION_POLICY_OPTIONS,
+        normalizeSessionPolicy(role.session_policy),
+        (v) => {
+          role.session_policy = normalizeSessionPolicy(v);
+          dirty = true;
+        },
+        'cn-select',
+        {
+          name: 'session_policy',
+          dataset: {roleField: 'session_policy'},
+        },
+      ),
+    );
+    const levelField = el(
+      doc,
+      'label',
+      {className: 'tm-field'},
+      el(doc, 'span', {className: 'tm-field-label'}, '能力职级'),
+      makeSelect(doc, TEAM_LEVEL_OPTIONS, role.level, (v) => {
+        role.level = v;
+        dirty = true;
+        render();
+      }, 'cn-select', {name: 'level', dataset: {roleField: 'level'}}),
+    );
+    card.append(el(doc, 'div', {className: 'tm-grid-2'}, policyRow, levelField));
+
     // Row 4: Generic switches
     const switches = el(
       doc,
@@ -722,6 +801,8 @@ export function createTeamsTab({net, doc, onNotify}) {
                 coordinator_role: 'agent-1',
                 max_hops: 6,
                 max_revisions: 2,
+                max_role_cycles: 4,
+                final_gate: defaultFinalGate(),
                 roles: [makeBlankRole(1), makeBlankRole(2)],
               });
               activePresetIdx = presets.length - 1;
@@ -874,7 +955,7 @@ export function createTeamsTab({net, doc, onNotify}) {
             el(doc, 'span', {className: 'tm-field-label'}, '默认主控角色'),
             makeSelect(
               doc,
-              active.roles.map((r) => [r.mention, `${r.name} (@${r.mention})`]),
+              active.roles.map((r) => [r.mention, `${r.name} (@${r.mention})${r.level ? ` 【${r.level}】` : ''}`]),
               active.coordinator_role || active.roles[0]?.mention || '',
               (v) => {
                 active.coordinator_role = v;
@@ -898,11 +979,31 @@ export function createTeamsTab({net, doc, onNotify}) {
             type: 'number',
             className: 'cn-input',
             min: 1,
-            max: 16,
+            max: 40,
             value: active.max_hops ?? 6,
             on: {
               input: (e) => {
                 active.max_hops = Number(e.target.value) || 6;
+                dirty = true;
+              },
+            },
+          }),
+        ),
+        el(
+          doc,
+          'label',
+          {className: 'tm-field'},
+          el(doc, 'span', {className: 'tm-field-label'}, '单角色连续执行熔断上限（0=不限）'),
+          el(doc, 'input', {
+            type: 'number',
+            className: 'cn-input',
+            min: 0,
+            max: 20,
+            value: active.max_role_cycles ?? 4,
+            on: {
+              input: (e) => {
+                const v = Number(e.target.value);
+                active.max_role_cycles = Number.isFinite(v) ? Math.max(0, Math.min(20, Math.round(v))) : 4;
                 dirty = true;
               },
             },
@@ -929,6 +1030,9 @@ export function createTeamsTab({net, doc, onNotify}) {
         ),
       ),
     );
+    if (active.mode === 'dynamic') {
+      metaCard.append(renderFinalGateEditor(doc, active, () => { dirty = true; }));
+    }
     rootEl.append(metaCard);
 
     // Role list section
@@ -949,6 +1053,7 @@ export function createTeamsTab({net, doc, onNotify}) {
             const picked = roleLibrary[Number(libSelect.value)];
             if (!picked) return;
             const cloned = deepClone(picked);
+            cloned.session_policy = normalizeSessionPolicy(cloned.session_policy);
             const existingMentions = new Set(active.roles.map((r) => r.mention.toLowerCase()));
             if (existingMentions.has(cloned.mention.toLowerCase())) {
               cloned.mention = `${cloned.mention}-${active.roles.length + 1}`;
@@ -962,7 +1067,7 @@ export function createTeamsTab({net, doc, onNotify}) {
       });
       libSelect.append(el(doc, 'option', {value: ''}, '＋ 从角色原型库快速添加…'));
       roleLibrary.forEach((tpl, idx) => {
-        libSelect.append(el(doc, 'option', {value: String(idx)}, `${tpl.name} (@${tpl.mention} · ${tpl.host})`));
+        libSelect.append(el(doc, 'option', {value: String(idx)}, `${tpl.name} (@${tpl.mention} · ${tpl.host})${tpl.level ? ` 【${tpl.level}】` : ''}`));
       });
       addLeft.append(libSelect);
     }

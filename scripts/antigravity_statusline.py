@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 DATA_DIR = Path(os.environ.get('SESSION_BOARD_DATA_DIR') or Path.home() / '.codex' / 'session-board-ui')
 USAGE_PATH = DATA_DIR / 'antigravity-plan-usage.json'
@@ -137,7 +138,7 @@ def _same_windows(left, right):
     return True
 
 
-def record(payload, path=USAGE_PATH, now=None):
+def record(payload, path=USAGE_PATH, now=None, force=False):
     """Persist fresh Antigravity quota windows when changed or older than REFRESH_SECONDS."""
     found = windows(payload, now=now)
     if not found:
@@ -149,7 +150,7 @@ def record(payload, path=USAGE_PATH, now=None):
         previous = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         previous = {}
-    if (isinstance(previous, dict) and _same_windows(previous.get('windows'), found)
+    if (not force and isinstance(previous, dict) and _same_windows(previous.get('windows'), found)
             and previous.get('planTier') == tier
             and now - (_number(previous.get('sampledAt')) or 0) < REFRESH_SECONDS):
         return False
@@ -285,6 +286,151 @@ def remove_user_status_line(data, home=None):
     return {'removed': removed}
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _discover_local_hubs(home=None):
+    base = (Path(home) if home else Path.home()) / '.gemini'
+    candidates = []
+    for app_name in ('antigravity', 'antigravity-ide', 'antigravity-cli'):
+        daemon_dir = base / app_name / 'daemon'
+        if not daemon_dir.is_dir():
+            continue
+        try:
+            for item in daemon_dir.glob('hub_*.json'):
+                try:
+                    candidates.append((item.stat().st_mtime, item))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    hubs = []
+    seen = set()
+    for _, path in candidates:
+        try:
+            info = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        pid = info.get('pid')
+        port = info.get('httpPort')
+        token = info.get('csrfToken')
+        if not _pid_alive(pid):
+            continue
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            continue
+        if not isinstance(token, str) or not token.strip():
+            continue
+        key = (port, token.strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        hubs.append({'port': port, 'csrf_token': token.strip(), 'pid': pid})
+    return hubs
+
+
+def _payload_from_user_status(body, now=None):
+    user_status = body.get('userStatus') if isinstance(body, dict) else None
+    if not isinstance(user_status, dict):
+        return None
+    plan_tier = None
+    user_tier = user_status.get('userTier')
+    if isinstance(user_tier, dict) and isinstance(user_tier.get('name'), str) and user_tier['name'].strip():
+        plan_tier = user_tier['name'].strip()
+    if not plan_tier:
+        plan_status = user_status.get('planStatus')
+        plan_info = plan_status.get('planInfo') if isinstance(plan_status, dict) else None
+        if isinstance(plan_info, dict) and isinstance(plan_info.get('planName'), str) and plan_info['planName'].strip():
+            plan_tier = plan_info['planName'].strip()
+    cascade = user_status.get('cascadeModelConfigData')
+    configs = cascade.get('clientModelConfigs') if isinstance(cascade, dict) else None
+    if not isinstance(configs, list):
+        return None
+    now = time.time() if now is None else now
+    quota = {}
+    for idx, cfg in enumerate(configs):
+        if not isinstance(cfg, dict):
+            continue
+        qinfo = cfg.get('quotaInfo')
+        if not isinstance(qinfo, dict):
+            continue
+        remaining_fraction = _number(qinfo.get('remainingFraction'))
+        if remaining_fraction is None:
+            continue
+        label = cfg.get('label') if isinstance(cfg.get('label'), str) and cfg['label'].strip() else None
+        if not label:
+            moa = cfg.get('modelOrAlias')
+            if isinstance(moa, dict):
+                raw_id = moa.get('model') or moa.get('alias')
+                if isinstance(raw_id, str) and raw_id.strip():
+                    label = raw_id.strip()
+        key = label or f'model-{idx}'
+        if key in quota:
+            key = f'{key}#{idx}'
+        entry = {'remaining_fraction': remaining_fraction}
+        reset_time = qinfo.get('resetTime')
+        if isinstance(reset_time, str) and reset_time.strip():
+            entry['reset_time'] = reset_time.strip()
+            reset_epoch = _epoch(reset_time)
+            if reset_epoch is not None and reset_epoch > now:
+                entry['reset_in_seconds'] = reset_epoch - now
+        quota[key] = entry
+    if not quota:
+        return None
+    payload = {'quota': quota}
+    if plan_tier:
+        payload['plan_tier'] = plan_tier
+    return payload
+
+
+def sample_from_local_hub(usage_file, *, home=None, timeout=2.5, urlopen=None, now=None, force=False):
+    """Query Antigravity desktop Language Server Hub `GetUserStatus` for live plan quota."""
+    if home is None and urlopen is None and os.environ.get('TATAI_TEST_GUARD_LOG'):
+        return False
+    hubs = _discover_local_hubs(home=home)
+    if not hubs:
+        return False
+    opener = urlopen or urllib.request.urlopen
+    for hub in hubs:
+        url = f"http://127.0.0.1:{hub['port']}/exa.language_server_pb.LanguageServerService/GetUserStatus"
+        req = urllib.request.Request(
+            url,
+            data=b'{}',
+            headers={
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': hub['csrf_token'],
+            },
+            method='POST',
+        )
+        try:
+            with opener(req, timeout=timeout) as resp:
+                raw = resp.read()
+            body = json.loads(raw.decode('utf-8'))
+        except Exception:
+            continue
+        payload = _payload_from_user_status(body, now=now)
+        if not payload:
+            continue
+        found = windows(payload, now=now)
+        if not found:
+            continue
+        record(payload, usage_file, now=now, force=force)
+        return True
+    return False
+
+
 def _resolve_cli(cli=None):
     if cli and os.access(cli, os.X_OK):
         return str(cli)
@@ -313,10 +459,14 @@ def sample_now(data=DATA_DIR, *, cli=None, home=None, timeout=6.0, force=False):
         _probe_state['running'] = True
         _probe_state['last_at'] = now
     try:
+        if sample_from_local_hub(usage_file, home=home, timeout=min(float(timeout), 2.5), force=force):
+            with _probe_lock:
+                _probe_state.update(running=False, cli_missing=False, auth_required=False)
+            return probe_Snapshot(usage_file)
         agy = _resolve_cli(cli)
         if not agy:
             with _probe_lock:
-                _probe_state.update(cli_missing=True, auth_required=False)
+                _probe_state.update(running=False, cli_missing=True, auth_required=False)
             return probe_Snapshot(usage_file)
         script = data / INSTALLED_SCRIPT
         if not script.is_file():

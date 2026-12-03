@@ -6,7 +6,9 @@ function hydrateInitialBoardCache(){
   const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
   const cached=boardSnapshotCache.load(scope);
   if(!cached||!Array.isArray(cached.tasks)||!cached.tasks.length)return;
-  tasks=cached.tasks;
+  tasks=typeof applyPendingArchiveOverrides==='function'
+    ?applyPendingArchiveOverrides(cached.tasks,{authoritative:false})
+    :cached.tasks;
   if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=true;
   if(typeof hydratedSelectedId!=='undefined')hydratedSelectedId=cached.selected||null;
   if(cached.installedHosts&&typeof setInstalledHosts==='function')setInstalledHosts(cached.installedHosts);
@@ -30,6 +32,7 @@ const loadSecondaryBoot=()=>{
   loadModels();
   if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog();
   loadUsageLimits();
+  loadAidenUsage();
   loadClaudeUsage();
   loadAntigravityUsage()
 };
@@ -39,3 +42,4 @@ setInterval(loadClaudeUsage,60000);
 setInterval(loadAntigravityUsage,60000);
 setInterval(loadModels,300000);
 setInterval(loadUsageLimits,60000);
+setInterval(loadAidenUsage,60000);

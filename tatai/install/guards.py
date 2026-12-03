@@ -1,0 +1,176 @@
+"""Stdlib-only read-only install/upgrade/restart guards for active Multi-Agent Team runs."""
+from contextlib import closing
+import json
+import math
+from pathlib import Path
+import sqlite3
+import time
+
+DEFAULT_MAX_AGE_SECONDS = 7200
+
+
+class ActiveTeamRunsError(RuntimeError):
+    """Raised when active multi-agent team runs block a guarded install, upgrade, or restart."""
+
+    def __init__(self, message, *, runs=()):
+        super().__init__(message)
+        self.runs = [dict(r) for r in (runs or ())]
+
+
+def _open_readonly_teams_db(db_path):
+    resolved = db_path.resolve()
+    base_uri = resolved.as_uri()
+    try:
+        return sqlite3.connect(f'{base_uri}?mode=ro', uri=True, timeout=1.0)
+    except sqlite3.OperationalError:
+        return sqlite3.connect(f'{base_uri}?mode=ro&immutable=1', uri=True, timeout=1.0)
+
+
+def _resolve_active_role_name(config, state, active_role_id):
+    if isinstance(config, dict) and active_role_id:
+        roles = config.get('roles')
+        if isinstance(roles, list):
+            for role in roles:
+                if not isinstance(role, dict):
+                    continue
+                if role.get('id') == active_role_id or role.get('mention') == active_role_id:
+                    name = role.get('name')
+                    if isinstance(name, str) and name.strip():
+                        return name.strip()
+    raw_name = state.get('active_role_name') if isinstance(state, dict) else None
+    if isinstance(raw_name, str) and raw_name.strip():
+        return raw_name.strip()
+    return None
+
+
+def _collect_active_role_names(config, state, active_role_id, active_role_name):
+    """Collect unique ordered display names for active parallel or single roles."""
+    names = []
+    seen = set()
+    raw_slots = state.get('active_roles') if isinstance(state, dict) else None
+    if isinstance(raw_slots, list):
+        for slot in raw_slots:
+            if not isinstance(slot, dict):
+                continue
+            rid = slot.get('role_id')
+            rid = rid.strip() if isinstance(rid, str) and rid.strip() else None
+            raw_name = slot.get('role_name')
+            display = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+            if not display and rid:
+                fallback_state = state if rid == active_role_id else slot
+                display = _resolve_active_role_name(config, fallback_state, rid) or rid
+            if display and display not in seen:
+                seen.add(display)
+                names.append(display)
+    if not names:
+        fallback = active_role_name or active_role_id
+        if fallback:
+            names.append(fallback)
+    return names
+
+
+def list_active_team_runs(data_dir, *, max_age_seconds=DEFAULT_MAX_AGE_SECONDS, now=None):
+    """Return active running multi-agent team runs from `<data_dir>/teams.sqlite3` strictly read-only."""
+    if data_dir is None:
+        return []
+    try:
+        db_path = Path(data_dir) / 'teams.sqlite3'
+        if db_path.is_symlink() or not db_path.is_file():
+            return []
+    except OSError:
+        return []
+
+    now_ts = float(time.time() if now is None else now)
+    cutoff = None
+    if max_age_seconds is not None:
+        cutoff = now_ts - max(0.0, float(max_age_seconds))
+
+    try:
+        with closing(_open_readonly_teams_db(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute('PRAGMA query_only=ON')
+            except sqlite3.Error:
+                pass
+            rows = conn.execute(
+                'SELECT root_session_id, config_json, state_json, updated_at '
+                'FROM team_sessions ORDER BY updated_at DESC'
+            ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+    active = []
+    for row in rows:
+        updated_at = row['updated_at']
+        if (
+            not isinstance(updated_at, (int, float))
+            or isinstance(updated_at, bool)
+            or not math.isfinite(updated_at)
+        ):
+            continue
+        if cutoff is not None and updated_at < cutoff:
+            continue
+        try:
+            state = json.loads(row['state_json'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(state, dict) or state.get('status') != 'running':
+            continue
+        try:
+            config = json.loads(row['config_json'])
+        except (TypeError, ValueError):
+            config = {}
+        active_role_id = state.get('active_role_id')
+        if not isinstance(active_role_id, str) or not active_role_id.strip():
+            active_role_id = None
+        active_role_name = _resolve_active_role_name(config, state, active_role_id)
+        active_roles = _collect_active_role_names(config, state, active_role_id, active_role_name)
+        if len(active_roles) >= 2:
+            active_role_name = '并行：' + '、'.join(active_roles)
+        brief = state.get('active_task_brief')
+        if isinstance(brief, str):
+            brief = ' '.join(brief.split())[:120] or None
+        else:
+            brief = None
+        active.append({
+            'session_id': row['root_session_id'],
+            'active_role_id': active_role_id,
+            'active_role_name': active_role_name,
+            'active_roles': active_roles,
+            'active_task_brief': brief,
+            'updated_at': float(updated_at),
+        })
+    return active
+
+
+def format_active_team_warning(runs):
+    """Build a concise Chinese human-readable warning summarizing active multi-agent runs."""
+    if not runs:
+        return ''
+    parts = []
+    for run in runs[:5]:
+        if not isinstance(run, dict):
+            continue
+        roles_list = [
+            r.strip() for r in (run.get('active_roles') or [])
+            if isinstance(r, str) and r.strip()
+        ]
+        raw_role_name = run.get('active_role_name')
+        if len(roles_list) >= 2 and not (isinstance(raw_role_name, str) and raw_role_name.startswith('并行：')):
+            role = '并行：' + '、'.join(roles_list)
+        else:
+            role = raw_role_name or run.get('active_role_id') or (roles_list[0] if roles_list else None) or '多智能体成员'
+        brief = run.get('active_task_brief')
+        if isinstance(brief, str) and brief.strip():
+            short_brief = brief.strip()
+            if len(short_brief) > 48:
+                short_brief = short_brief[:47].rstrip() + '…'
+            parts.append(f'{role}（{short_brief}）')
+        else:
+            parts.append(str(role))
+    suffix = f' 等 {len(runs)} 项' if len(runs) > 5 else ''
+    detail = '：' + '；'.join(parts) + suffix if parts else ''
+    return (
+        f'当前仍有 {len(runs)} 个多智能体团队任务正在执行中{detail}。'
+        '升级或重启服务会中断正在运行的后台进程。'
+    )

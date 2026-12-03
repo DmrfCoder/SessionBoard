@@ -159,17 +159,19 @@ function makeEl(tag, id = '') {
   return el;
 }
 
-test('1. Compact 1-row quota summary bar updates from all 3 hosts, marks <=15% low, and toggles breakdown detail', async () => {
+test('1. Quota buttons show each host and open the usage dashboard with working filters', async () => {
   assert.match(html, /class="mark brand-icon"[^>]*><svg viewBox="0 0 (?:16 16|24 24)"/);
   assert.ok(!html.includes("document.querySelector('.brand-icon').replaceChildren(hostIcon('claude'))"));
-  assert.match(html, /id="quota-summary-bar"[^>]*aria-expanded="false"[^>]*aria-controls="quotas-detail"/);
-  assert.match(html, /id="quotas-detail"\s+hidden/);
+  for (const host of ['codex', 'claude', 'antigravity']) {
+    assert.match(html, new RegExp('<button[^>]*id="quota-pill-' + host + '"[^>]*data-quota-host="' + host + '"'));
+  }
+  assert.match(html, /id="quota-usage-backdrop" hidden/);
 
   const elements = new Map();
   const getEl = (id) => {
     if (!elements.has(id)) {
       const el = makeEl('div', id);
-      if (id === 'quotas-detail') el.hidden = true;
+      if (id === 'quota-usage-backdrop') el.hidden = true;
       elements.set(id, el);
     }
     return elements.get(id);
@@ -198,17 +200,62 @@ test('1. Compact 1-row quota summary bar updates from all 3 hosts, marks <=15% l
     },
   };
 
+  const doc = {
+    getElementById: getEl,
+    createTextNode: value => String(value),
+    createElement(tag) {
+      const element = makeEl(tag);
+      Object.defineProperty(element, 'lastElementChild', {get: () => element.children.at(-1)});
+      element.focus = () => { doc.activeElement = element; };
+      return element;
+    },
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { this[type] = fn; },
+    removeEventListener(type) { delete this[type]; },
+  };
+  const clicks = [];
+  getEl('quota-usage-close').focus = () => { doc.activeElement = getEl('quota-usage-close'); };
+  const quotaPaths = [];
+  const breakdown = {uncachedInputTokens: 10, cacheReadTokens: 80, cacheWriteTokens: 1, outputTokens: 20};
+  const rows = [
+    {...breakdown, sessionId: 'weighted-first', title: '测试会话甲', projectId: '/Users/test/project', projectName: '<img src=x>', projectPath: '/Users/test/project', models: ['gemini'], weighted: 140, weightedShare: 0.7, tokens: 100, tokenShare: 0.25, navigable: true, mergedCount: 2, lastActiveAt: 1},
+    {...breakdown, sessionId: 'tokens-first', title: '测试会话乙', projectId: 'unknown', projectName: '未归属项目', projectPath: '', models: ['unknown'], weighted: 60, weightedShare: 0.3, tokens: 300, tokenShare: 0.75, navigable: true, mergedCount: 1},
+  ];
+  const {createQuotaUsage} = await import('../web/src/quota-usage/index.js');
+  const quotaUsage = createQuotaUsage({document: doc, net: {
+    async request(url) {
+      quotaPaths.push(url);
+      const query = new URLSearchParams(url.split('?')[1]);
+      const empty = query.get('window') === '5h';
+      const filtered = query.get('model') === 'unknown';
+      const selected = empty ? [] : filtered ? [{...rows[1], tokenShare: 1, weightedShare: 1}] : rows;
+      return {ok: true, json: async () => ({
+        ok: true, sessions: selected, projectHome: '/Users/test',
+        projects: selected.map(row => ({...row, id: row.projectId, name: row.projectName, path: row.projectPath, sessionCount: 1})),
+        totals: {...breakdown, weighted: 200, tokens: 400, sessionCount: selected.length},
+        models: empty ? [] : [
+          {id: 'gemini', label: 'gemini', ...rows[0]}, {id: 'unknown', label: '未标注模型', ...rows[1]},
+        ],
+      })};
+    },
+  }});
   const scope = {
     Date, Math, Number, Object, Array, Map, Set, JSON,
     numberFormat: new Intl.NumberFormat('zh-CN'),
     setTimeout() { return 1; },
     clearTimeout() {},
     $: getEl,
-    document: {createElement: makeEl, querySelectorAll: () => []},
-    fetch: async (url) => ({ok: true, text: async () => JSON.stringify(payloads[url] || {})}),
+    document: doc,
+    navigateToTask: (...args) => clicks.push(args),
+    fetch: async (url) => {
+      const payload = payloads[url.split('?')[0]] || {};
+      const windows = url.endsWith('?refresh=1') ? payload.windows.map(w => ({...w, remainingPercent: 42})) : payload.windows;
+      return {ok: true, text: async () => JSON.stringify({...payload, windows})};
+    },
   };
   vm.createContext(scope);
   vm.runInContext(legacy('api.js', 'usage.js', 'composer-bindings.js'), scope);
+  scope.Tatai.quotaUsage = quotaUsage;
 
   await Promise.all([
     scope.loadUsageLimits(),
@@ -233,13 +280,109 @@ test('1. Compact 1-row quota summary bar updates from all 3 hosts, marks <=15% l
   scope.updateQuotaSummaryPill('claude', [{windowDurationMins: 300, remainingPercent: 16}]);
   assert.equal(getEl('quota-pill-claude').className, 'quota-pill');
 
-  assert.equal(getEl('quotas-detail').hidden, true);
-  getEl('quota-summary-bar').dispatch('click');
-  assert.equal(getEl('quotas-detail').hidden, false);
-  assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'true');
-  getEl('quota-summary-bar').dispatch('click');
-  assert.equal(getEl('quotas-detail').hidden, true);
-  assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'false');
+  const flushed = () => new Promise(resolve => setImmediate(resolve));
+  const query = () => new URLSearchParams(quotaPaths.at(-1).split('?')[1]);
+  const buttonContaining = (id, key, value) => getEl(id).children.find(node => node.dataset[key] === value);
+  const results = getEl('quota-usage-results');
+  for (const host of ['codex', 'claude', 'antigravity']) {
+    getEl('quota-pill-' + host).dispatch('click');
+    await flushed();
+    assert.equal(getEl('quota-usage-backdrop').hidden, false);
+    assert.equal(query().get('host'), host);
+    assert.equal(query().get('window'), '7d');
+    assert.equal(buttonContaining('quota-usage-hosts', 'quotaHostTab', host).getAttribute('aria-pressed'), 'true');
+    assert.equal(getEl(host + '-quota').hidden, false);
+  }
+  assert.equal(buttonContaining('quota-usage-hosts', 'quotaHostTab', 'antigravity').lastElementChild.textContent, '76%');
+  const agyWindows = getEl('antigravity-quota-windows');
+  agyWindows.children.at(-1).dispatch('click');
+  await flushed();
+  assert.equal(agyWindows.children[0].children[1].textContent, '42%');
+  assert.equal(getEl('quota-pill-antigravity-val').textContent, '42%');
+  assert.equal(buttonContaining('quota-usage-hosts', 'quotaHostTab', 'antigravity').lastElementChild.textContent, '42%');
+  buttonContaining('quota-usage-models', 'quotaModel', 'gemini').dispatch('click');
+  await flushed();
+  assert.equal(query().get('model'), 'gemini');
+  buttonContaining('quota-usage-hosts', 'quotaHostTab', 'claude').dispatch('click');
+  await flushed();
+  assert.equal(query().get('host'), 'claude');
+  assert.equal(query().get('model'), 'all');
+  const windows = getEl('claude-quota-windows');
+  assert.equal(windows.children[0].children[1].textContent, '100%');
+  assert.match(windows.children[0].children[2].textContent, /重置/);
+  assert.equal(windows.lastElementChild?.className || windows.children.at(-1).className, 'quota-age quota-jump');
+  windows.children.at(-1).dispatch('click');
+  await flushed();
+  assert.equal(windows.children[0].children[1].textContent, '42%');
+  assert.equal(getEl('quota-pill-claude-val').textContent, '42%');
+  assert.equal(buttonContaining('quota-usage-hosts', 'quotaHostTab', 'claude').lastElementChild.textContent, '42%');
+
+  const ranking = () => results.querySelector('.quota-usage-ranking');
+  const first = () => ranking().children[0];
+  assert.equal(first().querySelector('.quota-usage-percent').textContent, '70%');
+  assert.match(first().querySelector('.quota-usage-session-meta').textContent, /^<img src=x>/);
+  const dimension = value => buttonContaining('quota-usage-groups', 'quotaGroup', value);
+  const requests = quotaPaths.length;
+  dimension('projects').dispatch('click');
+  const topProject = () => first().querySelector('.quota-usage-project-link');
+  assert.equal(topProject().textContent, '<img src=x>');
+  const folder = first().querySelector('.quota-usage-session-meta');
+  assert.equal(folder.textContent, '~/project');
+  assert.equal(folder.title, '/Users/test/project');
+  topProject().dispatch('click');
+  assert.equal(topProject().getAttribute('aria-expanded'), 'true');
+  assert.equal(first().querySelector('.quota-usage-project-sessions').children[0]
+    .querySelector('.quota-usage-percent').textContent, '70%');
+  buttonContaining('quota-usage-metrics', 'quotaMetric', 'tokens').dispatch('click');
+  assert.equal(topProject().textContent, '未归属项目');
+  assert.equal(first().querySelector('.quota-usage-percent').textContent, '75%');
+  assert.equal(quotaPaths.length, requests);
+  dimension('sessions').dispatch('click');
+  assert.equal(quotaPaths.length, requests);
+  buttonContaining('quota-usage-metrics', 'quotaMetric', 'tokens').dispatch('click');
+  assert.equal(first().querySelector('.quota-usage-percent').textContent, '75%');
+  assert.equal(first().querySelector('.quota-usage-session-link').dataset.quotaSession, 'tokens-first');
+
+  buttonContaining('quota-usage-models', 'quotaModel', 'unknown').dispatch('click');
+  await flushed();
+  assert.equal(query().get('model'), 'unknown');
+  assert.equal(ranking().children.length, 1);
+  assert.equal(first().querySelector('.quota-usage-percent').textContent, '100%');
+
+  dimension('projects').dispatch('click');
+  buttonContaining('quota-usage-hosts', 'quotaHostTab', 'codex').dispatch('click');
+  await flushed();
+  assert.equal(dimension('projects').getAttribute('aria-pressed'), 'true');
+  buttonContaining('quota-usage-models', 'quotaModel', 'unknown').dispatch('click');
+  await flushed();
+  buttonContaining('quota-usage-windows', 'quotaWindow', '5h').dispatch('click');
+  await flushed();
+  assert.equal(dimension('projects').getAttribute('aria-pressed'), 'true');
+  assert.equal(query().get('window'), '5h');
+  assert.equal(new URLSearchParams(quotaPaths.at(-2).split('?')[1]).get('model'), 'unknown');
+  assert.equal(query().get('model'), 'all');
+  assert.match(results.querySelector('.quota-usage-status').children.join(''), /过去 5 小时没有可统计/);
+  getEl('quota-usage-refresh').dispatch('click');
+  await flushed();
+  assert.equal(query().get('refresh'), '1');
+
+  buttonContaining('quota-usage-windows', 'quotaWindow', '7d').dispatch('click');
+  await flushed();
+  topProject().dispatch('click');
+  first().querySelector('.quota-usage-project-sessions').children[0]
+    .querySelector('.quota-usage-session-link').dispatch('click');
+  assert.deepEqual(clicks, [['tokens-first', true]]);
+  assert.equal(quotaUsage.isOpen(), false);
+  assert.equal(results.children.length, 0);
+
+  await quotaUsage.open('codex');
+  doc.keydown({key: 'Escape', preventDefault() {}, stopImmediatePropagation() {}});
+  assert.equal(quotaUsage.isOpen(), false);
+  await quotaUsage.open('codex');
+  getEl('quota-usage-backdrop').dispatch('click', {target: getEl('quota-usage-dialog')});
+  assert.equal(quotaUsage.isOpen(), true);
+  getEl('quota-usage-backdrop').dispatch('click');
+  assert.equal(quotaUsage.isOpen(), false);
 });
 
 test('2. Process logs default collapsed with step count & snippet, preserve manual expand, and obey 精简过程 toggle', () => {
@@ -272,6 +415,7 @@ test('2. Process logs default collapsed with step count & snippet, preserve manu
     serverMessages: [
       {role: 'user', text: '跑回归测试'},
       {role: 'assistant', phase: 'commentary', text: '读取 `scripts/server.py`', reply_source: 'app'},
+      {role: 'system', kind: 'compaction', compaction_meta: {before_tokens: 516000, after_tokens: 26000}},
       {role: 'assistant', phase: 'commentary', text: '写入 `m1-ui-verification.md`', reply_source: 'app'},
       {role: 'assistant', phase: 'final_answer', text: '第一轮完成', reply_source: 'app'},
       {role: 'user', text: '继续检查预算开关'},
@@ -288,7 +432,7 @@ test('2. Process logs default collapsed with step count & snippet, preserve manu
   };
 
   vm.createContext(scope);
-  vm.runInContext(legacy('messages.js', 'outbox.js', 'conversation.js', 'detail-bindings.js'), scope);
+  vm.runInContext(legacy('usage.js', 'messages.js', 'outbox.js', 'conversation.js', 'detail-bindings.js'), scope);
 
   scope.renderConversation();
   assert.equal(messagesEl.children.length, 5);
@@ -298,6 +442,7 @@ test('2. Process logs default collapsed with step count & snippet, preserve manu
   assert.equal(doneDetails.open, false);
   assert.equal(doneProc.dataset.live, undefined);
   assert.match(doneProc.querySelector('.process-summary-text').textContent, /已执行 2 步工具调用 · 写入 m1-ui-verification\.md/);
+  assert.equal(doneProc.querySelector('.folded-compactions').children[0].textContent, '上下文自动压缩（516K → 26K）');
   assert.equal(doneProc.querySelector('.process-pill-src').textContent, 'App');
 
   const liveProc = messagesEl.children[4];
@@ -333,6 +478,24 @@ test('2. Process logs default collapsed with step count & snippet, preserve manu
   getEl('final-only-btn').dispatch('click');
   assert.equal(scope.finalOnly, false);
   assert.equal(messagesEl.classList.contains('final-only-mode'), false);
+});
+
+test('Antigravity context badge reports the exact token usage and warning thresholds', () => {
+  const target = makeEl('div', 'detail-usage');
+  const badge = makeEl('span', 'detail-context-usage');
+  const scope = {Date, Intl, numberFormat: new Intl.NumberFormat('zh-CN'),
+    $: (id) => id === 'detail-context-usage' ? badge : target};
+  vm.createContext(scope);
+  vm.runInContext(legacy('usage.js'), scope);
+  for (const [tokens, severity] of [[357999, 'context-usage'], [358400, 'context-usage is-warning'],
+    [435199, 'context-usage is-warning'], [435200, 'context-usage is-danger']]) {
+    scope.renderDetailUsage({context_tokens: tokens, context_limit: 512000, compaction_count: 2});
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.className, severity);
+    assert.match(badge.title, /512,000 Token · 已压缩 2 次/);
+  }
+  scope.renderDetailUsage({});
+  assert.equal(badge.hidden, true);
 });
 
 test('3. Detail ⋯ overflow menu exposes terminal command, open-app, session ID copy, archive toggle, and clean titles', async () => {
@@ -702,7 +865,7 @@ test('5. Mobile typing (keyboard-open) UX: compact 38px prompt, slim header/pill
   assert.equal(sendBtn.dispatch('mousedown').defaultPrevented, false);
 });
 
-test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/backdrop, moves settings icon into brand row, aligns desktop host filters, and iconifies detail header without mobile clipping', async () => {
+test('10. Quota bar hides uninstalled hosts, aligns desktop host filters, and iconifies detail header without mobile clipping', async () => {
   // Structural & CSS guarantees for items 1-7
   assert.match(html, /<div class="brand-row">[\s\S]*?id="task-search-toggle"[\s\S]*?id="open-settings"[\s\S]*?<svg[\s\S]*?id="new-task"/);
   assert.doesNotMatch(html, /<div class="console-nav" id="console-nav"[^>]*>[\s\S]*?id="open-settings"/);
@@ -716,27 +879,11 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
     assert.match(html, new RegExp(`class="pill-toggle icon-action[^"]*" id="${id}"[\\s\\S]*?<svg[\\s\\S]*?<span class="sr-only"`));
   }
 
-  // Runtime test for Items 1, 2, 3: uninstalled host hiding + divider cleanup + click-outside & backdrop dismissal
   const elements = new Map();
-  const docListeners = new Map();
-  const getEl = (id) => {
-    if (!elements.has(id)) {
-      const el = makeEl('div', id);
-      if (id === 'quotas-detail' || id === 'quota-backdrop') el.hidden = true;
-      el.style = {};
-      el.contains = (target) => target === el || el.children.includes(target);
-      elements.set(id, el);
-    }
+  const getEl = id => {
+    if (!elements.has(id)) elements.set(id, makeEl('div', id));
     return elements.get(id);
   };
-  const d1 = makeEl('span', 'd1');
-  const d2 = makeEl('span', 'd2');
-  getEl('quota-summary-bar').querySelectorAll = (sel) => sel === '.quota-divider' ? [d1, d2] : [];
-  getEl('quota-summary-bar').getBoundingClientRect = () => ({top: 760, bottom: 796});
-
-  const insideNode = makeEl('button', 'inside-sync');
-  getEl('quotas-detail').children.push(insideNode);
-  const outsideNode = makeEl('div', 'outside-area');
 
   const payloads = {
     '/api/usage-limits': {installed: true, windows: [{windowDurationMins: 10080, remainingPercent: 85}]},
@@ -754,7 +901,6 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
     document: {
       createElement: makeEl,
       querySelectorAll: () => [],
-      addEventListener(type, fn) { (docListeners.get(type) ?? docListeners.set(type, []).get(type)).push(fn); },
     },
     fetch: async (url) => ({ok: true, text: async () => JSON.stringify(payloads[url] || {})}),
   };
@@ -769,10 +915,7 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
 
   assert.equal(getEl('quota-pill-codex').hidden, false);
   assert.equal(getEl('quota-pill-claude').hidden, true, 'uninstalled claude pill must hide');
-  assert.equal(getEl('claude-quota').hidden, true, 'uninstalled claude detail row must hide');
   assert.equal(getEl('quota-pill-antigravity').hidden, false);
-  assert.equal(d1.hidden, false, 'divider between visible codex and antigravity stays shown');
-  assert.equal(d2.hidden, true, 'redundant divider next to hidden claude must hide');
 
   // Switching to a machine where Claude IS installed restores it immediately
   scope.setInstalledHosts({codex: true, claude: true, antigravity: false});
@@ -780,40 +923,6 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
   scope.syncQuotaVisibility();
   assert.equal(getEl('quota-pill-claude').hidden, false);
   assert.equal(getEl('quota-pill-antigravity').hidden, true);
-  assert.equal(d1.hidden, false);
-  assert.equal(d2.hidden, true);
-
-  // Mobile popover opens with computed bottom offset + backdrop, ignores inside click, closes on outside tap & backdrop tap
-  getEl('quota-summary-bar').dispatch('click');
-  assert.equal(getEl('quotas-detail').hidden, false);
-  assert.equal(getEl('quota-backdrop').hidden, false);
-  assert.equal(getEl('quotas-detail').style.bottom, '92px');
-  assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'true');
-
-  for (const fn of docListeners.get('pointerdown') || []) fn({target: insideNode});
-  assert.equal(getEl('quotas-detail').hidden, false, 'clicking inside popover must not close it');
-
-  let outsidePrevented = false, outsideStopped = false;
-  for (const fn of docListeners.get('pointerdown') || []) fn({
-    type: 'pointerdown',
-    target: outsideNode,
-    preventDefault() { outsidePrevented = true; },
-    stopPropagation() { outsideStopped = true; },
-  });
-  assert.equal(getEl('quotas-detail').hidden, true, 'clicking outside popover must close it');
-  assert.equal(getEl('quota-backdrop').hidden, true);
-  assert.equal(getEl('quota-summary-bar').getAttribute('aria-expanded'), 'false');
-  assert.equal(outsidePrevented, true, 'outside dismiss must prevent click-through default action');
-  assert.equal(outsideStopped, true, 'outside dismiss must stop click-through propagation');
-
-  // Backdrop click also closes cleanly without propagating
-  getEl('quota-summary-bar').dispatch('click');
-  assert.equal(getEl('quotas-detail').hidden, false);
-  const bdEv = getEl('quota-backdrop').dispatch('click');
-  assert.equal(getEl('quotas-detail').hidden, true);
-  assert.equal(bdEv.defaultPrevented, true);
-  assert.equal(bdEv.propagationStopped, true);
-
   // Mobile CSS hides redundant connected pill when online while preserving loading/error states
   assert.match(html, /\.brand-title-wrap:has\(\.connection:not\(\.loading\):not\(\.error\)\)\{display:none\}/);
   assert.match(html, /\.connection\.error\{display:inline-flex/);
@@ -828,4 +937,150 @@ test('10. Quota bar hides uninstalled hosts, dismisses popover on outside click/
   assert.equal(tabBadgeMod.formatTabTitle(0, 'Tower', '', {compact: true, connectionStatus: 'online'}), '🟢 Tower');
   assert.equal(tabBadgeMod.formatTabTitle(0, 'Tower', '', {compact: true, connectionStatus: 'error'}), '🔴 Tower · 离线');
   assert.equal(tabBadgeMod.formatTabTitle(0, 'Tower', 'SessionBoard · tower', {compact: true, connectionStatus: 'online'}), 'SessionBoard · tower');
+});
+
+test('11. Aiden Gemini Neon 24h quota pill splits cleanly from Codex, stays hidden when unconfigured, and opens 24h gemini-4-neon usage dashboard', async () => {
+  assert.match(html, /<button[^>]*id="quota-pill-aiden_neon"[^>]*data-quota-host="aiden_neon"[^>]*hidden/);
+  assert.match(html, /<div[^>]*id="aiden_neon-quota"[^>]*hidden/);
+
+  const elements = new Map();
+  const getEl = id => {
+    if (!elements.has(id)) {
+      const el = makeEl('div', id);
+      if (id === 'quota-usage-backdrop' || id === 'quota-pill-aiden_neon' || id === 'aiden_neon-quota') el.hidden = true;
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+  const doc = {
+    getElementById: getEl,
+    createTextNode: value => String(value),
+    createElement(tag) {
+      const element = makeEl(tag);
+      Object.defineProperty(element, 'lastElementChild', {get: () => element.children.at(-1)});
+      element.focus = () => { doc.activeElement = element; };
+      return element;
+    },
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { this[type] = fn; },
+    removeEventListener(type) { delete this[type]; },
+  };
+  getEl('quota-usage-close').focus = () => { doc.activeElement = getEl('quota-usage-close'); };
+
+  const quotaPaths = [];
+  let aidenResponse = {status: 200, ok: true, body: {installed: false, windows: []}};
+  const {createQuotaUsage} = await import('../web/src/quota-usage/index.js');
+  const quotaUsage = createQuotaUsage({document: doc, net: {
+    async request(url) {
+      quotaPaths.push(url);
+      const query = new URLSearchParams(url.split('?')[1]);
+      const isEmpty24h = query.get('window') === '5h';
+      const rows = isEmpty24h ? [] : [{
+        uncachedInputTokens: 100, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 50,
+        sessionId: 'neon-s1', title: 'Neon 会话', projectId: '/Users/test/p', projectName: 'p',
+        projectPath: '/Users/test/p', models: ['gemini-4-neon'], weighted: 370, weightedShare: 1,
+        tokens: 350, tokenShare: 1, navigable: true, mergedCount: 1, lastActiveAt: 1,
+      }];
+      return {ok: true, json: async () => ({
+        ok: true, sessions: rows, projectHome: '/Users/test',
+        projects: rows.map(r => ({...r, id: r.projectId, name: r.projectName, path: r.projectPath, sessionCount: 1})),
+        totals: {uncachedInputTokens: rows.length ? 100 : 0, cacheReadTokens: rows.length ? 200 : 0, cacheWriteTokens: 0, outputTokens: rows.length ? 50 : 0, weighted: rows.length ? 370 : 0, tokens: rows.length ? 350 : 0, sessionCount: rows.length},
+        models: rows.length ? [{id: 'gemini-4-neon', label: 'gemini-4-neon', ...rows[0]}] : [],
+      })};
+    },
+  }});
+
+  const fetchUrls = [];
+  const scope = {
+    Date, Math, Number, Object, Array, Map, Set, JSON,
+    numberFormat: new Intl.NumberFormat('zh-CN'),
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    $: getEl,
+    document: doc,
+    navigateToTask() {},
+    fetch: async url => {
+      fetchUrls.push(url);
+      if (url.startsWith('/api/aiden-usage-limits')) {
+        const body = url.endsWith('?refresh=1') && aidenResponse.body.windows?.length
+          ? {...aidenResponse.body, windows: [{...aidenResponse.body.windows[0], remainingPercent: 12.4}]}
+          : aidenResponse.body;
+        return {status: aidenResponse.status, ok: aidenResponse.ok, text: async () => JSON.stringify(body)};
+      }
+      return {status: 200, ok: true, text: async () => JSON.stringify({installed: true, windows: []})};
+    },
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('api.js', 'usage.js', 'composer-bindings.js'), scope);
+  scope.Tatai.quotaUsage = quotaUsage;
+
+  // 1. Unconfigured Aiden stays hidden
+  await scope.loadAidenUsage(false);
+  assert.equal(getEl('quota-pill-aiden_neon').hidden, true);
+
+  // 2. Old remote backend returning 404 also stays quietly hidden
+  aidenResponse = {status: 404, ok: false, body: {error: 'not found'}};
+  await scope.loadAidenUsage(false);
+  assert.equal(getEl('quota-pill-aiden_neon').hidden, true);
+
+  // 3. Configured Aiden with 24h gemini-4-neon quota renders pill with 24h label & opens 24h neon view
+  const resetsAt = Date.now() / 1000 + 22 * 3600;
+  aidenResponse = {
+    status: 200, ok: true,
+    body: {
+      installed: true, configured: true, gatewayOffline: false, updatedAt: Date.now() / 1000,
+      windows: [{windowDurationMins: 1440, windowLabel: '24 小时', shortWindowLabel: '24h', remainingPercent: 95.86, resetsAt, windowStartAt: resetsAt - 86400}],
+    },
+  };
+  await scope.loadAidenUsage(false);
+  assert.equal(getEl('quota-pill-aiden_neon').hidden, false);
+  assert.equal(getEl('quota-pill-aiden_neon-win').textContent, '24h');
+  assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '96%');
+  assert.match(getEl('quota-pill-aiden_neon').title, /95\.86%/);
+  assert.match(getEl('quota-pill-aiden_neon').title, /无周额度限制/);
+
+  const flushed = () => new Promise(resolve => setImmediate(resolve));
+  const buttonContaining = (id, key, value) => getEl(id).children.find(node => node.dataset[key] === value);
+  getEl('quota-pill-aiden_neon').dispatch('click');
+  await flushed();
+  assert.equal(getEl('quota-usage-backdrop').hidden, false);
+  assert.equal(getEl('aiden_neon-quota').hidden, false);
+  assert.equal(getEl('codex-quota').hidden, true);
+  const neonTab = buttonContaining('quota-usage-hosts', 'quotaHostTab', 'aiden_neon');
+  assert.equal(neonTab.hidden, false);
+  assert.equal(neonTab.getAttribute('aria-pressed'), 'true');
+  assert.equal(neonTab.lastElementChild.textContent, '96%');
+  assert.equal(buttonContaining('quota-usage-windows', 'quotaWindow', '24h').getAttribute('aria-pressed'), 'true');
+  const lastQuery = () => new URLSearchParams(quotaPaths.at(-1).split('?')[1]);
+  assert.equal(lastQuery().get('host'), 'codex');
+  assert.equal(lastQuery().get('window'), '24h');
+  assert.equal(lastQuery().get('model'), 'gemini-4-neon');
+
+  // Empty 5h window in Neon tab keeps model=gemini-4-neon instead of falling back to all
+  buttonContaining('quota-usage-windows', 'quotaWindow', '5h').dispatch('click');
+  await flushed();
+  assert.equal(lastQuery().get('window'), '5h');
+  assert.equal(lastQuery().get('model'), 'gemini-4-neon');
+  assert.match(getEl('quota-usage-results').querySelector('.quota-usage-status').children.join(''), /过去 5 小时没有可统计/);
+
+  // Detail row shows precise percent and click-to-refresh updates low-quota styling (<=15%)
+  const neonWindows = getEl('aiden_neon-quota-windows');
+  assert.equal(neonWindows.children[0].children[1].textContent, '95.86%');
+  assert.equal(neonWindows.children[0].className, 'quota-window');
+  neonWindows.children.at(-1).dispatch('click');
+  await flushed();
+  assert.equal(fetchUrls.at(-1), '/api/aiden-usage-limits?refresh=1');
+  assert.equal(neonWindows.children[0].children[1].textContent, '12.4%');
+  assert.equal(neonWindows.children[0].className, 'quota-window alert');
+  assert.equal(getEl('quota-pill-aiden_neon').className, 'quota-pill low');
+  assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '12%');
+  assert.equal(neonTab.lastElementChild.textContent, '12%');
+
+  // 4. Offline gateway shows offline hint + sync button while keeping pill visible
+  aidenResponse = {status: 200, ok: true, body: {installed: true, configured: true, gatewayOffline: true, windows: []}};
+  await scope.loadAidenUsage(false);
+  assert.equal(getEl('quota-pill-aiden_neon').hidden, false);
+  assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '--');
+  assert.match(neonWindows.children[0].textContent, /本地网关未启动/);
+  assert.equal(neonWindows.children[1].textContent, '点此同步');
 });

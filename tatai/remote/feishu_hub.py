@@ -246,6 +246,8 @@ class RelayFeishuHub:
         self._tabs_executor = None
 
         self._lock = threading.RLock()
+        self._message_ready = threading.Condition(self._lock)
+        self._card_sends = set()
         self._bindings = {}           # agent_id_hex -> {'open_id', 'bound_at', 'agent_name', 'board_url'}
         self._user_chats = {}         # open_id -> p2p chat_id ('oc_...')
         self._messages = OrderedDict()  # message_id -> {'agent_id', 'open_id', 'at'}
@@ -941,7 +943,18 @@ class RelayFeishuHub:
             }
 
         # 2. Regular session approval / question / test card routed back to owning desktop agent
-        with self._lock:
+        deadline = time.monotonic() + self.action_timeout
+        with self._message_ready:
+            if message_id and message_id not in self._messages and self._card_sends:
+                # Feishu can deliver the click before its send API returns the message ID.
+                # Wait only for sends that were already pending when the click arrived.
+                pending = self._card_sends.copy()
+                resolved = self._message_ready.wait_for(
+                    lambda: message_id in self._messages or pending.isdisjoint(self._card_sends),
+                    timeout=max(0, deadline - time.monotonic()),
+                )
+                if not resolved:
+                    return {'toast': {'type': 'warning', 'content': '卡片正在同步，请稍后重试'}}
             owner = dict(self._messages[message_id]) if message_id in self._messages else None
         if owner is None:
             return {'toast': {'type': 'warning', 'content': '卡片记录已过期，请打开网页看板处理'}}
@@ -956,6 +969,8 @@ class RelayFeishuHub:
             handle = self._agents.get(agent_id_hex)
         if handle is None or loop is None or loop.is_closed():
             return {'toast': {'type': 'warning', 'content': '你的电脑当前未在线，请稍后重试或打开网页看板处理'}}
+        if time.monotonic() >= deadline:
+            return {'toast': {'type': 'warning', 'content': '卡片正在同步，请稍后重试'}}
 
         req_id = 'act_' + secrets.token_hex(8)
         done_ev = threading.Event()
@@ -968,12 +983,12 @@ class RelayFeishuHub:
                 loop,
             )
             try:
-                sent = fut.result(timeout=1.0)
+                sent = fut.result(timeout=max(0, min(1.0, deadline - time.monotonic())))
             except Exception:
                 sent = False
             if not sent:
                 return {'toast': {'type': 'warning', 'content': '无法连接电脑端，请稍后重试'}}
-            if done_ev.wait(timeout=self.action_timeout) and box:
+            if done_ev.wait(timeout=max(0, deadline - time.monotonic())) and box:
                 resp = box[0]
                 return resp if isinstance(resp, dict) and resp else None
             return {'toast': {'type': 'info', 'content': '已收到操作，正在同步至电脑端'}}
@@ -1182,6 +1197,14 @@ class RelayFeishuHub:
         msg_type = msg.get('msg_type')
         idem = msg.get('idempotency_key')
         chat_id = ''
+        card_send = None
+        if msg_type != 'text':
+            card = msg.get('card')
+            if not isinstance(card, dict):
+                return {'ok': False, 'error': '卡片内容格式无效'}
+            card_send = object()
+            with self._message_ready:
+                self._card_sends.add(card_send)
         try:
             if msg_type == 'text':
                 if hasattr(self.api, 'send_text_ex'):
@@ -1189,22 +1212,22 @@ class RelayFeishuHub:
                 else:
                     mid = self.api.send_text('open_id', open_id, str(msg.get('text') or ''), idem)
             else:
-                card = msg.get('card')
-                if not isinstance(card, dict):
-                    return {'ok': False, 'error': '卡片内容格式无效'}
                 if hasattr(self.api, 'send_card_ex'):
                     mid, chat_id = self.api.send_card_ex('open_id', open_id, card, idem)
                 else:
                     mid = self.api.send_card('open_id', open_id, card, idem)
+            with self._lock:
+                self._messages.pop(mid, None)
+                self._messages[mid] = {'agent_id': agent_id_hex, 'open_id': open_id, 'at': self._clock()}
+                while len(self._messages) > MAX_TRACKED_MESSAGES:
+                    self._messages.popitem(last=False)
         except FeishuError as exc:
             return {'ok': False, 'error': scrub(exc, 200)}
-
-        now = self._clock()
-        with self._lock:
-            self._messages.pop(mid, None)
-            self._messages[mid] = {'agent_id': agent_id_hex, 'open_id': open_id, 'at': now}
-            while len(self._messages) > MAX_TRACKED_MESSAGES:
-                self._messages.popitem(last=False)
+        finally:
+            if card_send is not None:
+                with self._message_ready:
+                    self._card_sends.remove(card_send)
+                    self._message_ready.notify_all()
         if chat_id:
             self._record_user_chat(open_id, chat_id)
         else:

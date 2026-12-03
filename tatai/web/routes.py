@@ -30,10 +30,11 @@ from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import content_stamp
-from tatai.core.followup_state import _is_cli_runner
+from tatai.core.followup_state import _is_cli_runner, single_model_task_view
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
+from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
@@ -43,7 +44,9 @@ from tatai.hosts.claude.state import backfill_claude_effort, claude_prefs, claud
 from tatai.hosts.codex.app import codex_project_roots, relay_connected
 from tatai.hosts.origins import effective_session_transport, resolve_session_origin
 from tatai.hosts import registry as host_registry
-from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, validate_next_path
+from tatai.remote.routes import UI_PREFERENCES_MAX_BODY
+from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_preview_frame_path, validate_next_path
+from tatai.web.handlers import workflow
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
@@ -107,6 +110,59 @@ def get_vendor_script(self, path, match):
     self.send_bytes(200, VENDOR_SCRIPTS[path], 'text/javascript; charset=utf-8')
 
 
+PREVIEW_FRAME_HTML = (
+    b'<!doctype html>\n'
+    b'<html lang="zh-CN">\n'
+    b'<head>\n'
+    b'<meta charset="utf-8">\n'
+    b'<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+    b'<title>Tower Preview</title>\n'
+    b'</head>\n'
+    b'<body>\n'
+    b'<script>\n'
+    b'(function(){\n'
+    b'  var rendered=false;\n'
+    b"  var themeStyle='<style data-tower-theme-defaults>:root{--background:#f8fafc;--foreground:#0f172a;--card:#ffffff;--card-foreground:#0f172a;--card-border:#e2e8f0;--content:#f8fafc;--popover:#ffffff;--popover-foreground:#0f172a;--border:#e2e8f0;--input:#cbd5e1;--ring:#2563eb;--primary:#2563eb;--primary-foreground:#ffffff;--secondary:#f1f5f9;--secondary-foreground:#1e293b;--muted:#f1f5f9;--muted-foreground:#64748b;--accent:#eff6ff;--accent-foreground:#1d4ed8;--destructive:#dc2626;--destructive-foreground:#ffffff;--link:#2563eb;--success:#16a34a;--warning:#d97706;--error:#dc2626;--info:#0284c7;--chart-1:#2563eb;--chart-2:#0891b2;--chart-3:#7c3aed;--chart-4:#ea580c;--chart-5:#16a34a;--chart-6:#db2777;}</style>';\n"
+    b'  function withThemeDefaults(html){\n'
+    b'    var m=/<head(?:\\s[^>]*)?>/i.exec(html);\n'
+    b'    if(m){var i=m.index+m[0].length;return html.slice(0,i)+themeStyle+html.slice(i);}\n'
+    b'    return themeStyle+html;\n'
+    b'  }\n'
+    b"  window.addEventListener('message',function(ev){\n"
+    b'    if(rendered)return;\n'
+    b'    var d=ev&&ev.data;\n'
+    b"    if(!d||d.type!=='tower-preview-render'||typeof d.html!=='string')return;\n"
+    b'    rendered=true;\n'
+    b'    document.open();\n'
+    b'    document.write(withThemeDefaults(d.html));\n'
+    b'    document.close();\n'
+    b'  });\n'
+    b"  try{window.parent.postMessage({type:'tower-preview-ready'},'*');}catch(e){}\n"
+    b'})();\n'
+    b'</script>\n'
+    b'</body>\n'
+    b'</html>\n'
+)
+PREVIEW_FRAME_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; "
+    "style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https: http:; "
+    "font-src data: blob: https:; media-src data: blob: https:; connect-src 'none'; "
+    "frame-ancestors http://127.0.0.1:* http://localhost:*"
+)
+
+
+def get_preview_frame(self, path, match):
+    self.send_bytes(
+        200,
+        PREVIEW_FRAME_HTML,
+        'text/html; charset=utf-8',
+        cache='no-cache',
+        extra_headers={
+            'Content-Security-Policy': PREVIEW_FRAME_CSP,
+        },
+    )
+
+
 def get_favicon_ico(self, path, match):
     self.send_bytes(200, FAVICON_ICO, 'image/x-icon', cache='public, max-age=86400')
 
@@ -127,6 +183,78 @@ def get_health(self, path, match):
     self.send_json(200, status)
 
 
+def _team_active_worker_pairs(tpub):
+    """Return ordered unique `(role_id, worker_sid)` pairs across parallel slots plus head fallback."""
+    pairs = []
+    seen = set()
+    fallback_role_id = tpub.get('active_role_id')
+    for slot in (tpub.get('active_roles') or []):
+        if not isinstance(slot, dict):
+            continue
+        slot_sid = slot.get('worker_sid')
+        if not slot_sid or slot_sid in seen:
+            continue
+        seen.add(slot_sid)
+        pairs.append((slot.get('role_id') or fallback_role_id, slot_sid))
+    wsid = tpub.get('active_worker_sid')
+    if wsid and wsid not in seen:
+        seen.add(wsid)
+        pairs.append((fallback_role_id, wsid))
+    return pairs
+
+
+def _sync_team_worker_activity(server, task, worker_sids):
+    """Aggregate live timestamps and deduplicated subagents across all active team workers."""
+    worker_timestamps = []
+    raw_subagents = []
+    max_subactivity = 0
+    for wsid in worker_sids:
+        wtask_live = server.sessions.get(wsid) or {}
+        wfollowup = server.followups.get(wsid) or {}
+        worker_subagents = wtask_live.get('active_subagents') or []
+        for sub in worker_subagents:
+            if not isinstance(sub, dict):
+                continue
+            raw_subagents.append(dict(sub))
+            if type(sub.get('updated_at')) in (int, float):
+                worker_timestamps.append(sub.get('updated_at'))
+        worker_subactivity = wtask_live.get('subagent_activity_at')
+        if type(worker_subactivity) in (int, float) and worker_subactivity > max_subactivity:
+            max_subactivity = worker_subactivity
+        worker_timestamps.extend((
+            wtask_live.get('last_activity_at'),
+            wtask_live.get('updated_at'),
+            worker_subactivity,
+        ))
+        if wfollowup.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'}:
+            worker_timestamps.append(wfollowup.get('updated_at'))
+    if raw_subagents:
+        raw_subagents.sort(
+            key=lambda sub: sub.get('updated_at') if type(sub.get('updated_at')) in (int, float) else 0.0,
+            reverse=True,
+        )
+        deduped_subs = []
+        seen_sub_ids = set()
+        for sub in raw_subagents:
+            sub_id = sub.get('id')
+            if sub_id:
+                if sub_id in seen_sub_ids:
+                    continue
+                seen_sub_ids.add(sub_id)
+            deduped_subs.append(sub)
+            if len(deduped_subs) >= 6:
+                break
+        if deduped_subs:
+            task['active_subagents'] = deduped_subs
+    worker_act = max((ts for ts in worker_timestamps if type(ts) in (int, float)), default=0)
+    if worker_act > (task.get('last_activity_at') or 0):
+        task['last_activity_at'] = worker_act
+    if worker_act > (task.get('updated_at') or 0):
+        task['updated_at'] = worker_act
+    if max_subactivity > (task.get('subagent_activity_at') or 0):
+        task['subagent_activity_at'] = max_subactivity
+
+
 def get_sessions(self, path, match):
     child_ids = cli_continuations.all_child_ids()
     is_local = self.from_local_browser()
@@ -138,6 +266,7 @@ def get_sessions(self, path, match):
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
+    import observed_sessions
     from tatai.core import teams
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     pending_outbox_map = list_unlanded_by_session()
@@ -146,11 +275,12 @@ def get_sessions(self, path, match):
             self.server.sessions.pop(cid, None)
         sessions = sorted(
             (
-                item.copy()
+                single_model_task_view(self.server, item)[1]
                 for item in self.server.sessions.values()
                 if item['session_id'] not in child_ids
                 and item['session_id'] not in hidden_team_workers
                 and not item.get('is_team_worker')
+                and not observed_sessions.is_ignored_background_session(item)
                 and (
                     item.get('observed_by_board')
                     or item.get('created_by_board')
@@ -169,6 +299,7 @@ def get_sessions(self, path, match):
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
+            native_sid = teams.resolve_single_model_target(sid) or sid
             auto_title = task.get('title') or ''
             custom_title = custom_titles.get(sid) or None
             task['auto_title'] = auto_title
@@ -176,20 +307,20 @@ def get_sessions(self, path, match):
             if custom_title:
                 task['title'] = custom_title
             tpath_hint = (
-                getattr(self.server, 'antigravity_transcripts', {}).get(sid) if task['provider'] == 'antigravity'
-                else getattr(self.server, 'claude_transcripts', {}).get(sid) if task['provider'] == 'claude'
+                getattr(self.server, 'antigravity_transcripts', {}).get(native_sid) if task['provider'] == 'antigravity'
+                else getattr(self.server, 'claude_transcripts', {}).get(native_sid) if task['provider'] == 'claude'
                 else None
             )
-            rpath_hint = getattr(self.server, 'rollout_paths', {}).get(sid) if task['provider'] == 'codex' else None
+            rpath_hint = getattr(self.server, 'rollout_paths', {}).get(native_sid) if task['provider'] == 'codex' else None
             origin_info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
             task['origin'] = origin_info['origin']
             task['endpoint'] = origin_info['endpoint']
             if origin_info.get('sub_origin'):
                 task['sub_origin'] = origin_info['sub_origin']
             ep = origin_info['endpoint']
-            task['permission_tier'] = perms.effective_tier_for(ep, sid)
-            task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(sid)
-            pcount = pending_counts.get(sid, 0)
+            task['permission_tier'] = perms.effective_tier_for(ep, native_sid)
+            task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(native_sid)
+            pcount = pending_counts.get(native_sid, 0)
             task['pending_approvals'] = pcount
             task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
             seen_at = self.server.read_markers.get(sid, 0)
@@ -201,10 +332,10 @@ def get_sessions(self, path, match):
                 task['pinned_at'] = pinned_at
             task.pop('app_unread', None)
             task['content_stamp'] = content_stamp(self.server, task)
-            pending_outbox = pending_outbox_map.get(sid)
+            pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
                 task['pending_outbox'] = pending_outbox
-            cont = cli_continuations.get(sid)
+            cont = cli_continuations.get(native_sid)
             task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
             if is_local:
                 cmd = terminal_resume_command(task)
@@ -212,16 +343,20 @@ def get_sessions(self, path, match):
                     task['resume_command'] = cmd
             if task['provider'] == 'claude':
                 waits = claude_waits(self.server)
-                task['stop_requested'] = sid in claude_stops(self.server)
-                questions = waits.pending(sid, 'question')
+                stop_ts = claude_stops(self.server).get(native_sid)
+                task['stop_requested'] = stop_ts is not None
+                task['stop_stalled'] = bool(stop_ts is not None and (time.time() - stop_ts) >= 8.0)
+                questions = waits.pending(native_sid, 'question')
                 task['needs_approval'] = False
                 if questions:
                     task.update(awaiting='question', awaiting_ticket=questions[0]['id'],
                                 awaiting_deadline=questions[0]['deadline'], needs_input=True)
             elif task['provider'] == 'antigravity':
                 waits = antigravity_waits(self.server)
-                task['stop_requested'] = sid in antigravity_stops(self.server)
-                questions = waits.pending(sid, 'question')
+                stop_ts = antigravity_stops(self.server).get(native_sid)
+                task['stop_requested'] = stop_ts is not None
+                task['stop_stalled'] = bool(stop_ts is not None and (time.time() - stop_ts) >= 8.0)
+                questions = waits.pending(native_sid, 'question')
                 task['needs_approval'] = False
                 if questions:
                     task.update(awaiting='question',
@@ -232,14 +367,14 @@ def get_sessions(self, path, match):
                 else:
                     desktop_q = bool(task.get('status') == 'running' and task.get('desktop_awaiting_question'))
                     if not desktop_q and task.get('status') == 'running':
-                        desktop_q = bool(_antigravity_pending_desktop_question(self.server, sid, task, tpath_hint))
+                        desktop_q = bool(_antigravity_pending_desktop_question(self.server, native_sid, task, tpath_hint))
                     if desktop_q:
                         task.update(awaiting='question', needs_input=True, desktop_awaiting_question=True)
                     else:
                         task['needs_input'] = False
                         task.pop('desktop_awaiting_question', None)
             elif task['provider'] == 'codex':
-                state = self.server.followups.get(sid)
+                state = self.server.followups.get(native_sid)
                 bridge = state.get('bridge') if state else None
                 bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
@@ -247,64 +382,125 @@ def get_sessions(self, path, match):
                     task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
             if pcount > 0:
                 task['needs_approval'] = True
+            if teams.has_team_history(sid) and not teams.is_team_session(sid):
+                previous = teams.get_team_session(sid)
+                if previous:
+                    task['team_resume_config'] = previous['config']
             if teams.is_team_session(sid):
                 tpub = teams.public_session_info(sid)
                 if tpub:
                     task['team'] = tpub
+                    if tpub.get('status') != 'running' and task.get('status') == 'running':
+                        task['status'] = 'completed'
+                        task.pop('turn_started_at', None)
+                        task.pop('current_turn_tokens', None)
+                        task.pop('current_turn_usage', None)
+                        task.pop('active_subagents', None)
                     if tpub.get('checkpoint'):
                         task['needs_input'] = True
                     wsid = tpub.get('active_worker_sid')
-                    if wsid and wsid != sid:
-                        wpcount = pending_counts.get(wsid, 0)
-                        if wpcount > 0:
-                            task['pending_approvals'] = pcount + wpcount
+                    active_worker_pairs = _team_active_worker_pairs(tpub)
+                    external_worker_sids = [
+                        worker_sid for _, worker_sid in active_worker_pairs if worker_sid != sid
+                    ]
+                    coord_id = tpub.get('coordinator_role') or 'lead'
+                    coord_wsid = None
+                    for r in (tpub.get('roles') or []):
+                        if isinstance(r, dict) and r.get('id') == coord_id and r.get('bound_worker_sid') and r.get('bound_worker_sid') != sid:
+                            coord_wsid = r['bound_worker_sid']
+                            break
+                    ctx_task = None
+                    ctx_role = None
+                    running_in_place = (tpub.get('status') == 'running' and wsid == sid)
+                    if tpub.get('status') == 'running':
+                        for slot_role_id, slot_worker_sid in active_worker_pairs:
+                            if slot_worker_sid == sid:
+                                continue
+                            wtask_ctx = self.server.sessions.get(slot_worker_sid)
+                            if isinstance(wtask_ctx, dict) and (wtask_ctx.get('context_tokens') or 0) > 0:
+                                ctx_task = wtask_ctx
+                                ctx_role = slot_role_id
+                                break
+                    if ctx_task is None and not running_in_place and coord_wsid:
+                        ctask = self.server.sessions.get(coord_wsid)
+                        if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
+                            ctx_task = ctask
+                            ctx_role = coord_id
+                    if isinstance(ctx_task, dict):
+                        for ck in ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at'):
+                            val = ctx_task.get(ck)
+                            if val is not None:
+                                task[ck] = val
+                            else:
+                                task.pop(ck, None)
+                        if ctx_role:
+                            task['context_source_role'] = ctx_role
+                    elif running_in_place and task.get('context_tokens') and tpub.get('active_role_id'):
+                        task['context_source_role'] = tpub.get('active_role_id')
+                    if external_worker_sids:
+                        if tpub.get('status') == 'running':
+                            _sync_team_worker_activity(self.server, task, external_worker_sids)
+                        total_wpcount = sum(pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids)
+                        if total_wpcount > 0:
+                            task['pending_approvals'] = pcount + total_wpcount
                             task['needs_approval'] = True
-                        wowner = session_hosts.owner(wsid)['provider']
-                        if wowner == 'claude' and claude_waits(self.server).pending(wsid, 'question'):
-                            q = claude_waits(self.server).pending(wsid, 'question')[0]
-                            task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
-                        elif wowner == 'antigravity' and antigravity_waits(self.server).pending(wsid, 'question'):
-                            q = antigravity_waits(self.server).pending(wsid, 'question')[0]
-                            task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
-                        elif wowner == 'codex':
-                            wf = self.server.followups.get(wsid)
-                            wb = wf.get('bridge') if wf else None
-                            wqs = wb.pending_questions() if _is_app_bridge(wb) else []
-                            if wqs:
-                                task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
+                        for worker_sid in external_worker_sids:
+                            wfollowup = self.server.followups.get(worker_sid) or {}
+                            wowner = session_hosts.owner(worker_sid)['provider']
+                            if wowner == 'claude' and claude_waits(self.server).pending(worker_sid, 'question'):
+                                q = claude_waits(self.server).pending(worker_sid, 'question')[0]
+                                task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
+                                break
+                            if wowner == 'antigravity' and antigravity_waits(self.server).pending(worker_sid, 'question'):
+                                q = antigravity_waits(self.server).pending(worker_sid, 'question')[0]
+                                task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
+                                break
+                            if wowner == 'codex':
+                                wb = wfollowup.get('bridge')
+                                wqs = wb.pending_questions() if _is_app_bridge(wb) else []
+                                if wqs:
+                                    task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
+                                    break
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
-    ui_prefs = load_ui_preferences(self.server)
+    ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
     self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts, 'ui_preferences': ui_prefs})
 
 
+def _can_sync_known_computers(handler):
+    principal = handler.current_principal()
+    return principal.authenticated and (principal.is_local or principal.kind == 'remote_device')
+
+
 def get_ui_preferences(self, path, match):
-    self.send_json(200, load_ui_preferences(self.server))
+    self.send_json(200, load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self)))
 
 
 def post_ui_preferences(self, path, match):
     try:
-        payload = self.read_browser_json(4096)
+        payload = self.read_browser_json(UI_PREFERENCES_MAX_BODY)
     except PermissionError:
         self.send_json(403, {'error': 'forbidden'})
         return
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         self.send_json(400, {'error': 'invalid json'})
         return
-    if not isinstance(payload, dict) or 'computer_order' not in payload:
-        self.send_json(400, {'error': 'computer_order required'})
+    if not isinstance(payload, dict) or not {'computer_order', 'known_computers'}.intersection(payload):
+        self.send_json(400, {'error': 'computer_order or known_computers required'})
+        return
+    include_known = _can_sync_known_computers(self)
+    if 'known_computers' in payload and not include_known:
+        self.send_json(403, {'error': 'forbidden'})
         return
     try:
-        prefs, updated = save_ui_preferences(
-            self.server,
-            computer_order=payload.get('computer_order'),
-            computer_order_updated_at=payload.get('computer_order_updated_at'),
-        )
+        fields = ('computer_order', 'computer_order_updated_at', 'known_computers')
+        updated = save_ui_preferences(self.server, **{key: payload[key] for key in fields if key in payload})
     except ValueError as exc:
         self.send_json(400, {'error': str(exc)})
         return
     except (OSError, PermissionError) as exc:
         self.send_json(500, {'error': str(exc)})
         return
+    prefs = load_ui_preferences(self.server, include_known_computers=include_known)
     self.send_json(200, dict(prefs, ok=True, updated=updated))
 
 
@@ -421,7 +617,8 @@ def get_projects(self, path, match):
 
 
 def get_confirmation(self, path, match):
-    sid = match.group(1)
+    from tatai.core import teams
+    sid = teams.resolve_single_model_target(match.group(1)) or match.group(1)
     value = {'enabled': read_enabled(sid)}
     provider = session_hosts.owner(sid)['provider']
     if provider == 'claude':
@@ -545,6 +742,57 @@ def get_usage_limits(self, path, match):
         self.send_json(503, {'error': str(exc)[:400], 'installed': True})
 
 
+def get_aiden_usage_limits(self, path, match):
+    force = parse_qs(urlsplit(self.path).query).get('refresh') == ['1']
+    try:
+        data = dict(self.server.available_aiden_usage_limits(force=force))
+        data['installed'] = bool(data.get('installed') or data.get('windows'))
+        self.send_json(200, data)
+    except Exception as exc:
+        self.send_json(503, {'error': str(exc)[:400], 'installed': False, 'windows': []})
+
+
+def get_quota_usage(self, path, match):
+    defaults = {'host': 'codex', 'window': '7d', 'model': 'all', 'refresh': '0'}
+    try:
+        raw = urlsplit(self.path).query
+        if re.search(r'%(?![0-9A-Fa-f]{2})', raw):
+            raise ValueError('invalid query encoding')
+        query = parse_qs(raw, keep_blank_values=True, strict_parsing=True, errors='strict', max_num_fields=4) if raw else {}
+        if any(key not in defaults or len(values) != 1 for key, values in query.items()):
+            raise ValueError('invalid query')
+        params = {**defaults, **{key: values[0] for key, values in query.items()}}
+        if (params['host'] not in QUOTA_HOSTS or params['window'] not in QUOTA_WINDOWS
+                or params['refresh'] not in ('0', '1') or not valid_model_id(params['model'])):
+            raise ValueError('invalid value')
+    except ValueError:
+        self.send_json(400, {'ok': False, 'error': '额度消耗筛选参数无效'})
+        return
+
+    with self.server.lock:
+        custom_titles = load_custom_titles(self.server)
+        session_info = {
+            sid: {
+                'title': custom_titles.get(sid) or task.get('title'),
+                'provider': task.get('provider') or 'codex',
+                'model': task.get('model'),
+                'cwd': task.get('cwd'),
+                'project_root': task.get('project_root'),
+                'project_name': task.get('project_name'),
+                'last_activity_at': task.get('last_activity_at') or task.get('updated_at'),
+                'navigable': not task.get('is_team_worker') and bool(
+                    task.get('observed_by_board') or task.get('created_by_board')
+                    or task.get('provider') == 'trae' or sid in self.server.rollout_paths
+                ),
+            }
+            for sid, task in self.server.sessions.items()
+        }
+    report = self.server.quota_usage.report(params['host'], params['window'], params['model'],
+                                           refresh=params['refresh'] == '1', session_info=session_info,
+                                           codex_roots=codex_project_roots())
+    self.send_json(200, report)
+
+
 def get_messages(self, path, match):
     session_id = match.group(1)
     with self.server.lock:
@@ -658,13 +906,8 @@ def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None):
 
 
 def get_questions(self, path, match):
-    sid = match.group(1)
     from tatai.core import teams
-    if teams.is_team_session(sid):
-        tinfo = teams.get_team_session(sid)
-        wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
-        if wsid and wsid != sid:
-            sid = wsid
+    sid = teams.question_session_id(match.group(1))
     with self.server.lock:
         known = sid in self.server.sessions
         state = self.server.followups.get(sid) if known else None
@@ -760,11 +1003,21 @@ def post_draft_upload(self, path, match):
 
 
 def post_followup(self, path, match):
-    self.handle_followup(match.group(1))
+    from tatai.core import teams
+    sid = match.group(1)
+    target = teams.resolve_single_model_target(sid)
+    self.handle_followup(sid)
+    if target and target != sid:
+        self.server.bump_event_seq()
 
 
 def post_interrupt(self, path, match):
-    self.handle_interrupt(match.group(1))
+    from tatai.core import teams
+    sid = match.group(1)
+    target = teams.resolve_single_model_target(sid)
+    self.handle_interrupt(sid)
+    if target and target != sid:
+        self.server.bump_event_seq()
 
 
 def post_confirmation_resolve(self, path, match):
@@ -776,8 +1029,12 @@ def post_approval(self, path, match):
 
 
 def post_questions(self, path, match):
+    from tatai.core import teams
     sid = match.group(1)
+    target = teams.resolve_single_model_target(sid)
     self.handle_question_answer(sid)
+    if target and target != sid:
+        self.server.bump_event_seq()
     notify = getattr(self.server, 'notify_feishu_question_answered', None)
     if callable(notify):
         try:
@@ -827,7 +1084,9 @@ def put_permissions(self, path, match):
 
 
 def put_session_permission(self, path, match):
-    self.handle_put_session_permission(match.group(1))
+    from tatai.core import teams
+    sid = match.group(1)
+    self.handle_put_session_permission(teams.resolve_single_model_target(sid) or sid)
 
 
 def get_approvals(self, path, match):
@@ -1113,9 +1372,11 @@ GET_ROUTES = [
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
     (lambda path: path == '/favicon.ico', get_favicon_ico),
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
+    (lambda path: is_preview_frame_path(path), get_preview_frame),
     (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
     (lambda path: path == '/health', get_health),
     (lambda path: path == '/internal/service/activity', get_service_activity),
+    (lambda path: path == '/internal/workflow/session-status', workflow.session_status),
     (lambda path: path == '/api/summary', get_summary),
     (lambda path: path == '/api/hosts', get_hosts),
     (lambda path: path == '/api/permissions', get_permissions),
@@ -1134,6 +1395,8 @@ GET_ROUTES = [
     (lambda path: path == '/api/antigravity-transport', get_antigravity_transport),
     (lambda path: path == '/api/antigravity-usage-limits', get_antigravity_usage_limits),
     (lambda path: path == '/api/usage-limits', get_usage_limits),
+    (lambda path: path == '/api/aiden-usage-limits', get_aiden_usage_limits),
+    (lambda path: path == '/api/quota-usage', get_quota_usage),
     (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
@@ -1164,6 +1427,7 @@ GET_ROUTES = [
 POST_ROUTES = [
     (lambda path: path == '/api/hook', post_hook),
     (lambda path: path == '/internal/board-hooks', post_board_hooks),
+    (lambda path: path == '/internal/workflow/trigger', workflow.trigger),
     (lambda path: path == '/internal/trae-hooks', post_trae_hooks),
     (lambda path: path == '/internal/claude-hooks', post_claude_hooks),
     (lambda path: path == '/internal/claude-hooks/wait', post_claude_hooks_wait),

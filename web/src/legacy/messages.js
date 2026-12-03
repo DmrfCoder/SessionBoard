@@ -208,8 +208,9 @@ function subagentLiveRow(sub){
   dot.setAttribute('aria-hidden','true');
   const badge=document.createElement('span');
   badge.className='subagent-live-name';
-  const nameText=String(sub?.name||'').trim()||uiText('status.subagentFallback','子代理');
-  badge.textContent=uiText('status.subagentRowBadge','子代理 · {name}',{name:nameText});
+  const isBgTask=sub?.kind==='background_task'||String(sub?.id||'').startsWith('bg:');
+  const nameText=String(sub?.name||'').trim()||(isBgTask?'后台任务':uiText('status.subagentFallback','子代理'));
+  badge.textContent=isBgTask?nameText:uiText('status.subagentRowBadge','子代理 · {name}',{name:nameText});
   badge.title=nameText;
   const desc=document.createElement('span');
   desc.className='subagent-live-summary';
@@ -299,8 +300,9 @@ function updateLiveThinkingCard(node,metricsText,metricsTitle){
 }
 
 function updateProcessSummary(node,items,replySource,isLive=false,staleSec=0,activeSubagents=[],liveMetricsText='',liveMetricsTitle=''){
-  const count=items.length;
-  const lastItem=items[count-1];
+  const steps=items.filter(item=>item.kind!=='compaction');
+  const count=steps.length;
+  const lastItem=steps[count-1];
   const rawSnippet=lastItem?.text||(Array.isArray(lastItem?.tool_steps)&&lastItem.tool_steps.length?formatToolStepsCopy(lastItem.tool_steps):'');
   const snippet=processSnippet(rawSnippet);
   const subs=isLive&&Array.isArray(activeSubagents)?activeSubagents:[];
@@ -481,7 +483,18 @@ function attachLongOutputFold(container,text,foldKey,lineThreshold,charThreshold
   return toggle
 }
 
+function compactionEventNode(item){
+  const node=document.createElement('div');
+  node.className='compaction-event';
+  const {before_tokens:before,after_tokens:after}=item.compaction_meta||{};
+  const counts=Number.isFinite(before)&&Number.isFinite(after)
+    ?'（'+contextTokensShort(before)+' → '+contextTokensShort(after)+'）':'';
+  node.textContent='上下文自动压缩'+counts;
+  return node
+}
+
 function processEntry(item,entryKey=''){
+  if(item.kind==='compaction')return compactionEventNode(item);
   const line=document.createElement('div');
   line.className='process-entry';
   const stamp=document.createElement('span');
@@ -519,13 +532,77 @@ function processEntry(item,entryKey=''){
 }
 
 function messageNode(item,msgKey=''){
+  if(item.kind==='compaction')return compactionEventNode(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
-  if((item.team_meta?.kind==='handoff'||item.team_meta?.kind==='checkpoint'||item.team_meta?.kind==='plan')&&typeof renderTeamEventCard==='function'){
+  if(['handoff','checkpoint','plan','gate','mode_divider'].includes(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
     return renderTeamEventCard(item,sid)
   }
   const process=item.role==='assistant'&&item.phase!=='final_answer';
+  const teamIntermediate=!process&&item.role==='assistant'&&item.team_meta?.is_intermediate===true&&typeof decorateTeamStepSummary==='function';
   const section=document.createElement('section');
-  section.className='message '+item.role+(process?' process':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
+  section.className='message '+item.role+(process?' process':'')+(teamIntermediate?' team-step-folded':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
+  if(teamIntermediate){
+    const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
+    const details=document.createElement('details');
+    details.className='team-step-details';
+    const stepKey=sid?sid+':tstep:'+msgKey:'';
+    const savedOpen=stepKey?readFoldExpanded(stepKey):undefined;
+    details.open=savedOpen===true;
+    if(stepKey){
+      details.dataset.foldKey=stepKey;
+      details.addEventListener('toggle',()=>writeFoldExpanded(stepKey,details.open));
+    }
+    const summary=document.createElement('summary');
+    summary.className='team-step-summary';
+    decorateTeamStepSummary(summary,item);
+    const body=document.createElement('div');
+    body.className='team-step-body bubble markdown';
+    const actions=document.createElement('div');
+    actions.className='team-step-actions';
+    actions.append(quoteButton(item),copyButton(item));
+    body.append(actions);
+    if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
+      const totalCalls=item.tool_steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
+      const fold=document.createElement('details');
+      fold.className='tool-steps-fold';
+      const foldKey=foldPrefix+':toolsfold';
+      fold.open=readFoldExpanded(foldKey)===true;
+      fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
+      const tsum=document.createElement('summary');
+      tsum.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
+      fold.append(tsum,toolStepsNode(item.tool_steps,foldPrefix+':tools'));
+      body.append(fold);
+    }
+    const content=document.createElement('div');
+    renderMarkdown(content,item.text||'',item.inline_images||[],{foldPrefix,sessionId:sid});
+    body.append(content);
+    if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
+      const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);
+      if(fbar)body.append(fbar);
+    }
+    if(item.images?.length){
+      const attachments=document.createElement('div');
+      attachments.className='attachments';
+      for(const image of item.images){
+        const link=document.createElement('a');
+        link.className='attachment';
+        link.target='_blank';
+        link.rel='noopener noreferrer';
+        const preview=document.createElement('img');
+        preview.alt=image.alt;
+        preview.decoding='async';
+        attachManagedImage(preview,link,image.url,{onUrl:url=>{link.href=url}});
+        const caption=document.createElement('span');
+        caption.textContent=image.alt;
+        link.append(preview,caption);
+        attachments.append(link);
+      }
+      body.append(attachments);
+    }
+    details.append(summary,body);
+    section.append(details);
+    return section;
+  }
   const head=document.createElement('div');
   head.className='message-head';
   const guestParsed=item.role==='user'?parseGuestMessageText(item.text):null;

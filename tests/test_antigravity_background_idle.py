@@ -1,5 +1,7 @@
 """TDD regression tests for Antigravity background idle & scheduled-turn final answers (Tatai)."""
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -82,6 +84,164 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
             claude_transcripts={},
             antigravity_transcripts={},
         )
+
+    def _background_command(self, native_id, started, log_path=None):
+        at = datetime.fromtimestamp(started, timezone.utc).isoformat()
+        content = f'Tool is running as a background task with task id: {native_id}/task-1'
+        if log_path is not None:
+            content += f'\nTask logs are available at: {log_path.as_uri()}'
+        return [
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': at, 'content': '检查构建'},
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'created_at': at,
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'git status'}}]},
+            {'type': 'GENERIC', 'source': 'MODEL', 'status': 'RUNNING', 'created_at': at, 'content': content},
+        ]
+
+    def test_final_team_protocol_releases_prior_background_tasks(self):
+        native = '5a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        path = self._transcript_path(native)
+        now = 1_800_000_000
+        rows = self._background_command(native, now - 30)
+        at = datetime.fromtimestamp(now - 20, timezone.utc).isoformat()
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (native, '编队交接', '', 4, at, self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, at, 0),
+        ])
+        for source, content in (
+            ('MODEL', '<tower-delegate to="coder">继续实现</tower-delegate>'),
+            (None, '<TOWER-VERDICT status="PASS">通过</TOWER-VERDICT>'),
+        ):
+            with self.subTest(content=content):
+                final = {'type': 'PLANNER_RESPONSE', 'source': source, 'status': 'DONE',
+                         'created_at': at, 'content': content}
+                _write_jsonl(path, rows + [final])
+                os.utime(path, (now - 20, now - 20))
+                self.assertEqual(agy_sessions.active_background_tasks(path, now=now), [])
+                self.assertFalse(agy_sessions.has_active_background_task(path, now=now))
+                with patch.object(agy_sessions.time, 'time', return_value=now):
+                    sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+                self.assertTrue(sessions[0]['idle'])
+                self.assertFalse(sessions[0]['running'])
+
+        final = {**final, 'source': 'MODEL'}
+        for changes in ({'status': 'ERROR'}, {'source': 'SYSTEM'},
+                        {'tool_calls': [{'name': 'read_file'}]}, {'content': '<tower-verdict_extra>'}):
+            with self.subTest(changes=changes):
+                _write_jsonl(path, rows + [{**final, **changes}])
+                self.assertTrue(agy_sessions.has_active_background_task(path, now=now))
+
+        later = {**rows[-1], 'content': rows[-1]['content'].replace('task-1', 'task-2'), 'created_at': at}
+        _write_jsonl(path, rows + [final, later])
+        self.assertEqual([task['id'] for task in agy_sessions.active_background_tasks(path, now=now)],
+                         ['bg:task-2'])
+
+    def test_explicit_log_refreshes_activity_without_transcript_update(self):
+        native = '6a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        path = self._transcript_path(native)
+        now = 1_800_000_000
+        explicit_log = self.root / '构建 输出.log'
+        explicit_log.write_text('编译进行中', encoding='utf-8')
+        _write_jsonl(path, self._background_command(native, now - 8_000, explicit_log))
+        os.utime(explicit_log, (now - 601, now - 601))
+        task, = agy_sessions.active_background_tasks(path, now=now)
+        self.assertTrue(task['stalled_hint'])
+        self.assertNotIn('stalled', task)
+        self.assertTrue(agy_sessions.has_active_background_task(path, now=now))
+
+        os.utime(explicit_log, (now - 10, now - 10))
+        task, = agy_sessions.active_background_tasks(path, now=now)
+        self.assertEqual(task['updated_at'], now - 10)
+        self.assertFalse(task.get('stalled_hint'))
+        self.assertTrue(agy_sessions.has_active_background_task(path, now=now))
+
+    def test_empty_log_warns_but_keeps_fourteen_minute_command_running(self):
+        native = '7a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        path = self._transcript_path(native)
+        started = 1_800_000_000
+        at = datetime.fromtimestamp(started + 30, timezone.utc).isoformat()
+        rows = self._background_command(native, started)
+        _write_jsonl(path, rows + [
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': at, 'content': '检查完成'},
+        ])
+        os.utime(path, (started + 30, started + 30))
+        log = path.parent.parent / 'tasks' / 'task-1.log'
+        log.parent.mkdir()
+        log.touch()
+        os.utime(log, (started, started))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (native, '检查构建', '', 4, at, self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, at, 0),
+        ])
+        for age, warning in ((179, False), (180, True), (300, True), (840, True)):
+            with self.subTest(age=age), patch.object(agy_sessions.time, 'time', return_value=started + age):
+                task, = agy_sessions.active_background_tasks(path)
+                self.assertEqual(bool(task.get('stalled_hint')), warning)
+                self.assertEqual('疑似卡住' in task['summary'], warning)
+                self.assertNotIn('stalled', task)
+                self.assertTrue(agy_sessions.has_active_background_task(path))
+                sessions, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+                self.assertTrue(sessions[0]['running'])
+                self.assertEqual(sessions[0]['active_subagents'][0]['summary'], task['summary'])
+
+    def test_nonempty_log_warns_at_ten_minutes_without_releasing_and_timer_expires(self):
+        native = '8a4b3c2d-1e0f-4a5b-8c9d-e0f123456789'
+        path = self._transcript_path(native)
+        started = 1_800_000_000
+        at = datetime.fromtimestamp(started, timezone.utc).isoformat()
+        log = self.root / 'command.log'
+        log.write_text('已有一条输出', encoding='utf-8')
+        os.utime(log, (started + 10, started + 10))
+        rows = self._background_command(native, started, log)
+        _write_jsonl(path, rows)
+        self.assertTrue(agy_sessions.has_active_background_task(path, now=started + 609))
+        task, = agy_sessions.active_background_tasks(path, now=started + 610)
+        self.assertTrue(task['stalled_hint'])
+        self.assertNotIn('stalled', task)
+        self.assertTrue(agy_sessions.has_active_background_task(path, now=started + 610))
+
+        _write_jsonl(path, rows[:1] + [
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'created_at': at,
+             'tool_calls': [{'name': 'schedule', 'args': {}}]},
+            {'type': 'GENERIC', 'status': 'RUNNING', 'created_at': at,
+             'content': f'Tool is running as a background task with task id: {native}/task-2\n'
+                        'Task Description: Timer: 20m, Prompt: check'},
+        ])
+        timer, = agy_sessions.active_background_tasks(path, now=started + 700)
+        self.assertFalse(timer.get('stalled_hint'))
+        self.assertFalse(timer.get('stalled'))
+        self.assertTrue(agy_sessions.has_active_background_task(path, now=started + 700))
+        self.assertFalse(agy_sessions.has_active_background_task(path, now=started + 1230))
+
+    def test_command_heartbeat_refreshes_activity_until_terminal_receipt(self):
+        native = '8a4b3c2d-1e0f-4a5b-8c9d-e0f123456780'
+        path = self._transcript_path(native)
+        started = 1_800_000_000
+        tid = f'{native}/task-1'
+        rows = self._background_command(native, started)
+
+        def event(age, body, sender=tid):
+            return {'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM_SDK', 'status': 'DONE',
+                    'created_at': datetime.fromtimestamp(started + age, timezone.utc).isoformat(),
+                    'content': f'<SYSTEM_MESSAGE>\n[Message] sender={sender} content={body}\n</SYSTEM_MESSAGE>'}
+
+        rows.extend([
+            event(480, 'Background command is still running after 480s'),
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'created_at': datetime.fromtimestamp(started + 481, timezone.utc).isoformat(),
+             'content': '仍在等待后台命令的最终回执'},
+            event(460, f'Task id "{tid}" is still running after 460s'),
+            event(490, 'Result will be sent when the command finished.'),
+            event(500, f'Task id "{tid}" completed', sender=f'{native}/task-10'),
+        ])
+        _write_jsonl(path, rows)
+        task, = agy_sessions.active_background_tasks(path, now=started + 500)
+        self.assertEqual(task['updated_at'], started + 480)
+        self.assertTrue(agy_sessions.has_active_background_task(path, now=started + 500))
+        for terminal in ('finished with result: success', 'exited with code 1', 'failed', 'cancelled'):
+            with self.subTest(terminal=terminal):
+                _write_jsonl(path, rows + [event(830, f'Task id "{tid}" {terminal}')])
+                self.assertFalse(agy_sessions.has_active_background_task(path, now=started + 840))
 
     def test_f73f8573_scheduled_cron_expired_timer_manage_task_list_and_completed_subagent_orphan_settles_idle(self):
         root_id = '2b308c41-334c-4771-b7be-4c08d82f864d'
@@ -372,6 +532,178 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
         self.assertEqual(r3['messages'][2]['text'], 'Day 1 巡检报告已完成。')
         self.assertEqual(r3['messages'][4]['text'], 'Day 2 巡检报告已完成。')
         self.assertTrue(all('turn_end' not in m for m in r3['messages']))
+
+    def test_late_running_summary_only_reopens_when_there_is_new_work(self):
+        from tatai.hosts.antigravity import watch as agy_watch
+
+        native = '9f102938-4756-4a1b-8c2d-0123456789ab'
+        sid = session_hosts.register('antigravity', native, str(self.workspace))
+        path = self._transcript_path(native)
+        _write_jsonl(path, [
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE', 'content': '本轮已完成'},
+        ])
+        finished = 1_800_000_000
+        summary = {
+            'native_session_id': native, 'title': '回合状态', 'transcript_path': path,
+            'updated_at': finished + 1, 'activity_at': finished + 1, 'prompt_at': finished - 15,
+            'turn_started_at': finished - 15, 'running': True,
+        }
+        for event, elapsed, extra, followup, reopens in (
+            ('browser_followup', 5, {}, {}, False),
+            ('host_idle_verified', 5, {}, {}, False),
+            ('board_stopped', 5, {}, {}, False),
+            ('stopped_by_board', 5, {}, {}, False),
+            ('Stop', 30, {}, {}, False),
+            ('Stop', 5, {'prompt_at': finished - 0.3}, {}, False),
+            ('team_turn_done', 5, {'prompt_at': finished + 1}, {}, True),
+            ('Stop', 5, {'turn_started_at': finished + 1}, {}, True),
+            ('Stop', 5, {'running': False}, {'status': 'running', 'transport': 'cli'}, True),
+            ('Stop', 30, {'activity_at': finished + 3}, {}, True),
+        ):
+            with self.subTest(event=event, elapsed=elapsed, extra=extra, followup=followup):
+                board = self._make_board()
+                board.excluded_sessions = set()
+                board.followups = {sid: followup}
+                board.sessions[sid] = task = {
+                    'status': 'completed', 'last_event': event, 'completed_at': finished,
+                    'updated_at': finished, 'last_activity_at': finished, 'prompt_at': finished - 15,
+                }
+                with patch.object(agy_sessions, 'discover_sessions', return_value=([{**summary, **extra}], set())), \
+                     patch.object(agy_watch.time, 'time', return_value=finished + elapsed):
+                    agy_watch.sync_antigravity_sessions(board)
+                self.assertEqual(task['status'], 'running' if reopens else 'completed')
+                if reopens:
+                    self.assertNotIn('completed_at', task)
+                else:
+                    self.assertEqual(task['completed_at'], finished)
+
+    def test_stale_not_fully_idle_with_final_answer_converges_and_guards_false_positives(self):
+        import time
+        from tatai.hosts.antigravity import watch as agy_watch
+
+        root_id = '9f102938-4756-4a1b-8c2d-0123456789ab'
+        sub_id = '8e019283-7465-4b2c-9d3e-abcdef012345'
+        tpath = self._transcript_path(root_id)
+        now = time.time()
+
+        def at(seconds_ago):
+            return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - seconds_ago))
+
+        bg_rows = [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': at(120), 'content': '<USER_REQUEST>\n分析问题\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': at(115),
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'echo hi'}}]},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING',
+             'created_at': at(114),
+             'content': (
+                 f'Created At: {at(114)}\n'
+                 f'Tool is running as a background task with task id: {root_id}/task-2\n'
+                 'Task Description: echo hi'
+             )},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': at(60),
+             'content': '完整最终答复：所有排查均已完成。'},
+        ]
+        _write_jsonl(tpath, bg_rows)
+        # Set transcript mtime to 60s ago so updated_at is cleanly >= 15s old
+        old_ts = now - 60.0
+        os.utime(tpath, (old_ts, old_ts))
+        old_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(old_ts))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, '排查问题', '', 4, old_iso, self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, old_iso, 0),
+        ])
+
+        # While task-2 is still RUNNING (no completion SYSTEM_MESSAGE yet), must NOT prematurely converge
+        # and must surface task-2 in active_subagents so the board shows the running background task.
+        self.assertTrue(agy_sessions._transcript_tail_is_final_answer(tpath))
+        discovered_active, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        entry_active = next(item for item in discovered_active if item['native_session_id'] == root_id)
+        self.assertTrue(entry_active['running'])
+        self.assertFalse(entry_active['idle'])
+        self.assertTrue(any(s.get('id') == 'bg:task-2' for s in (entry_active.get('active_subagents') or [])))
+
+        # Once task-2 finishes (SYSTEM_MESSAGE) and the model emits its final answer, stale not_fully_idle=1
+        # with no active subagents/background tasks and silent >= 15s must converge to completed.
+        bg_rows_done = bg_rows + [
+            {'step_index': 4, 'source': 'SYSTEM_SDK', 'type': 'SYSTEM_MESSAGE', 'status': 'DONE',
+             'created_at': at(70),
+             'content': f'[Message] sender={root_id}/task-2 content=Task id "{root_id}/task-2" finished'},
+            {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': at(60),
+             'content': '完整最终答复：所有排查均已完成。'},
+        ]
+        _write_jsonl(tpath, bg_rows_done)
+        os.utime(tpath, (old_ts, old_ts))
+        discovered, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        entry = next(item for item in discovered if item['native_session_id'] == root_id)
+        self.assertFalse(entry['running'])
+        self.assertTrue(entry['idle'])
+
+        # sync_antigravity_sessions converges background_wait -> completed, and transcript exposes final_answer
+        board = self._make_board()
+        board.excluded_sessions = set()
+        board.followups = {}
+        sid = session_hosts.register('antigravity', root_id, str(self.workspace))
+        board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'native_session_id': root_id,
+            'status': 'running', 'status_pending': False, 'last_event': 'background_wait',
+            'updated_at': old_ts, 'last_activity_at': old_ts,
+        }
+        changed, _ = agy_watch.sync_antigravity_sessions(board, gemini_home=self.gemini)
+        self.assertTrue(changed)
+        self.assertEqual(board.sessions[sid]['status'], 'completed')
+        self.assertEqual(board.sessions[sid]['last_event'], 'host_idle_verified')
+        parsed = agy_transcript.read_antigravity_transcript(board, sid)
+        self.assertEqual(parsed['messages'][-1]['phase'], 'final_answer')
+        self.assertIn('完整最终答复', parsed['messages'][-1]['text'])
+
+        # Negative case A: active background task & silent < 15s -> must stay running=True, idle=False
+        recent_ts = now - 5.0
+        _write_jsonl(tpath, bg_rows)
+        os.utime(tpath, (recent_ts, recent_ts))
+        recent_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(recent_ts))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, '排查问题', '', 4, recent_iso, self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, old_iso, 0),
+        ])
+        discovered_recent, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        entry_recent = next(item for item in discovered_recent if item['native_session_id'] == root_id)
+        self.assertTrue(entry_recent['running'])
+        self.assertFalse(entry_recent['idle'])
+
+        # Negative case B: active subagent present -> must stay running=True, idle=False even if silent >= 15s
+        os.utime(tpath, (old_ts, old_ts))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, '排查问题', '', 4, old_iso, self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, old_iso, 0),
+            (sub_id, '子代理', '', 1, old_iso, self.ws_json,
+             'CASCADE_RUN_STATUS_RUNNING', 'research', root_id, 1, 0, 0, old_iso, 0),
+        ], parent_rows=[(sub_id, root_id)])
+        discovered_sub, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        entry_sub = next(item for item in discovered_sub if item['native_session_id'] == root_id)
+        self.assertTrue(entry_sub['running'])
+        self.assertFalse(entry_sub['idle'])
+
+        # Negative case C: transcript tail has tool_calls -> must stay running=True, idle=False
+        tool_tail_rows = bg_rows + [
+            {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': at(55), 'content': '继续执行工具',
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'ls'}}]},
+        ]
+        _write_jsonl(tpath, tool_tail_rows)
+        os.utime(tpath, (old_ts, old_ts))
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (root_id, '排查问题', '', 5, old_iso, self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0, old_iso, 0),
+        ])
+        self.assertFalse(agy_sessions._transcript_tail_is_final_answer(tpath))
+        discovered_tool, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+        entry_tool = next(item for item in discovered_tool if item['native_session_id'] == root_id)
+        self.assertTrue(entry_tool['running'])
+        self.assertFalse(entry_tool['idle'])
 
 
 if __name__ == '__main__':

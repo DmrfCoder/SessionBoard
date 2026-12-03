@@ -6,3 +6,11 @@
 - 桌面端原会话实时观测且零阻塞（不挂起 `Stop` 待命窗口）；Codex、Claude 与 Antigravity 在看板上的「新建会话」与「追问」主动执行，不再被动等待桌面端待命窗口：Codex（`codex app-server`）与 Claude（`claude -p`）默认采用本机官方 CLI / App Server 的 Turbo 免授权模式；Antigravity 支持双通道一键切换——默认 **App 原会话直连**（通过官方插件 Sidecar `session-board-antigravity/app_bridge` 调用 `agentapi` 直接在桌面端原会话执行，沿用桌面端账号与订阅额度），并保留 **Turbo CLI（`agy -p`）** 通道可在设置面板一键切换。CLI 续写产生的子会话在看板内无缝合并归入原会话（左侧列表绝不分裂重复条目），并在用户回到桌面端原会话发言时通过官方钩子（`PreInvocation` / `UserPromptSubmit`）自动回传看板期间完成的增量摘要；仅当模型主动调用结构化提问工具询问业务选择时才在看板渲染问题卡。TRAE 因无独立官方 CLI，保持原 IDE 桥接方式。项目文件夹未被 Claude 信任时需用户在看板显式勾选信任后才登记执行，不暗中代为信任。
 - 所有运行数据归 `~/.codex/session-board-ui`（Claude 与 Antigravity 相关数据也在此）；安装、升级和卸载只能处理本项目拥有的服务、插件与插件市场（Claude 侧为 `session-board-claude@session-board-local`，Antigravity 侧为 `session-board-antigravity`），卸载默认保留用户数据。
 - 网站验证优先使用当前宿主自带的内置浏览器，不干扰用户系统浏览器。
+
+## 发布与部署规范（Tower 本机与云端）
+
+- **升级前守卫**：覆盖安装或重启本机 `/Applications/Tower.app` 前，必须先确认无运行中的多 Agent 协同会话，避免中断在途任务。
+- **本机客户端打包**：必须使用 `tower` 标识集构建与由内向外签名（`macos/scripts/build-release-dmg.sh --output-dir dist --version 1.0.0 --profile tower --ad-hoc --keep-app`），严禁使用默认旧标识集覆盖安装；覆盖 `/Applications/Tower.app` 后须通过 `codesign --verify --deep --strict`、重启并核对工作区 / 安装包 / 运行态三方哈希一致。调用应用内置 Python 做安装后验证时必须加 `-B` 并设置 `PYTHONDONTWRITEBYTECODE=1`，防止 `.pyc` 污染运行时校验缓存。
+- **云端网页构建与发布（`https://jofun.net/tower/`）**：构建云端静态壳时**必须显式传入 `--base-path /tower`**（`node web/build.mjs --shell --base-path /tower --out build/shell-tower`），严禁直接使用不带前缀的 `make build-shell` 产物同步到 `/srv/tower/root/tower/`，否则会导致静态资源路径全量 404。
+- **云端发布验收红线**：同步至 `root@47.113.223.247:/srv/tower/root/tower/` 后，除校验文件哈希一致外，必须在独立无头浏览器中完整加载 `https://jofun.net/tower/`，确认 `meta[name="board-base-path"]` 为 `/tower`、全部页面及 CSS/JS/图标子资源返回 HTTP 200（零 404 与 SRI 失败）、零控制台与页面异常，并实际打开截图确认界面正常渲染。
+- **多机代码同步**：完成本机与云端发布后，及时梳理提交并推送改动至远端仓库，避免线上代码领先仓库导致另一台电脑构建回退或冲突。

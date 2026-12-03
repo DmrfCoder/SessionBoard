@@ -5,7 +5,10 @@ as `transcript.jsonl` and `transcript_full.jsonl` (untruncated). The board only
 reads them; it never writes into host brain directories.
 """
 import copy
+from collections import deque
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -36,6 +39,11 @@ PROMISED_QUESTION_CARD_RE = re.compile(
 )
 _MEANINGFUL_STEP_TYPES = frozenset({'PLANNER_RESPONSE', 'USER_INPUT', 'SYSTEM_MESSAGE', 'GENERIC', 'ERROR_MESSAGE'})
 SYSTEM_WRAPPER_RE = re.compile(r'(?:^|\n)<SYSTEM_MESSAGE>\s*\n(.*?)\n?\s*</SYSTEM_MESSAGE>', re.DOTALL)
+WORKFLOW_TRIGGER_RE = re.compile(
+    r'<larkai-antigravity-native(?P<attrs>\s[^>]*)?>\s*(?P<body>.*?)</larkai-antigravity-native>',
+    re.DOTALL,
+)
+WORKFLOW_REQUEST_ID_RE = re.compile(r'''\srequest(?:[-_]id)?\s*=\s*(["'])([^"']+)\1''')
 MESSAGE_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bcontent=')
 WORKSPACE_PREFIX_RE = re.compile(r'^请在工作目录\s+\S[^\n]*?\s+下处理以下任务：\s*')
 BOARD_IMAGES_SUFFIX_RE = re.compile(r'\n\n<codex-board-images>\n.*?\n</codex-board-images>\s*$', re.DOTALL)
@@ -80,10 +88,19 @@ def _detect_image_mime(data, declared_mime=None):
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TEMPORARY_ROOTS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
 BACKGROUND_TASK_RE = re.compile(r'background task with task id:\s*([0-9a-fA-F-]+/task-\d+)')
+BACKGROUND_TASK_LOG_RE = re.compile(r'Task logs are available at:\s*`?(file://[^\s`]+)', re.IGNORECASE)
+TEAM_HANDOFF_RE = re.compile(r'<tower-(?:delegate|verdict)\b', re.IGNORECASE)
 TIMER_DESC_RE = re.compile(r'Task Description:\s*Timer:\s*((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)', re.IGNORECASE)
 _DURATION_PART_RE = re.compile(r'(\d+(?:\.\d+)?)\s*(ms|h|m|s)', re.IGNORECASE)
 CRON_DESC_RE = re.compile(r'Task Description:\s*Cron:', re.IGNORECASE)
 TASK_MSG_HEADER_RE = re.compile(r'^\[Message\][^\n]*?\bsender=([0-9a-fA-F-]+/task-\d+)\b[^\n]*?\bcontent=')
+TASK_MSG_ID_RE = re.compile(r'^Task id "([0-9a-fA-F-]+/task-\d+)"[:\s]*', re.IGNORECASE)
+TASK_HEARTBEAT_RE = re.compile(r'^(?:Background command\s+)?(?:is\s+)?still running after\b', re.IGNORECASE)
+TASK_TERMINAL_RE = re.compile(
+    r'^(?:Background command\s+)?(?:(?:has|was)\s+)?'
+    r'(?:finished|completed|exited|failed|cancelled|canceled|terminated|killed)\b',
+    re.IGNORECASE,
+)
 NO_BG_TASKS_RE = re.compile(
     r'^(?:No background tasks are currently running|You have 0 background task\(s\) currently running)\b',
     re.IGNORECASE,
@@ -107,7 +124,7 @@ _SUBAGENT_STEP_CACHE_MAX = 128
 _SUBAGENT_STEP_TAIL_BYTES = 48 * 1024
 _subagent_parent_cache = {}
 _SUBAGENT_PARENT_CACHE_TTL = 10.0
-_SUBAGENT_PARENT_CACHE_MAX = 64
+_SUBAGENT_PARENT_CACHE_MAX = 512
 _lock = threading.Lock()
 
 
@@ -334,6 +351,16 @@ def extract_board_followup(raw_content, request_id=None):
     return None, None
 
 
+def extract_workflow_trigger(raw_content):
+    if not isinstance(raw_content, str):
+        return None, None
+    match = WORKFLOW_TRIGGER_RE.search(raw_content)
+    if match is None or not match['body'].strip():
+        return None, None
+    request = WORKFLOW_REQUEST_ID_RE.search(match['attrs'] or '')
+    return match['body'].strip(), request.group(2) if request else None
+
+
 def _is_auto_nudge_content(raw):
     return isinstance(raw, str) and AUTO_NUDGE_TAG in raw
 
@@ -548,9 +575,14 @@ def parse_line(record, pending_questions=None):
             return None
         followup, req_id = extract_board_followup(record.get('content'))
         if followup is None:
-            return None
-        item = {'role': 'user', 'text': followup, 'timestamp': timestamp, 'images': [],
-                'board': True, 'tool_only': False}
+            workflow_text, req_id = extract_workflow_trigger(record.get('content'))
+            if workflow_text is None:
+                return None
+            item = {'role': 'user', 'text': workflow_text, 'timestamp': timestamp, 'images': [],
+                    'board': False, 'tool_only': False, 'workflow_trigger': True}
+        else:
+            item = {'role': 'user', 'text': followup, 'timestamp': timestamp, 'images': [],
+                    'board': True, 'tool_only': False}
         if req_id:
             item['request_id'] = req_id
         return item
@@ -613,7 +645,7 @@ def _mark_prev_assistant_turn_end(messages, state):
                 return
 
 
-def read_messages(path, offset=0, state=None):
+def read_messages(path, offset=0, state=None, *, include_compactions=False):
     """Parse complete lines from offset. Returns (messages, new_offset)."""
     messages = []
     reset_state = (offset == 0)
@@ -647,11 +679,15 @@ def read_messages(path, offset=0, state=None):
         if (not reset_state and isinstance(state, dict))
         else 0
     )
+    context = None if reset_state or state is None else state.get('compaction_context')
+    pending = [] if reset_state or state is None else state.get('pending_compactions', [])
     path = Path(path)
     try:
         size = path.stat().st_size
         if size < offset:
             offset = 0
+            context = None
+            pending = []
             pending_questions = None
             daemon_task_ids = set()
             last_step_ts = 0.0
@@ -692,6 +728,13 @@ def read_messages(path, offset=0, state=None):
         item = parse_line(record, pending_questions=pending_questions)
         if isinstance(record, dict):
             step_type = record.get('type')
+            if include_compactions:
+                context, checkpoint = _observe_context(record, context, pending)
+                if checkpoint is not None:
+                    item = {
+                        'role': 'system', 'kind': 'compaction', 'compaction_meta': checkpoint,
+                        'timestamp': checkpoint['timestamp'], 'text': '上下文自动压缩', 'images': [],
+                    }
             if step_type == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
                 raw_calls = record.get('tool_calls')
                 pending_calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
@@ -707,9 +750,7 @@ def read_messages(path, offset=0, state=None):
             elif step_type == 'USER_INPUT' and not _is_auto_nudge_content(record.get('content')):
                 pending_questions = None
                 last_reply_tool_less = False
-            elif (step_type == 'SYSTEM_MESSAGE'
-                  and not _is_auto_nudge_content(record.get('content'))
-                  and extract_board_followup(record.get('content'))[0] is not None):
+            elif step_type == 'SYSTEM_MESSAGE' and item is not None and item.get('role') == 'user':
                 pending_questions = None
                 last_reply_tool_less = False
             elif step_type == 'GENERIC':
@@ -762,6 +803,9 @@ def read_messages(path, offset=0, state=None):
         state['last_reply_tool_less'] = last_reply_tool_less
         state['pending_calls'] = pending_calls
         state['generic_idx'] = generic_idx
+        if include_compactions:
+            state['compaction_context'] = context
+            state['pending_compactions'] = pending
     return messages, offset + last_newline + 1
 
 
@@ -972,12 +1016,12 @@ def _workspace_cwd(raw_uris):
     return None
 
 
-def _open_readonly_sqlite(path):
+def _open_readonly_sqlite(path, *, timeout=1.5):
     """Open an Antigravity SQLite DB strictly read-only, with immutable fallback."""
     encoded = quote(str(path), safe='/:')
     for suffix in ('?mode=ro', '?mode=ro&immutable=1'):
         try:
-            conn = sqlite3.connect(f'file:{encoded}{suffix}', uri=True, timeout=1.5)
+            conn = sqlite3.connect(f'file:{encoded}{suffix}', uri=True, timeout=timeout)
             conn.row_factory = sqlite3.Row
             conn.execute('SELECT 1').fetchone()
             return conn
@@ -1107,8 +1151,8 @@ def _extract_scheduled_task_message(record):
         if not header:
             continue
         sender_tid = header.group(1)
-        body = block[header.end():]
-        if body.startswith('Task id "'):
+        body = block[header.end():].lstrip()
+        if TASK_MSG_ID_RE.match(body) or TASK_HEARTBEAT_RE.match(body) or TASK_TERMINAL_RE.match(body):
             continue
         return sender_tid, body
     return None, None
@@ -1147,10 +1191,49 @@ def _killed_task_ids(tool_calls):
     return killed
 
 
+def _background_task_summary(matched_call, content, tid):
+    summary = ''
+    if isinstance(matched_call, dict):
+        args = _decode_arg(matched_call.get('args'))
+        if isinstance(args, dict):
+            for key in ('toolSummary', 'Description', 'CommandLine', 'Prompt'):
+                val = _decode_arg(args.get(key))
+                if isinstance(val, str) and val.strip():
+                    summary = val.strip()
+                    break
+    if not summary and isinstance(content, str):
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith('Task Description:'):
+                val = stripped[len('Task Description:'):].strip()
+                if val:
+                    summary = val
+                    break
+    if summary:
+        summary = ' '.join(summary.split())
+        if len(summary) > 90:
+            summary = summary[:89] + '…'
+        return summary
+    return tid.rsplit('/', 1)[-1] if isinstance(tid, str) and tid else '后台任务'
+
+
+def _background_task_log_path(resolved, short_id, content=''):
+    match = BACKGROUND_TASK_LOG_RE.search(content)
+    if match:
+        try:
+            uri = urlsplit(match.group(1))
+            path = unquote(uri.path)
+            if uri.netloc in {'', 'localhost'} and path.startswith('/') and '\x00' not in path:
+                return Path(path)
+        except ValueError:
+            pass
+    return resolved.parent.parent / 'tasks' / f'{short_id}.log'
+
+
 def _parse_active_background_tasks(resolved, *, is_subagent=False):
-    """Scan tail of transcript and return {task_id: (created_ts, max_end_ts)} for unfinished non-daemon tasks."""
+    """Extract unfinished non-daemon tasks and their log paths from the transcript tail."""
     records, _offset, _size = _read_tail_records(resolved, tail_bytes=_BG_TASK_TAIL_BYTES)
-    active_tasks = {}  # task_id -> (created_ts, record_idx, max_end_ts)
+    active_tasks = {}  # task_id -> (created_ts, record_idx, max_end_ts, summary, log_path)
     daemon_task_ids = set()
     pending_calls = []
     generic_idx = 0
@@ -1166,7 +1249,7 @@ def _parse_active_background_tasks(resolved, *, is_subagent=False):
         step_type = record.get('type')
         step_ts = _parse_timestamp(record.get('created_at')) or 0.0
         if step_ts > 0 and active_tasks:
-            for tid, (_ts, _sidx, max_end_ts) in list(active_tasks.items()):
+            for tid, (_ts, _started_idx, max_end_ts, *_details) in list(active_tasks.items()):
                 if max_end_ts is not None and step_ts > max_end_ts:
                     active_tasks.pop(tid, None)
 
@@ -1195,9 +1278,10 @@ def _parse_active_background_tasks(resolved, *, is_subagent=False):
                     content = record.get('content')
                     if isinstance(content, str) and content.strip():
                         last_text_reply_idx = idx
-                        if last_turn_start_idx >= 0 and active_tasks:
-                            for tid, (_ts, started_idx, _max_end) in list(active_tasks.items()):
-                                if started_idx < last_turn_start_idx:
+                        cutoff = idx if not raw_calls and TEAM_HANDOFF_RE.search(content) else last_turn_start_idx
+                        if cutoff >= 0:
+                            for tid, (_ts, started_idx, *_details) in list(active_tasks.items()):
+                                if started_idx < cutoff:
                                     active_tasks.pop(tid, None)
         elif step_type == 'GENERIC':
             matched_call = pending_calls[generic_idx] if generic_idx < len(pending_calls) else None
@@ -1224,7 +1308,11 @@ def _parse_active_background_tasks(resolved, *, is_subagent=False):
                     if not is_daemon:
                         dur = _timer_duration_seconds(matched_call, content)
                         max_end_ts = (step_ts + dur + 30.0) if (step_ts > 0 and dur is not None and dur > 0) else None
-                        active_tasks[tid] = (step_ts, idx, max_end_ts)
+                        summary = _background_task_summary(matched_call, content, tid)
+                        log_path = None
+                        if max_end_ts is None:
+                            log_path = _background_task_log_path(resolved, tid.rsplit('/', 1)[-1], content)
+                        active_tasks[tid] = (step_ts, idx, max_end_ts, summary, log_path)
             elif status == 'DONE' and isinstance(content, str):
                 allow_task_list = (
                     matched_call is None
@@ -1250,11 +1338,25 @@ def _parse_active_background_tasks(resolved, *, is_subagent=False):
             content = record.get('content')
             if isinstance(content, str):
                 if active_tasks:
-                    for tid in list(active_tasks):
-                        if f'sender={tid}' in content or f'Task id "{tid}"' in content:
+                    blocks = [m.group(1).strip() for m in SYSTEM_WRAPPER_RE.finditer(content)] or [content.strip()]
+                    for block in blocks:
+                        header = TASK_MSG_HEADER_RE.match(block)
+                        sender = header.group(1) if header else None
+                        body = block[header.end():].lstrip() if header else block
+                        task_ref = TASK_MSG_ID_RE.match(body)
+                        tid = task_ref.group(1) if task_ref else sender
+                        if tid not in active_tasks or (sender and sender != tid):
+                            continue
+                        if task_ref:
+                            body = body[task_ref.end():]
+                        ts, started_idx, max_end_ts, summary, log_path = active_tasks[tid]
+                        if TASK_HEARTBEAT_RE.match(body):
+                            active_tasks[tid] = (max(ts, step_ts), started_idx, max_end_ts, summary, log_path)
+                        elif TASK_TERMINAL_RE.match(body) or (sender and (max_end_ts is not None or tid in daemon_task_ids)):
                             active_tasks.pop(tid, None)
                 if not _is_auto_nudge_content(content):
-                    if _record_board_followup(record)[0] is not None:
+                    if (_record_board_followup(record)[0] is not None
+                            or extract_workflow_trigger(content)[0] is not None):
                         last_turn_start_idx = idx
                     else:
                         sender_tid, _body = _extract_scheduled_task_message(record)
@@ -1268,28 +1370,29 @@ def _parse_active_background_tasks(resolved, *, is_subagent=False):
             prev_step_ts = step_ts
 
     if last_planner_is_swarm_wait and last_text_reply_idx >= 0 and last_swarm_wait_idx > last_text_reply_idx:
-        for tid, (_ts, started_idx, _max_end) in list(active_tasks.items()):
+        for tid, (_ts, started_idx, *_details) in list(active_tasks.items()):
             if started_idx < last_text_reply_idx:
                 active_tasks.pop(tid, None)
 
     if is_subagent and last_send_message_idx >= 0 and last_tool_less_reply_idx >= last_send_message_idx:
-        for tid, (_ts, started_idx, _max_end) in list(active_tasks.items()):
+        for tid, (_ts, started_idx, *_details) in list(active_tasks.items()):
             if started_idx < last_send_message_idx:
                 active_tasks.pop(tid, None)
 
-    return {tid: (ts, max_end_ts) for tid, (ts, _idx, max_end_ts) in active_tasks.items()}
+    return {tid: (ts, max_end_ts, summary, log_path)
+            for tid, (ts, _idx, max_end_ts, summary, log_path) in active_tasks.items()}
 
 
-def has_active_background_task(path, *, now=None, is_subagent=False):
-    """Return True if the transcript has an unfinished non-daemon background task."""
+def active_background_tasks(path, *, now=None, is_subagent=False):
+    """Return display entries for unfinished non-daemon background tasks in transcript."""
     chosen = preferred_transcript(path)
     if chosen is None:
-        return False
+        return []
     try:
         resolved = chosen.resolve()
         st = resolved.stat()
     except OSError:
-        return False
+        return []
     cache_key = (str(resolved), st.st_size, st.st_mtime_ns, bool(is_subagent))
     with _lock:
         cached = _background_task_cache.get(cache_key)
@@ -1303,15 +1406,51 @@ def has_active_background_task(path, *, now=None, is_subagent=False):
     else:
         active = cached
     if not active:
-        return False
+        return []
     effective_now = time.time() if now is None else now
-    for ts, max_end_ts in active.values():
+    items = []
+    for tid, val in active.items():
+        ts, max_end_ts = val[:2]
+        short_id = tid.rsplit('/', 1)[-1]
+        summary = (val[2] if len(val) > 2 else None) or short_id
+        activity_ts = ts or 0.0
+        flags = {}
         if effective_now and max_end_ts is not None and max_end_ts <= effective_now:
             continue
-        if effective_now and ts and (effective_now - ts) > _BG_TASK_MAX_AGE_SECONDS:
+        if max_end_ts is None:
+            log_path = val[3] if len(val) > 3 else _background_task_log_path(resolved, short_id)
+            empty_log = False
+            if log_path is not None:
+                # Check on every poll, even when the transcript itself is cached.
+                try:
+                    log = Path(log_path).lstat()
+                    if stat.S_ISREG(log.st_mode):
+                        activity_ts = max(activity_ts, log.st_mtime)
+                        empty_log = log.st_size == 0
+                except OSError:
+                    pass
+            if effective_now > 0 and activity_ts > 0:
+                silent_age = effective_now - activity_ts
+                if silent_age >= (180 if empty_log else 600):
+                    flags['stalled_hint'] = True
+                    summary += '（疑似卡住 · 长时间无输出）'
+        if effective_now and activity_ts and (effective_now - activity_ts) > _BG_TASK_MAX_AGE_SECONDS:
             continue
-        return True
-    return False
+        items.append({
+            'id': 'bg:' + short_id,
+            'name': '后台任务',
+            'summary': summary,
+            'updated_at': activity_ts,
+            'kind': 'background_task',
+            **flags,
+        })
+    items.sort(key=lambda x: (x['updated_at'], x['id']), reverse=True)
+    return items[:6]
+
+
+def has_active_background_task(path, *, now=None, is_subagent=False):
+    """Return True if the transcript has an unfinished non-daemon background task."""
+    return bool(active_background_tasks(path, now=now, is_subagent=is_subagent))
 
 
 def _scan_desktop_summaries(gemini_home=None):
@@ -1523,8 +1662,44 @@ def _latest_subagent_step(desc_path):
     return result
 
 
-def _load_parent_index(base):
-    """Build {cid: parent_id}, {cid: agent_name}, {cid: title} from conversation_summaries.db with TTL + stat cache."""
+def _subagent_parent_row(connections, native_id):
+    parent_id, name, title = None, '', ''
+    for conn in connections:
+        try:
+            row = conn.execute('SELECT parent_id FROM conversation_parents WHERE conversation_id=?',
+                               (native_id,)).fetchone()
+            if row and isinstance(row[0], str) and UUID_RE.fullmatch(row[0]) and row[0] != native_id:
+                parent_id = row[0]
+        except sqlite3.Error:
+            pass
+        try:
+            row = conn.execute('SELECT parent_conversation_id, agent_name, title FROM conversation_summaries '
+                               'WHERE conversation_id=?', (native_id,)).fetchone()
+        except sqlite3.Error:
+            try:
+                row = conn.execute('SELECT * FROM conversation_summaries WHERE conversation_id=?',
+                                   (native_id,)).fetchone()
+            except sqlite3.Error:
+                row = None
+        if row:
+            data = dict(row)
+            parent = data.get('parent_conversation_id')
+            if isinstance(parent, str) and UUID_RE.fullmatch(parent) and parent != native_id:
+                parent_id = parent
+            agent = data.get('agent_name')
+            if isinstance(agent, str) and agent.strip():
+                name = agent.strip()[:80]
+            label = data.get('title')
+            if isinstance(label, str) and label.strip():
+                title = label.strip()[:120]
+    return parent_id, name or title
+
+
+def subagent_parent_info(native_id, gemini_home=None):
+    """Find the root and agent name by indexed conversation ID, even before a transcript exists."""
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
+        return None, ''
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
     fingerprint = []
     db_paths = []
     for app in APP_DIRS:
@@ -1532,90 +1707,43 @@ def _load_parent_index(base):
         try:
             info = db_path.lstat()
             if stat.S_ISREG(info.st_mode):
-                fingerprint.append((app, info.st_mtime_ns, info.st_size))
                 db_paths.append(db_path)
+                fingerprint.append((app, info.st_ino, info.st_mtime_ns, info.st_size))
+                wal = db_path.with_name(db_path.name + '-wal').stat()
+                fingerprint.append((app + '-wal', wal.st_ino, wal.st_mtime_ns, wal.st_size))
         except OSError:
             continue
-    key = (str(base), tuple(fingerprint))
+    key = (str(base), native_id)
+    fingerprint = tuple(fingerprint)
     now = time.monotonic()
     with _lock:
         cached = _subagent_parent_cache.get(key)
-        if cached is not None and cached[0] > now:
-            return cached[1]
+        if cached is not None and cached[0] == fingerprint and cached[1] > now:
+            return cached[2]
 
-    parents = {}
-    names = {}
-    titles = {}
-    for db_path in db_paths:
-        conn = _open_readonly_sqlite(db_path)
-        if conn is None:
-            continue
-        try:
-            try:
-                for row in conn.execute('SELECT conversation_id, parent_id FROM conversation_parents'):
-                    cid, parent_id = row[0], row[1]
-                    if (isinstance(cid, str) and UUID_RE.fullmatch(cid)
-                            and isinstance(parent_id, str) and UUID_RE.fullmatch(parent_id)
-                            and parent_id != cid):
-                        parents[cid] = parent_id
-            except sqlite3.Error:
-                pass
-            try:
-                rows = conn.execute(
-                    'SELECT conversation_id, parent_conversation_id, agent_name, title FROM conversation_summaries'
-                ).fetchall()
-            except sqlite3.Error:
-                try:
-                    rows = conn.execute('SELECT * FROM conversation_summaries').fetchall()
-                except sqlite3.Error:
-                    rows = []
-            for row in rows:
-                data = dict(row)
-                cid = data.get('conversation_id')
-                if not isinstance(cid, str) or not UUID_RE.fullmatch(cid):
-                    continue
-                raw_parent = data.get('parent_conversation_id')
-                if isinstance(raw_parent, str) and UUID_RE.fullmatch(raw_parent) and raw_parent != cid:
-                    parents[cid] = raw_parent
-                raw_agent = data.get('agent_name')
-                if isinstance(raw_agent, str) and raw_agent.strip():
-                    names[cid] = raw_agent.strip()[:80]
-                raw_title = data.get('title')
-                if isinstance(raw_title, str) and raw_title.strip():
-                    titles[cid] = raw_title.strip()[:120]
-        finally:
-            conn.close()
-
-    index = (parents, names, titles)
+    with ExitStack() as stack:
+        connections = []
+        for path in db_paths:
+            conn = _open_readonly_sqlite(path, timeout=0.05)
+            if conn is not None:
+                connections.append(stack.enter_context(closing(conn)))
+        seen = {native_id}
+        root, agent_name = None, ''
+        cur = native_id
+        for _ in range(16):
+            nxt, name = _subagent_parent_row(connections, cur)
+            if not nxt or nxt in seen:
+                break
+            if cur == native_id:
+                agent_name = name
+            seen.add(nxt)
+            root = cur = nxt
+    result = (root, agent_name)
     with _lock:
         if len(_subagent_parent_cache) >= _SUBAGENT_PARENT_CACHE_MAX:
             _subagent_parent_cache.clear()
-        _subagent_parent_cache[key] = (now + _SUBAGENT_PARENT_CACHE_TTL, index)
-    return index
-
-
-def subagent_parent_info(native_id, gemini_home=None):
-    """Walk parent links in conversation_summaries.db up to the root human conversation.
-
-    Returns `(root_native_id, agent_name)` or `(None, '')` when unknown.
-    """
-    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
-        return None, ''
-    base = Path(gemini_home) if gemini_home else GEMINI_HOME
-    parents, names, titles = _load_parent_index(base)
-    cur = native_id
-    seen = {cur}
-    root = None
-    for _ in range(16):
-        nxt = parents.get(cur)
-        if not nxt or nxt in seen:
-            break
-        seen.add(nxt)
-        root = nxt
-        cur = nxt
-    if not root:
-        return None, ''
-    return root, (names.get(native_id) or titles.get(native_id) or '')
+        _subagent_parent_cache[key] = (fingerprint, now + _SUBAGENT_PARENT_CACHE_TTL, result)
+    return result
 
 
 def _has_active_background_work(cid, children_map, transcripts=None, now=None, *, gemini_home=None, root_transcript=None):
@@ -1646,9 +1774,47 @@ def _has_active_background_work(cid, children_map, transcripts=None, now=None, *
     return False
 
 
+def _transcript_tail_is_final_answer(path):
+    """Return True iff the last valid JSONL record in `path` (within last 64KB) is a completed final PLANNER_RESPONSE."""
+    chosen = preferred_transcript(path) if path is not None else None
+    if chosen is None:
+        return False
+    try:
+        size = chosen.stat().st_size
+        if size <= 0:
+            return False
+        read_len = min(size, 65536)
+        with chosen.open('rb') as stream:
+            if size > read_len:
+                stream.seek(size - read_len)
+            chunk = stream.read(read_len)
+    except OSError:
+        return False
+    lines = chunk.decode('utf-8', errors='replace').splitlines()
+    for raw_line in reversed(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(rec, dict):
+            return False
+        if rec.get('type') != 'PLANNER_RESPONSE' or rec.get('status') != 'DONE':
+            return False
+        if rec.get('tool_calls'):
+            return False
+        content = rec.get('content')
+        return isinstance(content, str) and bool(content.strip())
+    return False
+
+
 def _resolve_summary_activity(cid, summary, children_map, transcripts=None, now=None, gemini_home=None):
-    status = summary.pop('status', '') or ''
-    not_idle = bool(summary.pop('not_fully_idle', False))
+    status = summary.get('status', '') or ''
+    not_idle = bool(summary.get('not_fully_idle', False))
+    summary['status'] = status
+    summary['not_fully_idle'] = not_idle
     if status == 'CASCADE_RUN_STATUS_RUNNING':
         summary['running'] = True
         summary['idle'] = False
@@ -1878,6 +2044,26 @@ def discover_sessions(gemini_home=None):
         created_at = (first_timestamp(chosen) if chosen else None) or summary.get('prompt_at') or summary.get('updated_at') or mtime
         updated_at = max(summary.get('updated_at') or 0.0, mtime or 0.0, created_at or 0.0)
         stats = turn_metrics_summary(chosen) if chosen else {}
+        context = context_and_compaction_info(chosen) if chosen else {}
+        activity_at = updated_at
+        if context.get('checkpoint_at_tail'):
+            activity_at = max(created_at, context.get('last_non_checkpoint_at') or 0.0)
+        running = bool(summary.get('running'))
+        idle = bool(summary.get('idle')) if summary else True
+        bg_tasks = active_background_tasks(chosen, now=now) if chosen is not None else []
+        if (
+            running
+            and summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
+            and summary.get('not_fully_idle')
+            and not summary.get('active_subagents')
+            and chosen is not None
+            and not bg_tasks
+            and _transcript_tail_is_final_answer(chosen)
+        ):
+            last_activity = max(float(updated_at or 0.0), float(summary.get('subagent_activity_at') or 0.0))
+            if time.time() - last_activity >= 15.0:
+                running = False
+                idle = True
         item = {
             'native_session_id': cid,
             'title': summary_title or prompt_title or 'Antigravity 任务',
@@ -1885,18 +2071,35 @@ def discover_sessions(gemini_home=None):
             'cwd': summary.get('cwd'),
             'created_at': created_at,
             'updated_at': updated_at,
+            'activity_at': activity_at,
             'prompt_at': summary.get('prompt_at'),
             'last_view_at': view_times.get(cid),
-            'running': bool(summary.get('running')),
-            'idle': bool(summary.get('idle')) if summary else True,
+            'running': running,
+            'idle': idle,
+            'archived': bool(ann_archived),
             'transcript_path': str(chosen) if chosen else None,
             'app_dir': next((name for name in APP_DIRS if chosen and name in chosen.parts), None) or summary.get('app_dir'),
             **stats,
+            **{key: context[key] for key in CONTEXT_SESSION_FIELDS if key in context},
         }
         sub_act = summary.get('subagent_activity_at') or 0.0
+        if item['running'] and bg_tasks:
+            for bgt in bg_tasks:
+                bts = float(bgt.get('updated_at') or 0.0)
+                if bts > sub_act:
+                    sub_act = bts
         if sub_act > 0:
             item['subagent_activity_at'] = sub_act
-        item['active_subagents'] = list(summary.get('active_subagents') or []) if item['running'] else []
+        if item['running']:
+            merged_subs = list(summary.get('active_subagents') or [])
+            seen_ids = {s.get('id') for s in merged_subs if isinstance(s, dict) and s.get('id')}
+            for bgt in bg_tasks:
+                if bgt.get('id') not in seen_ids:
+                    merged_subs.append(bgt)
+                    seen_ids.add(bgt.get('id'))
+            item['active_subagents'] = merged_subs[:6]
+        else:
+            item['active_subagents'] = []
         sessions.append(item)
     sessions.sort(key=lambda row: (row.get('updated_at') or 0.0, row['native_session_id']))
     return sessions, subagents
@@ -1946,6 +2149,90 @@ def _extract_step_usage(record):
     vals['cache_write_tokens'] = 0
     vals['total_tokens'] = vals['input_tokens'] + vals['cache_read_tokens'] + vals['output_tokens']
     return vals
+
+
+CONTEXT_SESSION_FIELDS = ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at')
+
+
+def _context_token_count(record):
+    values = [record.get(key) for key in ('input_tokens', 'cache_read_tokens')]
+    counts = [value for value in values if type(value) is int and value >= 0]
+    return sum(counts) if counts else None
+
+
+def _observe_context(record, context, pending):
+    """Pair each checkpoint with the next model step, even across incremental reads."""
+    if record.get('type') == 'CHECKPOINT':
+        step = record.get('step_index')
+        timestamp = record.get('created_at') or record.get('timestamp')
+        before = _context_token_count(record)
+        checkpoint = {
+            'step_index': step if type(step) is int and step >= 0 else None,
+            'timestamp': timestamp,
+            'before_tokens': before if before is not None else context,
+            'after_tokens': None,
+        }
+        pending.append(checkpoint)
+        return context, checkpoint
+    if record.get('type') == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL':
+        context = _context_token_count(record)
+        for checkpoint in pending:
+            checkpoint['after_tokens'] = context
+        pending.clear()
+    return context, None
+
+
+@lru_cache(maxsize=512)
+def _cached_context_and_compactions(path, stamp):
+    recent = deque(maxlen=5)
+    pending = deque(maxlen=5)
+    context = None
+    count = 0
+    checkpoint_at_tail = False
+    last_non_checkpoint_at = None
+    with path.open('rb') as stream:
+        for raw in stream:
+            if not raw.endswith(b'\n'):
+                break
+            try:
+                record = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(record, dict):
+                context, checkpoint = _observe_context(record, context, pending)
+                checkpoint_at_tail = checkpoint is not None
+                if checkpoint is not None:
+                    recent.append(checkpoint)
+                    count += 1
+                else:
+                    last_non_checkpoint_at = record.get('created_at') or record.get('timestamp') or last_non_checkpoint_at
+    latest = recent[-1] if recent else {}
+    return {
+        'context_tokens': context or 0,
+        'context_limit': 512000,
+        'compaction_count': count,
+        'last_compaction_step': latest.get('step_index'),
+        'last_compaction_at': latest.get('timestamp'),
+        'compactions': list(recent),
+        'checkpoint_at_tail': checkpoint_at_tail,
+        'last_non_checkpoint_at': _parse_timestamp(last_non_checkpoint_at),
+    }
+
+
+def context_and_compaction_info(path):
+    chosen = preferred_transcript(path)
+    try:
+        if chosen is not None:
+            info = chosen.stat()
+            return copy.deepcopy(_cached_context_and_compactions(
+                chosen, (info.st_ino, info.st_size, info.st_mtime_ns),
+            ))
+    except OSError:
+        pass
+    return {
+        'context_tokens': 0, 'context_limit': 512000, 'compaction_count': 0,
+        'last_compaction_step': None, 'last_compaction_at': None, 'compactions': [],
+    }
 
 
 def turn_metrics_summary(path):
@@ -2083,6 +2370,8 @@ def active_turn_is_board_driven(path):
                 '<session-board-request>' in content or BOARD_MARKER in content
             )
             if step_type == 'SYSTEM_MESSAGE':
+                if extract_workflow_trigger(content)[0] is not None:
+                    return False
                 if has_board_marker or _record_board_followup(record)[0] is not None:
                     return True
                 continue
@@ -2095,8 +2384,8 @@ def active_turn_is_board_driven(path):
     return False
 
 
-def uncalled_question_promise_step(path):
-    """Return (step_index, text) if the last meaningful record is a tool-less PLANNER_RESPONSE promising a question card."""
+def latest_final_answer_step(path):
+    """Return the latest tool-less planner reply if it is the last meaningful step."""
     chosen = preferred_transcript(path)
     if chosen is None:
         return None
@@ -2118,12 +2407,18 @@ def uncalled_question_promise_step(path):
     if last_record.get('tool_calls'):
         return None
     content = last_record.get('content')
-    if not isinstance(content, str) or not promised_uncalled_question_card(content):
+    if not isinstance(content, str) or not content.strip():
         return None
     step_idx = last_record.get('step_index')
     if not isinstance(step_idx, int) or isinstance(step_idx, bool):
         step_idx = 0
     return (step_idx, content)
+
+
+
+def uncalled_question_promise_step(path):
+    reply = latest_final_answer_step(path)
+    return reply if reply and promised_uncalled_question_card(reply[1]) else None
 
 
 def current_turn_was_auto_nudged(path):
@@ -2139,6 +2434,8 @@ def current_turn_was_auto_nudged(path):
             if _is_auto_nudge_content(content):
                 return True
             if step_type == 'SYSTEM_MESSAGE':
+                if extract_workflow_trigger(content)[0] is not None:
+                    return False
                 has_board = isinstance(content, str) and (
                     '<session-board-request>' in content or BOARD_MARKER in content
                 )
@@ -2309,6 +2606,9 @@ def last_turn_is_board_followup(path):
                 break
             if rtype == 'SYSTEM_MESSAGE':
                 raw_text = rec.get('content')
+                if extract_workflow_trigger(raw_text)[0] is not None:
+                    matched_user = True
+                    break
                 if isinstance(raw_text, str):
                     bfollow, req_id = extract_board_followup(raw_text)
                     if (bfollow is not None) or bool(req_id):

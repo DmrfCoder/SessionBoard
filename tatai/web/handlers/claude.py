@@ -19,6 +19,7 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
+from tatai.core import hook_bridge
 from tatai import paths
 from tatai.core.approvals.policy import TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session
@@ -60,6 +61,27 @@ def _summarize_claude_tool(tool_name, tool_input):
             break
     text = f'调用 {name}' + (f'：{detail}' if detail else '')
     return text[:99].rstrip() + '…' if len(text) > 100 else text
+
+
+def _extract_claude_context_updates(detail):
+    """Extract non-empty context watermark fields from `claude_sessions.turn_metrics_summary`."""
+    if not isinstance(detail, dict):
+        return {}
+    updates = {}
+    ctx_tokens = detail.get('context_tokens')
+    ctx_limit = detail.get('context_limit')
+    if isinstance(ctx_tokens, int) and not isinstance(ctx_tokens, bool) and ctx_tokens > 0:
+        updates['context_tokens'] = ctx_tokens
+        if isinstance(ctx_limit, int) and not isinstance(ctx_limit, bool) and ctx_limit > 0:
+            updates['context_limit'] = ctx_limit
+    compactions = detail.get('compaction_count')
+    if isinstance(compactions, int) and not isinstance(compactions, bool) and compactions > 0:
+        updates['compaction_count'] = compactions
+        if detail.get('last_compaction_at') is not None:
+            updates['last_compaction_at'] = detail['last_compaction_at']
+        if 'context_limit' not in updates and isinstance(ctx_limit, int) and not isinstance(ctx_limit, bool) and ctx_limit > 0:
+            updates['context_limit'] = ctx_limit
+    return updates
 
 
 class ClaudeHandlers:
@@ -242,6 +264,16 @@ class ClaudeHandlers:
         except (ValueError, TypeError, json.JSONDecodeError):
             self.send_json(400, {'error': '无效请求'})
             return
+        if payload.get('cancel') is True:
+            with self.server.lock:
+                if session_id not in self.server.sessions:
+                    self.send_json(404, {'error': '任务未被看板收录'})
+                    return
+                claude_stops(self.server).pop(session_id, None)
+            _notify_claude_events(self.server)
+            self.send_json(200, {'ok': True, 'canceled': True, 'notice': '已取消停止请求。'})
+            return
+        force = payload.get('force') is True
         with self.server.lock:
             task = self.server.sessions.get(session_id)
             if not task:
@@ -262,11 +294,39 @@ class ClaudeHandlers:
                 self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已立即终止当前 Claude CLI 任务。'})
                 return
             orphaned = str(task.get('turn_id') or '').startswith('claude-cli-')
-            if task.get('status') != 'running':
+            if force:
+                now = time.time()
+                claude_stops(self.server).pop(session_id, None)
+                claude_waits(self.server).drop_session(session_id, {'permission', 'question', 'standby'})
+                started = task.pop('turn_started_at', None)
+                if isinstance(started, (int, float)):
+                    task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                task.pop('current_turn_tokens', None)
+                task.pop('current_turn_usage', None)
+                task.update(status='completed', status_pending=False, last_event='board_stopped', updated_at=now)
+                if followup and followup.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'}:
+                    followup.update(status='failed', stopped=True, error='这条追问已在看板上强制结束', updated_at=now)
+                    if stop_req_id:
+                        followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
+                has_queued = bool(pending_cli_followups(self.server).get(session_id))
+            elif task.get('status') != 'running':
                 self.send_json(409, {'error': '当前没有正在执行的任务'})
                 return
-            if not orphaned:
-                claude_stops(self.server)[session_id] = time.time()
+            elif not orphaned:
+                stops = claude_stops(self.server)
+                if session_id not in stops:
+                    stops[session_id] = time.time()
+        if force:
+            persist_observed(self.server)
+            _notify_claude_events(self.server)
+            if has_queued:
+                dispatch_ready_cli_followups(self.server)
+            self.send_json(200, {
+                'ok': True,
+                'status': 'stopped',
+                'notice': '已在看板结束当前轮次；可直接在下方发送新消息继续。',
+            })
+            return
         if orphaned:
             # A board CLI turn without a live runner: its process is gone, so there is nothing to wait for.
             from tatai.hosts.claude.turns import end_orphaned_cli_turns
@@ -389,13 +449,28 @@ class ClaudeHandlers:
             event['root_board_sid'] = root_sid
             event['is_child_continuation'] = is_child
             with self.server.lock:
-                (output, wait, continuing, standby_until) = self.claude_decide(event)
+                hook_bridge.mark_board_stop(self.server, event, claude_stops(self.server))
+            policy = hook_bridge.request_policy(self.server, event)
+            policy_block = bool(policy.get('block'))
+            with self.server.lock:
+                if policy_block and event['hook_event_name'] == 'PreToolUse':
+                    output, wait, continuing, standby_until = None, None, False, None
+                else:
+                    (output, wait, continuing, standby_until) = self.claude_decide(event)
+                if event.get('board_stopped'):
+                    policy = {}
+                    policy_block = False
+                if wait is None:
+                    output = hook_bridge.merge_output(event, output, policy)
+                if policy_block and event['hook_event_name'] == 'Stop':
+                    continuing = True
                 self.record_claude_activity(event, continuing=continuing, standby_until=standby_until)
                 if event.get('board_stopped'):
                     mark_claude_stopped(self.server.sessions.get(root_sid))
                     getattr(self.server, '_claude_active_subagents', {}).pop(root_sid, None)
                 dispatch_pending = (
-                    not is_child
+                    not continuing
+                    and not is_child
                     and not event.get('cli_runner')
                     and event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'}
                     and root_sid in pending_cli_followups(self.server)
@@ -599,6 +674,7 @@ class ClaudeHandlers:
             return
         changed = False
         stats_path = None
+        context_stats_path = None
         with self.server.lock:
             if root_sid in self.server.excluded_sessions or sid in self.server.excluded_sessions:
                 return
@@ -616,6 +692,8 @@ class ClaudeHandlers:
                     if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
                         root_task['needs_input'] = True
                     changed = True
+                if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
+                    context_stats_path = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
             else:
                 current = self.server.sessions.get(sid)
                 fstate = self.server.followups.get(sid) or {}
@@ -648,6 +726,8 @@ class ClaudeHandlers:
                     current['updated_at'] = now
                     if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
                         current['needs_input'] = True
+                    if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
+                        context_stats_path = tpath_hint
                     changed = True
                 elif name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
                     if name == 'UserPromptSubmit':
@@ -663,9 +743,15 @@ class ClaudeHandlers:
                                    updated_at=now, last_activity_at=now, last_event=name, app_unread=False)
                     if event.get('prompt_id'):
                         current['turn_id'] = event['prompt_id']
+                    if name == 'PostToolUse':
+                        context_stats_path = tpath_hint
                     changed = True
                 elif name == 'Notification' and event.get('notification_type') == 'permission_prompt':
                     current.update(needs_input=True, last_activity_at=now, last_event=name)
+                    changed = True
+                elif name == 'Stop' and continuing:
+                    current.update(status='running', status_pending=False, updated_at=now,
+                                   last_activity_at=now, last_event=name)
                     changed = True
                 elif name in {'Stop', 'StopFailure', 'SessionEnd'} and (name != 'SessionEnd' or current.get('status') == 'running'):
                     started = current.pop('turn_started_at', None)
@@ -698,15 +784,31 @@ class ClaudeHandlers:
                 cleaned_stat_model = observed_sessions.clean_model_name(stats.pop('model'))
                 if cleaned_stat_model:
                     stats['model'] = cleaned_stat_model
-            if stats or first_ep or fallback_dur is not None:
+            ctx_updates = _extract_claude_context_updates(detail)
+            if stats or ctx_updates or first_ep or fallback_dur is not None:
                 with self.server.lock:
                     current = self.server.sessions.get(sid)
                     if current is not None:
                         if stats:
                             current.update(stats)
+                        if ctx_updates:
+                            current.update(ctx_updates)
+                        if 'context_tokens' in ctx_updates and 'compaction_count' not in current:
+                            current['compaction_count'] = int(detail.get('compaction_count') or 0)
                         if fallback_dur is not None and current.get('last_turn_duration_ms') is None:
                             current['last_turn_duration_ms'] = fallback_dur
                         if first_ep and apply_session_origin(current, entrypoint=first_ep):
                             changed = True
+        elif context_stats_path:
+            detail = dict(claude_sessions.turn_metrics_summary(context_stats_path))
+            ctx_updates = _extract_claude_context_updates(detail)
+            if ctx_updates:
+                with self.server.lock:
+                    target = self.server.sessions.get(root_sid)
+                    if target is not None:
+                        target.update(ctx_updates)
+                        if 'context_tokens' in ctx_updates and 'compaction_count' not in target:
+                            target['compaction_count'] = int(detail.get('compaction_count') or 0)
+                        changed = True
         if changed:
             persist_observed(self.server)

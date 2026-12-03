@@ -424,6 +424,7 @@ function createHarness({
     renderAntigravityTransportControl() {},
     syncSettingChips() {},
     clearPendingPhotos() { scope.pendingPhotos = []; },
+    renderPendingPhotos() {},
     schedulePromptResize() {},
     renderQuestions() {},
     showTask() {},

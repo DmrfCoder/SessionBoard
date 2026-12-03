@@ -152,6 +152,7 @@ def build_claude_command(
     permission_tier=None,
     stdio_control=None,
     allowed_rules=(),
+    workflow_read_only=False,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('prompt')
@@ -208,7 +209,8 @@ def build_claude_command(
         raise ValueError(f'unsupported claude mode: {mode}')
 
     if read_only:
-        command += ['--disallowedTools', 'Bash,Edit,Write,NotebookEdit']
+        denied_tools = 'Edit,Write,MultiEdit,NotebookEdit' if workflow_read_only and use_stdio else 'Bash,Edit,Write,NotebookEdit'
+        command += ['--disallowedTools', denied_tools]
     if model:
         command += ['--model', model]
     if effort:
@@ -454,6 +456,7 @@ class CliTurnRunner:
         workspace_roots=(),
         ticket_ttl=None,
         cancel_grace=2.5,
+        read_only_tool_denial=None,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
@@ -463,6 +466,7 @@ class CliTurnRunner:
         self.native_session_id = target_native_id
         self.clean_prompt = clean_prompt
         self.read_only = bool(read_only)
+        self.read_only_tool_denial = read_only_tool_denial
         self.active_turn_id = turn_id or f'{provider}-{uuid.uuid4().hex[:12]}'
         self.data_dir = Path(data_dir) if data_dir else None
         self.on_change = on_change or (lambda *a, **k: None)
@@ -655,6 +659,20 @@ class CliTurnRunner:
         if self.stop_requested.is_set():
             try:
                 self._send_control_response(request_id, {'behavior': 'deny', 'message': amodel.REASON_STOPPED})
+            except RuntimeError:
+                pass
+            return
+
+        if self.read_only and self.read_only_tool_denial and tool_name != 'AskUserQuestion':
+            try:
+                denial = self.read_only_tool_denial(self.root_session_id, self.native_session_id, tool_name, tool_input)
+            except Exception:
+                denial = '只读工作流工具策略暂不可用'
+            try:
+                decision = {'behavior': 'deny', 'message': denial} if denial else {
+                    'behavior': 'allow', 'updatedInput': tool_input,
+                }
+                self._send_control_response(request_id, decision)
             except RuntimeError:
                 pass
             return

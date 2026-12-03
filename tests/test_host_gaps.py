@@ -848,10 +848,11 @@ class G13HookSpoolTests(unittest.TestCase):
             self.assertEqual(claude_hook.main(), 0)
         self.assertEqual(hook_spool.pending_count(self.data), 2)
 
-        # 3) Antigravity antigravity_hook.py (ensure_server returns False -> still emits valid ProtoJSON)
+        # 3) Antigravity antigravity_hook.py (HTTP POST fails offline & ensure_server returns False -> still emits valid ProtoJSON)
         agy_ev = {'conversationId': '33333333-3333-4333-8333-333333333333', 'cwd': str(self.proj), 'lastUserInput': '<USER_REQUEST>离线Agy</USER_REQUEST>'}
         agy_stdout = io.StringIO()
         with patch.object(antigravity_hook, 'DATA_DIR', self.data), \
+                patch.object(antigravity_hook, 'post', side_effect=ConnectionRefusedError('offline')), \
                 patch.object(service_control, 'ensure_server', return_value=False), \
                 patch.object(sys, 'argv', ['antigravity_hook.py', '--event', 'PreInvocation']), \
                 patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(agy_ev).encode()))), \

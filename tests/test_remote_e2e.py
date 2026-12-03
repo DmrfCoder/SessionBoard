@@ -165,7 +165,9 @@ _SERVER_ROUTE_SAMPLES = {
         ('/tasks/' + SID, False),
         ('/assets/vendor/marked.umd.js', False),
         ('/health', False),
+        ('/preview-frame.html', False),
         ('/internal/service/activity', False),
+        ('/internal/workflow/session-status', False),
         ('/api/summary', True),
         ('/api/hosts', False),
         ('/api/permissions', True),
@@ -184,6 +186,8 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/antigravity-transport', True),
         ('/api/antigravity-usage-limits', True),
         ('/api/usage-limits', True),
+        ('/api/aiden-usage-limits', True),
+        ('/api/quota-usage?host=codex&window=7d&model=all&refresh=0', True),
         (f'/api/sessions/{SID}/messages', True),
         (f'/api/sessions/{SID}/images/0/0', True),
         (f'/api/sessions/{SID}/uploads/{UPLOAD_SAMPLE}', True),
@@ -198,6 +202,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/remote/devices', False),
         ('/api/peers', False),
         (f'/api/peers/{DEVICE_ID_SAMPLE}/api/sessions', False),
+        ('/api/ui-preferences', True),
         ('/api/shares', True),
         ('/api/share/session', False),
         ('/api/feishu/status', True),
@@ -211,6 +216,7 @@ _SERVER_ROUTE_SAMPLES = {
     'POST': [
         ('/api/hook', False),
         ('/internal/board-hooks', False),
+        ('/internal/workflow/trigger', False),
         ('/internal/trae-hooks', False),
         ('/internal/claude-hooks', False),
         ('/internal/claude-hooks/wait', False),
@@ -233,6 +239,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/pin', True),
         (f'/api/sessions/{SID}/title', True),
         (f'/api/sessions/{SID}/team', True),
+        ('/api/ui-preferences', True),
         ('/api/remote/pairing', False),
         ('/api/remote/pairing/cancel', False),
         (f'/api/remote/pairing/requests/{ATTEMPT_HEX}/confirm', True),
@@ -366,6 +373,8 @@ def _reconstruct_js_api_target(expr):
         return f'/api/shares/{SHARE_ID_SAMPLE}'
     if "'/api/shares?session_id='+" in arg0 or "'/api/shares?session_id=' +" in arg0:
         return f'/api/shares?session_id={SID}'
+    if "'/api/quota-usage?' +" in arg0:
+        return '/api/quota-usage?host=antigravity&window=5h&model=gemini&refresh=1'
     # Template literals like `/api/sessions/${id}/...` or `/api/approvals/${id}/decide`.
     tmpl_m = re.search(r'`(/api/[^`]+)`', arg0)
     if tmpl_m:
@@ -389,7 +398,7 @@ def _reconstruct_js_api_target(expr):
         return '/api/folders?path=%2FUsers%2Fdemo'
     if base == '/api/projects' and '?host=' in arg0:
         return '/api/projects?host=claude'
-    if base in ('/api/claude-usage-limits', '/api/antigravity-usage-limits') and '?refresh=1' in arg0:
+    if base in ('/api/claude-usage-limits', '/api/antigravity-usage-limits', '/api/aiden-usage-limits') and '?refresh=1' in arg0:
         return base + '?refresh=1'
     return base
 
@@ -494,7 +503,7 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
 
     def test_protocol_doc_section_11_3_mentions_new_whitelist_routes(self):
         doc = (ROOT / 'docs' / 'design' / 'relay-protocol.md').read_text(encoding='utf-8')
-        for marker in ('/pin', 'PUT | `/api/permissions`', '%2C', '/api/hosts', '/api/feishu/*', '/auth/bootstrap'):
+        for marker in ('/pin', 'PUT | `/api/permissions`', '%2C', '/api/hosts', '/api/feishu/*', '/auth/bootstrap', '/api/quota-usage', '/api/aiden-usage-limits'):
             self.assertIn(marker, doc, f'relay-protocol.md missing documented whitelist item: {marker}')
 
 

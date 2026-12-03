@@ -508,6 +508,82 @@ test('CSS layers #lightbox (z-index 60) above #file-preview-modal (z-index 35)',
   assert.equal(Number(fp[1]), 35);
 });
 
+test('HTML preview fetches and caches subdirectory and file URI images, with one request per concurrent path', async () => {
+  const dir = '/work/reports';
+  const htmlPath = dir + '/report.html';
+  const path = 'figures/示意图 01.png';
+  const dataUrl = 'data:image/png;base64,cG5n';
+  const h = createPreviewHarness({fetchMap: url => url.includes('/file?') ? {
+    kind: 'html', name: 'report.html', path: htmlPath, dir, content: `<img src="${path}">`,
+  } : null});
+  const handlers = new Map();
+  const messages = [];
+  const frameWindow = {postMessage: payload => messages.push(payload)};
+  h.scope.window = {
+    addEventListener: (type, listener) => handlers.set(type, listener),
+    removeEventListener: type => handlers.delete(type),
+  };
+  const makeElement = h.scope.document.createElement;
+  h.scope.document.createElement = tag => {
+    const el = makeElement(tag);
+    if (tag === 'iframe') el.contentWindow = frameWindow;
+    return el;
+  };
+  h.scope.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+      this.onload();
+    }
+  };
+
+  const fetch = h.scope.Tatai.net.request;
+  const rawRequests = [];
+  const completions = [];
+  h.scope.Tatai.net.request = (url, options) => {
+    if (!url.includes('/file-raw?')) return fetch(url, options);
+    rawRequests.push({url, options});
+    return new Promise(resolve => completions.push(resolve));
+  };
+  const okImage = {ok: true, blob: async () => new Blob(['png'], {type: 'image/png'})};
+  await h.scope.openFilePreview(htmlPath);
+  const frame = h.getEl('file-preview-body').querySelector('iframe');
+  assert.ok(frame);
+  assert.ok(!frame.getAttribute('sandbox').includes('allow-same-origin'));
+  const receive = handlers.get('message');
+  const request = (reqId, path, source = frameWindow) => receive({source, data: {type: 'tower-preview-asset', reqId, path}});
+  const expectedBase = `&base=${encodeURIComponent(dir)}`;
+  const rawPrefix = `/api/sessions/${TASK_ID}/file-raw?path=`;
+
+  await request(0, path, {});
+  assert.equal(rawRequests.length, 0);
+  const first = request(1, path);
+  const second = request(2, ` ${path} `);
+  assert.equal(rawRequests.length, 1);
+  assert.equal(rawRequests[0].url, rawPrefix + encodeURIComponent(path) + expectedBase);
+  assert.ok(rawRequests[0].options.signal instanceof AbortSignal);
+  assert.equal(messages.length, 0);
+  completions.shift()(okImage);
+  await Promise.all([first, second]);
+  await request(3, path);
+  assert.equal(rawRequests.length, 1);
+  assert.deepEqual(messages.map(msg => [msg.type, msg.reqId, msg.dataUrl]), [1, 2, 3].map(id => ['tower-preview-asset-reply', id, dataUrl]));
+
+  const fileUri = `file://localhost${dir}/figures/large.png`;
+  const fileRequest = request(4, fileUri);
+  assert.equal(rawRequests[1].url, rawPrefix + encodeURIComponent(fileUri) + expectedBase);
+  completions.shift()({ok: false});
+  await fileRequest;
+  assert.equal(messages.at(-1).dataUrl, '');
+  const retry = request(5, fileUri);
+  assert.equal(rawRequests.length, 3, 'a failed request must be retryable');
+  h.scope.closeFilePreview(true);
+  assert.equal(rawRequests[2].options.signal.aborted, true);
+  assert.equal(handlers.has('message'), false);
+  completions.shift()(okImage);
+  await retry;
+  assert.deepEqual(messages.map(msg => msg.reqId), [1, 2, 3, 4]);
+});
+
 test('a[data-file-uri] and CLI inline code paths trigger openFilePreview while non-file code spans stay plain', () => {
   const h = createPreviewHarness();
   const opened = [];

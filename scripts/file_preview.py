@@ -84,13 +84,17 @@ _CSS_URL_RE = re.compile(r'url\(\s*(["\']?)([^)"\']+)\1\s*\)', re.IGNORECASE)
 _EXTERNAL_URL_RE = re.compile(r'^(?:[a-z][a-z0-9+.-]*:|//|#)', re.IGNORECASE)
 _HTML_ASSET_SHIM = """<script>(function(){
 var pending={},seq=0;
-function isRel(u){return u&&!/^(?:[a-z][a-z0-9+.-]*:|\\/\\/|#)/i.test(u.trim());}
+function isRel(u){
+  u=(u||'').trim();
+  if(!u)return false;
+  return /^file:\\/\\/(?:localhost)?\\//i.test(u)||!/^(?:[a-z][a-z0-9+.-]*:|\\/\\/|#)/i.test(u);
+}
 function req(el,attr){
   var raw=el.getAttribute(attr);
   if(!isRel(raw)||el.dataset.towerAssetReq===raw)return;
   el.dataset.towerAssetReq=raw;
   var id=++seq;
-  pending[id]=function(url){if(url)el.setAttribute(attr,url);};
+  pending[id]=function(url){if(url&&el.getAttribute(attr)===raw)el.setAttribute(attr,url);};
   try{window.parent.postMessage({type:'tower-preview-asset',reqId:id,path:raw},'*');}catch(e){}
 }
 window.addEventListener('message',function(ev){
@@ -123,10 +127,12 @@ var mo=new MutationObserver(function(muts){
     }
   }
 });
-document.addEventListener('DOMContentLoaded',function(){
+function start(){
   scan(document);
   if(document.body)mo.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src']});
-});
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
+else start();
 })();</script>"""
 IMAGE_MIME = {
     '.png': 'image/png',

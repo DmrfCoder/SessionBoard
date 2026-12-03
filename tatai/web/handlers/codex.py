@@ -13,6 +13,7 @@ from app_server_bridge import AppServerBridge, query_app_server
 import cli_continuations
 import folder_picker
 
+from tatai.core import hook_bridge
 from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
@@ -211,6 +212,8 @@ class CodexHandlers:
             import board_hook_dispatch
             event = self.read_plugin_json()
             output = board_hook_dispatch.dispatch(event)
+            policy = hook_bridge.request_policy(self.server, event)
+            output = hook_bridge.merge_output(event, output, policy)
             # Another host plugin may reject Stop. Only the host's actual
             # task_complete/turn_aborted stream (or our bridge) ends Codex work.
             if event['hook_event_name'] in {'UserPromptSubmit', 'Interrupt'}:
@@ -302,8 +305,9 @@ class CodexHandlers:
                 _clear_settled_followup(self.server, sid)
                 apply_session_origin(current, rollout_path=getattr(self.server, 'rollout_paths', {}).get(sid))
             elif name == 'PreToolUse' and payload.get('provider') == 'trae' and current:
-                current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
-            elif current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
+                if payload.get('turn_id'):
+                    current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
+            elif name != 'PreToolUse' and current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
                 current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
                 dispatch_pending = sid in pending_cli_followups(self.server)
         persist_observed(self.server)

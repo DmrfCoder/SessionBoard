@@ -75,15 +75,21 @@ def content_stamp(board, task):
         tinfo = teams.get_team_session(session_id)
         wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
         wpart = ''
+        if task.get('provider') == 'antigravity' and wsid != session_id:
+            wpart = ':' + _raw_host_stamp(board, task)
         if wsid:
             wtask = task if wsid == session_id else getattr(board, 'sessions', {}).get(wsid)
             if isinstance(wtask, dict):
-                wpart = ':' + _raw_host_stamp(board, wtask)
+                wpart += ':' + _raw_host_stamp(board, wtask)
         outbox_part = followup_outbox.session_stamp(session_id)
         return f"{tstamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
-    marker = _raw_host_stamp(board, task)
-    base = '%s:%s' % (marker, task.get('status', ''))
-    outbox_part = followup_outbox.session_stamp(session_id) if session_id else ''
+    target = teams.resolve_single_model_target(session_id) if session_id else None
+    native_task = (getattr(board, 'sessions', {}).get(target) or {}) if target and target != session_id else task
+    marker = _raw_host_stamp(board, native_task) if native_task else ''
+    if session_id and teams.has_team_history(session_id):
+        marker = f'{teams.ledger_stamp(session_id)}:{marker}'
+    base = '%s:%s' % (marker, native_task.get('status', ''))
+    outbox_part = followup_outbox.session_stamp(target or session_id) if session_id else ''
     return f'{base}:o{outbox_part}' if outbox_part else base
 
 

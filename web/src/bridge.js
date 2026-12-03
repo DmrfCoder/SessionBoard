@@ -17,8 +17,10 @@ import {mountComputerSwitcher} from './computers/switcher.js';
 import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
 import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, createIdbImageStore} from './net/index.js';
+import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
+import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {createTabBadge} from './tab-badge.js';
 
 const doc = globalThis.document;
@@ -98,7 +100,9 @@ globalThis.Tatai = {
   i18n,
   approvals,
   settings,
+  teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   health,
+  quotaUsage: createQuotaUsage({net, document: doc}),
   onboarding,
   tabBadge,
 };

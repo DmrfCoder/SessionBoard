@@ -52,14 +52,24 @@ _ERROR_TEXT = {
 
 
 class ForwardTimeouts:
-    __slots__ = ('connect', 'header', 'body_idle', 'stream_idle', 'upload_idle')
+    __slots__ = ('connect', 'header', 'slow_header', 'body_idle', 'stream_idle', 'upload_idle')
 
-    def __init__(self, connect=5.0, header=30.0, body_idle=60.0, stream_idle=60.0, upload_idle=60.0):
+    def __init__(self, connect=5.0, header=30.0, body_idle=60.0, stream_idle=60.0, upload_idle=60.0, slow_header=None):
         self.connect = connect            # opening the TCP connection to the local service
         self.header = header              # 11.7: waiting for the response head
+        if slow_header is None:
+            self.slow_header = max(float(header), 60.0) if float(header) >= 30.0 else float(header)
+        else:
+            self.slow_header = float(slow_header)
         self.body_idle = body_idle        # a response body that stops arriving
         self.stream_idle = stream_idle    # 11.7: an event stream with no data
         self.upload_idle = upload_idle    # the device stops sending a declared request body
+
+    def header_for(self, method, target):
+        path = str(target or '').split('?', 1)[0]
+        if method == 'POST' and path == '/api/threads':
+            return self.slow_header
+        return self.header
 
     def __repr__(self):
         return 'ForwardTimeouts(%s)' % ', '.join('%s=%r' % (n, getattr(self, n)) for n in self.__slots__)
@@ -372,7 +382,7 @@ class LocalForwarder:
             connection.endheaders()
             if not self._send_body(connection, exchange):
                 return
-            connection.sock.settimeout(self.timeouts.header)
+            connection.sock.settimeout(self.timeouts.header_for(exchange.method, exchange.target))
             try:
                 response = connection.getresponse()
             except socket.timeout:

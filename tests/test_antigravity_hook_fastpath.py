@@ -1,0 +1,662 @@
+"""Unit tests for Workstream 1A: Antigravity hook fast-path, throttled persistence, and service_control fast-check."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / 'scripts') not in sys.path:
+    sys.path.insert(1, str(REPO_ROOT / 'scripts'))
+
+import antigravity_hook  # noqa: E402
+import antigravity_hook_dispatch  # noqa: E402
+import service_control  # noqa: E402
+from tatai import paths  # noqa: E402
+from tatai.core import goal_anchor, hook_spool  # noqa: E402
+from tatai.web.handlers.antigravity import AntigravityHandlers  # noqa: E402
+
+CLIENT_PATH = REPO_ROOT / 'plugins' / 'session-board-antigravity' / 'scripts' / 'antigravity_hook_client.py'
+_client_spec = importlib.util.spec_from_file_location('test_antigravity_hook_client_mod', CLIENT_PATH)
+hook_client = importlib.util.module_from_spec(_client_spec)
+_client_spec.loader.exec_module(hook_client)
+
+
+class _ByteStream:
+    def __init__(self, content=b''):
+        self.buffer = io.BytesIO(content)
+
+    def write(self, text):
+        return self.buffer.write(text.encode())
+
+    def flush(self):
+        pass
+
+
+def _closed_ephemeral_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def _start_fake_board(handler_fn):
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(length)) if length else {}
+            status, resp_obj = handler_fn(self.path, self.headers.get('X-Board-Token'), body)
+            self.send_response(status)
+            if isinstance(resp_obj, dict):
+                raw = json.dumps(resp_obj, ensure_ascii=False).encode('utf-8')
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                raw = str(resp_obj).encode('utf-8')
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+    thread.start()
+    return server, thread
+
+
+class AntigravityHookFastPathTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name).resolve()
+        self.token = 'fast-token-123'
+        (self.data / 'token').write_text(self.token, encoding='utf-8')
+
+    def _run_hook(self, raw_bytes, argv=None, extra_env=None):
+        stdin = _ByteStream(raw_bytes)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        env = dict(extra_env or {})
+        with patch.object(antigravity_hook, 'DATA_DIR', self.data), \
+                patch.dict(os.environ, env), \
+                patch.object(sys, 'argv', argv or ['antigravity_hook.py']), \
+                patch.object(sys, 'stdin', stdin), \
+                patch.object(sys, 'stdout', stdout), \
+                patch.object(sys, 'stderr', stderr):
+            rc = antigravity_hook.main()
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_fast_post_succeeds_without_ensure_server(self):
+        seen = []
+
+        def handle(path, tok, body):
+            seen.append((path, tok, body))
+            return 200, {'output': {'decision': 'allow', 'reason': 'fast-ok'}, 'wait': None}
+
+        server, thread = _start_fake_board(handle)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        payload = {
+            'conversationId': '11111111-1111-4111-8111-111111111111',
+            'toolCall': {'name': 'read_file', 'args': {'Path': 'a.py'}},
+        }
+        with patch.object(service_control, 'ensure_server', side_effect=AssertionError('must not run ensure_server')):
+            rc, out, err = self._run_hook(
+                json.dumps(payload).encode(),
+                argv=['antigravity_hook.py', '--event', 'PreToolUse'],
+                extra_env={
+                    'BOARD_PORT': str(port),
+                    'SESSION_BOARD_AGY_LAUNCH_ID': '22222222-2222-4222-8222-222222222222',
+                    'SESSION_BOARD_CLI_RUNNER': '1',
+                    'SESSION_BOARD_ROOT_SESSION': '33333333-3333-4333-8333-333333333333',
+                    'ANTIGRAVITY_LS_ADDRESS': '127.0.0.1:41234',
+                },
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, '')
+        self.assertEqual(json.loads(out), {'decision': 'allow', 'reason': 'fast-ok'})
+        self.assertEqual(len(seen), 1)
+        path, tok, body = seen[0]
+        self.assertEqual(path, '/internal/antigravity-hooks')
+        self.assertEqual(tok, self.token)
+        self.assertEqual(body['hookEventName'], 'PreToolUse')
+        self.assertEqual(body['launchId'], '22222222-2222-4222-8222-222222222222')
+        self.assertTrue(body['cliRunner'])
+        self.assertEqual(body['rootSessionId'], '33333333-3333-4333-8333-333333333333')
+        self.assertEqual(body['lsHttpPort'], 41234)
+        thread.join(timeout=1)
+
+    def test_fast_post_handles_wait_ticket_without_ensure_server(self):
+        calls = []
+
+        def handle(path, tok, body):
+            calls.append((path, body))
+            if path == '/internal/antigravity-hooks':
+                return 200, {'output': None, 'wait': {'ticket': 'wt-1'}}
+            if path == '/internal/antigravity-hooks/wait':
+                self.assertEqual(body['ticket'], 'wt-1')
+                self.assertTrue(body.get('replay'))
+                return 200, {'done': True, 'output': {'decision': 'deny', 'reason': 'answered'}}
+            raise AssertionError(path)
+
+        server, thread = _start_fake_board(handle)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        payload = {'conversationId': '11111111-1111-4111-8111-111111111111', 'toolCall': {'name': 'ask_question'}}
+        with patch.object(service_control, 'ensure_server', side_effect=AssertionError('must not run ensure_server')):
+            rc, out, err = self._run_hook(
+                json.dumps(payload).encode(),
+                argv=['antigravity_hook.py', '--event', 'PreToolUse'],
+                extra_env={'BOARD_PORT': str(port)},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, '')
+        self.assertEqual(json.loads(out), {'decision': 'deny', 'reason': 'answered'})
+        self.assertEqual([c[0] for c in calls], ['/internal/antigravity-hooks', '/internal/antigravity-hooks/wait'])
+        thread.join(timeout=1)
+
+    def test_service_disabled_marker_skips_post_ensure_server_and_spool(self):
+        (self.data / 'service-disabled.json').write_text('{"uninstalled_at": 1}', encoding='utf-8')
+        with patch.object(antigravity_hook, 'post', side_effect=AssertionError('must not post')), \
+                patch.object(service_control, 'ensure_server', side_effect=AssertionError('must not ensure_server')):
+            rc1, out1, _ = self._run_hook(
+                b'{"conversationId":"11111111-1111-4111-8111-111111111111"}',
+                argv=['antigravity_hook.py', '--event', 'PreToolUse'],
+            )
+            rc2, out2, _ = self._run_hook(
+                b'{"hookEventName":"Stop","conversationId":"11111111-1111-4111-8111-111111111111"}',
+                argv=['antigravity_hook.py'],
+            )
+        self.assertEqual((rc1, json.loads(out1)), (0, {'decision': 'allow'}))
+        self.assertEqual((rc2, json.loads(out2)), (0, {'decision': 'allow'}))
+        self.assertEqual(hook_spool.pending_count(self.data), 0)
+
+    def test_fast_post_falls_back_to_ensure_server_on_connection_error_and_missing_token(self):
+        # 1) ConnectionRefusedError -> falls back to ensure_server -> spools non-blocking PreInvocation when offline
+        closed_port = _closed_ephemeral_port()
+        with patch.object(service_control, 'ensure_server', return_value=False) as ensure_mock:
+            rc, out, _ = self._run_hook(
+                json.dumps({'conversationId': '11111111-1111-4111-8111-111111111111'}).encode(),
+                argv=['antigravity_hook.py', '--event', 'PreInvocation'],
+                extra_env={'BOARD_PORT': str(closed_port)},
+            )
+        ensure_mock.assert_called_once()
+        self.assertEqual((rc, json.loads(out)), (0, {}))
+        self.assertEqual(hook_spool.pending_count(self.data), 1)
+
+        # 2) Missing token -> falls back to ensure_server; when ensure_server succeeds & creates token, posts successfully
+        (self.data / 'token').unlink()
+        seen = []
+
+        def handle(path, tok, body):
+            seen.append((path, tok, body['hookEventName']))
+            return 200, {'output': {'decision': 'allow'}, 'wait': None}
+
+        server, thread = _start_fake_board(handle)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def create_token_and_succeed(**_kw):
+            (self.data / 'token').write_text('cold-start-tok', encoding='utf-8')
+            return True
+
+        with patch.object(service_control, 'ensure_server', side_effect=create_token_and_succeed) as ensure_mock:
+            rc, out, _ = self._run_hook(
+                json.dumps({'conversationId': '11111111-1111-4111-8111-111111111111'}).encode(),
+                argv=['antigravity_hook.py', '--event', 'PreToolUse'],
+                extra_env={'BOARD_PORT': str(server.server_address[1])},
+            )
+        ensure_mock.assert_called_once()
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+        self.assertEqual(seen, [('/internal/antigravity-hooks', 'cold-start-tok', 'PreToolUse')])
+        thread.join(timeout=1)
+
+    def test_fast_post_ask_question_uses_5s_timeout_and_retries_fallback(self):
+        timeouts = []
+        attempts = {'count': 0}
+
+        def fake_post(path, payload, token, timeout=5):
+            timeouts.append(timeout)
+            attempts['count'] += 1
+            if attempts['count'] == 1:
+                raise ConnectionRefusedError('cold start')
+            return {'output': {'decision': 'deny', 'reason': 'ok'}, 'wait': None}
+
+        payload = {
+            'conversationId': '11111111-1111-4111-8111-111111111111',
+            'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
+        }
+        with patch.object(antigravity_hook, 'post', side_effect=fake_post), \
+                patch.object(service_control, 'ensure_server', return_value=True) as ensure_mock:
+            rc, out, _ = self._run_hook(
+                json.dumps(payload).encode(),
+                argv=['antigravity_hook.py', '--event', 'PreToolUse'],
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {'decision': 'deny', 'reason': 'ok'})
+        self.assertEqual(timeouts[0], 5.0)
+        ensure_mock.assert_called_once()
+
+    def test_fast_post_http_400_and_403_skip_ensure_server_and_spool(self):
+        for status in (400, 403):
+            def handle(path, tok, body, code=status):
+                return code, 'rejected'
+
+            server, thread = _start_fake_board(handle)
+            self.addCleanup(server.shutdown)
+            self.addCleanup(server.server_close)
+            with patch.object(service_control, 'ensure_server', side_effect=AssertionError('must not run ensure_server')):
+                rc, out, err = self._run_hook(
+                    json.dumps({'conversationId': '11111111-1111-4111-8111-111111111111'}).encode(),
+                    argv=['antigravity_hook.py', '--event', 'PreInvocation'],
+                    extra_env={'BOARD_PORT': str(server.server_address[1])},
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out), {})
+            self.assertIn('unavailable: RuntimeError', err)
+            self.assertEqual(hook_spool.pending_count(self.data), 0)
+            thread.join(timeout=1)
+
+
+class AntigravityHookClientFastPathTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.data = self.root / 'data'
+        self.data.mkdir()
+        self.release = self.data / 'runtime' / 'releases' / 'rel-1'
+        (self.release / 'scripts').mkdir(parents=True)
+        (self.release / 'scripts' / 'antigravity_hook.py').write_text('# stub\n', encoding='utf-8')
+        (self.data / 'runtime-location.json').write_text(json.dumps({'root': str(self.release)}), encoding='utf-8')
+        (self.data / 'token').write_text('client-token', encoding='utf-8')
+
+    def _run_client(self, raw_bytes, argv=None, extra_env=None, patch_data=True):
+        stdin = _ByteStream(raw_bytes)
+        stdout = _ByteStream()
+        stderr = _ByteStream()
+        env = dict(extra_env or {})
+        ctx = [
+            patch.dict(os.environ, env),
+            patch.object(hook_client.sys, 'argv', argv or ['antigravity_hook_client.py']),
+            patch.object(hook_client.sys, 'stdin', stdin),
+            patch.object(hook_client.sys, 'stdout', stdout),
+            patch.object(hook_client.sys, 'stderr', stderr),
+        ]
+        if patch_data:
+            ctx.append(patch.object(hook_client, 'DATA', self.data))
+        for item in ctx:
+            item.start()
+            self.addCleanup(item.stop)
+        rc = hook_client.main()
+        return rc, stdout.buffer.getvalue(), stderr.buffer.getvalue()
+
+    def test_in_process_fast_path_emits_200_output_without_subprocess(self):
+        seen = []
+
+        def handle(path, tok, body):
+            seen.append((path, tok, body))
+            return 200, {'output': {'injectSteps': [{'systemMessage': {'systemMessage': 'hi'}}]}, 'wait': None}
+
+        server, thread = _start_fake_board(handle)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        # Verify runtime-location.json is not even required on fast-path
+        (self.data / 'runtime-location.json').unlink()
+
+        with patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            rc, out, err = self._run_client(
+                json.dumps({'conversationId': '11111111-1111-4111-8111-111111111111'}).encode(),
+                argv=['antigravity_hook_client.py', '--event', 'PreInvocation'],
+                extra_env={'BOARD_PORT': str(server.server_address[1])},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, b'')
+        self.assertEqual(json.loads(out), {'injectSteps': [{'systemMessage': {'systemMessage': 'hi'}}]})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][1], 'client-token')
+        self.assertEqual(seen[0][2]['hookEventName'], 'PreInvocation')
+        thread.join(timeout=1)
+
+    def test_in_process_board_data_dir_env_override_works(self):
+        seen = []
+
+        def handle(path, tok, body):
+            seen.append(tok)
+            return 200, {'output': {'decision': 'allow'}, 'wait': None}
+
+        server, thread = _start_fake_board(handle)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            rc, out, _ = self._run_client(
+                json.dumps({'conversationId': '11111111-1111-4111-8111-111111111111'}).encode(),
+                argv=['antigravity_hook_client.py', '--event', 'PreToolUse'],
+                extra_env={'BOARD_DATA_DIR': str(self.data), 'BOARD_PORT': str(server.server_address[1])},
+                patch_data=False,
+            )
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+        self.assertEqual(seen, ['client-token'])
+        thread.join(timeout=1)
+
+    def test_in_process_wait_ticket_polls_and_aborts_on_parent_change(self):
+        polls = {'n': 0}
+
+        def handle(path, tok, body):
+            if path == '/internal/antigravity-hooks':
+                return 200, {'output': None, 'wait': {'ticket': 't-fast'}}
+            polls['n'] += 1
+            if polls['n'] >= 2:
+                return 200, {'done': True, 'output': {'decision': 'allow'}}
+            return 200, {'done': False}
+
+        server, thread = _start_fake_board(handle)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        with patch.object(hook_client, 'POLL_INTERVAL', 0.02), \
+                patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            rc, out, _ = self._run_client(
+                json.dumps({
+                    'conversationId': '11111111-1111-4111-8111-111111111111',
+                    'toolCall': {'name': 'run_command'},
+                }).encode(),
+                argv=['antigravity_hook_client.py', '--event', 'PreToolUse'],
+                extra_env={'BOARD_PORT': str(server.server_address[1])},
+            )
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+        self.assertEqual(polls['n'], 2)
+        thread.join(timeout=1)
+
+        # Parent exit during wait -> aborts cleanly and emits default_bytes
+        def handle_never_done(path, tok, body):
+            if path == '/internal/antigravity-hooks':
+                return 200, {'output': None, 'wait': {'ticket': 't-parent-dead'}}
+            return 200, {'done': False}
+
+        server2, thread2 = _start_fake_board(handle_never_done)
+        self.addCleanup(server2.shutdown)
+        self.addCleanup(server2.server_close)
+        # Initial parent = 100, then switches to 1 after _try_fast_path checks parent
+        ppids = iter([100, 100, 100, 1, 1, 1])
+        with patch.object(hook_client, 'POLL_INTERVAL', 0.05), \
+                patch.object(hook_client, 'PARENT_CHECK_INTERVAL', 0.02), \
+                patch.object(hook_client.os, 'getppid', side_effect=lambda: next(ppids, 1)), \
+                patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            rc, out, _ = self._run_client(
+                json.dumps({
+                    'conversationId': '11111111-1111-4111-8111-111111111111',
+                    'toolCall': {'name': 'ask_question'},
+                }).encode(),
+                argv=['antigravity_hook_client.py', '--event', 'PreToolUse'],
+                extra_env={'BOARD_PORT': str(server2.server_address[1])},
+            )
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+        thread2.join(timeout=1)
+
+    def test_ignore_env_and_disabled_marker_skip_http_and_subprocess(self):
+        for env_key in ('TOWER_IGNORE_SESSION', 'SESSION_BOARD_IGNORE'):
+            with patch.object(hook_client, '_post', side_effect=AssertionError('must not post')), \
+                    patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+                rc, out, _ = self._run_client(
+                    b'{"hookEventName":"PreToolUse"}',
+                    extra_env={env_key: '1'},
+                )
+            self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+
+        (self.data / 'service-disabled.json').write_text('{"uninstalled_at": 1}', encoding='utf-8')
+        with patch.object(hook_client, '_post', side_effect=AssertionError('must not post')), \
+                patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            rc, out, _ = self._run_client(
+                b'{"hookEventName":"Stop"}',
+            )
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+
+    def test_falls_back_to_subprocess_on_connection_error_or_missing_token_and_validates_locator(self):
+        fake_child = SimpleNamespace(
+            poll=lambda: 0,
+            returncode=0,
+            communicate=lambda *a, **kw: (b'{"decision":"deny","reason":"from-child"}', b''),
+            kill=lambda: None,
+        )
+        closed_port = _closed_ephemeral_port()
+        with patch.object(hook_client.subprocess, 'Popen', return_value=fake_child) as popen:
+            rc, out, _ = self._run_client(
+                b'{"conversationId":"11111111-1111-4111-8111-111111111111"}',
+                argv=['antigravity_hook_client.py', '--event', 'PreToolUse'],
+                extra_env={'BOARD_PORT': str(closed_port)},
+            )
+        popen.assert_called_once()
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'deny', 'reason': 'from-child'}))
+
+        # Missing token also falls back to subprocess, and tampered runtime-location.json is rejected
+        (self.data / 'token').unlink()
+        (self.data / 'runtime-location.json').write_text(json.dumps({'root': '/another/project'}), encoding='utf-8')
+        with patch.object(hook_client.subprocess, 'Popen', side_effect=AssertionError('must reject tampered root')):
+            rc, out, err = self._run_client(
+                b'{"conversationId":"11111111-1111-4111-8111-111111111111"}',
+                argv=['antigravity_hook_client.py', '--event', 'PreToolUse'],
+            )
+        self.assertEqual((rc, json.loads(out)), (0, {'decision': 'allow'}))
+        self.assertIn(b'ValueError', err)
+
+
+class ServiceControlFastCheckTests(unittest.TestCase):
+    def test_process_identity_uses_single_ps_call_and_parses_spaced_paths(self):
+        uid = os.getuid()
+        sample_out = (
+            f'  {uid} Thu Dec  3 16:11:00 2026 '
+            '/Users/test/Library/Application Support/Tower/runtime/python/bin/python3 '
+            '/Users/test/Library/Application Support/Tower/scripts/server.py\n'
+        )
+        with patch.object(
+            service_control,
+            '_run',
+            return_value=SimpleNamespace(returncode=0, stdout=sample_out, stderr=''),
+        ) as run_mock:
+            identity = service_control._process_identity(4242, time.monotonic() + 5)
+
+        run_mock.assert_called_once()
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd, ['ps', '-p', '4242', '-o', 'uid=,lstart=,command='])
+        self.assertEqual(identity['pid'], 4242)
+        self.assertEqual(identity['uid'], uid)
+        self.assertEqual(identity['started_at'], 'Thu Dec  3 16:11:00 2026')
+        self.assertEqual(
+            identity['command'],
+            '/Users/test/Library/Application Support/Tower/runtime/python/bin/python3 '
+            '/Users/test/Library/Application Support/Tower/scripts/server.py',
+        )
+
+        # Non-integer UID raises ServiceControlError
+        with patch.object(
+            service_control,
+            '_run',
+            return_value=SimpleNamespace(returncode=0, stdout='bad Thu Dec  3 16:11:00 2026 cmd\n', stderr=''),
+        ):
+            with self.assertRaises(service_control.ServiceControlError):
+                service_control._process_identity(4242, time.monotonic() + 5)
+
+        # Non-zero returncode returns None
+        with patch.object(
+            service_control,
+            '_run',
+            return_value=SimpleNamespace(returncode=1, stdout='', stderr=''),
+        ):
+            self.assertIsNone(service_control._process_identity(4242, time.monotonic() + 5))
+
+    def test_ensure_server_deadline_is_not_starved_by_expected_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'rel'
+            (root / 'scripts').mkdir(parents=True)
+            (root / 'scripts' / 'server.py').write_text('# stub\n', encoding='utf-8')
+            data = Path(tmp) / 'data'
+            data.mkdir()
+            service_control.write_service_owner(data, owner='app', paused=False)
+
+            recorded = {}
+
+            def slow_expected_version(_root):
+                time.sleep(0.25)
+                return 'v-slow'
+
+            def fake_ready(_root, _version, deadline, _managed, _data):
+                recorded['remaining'] = deadline - time.monotonic()
+                return {'ok': True, 'pid': 999}
+
+            with patch.object(service_control, '_expected_version', side_effect=slow_expected_version), \
+                    patch.object(service_control, '_ready', side_effect=fake_ready):
+                ok = service_control.ensure_server(root=root, data_dir=data, timeout=0.2)
+            self.assertTrue(ok)
+            self.assertGreater(recorded['remaining'], 0.1)
+
+
+class AntigravityActivityThrottleAndMetadataTests(unittest.TestCase):
+    def _make_handler(self, data_dir):
+        board = SimpleNamespace(
+            lock=threading.RLock(),
+            sessions={},
+            followups={},
+            excluded_sessions=set(),
+            antigravity_transcripts={},
+            save_observed_sessions=Mock(),
+        )
+        handler = AntigravityHandlers.__new__(AntigravityHandlers)
+        handler.server = board
+        return handler, board
+
+    def test_record_antigravity_activity_throttles_heartbeats_and_flushes_transitions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            with patch.object(paths, 'DATA_DIR', data_dir), \
+                    patch('session_hosts.DATA_DIR', data_dir), \
+                    patch('session_hosts.DB', data_dir / 'session-hosts.sqlite3'):
+                handler, board = self._make_handler(data_dir)
+                native = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+                clock = {'t': 1000.0}
+
+                def norm(event_name, **extra):
+                    return antigravity_hook_dispatch.normalize({
+                        'hookEventName': event_name,
+                        'conversationId': native,
+                        'cwd': tmp,
+                        'modelName': 'gemini-4-pro',
+                        'lastUserInput': '<USER_REQUEST>\n实现任务\n</USER_REQUEST>',
+                        **extra,
+                    })
+
+                with patch('tatai.web.handlers.antigravity.time.time', side_effect=lambda: clock['t']):
+                    # 1) PreInvocation creates session & persists immediately
+                    ev_pre = norm('PreInvocation', invocationNum=1)
+                    sid = ev_pre['session_id']
+                    handler.record_antigravity_activity(ev_pre)
+                    self.assertEqual(board.save_observed_sessions.call_count, 1)
+
+                    # 2) Rapid PreToolUse/PostToolUse heartbeats (< 5s) are throttled
+                    for i in range(6):
+                        clock['t'] += 0.3
+                        handler.record_antigravity_activity(norm('PreToolUse', toolCall={'name': 'read_file'}))
+                        clock['t'] += 0.3
+                        handler.record_antigravity_activity(norm('PostToolUse', toolCall={'name': 'read_file'}))
+                    self.assertEqual(board.save_observed_sessions.call_count, 1)
+                    self.assertEqual(board.sessions[sid]['last_activity_at'], clock['t'])
+                    self.assertEqual(board.sessions[sid]['last_event'], 'PostToolUse')
+
+                    # 3) After >= 5.0s since last flush, next heartbeat flushes once
+                    clock['t'] += 5.1
+                    handler.record_antigravity_activity(norm('PreToolUse', toolCall={'name': 'read_file'}))
+                    self.assertEqual(board.save_observed_sessions.call_count, 2)
+
+                    # 4) Within 5s, model change flushes immediately
+                    clock['t'] += 0.2
+                    handler.record_antigravity_activity(norm('PreToolUse', modelName='gemini-4-ultra', toolCall={'name': 'read_file'}))
+                    self.assertEqual(board.save_observed_sessions.call_count, 3)
+
+                    # 5) Within 5s, desktop ask_question sets desktop_awaiting_question -> flushes immediately
+                    clock['t'] += 0.2
+                    handler.record_antigravity_activity(norm('PreToolUse', toolCall={'name': 'ask_question'}))
+                    self.assertEqual(board.save_observed_sessions.call_count, 4)
+
+                    # 6) Within 5s, Stop flushes immediately
+                    clock['t'] += 0.2
+                    handler.record_antigravity_activity(norm('Stop', modelName='gemini-4-ultra', fullyIdle=True))
+                    self.assertEqual(board.save_observed_sessions.call_count, 5)
+
+                    # 7) Child CLI continuation rapid heartbeats are throttled, ask_question needs_input flushes immediately
+                    board.sessions[sid]['status'] = 'running'
+                    child_native = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
+                    clock['t'] += 0.2
+                    child_pre = antigravity_hook_dispatch.normalize({
+                        'hookEventName': 'PreToolUse',
+                        'conversationId': child_native,
+                        'cwd': tmp,
+                        'cliRunner': True,
+                        'rootSessionId': sid,
+                        'modelName': 'gemini-4-ultra',
+                        'toolCall': {'name': 'read_file'},
+                    })
+                    child_pre['root_board_sid'] = sid
+                    child_pre['is_child_continuation'] = True
+                    handler.record_antigravity_activity(child_pre)
+                    # Previous Stop updated _observed_persist_at[sid] to clock['t'] - 0.2 (<5s), so child heartbeat is throttled
+                    self.assertEqual(board.save_observed_sessions.call_count, 5)
+
+                    clock['t'] += 0.2
+                    child_q = dict(child_pre, tool_name='ask_question')
+                    handler.record_antigravity_activity(child_q)
+                    self.assertEqual(board.save_observed_sessions.call_count, 6)
+
+    def test_preinvocation_omits_empty_metadata_and_keeps_nonempty_user_markdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp).resolve()
+            tpath = data_dir / 'transcript.jsonl'
+            tpath.write_text('{}\n', encoding='utf-8')
+            with patch.object(paths, 'DATA_DIR', data_dir):
+                handler, _ = self._make_handler(data_dir)
+                event = {
+                    'hook_event_name': 'PreInvocation',
+                    'session_id': '11111111-1111-4111-8111-111111111111',
+                    'root_board_sid': '11111111-1111-4111-8111-111111111111',
+                    'native_session_id': '11111111-1111-4111-8111-111111111111',
+                    'goal_transcript': tpath,
+                }
+                empty_anchor = {'system_message': '恢复目标文本', 'user_markdown': ''}
+                with patch.object(goal_anchor, 'consume_compaction_reinjection', return_value=empty_anchor), \
+                        patch('cli_continuations.consume_unsynced_for_app', return_value=None):
+                    output, wait, _, _ = handler.antigravity_decide(event)
+                self.assertIsNone(wait)
+                sys_msg = output['injectSteps'][0]['systemMessage']
+                self.assertEqual(sys_msg['systemMessage'], '恢复目标文本')
+                self.assertNotIn('metadata', sys_msg)
+
+                nonempty_delta = {'system_message': 'CLI 增量', 'user_markdown': 'CLI 提示'}
+                with patch.object(goal_anchor, 'consume_compaction_reinjection', return_value=empty_anchor), \
+                        patch('cli_continuations.consume_unsynced_for_app', return_value=nonempty_delta):
+                    output2, _, _, _ = handler.antigravity_decide(event)
+                sys_msg2 = output2['injectSteps'][0]['systemMessage']
+                self.assertEqual(sys_msg2['metadata'], {'user_markdown': 'CLI 提示'})
+
+
+if __name__ == '__main__':
+    unittest.main()

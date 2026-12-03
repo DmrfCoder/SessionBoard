@@ -7,8 +7,8 @@ function newDraftId(){
 function startDraft(preset){
   saveListScroll();
   select(null);
-  draft={host:['claude','antigravity','team'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',trusted:null,trust:!!preset.target?.trustFolder,model:'',effort:'',team:null};
-  if(draft.host==='team'&&typeof loadTeamCatalog==='function'){loadTeamCatalog();ensureDraftTeamConfig(draft)}
+  draft={host:['claude','antigravity','team'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',trusted:null,trust:!!preset.target?.trustFolder,model:'',effort:'',team:null,teamCustomized:false};
+  if(draft.host==='team'&&typeof loadTeamCatalog==='function'){ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
   document.body.classList.add('drafting');
   $('shell').classList.add('mobile-detail');
   $('prompt').value=promptDrafts.load('new:'+draft.root);
@@ -26,15 +26,22 @@ function endDraft(){
   $('settings-panel').hidden=true;
   if($('settings-backdrop'))$('settings-backdrop').hidden=true;
   document.body.classList.remove('draft-claude');
-  promptDrafts.save('new:'+draft.root,$('prompt').value);
+  promptDrafts.save('new:'+draft.root,draft.creatingItem?.text??$('prompt').value);
+  if(draft.creatingItem)pendingPhotos=draft.creatingItem.photos;
   if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.stash('new:'+(draft.root||''),pendingPhotos);
   draft=null;
   document.body.classList.remove('drafting')
 }
 
 function renderDraftIntro(){
+  if(draft.creatingItem){
+    messages.className='conversation-inner';
+    messages.replaceChildren(optimisticNode(draft.creatingItem));
+    conversationScroller.afterRender();
+    return
+  }
   const box=document.createElement('div');
-  box.className='draft-intro';
+  box.className=draft.host==='team'?'draft-intro draft-intro-team':'draft-intro';
   const title=document.createElement('strong');
   title.textContent='在「'+draft.name+'」里新建会话';
   const path=document.createElement('div');
@@ -55,7 +62,7 @@ function renderDraftIntro(){
       draft.host=host;
       draft.model='';
       draft.effort='';
-      if(host==='team'&&typeof ensureDraftTeamConfig==='function'){loadTeamCatalog();ensureDraftTeamConfig(draft)}
+      if(host==='team'&&typeof ensureDraftTeamConfig==='function'){draft.team=null;draft.teamCustomized=false;ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
       for(const id of ['model-select','effort-select'])delete $(id).dataset.draft;
       if(draft.target?.projectId)draft.target=null;
       renderDraftIntro();
@@ -67,7 +74,7 @@ function renderDraftIntro(){
   options.className='draft-options';
   if(draft.host==='team'&&typeof buildCompactTeamEditor==='function'){
     const tcfg=ensureDraftTeamConfig(draft);
-    options.append(buildCompactTeamEditor(tcfg,()=>{renderDraftIntro();renderDraftComposer()}));
+    options.append(buildCompactTeamEditor(tcfg,()=>{if(draft)draft.teamCustomized=true;renderDraftIntro();renderDraftComposer()}));
     if(teamUsesClaude(tcfg)){
       const d=draft;
       if(d.trusted===false&&!d.target?.trustFolder){
@@ -131,29 +138,50 @@ async function checkDraftTrust(d){
 }
 
 async function draftTarget(d){
-  const response=await fetch('/api/projects'+(hookQueuedProvider(d.host)?'?host='+encodeURIComponent(d.host):''),{cache:'no-store'});
-  const data=await readJson(response);
-  if(!response.ok)throw Error(data.error||'读取项目失败');
-  const project=(data.projects||[]).find(item=>item.rootPath===d.root);
-  return project?{projectId:project.projectId}:{folderPath:d.root}
+  if(d.root&&(d.host==='antigravity'||d.host==='claude'||d.host==='team')){
+    return {folderPath:d.root}
+  }
+  try{
+    const response=await fetch('/api/projects'+(hookQueuedProvider(d.host)?'?host='+encodeURIComponent(d.host):''),{cache:'no-store'});
+    const data=await readJson(response);
+    if(!response.ok){
+      if(d.root)return {folderPath:d.root};
+      throw Error(data.error||'读取项目失败')
+    }
+    const project=(data.projects||[]).find(item=>item.rootPath===d.root);
+    return project?{projectId:project.projectId}:{folderPath:d.root}
+  }catch(err){
+    if(d.root)return {folderPath:d.root};
+    throw err
+  }
 }
 
 async function sendDraft(){
   const d=draft;
   if(!d||d.sending)return;
-  const text=$('prompt').value.trim();
+  const launchEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const originalText=$('prompt').value,text=originalText.trim();
   if(!text&&!pendingPhotos.length)return;
+  const item={requestId:d.id,text,photos:pendingPhotos,imageIds:[],state:'creating',baselineCount:0,baselineMatches:0,createdAt:Date.now()/1000};
+  d.creatingItem=item;
   d.sending=true;
   d.error='';
+  $('prompt').value='';
+  pendingPhotos=[];
+  $('photo-input').value='';
+  renderPendingPhotos();
+  schedulePromptResize();
+  conversationScroller.latest();
+  renderDraftIntro();
   renderDraftComposer();
   try{
-    const imageIds=[];
+    const {photos,imageIds}=item;
     const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
     const uploadTarget={targetKey:'draft:'+d.id,compId:activeCompId};
     if(typeof uploadPhotosConcurrently==='function'){
-      await uploadPhotosConcurrently(pendingPhotos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4,uploadTarget)
+      await uploadPhotosConcurrently(photos,imageIds,photo=>Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type),4,uploadTarget)
     }else{
-      for(const photo of pendingPhotos){
+      for(const photo of photos){
         const uploaded=await Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(result.error||'图片上传失败');
@@ -171,14 +199,20 @@ async function sendDraft(){
     }else if(d.host==='antigravity'){
       if(d.model)body.model=d.model
     }
+    if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(launchEpoch)){
+      throw Error('连接的电脑已切换，请重试')
+    }
     const response=await fetch('/api/threads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const data=await readJson(response);
     if(!response.ok)throw Error(data.error||'创建失败');
     if(draft!==d)return;
-    if(data.threadId&&imageIds.length){
+    await awaitNewSession(data);
+    if(draft!==d)return;
+    if(!data.threadId||!idPattern.test(data.threadId))throw Error('创建会话未返回有效会话 ID');
+    if(imageIds.length){
       const draftBlobs=[];
-      for(let i=0;i<pendingPhotos.length;i++){
-        const p=pendingPhotos[i];
+      for(let i=0;i<photos.length;i++){
+        const p=photos[i];
         const blob=p?._uploadedBlob||p?.file||null;
         if(blob){
           draftBlobs.push(blob);
@@ -188,18 +222,27 @@ async function sendDraft(){
         }
       }
       if(draftBlobs.length&&typeof rememberDraftPhotoBlobs==='function'){
-        rememberDraftPhotoBlobs(data.threadId,text,draftBlobs,pendingPhotos[0]?._uploadTransport||null)
+        rememberDraftPhotoBlobs(data.threadId,text,draftBlobs,photos[0]?._uploadTransport||null)
       }
     }
-    $('send').textContent='正在启动…';
-    await awaitNewSession(data);
+    item.sessionId=data.threadId;
+    item.state='sent';
+    optimisticItems(data.threadId).push(item);
+    d.creatingItem=null;
     promptDrafts.save('new:'+d.root,'');
-    if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.clear('new:'+(d.root||''),{revoke:draft!==d});
-    if(draft!==d)return;
-    $('prompt').value='';
-    clearPendingPhotos();
-    await refresh();
-    if(draft!==d)return;
-    if(data.threadId&&idPattern.test(data.threadId)){navigateToTask(data.threadId,true);refresh()}else{endDraft();navigateBackToList()}
-  }catch(e){d.error=e.message;d.id=newDraftId()}finally{d.sending=false;if(draft===d)renderDraftComposer()}
+    if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.clear('new:'+(d.root||''),{revoke:false});
+    navigateToTask(data.threadId,true);
+    refresh()
+  }catch(e){
+    if(draft===d){
+      d.error=e.message;
+      d.id=newDraftId();
+      d.creatingItem=null;
+      $('prompt').value=originalText;
+      pendingPhotos=item.photos;
+      renderDraftIntro();
+      renderPendingPhotos();
+      schedulePromptResize()
+    }
+  }finally{d.sending=false;if(draft===d)renderDraftComposer()}
 }

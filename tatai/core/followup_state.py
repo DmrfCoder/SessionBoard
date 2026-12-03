@@ -121,6 +121,8 @@ def _rebuild_spec_from_outbox(board, sid, row):
         'image_paths': image_paths,
         'created_at': float(row.get('createdAt') or time.time()),
     }
+    if row.get('workflow_read_only'):
+        spec['workflow_read_only'] = True
     if provider == 'antigravity':
         agy_hint = (getattr(board, 'antigravity_transcripts', None) or {}).get(sid)
         if effective_antigravity_transport(task, transcript_hint=agy_hint) == 'app':
@@ -140,7 +142,7 @@ def restore_queued_cli_followups(board):
     except Exception:
         saved = {}
     try:
-        unlanded_by_sid = followup_outbox.list_unlanded_by_session()
+        unlanded_by_sid = followup_outbox.list_unlanded_by_session(for_recovery=True)
     except Exception:
         unlanded_by_sid = {}
 
@@ -210,6 +212,47 @@ def restore_queued_cli_followups(board):
 def queued_followups_list(board, session_id):
     """Return the FIFO list of queued follow-up specs for `session_id` (caller holds `board.lock`)."""
     return list(_normalize_queue_entry(pending_cli_followups(board).get(session_id)))
+
+
+def session_busy(board, sid):
+    """Check admission under board.lock with both host and team activity."""
+    from tatai.core import team_orchestrator
+    task = board.sessions.get(sid) or {}
+    followup = board.followups.get(sid) or {}
+    return (
+        task.get('status') == 'running'
+        or bool(task.get('needs_input') or task.get('desktop_awaiting_question'))
+        or followup.get('status') in {
+            'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval',
+        }
+        or bool(followup.get('confirmation_pending'))
+        or has_queued_followups(board, sid)
+        or team_orchestrator.is_team_run_active(sid)
+    )
+
+
+def single_model_task_view(board, task):
+    """Expose the coordinator's live state under the visible session ID."""
+    from tatai.core import teams
+    sid = task['session_id']
+    target_sid = teams.resolve_single_model_target(sid) or sid
+    result = dict(task)
+    target = board.sessions.get(target_sid) if target_sid != sid else None
+    if target:
+        for key in (
+            'provider', 'native_session_id', 'origin', 'endpoint', 'sub_origin',
+            'status', 'status_pending', 'app_unread', 'last_error', 'needs_input',
+            'desktop_awaiting_question', 'turn_started_at', 'prompt_at', 'last_event',
+            'subagent_activity_at', 'active_subagents', 'current_turn_usage',
+            'current_turn_tokens', 'context_tokens', 'context_limit',
+            'compaction_count', 'last_compaction_at', 'last_turn_duration_ms',
+        ):
+            result.pop(key, None)
+            if key in target:
+                result[key] = target[key]
+        for key in ('updated_at', 'last_activity_at'):
+            result[key] = max(task.get(key) or 0, target.get(key) or 0)
+    return target_sid, result
 
 
 def has_queued_followups(board, session_id):
@@ -294,6 +337,8 @@ def _is_cli_runner(obj):
 def _set_followup_state(board, session_id, new_state):
     existing = board.followups.get(session_id)
     if isinstance(existing, dict):
+        if existing.get('workflow_read_only') and existing.get('client_request_id') == new_state.get('client_request_id'):
+            new_state['workflow_read_only'] = True
         existing.clear()
         existing.update(new_state)
     else:

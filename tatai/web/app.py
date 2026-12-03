@@ -33,6 +33,9 @@ def serve():
         threading.Thread(target=watch_observed_status, args=(board,), daemon=True, name='board-status-verification').start()
         threading.Thread(target=watch_waiting_followups, args=(board,), daemon=True, name='board-followup-retry').start()
         threading.Thread(target=watch_board_events, args=(board,), daemon=True, name='board-events').start()
+        quota_prewarm = threading.Timer(2, board.quota_usage.prewarm)
+        quota_prewarm.daemon = True
+        quota_prewarm.start()
         import trae_native_transport
         trae_native_transport.start_worker()
 

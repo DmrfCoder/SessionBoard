@@ -868,7 +868,9 @@ test('page HTML includes search box, pin toggle, and in-chat search bar without 
   for (const id of ['task-search', 'task-search-clear', 'pin-task', 'chat-search-toggle', 'chat-search-bar', 'chat-search-input', 'chat-search-count', 'chat-search-prev', 'chat-search-next', 'chat-search-close']) {
     assert.match(html, new RegExp(`id="${id}"`), `page must contain #${id}`);
   }
-  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'must not contain inline event handlers');
+  // Keep the opening tags while ignoring JavaScript variables and CSS declarations.
+  const markup = html.replace(/(<(script|style)\b[^>]*>)[\s\S]*?(<\/\2>)/gi, '$1$3');
+  assert.doesNotMatch(markup, /<[a-z][^>]*\son[a-z]+\s*=/i, 'must not contain inline event handlers');
 });
 
 test('compiled CSS in assets/dashboard.html enforces horizontal containment on bubbles, code blocks, and detail panes', () => {

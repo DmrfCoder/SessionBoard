@@ -8,6 +8,7 @@ from inline_images import capture_images
 import session_hosts
 
 from tatai import paths
+from tatai.core.goal_anchor import strip_goal_snapshots
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import (
     _transcript_lock,
@@ -158,7 +159,9 @@ def _sync_antigravity_file_entry(board, cache_key, path):
     except OSError:
         return entry
     prev_offset = entry['offset']
-    new_items, new_offset = antigravity_sessions.read_messages(path, prev_offset, state=entry)
+    new_items, new_offset = antigravity_sessions.read_messages(
+        path, prev_offset, state=entry, include_compactions=True,
+    )
     entry['offset'] = new_offset
     if new_offset > prev_offset or new_items:
         entry['gen'] = entry.get('gen', 0) + 1
@@ -194,7 +197,12 @@ def _read_antigravity_file_items(board, cache_key, path):
     entry = _sync_antigravity_file_entry(board, cache_key, path)
     if entry is None:
         return []
-    return _copy_antigravity_items(entry['items'], path)
+    return _copy_antigravity_items([item for item in entry['items'] if item.get('kind') != 'compaction'], path)
+
+
+def _dialogue_offsets(items):
+    """Map existing CLI continuation offsets, which count dialogue items only."""
+    return [0] + [index + 1 for index, item in enumerate(items) if item.get('kind') != 'compaction']
 
 
 def read_antigravity_transcript(board, session_id):
@@ -279,15 +287,27 @@ def read_antigravity_transcript(board, session_id):
             return res
 
         root_items = _copy_antigravity_items(root_entry['items'], root_path) if root_entry else []
+        root_offsets = _dialogue_offsets(root_items)
         segment_pairs = []
         for seg, child_entry, child_path, start, end in resolved_segs:
             child_items = _copy_antigravity_items(child_entry['items'], child_path)
-            sliced = child_items[start:end] if isinstance(end, int) else child_items[start:]
-            segment_pairs.append((seg, sliced))
+            child_offsets = _dialogue_offsets(child_items)
+            if start >= len(child_offsets):
+                continue
+            stop = child_offsets[max(0, min(end, len(child_offsets) - 1))] if isinstance(end, int) else None
+            anchor = max(0, int(seg.get('app_anchor_count') or 0))
+            offset = root_offsets[min(anchor, len(root_offsets) - 1)]
+            segment_pairs.append((dict(seg, app_anchor_count=offset), child_items[child_offsets[start]:stop]))
         merged_items = cli_continuations.splice_segments(root_items, segment_pairs)
         formatted = []
         images_map = {}
         for message_index, item in enumerate(merged_items):
+            if item.get('kind') == 'compaction':
+                formatted.append({
+                    **{key: item[key] for key in ('role', 'kind', 'timestamp', 'text')},
+                    'compaction_meta': dict(item['compaction_meta']),
+                })
+                continue
             item_path = item.get('_path') or root_path
             images = []
             for (uri, media_type) in item['images']:
@@ -295,6 +315,10 @@ def read_antigravity_transcript(board, session_id):
                 images_map[message_index, image_index] = ('antigravity', uri, media_type)
                 images.append({'url': f'/api/sessions/{session_id}/images/{message_index}/{image_index}', 'alt': f'图片 {image_index + 1}'})
             (text, quote, stage) = (cli_continuations.strip_handoff(item['text'] or ''), None, None)
+            if item['role'] == 'assistant' and '<tower-goal-snapshot>' in text:
+                text = strip_goal_snapshots(text)
+                if not text and not item.get('tool_steps'):
+                    continue
             if item['role'] == 'user' and (item.get('board') or item.get('via_cli') or item.get('from_board') or BOARD_IMAGES_MARKER in (text or '') or REPLY_LANGUAGE_NOTE in (text or '') or '<待确认的用户需求>' in (text or '') or '引用消息（JSON 数据）：' in (text or '')):
                 (text, quote, stage, board_images) = presented_prompt(text)
                 images.extend(board_images)
@@ -341,6 +365,8 @@ def read_antigravity_transcript(board, session_id):
                     )
                 )
                 msg['reply_source'] = 'cli' if is_cli else 'app'
+            if item.get('workflow_trigger'):
+                msg['workflow_trigger'] = True
             if item.get('request_id'):
                 msg['request_id'] = item['request_id']
             formatted.append(msg)

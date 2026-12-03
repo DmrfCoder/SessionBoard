@@ -358,12 +358,20 @@ export class RelayClient {
   }
 
   // Unlock and register this browser via custom URL slug + 6-digit PIN (SPAKE2); stores persistent device key.
-  async unlockWithPin(slug, pin, deviceName) {
+  async unlockWithPin(slug, pin, deviceName, {expectedAgentId = ''} = {}) {
     let relayAgentId = null;
     if (this.phase === 'idle') relayAgentId = await this.openBySlug(slug);
     if (this.phase !== 'open') throw new TypeError('link not ready for PIN unlock');
     this.phase = 'pairing';
     return this.#guard(async () => {
+      const assertExpectedAgent = (id) => {
+        if (expectedAgentId && b64urlEncode(id) !== expectedAgentId) {
+          const error = new RelayProtocolError(ErrorCode.HANDSHAKE_FAILED, 'discovered agent id mismatch');
+          error.userMessage = '这台电脑的身份已变化，请确认专属链接后重新添加。';
+          throw error;
+        }
+      };
+      if (relayAgentId) assertExpectedAgent(relayAgentId);
       const identity = await generateIdentity();
       const flow = new DevicePinUnlock(slug, pin, identity, deviceName, this.#randomness);
       this.#sendInner(await flow.start());
@@ -373,6 +381,7 @@ export class RelayClient {
       if (relayAgentId && !constantTimeEqual(relayAgentId, result.agentId)) {
         throw new RelayProtocolError(ErrorCode.HANDSHAKE_FAILED, 'relay agent id mismatch');
       }
+      assertExpectedAgent(result.agentId);
       const record = {
         agentId: b64urlEncode(result.agentId),
         slug: result.slug,

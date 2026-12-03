@@ -42,6 +42,7 @@ OBSERVED_NUMBER_FIELDS = {
 }
 OBSERVED_BOOL_FIELDS = {
     'created_by_board', 'app_unread', 'status_pending', 'needs_input', 'idle_receive_capable',
+    'is_team_root', 'is_team_worker',
 }
 PLACEHOLDER_MODELS = frozenset({'synthetic', 'unknown', 'none', 'null', 'n/a', 'undefined'})
 ANTIGRAVITY_TRANSPORT_MODES = frozenset({'app', 'cli'})

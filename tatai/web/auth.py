@@ -406,6 +406,14 @@ def is_page_path(path):
     return path == '/' or bool(_TASK_PAGE_RE.fullmatch(path))
 
 
+def is_preview_frame_path(path):
+    return (
+        isinstance(path, str)
+        and not path.startswith(('/api/', '/internal/'))
+        and (path == '/preview-frame.html' or path.endswith('/preview-frame.html'))
+    )
+
+
 def header_values(headers, name):
     """Return all header values matching ``name`` case-insensitively (works for HTTPMessage and dict)."""
     if headers is None:
@@ -699,7 +707,7 @@ def authorize_request(method, path, principal, enforce):
         return None
 
     # Vendored static JS libraries and brand favicons contain no user data; remote_device was already blocked above.
-    if method == 'GET' and (path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png', '/preview-frame.html'}):
+    if method == 'GET' and (path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png'} or is_preview_frame_path(path)):
         return None
 
     # Internal routes are strictly local_tool only.

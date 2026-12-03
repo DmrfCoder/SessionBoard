@@ -58,10 +58,10 @@ $('copy-session-id')?.addEventListener('click',async event=>{
   },900)
 });
 
-$('detail-archive-btn')?.addEventListener('click',async event=>{
+$('detail-archive-btn')?.addEventListener('click',event=>{
   const btn=event.currentTarget,task=tasks.find(x=>x.session_id===selected);
   if(!task)return;
-  await setArchived(task.session_id,!task.board_archived,btn);
+  setArchived(task.session_id,!task.board_archived,btn);
   if(typeof closeDetailMore==='function')closeDetailMore()
 });
 

@@ -685,20 +685,120 @@ async function setPinned(id,pinned,button){
   }
 }
 
+const pendingArchiveOverrides=new Map();
+const ARCHIVE_SETTLE_MS=3000;
+let nextArchiveRequestId=0;
+
+function archiveScope(){
+  return typeof activeComputerScope==='function'?activeComputerScope():''
+}
+
+function archiveOverrideKey(scope,id){
+  return scope+id
+}
+
+function applyPendingArchiveOverrides(list,{scope=archiveScope(),authoritative=true}={}){
+  const now=Date.now();
+  for(const [key,entry] of pendingArchiveOverrides){
+    if(entry.settled&&now>=entry.expiresAt)pendingArchiveOverrides.delete(key);
+  }
+  return list.map(task=>{
+    if(!task)return task;
+    const key=archiveOverrideKey(scope,task.session_id);
+    const entry=pendingArchiveOverrides.get(key);
+    if(!entry)return task;
+    if(authoritative&&entry.settled&&!!task.board_archived===entry.archived){
+      pendingArchiveOverrides.delete(key);
+      return task
+    }
+    return {...task,board_archived:entry.archived}
+  })
+}
+
+function archiveSnapshotTasks(list,scope=archiveScope()){
+  return list.map(task=>{
+    if(!task)return task;
+    const entry=pendingArchiveOverrides.get(archiveOverrideKey(scope,task.session_id));
+    return {...task,board_archived:entry?.confirmed.archived??task.board_archived}
+  })
+}
+
+function renderArchiveState(ids){
+  listSignature='';
+  renderList();
+  if(typeof showTask==='function'&&ids.includes(selected))showTask()
+}
+
+function beginArchiveChange(task,archived,scope){
+  const id=task.session_id,key=archiveOverrideKey(scope,id);
+  const previous=pendingArchiveOverrides.get(key);
+  const entry={
+    archived,reqId:++nextArchiveRequestId,settled:false,expiresAt:Infinity,
+    confirmed:previous?.confirmed||{archived:!!task.board_archived},
+    request:null,
+  };
+  pendingArchiveOverrides.set(key,entry);
+  task.board_archived=archived;
+  return {id,key,entry,previous}
+}
+
+function archiveRequest(){
+  const net=typeof Tatai!=='undefined'?Tatai.net:null;
+  const transport=net?.transport;
+  return transport?transport.request.bind(transport):net?.request?net.request.bind(net):fetch
+}
+
+function sendArchiveChange({id,key,entry,previous},scope,request){
+  const current=()=>pendingArchiveOverrides.get(key)?.reqId===entry.reqId;
+  const run=async()=>{
+    try{
+      const response=await request('/api/sessions/'+id+'/archive',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({archived:entry.archived})
+      });
+      if(!response.ok)throw Error(response.status===403
+        ?uiText('sidebar.archiveGatewayDenied','看板网关未放行归档，请更新网关')
+        :'HTTP '+response.status);
+      entry.confirmed.archived=entry.archived;
+      if(typeof computerSnapshots!=='undefined'&&typeof computerCacheScope==='function'){
+        for(const [computer,snapshot] of computerSnapshots){
+          if(computerCacheScope(computer)!==scope)continue;
+          const task=snapshot.tasks?.find(item=>item?.session_id===id);
+          if(task)task.board_archived=entry.archived
+        }
+      }
+      if(current()){
+        entry.settled=true;
+        entry.expiresAt=Date.now()+ARCHIVE_SETTLE_MS;
+      }
+    }catch(error){
+      if(!current())return null;
+      pendingArchiveOverrides.delete(key);
+      if(archiveScope()!==scope)return null;
+      const task=tasks.find(item=>item.session_id===id);
+      if(task)task.board_archived=entry.confirmed.archived;
+      renderArchiveState([id]);
+      return error
+    }
+    return null
+  };
+  // Send rapid archive/restore writes to the same session in click order.
+  entry.request=previous?.request&&!previous.settled?previous.request.then(run):run();
+  return entry.request
+}
+
 async function setArchived(id,archived,button){
   const task=tasks.find(x=>x.session_id===id);
+  if(!task)return;
+  const scope=archiveScope(),request=archiveRequest();
   if(button)button.disabled=true;
-  try{
-    const response=await fetch('/api/sessions/'+id+'/archive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({archived})});
-    if(!response.ok)throw Error(response.status===403?uiText('sidebar.archiveGatewayDenied','看板网关未放行归档，请更新网关'):'HTTP '+response.status);
-    if(task)task.board_archived=archived;
-    listSignature='';
-    renderList();
-    if(typeof showTask==='function'&&selected===id)showTask()
-  }catch(e){
-    if(button)button.disabled=false;
-    showListNotice(uiText(archived?'sidebar.archiveFailed':'sidebar.unarchiveFailed',(archived?'归档':'恢复')+'失败：{error}',{error:e.message}))
-  }
+  const change=beginArchiveChange(task,archived,scope);
+  renderArchiveState([id]);
+  const error=await sendArchiveChange(change,scope,request);
+  if(button)button.disabled=false;
+  if(error&&archiveScope()===scope)showListNotice(uiText(
+    archived?'sidebar.archiveFailed':'sidebar.unarchiveFailed',
+    (archived?'归档':'恢复')+'失败：{error}',{error:error.message}
+  ))
 }
 
 // A short message above the list that survives the list re-rendering under it.
@@ -713,16 +813,18 @@ function showListNotice(text){
 }
 
 async function setProjectArchived(items,archived,button){
-  button.disabled=true;
-  button.textContent=archived?uiText('sidebar.archiving','归档中…'):uiText('sidebar.restoring','恢复中…');
-  const results=await Promise.all(items.map(task=>fetch('/api/sessions/'+task.session_id+'/archive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({archived})}).then(response=>{
-    if(response.ok)task.board_archived=archived;
-    return response.ok||response.status
-  }).catch(()=>0)));
-  listSignature='';
-  renderList();
-  const failed=results.filter(result=>result!==true);
-  if(failed.length)showListNotice((archived?'归档':'恢复')+'失败：'+(failed.includes(403)?uiText('sidebar.archiveGatewayDenied','看板网关未放行归档，请更新网关'):failed.length+' 个会话没有处理成功，请稍后重试'))
+  if(!items.length)return;
+  const scope=archiveScope(),request=archiveRequest();
+  if(button)button.disabled=true;
+  const changes=items.map(task=>beginArchiveChange(task,archived,scope));
+  renderArchiveState(changes.map(change=>change.id));
+  const results=await Promise.all(changes.map(change=>sendArchiveChange(change,scope,request)));
+  if(button)button.disabled=false;
+  const failed=results.filter(Boolean);
+  if(failed.length&&archiveScope()===scope){
+    const detail=failed.length===1?failed[0].message:failed.length+' 个会话没有处理成功，请稍后重试';
+    showListNotice((archived?'归档':'恢复')+'失败：'+detail)
+  }
 }
 
 function listTools(){

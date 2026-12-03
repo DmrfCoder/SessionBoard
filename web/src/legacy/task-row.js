@@ -105,7 +105,8 @@ function activeSubagentsOf(task){
     const summary=String(raw.summary||'').trim();
     const updatedAt=Number(raw.updated_at||0)||0;
     const id=String(raw.id||name);
-    out.push({id,name,summary,updated_at:updatedAt})
+    const kind=String(raw.kind||'subagent');
+    out.push({id,name,summary,updated_at:updatedAt,kind})
   }
   return out
 }
@@ -138,19 +139,23 @@ function taskStatusLabel(task,detail=false){
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
   if(task?.team?.status==='paused_checkpoint')return '待确认阶段';
+  if(task?.team?.status==='running'&&task.team.final_gate_state?.status==='reject')return '终验打回返修';
+  if(task?.team?.status==='running'&&task.team.phase_label)return task.team.phase_label;
   if(task?.status_pending)return uiText('status.pendingCheck','状态待核对');
   if(task?.status==='running'){
     if(task.needs_input)return uiText('status.waitingInput','等待你处理');
     if(task?.team?.enabled&&task.team.active_role_name)return '正在执行 · '+task.team.active_role_name;
     return uiText('status.running','正在执行')
   }
+  if(task?.team?.final_gate_state?.status==='fuse_warning')return '终验待裁决';
+  if(task?.team?.final_gate_state?.status==='error')return '终验暂不可用';
   if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
 }
 
 function statusIcon(task){
   const icon=document.createElement('i');
-  const needsAction=!!(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(task.team?.final_gate_state?.status==='fuse_warning'||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
@@ -162,7 +167,7 @@ function taskRow(task){
   const staleSec=runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const pendingApprovals=Number(task.pending_approvals||0);
-  const needsAction=!!(task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(task.team?.final_gate_state?.status==='fuse_warning'||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
   a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
   a.href=boardPath('/?task='+encodeURIComponent(task.session_id));

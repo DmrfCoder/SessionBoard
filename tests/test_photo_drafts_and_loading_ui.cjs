@@ -520,15 +520,17 @@ function createComposerHarness({idb, storage, urlEnv, tasks}) {
     Tatai: {net: {transport: {name: 'direct'}, image: (u, cb) => { cb(u); return Promise.resolve(u); }}},
   };
 
+  const {renderConversation, showCachedConversation} = scope;
   vm.createContext(scope);
   vm.runInContext(
     legacy(
       'i18n.js', 'api.js', 'state.js', 'prompt-drafts.js', 'hosts.js', 'settings.js',
       'approval.js', 'composer.js', 'outbox.js', 'photos.js', 'composer-bindings.js',
-      'draft.js', 'draft-composer.js', 'navigation.js',
+      'draft.js', 'draft-composer.js', 'conversation.js', 'navigation.js',
     ) + '\nglobalThis.__test = { get tasks(){return tasks}, set tasks(v){tasks=v}, get selected(){return selected}, get pendingPhotos(){return pendingPhotos}, get draft(){return draft}, get photoDrafts(){return typeof photoDrafts!=="undefined"?photoDrafts:null}, get optimisticBySession(){return optimisticBySession} };',
     scope,
   );
+  Object.assign(scope, {renderConversation, showCachedConversation});
   scope.__test.tasks = tasks;
   return {scope, getEl, sentFollowups};
 }

@@ -351,6 +351,15 @@ class SharedFeishuHubTests(unittest.TestCase):
         wait_until(lambda: bob_ch.bound and bob_ch.open_id == 'ou_bob99')
 
         # 5. Board A opens an approval ticket -> delivered ONLY to ou_alice01 with /tower/alice/?task=<sid> deep link!
+        release_send = threading.Event()
+        self.addCleanup(release_send.set)
+
+        def delayed_send_reply(request):
+            if not release_send.wait(timeout=4):
+                return 500, {'code': 1, 'msg': 'test did not release the send response'}
+            return self._next_sent_ok(request)
+
+        self.platform.route('POST', MSG_PATH, delayed_send_reply)
         sid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
         with self.board.lock:
             self.board.sessions[sid] = {
@@ -390,9 +399,22 @@ class SharedFeishuHubTests(unittest.TestCase):
         allow_val = next(v for v in callback_values(apr_card) if v.get('c') == 'allow_once')
 
         # 6. Cross-tenant isolation: Bob (ou_bob99) CANNOT click Alice's approval card!
-        bad_code, bad_reply = _push_card_click(
-            self.hub_conn, allow_val, operator='ou_bob99', message_id='om_shared_3', event_id='ev_cross_bad'
-        )
+        message_ready = self.feishu_hub._message_ready
+        wait_for_owner = message_ready.wait_for
+
+        def release_after_early_click(predicate, timeout):
+            self.assertNotIn('om_shared_3', self.feishu_hub._messages)
+            release_send.set()
+            return wait_for_owner(predicate, timeout)
+
+        try:
+            with patch.object(message_ready, 'wait_for', side_effect=release_after_early_click) as awaited:
+                bad_code, bad_reply = _push_card_click(
+                    self.hub_conn, allow_val, operator='ou_bob99', message_id='om_shared_3', event_id='ev_cross_bad'
+                )
+                awaited.assert_called_once()
+        finally:
+            release_send.set()
         self.assertEqual(bad_code, 200)
         self.assertEqual(bad_reply['toast']['type'], 'error')
         self.assertEqual(decisions, [])

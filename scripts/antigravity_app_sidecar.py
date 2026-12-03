@@ -43,6 +43,12 @@ RETRY_SLEEP = 2.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
+UNSUPPORTED_SEND_MODEL_FLAG_RE = re.compile(
+    r'(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:(?:command.line)\s+)?'
+    r'(?:flag|option|argument)s?\b|\bflag provided but not defined\b)'
+    r'[^\r\n]*?(?<![\w-])-{1,2}(?:as-user|model)(?![\w-])',
+    re.IGNORECASE,
+)
 
 
 def resolve_agentapi(env=None):
@@ -106,11 +112,17 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
             'stderr': 'agentapi command is not available in Sidecar environment',
             'conversation_id': None,
         }
+    sends_model = False
     if kind == 'send_message':
         native_id = str(job.get('native_session_id') or '')
         prompt = str(job.get('prompt') or '')
         safe_prompt = (' ' + prompt) if prompt.startswith('-') else prompt
-        cmd = [*base_cmd, 'send-message', native_id, safe_prompt]
+        cmd = [*base_cmd, 'send-message']
+        model = job.get('model')
+        sends_model = isinstance(model, str) and bool(MODEL_RE.fullmatch(model))
+        if sends_model:
+            cmd.extend(['--as-user', f'--model={model}'])
+        cmd.extend([native_id, safe_prompt])
     elif kind == 'new_conversation':
         prompt = str(job.get('prompt') or '')
         model = job.get('model')
@@ -142,6 +154,11 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
         rc = 127
         stdout = ''
         stderr = str(exc)
+    if rc and sends_model and UNSUPPORTED_SEND_MODEL_FLAG_RE.search(f'{stderr}\n{stdout}'):
+        stderr = (
+            '当前 Antigravity 桌面端不支持在续写时指定模型。请升级 Antigravity 桌面端，'
+            '或省略派单中的 effort 覆盖后重试，也可改用命令行通道。\n' + stderr
+        )
     conv_id = extract_conversation_id(stdout, stderr) if (kind == 'new_conversation' and rc == 0) else None
     return {
         'job_id': job_id,

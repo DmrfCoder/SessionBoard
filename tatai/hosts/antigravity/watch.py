@@ -22,6 +22,12 @@ from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, an
 from tatai.hosts.origins import apply_session_origin
 
 
+COMPLETION_GRACE_SECONDS = 20
+_COMPLETION_EVENTS = frozenset({
+    'Stop', 'team_turn_done', 'browser_followup', 'host_idle_verified', 'board_stopped', 'stopped_by_board',
+})
+
+
 def _sync_subagent_fields(target, item):
     """Sync subagent_activity_at and active_subagents onto an observed session dict.
 
@@ -97,6 +103,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 board.followups.pop(sub_sid, None)
                 changed = True
 
+    from tatai.core import teams
     child_ids = cli_continuations.all_child_ids()
     sidecar_idle_completions = []
     dispatch_queued = []
@@ -107,10 +114,32 @@ def sync_antigravity_sessions(board, gemini_home=None):
         view_at = item.get('last_view_at')
         sid = session_hosts.register('antigravity', native_id, cwd)
         root_sid = cli_continuations.root_for_child(sid, 'antigravity') if sid in child_ids else None
+        team_root = teams.root_for_worker_session(sid)
+        if not team_root and not teams.has_team_history(sid) and item.get('transcript_path'):
+            checked = getattr(board, '_checked_team_worker_recovery', None)
+            if checked is None:
+                checked = set()
+                setattr(board, '_checked_team_worker_recovery', checked)
+            if sid not in checked:
+                checked.add(sid)
+                team_root = teams.recover_worker_from_transcript_file(
+                    sid, 'antigravity', item['transcript_path'], native_session_id=native_id,
+                )
+        is_team_worker = bool(team_root and team_root != sid)
+        if is_team_worker and not item.get('archived'):
+            schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=True)
         with board.lock:
             if sid in board.excluded_sessions:
                 continue
             existing_row = board.sessions.get(sid)
+            if is_team_worker:
+                if item.get('transcript_path'):
+                    board.antigravity_transcripts[sid] = Path(item['transcript_path'])
+                if existing_row is None:
+                    continue
+                if not existing_row.get('is_team_worker'):
+                    existing_row['is_team_worker'] = True
+                    changed = True
             if observed_sessions.is_ignored_background_session(
                 existing_row,
                 title=item.get('title'),
@@ -123,6 +152,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 schedule_hide_background_conversation(native_id)
                 continue
             read_markers = getattr(board, 'read_markers', None)
+            activity_at = item.get('activity_at', item.get('updated_at'))
             if item.get('transcript_path'):
                 board.antigravity_transcripts[sid] = Path(item['transcript_path'])
             if root_sid:
@@ -131,6 +161,10 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     changed = True
                 root_task = board.sessions.get(root_sid)
                 if root_task:
+                    for key in antigravity_sessions.CONTEXT_SESSION_FIELDS:
+                        if key in item and root_task.get(key) != item[key]:
+                            root_task[key] = item[key]
+                            changed = True
                     if isinstance(item.get('last_turn_tokens'), int) and root_task.get('last_turn_tokens') != item['last_turn_tokens']:
                         root_task['last_turn_tokens'] = item['last_turn_tokens']
                         changed = True
@@ -153,8 +187,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     else:
                         root_task.pop('current_turn_tokens', None)
                         root_task.pop('current_turn_usage', None)
-                    if item.get('updated_at') and item['updated_at'] > root_task.get('last_activity_at', 0):
-                        root_task['last_activity_at'] = item['updated_at']
+                    if activity_at and activity_at > root_task.get('last_activity_at', 0):
+                        root_task['last_activity_at'] = activity_at
                         root_task['updated_at'] = max(root_task.get('updated_at', 0), item['updated_at'])
                         changed = True
                     if root_task.get('status') == 'running' and _sync_subagent_fields(root_task, item):
@@ -183,11 +217,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     'project_name': Path(cwd).name if cwd else '本地任务',
                     'created_at': created_at,
                     'updated_at': updated_at,
-                    'last_activity_at': updated_at,
+                    'last_activity_at': activity_at or updated_at,
                     'status': 'running' if (item.get('running') or active_hook or active_bridge or sidecar_running) else 'completed',
                     'status_pending': False,
                     'observed_by_board': True,
                     'app_unread': False,
+                    **{key: item[key] for key in antigravity_sessions.CONTEXT_SESSION_FIELDS if key in item},
                 }
                 if item.get('prompt_at'):
                     row['prompt_at'] = item['prompt_at']
@@ -206,6 +241,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         row['current_turn_tokens'] = item['last_turn_tokens']
                     if isinstance(item.get('last_turn_usage'), dict):
                         row['current_turn_usage'] = dict(item['last_turn_usage'])
+                else:
+                    row['completed_at'] = updated_at
                 if item.get('transcript_path') and row['status'] == 'running' and not active_hook:
                     if antigravity_sessions.pending_desktop_question(item['transcript_path']):
                         row['desktop_awaiting_question'] = True
@@ -228,6 +265,10 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 current['cwd'] = cwd
                 current['project_name'] = Path(cwd).name
                 changed = True
+            for key in antigravity_sessions.CONTEXT_SESSION_FIELDS:
+                if key in item and current.get(key) != item[key]:
+                    current[key] = item[key]
+                    changed = True
             tokens_changed = False
             if isinstance(item.get('last_turn_tokens'), int) and current.get('last_turn_tokens') != item['last_turn_tokens']:
                 current['last_turn_tokens'] = item['last_turn_tokens']
@@ -242,14 +283,31 @@ def sync_antigravity_sessions(board, gemini_home=None):
             ):
                 current['last_turn_duration_ms'] = item['last_turn_duration_ms']
                 changed = True
+            can_resume = False
+            if current.get('status') == 'completed' and (item.get('running') or active_cli_bridge):
+                completed_at = current.get('completed_at') or current.get('updated_at') or 0
+                current.setdefault('completed_at', completed_at)
+                recent_stop = (current.get('last_event') in _COMPLETION_EVENTS
+                               and now - completed_at < COMPLETION_GRACE_SECONDS)
+                has_newer_turn = (
+                    (item.get('prompt_at') or 0) > max(current.get('prompt_at') or 0, completed_at) + 0.5
+                    or (item.get('turn_started_at') or 0) > completed_at + 0.5
+                )
+                can_resume = active_cli_bridge or has_newer_turn or (
+                    not recent_stop and (
+                        (activity_at or 0) > completed_at + 2.0
+                        or not antigravity_sessions._transcript_tail_is_final_answer(
+                            item.get('transcript_path') or board.antigravity_transcripts.get(sid)
+                        )
+                    )
+                )
             if item.get('prompt_at') and item['prompt_at'] > current.get('prompt_at', 0):
                 current['prompt_at'] = item['prompt_at']
                 changed = True
-            if item.get('updated_at') and item['updated_at'] > current.get('last_activity_at', 0):
-                current['last_activity_at'] = item['updated_at']
+            if activity_at and activity_at > current.get('last_activity_at', 0):
+                current['last_activity_at'] = activity_at
                 current['updated_at'] = max(current.get('updated_at', 0), item['updated_at'])
                 changed = True
-            recent_stop = current.get('last_event') == 'Stop' and (now - (current.get('updated_at') or 0)) < 5
             if current.get('status_pending') and item.get('idle') and not active_hook and not active_bridge and not sidecar_running:
                 started = current.pop('turn_started_at', None)
                 if isinstance(item.get('last_turn_duration_ms'), int):
@@ -258,18 +316,24 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
                 current.pop('current_turn_tokens', None)
                 current.pop('current_turn_usage', None)
-                current.update(status='completed', status_pending=False, last_event='host_idle_verified')
+                current.update(status='completed', status_pending=False, last_event='host_idle_verified',
+                               updated_at=now, completed_at=now)
                 antigravity_stops(board).pop(sid, None)
                 changed = True
                 if sid in pending_cli_followups(board):
                     dispatch_queued.append(sid)
-            elif current.get('status') == 'completed' and (item.get('running') or active_cli_bridge) and not recent_stop:
+            elif can_resume:
+                current.pop('completed_at', None)
                 current.update(status='running', status_pending=False)
                 if not current.get('turn_started_at'):
                     current['turn_started_at'] = item.get('turn_started_at') or item.get('prompt_at') or now
                 changed = True
             elif (current.get('status') == 'running' and item.get('idle') and not active_hook
-                  and not active_bridge and now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)):
+                  and not active_bridge and (
+                      sid in antigravity_stops(board)
+                      or current.get('last_event') == 'background_wait'
+                      or now - max(current.get('updated_at', 0), fstate.get('updated_at', 0) if sidecar_running else 0) > (8 if sidecar_running else 5)
+                  )):
                 from tatai.core import team_orchestrator
                 if team_orchestrator.is_team_run_active(sid):
                     current.update(worker_status='completed', updated_at=now, last_activity_at=now)
@@ -285,7 +349,9 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
                     current.pop('current_turn_tokens', None)
                     current.pop('current_turn_usage', None)
-                    current.update(status='completed', status_pending=False, app_unread=True)
+                    current.pop('desktop_awaiting_question', None)
+                    current.update(status='completed', status_pending=False, app_unread=True, last_event='host_idle_verified',
+                                   updated_at=now, completed_at=now)
                     antigravity_stops(board).pop(sid, None)
                     changed = True
                     if sidecar_running:

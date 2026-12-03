@@ -348,9 +348,7 @@ function currentQueuedItems(task){
   }
   for(const item of optList){
     if(!item||!item.requestId||seen.has(item.requestId))continue;
-    const isLocalPendingQueue=!!(item.willQueue&&(item.state==='pending'||item.state==='sending'));
-    const isFallbackQueued=item.state==='queued'&&serverList.length===0;
-    if(!isLocalPendingQueue&&!isFallbackQueued)continue;
+    if(item.willQueue!==true||!['pending','sending','queued'].includes(item.state))continue;
     seen.add(item.requestId);
     out.push({
       request_id:item.requestId,
@@ -358,7 +356,7 @@ function currentQueuedItems(task){
       images:Array.isArray(item.images)?item.images:[],
       localPhotos:Array.isArray(item.photos)?item.photos:[],
       quote:item.quote||null,
-      pendingSend:isLocalPendingQueue,
+      pendingSend:item.state!=='queued',
     });
   }
   return out;
@@ -654,8 +652,13 @@ async function sendQueuedMessageNow(reqId){
     if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
     if(selected===id)showTask();
   }
-  if(needInterrupt&&selected===id&&typeof interruptCurrent==='function'){
-    await interruptCurrent();
+  if(needInterrupt&&selected===id){
+    const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
+    if((current?.stop_stalled||current?.stop_requested)&&typeof forceStopCurrent==='function'){
+      await forceStopCurrent();
+    }else if(typeof interruptCurrent==='function'){
+      await interruptCurrent();
+    }
   }
 }
 

@@ -308,6 +308,7 @@ function renderFilePreview(data,sid){
     return;
   }
   if(data.kind==='html'){
+    const signal=previewAbort?.signal;
     const wrap=document.createElement('div');wrap.className='preview-html-wrap';
     const bar=document.createElement('div');bar.className='preview-html-bar';
     const modeSeg=document.createElement('div');modeSeg.className='preview-html-seg';modeSeg.setAttribute('role','tablist');
@@ -341,33 +342,36 @@ function renderFilePreview(data,sid){
         renderedIntoFrame=true;
         try{frame.contentWindow?.postMessage({type:'tower-preview-render',html:htmlSource},'*')}catch{}
       };
-      const onAssetMessage=event=>{
-        if(!filePreviewOpen||previewCurrent?.data!==data||event.source!==frame.contentWindow)return;
+      const onAssetMessage=async event=>{
+        if(!filePreviewOpen||previewCurrent?.data!==data||signal?.aborted||event.source!==frame.contentWindow)return;
         const msg=event.data;
         if(!msg)return;
         if(msg.type==='tower-preview-ready'){sendHtmlToFrame();return}
         if(msg.type!=='tower-preview-asset'||!msg.path||typeof msg.path!=='string'||!sid)return;
         const reqId=msg.reqId,relPath=msg.path.trim();
         if(!relPath||relPath.length>1024)return;
-        const reply=dataUrl=>{
-          try{frame.contentWindow?.postMessage({type:'tower-preview-asset-reply',reqId,dataUrl},'*')}catch{}
-        };
-        if(assetCache.has(relPath)){reply(assetCache.get(relPath));return}
-        const rawUrl='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(relPath)+(baseDir?'&base='+encodeURIComponent(baseDir):'');
-        Tatai.net.request(rawUrl,{cache:'no-store',...(signal?{signal}:{})}).then(async resp=>{
-          if(!resp.ok)return null;
-          const blob=await resp.blob();
-          return await new Promise(resolve=>{
-            const reader=new FileReader();
-            reader.onload=()=>resolve(typeof reader.result==='string'?reader.result:null);
-            reader.onerror=()=>resolve(null);
-            reader.readAsDataURL(blob);
+        let pending=assetCache.get(relPath);
+        if(!pending){
+          const rawUrl='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(relPath)+(baseDir?'&base='+encodeURIComponent(baseDir):'');
+          pending=(async()=>{
+            const resp=await Tatai.net.request(rawUrl,{cache:'no-store',...(signal?{signal}:{})});
+            if(!resp.ok)return null;
+            const blob=await resp.blob();
+            return new Promise(resolve=>{
+              const reader=new FileReader();
+              reader.onload=()=>resolve(typeof reader.result==='string'?reader.result:null);
+              reader.onerror=reader.onabort=()=>resolve(null);
+              reader.readAsDataURL(blob);
+            });
+          })().catch(()=>null).then(dataUrl=>{
+            if(!dataUrl)assetCache.delete(relPath);
+            return dataUrl;
           });
-        }).then(dataUrl=>{
-          if(!filePreviewOpen||previewCurrent?.data!==data||signal?.aborted)return;
-          if(dataUrl)assetCache.set(relPath,dataUrl);
-          reply(dataUrl||'');
-        }).catch(()=>reply(''));
+          assetCache.set(relPath,pending);
+        }
+        const dataUrl=await pending;
+        if(previewAssetMsgHandler!==onAssetMessage||signal?.aborted||event.source!==frame.contentWindow)return;
+        try{event.source.postMessage({type:'tower-preview-asset-reply',reqId,dataUrl:dataUrl||''},'*')}catch{}
       };
       previewAssetMsgHandler=onAssetMessage;
       window.addEventListener('message',onAssetMessage);

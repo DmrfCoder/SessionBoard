@@ -173,6 +173,13 @@ def normalize(raw, *, gemini_home=None):
     )
     ann_title, ann_archived = annotation_info(native, gemini_home)
     prompt = clean_user_input(raw.get('lastUserInput'))
+    transcript = transcript_path(raw, native, gemini_home)
+    last_assistant = _text(raw.get('lastAssistantMessage'), 16000)
+    if name == 'Stop' and fully_idle and not error and not last_assistant and transcript:
+        from antigravity_sessions import latest_final_answer_step
+        reply = latest_final_answer_step(transcript)
+        if reply and (step_idx is None or reply[0] >= step_idx):
+            last_assistant = reply[1][:16000]
     return {
         'hook_event_name': name,
         'provider': 'antigravity',
@@ -181,6 +188,8 @@ def normalize(raw, *, gemini_home=None):
         'cwd': cwd,
         'model': clean_model_name(_text(raw.get('modelName'), 150)),
         'prompt': prompt,
+        'turn_id': _text(raw.get('turnId'), 100),
+        'last_assistant_message': last_assistant,
         'annotation_title': ann_title,
         'annotation_archived': ann_archived,
         'ls_http_port': ls_http_port,
@@ -199,5 +208,5 @@ def normalize(raw, *, gemini_home=None):
         'cli_runner': raw.get('cliRunner') is True,
         'root_session_id': root_sid,
         'isolated_background': is_isolated_or_ephemeral_transcript(raw, native, gemini_home),
-        'transcript_path': transcript_path(raw, native, gemini_home),
+        'transcript_path': transcript,
     }

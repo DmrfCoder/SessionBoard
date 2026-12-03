@@ -41,6 +41,7 @@ DEPS = crypto_available() and websockets_available()
 requires_deps = unittest.skipUnless(DEPS, 'cryptography 或 websockets 未安装：跳过中继连接器测试（用 .venv 运行）')
 
 if DEPS:
+    from websockets.asyncio.client import connect as async_connect
     from websockets.asyncio.server import serve
     from websockets.exceptions import ConnectionClosed
     from websockets.sync.client import connect as sync_connect
@@ -253,16 +254,61 @@ class DeviceError(Exception):
         self.code = code
 
 
+class _TlsDeviceSocket:
+    """Keep TLS reads and writes on one event loop, as the relay connector does."""
+
+    def __init__(self, url, **options):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name='test-wss-device', daemon=True)
+        self.thread.start()
+        try:
+            self.socket = self._run(self._connect(url, options))
+        except BaseException:
+            self._stop_loop()
+            raise
+
+    @staticmethod
+    async def _connect(url, options):
+        return await async_connect(url, **options)
+
+    def _run(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
+
+    def send(self, data):
+        self._run(self.socket.send(data))
+
+    def recv(self, timeout):
+        return self._run(asyncio.wait_for(self.socket.recv(), timeout))
+
+    def close(self):
+        if self.loop.is_closed():
+            return
+        try:
+            self._run(self.socket.close())
+        finally:
+            self._stop_loop()
+
+    def _stop_loop(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join()
+        self.loop.close()
+
+
 class Device:
     def __init__(self, client_url, agent_id, timeout=15, ssl_context=None):
         self.timeout = timeout
         extra = {'ssl': ssl_context} if ssl_context is not None else {}
-        self.ws = sync_connect(client_url, compression=None, max_size=MAX_ENVELOPE_SIZE, open_timeout=10,
-                               proxy=None, ping_interval=None, **extra)
-        self.ws.send(envelope.encode_client_open(agent_id))
-        opened = envelope.parse_envelope(self.ws.recv(timeout))
-        if opened.type != EnvelopeType.CLIENT_OPENED:
-            raise DeviceError(opened.code)
+        connect = _TlsDeviceSocket if client_url.startswith('wss://') else sync_connect
+        self.ws = connect(client_url, compression=None, max_size=MAX_ENVELOPE_SIZE, open_timeout=10,
+                          proxy=None, ping_interval=None, **extra)
+        try:
+            self.ws.send(envelope.encode_client_open(agent_id))
+            opened = envelope.parse_envelope(self.ws.recv(timeout))
+            if opened.type != EnvelopeType.CLIENT_OPENED:
+                raise DeviceError(opened.code)
+        except BaseException:
+            self.close()
+            raise
         self.agent_id = agent_id
         self.session = None
         self.close_code = None
@@ -791,6 +837,21 @@ class WhitelistTest(unittest.TestCase):
         self.assertOnly('GET', '/api/usage-limits')
         self.assertNoQuery('GET', '/api/usage-limits')
 
+    def test_row_get_aiden_usage_limits(self):
+        self.assertOnly('GET', '/api/aiden-usage-limits')
+        self.assertEqual(decide('GET', '/api/aiden-usage-limits?refresh=1'), 200)
+        for bad in ('?refresh=0', '?refresh=1&refresh=1', '?force=1'):
+            self.assertEqual(decide('GET', '/api/aiden-usage-limits' + bad), 400, bad)
+
+    def test_row_get_quota_usage(self):
+        path = '/api/quota-usage'
+        self.assertOnly('GET', path)
+        self.assertEqual(decide('GET', path + '?host=antigravity&window=5h&model=Gemini+%28Preview%29&refresh=1'), 200)
+        self.assertEqual(decide('GET', path + '?host=codex&window=24h&model=gemini-4-neon&refresh=0'), 200)
+        for bad in ('?host=trae', '?window=1h', '?model=%00', '?model=%FF', '?model=%XX', '?refresh=2',
+                    '?model=x&model=y', '?other=1'):
+            self.assertEqual(decide('GET', path + bad), 400, bad)
+
     def test_row_get_claude_usage_limits(self):
         self.assertOnly('GET', '/api/claude-usage-limits')
         self.assertEqual(decide('GET', '/api/claude-usage-limits?refresh=1'), 200)
@@ -926,7 +987,8 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('GET', '/api/ui-preferences'), 200)
         self.assertNoQuery('GET', '/api/ui-preferences')
         self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 256), 200)
-        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 4097), 413)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024), 200)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024 + 1), 413)
         self.assertEqual(decide('PUT', '/api/ui-preferences', 'application/json', 64), 403)
 
     def test_row_get_images(self):
@@ -1055,6 +1117,8 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
             ('GET', '/api/folders', ('path',), None, 0, routes.FOLDER_BROWSE),
             ('GET', '/api/usage-limits', (), None, 0, None),
+            ('GET', '/api/aiden-usage-limits', ('refresh',), None, 0, None),
+            ('GET', '/api/quota-usage', ('host', 'model', 'refresh', 'window'), None, 0, None),
             ('GET', '/api/claude-usage-limits', ('refresh',), None, 0, None),
             ('GET', '/api/antigravity-usage-limits', ('refresh',), None, 0, None),
             ('GET', '/api/antigravity-transport', (), None, 0, None),
@@ -1077,7 +1141,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/followup', (), None, 0, None), ('GET', s + '/questions', (), None, 0, None),
             ('GET', s + '/confirmation', (), None, 0, None),
             ('POST', '/api/threads', (), j, 256 * k, None),
-            ('POST', '/api/ui-preferences', (), j, 4 * k, None),
+            ('POST', '/api/ui-preferences', (), j, 16 * k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
@@ -1332,6 +1396,9 @@ class ConnectorFlowTest(unittest.TestCase):
         self.assertEqual(self.h.local.last()['path'], '/api/antigravity-transport')
 
     def test_timeouts_and_local_errors(self):
+        self.assertEqual(ForwardTimeouts().header_for('GET', '/api/models'), 30.0)
+        self.assertEqual(ForwardTimeouts().header_for('POST', '/api/threads'), 60.0)
+        self.assertEqual(ForwardTimeouts(header=0.3).header_for('POST', '/api/threads'), 0.3)
         device, _, _ = self.paired_session()
         self.h.service._forwarder.timeouts = ForwardTimeouts(header=0.3)
         self.h.local.slow = 1.5
@@ -1552,13 +1619,15 @@ def make_certificates(directory):
         builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(public_key)
                    .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=5))
                    .not_valid_after(now + datetime.timedelta(days=1))
-                   .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+                   .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True)
+                   .add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), False))
         if ca:
             builder = builder.add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False,
                                                           False), True)
         else:
             builder = (builder.add_extension(x509.SubjectAlternativeName(
                 [x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signing_key.public_key()), False)
                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False))
         return builder.sign(signing_key, hashes.SHA256())
     ca_key, server_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())

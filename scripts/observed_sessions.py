@@ -25,7 +25,8 @@ TEXT_FIELDS = {'title': 1000, 'cwd': 4096, 'project_name': 500, 'native_session_
                'desktop_local_id': 80, 'launch_id': 100}
 NUMBER_FIELDS = {'created_at', 'updated_at', 'last_activity_at', 'last_turn_tokens',
                  'last_turn_duration_ms', 'total_tokens', 'prompt_at'}
-BOOL_FIELDS = {'created_by_board', 'app_unread', 'status_pending', 'needs_input', 'idle_receive_capable'}
+BOOL_FIELDS = {'created_by_board', 'app_unread', 'status_pending', 'needs_input', 'idle_receive_capable',
+               'is_team_root', 'is_team_worker'}
 PLACEHOLDER_MODELS = frozenset({'synthetic', 'unknown', 'none', 'null', 'n/a', 'undefined'})
 
 _IGNORED_BG_TITLE_RE = re.compile(

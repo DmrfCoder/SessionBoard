@@ -91,8 +91,8 @@ function sendChoice(text){
   const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
-  renderConversation();
   conversationScroller.latest();
+  renderConversation();
   showTask();
   sendFollowup(item)
 }
@@ -140,7 +140,8 @@ function optimisticNode(item){
   label.textContent='使用者';
   const state=document.createElement('span');
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
-  const sendText=item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?'已排队':item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  const queuedForLater=item.state==='queued'&&(item.willQueue===true||(typeof queuedMessages!=='undefined'&&queuedMessages?.some(row=>row?.request_id===item.requestId)));
+  const sendText=item.state==='creating'?'正在创建会话…':item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
   state.textContent=sendText;
   section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'');
   head.append(label,state);
@@ -181,7 +182,7 @@ function optimisticNode(item){
     head.append(dismiss)
   }
   const bubble=document.createElement('div');
-  bubble.className='bubble';
+  bubble.className='bubble markdown';
   if(item.quote){
     const cited=document.createElement('div');
     cited.className='quote-preview';
@@ -192,7 +193,12 @@ function optimisticNode(item){
     bubble.append(cited)
   }
   const content=document.createElement('div');
-  content.textContent=item.text;
+  const sid=typeof selected!=='undefined'&&selected?selected:'';
+  if(typeof renderMarkdown==='function'){
+    renderMarkdown(content,item.text||'',[],{foldPrefix:sid+':outbox:'+(item.requestId||''),sessionId:sid});
+  }else{
+    content.textContent=item.text||'';
+  }
   bubble.append(content);
   if(item.photos?.length){
     const attachments=document.createElement('div');

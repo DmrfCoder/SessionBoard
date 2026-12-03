@@ -18,7 +18,7 @@ specification's table first, then this data, then the per-row tests in tests/tes
 """
 
 import re
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_plus
 
 UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
@@ -44,6 +44,7 @@ CAPABILITY_DEFAULTS = {FOLDER_BROWSE: True, GLOBAL_SETTINGS: False}
 
 KIB = 1024
 MIB = 1024 * KIB
+UI_PREFERENCES_MAX_BODY = 16 * KIB
 
 
 def _absolute_path(value):
@@ -88,6 +89,13 @@ def _file_ref(value):
     )
 
 
+def _quota_model(value):
+    if len(value) > 1800 or re.search(r'%(?![0-9A-Fa-f]{2})', value):
+        return False
+    decoded = unquote_plus(value, errors='strict')
+    return 0 < len(decoded) <= 150 and decoded == decoded.strip() and decoded.isprintable()
+
+
 class Param:
     __slots__ = ('name', 'check')
 
@@ -125,6 +133,11 @@ ROUTES = (
     Route('GET', '/api/folders', params=[Param('path', _absolute_path)], capability=FOLDER_BROWSE,
           note='列出个人目录下的文件夹名'),
     Route('GET', '/api/usage-limits'),
+    Route('GET', '/api/aiden-usage-limits', params=[Param('refresh', '1')]),
+    Route('GET', '/api/quota-usage', params=[
+        Param('host', 'codex|claude|antigravity'), Param('window', '5h|24h|7d'),
+        Param('model', _quota_model), Param('refresh', '0|1'),
+    ]),
     Route('GET', '/api/claude-usage-limits', params=[Param('refresh', '1')]),
     Route('GET', '/api/antigravity-usage-limits', params=[Param('refresh', '1')]),
     Route('GET', '/api/antigravity-transport'),
@@ -154,7 +167,7 @@ ROUTES = (
     Route('GET', S + '/confirmation'),
     # ---- POST ----
     Route('POST', '/api/threads', body=JSON, max_body=256 * KIB, note='新建会话'),
-    Route('POST', '/api/ui-preferences', body=JSON, max_body=4 * KIB, note='同步看板界面偏好'),
+    Route('POST', '/api/ui-preferences', body=JSON, max_body=UI_PREFERENCES_MAX_BODY, note='同步看板界面偏好'),
     Route('POST', '/api/antigravity-transport', body=JSON, max_body=1 * KIB, capability=GLOBAL_SETTINGS,
           note='修改全局设置'),
     Route('POST', '/api/approvals/' + TICKET_ID + '/decide', body=JSON, max_body=8 * KIB, note='审批票据决定'),
@@ -311,7 +324,7 @@ def share_routes_for(session_id, mode):
         Route('GET', '/api/share/session', note='访客获取单个分享会话元数据'),
         Route('GET', '/api/events', note='事件流心跳唤醒'),
         Route('GET', '/api/host-icons/(codex|claude|antigravity)\\.png'),
-        Route('GET', prefix + '/messages', params=[Param('since', NUMBER)]),
+        Route('GET', prefix + '/messages', params=[Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM)]),
         Route('GET', prefix + '/followup'),
         Route('GET', prefix + '/questions'),
         Route('GET', prefix + '/images/' + NUMBER + '/' + NUMBER),

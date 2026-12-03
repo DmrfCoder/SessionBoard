@@ -59,6 +59,20 @@ class LaunchUnitTests(unittest.TestCase):
                              [claude_launch.real_path(str(folder))])
             self.assertEqual(claude_launch.needs_trust(self.config), [])
 
+    def test_real_path_resolves_without_opening_directory_descriptors(self):
+        folder = self.root / 'work' / 'TccSafeCase'
+        folder.mkdir()
+        link = self.root / 'work' / 'TccLink'
+        link.symlink_to(folder)
+        with patch.object(claude_launch.os, 'open', side_effect=AssertionError('os.open must not be called in real_path')):
+            expected = claude_launch.real_path(str(folder))
+            self.assertIsNotNone(expected)
+            self.assertTrue(expected.endswith('/TccSafeCase'))
+            self.assertEqual(claude_launch.real_path(str(link)), expected)
+            self.assertIsNone(claude_launch.real_path(str(self.root / 'work' / 'missing')))
+            if os.path.isdir(str(folder.parent / 'tccsafecase')):
+                self.assertEqual(claude_launch.real_path(str(folder.parent / 'tccsafecase')), expected)
+
     def test_launch_runs_an_interactive_session_in_screen_with_a_known_id(self):
         calls = []
 

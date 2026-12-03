@@ -37,14 +37,22 @@ def _read_token():
     """Read local LarkAI backend auth token; return None if unavailable."""
     try:
         token = (_data_dir() / 'token').read_text(encoding='utf-8').strip()
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return None
     return token or None
 
 
-def _post_json(path, payload, timeout=DEFAULT_TIMEOUT):
+class _NoRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward a local token or payload to a redirect destination.
+        return None
+
+
+def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None):
     """POST JSON to local LarkAI backend with strict fail-open semantics."""
-    if _is_disabled():
+    if disabled is None:
+        disabled = _is_disabled()
+    if disabled:
         return None
     token = _read_token()
     if not token:
@@ -57,6 +65,8 @@ def _post_json(path, payload, timeout=DEFAULT_TIMEOUT):
     if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
         return None
     if (parsed.hostname or '').lower() not in _LOOPBACK_HOSTS:
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
         return None
     if not isinstance(payload, dict):
         return None
@@ -75,15 +85,18 @@ def _post_json(path, payload, timeout=DEFAULT_TIMEOUT):
                 'Host': parsed.netloc,
             },
         )
-        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect())
         eff_timeout = max(0.05, float(timeout))
         with opener.open(req, timeout=eff_timeout) as resp:
-            raw = resp.read()
-        if not raw:
+            raw = resp.read(1024 * 1024 + 1)
+        if not raw or len(raw) > 1024 * 1024:
             return None
         data = json.loads(raw.decode('utf-8'))
         return data if isinstance(data, dict) else None
-    except (urllib_error.HTTPError, urllib_error.URLError, OSError, TimeoutError, ValueError, TypeError):
+    except urllib_error.HTTPError as exc:
+        exc.close()
+        return None
+    except (urllib_error.URLError, OSError, TimeoutError, ValueError, TypeError):
         return None
     except Exception:
         return None

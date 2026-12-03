@@ -22,11 +22,17 @@ from tatai import paths
 from tatai.core.outbox import _synthetic_followup_id
 from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGES, prune_drafts
 from tatai.core.workspace import chat_folder
+from tatai.remote.envelope import normalize_slug
+from tatai.remote.link import RelayEndpoint
+from tatai.remote.peer_hub import PeerStore
+from tatai.remote.storage import StorageError
 
 PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
 CUSTOM_TITLES_FILENAME = 'custom-titles.json'
 UI_PREFERENCES_FILENAME = 'ui-preferences.json'
 _UI_PREF_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+_UI_PREF_UNSET = object()
+_MAX_KNOWN_COMPUTERS = 24
 
 
 def normalize_computer_order(raw):
@@ -49,14 +55,59 @@ def normalize_computer_order(raw):
     return out
 
 
-def load_ui_preferences(board):
-    """Return the persisted board UI preferences (e.g. multi-computer tab order), lazily loaded from disk."""
+def normalize_known_computers(raw):
+    if not isinstance(raw, list):
+        raise ValueError('known_computers')
+    computers = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        agent_id = item.get('agent_id')
+        if not isinstance(agent_id, str) or not _UI_PREF_ID_RE.fullmatch(agent_id) or agent_id in computers:
+            continue
+        try:
+            slug = normalize_slug(item.get('slug'))
+        except ValueError:
+            continue
+        computer = {'agent_id': agent_id, 'slug': slug}
+        for field, limit in (('alias', 48), ('agent_name', 96)):
+            value = item.get(field)
+            if isinstance(value, str) and (not value or value.isprintable()):
+                computer[field] = value.strip()[:limit]
+        relay_url = item.get('relay_url')
+        if relay_url is not None and relay_url != '':
+            if not isinstance(relay_url, str) or len(relay_url) > 256 or not relay_url.isprintable():
+                continue
+            try:
+                if urlsplit(relay_url).username is not None:
+                    continue
+                computer['relay_url'] = RelayEndpoint(relay_url, allow_insecure_loopback=True).pair_origin
+            except ValueError:
+                continue
+        paired_at = item.get('paired_at')
+        if type(paired_at) in (int, float) and 0 < paired_at <= 1e13:
+            computer['paired_at'] = paired_at
+        computers[agent_id] = computer
+        if len(computers) == _MAX_KNOWN_COMPUTERS:
+            break
+    return list(computers.values())
+
+
+def _merge_known_computers(preferred, previous):
+    combined = {item['agent_id']: dict(item) for item in preferred}
+    for item in previous:
+        combined[item['agent_id']] = {**item, **combined.get(item['agent_id'], {})}
+    return list(combined.values())[:_MAX_KNOWN_COMPUTERS]
+
+
+def _load_stored_ui_preferences(board):
+    """Read the persisted preferences independently of the current local peer bindings."""
     prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
     with board.lock:
         prefs = getattr(board, 'ui_preferences', None)
         loaded_path = getattr(board, '_ui_preferences_path', None)
         if prefs is None or loaded_path != prefs_path:
-            prefs = {'computer_order': [], 'computer_order_updated_at': 0}
+            prefs = {'computer_order': [], 'computer_order_updated_at': 0, 'known_computers': []}
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
             fd = -1
             try:
@@ -69,44 +120,61 @@ def load_ui_preferences(board):
                     if isinstance(raw, dict):
                         order = normalize_computer_order(raw.get('computer_order'))
                         raw_ts = raw.get('computer_order_updated_at', 0)
-                        ts = int(raw_ts) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else 0
-                        prefs = {'computer_order': order, 'computer_order_updated_at': ts}
+                        ts = int(raw_ts) if type(raw_ts) in (int, float) and 0 < raw_ts <= 1e15 else 0
+                        known = raw.get('known_computers')
+                        prefs = {
+                            'computer_order': order,
+                            'computer_order_updated_at': ts,
+                            'known_computers': normalize_known_computers(known) if isinstance(known, list) else [],
+                        }
             except (OSError, ValueError):
-                prefs = {'computer_order': [], 'computer_order_updated_at': 0}
+                pass
             finally:
                 if fd >= 0:
                     os.close(fd)
             board.ui_preferences = prefs
             board._ui_preferences_path = prefs_path
-        return {
-            'computer_order': list(prefs.get('computer_order') or []),
-            'computer_order_updated_at': int(prefs.get('computer_order_updated_at') or 0),
-        }
+        return prefs
 
 
-def save_ui_preferences(board, computer_order=None, computer_order_updated_at=None):
-    """Persist board UI preferences with last-write-wins timestamp semantics and notify watching streams."""
-    order = normalize_computer_order(computer_order)
-    if computer_order_updated_at is None:
-        incoming_ts = int(time.time() * 1000)
-    elif isinstance(computer_order_updated_at, (int, float)) and computer_order_updated_at > 0:
-        incoming_ts = int(computer_order_updated_at)
-    else:
-        raise ValueError('computer_order_updated_at')
+def load_ui_preferences(board, *, include_known_computers=True):
+    prefs = _load_stored_ui_preferences(board)
+    result = {
+        'computer_order': list(prefs['computer_order']),
+        'computer_order_updated_at': prefs['computer_order_updated_at'],
+    }
+    if include_known_computers:
+        try:
+            local_peers = normalize_known_computers(PeerStore(paths.DATA_DIR).load())
+        except (OSError, StorageError):
+            local_peers = []
+        result['known_computers'] = _merge_known_computers(local_peers, prefs.get('known_computers', []))
+    return result
+
+
+def save_ui_preferences(
+    board, computer_order=_UI_PREF_UNSET, computer_order_updated_at=None, known_computers=_UI_PREF_UNSET,
+):
+    """Persist tab order and synced computer metadata, then notify watching streams."""
+    if computer_order is not _UI_PREF_UNSET:
+        order = normalize_computer_order(computer_order)
+        if computer_order_updated_at is None:
+            incoming_ts = int(time.time() * 1000)
+        elif type(computer_order_updated_at) in (int, float) and 0 < computer_order_updated_at <= 1e15:
+            incoming_ts = int(computer_order_updated_at)
+        else:
+            raise ValueError('computer_order_updated_at')
+    known = normalize_known_computers(known_computers) if known_computers is not _UI_PREF_UNSET else []
     prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
-    changed = False
     with board.lock:
-        current = load_ui_preferences(board)
-        cur_ts = int(current.get('computer_order_updated_at') or 0)
-        cur_order = list(current.get('computer_order') or [])
-        if incoming_ts < cur_ts:
-            return current, False
-        if incoming_ts == cur_ts and order == cur_order:
-            return current, False
-        next_prefs = {
-            'computer_order': order,
-            'computer_order_updated_at': incoming_ts,
-        }
+        current = _load_stored_ui_preferences(board)
+        next_prefs = dict(current)
+        if computer_order is not _UI_PREF_UNSET and incoming_ts >= current['computer_order_updated_at']:
+            next_prefs.update(computer_order=order, computer_order_updated_at=incoming_ts)
+        if known:
+            next_prefs['known_computers'] = _merge_known_computers(known, current.get('known_computers', []))
+        if next_prefs == current:
+            return False
         prefs_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             existing = os.lstat(str(prefs_path))
@@ -141,17 +209,12 @@ def save_ui_preferences(board, computer_order=None, computer_order_updated_at=No
         os.replace(temporary, prefs_path)
         board.ui_preferences = next_prefs
         board._ui_preferences_path = prefs_path
-        changed = True
-    if changed:
-        events = getattr(board, 'events', None)
-        if events is not None:
-            with events:
-                board.event_seq = getattr(board, 'event_seq', 0) + 1
-                events.notify_all()
-    return {
-        'computer_order': list(order),
-        'computer_order_updated_at': incoming_ts,
-    }, changed
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+    return True
 
 
 def normalize_custom_title(raw):

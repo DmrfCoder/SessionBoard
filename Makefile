@@ -4,6 +4,8 @@
 #   make test-py [T="tests.test_x ..."] Python tests, optionally only some
 #                                       (module, Class or Class.test_method)
 #   make test-js [T=tests/test_x.cjs]   frontend tests (tests/*.cjs and tests/*.mjs)
+#   make test-changed [FILES="a b"]     only Python/frontend tests affected by current changes
+#   make test-changed-list [FILES="a"]  list affected tests without running them
 #   make venv                           .venv from requirements-dev.txt, when it exists
 #
 # Frontend (web/README.md): the page assets/dashboard.html is built from web/src and committed.
@@ -32,6 +34,7 @@ NODE = node
 SWIFT = swift
 VENV = .venv
 T =
+FILES =
 
 # Suites run on the project virtual environment when it exists.
 TEST_PYTHON = `if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo $(PYTHON3); fi`
@@ -39,7 +42,7 @@ ISOLATE = $(TEST_PYTHON) tests/harness/isolate.py
 
 SHELL_OUT = build/shell
 
-.PHONY: test test-py test-js venv web-deps build build-check build-shell verify-split macos-build macos-test
+.PHONY: test test-py test-js test-changed test-changed-list venv web-deps build build-check build-shell verify-split macos-build macos-test
 
 test:
 	@$(ISOLATE) all
@@ -49,6 +52,12 @@ test-py:
 
 test-js:
 	@$(ISOLATE) js $(T)
+
+test-changed:
+	@$(TEST_PYTHON) tests/harness/select_tests.py $(FILES)
+
+test-changed-list:
+	@$(TEST_PYTHON) tests/harness/select_tests.py --list $(FILES)
 
 venv:
 	@if [ -f requirements-dev.txt ]; then \

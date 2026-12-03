@@ -1,7 +1,7 @@
 // Host names and host-specific capabilities.
 
 function providerName(provider){
-  return provider==='team'?'多 Agent 协同':provider==='trae'?'TRAE':provider==='claude'?'Claude':provider==='antigravity'?'Antigravity':'Codex'
+  return provider==='team'?'多 Agent 协同':provider==='aiden_neon'?'Gemini Neon (Aiden)':provider==='trae'?'TRAE':provider==='claude'?'Claude':provider==='antigravity'?'Antigravity':'Codex'
 }
 
 function selectedProvider(){return tasks.find(x=>x.session_id===selected)?.provider}

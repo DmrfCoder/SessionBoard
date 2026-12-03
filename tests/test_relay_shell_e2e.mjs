@@ -337,6 +337,13 @@ class FakeElement {
     p.children.splice(p.children.indexOf(this) + 1, 0, node);
     node.parent = p;
   }
+  replaceWith(node) {
+    if (!this.parent) return;
+    const parent = this.parent;
+    parent.#adopt([node]);
+    parent.children.splice(parent.children.indexOf(this), 1, node);
+    this.parent = null;
+  }
   remove() {
     if (this.parent) {
       this.parent.children.splice(this.parent.children.indexOf(this), 1);
@@ -413,6 +420,8 @@ function launchShellPage({ url, shellJs, idb, localStorageMap }) {
     getElementById: (id) => [...doc.documentElement.walk()].find((e) => e instanceof FakeElement && e.id === id) ?? null,
     querySelector: (sel) => {
       if (sel === '.brand .counts') return counts;
+      if (sel === 'section.detail') return detail;
+      if (sel.startsWith('#')) return doc.getElementById(sel.slice(1));
       if (sel.startsWith('.')) {
         const cls = sel.slice(1);
         return [...doc.documentElement.walk()].find((e) => e instanceof FakeElement && e.classList.contains(cls)) ?? null;
@@ -433,8 +442,12 @@ function launchShellPage({ url, shellJs, idb, localStorageMap }) {
   doc.documentElement.append(doc.head, doc.body);
   const brand = new FakeElement(doc, 'div');
   const counts = new FakeElement(doc, 'div');
+  const computerSlot = new FakeElement(doc, 'div');
+  computerSlot.id = 'computer-switcher-slot';
+  const detail = new FakeElement(doc, 'section');
+  detail.className = 'detail';
   brand.append(counts);
-  doc.body.append(brand);
+  doc.body.append(brand, computerSlot, detail);
 
   const replaced = [];
   const location = {
@@ -659,6 +672,26 @@ async function runFullShellMatrix(t, { realRelay }) {
   assert.equal(sessionsJson.sessions[0].title, info.secrets.title);
   assert.equal(sessionsJson.sessions[0].pinned, false);
   assert.equal('resume_command' in sessionsJson.sessions[0], false, 'remote session omits local resume_command');
+
+  const knownComputer = {agent_id: 'test-mini', slug: 'jingang', alias: 'mac_mini'};
+  const preferencesRes = await net.request('/api/ui-preferences', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({known_computers: [{...knownComputer, device_private_pkcs8: 'test-private-marker'.repeat(300)}]}),
+  });
+  assert.equal(preferencesRes.status, 200);
+  assert.deepEqual(JSON.parse(await preferencesRes.text()).known_computers, [knownComputer]);
+  const nextSessions = JSON.parse(await (await net.request('/api/sessions')).text());
+  assert.deepEqual(nextSessions.ui_preferences.known_computers, [knownComputer]);
+  const pool = page.context.Tatai.computers;
+  pool.syncPreferences(nextSessions.ui_preferences, savedRecord.agentId);
+  const lockedTab = [...page.doc.body.walk()].find((el) => el.dataset?.computerId === knownComputer.agent_id);
+  assert.match(lockedTab.textContent, /mac_mini待解锁/);
+  lockedTab.click();
+  assert.equal(pool.activeId(), savedRecord.agentId);
+  assert.equal(page.doc.getElementById('bind-computer-slug').value, 'jingang');
+  assert.equal(page.doc.getElementById('bind-computer-alias').value, 'mac_mini');
+  page.doc.querySelector('.computer-bind-close').click();
 
   const messagesRes = await net.request(`/api/sessions/${SID}/messages`);
   assert.equal(messagesRes.status, 200);

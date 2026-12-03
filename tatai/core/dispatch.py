@@ -254,7 +254,7 @@ def launch_cli_followup_spec(board, session_id, spec):
     effort = spec.get('effort')
     stage = spec.get('stage')
     guest_tool_policy = spec.get('guest_tool_policy')
-    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly')
+    read_only = (stage == 'restating') or (guest_tool_policy == 'readonly') or bool(spec.get('workflow_read_only'))
     image_paths = spec.get('image_paths') or []
 
     with board.lock:
@@ -276,13 +276,13 @@ def launch_cli_followup_spec(board, session_id, spec):
         return launch_claude_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy)
+            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')))
 
     if provider == 'antigravity':
         return launch_antigravity_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
-            guest_tool_policy=guest_tool_policy)
+            guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')))
 
     raise ValueError(f'unsupported CLI continuation provider: {provider}')
 

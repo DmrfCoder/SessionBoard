@@ -9,7 +9,9 @@ Supports all three D7 permission tiers (`ask`, `auto_edit`, `turbo`):
   board-side `auto_edit` approval for workspace file changes.
 """
 
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -21,7 +23,8 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+import urllib.error
 import urllib.request
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -105,6 +108,190 @@ def _ensure_aiden_gateway_running(base_url):
 
 
 _AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
+AIDEN_NEON_MODEL = "gemini-4-neon"
+
+
+def _aiden_gateway_origin(base_url):
+    parsed = urlparse(base_url or "")
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return re.sub(r"/v\d+/?$", "", (base_url or "").strip().rstrip("/"))
+
+
+def _is_loopback_base_url(base_url):
+    parsed = urlparse(base_url or "")
+    return (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _loopback_listening(base_url, timeout=0.35):
+    parsed = urlparse(base_url or "")
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _parse_aiden_epoch_seconds(ms_value, text_value=None):
+    num = _finite_number(ms_value)
+    if num is not None and num > 0:
+        return num / 1000.0 if num >= 1e11 else num
+    if isinstance(text_value, str) and text_value.strip():
+        raw = text_value.strip()
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return parsed.astimezone().timestamp()
+            return parsed.timestamp()
+        except (ValueError, OverflowError):
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+            try:
+                return datetime.strptime(raw, fmt).astimezone().timestamp()
+            except (ValueError, OverflowError):
+                pass
+    return None
+
+
+def _extract_aiden_quota_window(item):
+    if not isinstance(item, dict):
+        return None
+    remaining = _finite_number(item.get("quota_available_percent"))
+    if remaining is None:
+        remaining = _finite_number(item.get("quota_remaining_percent"))
+    if remaining is None:
+        rem_tok = _finite_number(item.get("remaining_tokens"))
+        lim_tok = _finite_number(item.get("limit_tokens"))
+        if rem_tok is not None and lim_tok is not None and lim_tok > 0:
+            remaining = (rem_tok / lim_tok) * 100.0
+    if remaining is None:
+        return None
+    remaining = round(max(0.0, min(100.0, remaining)), 2)
+
+    hours = _finite_number(item.get("quota_window_hours"))
+    if hours is None or hours <= 0:
+        hours = 24.0
+    duration_mins = max(1, int(round(hours * 60)))
+    if duration_mins % 60 == 0:
+        whole_hours = duration_mins // 60
+        window_label = f"{whole_hours} 小时"
+        short_label = f"{whole_hours}h"
+    else:
+        window_label = f"{duration_mins} 分钟"
+        short_label = f"{duration_mins}m"
+
+    window = {
+        "windowDurationMins": duration_mins,
+        "windowLabel": window_label,
+        "shortWindowLabel": short_label,
+        "remainingPercent": remaining,
+    }
+    resets_at = _parse_aiden_epoch_seconds(
+        item.get("quota_reset_time_ms"),
+        item.get("quota_reset_time") or item.get("quota_next_refresh_time"),
+    )
+    if resets_at is not None:
+        window["resetsAt"] = resets_at
+    window_start = _parse_aiden_epoch_seconds(
+        item.get("window_start_time_ms"),
+        item.get("window_start_time"),
+    )
+    if window_start is not None:
+        window["windowStartAt"] = window_start
+    release_mode = item.get("quota_release_mode")
+    if isinstance(release_mode, str) and release_mode.strip():
+        window["releaseMode"] = release_mode.strip()
+    return window
+
+
+def _fetch_aiden_json(url, timeout=2.5):
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def aiden_model_usage_limits(model_id=AIDEN_NEON_MODEL, force=False):
+    """Read the 24h rolling/fixed quota window for an Aiden Gateway model (default: gemini-4-neon)."""
+    target = (model_id or AIDEN_NEON_MODEL).strip() or AIDEN_NEON_MODEL
+    base_url = _read_aiden_gw_config()
+    result = {
+        "installed": False,
+        "configured": False,
+        "model": target,
+        "displayName": "Gemini Neon" if target == AIDEN_NEON_MODEL else target,
+        "provider": "aiden_gw",
+        "windows": [],
+        "updatedAt": time.time(),
+    }
+    if not base_url:
+        return result
+
+    result["installed"] = True
+    result["configured"] = True
+    if _is_loopback_base_url(base_url):
+        if force:
+            if not _ensure_aiden_gateway_running(base_url):
+                result["gatewayOffline"] = True
+                return result
+        elif not _loopback_listening(base_url):
+            result["gatewayOffline"] = True
+            return result
+
+    origin = _aiden_gateway_origin(base_url)
+    target_lower = target.lower()
+    candidate = None
+    last_error = None
+
+    quota_url = f"{origin}/v2/quota?model={quote(target, safe='')}"
+    if force:
+        quota_url += "&refresh=true"
+    try:
+        payload = _fetch_aiden_json(quota_url, timeout=2.5)
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("model") or row.get("id") or "").strip().lower()
+                if name == target_lower:
+                    candidate = row
+                    break
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        last_error = str(exc)
+
+    if candidate is None:
+        try:
+            payload = _fetch_aiden_json(f"{base_url}/models", timeout=2.5)
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and str(row.get("id") or "").strip().lower() == target_lower:
+                        candidate = row
+                        break
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            last_error = str(exc)
+
+    window = _extract_aiden_quota_window(candidate)
+    if window is not None:
+        result["windows"] = [window]
+        result["gatewayOffline"] = False
+        result["updatedAt"] = time.time()
+        return result
+
+    if last_error:
+        result["error"] = last_error[:300]
+    return result
 
 
 def aiden_gateway_models(existing_ids=()):

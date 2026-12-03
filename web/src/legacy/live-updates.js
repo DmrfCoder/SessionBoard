@@ -135,9 +135,12 @@ function tickLiveTurnMetrics(){
     return false
   }
   const current=Array.isArray(tasks)?tasks.find(t=>t&&t.session_id===selected):null;
-  const running=!!(current&&(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
+  const running=!!(current&&(current.team?(current.team.status==='running'):(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)))));
   if(!running){
     stopLiveTurnTimer();
+    if(typeof messages!=='undefined'&&messages&&typeof messages.querySelector==='function'&&(messages.querySelector('.live-thinking-card')||messages.querySelector('.message.process[data-live="1"]'))&&typeof renderConversation==='function'){
+      renderConversation()
+    }
     return false
   }
   const nowMs=Date.now();
@@ -176,9 +179,12 @@ function syncLiveTurnTimer(){
   const activeId=typeof selected!=='undefined'?selected:null;
   const isDraft=typeof draft!=='undefined'&&!!draft;
   const current=activeId&&!isDraft&&Array.isArray(tasks)?tasks.find(t=>t&&t.session_id===activeId):null;
-  const running=!!(current&&(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
+  const running=!!(current&&(current.team?(current.team.status==='running'):(current.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)))));
   if(!running){
     stopLiveTurnTimer();
+    if(typeof messages!=='undefined'&&messages&&typeof messages.querySelector==='function'&&(messages.querySelector('.live-thinking-card')||messages.querySelector('.message.process[data-live="1"]'))&&typeof renderConversation==='function'){
+      renderConversation()
+    }
     return null
   }
   if(!liveTurnTickTimer){

@@ -15,8 +15,193 @@ from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.hosts.codex.app import app_unread_ids, codex_task
-from tatai.hosts.codex.transcript import is_subagent_meta, rollout_time, rollout_title
+from tatai.hosts.codex.transcript import is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
 from tatai.hosts.origins import apply_session_origin
+
+
+def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=None):
+    """Run one incremental rollout scan pass across `paths.SESSIONS_DIR`."""
+    if offsets is None or active_turns is None or stats_by_session is None:
+        state = getattr(board, '_codex_watch_state', None)
+        if not isinstance(state, dict):
+            state = {'offsets': {}, 'active_turns': {}, 'stats_by_session': {}}
+            setattr(board, '_codex_watch_state', state)
+        if offsets is None:
+            offsets = state['offsets']
+        if active_turns is None:
+            active_turns = state['active_turns']
+        if stats_by_session is None:
+            stats_by_session = state['stats_by_session']
+
+    candidates = []
+    for (root, _, names) in os.walk(paths.SESSIONS_DIR):
+        for name in names:
+            match = SESSION_ID_RE.search(name)
+            if not match:
+                continue
+            path = Path(root) / name
+            try:
+                stat = path.stat()
+                offset = offsets.get(path, 0)
+                if stat.st_mtime < board.observed_since or stat.st_size == offset:
+                    continue
+            except OSError:
+                continue
+            candidates.append((stat.st_mtime_ns, str(path), path, stat, match.group(1)))
+
+    # Process older rollout files before newer ones so CLI continuations override earlier files.
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    for (_, _, path, stat, session_id) in candidates:
+        try:
+            offset = offsets.get(path, 0)
+            if stat.st_size < offset:
+                offset = 0
+            with path.open('rb') as stream:
+                stream.seek(offset)
+                data = stream.read()
+            last_newline = data.rfind(b'\n')
+            if last_newline < 0:
+                continue
+            lines = data[:last_newline + 1].splitlines()
+            offsets[path] = offset + last_newline + 1
+        except OSError:
+            continue
+        root_for_codex = cli_continuations.root_for_child(session_id, 'codex')
+        from tatai.core import teams
+        team_root = None
+        if not root_for_codex:
+            team_root = teams.root_for_worker_session(session_id)
+            if not team_root and not teams.has_team_history(session_id):
+                checked = getattr(board, '_checked_team_worker_recovery', None)
+                if checked is None:
+                    checked = set()
+                    setattr(board, '_checked_team_worker_recovery', checked)
+                if session_id not in checked:
+                    checked.add(session_id)
+                    team_root = teams.recover_worker_from_transcript_file(
+                        session_id, 'codex', path, native_session_id=session_id,
+                    )
+        is_team_worker = bool(team_root and team_root != session_id)
+        stats = stats_by_session.setdefault(session_id, {})
+        latest_activity = None
+        with board.lock:
+            board.rollout_paths[session_id] = path
+            if root_for_codex:
+                board.sessions.pop(session_id, None)
+            elif is_team_worker and session_id in board.sessions:
+                board.sessions[session_id]['is_team_worker'] = True
+        for raw in lines:
+            try:
+                record = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            when = rollout_time(record.get('timestamp'))
+            if when is None:
+                continue
+            kind = record.get('type')
+            payload = record.get('payload') or {}
+            if kind == 'session_meta' and isinstance(payload, dict):
+                if is_subagent_meta(payload):
+                    with board.lock:
+                        board.excluded_sessions.add(session_id)
+                        board.sessions.pop(session_id, None)
+                        board.followups.pop(session_id, None)
+                    continue
+                if isinstance(payload.get('cwd'), str):
+                    stats['cwd'] = payload['cwd']
+                if isinstance(payload.get('originator'), str) and payload['originator'].strip():
+                    stats['originator'] = payload['originator'].strip()
+                if isinstance(payload.get('source'), str) and payload['source'].strip():
+                    stats['source'] = payload['source'].strip()
+            if session_id in board.excluded_sessions:
+                continue
+            if kind == 'compacted':
+                update_codex_context_stats(stats, record, when)
+            elif not isinstance(payload, dict):
+                continue
+            elif kind == 'turn_context':
+                for key in ('model', 'effort'):
+                    if isinstance(payload.get(key), str):
+                        stats[key] = payload[key]
+                update_codex_context_stats(stats, record, when)
+            elif kind == 'event_msg':
+                event = payload.get('type')
+                if event == 'task_started':
+                    stats['turn_baseline_tokens'] = stats.get('total_tokens', 0)
+                    stats['turn_baseline_usage'] = dict(stats.get('total_usage') or {})
+                    stats['turn_started_at'] = when
+                    stats.pop('current_turn_tokens', None)
+                    stats.pop('current_turn_usage', None)
+                elif event == 'token_count':
+                    update_codex_context_stats(stats, record, when)
+                    usage = (payload.get('info') or {}).get('total_token_usage') or {}
+                    total = usage.get('total_tokens')
+                    if isinstance(total, int) and total >= 0:
+                        stats['total_tokens'] = total
+                        stats['total_usage'] = dict(usage)
+                        if 'turn_baseline_tokens' in stats:
+                            from tatai.core.turn_metrics import subtract_usage
+                            stats['current_turn_tokens'] = max(0, total - stats['turn_baseline_tokens'])
+                            delta_u = subtract_usage(usage, stats.get('turn_baseline_usage'), codex_style=True)
+                            if delta_u is not None:
+                                stats['current_turn_usage'] = delta_u
+                elif event in {'task_complete', 'turn_aborted'}:
+                    duration = payload.get('duration_ms')
+                    if not isinstance(duration, (int, float)) and 'turn_started_at' in stats:
+                        duration = max(0, round((when - stats['turn_started_at']) * 1000))
+                    if isinstance(duration, (int, float)) and duration >= 0:
+                        stats['last_turn_duration_ms'] = round(duration)
+                    stats['last_turn_tokens'] = stats.get('current_turn_tokens')
+                    if 'current_turn_usage' in stats:
+                        stats['last_turn_usage'] = stats['current_turn_usage']
+                    stats.pop('turn_baseline_tokens', None)
+                    stats.pop('turn_baseline_usage', None)
+                    stats.pop('turn_started_at', None)
+                    stats.pop('current_turn_tokens', None)
+                    stats.pop('current_turn_usage', None)
+            if when < board.observed_since:
+                continue
+            latest_activity = max(latest_activity or 0, when)
+            if root_for_codex:
+                continue
+            if kind == 'event_msg':
+                event = payload.get('type')
+                turn_id = payload.get('turn_id')
+                if event == 'task_started':
+                    active_turns[session_id] = turn_id
+                if event in {'task_started', 'task_complete', 'turn_aborted'}:
+                    board.record_rollout_event(session_id, event, when, turn_id)
+            elif kind == 'response_item' and payload.get('type') == 'message' and (payload.get('role') == 'user'):
+                if session_id in active_turns:
+                    board.record_rollout_event(session_id, 'user_message', when, active_turns[session_id], rollout_title(payload))
+        with board.lock:
+            target_sid = root_for_codex or session_id
+            task = board.sessions.get(target_sid)
+            if task:
+                for key in (
+                    'cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens',
+                    'last_turn_usage', 'last_turn_duration_ms',
+                    'context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at',
+                ):
+                    if key in stats and (key != 'cwd' or not task.get('cwd')):
+                        task[key] = stats[key]
+                if task.get('status') == 'running':
+                    if 'turn_started_at' in stats:
+                        task['turn_started_at'] = stats['turn_started_at']
+                    if isinstance(stats.get('current_turn_tokens'), int):
+                        task['current_turn_tokens'] = stats['current_turn_tokens']
+                    if isinstance(stats.get('current_turn_usage'), dict):
+                        task['current_turn_usage'] = dict(stats['current_turn_usage'])
+                else:
+                    task.pop('current_turn_tokens', None)
+                    task.pop('current_turn_usage', None)
+                if not root_for_codex and ('originator' in stats or 'source' in stats):
+                    apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
+                if latest_activity is not None:
+                    task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
+    sync_codex_app_unread(board)
+    persist_observed(board)
 
 
 def watch_rollouts(board):
@@ -26,140 +211,7 @@ def watch_rollouts(board):
     stats_by_session = {}
     while True:
         try:
-            for (root, _, names) in os.walk(paths.SESSIONS_DIR):
-                for name in names:
-                    match = SESSION_ID_RE.search(name)
-                    if not match:
-                        continue
-                    path = Path(root) / name
-                    try:
-                        stat = path.stat()
-                        offset = offsets.get(path, 0)
-                        if stat.st_mtime < board.observed_since or stat.st_size == offset:
-                            continue
-                        if stat.st_size < offset:
-                            offset = 0
-                        with path.open('rb') as stream:
-                            stream.seek(offset)
-                            data = stream.read()
-                        last_newline = data.rfind(b'\n')
-                        if last_newline < 0:
-                            continue
-                        lines = data[:last_newline + 1].splitlines()
-                        offsets[path] = offset + last_newline + 1
-                    except OSError:
-                        continue
-                    session_id = match.group(1)
-                    root_for_codex = cli_continuations.root_for_child(session_id, 'codex')
-                    stats = stats_by_session.setdefault(session_id, {})
-                    latest_activity = None
-                    with board.lock:
-                        board.rollout_paths[session_id] = path
-                        if root_for_codex:
-                            board.sessions.pop(session_id, None)
-                    for raw in lines:
-                        try:
-                            record = json.loads(raw)
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        when = rollout_time(record.get('timestamp'))
-                        if when is None:
-                            continue
-                        payload = record.get('payload') or {}
-                        if not isinstance(payload, dict):
-                            continue
-                        kind = record.get('type')
-                        if kind == 'session_meta':
-                            if is_subagent_meta(payload):
-                                with board.lock:
-                                    board.excluded_sessions.add(session_id)
-                                    board.sessions.pop(session_id, None)
-                                    board.followups.pop(session_id, None)
-                                continue
-                            if isinstance(payload.get('cwd'), str):
-                                stats['cwd'] = payload['cwd']
-                            if isinstance(payload.get('originator'), str) and payload['originator'].strip():
-                                stats['originator'] = payload['originator'].strip()
-                            if isinstance(payload.get('source'), str) and payload['source'].strip():
-                                stats['source'] = payload['source'].strip()
-                        if session_id in board.excluded_sessions:
-                            continue
-                        if kind == 'turn_context':
-                            for key in ('model', 'effort'):
-                                if isinstance(payload.get(key), str):
-                                    stats[key] = payload[key]
-                        elif kind == 'event_msg':
-                            event = payload.get('type')
-                            if event == 'task_started':
-                                stats['turn_baseline_tokens'] = stats.get('total_tokens', 0)
-                                stats['turn_baseline_usage'] = dict(stats.get('total_usage') or {})
-                                stats['turn_started_at'] = when
-                                stats.pop('current_turn_tokens', None)
-                                stats.pop('current_turn_usage', None)
-                            elif event == 'token_count':
-                                usage = (payload.get('info') or {}).get('total_token_usage') or {}
-                                total = usage.get('total_tokens')
-                                if isinstance(total, int) and total >= 0:
-                                    stats['total_tokens'] = total
-                                    stats['total_usage'] = dict(usage)
-                                    if 'turn_baseline_tokens' in stats:
-                                        from tatai.core.turn_metrics import subtract_usage
-                                        stats['current_turn_tokens'] = max(0, total - stats['turn_baseline_tokens'])
-                                        delta_u = subtract_usage(usage, stats.get('turn_baseline_usage'), codex_style=True)
-                                        if delta_u is not None:
-                                            stats['current_turn_usage'] = delta_u
-                            elif event in {'task_complete', 'turn_aborted'}:
-                                duration = payload.get('duration_ms')
-                                if not isinstance(duration, (int, float)) and 'turn_started_at' in stats:
-                                    duration = max(0, round((when - stats['turn_started_at']) * 1000))
-                                if isinstance(duration, (int, float)) and duration >= 0:
-                                    stats['last_turn_duration_ms'] = round(duration)
-                                stats['last_turn_tokens'] = stats.get('current_turn_tokens')
-                                if 'current_turn_usage' in stats:
-                                    stats['last_turn_usage'] = stats['current_turn_usage']
-                                stats.pop('turn_baseline_tokens', None)
-                                stats.pop('turn_baseline_usage', None)
-                                stats.pop('turn_started_at', None)
-                                stats.pop('current_turn_tokens', None)
-                                stats.pop('current_turn_usage', None)
-                        if when < board.observed_since:
-                            continue
-                        latest_activity = max(latest_activity or 0, when)
-                        if root_for_codex:
-                            continue
-                        if kind == 'event_msg':
-                            event = payload.get('type')
-                            turn_id = payload.get('turn_id')
-                            if event == 'task_started':
-                                active_turns[session_id] = turn_id
-                            if event in {'task_started', 'task_complete', 'turn_aborted'}:
-                                board.record_rollout_event(session_id, event, when, turn_id)
-                        elif kind == 'response_item' and payload.get('type') == 'message' and (payload.get('role') == 'user'):
-                            if session_id in active_turns:
-                                board.record_rollout_event(session_id, 'user_message', when, active_turns[session_id], rollout_title(payload))
-                    with board.lock:
-                        target_sid = root_for_codex or session_id
-                        task = board.sessions.get(target_sid)
-                        if task:
-                            for key in ('cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens', 'last_turn_usage', 'last_turn_duration_ms'):
-                                if key in stats and (key != 'cwd' or not task.get('cwd')):
-                                    task[key] = stats[key]
-                            if task.get('status') == 'running':
-                                if 'turn_started_at' in stats:
-                                    task['turn_started_at'] = stats['turn_started_at']
-                                if isinstance(stats.get('current_turn_tokens'), int):
-                                    task['current_turn_tokens'] = stats['current_turn_tokens']
-                                if isinstance(stats.get('current_turn_usage'), dict):
-                                    task['current_turn_usage'] = dict(stats['current_turn_usage'])
-                            else:
-                                task.pop('current_turn_tokens', None)
-                                task.pop('current_turn_usage', None)
-                            if not root_for_codex and ('originator' in stats or 'source' in stats):
-                                apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
-                            if latest_activity is not None:
-                                task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
-            sync_codex_app_unread(board)
-            persist_observed(board)
+            poll_rollouts_once(board, offsets=offsets, active_turns=active_turns, stats_by_session=stats_by_session)
         except Exception as exc:
             with (paths.DATA_DIR / 'watcher.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
@@ -349,18 +401,32 @@ def reconcile_observed_status(board):
                     or current.get('turn_id') != turn or current.get('updated_at') != updated):
                 continue
             current.update(status='completed', status_pending=False, last_event='host_idle_verified', updated_at=time.time())
-    if running_trae and _trae_app_running() is False:
-        now = time.time()
-        changed_trae = False
-        with board.lock:
-            for sid, updated in running_trae:
-                current = board.sessions.get(sid)
-                if not current or current.get('status') != 'running' or current.get('updated_at') != updated:
-                    continue
-                current.update(status='completed', status_pending=False, last_event='host_exited', updated_at=now)
-                changed_trae = True
-        if changed_trae:
-            board.bump_event_seq()
+    if running_trae:
+        closed_trae_sids = set()
+        try:
+            import session_hosts
+            for row in session_hosts.observed_sessions():
+                if row.get('provider') == 'trae' and row.get('open') == 0:
+                    closed_trae_sids.add(row['session_id'])
+        except Exception:
+            pass
+        trae_exited = (_trae_app_running() is False) if any(sid not in closed_trae_sids for sid, _ in running_trae) else False
+        if closed_trae_sids or trae_exited:
+            now = time.time()
+            changed_trae = False
+            with board.lock:
+                for sid, updated in running_trae:
+                    current = board.sessions.get(sid)
+                    if not current or current.get('status') != 'running' or current.get('updated_at') != updated:
+                        continue
+                    if sid in closed_trae_sids:
+                        current.update(status='completed', status_pending=False, last_event='host_turn_closed', updated_at=now)
+                        changed_trae = True
+                    elif trae_exited:
+                        current.update(status='completed', status_pending=False, last_event='host_exited', updated_at=now)
+                        changed_trae = True
+            if changed_trae:
+                board.bump_event_seq()
     persist_observed(board)
 
 

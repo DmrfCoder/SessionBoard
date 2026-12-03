@@ -5,6 +5,7 @@
 
 import {createRelayTransport} from '../net/relay.js';
 import {applyComputerOrder, normalizeOrderList, ordersEqual, readSavedOrder, writeSavedOrder} from '../computers/order.js';
+import {normalizeSlug} from '../relay/envelope.js';
 import {RelayConnection} from './connection.js';
 import {findBoardBaseMeta, openLink} from './link.js';
 import {defaultDeviceName} from './pairing.js';
@@ -14,6 +15,20 @@ import {forgetActive, listRecords, recordProblem, rememberActive, rememberSlugMa
 const ALIAS_STORAGE_KEY = 'tatai.computer.aliases';
 const MAX_WARM_CONNECTIONS = 4;
 const BG_PROBE_INTERVAL_MS = 30000;
+const MAX_KNOWN_COMPUTERS = 24;
+
+function relayOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return '';
+    if (parsed.protocol === 'ws:') parsed.protocol = 'http:';
+    if (parsed.protocol === 'wss:') parsed.protocol = 'https:';
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    return parsed.origin + parsed.pathname.replace(/\/v1\/client$/, '').replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
 
 function readAliases(storage) {
   try {
@@ -59,6 +74,7 @@ export function createComputerPool({
   primaryConnection,
   primaryTransport,
   net,
+  unlock = unlockDeviceWithPin,
   onActiveConnectionChange = null,
   onEmpty = null,
 } = {}) {
@@ -69,6 +85,8 @@ export function createComputerPool({
   let savedOrder = readSavedOrder(storage);
   const entryPrefsTs = new Map();
   const entries = new Map();
+  const discoveriesBySource = new Map();
+  const currentRelay = relayOrigin(endpoint);
   const order = [];
   const listeners = new Set();
   const switchListeners = new Set();
@@ -122,7 +140,66 @@ export function createComputerPool({
 
   function list() {
     const raw = order.map((id) => entries.get(id)).filter(Boolean).map(toPublicItem);
+    const seen = new Set(entries.keys());
+    let count = 0;
+    for (const computers of discoveriesBySource.values()) {
+      for (const item of computers) {
+        if (seen.has(item.id) || count >= MAX_KNOWN_COMPUTERS) continue;
+        raw.push(item);
+        seen.add(item.id);
+        count++;
+      }
+    }
     return applyComputerOrder(raw, savedOrder.order, (item) => item.id);
+  }
+
+  function readDiscoveries(raw, sourceId) {
+    const computers = [];
+    const seen = new Set([sourceId]);
+    for (const record of raw.slice(0, MAX_KNOWN_COMPUTERS)) {
+      const id = normalizeOrderList([record?.agent_id])[0];
+      if (!id || seen.has(id)) continue;
+      let slug;
+      try { slug = normalizeSlug(record.slug); } catch { continue; }
+      // This browser's pairing connection is scoped to the shell's own relay.
+      if (record.relay_url && relayOrigin(record.relay_url) !== currentRelay) continue;
+      const alias = typeof record.alias === 'string' ? record.alias.trim().slice(0, 48) : '';
+      const agentName = typeof record.agent_name === 'string' ? record.agent_name.trim().slice(0, 96) : '';
+      computers.push({id, slug, alias, agentName, name: alias || agentName || slug,
+        kind: 'discovered', state: 'unpaired', needsUnlock: true, relayUrl: currentRelay});
+      seen.add(id);
+    }
+    return computers;
+  }
+
+  async function pushKnownComputers(entry) {
+    if (entry.connection?.status?.state !== 'connected' || typeof entry.transport?.request !== 'function') return;
+    const known = [];
+    for (const peer of entries.values()) {
+      if (peer.id === entry.id || !peer.record.slug) continue;
+      const item = toPublicItem(peer);
+      known.push({
+        agent_id: item.id,
+        slug: item.slug,
+        alias: item.alias.slice(0, 48),
+        agent_name: item.agentName.slice(0, 96),
+        relay_url: currentRelay,
+        paired_at: item.pairedAt / 1000,
+      });
+      if (known.length === MAX_KNOWN_COMPUTERS) break;
+    }
+    if (!known.length) return;
+    const body = JSON.stringify({known_computers: known});
+    if (entry.knownComputersBody === body) return;
+    entry.knownComputersBody = body;
+    try {
+      const res = await entry.transport.request('/api/ui-preferences', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body,
+      });
+      if (res?.ok) return;
+    } catch {}
+    // Retry a failed update on reconnect without undoing a newer in-flight update.
+    if (entry.knownComputersBody === body) entry.knownComputersBody = '';
   }
 
   function pushOrderToEntry(entry, orderList, updatedAt) {
@@ -140,13 +217,23 @@ export function createComputerPool({
 
   function syncPreferences(prefs, sourceEntryId = '') {
     if (!prefs || typeof prefs !== 'object') return false;
+    let changed = false;
+    if (entries.has(sourceEntryId) && Array.isArray(prefs.known_computers)) {
+      const incoming = readDiscoveries(prefs.known_computers, sourceEntryId);
+      const previous = discoveriesBySource.get(sourceEntryId) || [];
+      if (JSON.stringify(incoming) !== JSON.stringify(previous)) {
+        if (incoming.length) discoveriesBySource.set(sourceEntryId, incoming);
+        else discoveriesBySource.delete(sourceEntryId);
+        changed = true;
+      }
+    }
     const remoteOrder = normalizeOrderList(prefs.computer_order);
     const remoteTs = Number(prefs.computer_order_updated_at);
     const cleanTs = Number.isFinite(remoteTs) && remoteTs > 0 ? Math.floor(remoteTs) : 0;
     if (sourceEntryId) entryPrefsTs.set(sourceEntryId, cleanTs);
 
     if (cleanTs > savedOrder.updatedAt && remoteOrder.length) {
-      const changed = !ordersEqual(savedOrder.order, remoteOrder);
+      changed = !ordersEqual(savedOrder.order, remoteOrder) || changed;
       savedOrder = {order: remoteOrder, updatedAt: cleanTs};
       writeSavedOrder(storage, remoteOrder, cleanTs);
       for (const entry of entries.values()) {
@@ -154,15 +241,12 @@ export function createComputerPool({
           pushOrderToEntry(entry, remoteOrder, cleanTs);
         }
       }
-      if (changed) notify();
-      return changed;
-    }
-
-    if (savedOrder.updatedAt > cleanTs && savedOrder.order.length && sourceEntryId) {
+    } else if (savedOrder.updatedAt > cleanTs && savedOrder.order.length && sourceEntryId) {
       const target = entries.get(sourceEntryId);
       if (target) pushOrderToEntry(target, savedOrder.order, savedOrder.updatedAt);
     }
-    return false;
+    if (changed) notify();
+    return changed;
   }
 
   function reorder(orderedIds) {
@@ -223,8 +307,9 @@ export function createComputerPool({
         entry.record.agentName = status.agentName;
       }
       notify();
-      if (status.state === 'connected' && entry.id !== activeId) {
-        probeBackgroundEntry(entry);
+      if (status.state === 'connected') {
+        pushKnownComputers(entry);
+        if (entry.id !== activeId) probeBackgroundEntry(entry);
       }
     });
     entries.set(id, entry);
@@ -311,6 +396,7 @@ export function createComputerPool({
     markReady(activeId);
     onActiveConnectionChange?.(activeEntry.connection, activeEntry.record);
     startWarmConnections();
+    for (const entry of entries.values()) pushKnownComputers(entry);
     if (!probeTimer && typeof win.setInterval === 'function') {
       probeTimer = win.setInterval(() => {
         for (const entry of entries.values()) {
@@ -362,7 +448,7 @@ export function createComputerPool({
     return nextPub;
   }
 
-  async function bind({slug, pin, alias = ''}) {
+  async function bind({slug, pin, alias = '', expectedAgentId = ''}) {
     const cleanSlug = extractSlugInput(slug);
     if (!cleanSlug) {
       const err = new Error('请填写有效的专属链接或后缀');
@@ -374,9 +460,10 @@ export function createComputerPool({
     });
     let record;
     try {
-      record = await unlockDeviceWithPin({
+      record = await unlock({
         slug: cleanSlug,
         pin,
+        expectedAgentId,
         deviceName,
         shellBase: relayBase,
         store: keys,
@@ -405,6 +492,7 @@ export function createComputerPool({
     const entry = ensureEntry(record);
     rememberSlugMap([...entries.values()].map((e) => e.record), storage);
     await switchTo(entry.id);
+    for (const peer of entries.values()) pushKnownComputers(peer);
     return toPublicItem(entry);
   }
 
@@ -416,6 +504,7 @@ export function createComputerPool({
     else delete aliases[id];
     writeAliases(storage, aliases);
     notify();
+    for (const peer of entries.values()) pushKnownComputers(peer);
     return toPublicItem(entry);
   }
 
@@ -425,6 +514,7 @@ export function createComputerPool({
     try { entry.connection.stop('removed'); } catch {}
     try { entry.transport.dispose(); } catch {}
     entries.delete(id);
+    discoveriesBySource.delete(id);
     const idx = order.indexOf(id);
     if (idx >= 0) order.splice(idx, 1);
     delete aliases[id];
@@ -488,6 +578,7 @@ export function createComputerPool({
         ensureEntry(rec);
       }
     }
+    for (const entry of entries.values()) pushKnownComputers(entry);
     notify();
   }
 
@@ -501,6 +592,7 @@ export function createComputerPool({
       try { entry.transport.dispose(); } catch {}
     }
     entries.clear();
+    discoveriesBySource.clear();
   }
 
   return {

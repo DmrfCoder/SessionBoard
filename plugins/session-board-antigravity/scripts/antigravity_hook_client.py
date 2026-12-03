@@ -5,6 +5,7 @@ timeout, or host signal emits the safe pass-through JSON (`{"decision":"allow"}`
 for PreToolUse/Stop, `{}` otherwise) and exits 0 so the original host session
 proceeds normally without interruption.
 """
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,11 +15,37 @@ import sys
 import time
 
 DATA = Path.home() / '.codex/session-board-ui'
+_INITIAL_DATA = DATA
+DEFAULT_PORT = 50544
+MAX_INPUT = 2 * 1024 * 1024
+MAX_WAIT = 61 * 60
+POLL_INTERVAL = 1.0
+UNREACHABLE_GRACE = 60
+REREGISTER_EVENTS = {'PreToolUse'}
 LONG_EVENTS = {'PreToolUse'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 LONG_TIMEOUT = 62 * 60
 SHORT_TIMEOUT = 8
 PARENT_CHECK_INTERVAL = 0.2
+
+
+def _data_dir():
+    if DATA != _INITIAL_DATA:
+        return Path(DATA)
+    env_dir = os.environ.get('BOARD_DATA_DIR')
+    return Path(env_dir) if env_dir else DATA
+
+
+def _board_port():
+    raw_port = os.environ.get('BOARD_PORT')
+    if raw_port:
+        try:
+            port = int(raw_port)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+    return DEFAULT_PORT
 
 
 def arg_event(argv):
@@ -57,6 +84,185 @@ def budget(event_name, raw):
     return SHORT_TIMEOUT
 
 
+def _is_blocking_question_hook(event_name, payload):
+    if event_name != 'PreToolUse' or not isinstance(payload, dict):
+        return False
+    tool_call = payload.get('toolCall')
+    tool_name = (
+        (tool_call.get('name') if isinstance(tool_call, dict) else None)
+        or payload.get('tool_name')
+        or ''
+    )
+    return tool_name == 'ask_question'
+
+
+def _enrich_payload(raw, explicit):
+    if len(raw) > MAX_INPUT:
+        return None
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if explicit:
+        payload['hookEventName'] = explicit
+    launch_id = os.environ.get('SESSION_BOARD_AGY_LAUNCH_ID')
+    if launch_id and 'launchId' not in payload:
+        payload['launchId'] = launch_id
+    if os.environ.get('SESSION_BOARD_CLI_RUNNER') == '1':
+        payload['cliRunner'] = True
+    root_session = os.environ.get('SESSION_BOARD_ROOT_SESSION')
+    if root_session and 'rootSessionId' not in payload:
+        payload['rootSessionId'] = root_session
+    ls_addr = os.environ.get('ANTIGRAVITY_LS_ADDRESS') or ''
+    if ':' in ls_addr and 'lsHttpPort' not in payload:
+        try:
+            ls_port = int(ls_addr.rsplit(':', 1)[1].strip())
+            if 1 <= ls_port <= 65535:
+                payload['lsHttpPort'] = ls_port
+        except ValueError:
+            pass
+    return payload
+
+
+def _post(path, payload, token, timeout=3.0):
+    client = http.client.HTTPConnection('127.0.0.1', _board_port(), timeout=timeout)
+    try:
+        client.request(
+            'POST',
+            path,
+            body=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={'Content-Type': 'application/json', 'X-Board-Token': token},
+        )
+        response = client.getresponse()
+        raw_body = response.read(MAX_INPUT + 1)
+        if response.status != 200:
+            raise RuntimeError('board answered HTTP ' + str(response.status))
+        return json.loads(raw_body)
+    finally:
+        client.close()
+
+
+def _sleep_watch(seconds, parent, deadline):
+    until = min(deadline, time.monotonic() + seconds)
+    while True:
+        if os.getppid() != parent:
+            return False
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return time.monotonic() < deadline
+        time.sleep(min(PARENT_CHECK_INTERVAL, remaining))
+
+
+def _wait_for(ticket, token, parent, data_dir, payload=None, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + MAX_WAIT
+    last_ok = time.monotonic()
+    event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
+    while time.monotonic() < deadline:
+        if os.getppid() != parent:
+            return None
+        try:
+            req = {'ticket': ticket}
+            if event_name in REREGISTER_EVENTS:
+                req['replay'] = True
+            value = _post(
+                '/internal/antigravity-hooks/wait',
+                req,
+                token,
+                timeout=min(5.0, max(0.5, deadline - time.monotonic())),
+            )
+            last_ok = time.monotonic()
+        except Exception as exc:
+            if str(exc).endswith(('HTTP 400', 'HTTP 403')):
+                return None
+            if time.monotonic() - last_ok > UNREACHABLE_GRACE:
+                return None
+            try:
+                token = (data_dir / 'token').read_text().strip() or token
+            except (OSError, UnicodeError):
+                pass
+            if not _sleep_watch(POLL_INTERVAL, parent, deadline):
+                return None
+            continue
+        if value.get('lost') and event_name in REREGISTER_EVENTS and isinstance(payload, dict):
+            try:
+                again = _post(
+                    '/internal/antigravity-hooks',
+                    payload,
+                    token,
+                    timeout=min(5.0, max(0.5, deadline - time.monotonic())),
+                )
+            except Exception:
+                if not _sleep_watch(POLL_INTERVAL, parent, deadline):
+                    return None
+                continue
+            if isinstance(again.get('output'), dict):
+                return again['output']
+            wait = again.get('wait')
+            if not (isinstance(wait, dict) and isinstance(wait.get('ticket'), str)):
+                return None
+            ticket = wait['ticket']
+            if not _sleep_watch(POLL_INTERVAL, parent, deadline):
+                return None
+            continue
+        if value.get('lost'):
+            return None
+        if not value.get('done') and isinstance(value.get('ticket'), str):
+            ticket = value['ticket']
+        if value.get('done'):
+            return value.get('output') if isinstance(value.get('output'), dict) else None
+        if not _sleep_watch(POLL_INTERVAL, parent, deadline):
+            return None
+    return None
+
+
+def _try_fast_path(raw, explicit, event_name, parent, data_dir):
+    """Try an in-process loopback POST before spawning scripts/antigravity_hook.py.
+
+    Returns `(handled, output_bytes, diagnostic)`:
+      - `handled=False`: token missing, payload skipped, or server unreachable; fall back to subprocess.
+      - `handled=True`: fast-path completed (emit `output_bytes` or default pass-through).
+    """
+    try:
+        token = (data_dir / 'token').read_text().strip()
+    except (OSError, UnicodeError):
+        return False, None, None
+    if not token:
+        return False, None, None
+    payload = _enrich_payload(raw, explicit)
+    if payload is None:
+        return False, None, None
+    effective_event = payload.get('hookEventName') or event_name
+    timeout = 5.0 if _is_blocking_question_hook(effective_event, payload) else 3.0
+    try:
+        value = _post('/internal/antigravity-hooks', payload, token, timeout=timeout)
+    except Exception as exc:
+        if str(exc).endswith(('HTTP 400', 'HTTP 403')):
+            return True, None, type(exc).__name__
+        return False, None, None
+    if not isinstance(value, dict):
+        return False, None, None
+    if os.getppid() != parent:
+        return True, None, None
+    output = value.get('output') if isinstance(value.get('output'), dict) else None
+    wait = value.get('wait')
+    if output is None and isinstance(wait, dict) and isinstance(wait.get('ticket'), str):
+        wait_budget = LONG_TIMEOUT if effective_event == 'PreToolUse' else MAX_WAIT
+        output = _wait_for(
+            wait['ticket'],
+            token,
+            parent,
+            data_dir,
+            payload=payload,
+            deadline=time.monotonic() + wait_budget,
+        )
+    if isinstance(output, dict):
+        return True, json.dumps(output, ensure_ascii=False).encode(), None
+    return True, None, None
+
+
 def emit(data):
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
@@ -82,16 +288,33 @@ def main():
     try:
         raw = sys.stdin.buffer.read()
         event_name = resolve_event(raw, explicit)
-        if (DATA / 'service-disabled.json').is_file() or os.getppid() != parent:
+        data_dir = _data_dir()
+        if (
+            os.environ.get('TOWER_IGNORE_SESSION') == '1'
+            or os.environ.get('SESSION_BOARD_IGNORE') == '1'
+            or (data_dir / 'service-disabled.json').is_file()
+            or os.getppid() != parent
+        ):
             emit(default_bytes(event_name))
             emitted = True
             return 0
-        location = json.loads((DATA / 'runtime-location.json').read_text())
+        handled, fast_output, diag = _try_fast_path(raw, explicit, event_name, parent, data_dir)
+        if handled:
+            if os.getppid() != parent:
+                emit(default_bytes(event_name))
+                emitted = True
+                return 0
+            emit(fast_output if fast_output is not None else default_bytes(event_name))
+            emitted = True
+            if diag:
+                print('SessionBoard Antigravity observation unavailable: ' + diag, file=sys.stderr)
+            return 0
+        location = json.loads((data_dir / 'runtime-location.json').read_text())
         root = Path(location['root']).resolve()
-        if (DATA / 'runtime/releases').resolve() not in root.parents:
+        if (data_dir / 'runtime/releases').resolve() not in root.parents:
             raise ValueError('invalid independent board runtime')
         env = dict(os.environ)
-        env.update(BOARD_DATA_DIR=str(DATA))
+        env.update(BOARD_DATA_DIR=str(data_dir))
         command = [sys.executable, '-B', str(root / 'scripts/antigravity_hook.py')]
         if event_name:
             command += ['--event', event_name]

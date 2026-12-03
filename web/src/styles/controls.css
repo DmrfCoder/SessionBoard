@@ -43,6 +43,9 @@
 .drafting .composer-toolbar:has(.followup-state:empty):has(#permission-control[hidden]){display:none!important}
 .drafting:not(.draft-claude) .settings-toggle,.drafting:not(.draft-claude) #settings-panel{display:none!important}
 .draft-intro{max-width:520px;margin:9vh auto 0;text-align:center;color:var(--text-secondary)}
+#messages.detail-empty:has(>.draft-intro-team){width:100%;max-width:840px;margin:0 auto;padding:0}
+.draft-intro.draft-intro-team{width:100%;max-width:840px;margin:20px auto 24px}
+.draft-intro-team .draft-options{width:100%}
 .draft-intro strong{display:block;font-size:18px;letter-spacing:-.02em;color:var(--text-primary);margin-bottom:6px}
 .draft-path{font-size:12px;color:var(--text-tertiary);overflow-wrap:anywhere;margin-bottom:16px}
 .draft-hosts{justify-content:center}

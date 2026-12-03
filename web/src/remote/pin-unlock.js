@@ -72,6 +72,7 @@ function markingStore(store) {
 export async function unlockDeviceWithPin({
   slug,
   pin,
+  expectedAgentId = '',
   deviceName,
   openLink,
   store,
@@ -96,7 +97,7 @@ export async function unlockDeviceWithPin({
   const wrappedStore = markingStore(store);
   const { client } = await openLink({ store: wrappedStore });
   try {
-    const record = await client.unlockWithPin(parsedSlug, validPin, cleanName);
+    const record = await client.unlockWithPin(parsedSlug, validPin, cleanName, {expectedAgentId});
     await persist().catch(() => false);
     return record;
   } finally {

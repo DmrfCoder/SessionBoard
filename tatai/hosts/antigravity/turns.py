@@ -30,7 +30,7 @@ def _use_legacy_agy_cli():
     )
 
 
-def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None):
+def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False):
     """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
@@ -188,6 +188,10 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
         perms = board_permissions(board)
         approvals = board_approvals(board)
         acp_tier = TIER_ASK if guest_tool_policy == 'owner_approval' else perms.effective_tier_for('antigravity_cli', session_id)
+        def workflow_tool_denial(sid, native_id, tool_name, tool_input):
+            from tatai.core.hook_bridge import runner_read_only_denial
+            return runner_read_only_denial(board, sid, 'antigravity', native_id or native, tool_name, tool_input)
+
         runner = agy_acp.AcpTurnRunner(
             root_session_id=session_id,
             cwd=cwd,
@@ -209,6 +213,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             on_complete=_on_agy_complete,
             clean_prompt=clean_prompt,
             read_only=effective_read_only,
+            read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
         )
 
     now = time.time()
@@ -218,6 +223,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
         if cur_task:
             if cur_task.get('last_event') == 'board_stopped':
                 cur_task.pop('last_event', None)
+            cur_task.pop('completed_at', None)
             cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
                             prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
             if model:

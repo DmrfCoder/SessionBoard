@@ -105,14 +105,25 @@ def read_raw_host_transcript(board, session_id):
 
 def read_transcript(board, session_id):
     from tatai.core import teams
-    if teams.is_team_session(session_id):
+    if teams.has_team_history(session_id):
         from tatai.core import team_orchestrator
         return team_orchestrator.read_team_transcript(board, session_id)
     return read_raw_host_transcript(board, session_id)
 
 
 def read_transcript_image(board, session_id, message_index, image_index):
-    read_transcript(board, session_id)
+    from tatai.core import teams
+    if teams.has_team_history(session_id):
+        from tatai.core import team_orchestrator
+        native_images = {}
+        team_orchestrator.read_team_transcript(board, session_id, native_images=native_images)
+        entry = native_images.get((message_index, image_index))
+        if entry is None:
+            return None
+        session_id, message_index, image_index = entry
+        read_raw_host_transcript(board, session_id)
+    else:
+        read_raw_host_transcript(board, session_id)
     with _transcript_lock(board):
         cache = board.transcripts.get(session_id)
         location = cache['images'].get((message_index, image_index)) if cache else None

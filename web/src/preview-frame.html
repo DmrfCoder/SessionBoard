@@ -9,13 +9,19 @@
 <script>
 (function(){
   var rendered=false;
+  var themeStyle='<style data-tower-theme-defaults>:root{--background:#f8fafc;--foreground:#0f172a;--card:#ffffff;--card-foreground:#0f172a;--card-border:#e2e8f0;--content:#f8fafc;--popover:#ffffff;--popover-foreground:#0f172a;--border:#e2e8f0;--input:#cbd5e1;--ring:#2563eb;--primary:#2563eb;--primary-foreground:#ffffff;--secondary:#f1f5f9;--secondary-foreground:#1e293b;--muted:#f1f5f9;--muted-foreground:#64748b;--accent:#eff6ff;--accent-foreground:#1d4ed8;--destructive:#dc2626;--destructive-foreground:#ffffff;--link:#2563eb;--success:#16a34a;--warning:#d97706;--error:#dc2626;--info:#0284c7;--chart-1:#2563eb;--chart-2:#0891b2;--chart-3:#7c3aed;--chart-4:#ea580c;--chart-5:#16a34a;--chart-6:#db2777;}</style>';
+  function withThemeDefaults(html){
+    var m=/<head(?:\s[^>]*)?>/i.exec(html);
+    if(m){var i=m.index+m[0].length;return html.slice(0,i)+themeStyle+html.slice(i);}
+    return themeStyle+html;
+  }
   window.addEventListener('message',function(ev){
     if(rendered)return;
     var d=ev&&ev.data;
     if(!d||d.type!=='tower-preview-render'||typeof d.html!=='string')return;
     rendered=true;
     document.open();
-    document.write(d.html);
+    document.write(withThemeDefaults(d.html));
     document.close();
   });
   try{window.parent.postMessage({type:'tower-preview-ready'},'*');}catch(e){}

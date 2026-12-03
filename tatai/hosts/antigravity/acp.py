@@ -210,12 +210,14 @@ class AcpTurnRunner:
         exit_grace=3.0,
         clean_prompt='',
         read_only=False,
+        read_only_tool_denial=None,
     ):
         if tier not in TIER_MODES:
             raise ValueError('不支持的权限档位')
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError('prompt')
         self.read_only = bool(read_only)
+        self.read_only_tool_denial = read_only_tool_denial
         self.clean_prompt = clean_prompt
         effective_tier = apolicy.ASK if self.read_only else tier
         if not self.read_only and tier != apolicy.TURBO and store is None:
@@ -525,9 +527,19 @@ class AcpTurnRunner:
             self._send_outcome(rid, {'outcome': 'cancelled'})
             return
         if self.read_only:
-            oid = option_ids.get('reject_once')
+            denial = '只读工作流工具策略暂不可用'
+            draft = self._ticket_draft(tool_call) if self.read_only_tool_denial else None
+            if draft and draft['kind'] != 'file_change' and not any(
+                    block.get('type') == 'diff' for block in tool_call.get('content') or () if isinstance(block, dict)):
+                try:
+                    native_tool = 'run_command' if draft['kind'] == 'command' else draft['tool']
+                    denial = self.read_only_tool_denial(self.root_session_id, self.native_session_id,
+                                                       native_tool, draft['detail']['raw'])
+                except Exception:
+                    pass
+            oid = option_ids.get('reject_once' if denial else 'allow_once')
             self._send_outcome(rid, {'outcome': 'selected', 'optionId': oid} if oid else {'outcome': 'cancelled'})
-            self.notes.append('只读复述轮次已拒绝工具调用')
+            self.notes.append('只读策略已拒绝工具调用' if denial else '只读策略已允许本次工具调用')
             return
         if self.store is None:
             # Turbo without a ticket store (the turn runs with --dangerously-skip-permissions and the

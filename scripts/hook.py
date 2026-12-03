@@ -67,7 +67,7 @@ def main():
         req = request.Request(BASE + '/internal/board-hooks',
             data=json.dumps(event, ensure_ascii=False).encode(),
             headers={'Content-Type': 'application/json', 'X-Board-Token': token}, method='POST')
-        with request.urlopen(req, timeout=1.5) as response:
+        with request.urlopen(req, timeout=3) as response:
             result = json.load(response)
             posted = True
         if result.get('output'):

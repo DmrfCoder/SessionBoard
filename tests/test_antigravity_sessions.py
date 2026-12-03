@@ -101,6 +101,35 @@ class AntigravitySessionTests(unittest.TestCase):
         outside.write_bytes(PNG_BYTES)
         self.assertIsNone(agy_sessions.read_image(str(outside), 'image/png', gemini_home=self.gemini))
 
+    def test_external_workflow_system_message_is_a_visible_turn_boundary(self):
+        path = self.logs / 'transcript.jsonl'
+        records = [
+            ('SYSTEM_MESSAGE', 'SYSTEM', agy_queue.delivery_text('看板触发', 'req_12345678')),
+            ('PLANNER_RESPONSE', 'MODEL', '上一轮答复'),
+            ('SYSTEM_MESSAGE', 'SYSTEM', '无关系统消息'),
+            ('SYSTEM_MESSAGE', 'SYSTEM',
+             '<SYSTEM_MESSAGE>\n[Message] content=<larkai-antigravity-native request="node-1" nonce="00000000000000000000000000000000">\n'
+             '核对接口设计\n保留段落\n</larkai-antigravity-native>\n</SYSTEM_MESSAGE>'),
+            ('PLANNER_RESPONSE', 'MODEL', '本轮答复'),
+        ]
+        self.write_jsonl(path, [
+            {'step_index': i, 'type': kind, 'source': source, 'content': content,
+             'created_at': f'2026-11-19T15:00:0{i}Z'}
+            for i, (kind, source, content) in enumerate(records)
+        ])
+        raw, _ = agy_sessions.read_messages(path)
+        messages = agy_sessions.with_phases(raw, open_turn=False)
+        self.assertEqual([msg['role'] for msg in messages], ['user', 'assistant', 'user', 'assistant'])
+        self.assertEqual([msg['phase'] for msg in messages if msg['role'] == 'assistant'],
+                         ['final_answer', 'final_answer'])
+        self.assertEqual((messages[2]['text'], messages[2]['request_id']), ('核对接口设计\n保留段落', 'node-1'))
+        self.assertTrue(messages[2]['workflow_trigger'])
+        self.assertFalse(agy_sessions.active_turn_is_board_driven(path))
+        self.assertFalse(agy_sessions.last_turn_is_board_followup(path))
+        self.assertEqual(agy_sessions.extract_workflow_trigger(
+            '<larkai-antigravity-native>无请求编号</larkai-antigravity-native>'),
+            ('无请求编号', None))
+
     def test_tool_summary_deduplication_rich_tools_and_error_message_steps(self):
         path = self.logs / 'transcript_full.jsonl'
         self.write_jsonl(path, [

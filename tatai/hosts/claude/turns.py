@@ -18,7 +18,7 @@ from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.transcript import _sync_claude_file_entry
 
 
-def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None):
+def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
     with board.lock:
         hints = dict(getattr(board, 'claude_transcripts', {}))
@@ -77,7 +77,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
     endpoint = effective_endpoint(board, session_id, task=task)
     tier = effective_tier(board, session_id, task=task, endpoint=endpoint)
     effective_read_only = bool(read_only) or guest_tool_policy == 'readonly'
-    if guest_tool_policy in ('readonly', 'owner_approval'):
+    if workflow_read_only or guest_tool_policy in ('readonly', 'owner_approval'):
         tier = TIER_ASK
         use_stdio = True
         allowed_rules = ()
@@ -104,6 +104,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         permission_tier=tier,
         stdio_control=use_stdio,
         allowed_rules=allowed_rules,
+        workflow_read_only=workflow_read_only,
     )
     turn_id = f'claude-cli-{request_id[:16]}'
     if stage == 'restating':
@@ -129,6 +130,10 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
             cli_id=active_runner.native_session_id,
         )
 
+    def workflow_tool_denial(sid, native_id, tool_name, tool_input):
+        from tatai.core.hook_bridge import runner_read_only_denial
+        return runner_read_only_denial(board, sid, 'claude', native_id or native, tool_name, tool_input)
+
     runner = cli_turn_runner.CliTurnRunner(
         'claude',
         root_session_id=session_id,
@@ -138,6 +143,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         target_native_id=target_native_id,
         clean_prompt=clean_prompt,
         read_only=effective_read_only,
+        read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
         turn_id=turn_id,
         data_dir=paths.DATA_DIR,
         on_change=board.update_followup,

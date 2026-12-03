@@ -240,6 +240,66 @@ def _copy_codex_items(entry):
     return out
 
 
+_CODEX_CONTEXT_FIELDS = ('context_tokens', 'context_limit', 'compaction_count', 'last_compaction_at')
+
+
+def codex_context_limit(info=None, model=None):
+    """Resolve Codex context window from rollout `model_context_window` or model name fallback."""
+    if isinstance(info, dict):
+        win = info.get('model_context_window')
+        if isinstance(win, int) and not isinstance(win, bool) and win > 0:
+            return win
+    low = model.strip().lower() if isinstance(model, str) else ''
+    if low:
+        if 'gemini' in low:
+            return 950_000
+        if 'gpt-6.2-sol' in low or 'gpt-6.1-terra' in low:
+            return 475_000
+        if 'gpt-6.2-astra' in low or 'gpt-6-sol' in low:
+            return 258_400
+        if 'gpt-5' in low or 'codex' in low:
+            return 272_000
+    return 200_000
+
+
+def update_codex_context_stats(stats, record, when=None):
+    """Update Codex `context_tokens`, `context_limit`, `compaction_count`, and `last_compaction_at` in `stats`."""
+    if not isinstance(stats, dict) or not isinstance(record, dict):
+        return
+    kind = record.get('type')
+    if kind == 'compacted':
+        stats['compaction_count'] = int(stats.get('compaction_count') or 0) + 1
+        if when is not None:
+            stats['last_compaction_at'] = when
+        return
+    payload = record.get('payload')
+    if not isinstance(payload, dict):
+        return
+    if kind == 'turn_context':
+        model = payload.get('model')
+        if isinstance(model, str) and model.strip():
+            stats['model'] = model.strip()
+            if not stats.get('_context_limit_from_info') and stats.get('context_limit'):
+                stats['context_limit'] = codex_context_limit(None, stats['model'])
+        return
+    if kind == 'event_msg' and payload.get('type') == 'token_count':
+        info = payload.get('info')
+        if not isinstance(info, dict):
+            return
+        last_usage = info.get('last_token_usage')
+        if isinstance(last_usage, dict):
+            # In Codex, `cached_input_tokens` is already included in `input_tokens`; do not double-count.
+            ctx_in = last_usage.get('input_tokens')
+            if isinstance(ctx_in, int) and not isinstance(ctx_in, bool) and ctx_in > 0:
+                stats['context_tokens'] = ctx_in
+        win = info.get('model_context_window')
+        if isinstance(win, int) and not isinstance(win, bool) and win > 0:
+            stats['context_limit'] = win
+            stats['_context_limit_from_info'] = True
+        elif not stats.get('context_limit'):
+            stats['context_limit'] = codex_context_limit(None, stats.get('model'))
+
+
 def _sync_codex_file_entry(board, cache_key, path):
     """Incrementally parse raw Codex rollout items into the file cache entry."""
     if path is None:
@@ -254,6 +314,8 @@ def _sync_codex_file_entry(board, cache_key, path):
             'turn_source': None, 'originator': None, 'source': None, 'gen': 1,
             'total_usage': None, 'turn_baseline': None, 'turn_started_at': None,
             'turn_usage': None, 'turn_duration_ms': None, 'turn_last_asst_idx': None,
+            'model': None, 'context_tokens': None, 'context_limit': None,
+            'compaction_count': 0, 'last_compaction_at': None, '_context_limit_from_info': False,
         }
         file_caches[cache_key] = entry
     try:
@@ -264,6 +326,8 @@ def _sync_codex_file_entry(board, cache_key, path):
                 originator=None, source=None, total_usage=None,
                 turn_baseline=None, turn_started_at=None, turn_usage=None,
                 turn_duration_ms=None, turn_last_asst_idx=None,
+                model=None, context_tokens=None, context_limit=None,
+                compaction_count=0, last_compaction_at=None, _context_limit_from_info=False,
             )
             entry['gen'] = entry.get('gen', 0) + 1
         if size > entry['offset']:
@@ -281,10 +345,14 @@ def _sync_codex_file_entry(board, cache_key, path):
                         record = json.loads(raw)
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
+                    when = rollout_time(record.get('timestamp'))
+                    kind = record.get('type')
+                    if kind == 'compacted':
+                        update_codex_context_stats(entry, record, when)
+                        continue
                     payload = record.get('payload') or {}
                     if not isinstance(payload, dict):
                         continue
-                    kind = record.get('type')
                     if kind == 'session_meta':
                         if not is_subagent_meta(payload) and entry.get('file_source') is None:
                             originator = payload.get('originator')
@@ -297,9 +365,12 @@ def _sync_codex_file_entry(board, cache_key, path):
                                 if entry.get('file_source') is None and source == 'vscode':
                                     entry['file_source'] = 'app'
                         continue
+                    if kind == 'turn_context':
+                        update_codex_context_stats(entry, record, when)
+                        continue
                     if kind == 'event_msg':
                         ev_type = payload.get('type')
-                        when = rollout_time(record.get('timestamp'))
+                        update_codex_context_stats(entry, record, when)
                         if ev_type == 'task_started':
                             entry['turn_baseline'] = dict(entry['total_usage']) if isinstance(entry.get('total_usage'), dict) else {}
                             entry['turn_started_at'] = when
@@ -338,6 +409,16 @@ def _sync_codex_file_entry(board, cache_key, path):
                                     cur_m['usage'] = dict(entry['turn_usage'])
                                 if cur_m:
                                     entry['items'][asst_idx]['_codex_turn_metrics'] = cur_m
+                                if ev_type == 'task_complete':
+                                    last_item = entry['items'][asst_idx]
+                                    if (
+                                        last_item.get('kind') == 'message'
+                                        and last_item.get('role') == 'assistant'
+                                        and not last_item.get('phase')
+                                        and not last_item.get('tool_steps')
+                                        and (last_item.get('text') or last_item.get('raw_images'))
+                                    ):
+                                        last_item['phase'] = 'final_answer'
                         continue
                     if kind != 'response_item':
                         continue
@@ -416,10 +497,11 @@ def _sync_codex_file_entry(board, cache_key, path):
                         elif content or raw_images:
                             entry['turn_source'] = entry.get('file_source') or 'app'
                     if content or raw_images:
+                        raw_phase = payload.get('phase') if role == 'assistant' else None
                         item_dict = {
                             'kind': 'message',
                             'role': role,
-                            'phase': payload.get('phase') if role == 'assistant' else None,
+                            'phase': raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
                             'text': content,
                             'timestamp': record.get('timestamp'),
                             'raw_images': raw_images,
@@ -508,6 +590,37 @@ def _fork_splice_start(child_items, seg):
     return len(child_items)
 
 
+def _resolve_codex_phases(messages, open_turn=False):
+    """Infer commentary vs final_answer for Codex assistant messages lacking explicit phase.
+
+    Models that emit explicit phase (commentary / final_answer) keep their declared phase.
+    Models that omit phase (e.g. non-GPT models via Aiden gateway) keep tool-bearing or
+    intermediate replies in commentary, while promoting the final text/image reply before the
+    next user prompt (or at transcript end once the turn completes) to final_answer.
+    """
+    for idx, msg in enumerate(messages):
+        if msg.get('role') != 'assistant':
+            continue
+        if msg.get('phase'):
+            continue
+        has_body = bool((msg.get('text') or '').strip() or msg.get('images') or msg.get('inline_images'))
+        if not has_body or msg.get('tool_steps'):
+            msg['phase'] = 'commentary'
+            continue
+        next_role = None
+        for rest in messages[idx + 1:]:
+            rest_role = rest.get('role')
+            if rest_role in {'user', 'assistant'}:
+                next_role = rest_role
+                break
+        if next_role == 'assistant':
+            msg['phase'] = 'commentary'
+        elif next_role == 'user':
+            msg['phase'] = 'final_answer'
+        else:
+            msg['phase'] = 'commentary' if open_turn else 'final_answer'
+
+
 def _read_codex_transcript(board, session_id):
     with board.lock:
         task = dict((getattr(board, 'sessions', None) or {}).get(session_id) or {})
@@ -547,6 +660,24 @@ def _read_codex_transcript(board, session_id):
                 anchor,
             ))
             resolved_segs.append((seg, child_entry, start, end))
+        entries_for_ctx = [seg[1] for seg in reversed(resolved_segs)] + ([root_entry] if root_entry else [])
+        ctx_entry = next((e for e in entries_for_ctx if e and (e.get('context_tokens') or 0) > 0), None)
+        comp_counts = [int(e.get('compaction_count') or 0) for e in entries_for_ctx if e]
+        comp_times = [e.get('last_compaction_at') for e in entries_for_ctx if e and e.get('last_compaction_at') is not None]
+        max_compactions = max(comp_counts, default=0)
+        latest_comp_at = max(comp_times, default=None)
+        if ctx_entry is not None or max_compactions > 0:
+            with board.lock:
+                live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
+                if live_task is not None:
+                    if ctx_entry is not None and not live_task.get('context_tokens'):
+                        live_task['context_tokens'] = ctx_entry['context_tokens']
+                        if ctx_entry.get('context_limit'):
+                            live_task['context_limit'] = ctx_entry['context_limit']
+                    if max_compactions > 0 and not live_task.get('compaction_count'):
+                        live_task['compaction_count'] = max_compactions
+                        if latest_comp_at is not None:
+                            live_task['last_compaction_at'] = latest_comp_at
         root_sig = (
             str(root_path) if root_path else '',
             root_entry['offset'] if root_entry else 0,
@@ -639,6 +770,7 @@ def _read_codex_transcript(board, session_id):
                     reply_source = 'cli'
                 msg['reply_source'] = reply_source
             formatted.append(msg)
+        _resolve_codex_phases(formatted, open_turn=open_turn)
         cur_metrics, mrev = attach_turn_metrics(
             formatted,
             open_turn=open_turn,
@@ -649,7 +781,8 @@ def _read_codex_transcript(board, session_id):
         )
         board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
         tool_total = sum(int(step.get('count') or 1) for m in formatted for step in (m.get('tool_steps') or ()))
-        revision = len(formatted) + tool_total + mrev
+        finals = sum(1 for m in formatted if m.get('phase') == 'final_answer')
+        revision = len(formatted) + tool_total + finals + mrev
         put_formatted_transcript(board, session_id, cache_key, {
             'formatted': formatted,
             'images_map': images_map,

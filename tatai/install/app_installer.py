@@ -27,6 +27,7 @@ import uuid
 sys.dont_write_bytecode = True
 
 from tatai import identity
+from tatai.install import guards
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / 'scripts'
@@ -73,6 +74,17 @@ _MACHO_CPU_TYPES = {
 
 class AppInstallError(install.InstallError):
     """Raised when bundle assembly, app runtime installation, or rollback fails."""
+
+
+class ActiveTeamRunsError(AppInstallError, guards.ActiveTeamRunsError):
+    """Raised when active multi-agent team runs block an install or upgrade."""
+
+
+def _attach_active_team_guard(result, active_runs):
+    result['active_team_runs'] = list(active_runs)
+    if active_runs:
+        result['active_team_warning'] = guards.format_active_team_warning(active_runs)
+    return result
 
 
 def detect_macho_architectures(path):
@@ -787,6 +799,7 @@ def install_or_upgrade_from_bundle(
     locked=False,
     prune_stale=True,
     clear_disabled=True,
+    block_if_active_teams=False,
 ):
     """Sync bundled payload, plugins, & Python runtime into `<data_dir>/runtime/` atomically."""
     bundle = read_bundle_manifests(bundle_resources_dir)
@@ -816,7 +829,7 @@ def install_or_upgrade_from_bundle(
         expected_plugins_manifest=plugins_info,
     )
     if fast is not None:
-        return {
+        return _attach_active_team_guard({
             'ok': True,
             'changed': False,
             'skipped': True,
@@ -834,7 +847,7 @@ def install_or_upgrade_from_bundle(
             'pruned': {'releases': [], 'python': []},
             'plugins_synced': sorted((plugins_info or {}).get('plugins', {})),
             'auth_enforce_initialized': False,
-        }
+        }, guards.list_active_team_runs(data))
 
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_ctx = install.nullcontext() if locked else control.startup_lock(data, timeout=5)
@@ -852,7 +865,7 @@ def install_or_upgrade_from_bundle(
             expected_plugins_manifest=plugins_info,
         )
         if fast_locked is not None:
-            return {
+            return _attach_active_team_guard({
                 'ok': True,
                 'changed': False,
                 'skipped': True,
@@ -870,7 +883,11 @@ def install_or_upgrade_from_bundle(
                 'pruned': {'releases': [], 'python': []},
                 'plugins_synced': sorted((plugins_info or {}).get('plugins', {})),
                 'auth_enforce_initialized': False,
-            }
+            }, guards.list_active_team_runs(data))
+
+        active_runs = guards.list_active_team_runs(data)
+        if block_if_active_teams and active_runs:
+            raise ActiveTeamRunsError(guards.format_active_team_warning(active_runs), runs=active_runs)
 
         fresh_install = _is_fresh_install(data)
 
@@ -955,7 +972,7 @@ def install_or_upgrade_from_bundle(
                 or (prev_python is not None and prev_python != str(staged_python_bin))
             )
         )
-        result = {
+        result = _attach_active_team_guard({
             'ok': True,
             'schema': 1,
             'action': 'app-install',
@@ -979,7 +996,7 @@ def install_or_upgrade_from_bundle(
             'plugins_synced': plugins_synced,
             'auth_enforce_initialized': bool(fresh_install),
             'installed_at': time.time(),
-        }
+        }, active_runs)
         install.atomic_json(report_dir / 'report.json', result)
         return result
 

@@ -28,6 +28,12 @@
 #detail-id{display:inline-flex;align-items:center;gap:4.5px;flex:none;color:var(--text-secondary);font-weight:540}
 #detail-usage{font-variant-numeric:tabular-nums;color:var(--text-tertiary)}
 #detail-usage.is-live{display:inline-flex;align-items:center;gap:4px;padding:0.5px 7px;border-radius:999px;background:var(--blue-50,#EFF6FF);border:1px solid #BFDBFE;color:#1D4ED8;font-size:11px;font-weight:600;line-height:1.4}
+.context-usage{padding:1px 6px;border-radius:999px;background:var(--gray-100,#F3F4F6);color:var(--text-secondary,#4B5563);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.context-usage.is-warning{background:#FEF3C7;color:#92400E}
+.context-usage.is-danger{background:#FEE2E2;color:#991B1B}
+.compaction-event{display:flex;align-items:center;justify-content:center;gap:8px;margin:8px auto;color:var(--text-secondary);font-size:11px;line-height:1.4}
+.compaction-event::before,.compaction-event::after{content:"";width:24px;border-top:1px solid var(--line,#E5E7EB)}
+.process-details[open]+.folded-compactions{display:none}
 .status{font-weight:600;color:var(--text-tertiary);flex:none}
 .status.running{color:var(--status-run)}
 .status.running.stalled{display:inline-flex;align-items:center;padding:0.5px 6px;border-radius:5px;background:#FFFBEB;border:1px solid #FDE68A;color:#B45309;font-size:11px;font-weight:650;line-height:1.35}
@@ -142,8 +148,9 @@
 
 /* Markdown typography */
 .bubble.markdown{white-space:normal;overflow-x:auto}
-.markdown>*:first-child,.process-content>*:first-child{margin-top:0}
-.markdown>*:last-child,.process-content>*:last-child{margin-bottom:0}
+.markdown>*:first-child,.markdown>div>*:first-child,.process-content>*:first-child{margin-top:0}
+.markdown>*:last-child,.markdown>div>*:last-child,.process-content>*:last-child{margin-bottom:0}
+.message.user .bubble.markdown code:not(pre code):not(.file-code-ref){background:rgba(15,23,42,.07)}
 .markdown p,.process-content p{margin:0 0 .78em}
 .markdown h1,.markdown h2,.markdown h3,.markdown h4,.markdown h5,.markdown h6,.process-content h1,.process-content h2,.process-content h3{line-height:1.35;margin:1.1em 0 .45em;color:var(--text-primary);letter-spacing:-.018em;font-weight:680}
 .markdown h1{font-size:1.42em}.markdown h2{font-size:1.22em}.markdown h3{font-size:1.08em}

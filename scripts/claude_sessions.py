@@ -557,6 +557,8 @@ def _extract_claude_usage(raw):
 
 
 def _parse_iso_ts(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) / 1000.0 if value > 1e11 else float(value)
     if not isinstance(value, str) or not value.strip():
         return None
     try:
@@ -566,8 +568,15 @@ def _parse_iso_ts(value):
         return None
 
 
+def _claude_context_limit(model):
+    low = (model or '').lower()
+    if '[1m]' in low or '1m' in low:
+        return 1_000_000
+    return 200_000
+
+
 def turn_metrics_summary(path):
-    """Detailed latest-turn metrics for Claude: tokens, breakdown, duration_ms, turn_started_at, model, effort."""
+    """Detailed latest-turn metrics and context watermark for Claude."""
     try:
         with Path(path).open('rb') as stream:
             stream.seek(0, 2)
@@ -581,31 +590,72 @@ def turn_metrics_summary(path):
         lines = lines[1:]  # first line may be partial
     usage_by_id, model, effort = {}, None, None
     turn_start_ts, last_asst_ts = None, None
+    context_tokens, compaction_count, last_compaction_at = None, 0, None
+    just_saw_compact_boundary = False
     for raw in lines:
         try:
             record = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
+        if not isinstance(record, dict) or record.get('isSidechain'):
+            continue
+        if record.get('type') == 'system' and record.get('subtype') == 'compact_boundary':
+            compaction_count += 1
+            ts = _parse_iso_ts(record.get('timestamp'))
+            if ts is not None:
+                last_compaction_at = ts
+            just_saw_compact_boundary = True
+            continue
+        if record.get('isCompactSummary') is True:
+            ts = _parse_iso_ts(record.get('timestamp'))
+            if not just_saw_compact_boundary:
+                compaction_count += 1
+            if ts is not None and (not just_saw_compact_boundary or last_compaction_at is None):
+                last_compaction_at = ts
+            just_saw_compact_boundary = False
+            continue
         if _person_prompt(record):
             usage_by_id = {}
             turn_start_ts = _parse_iso_ts(record.get('timestamp'))
             last_asst_ts = None
+            just_saw_compact_boundary = False
             continue
-        if record.get('type') != 'assistant' or record.get('isSidechain'):
+        if record.get('type') != 'assistant':
             continue
+        just_saw_compact_boundary = False
         ts = _parse_iso_ts(record.get('timestamp'))
         if ts is not None and (last_asst_ts is None or ts >= last_asst_ts):
             last_asst_ts = ts
         message = record.get('message') or {}
-        cleaned_model = clean_model_name(message.get('model')) or clean_model_name(record.get('model'))
+        if not isinstance(message, dict):
+            continue
+        raw_msg_model = message.get('model')
+        cleaned_model = clean_model_name(raw_msg_model) or clean_model_name(record.get('model'))
         if cleaned_model:
             model = cleaned_model
+        raw_model_check = raw_msg_model if raw_msg_model is not None else record.get('model')
+        is_synthetic = (
+            isinstance(raw_model_check, str)
+            and bool(raw_model_check.strip())
+            and clean_model_name(raw_model_check) is None
+        )
         if record.get('effort') in EFFORTS:
             effort = record['effort']
         norm = _extract_claude_usage(message.get('usage'))
+        if norm is not None and not is_synthetic:
+            ctx_size = norm['input_tokens'] + norm['cache_read_tokens'] + norm['cache_write_tokens']
+            if ctx_size > 0:
+                context_tokens = ctx_size
         if norm is not None and message.get('id'):
             usage_by_id[message['id']] = norm
-    result = {}
+    result = {
+        'context_limit': _claude_context_limit(model),
+        'compaction_count': compaction_count,
+    }
+    if context_tokens is not None:
+        result['context_tokens'] = context_tokens
+    if last_compaction_at is not None:
+        result['last_compaction_at'] = last_compaction_at
     if model:
         result['model'] = model[:150]
     if effort:

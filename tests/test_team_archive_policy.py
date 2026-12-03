@@ -208,7 +208,8 @@ class TeamArchivePolicyTests(unittest.TestCase):
         daily = teams.validate_team_config(teams.daily_dev_preset())
         daily_by_id = {r['id']: r for r in daily['roles']}
         for r in daily['roles']:
-            self.assertEqual(r['archive_mode'], 'auto')
+            expected = {'researcher': 'read_only', 'ops': 'read_only', 'qa': 'skip_context'}
+            self.assertEqual(r['archive_mode'], expected.get(r['id'], 'auto'))
 
         self.assertEqual(
             teams.resolve_role_archive_mode(daily, daily_by_id['lead'], is_coordinator=True),
@@ -350,8 +351,15 @@ class TeamArchivePolicyTests(unittest.TestCase):
             'archive_mode': 'coordinator_write',
         })
         self.assertIn('不进入外部多阶段交付工作流', lead_prompt)
+        self.assertIn('用户明确要求使用研发工作流', lead_prompt)
+        self.assertIn('允许按工作流策略完成选型、命名确认和建档', lead_prompt)
         self.assertIn('一次性绑定确认', lead_prompt)
         self.assertNotIn('严禁弹窗或调用 request_user_input_async', lead_prompt)
+        handoff_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid, daily, by_id['lead'], '子任务摘要：使用研发工作流推进。',
+            harness='app', is_coordinator=True, user_input=False, data_dir=self.data,
+        )
+        self.assertIs(_extract_archive_policy(handoff_prompt)['user_input'], False)
 
         # (b) Coordinator on CLI harness (`cli`): strict non-interactive constraint
         cli_lead_prompt, _ = teams.build_worker_prompt_with_delta(
@@ -368,6 +376,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         self.assertEqual(cli_policy['archive_mode'], 'coordinator_write')
         self.assertIn('request_user_input_async', cli_lead_prompt)
         self.assertIn('非交互 CLI 通道', cli_lead_prompt)
+        self.assertNotIn('允许按工作流策略完成选型', cli_lead_prompt)
 
         # (c) Subordinate read_only role (`coder`)
         coder_prompt, _ = teams.build_worker_prompt_with_delta(
@@ -384,6 +393,8 @@ class TeamArchivePolicyTests(unittest.TestCase):
         self.assertFalse(coder_policy['is_coordinator'])
         self.assertIn('request_user_input_async', coder_prompt)
         self.assertIn('read_only', coder_prompt)
+        self.assertIn('严禁发起工作流选型', coder_prompt)
+        self.assertNotIn('允许按工作流策略完成选型', coder_prompt)
         self.assertIn('自动只读继承', coder_prompt)
 
         # (d) Operator skip_context role (`operator`)
@@ -437,8 +448,11 @@ class TeamArchivePolicyTests(unittest.TestCase):
         server = _MockLarkAIServer(handler_fn=handle_req)
         try:
             daily = json.loads(json.dumps(teams.daily_dev_preset()))
-            # Enable optional reviewer so lead can delegate to coder, reviewer, and operator
-            next(r for r in daily['roles'] if r['id'] == 'reviewer')['enabled'] = True
+            # Keep the reviewer's legacy host to exercise the modeled L4 denial
+            # independently of the default preset's model and the cold gate.
+            reviewer = next(r for r in daily['roles'] if r['id'] == 'reviewer')
+            reviewer.update(host='codex', model='gpt-6.2-sol', harness='cli', enabled=True)
+            daily['final_gate']['enabled'] = False
             sid = '30303030-4040-4050-8060-707070707070'
             self._register_team_session(sid, daily, provider='antigravity', bind_role_id='lead')
 

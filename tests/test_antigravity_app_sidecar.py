@@ -406,6 +406,29 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         self.assertEqual(sw2['mode'], 'app')
         self.assertEqual(sw2['antigravity']['transport'], 'app+hooks')
 
+    def test_agentapi_model_override_reports_unsupported_flags_in_chinese(self):
+        job = {'job_id': 'j_model', 'kind': 'send_message', 'native_session_id': self.native,
+               'prompt': '核验工作区', 'model': 'gemini-4-neon-medium'}
+        for stdout, stderr in (
+            ('', 'Error: unknown flag: --as-user'),
+            ('error: unrecognized arguments: --model=gemini-4-neon-medium', ''),
+            ('', 'flag provided but not defined: -as-user'),
+        ):
+            with self.subTest(stdout=stdout, stderr=stderr):
+                result = sidecar_worker.execute_job(job, ['agentapi'], True, run=(
+                    lambda cmd, **_: subprocess.CompletedProcess(cmd, 2, stdout, stderr)
+                ))
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['returncode'], 2)
+                self.assertIn('请升级 Antigravity 桌面端', result['stderr'])
+                self.assertIn('省略派单中的 effort', result['stderr'])
+                self.assertIn('改用命令行通道', result['stderr'])
+        unrelated = 'error: model not found'
+        result = sidecar_worker.execute_job(job, ['agentapi'], True, run=(
+            lambda cmd, **_: subprocess.CompletedProcess(cmd, 2, '', unrelated)
+        ))
+        self.assertEqual(result['stderr'], unrelated)
+
     def test_sidecar_worker_with_exe_and_path_forms_hyphen_prompt_and_error_log(self):
         # 1) ANTIGRAVITY_AGENTAPI_EXE form + hyphen-prefixed prompt in execute_job
         calls_file = self.root / 'calls.jsonl'
