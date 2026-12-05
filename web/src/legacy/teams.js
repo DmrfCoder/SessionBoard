@@ -2060,7 +2060,7 @@ function teamStateSummaryText(task) {
 
 // ----- Real-Time Multi-Role Task Flow Diagram Bar -----------------------------------------------------------
 
-let teamFlowCollapsed = false;
+let teamFlowCollapsed = true;
 let teamFlowCollapsedWithoutSession;
 const teamFlowCollapsedBySession = new Map();
 
@@ -3382,7 +3382,7 @@ function renderTeamFlowBar(task) {
 
   const sid = String(task.session_id || '');
   const compact = isCompactTeamFlowViewport();
-  const collapsed = (sid ? teamFlowCollapsedBySession.get(sid) : teamFlowCollapsedWithoutSession) ?? compact;
+  const collapsed = (sid ? teamFlowCollapsedBySession.get(sid) : teamFlowCollapsedWithoutSession) ?? true;
   teamFlowCollapsed = collapsed;
   const showTrack = !collapsed && model.nodes.length > 0;
   const nodesKey = showTrack ? buildTeamFlowNodesKey(model.nodes) : '';

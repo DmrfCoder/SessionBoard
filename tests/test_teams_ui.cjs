@@ -737,7 +737,6 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   sandbox.$ = (id) => (id === 'team-flow-bar' ? flowBar : prevDollar(id));
   sandbox.serverMessages = tokenMsgs;
   sandbox.renderTeamFlowBar(doneTask);
-  sandbox.$ = prevDollar;
   assert.ok(flowBar && !flowBar.hidden);
   const collectByClass = (root, cls, acc = []) => {
     if (!root) return acc;
@@ -745,6 +744,10 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     for (const ch of root.children || []) collectByClass(ch, cls, acc);
     return acc;
   };
+  const flowToggle = (bar) => collectByClass(bar, 'team-flow-toggle')[0];
+  const expandFlowBar = (bar) => flowToggle(bar).click();
+  expandFlowBar(flowBar);
+  sandbox.$ = prevDollar;
   {
     const gemini = 'gemini-4-neon';
     const codex = 'gpt-6.2-sol';
@@ -876,6 +879,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   // Switching to another session and back restores each session's remembered scrollLeft
   const otherTask = {...doneTask, session_id: 'team-3'};
   sandbox.renderTeamFlowBar(otherTask);
+  expandFlowBar(flowBar);
   assert.equal(trackEl.scrollLeft, 0, 'new unseen session starts at scrollLeft 0');
   trackEl.scrollLeft = 120;
   trackEl.dispatch('scroll');
@@ -885,7 +889,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assert.equal(trackEl.scrollLeft, 120, 'returning to team-3 restores its own scrollLeft');
   sandbox.$ = prevDollar;
 
-  // Compact viewport defaults, per-session overrides, and the actual viewport event bindings.
+  // All viewport defaults, per-session overrides, and the actual viewport event bindings.
   const viewportBar = makeEl('section');
   const viewportPrompt = makeEl('textarea');
   const viewportEvents = makeEl();
@@ -904,11 +908,12 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
       return {matches: width <= 1366 && coarse};
     };
   };
-  const viewportToggle = () => collectByClass(viewportBar, 'team-flow-toggle')[0];
-  const assertFlowCollapsed = (collapsed, compact = collapsed) => {
+  const viewportToggle = () => flowToggle(viewportBar);
+  const assertFlowCollapsed = (collapsed, compact) => {
     assert.equal(viewportBar.classList.contains('is-compact-viewport'), compact);
     assert.equal(viewportBar.classList.contains('is-collapsed'), collapsed);
     assert.equal(viewportToggle()['aria-expanded'], String(!collapsed));
+    assert.equal(viewportToggle().textContent, collapsed ? '展开编排' : '收起');
     assert.equal(viewportBar._flowTrack.hidden, collapsed);
     assert.equal(viewportBar._flowSummary.hidden, collapsed);
     assert.equal(vm.runInContext('teamFlowCollapsed', sandbox), collapsed);
@@ -924,31 +929,41 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   ]) {
     setViewport(width, coarse);
     viewportEvents.dispatch('resize');
-    assertFlowCollapsed(compact);
+    assertFlowCollapsed(true, compact);
   }
   delete sandbox.matchMedia;
   sandbox.innerWidth = 820;
   viewportEvents.dispatch('orientationchange');
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(true, true);
   delete sandbox.innerWidth;
   viewportEvents.dispatch('resize');
-  assertFlowCollapsed(false);
+  assertFlowCollapsed(true, false);
+
+  setViewport(1440);
+  viewportEvents.dispatch('resize');
+  assertFlowCollapsed(true, false);
+  viewportToggle().click();
+  assertFlowCollapsed(false, false);
+  viewportToggle().click();
+  assertFlowCollapsed(true, false);
+  viewportBar._flowHead.click();
+  assertFlowCollapsed(false, false);
+  viewportToggle().click();
+  assertFlowCollapsed(true, false);
 
   setViewport(390);
   sandbox.selected = manualViewportTask.session_id;
   sandbox.renderTeamFlowBar(manualViewportTask);
-  assertFlowCollapsed(true);
-  assert.equal(viewportToggle().textContent, '展开编排');
+  assertFlowCollapsed(true, true);
   viewportBar._flowHead.dispatch('click', {target: {closest: (selector) => selector.includes('button') ? viewportToggle() : null}});
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(true, true);
   viewportToggle().click();
   assertFlowCollapsed(false, true);
-  assert.equal(viewportToggle().textContent, '收起');
   const collapseButton = viewportToggle();
   let propagationStopped = false;
   collapseButton.dispatch('click', {stopPropagation() { propagationStopped = true; }});
   if (!propagationStopped) viewportBar._flowHead.dispatch('click', {target: collapseButton});
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(true, true);
   assert.equal(propagationStopped, true);
   const headline = collectByClass(viewportBar, 'team-flow-headline')[0];
   viewportBar._flowHead.dispatch('click', {target: headline});
@@ -957,18 +972,18 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assertFlowCollapsed(false, true);
   sandbox.selected = viewportTask.session_id;
   sandbox.renderTeamFlowBar(viewportTask);
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(true, true);
   sandbox.selected = manualViewportTask.session_id;
   sandbox.renderTeamFlowBar(manualViewportTask);
   assertFlowCollapsed(false, true);
   setViewport(1440);
   viewportEvents.dispatch('resize');
-  assertFlowCollapsed(false);
-  viewportToggle().click();
-  assertFlowCollapsed(true, false);
+  assertFlowCollapsed(false, false);
   setViewport(390);
   viewportEvents.dispatch('orientationchange');
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(false, true);
+  viewportToggle().click();
+  assertFlowCollapsed(true, true);
   setViewport(1440);
   viewportEvents.dispatch('resize');
   assertFlowCollapsed(true, false);
@@ -976,11 +991,11 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   setViewport(820);
   const anonymousTeam = {...doneTask, session_id: ''};
   sandbox.renderTeamFlowBar(anonymousTeam);
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(true, true);
   viewportBar._flowHead.click();
   assertFlowCollapsed(false, true);
   sandbox.renderTeamFlowBar(viewportTask);
-  assertFlowCollapsed(true);
+  assertFlowCollapsed(true, true);
   sandbox.renderTeamFlowBar(anonymousTeam);
   assertFlowCollapsed(false, true);
 
@@ -1025,6 +1040,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   sandbox.$ = (id) => id === 'team-flow-bar' ? timeBar : prevDollar(id);
   sandbox.serverMessages = durationMsgs;
   sandbox.renderTeamFlowBar(durationTask);
+  expandFlowBar(timeBar);
   const durationChip = () => collectByClass(timeBar, 'is-duration')[0];
   assert.equal(durationChip().textContent, '共 5 分钟');
   assert.match(durationChip().title, /5\.04 分钟（5m2s）/);
@@ -1182,6 +1198,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   sandbox.selected = checklistTask.session_id;
   sandbox.serverMessages = [{role: 'user', text: '验收'}];
   sandbox.renderTeamFlowBar(checklistTask);
+  expandFlowBar(sandbox.$('team-flow-bar'));
   const checklist = sandbox.$('team-acceptance-bar');
   assert.deepEqual(detail.children.map((element) => element.id), ['team-flow-bar', 'team-acceptance-bar', 'conversation']);
   assert.equal(checklist._acceptanceToggle['aria-expanded'], 'false');
@@ -1567,6 +1584,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   sandbox.$ = (id) => (id === 'team-flow-bar' ? pFlowBar : prevDollarP(id));
   sandbox.serverMessages = [{role: 'user', text: '并发排查'}];
   sandbox.renderTeamFlowBar(parallelTask);
+  expandFlowBar(pFlowBar);
   sandbox.$ = prevDollarP;
   assert.match(collectText(pFlowBar), /并行执行中（3 个角色）/);
   const pPills = collectByClass(pFlowBar, 'team-flow-parallel-pill');
@@ -2248,6 +2266,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     {role: 'assistant', text: '并行派单', team_meta: {kind: 'role_reply', role_id: 'lead', role_name: '主控架构师', mention: 'lead', host: 'antigravity'}},
   ];
   sandbox.renderTeamFlowBar(multiCoderTask);
+  expandFlowBar(mFlowBar);
   assert.match(collectText(mFlowBar), /并行执行中（2 路并发）/);
   const mPills = collectByClass(mFlowBar, 'team-flow-parallel-pill');
   assert.equal(mPills.length, 2);
@@ -2303,6 +2322,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assert.match(doneMultiNodes[1].title, /切片：可逆开关.*负责范围：tatai\/core\/a\.py/);
   assert.equal(doneMultiModel.roleTokenStats.find((s) => s.role_id === 'coder').hops, 2);
   sandbox.renderTeamFlowBar(doneMultiTask);
+  expandFlowBar(mFlowBar);
   sandbox.$ = prevDollarMulti;
   const renderedDoneNames = collectByClass(mFlowBar, 'team-flow-node-name').map((el) => el.textContent);
   assert.ok(renderedDoneNames.includes('编码工程师 · 可逆开关'));
@@ -2737,6 +2757,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assert.notEqual(sandbox.buildTeamFlowNodesKey([{...firstNode, phase_label: '代码审查'}]), firstNodeKey);
 
   sandbox.renderTeamFlowBar(levelTask);
+  expandFlowBar(levelFlowBar);
   const renderedDone = collectByClass(levelFlowBar, 'team-flow-node').filter((node) => node.className.includes('is-done'));
   const standbyNodes = collectByClass(levelFlowBar, 'team-flow-node').filter((node) => node.className.includes('is-standby'));
   assert.deepEqual(renderedDone.map(roleBadges), [['3-1'], ['2-2']]);
