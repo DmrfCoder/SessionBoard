@@ -49,8 +49,10 @@ def health():
         from contextlib import closing
         import sqlite3
         with closing(sqlite3.connect(session_hosts.DB)) as db:
+            db.execute('PRAGMA query_only=ON')
             workspaces = {row[0]:row[1] for row in db.execute(
                 "SELECT cwd,native_session_id FROM session_hosts WHERE provider='trae' AND cwd IS NOT NULL")}
+        session_hosts._ensure_wal_keeper(session_hosts.DB, harden_permissions=True)
     results = []
     for workspace in sorted(workspaces):
         try:

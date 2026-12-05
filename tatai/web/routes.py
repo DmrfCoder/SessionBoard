@@ -271,7 +271,12 @@ def get_sessions(self, path, match):
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
     from tatai.core import teams
+    import followup_outbox
     hidden_team_workers = teams.all_hidden_worker_session_ids()
+    team_flags = teams.runtime_flags()
+    team_ids, history_ids, single_targets = team_flags
+    continuations_map = cli_continuations.all_continuations()
+    outbox_stamps = followup_outbox.unlanded_stamps()
     pending_outbox_map = list_unlanded_by_session()
     with self.server.lock:
         for cid in child_ids:
@@ -292,7 +297,7 @@ def get_sessions(self, path, match):
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
-            native_sid = teams.resolve_single_model_target(sid) or sid
+            native_sid = single_targets.get(sid) or sid
             auto_title = task.get('title') or ''
             custom_title = custom_titles.get(sid) or None
             task['auto_title'] = auto_title
@@ -324,11 +329,17 @@ def get_sessions(self, path, match):
             if task['pinned']:
                 task['pinned_at'] = pinned_at
             task.pop('app_unread', None)
-            task['content_stamp'] = content_stamp(self.server, task)
+            task['content_stamp'] = content_stamp(
+                self.server,
+                task,
+                continuations=continuations_map,
+                outbox_stamps=outbox_stamps,
+                team_flags=team_flags,
+            )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
                 task['pending_outbox'] = pending_outbox
-            cont = cli_continuations.get(native_sid)
+            cont = continuations_map.get(native_sid)
             task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
             if is_local:
                 cmd = terminal_resume_command(task)
@@ -375,11 +386,11 @@ def get_sessions(self, path, match):
                     task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
             if pcount > 0:
                 task['needs_approval'] = True
-            if teams.has_team_history(sid) and not teams.is_team_session(sid):
+            if sid in history_ids and sid not in team_ids:
                 previous = teams.get_team_session(sid)
                 if previous:
                     task['team_resume_config'] = previous['config']
-            if teams.is_team_session(sid):
+            if sid in team_ids:
                 tpub = teams.public_session_info(sid)
                 if tpub:
                     task['team'] = tpub

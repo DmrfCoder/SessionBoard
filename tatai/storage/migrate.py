@@ -16,6 +16,7 @@ from tatai.storage.db import (
     _check_safe_directory,
     _check_safe_file,
     _dir_lock,
+    close_wal_keeper,
     connect,
     db_exists,
     db_path,
@@ -827,6 +828,7 @@ def rollback_to_json(data_dir=None):
             conn.close()
 
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        close_wal_keeper(base)
         archived = base / f'{DB_FILENAME}.rolled-back.{stamp}'
         if os.path.lexists(str(archived)):
             archived = base / f'{DB_FILENAME}.rolled-back.{stamp}-{secrets.token_hex(3)}'

@@ -13,6 +13,12 @@ import time
 from tatai import paths
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
 from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION
+from tatai.storage.wal_keeper import (
+    close_wal_keeper,
+    ensure_wal_keeper,
+    is_schema_initialized,
+    mark_schema_initialized,
+)
 
 BUSY_TIMEOUT_MS = 5000
 
@@ -221,6 +227,7 @@ def connect(data_dir=None, *, readonly=False):
             ver = read_schema_version(conn)
             if ver > SCHEMA_VERSION:
                 raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
+            ensure_wal_keeper(target, harden_permissions=True)
         except BaseException:
             conn.close()
             raise
@@ -256,11 +263,19 @@ def connect(data_dir=None, *, readonly=False):
             ver = read_schema_version(conn)
             if ver > SCHEMA_VERSION:
                 raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
-            conn.execute('PRAGMA journal_mode=WAL')
-            conn.execute('PRAGMA synchronous=NORMAL')
-            conn.execute('PRAGMA foreign_keys=ON')
-            _apply_schema(conn, target)
-            _harden_db_permissions(target)
+            if ver == SCHEMA_VERSION and is_schema_initialized('board_state', target, conn=conn):
+                conn.execute('PRAGMA synchronous=NORMAL')
+                conn.execute('PRAGMA foreign_keys=ON')
+                _harden_db_permissions(target)
+                ensure_wal_keeper(target, harden_permissions=True)
+            else:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('PRAGMA synchronous=NORMAL')
+                conn.execute('PRAGMA foreign_keys=ON')
+                _apply_schema(conn, target)
+                _harden_db_permissions(target)
+                mark_schema_initialized('board_state', target, conn=conn)
+                ensure_wal_keeper(target, harden_permissions=True)
         except BaseException:
             conn.close()
             raise
