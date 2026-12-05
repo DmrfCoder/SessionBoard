@@ -302,7 +302,7 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         # Trivial fix (<=2 files, <=40 lines, <=1 role, passing verification, 0 unmet, no failure) -> 'skip'
         trivial_ctx = {
             'executed_roles': ['coder'],
-            'changed_files': ['auth.py', 'test_auth.py'],
+            'changed_files': ['formatter.py', 'test_formatter.py'],
             'changed_file_count': 2,
             'changed_lines': 28,
             'acceptance_items': [],
@@ -313,6 +313,10 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         }
         self.assertEqual(final_gate.classify_gate_mode(cfg, trivial_ctx), 'skip')
         self.assertFalse(final_gate.should_run_final_gate(cfg, trivial_ctx))
+        # The same tiny diff on an auth path never bypasses the gate entirely.
+        sensitive_ctx = dict(trivial_ctx, changed_files=['auth.py', 'test_auth.py'])
+        self.assertEqual(final_gate.classify_gate_mode(cfg, sensitive_ctx), 'light')
+        self.assertTrue(final_gate.should_run_final_gate(cfg, sensitive_ctx))
 
         # Pure doc edit -> 'skip'
         doc_ctx = {

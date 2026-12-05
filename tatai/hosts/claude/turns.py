@@ -18,7 +18,7 @@ from tatai.hosts.claude.state import claude_stops, claude_waits
 from tatai.hosts.claude.transcript import _sync_claude_file_entry
 
 
-def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False):
+def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt, read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False, read_only_shell=False):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
     with board.lock:
         hints = dict(getattr(board, 'claude_transcripts', {}))
@@ -77,7 +77,9 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
     endpoint = effective_endpoint(board, session_id, task=task)
     tier = effective_tier(board, session_id, task=task, endpoint=endpoint)
     effective_read_only = bool(read_only) or guest_tool_policy == 'readonly'
-    if workflow_read_only or guest_tool_policy in ('readonly', 'owner_approval'):
+    # Team read-only roles: vetted read-only Bash via stdio permission control (see cli_turn_runner).
+    read_only_shell = bool(read_only_shell) and effective_read_only and not workflow_read_only
+    if workflow_read_only or read_only_shell or guest_tool_policy in ('readonly', 'owner_approval'):
         tier = TIER_ASK
         use_stdio = True
         allowed_rules = ()
@@ -105,6 +107,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         stdio_control=use_stdio,
         allowed_rules=allowed_rules,
         workflow_read_only=workflow_read_only,
+        read_only_shell=read_only_shell,
     )
     turn_id = f'claude-cli-{request_id[:16]}'
     if stage == 'restating':
@@ -144,6 +147,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         clean_prompt=clean_prompt,
         read_only=effective_read_only,
         read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
+        read_only_shell=read_only_shell,
         turn_id=turn_id,
         data_dir=paths.DATA_DIR,
         on_change=board.update_followup,

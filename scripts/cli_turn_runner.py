@@ -63,6 +63,136 @@ CLAUDE_TIER_PERMISSION_MODES = {
     apolicy.TURBO: 'bypassPermissions',
 }
 CLAUDE_READ_ONLY_TOOLS = frozenset({'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'})
+CLAUDE_FILE_MUTATING_TOOLS = frozenset({'Edit', 'Write', 'MultiEdit', 'NotebookEdit'})
+# Non-mutating tools a read-only team reviewer/researcher may still use (reading, searching, loading skills).
+CLAUDE_READ_ONLY_SHELL_ALLOWED_TOOLS = frozenset({
+    'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'Skill', 'ToolSearch',
+})
+READ_ONLY_SHELL_DENIED = '当前为只读角色：禁止修改文件；Bash 仅放行只读查询命令（git diff/status/log/show、ls、cat、rg、grep、find 等）与测试命令，请改用只读方式核对。'
+
+_RO_PLAIN_COMMANDS = frozenset({
+    'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'pwd', 'echo', 'printf', 'stat', 'file',
+    'du', 'df', 'tree', 'which', 'type', 'uniq', 'cut', 'tr', 'nl', 'diff', 'cmp', 'jq', 'basename', 'dirname',
+    'realpath', 'readlink', 'date', 'true', 'false', 'test', '[', 'column', 'shasum', 'md5', 'sha256sum',
+    'strings', 'xxd', 'od', 'cd',
+})
+_RO_FIND_BANNED = frozenset({'-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls'})
+_RO_GIT_SUBCOMMANDS = frozenset({
+    'status', 'diff', 'log', 'show', 'blame', 'grep', 'ls-files', 'ls-tree', 'rev-parse', 'describe', 'shortlog',
+    'cat-file', 'merge-base', 'rev-list', 'whatchanged', 'name-rev', 'count-objects', 'branch', 'tag', 'stash',
+    'worktree', 'remote', 'config', 'reflog',
+})
+_RO_GIT_BANNED_ARGS = ('--output', '--ext-diff', '--exec', '--upload-pack')
+_RO_ALLOWED_REDIRECTS = ('2>&1', '1>&2', '>/dev/null', '2>/dev/null', '&>/dev/null', '1>/dev/null')
+_RO_SED_RANGE = re.compile(r'^(?:\d+|\$)(?:,(?:\d+|\$))?p$')
+_RO_TEST_TARGET = re.compile(r'^(?:test|check|lint|typecheck|verify)[\w:.-]*$')
+
+
+def _read_only_git(args):
+    while args and args[0] in ('-C', '--no-pager', '-P', '--no-optional-locks'):
+        args = args[2:] if args[0] == '-C' else args[1:]
+    if not args or args[0] not in _RO_GIT_SUBCOMMANDS:
+        return False
+    sub, rest = args[0], args[1:]
+    if any(a.startswith(_RO_GIT_BANNED_ARGS) for a in rest):
+        return False
+    flags_only = all(a.startswith('-') for a in rest)
+    if sub == 'branch':
+        mutating = {'-d', '-D', '--delete', '-m', '-M', '--move', '-c', '-C', '--copy', '-f', '--force', '-u',
+                    '--unset-upstream', '--edit-description'}
+        return flags_only and not any(a in mutating or a.startswith('--set-upstream') for a in rest)
+    if sub == 'tag':
+        return not rest or rest[0] in ('-l', '--list')
+    if sub in ('stash', 'worktree'):
+        return bool(rest) and (rest[0] == 'list' or (sub == 'stash' and rest[0] == 'show'))
+    if sub == 'remote':
+        return not rest or rest in (['-v'], ['--verbose'])
+    if sub == 'config':
+        return bool(rest) and rest[0] in ('--get', '--get-all', '--get-regexp', '--list', '-l')
+    if sub == 'reflog':
+        return not rest or rest[0] == 'show' or rest[0].startswith('-')
+    return True
+
+
+def _read_only_test_command(argv):
+    head = argv[0]
+    rest = argv[1:]
+    if head == 'make':
+        targets = [a for a in rest if not a.startswith('-') and '=' not in a]
+        return bool(targets) and all(_RO_TEST_TARGET.match(t) for t in targets)
+    if head in ('pytest', 'vitest', 'jest'):
+        return True
+    if head in ('python', 'python3') and len(rest) >= 2 and rest[0] == '-m':
+        return rest[1] in ('pytest', 'unittest')
+    if head in ('npm', 'pnpm', 'yarn') and rest:
+        if rest[0] == 'test':
+            return True
+        return rest[0] == 'run' and len(rest) >= 2 and bool(_RO_TEST_TARGET.match(rest[1]))
+    if head == 'npx' and rest:
+        return rest[0] in ('vitest', 'jest') or (rest[0] == 'tsc' and '--noEmit' in rest)
+    if head == 'node':
+        return bool(rest) and rest[0] == '--test'
+    if head in ('go', 'cargo', 'swift'):
+        return bool(rest) and rest[0] == 'test'
+    if head in ('./gradlew', 'gradle'):
+        tasks = [a for a in rest if not a.startswith('-')]
+        return bool(tasks) and all(_RO_TEST_TARGET.match(t.rsplit(':', 1)[-1]) for t in tasks)
+    return False
+
+
+def is_read_only_shell_command(command):
+    """Conservative allowlist for Bash under a read-only team role: queries and test runners only.
+
+    Rejects command substitution, heredocs, background jobs, env-prefixed commands, file redirects and any
+    program outside the allowlist. Test runners execute project code, so they are allowed as an explicit
+    trade-off (reviewers need them) rather than treated as provably side-effect free.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return False
+    text = command
+    if any(token in text for token in ('`', '$(', '<(', '>(', '<<')):
+        return False
+    for allowed in _RO_ALLOWED_REDIRECTS:
+        text = text.replace(allowed, ' ')
+    if '>' in text:
+        return False
+    if re.search(r'(?<![&|])&(?![&|])', text):
+        return False
+    for segment in re.split(r'\|\||&&|[;|\n]', text):
+        segment = segment.strip()
+        if not segment:
+            continue
+        try:
+            argv = shlex.split(segment)
+        except ValueError:
+            return False
+        if not argv:
+            continue
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', argv[0]):
+            return False
+        head = argv[0]
+        if head == 'git':
+            if not _read_only_git(argv[1:]):
+                return False
+        elif head == 'find':
+            if any(a in _RO_FIND_BANNED for a in argv[1:]):
+                return False
+        elif head == 'sed':
+            args = argv[1:]
+            if '-n' not in args or any(a.startswith(('-i', '--in-place')) for a in args):
+                return False
+            positional = [a for a in args if not a.startswith('-')]
+            # Only `sed -n 'A,Bp' file...`: the first positional argument is the script, a pure line range.
+            if not positional or not _RO_SED_RANGE.match(positional[0]):
+                return False
+        elif head == 'sort':
+            if any(a == '-o' or a.startswith('--output') for a in argv[1:]):
+                return False
+        elif head in _RO_PLAIN_COMMANDS:
+            pass
+        elif not _read_only_test_command(argv):
+            return False
+    return True
 CLAUDE_TOOL_KINDS = {
     'Bash': 'command',
     'Edit': 'file_change',
@@ -153,6 +283,7 @@ def build_claude_command(
     stdio_control=None,
     allowed_rules=(),
     workflow_read_only=False,
+    read_only_shell=False,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('prompt')
@@ -209,7 +340,10 @@ def build_claude_command(
         raise ValueError(f'unsupported claude mode: {mode}')
 
     if read_only:
-        denied_tools = 'Edit,Write,MultiEdit,NotebookEdit' if workflow_read_only and use_stdio else 'Bash,Edit,Write,NotebookEdit'
+        # With stdio permission control, Bash stays available and each call is vetted by the runner
+        # (workflow policy, or the read-only shell allowlist for team roles); otherwise Bash is removed outright.
+        shell_vetted = (workflow_read_only or read_only_shell) and use_stdio
+        denied_tools = 'Edit,Write,MultiEdit,NotebookEdit' if shell_vetted else 'Bash,Edit,Write,NotebookEdit'
         command += ['--disallowedTools', denied_tools]
     if model:
         command += ['--model', model]
@@ -457,6 +591,7 @@ class CliTurnRunner:
         ticket_ttl=None,
         cancel_grace=2.5,
         read_only_tool_denial=None,
+        read_only_shell=False,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
@@ -467,6 +602,7 @@ class CliTurnRunner:
         self.clean_prompt = clean_prompt
         self.read_only = bool(read_only)
         self.read_only_tool_denial = read_only_tool_denial
+        self.read_only_shell = bool(read_only_shell)
         self.active_turn_id = turn_id or f'{provider}-{uuid.uuid4().hex[:12]}'
         self.data_dir = Path(data_dir) if data_dir else None
         self.on_change = on_change or (lambda *a, **k: None)
@@ -673,6 +809,22 @@ class CliTurnRunner:
                     'behavior': 'allow', 'updatedInput': tool_input,
                 }
                 self._send_control_response(request_id, decision)
+            except RuntimeError:
+                pass
+            return
+
+        if self.read_only and self.read_only_shell and tool_name != 'AskUserQuestion':
+            command = tool_input.get('command') if isinstance(tool_input.get('command'), str) else ''
+            allowed = (
+                tool_name in CLAUDE_READ_ONLY_SHELL_ALLOWED_TOOLS
+                or (tool_name == 'Bash' and is_read_only_shell_command(command))
+            )
+            try:
+                self._send_control_response(
+                    request_id,
+                    {'behavior': 'allow', 'updatedInput': tool_input} if allowed
+                    else {'behavior': 'deny', 'message': READ_ONLY_SHELL_DENIED},
+                )
             except RuntimeError:
                 pass
             return

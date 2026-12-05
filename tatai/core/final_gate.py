@@ -151,6 +151,32 @@ def _nonneg_int(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+# Paths where even a tiny diff must not bypass every independent check (auth, permissions, payments, secrets,
+# state machines, schema migrations, deploy/CI). Matched on path tokens so `author.py` does not hit `auth`.
+_SENSITIVE_PATH_RE = re.compile(
+    r'(?:^|[^a-z0-9])(?:'
+    r'auth|authn|authz|oauth|sso|login|logout|signin|signup|passwords?|credentials?|secrets?|tokens?|jwt|'
+    r'permissions?|acl|rbac|privileges?|policy|policies|security|crypto|encrypt\w*|'
+    r'payments?|billing|checkout|invoices?|refunds?|wallets?|subscriptions?|pricing|orders?|'
+    r'state_?machines?|fsm|migrations?|deploy\w*|\.github|workflows?|dockerfile|k8s|helm|terraform'
+    r')(?:$|[^a-z0-9])'
+)
+
+
+def _changed_path(path):
+    return str(path).removesuffix(' (已删除/还原)').strip()
+
+
+def has_sensitive_changes(changed_files):
+    """Whether any changed path touches auth/permission/payment/secret/state-machine/migration/deploy code."""
+    for path in changed_files or ():
+        # Split camelCase so `AuthService.kt` / `paymentApi.ts` match like `auth_service` / `payment_api`.
+        norm = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', _changed_path(path)).lower()
+        if norm and _SENSITIVE_PATH_RE.search(norm):
+            return True
+    return False
+
+
 def _is_pure_doc_changes(changed_files):
     paths = [str(p).removesuffix(' (已删除/还原)').strip().lower() for p in (changed_files or ()) if str(p).strip()]
     return bool(paths) and all(path.endswith(_DOC_FILE_EXTENSIONS) for path in paths)
@@ -248,9 +274,11 @@ def classify_gate_mode(team_cfg, turn_ctx):
         return 'light' if reviewed_light_eligible else 'full'
 
     executed_roles = turn_ctx.get('executed_roles') or ()
+    sensitive = has_sensitive_changes(turn_ctx.get('changed_files'))
     if can_downgrade:
         if (
-            not unmet_required
+            not sensitive
+            and not unmet_required
             and len(executed_roles) <= 1
             and changed_file_count <= 2
             and changed_lines <= 40

@@ -39,6 +39,36 @@ _SHELL_TOOLS = frozenset({
     'writestdin', 'schedule', 'schedulejob',
 })
 _READONLY_REASON = '当前为研发工作流只读阶段，禁止使用写入或命令执行工具。'
+_ROLE_READONLY_REASON = '当前编队角色为只读（调研/规划/审查）：禁止写入文件，命令仅放行只读查询与测试（git diff/status/log、ls、cat、rg、grep 等）。'
+_READ_ONLY_ACTION_SUFFIXES = ('#research', '#review', '#plan')
+
+
+def _team_role_read_only(event, config, role_id, role_key, slot):
+    """Whether the acting team role is read-only, so host hooks enforce it rather than prompts alone.
+
+    Covers cold start (launch record flag), routed read-only modes (binding suffix / active slot) and roles
+    configured read-only in the team.
+    """
+    if event.get('team_role_read_only') is True:
+        return True
+    if isinstance(slot, dict) and slot.get('read_only'):
+        return True
+    for key in (role_key, event.get('team_role_id')):
+        if isinstance(key, str) and key.endswith(_READ_ONLY_ACTION_SUFFIXES):
+            return True
+    spec = next((r for r in config.get('roles', []) if r.get('id') == role_id), None) if role_id else None
+    return bool(spec and spec.get('permission_mode') == 'read_only')
+
+
+def _read_only_shell_input(tool_input):
+    if not isinstance(tool_input, dict):
+        return False
+    command = next((tool_input[k] for k in ('command', 'CommandLine', 'commandLine', 'cmd')
+                    if isinstance(tool_input.get(k), str)), None)
+    if not command:
+        return False
+    from cli_turn_runner import is_read_only_shell_command
+    return is_read_only_shell_command(command)
 
 
 def _session_key(event):
@@ -154,6 +184,9 @@ def _payload(board, event, provider, host_root):
         workflow_request_id=workflow_id if isinstance(workflow_id, str) and workflow_id.startswith('workflow_') else None,
         turn_id=turn_id, is_team_session=bool(team), team_role_id=role_id,
         is_coordinator=coordinator, team_turn_read_only=bool(state.get('turn_read_only')),
+        team_role_read_only=bool(team) and provider == 'antigravity' and _team_role_read_only(
+            event, config, role_id, role_key, slot_for_worker,
+        ),
     )
     if team and subagent:
         payload['archive_mode'] = 'read_only'
@@ -398,7 +431,10 @@ def request_policy(board, event, *, require_response=False):
             _policy_guard(board, key).tool_progress()
         return {}
     payload = _payload(board, event, *key[:2])
-    read_only = payload['workflow_read_only'] or payload['team_turn_read_only']
+    role_read_only = payload.get('team_role_read_only') and not (
+        payload['workflow_read_only'] or payload['team_turn_read_only']
+    )
+    read_only = payload['workflow_read_only'] or payload['team_turn_read_only'] or bool(role_read_only)
     enforce_policy = require_response or read_only
     tool_name = re.split(r'__|\.', str(payload['tool_name'] or ''))[-1].lower()
     tool = re.sub(r'[^a-z0-9]', '', tool_name)
@@ -444,7 +480,12 @@ def request_policy(board, event, *, require_response=False):
             guard.update_entry(event, policy_available, disabled, require_response, result.get('context'))
         if require_response and not policy_available:
             result['block'] = _READONLY_REASON
-        elif name == 'PreToolUse' and read_only and (
+        elif name == 'PreToolUse' and role_read_only and (
+            tool in _FILE_MUTATING_TOOLS
+            or (tool in _SHELL_TOOLS and not _read_only_shell_input(payload.get('tool_input')))
+        ):
+            result['block'] = _ROLE_READONLY_REASON
+        elif name == 'PreToolUse' and read_only and not role_read_only and (
             tool in _FILE_MUTATING_TOOLS or (tool in _SHELL_TOOLS and not policy_available)
         ):
             result['block'] = _READONLY_REASON

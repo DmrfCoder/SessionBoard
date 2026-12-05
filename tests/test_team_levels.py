@@ -726,11 +726,15 @@ class TeamLevelTests(unittest.TestCase):
         route = orchestrator._apply_level_and_mode_routing
         light, dev, reviewer = (self.roles[key] for key in ('1-2', '2-1', '2-2'))
         research = route(light, action_mode='research')
-        self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research', host='antigravity',
-                                        harness='auto', model='gemini-4-neon-medium', effort='medium',
+        # Research keeps the configured host/model/effort; only read-only/fresh constraints are applied.
+        self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research',
                                         permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
                                         phase_label='只读调研', worker_binding_role_id='1-2#research'))
-        self.assertNotIn('worker_binding_role_id', route(reviewer, action_mode='research'))
+        self.assertEqual((research['host'], research['model']), (light['host'], light['model']))
+        reviewer_research = route(reviewer, action_mode='research')
+        self.assertEqual((reviewer_research['host'], reviewer_research['model']), (reviewer['host'], reviewer['model']))
+        read_only_role = dict(light, id='scout', permission_mode='read_only')
+        self.assertNotIn('worker_binding_role_id', route(read_only_role, action_mode='research'))
         down = route(dev, level_override='1-2', action_mode='code')
         self.assertEqual((down['effort'], down['effective_level'], down['phase_label']), ('medium', '1-2', '轻量修改'))
         self.assertEqual(route(light, level_override='2-1')['effort'], 'high')
@@ -1147,14 +1151,15 @@ class TeamLevelTests(unittest.TestCase):
         workers = teams.get_team_session(self.sid)['workers']
         self.assertEqual(workers['1-2']['worker_session_id'], 'codex-worker')
         self.assertEqual(workers['1-2#research']['worker_session_id'], 'agy-worker')
-        self.assertEqual(observed['active_role_host'], 'antigravity')
+        # Research runs on the role's own configured host (1-2 is Codex here), on a separate binding.
+        self.assertEqual(observed['active_role_host'], self.roles['1-2']['host'])
         ledger = teams.list_ledger_entries(self.sid)
         handoff = next(entry for entry in ledger if entry['entry_kind'] == 'handoff')
         reply = next(entry for entry in ledger if entry['entry_kind'] == 'role_reply' and entry['role_id'] == '1-2')
         for meta in (observed['active_roles'][0], handoff['meta'], reply['meta']):
             self.assertEqual({key: meta[key] for key in ('role_level', 'effective_level', 'action_mode', 'phase_label')},
                              {'role_level': '1-2', 'effective_level': '2-1', 'action_mode': 'research', 'phase_label': '只读调研'})
-        self.assertEqual(handoff['meta']['to_host'], 'antigravity')
+        self.assertEqual(handoff['meta']['to_host'], self.roles['1-2']['host'])
 
     def test_self_review_blocked_after_actual_write_and_independent_review_allowed(self):
         board, repo = self._flow_fixture()
@@ -1362,7 +1367,7 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertIn('已阻止 @2-1 审查自己在本轮的改动', instruction)
                 return '完成', None
             self.assertEqual((role['host'], role['effective_level'], role['action_mode']),
-                             ('antigravity', '2-1', 'research'))
+                             (self.roles['1-2']['host'], '2-1', 'research'))
             return '完成调研', 'research-worker'
 
         remaining_item = remaining[0]

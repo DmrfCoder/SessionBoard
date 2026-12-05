@@ -167,6 +167,28 @@ class FinalGateTests(unittest.TestCase):
             acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
         ), 'full')
 
+    def test_small_change_to_sensitive_path_never_skips_gate(self):
+        def classify(files, lines=15):
+            return final_gate.classify_gate_mode(self.cfg, {
+                'executed_roles': ['2-2'], 'changed_files': files,
+                'changed_file_count': len(files), 'changed_lines': lines, 'has_passing_verification': True,
+            })
+
+        for files in (
+            ['src/auth/session_guard.py'], ['app/services/AuthService.kt'], ['api/paymentApi.ts'],
+            ['server/permissions.py', 'tests/test_permissions.py'], ['db/migrations/0042_add_col.sql'],
+            ['.github/workflows/release.yml'], ['src/order_state_machine.ts'], ['config/secrets.example.env'],
+        ):
+            with self.subTest(files=files):
+                self.assertTrue(final_gate.has_sensitive_changes(files))
+                self.assertEqual(classify(files), 'light')
+        for files in (['docs/author.md'], ['src/ui/Button.tsx'], ['installer.py', 'test_installer.py'],
+                      ['web/src/orderly_list.js']):
+            with self.subTest(files=files):
+                self.assertFalse(final_gate.has_sensitive_changes(files))
+                self.assertEqual(classify(files), 'skip')
+        self.assertTrue(final_gate.has_sensitive_changes(['src/auth.py (已删除/还原)']))
+
     def test_normalize_config(self):
         self.assertEqual(teams.DEFAULT_FINAL_GATE['effort'], 'medium')
         self.assertEqual(teams.normalize_final_gate(None), teams.DEFAULT_FINAL_GATE)

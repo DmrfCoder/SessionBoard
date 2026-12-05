@@ -1711,6 +1711,9 @@ def _launch_or_resume_claude_worker(
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only'
     workflow_read_only = bool(role.get('workflow_read_only'))
+    # Read-only team roles (reviewers, researchers) keep a vetted Bash for git diff / status / tests
+    # instead of losing the shell entirely; file-writing tools stay blocked.
+    read_only_shell = read_only and not workflow_read_only
     model = role.get('model') or None
     effort = role.get('effort') or None
     try:
@@ -1727,7 +1730,7 @@ def _launch_or_resume_claude_worker(
         teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'claude', native)
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        tier = TIER_ASK if workflow_read_only else perms.effective_tier_for('claude_cli')
+        tier = TIER_ASK if (workflow_read_only or read_only_shell) else perms.effective_tier_for('claude_cli')
         use_stdio = (tier != TIER_TURBO) or perms.configured
 
         def workflow_tool_denial(sid, native_id, tool_name, tool_input):
@@ -1748,6 +1751,7 @@ def _launch_or_resume_claude_worker(
             permission_tier=tier,
             stdio_control=use_stdio,
             workflow_read_only=workflow_read_only,
+            read_only_shell=read_only_shell,
         )
         now = time.time()
         turn_id = f'claude-team-{native[:8]}'
@@ -1765,6 +1769,7 @@ def _launch_or_resume_claude_worker(
             prompt=prompt_with_imgs if use_stdio else None,
             read_only=read_only,
             read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
+            read_only_shell=read_only_shell,
             permission_tier=tier,
             stdio_control=use_stdio,
             approval_store=approvals,
@@ -1831,6 +1836,7 @@ def _launch_or_resume_claude_worker(
         stage=None,
         task=wtask_copy,
         workflow_read_only=workflow_read_only,
+        read_only_shell=read_only_shell,
     )
     return worker_sid, baseline_count, 'cli'
 
@@ -1937,6 +1943,7 @@ def _launch_or_resume_antigravity_worker(
                     'team_is_coordinator': bool(is_coordinator),
                     'team_archive_mode': archive_mode,
                     'team_mode': team_mode,
+                    **({'team_read_only': True} if read_only else {}),
                     'team_role_spec': dict(team_role_spec, harness='app'),
                     'excluded_conv_ids': excluded_conv_ids,
                     **({'model': model} if model else {}),
@@ -2340,6 +2347,7 @@ def _make_active_role_slot(
         'brief': brief or '',
         'started_at': slot_started,
         **_role_routing_metadata(role, phase_label),
+        **({'read_only': True} if role.get('permission_mode') == 'read_only' else {}),
     }
     clean_slot_id = slot_id.strip() if isinstance(slot_id, str) and slot_id.strip() else None
     if clean_slot_id:
@@ -4745,10 +4753,12 @@ def _apply_level_and_mode_routing(target_role, *, level_override=None, action_mo
         role['action_mode'] = action
 
     if action == 'research':
-        if role['host'] != 'antigravity':
+        # Research keeps the role's configured host/model/effort (what the settings panel shows is what runs);
+        # only the mode-specific constraints apply. A writable role gets a separate binding so the read-only
+        # research session never replaces its normal worker session.
+        if role.get('permission_mode') != 'read_only':
             role['worker_binding_role_id'] = f"{role['id']}#research"
-        role.update(host='antigravity', harness='auto', model='gemini-4-neon-medium',
-                    effort='medium', permission_mode='read_only', archive_mode='read_only',
+        role.update(permission_mode='read_only', archive_mode='read_only',
                     session_policy='fresh', phase_label='只读调研')
     elif action == 'plan':
         role.update(permission_mode='read_only', archive_mode='read_only', phase_label='方案规划')
