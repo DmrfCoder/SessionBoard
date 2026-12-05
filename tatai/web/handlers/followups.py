@@ -1,5 +1,6 @@
 """HTTP handlers for board follow-ups across hosts: send, queue, cancel, interrupt, questions,
 approvals and the confirmation gate."""
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -22,7 +23,10 @@ import session_hosts
 
 from tatai import paths
 from tatai.core import teams
-from tatai.core.dispatch import dispatch_ready_cli_followups, launch_cli_followup_spec, resolve_session_confirmation
+from tatai.core.dispatch import (
+    dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups, launch_cli_followup_spec,
+    resolve_session_confirmation,
+)
 from tatai.core.followup_state import (
     MAX_QUEUED_FOLLOWUPS,
     _clear_settled_followup,
@@ -40,7 +44,6 @@ from tatai.core.uploads import MAX_MESSAGE_IMAGES, followup_image_paths, uploade
 from tatai.web.handlers import workflow as workflow_api
 from tatai.hosts.antigravity.app import (
     direct_bridge_available,
-    dispatch_antigravity_sidecar_followup,
     start_direct_antigravity_send,
     wake_antigravity_app,
     wake_antigravity_app_async,
@@ -49,6 +52,7 @@ from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops
 from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree, worktree_store
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
 CODEX_CLI_NATIVE_STOP_HINT = '该会话正在终端命令行中运行，无法通过桌面端通道中断，请在对应终端按 Ctrl+C 停止'
@@ -210,8 +214,25 @@ class FollowupHandlers:
                 self.send_json(404, {'error': 'task not observed'})
                 return
             if _is_app_bridge(bridge):
-                if bridge.pending_questions():
+                pending_bridge_qs = bridge.pending_questions()
+                if pending_bridge_qs:
+                    req_qid = payload.get('question_id') if isinstance(payload, dict) else None
+                    matched_q = next(
+                        (q for q in pending_bridge_qs if isinstance(q, dict) and q.get('id') == req_qid),
+                        pending_bridge_qs[0] if isinstance(pending_bridge_qs[0], dict) else None,
+                    )
                     result = bridge.answer_question(payload)
+                    try:
+                        teams.record_user_question_confirmation(
+                            session_id,
+                            payload.get('answers') if isinstance(payload, dict) else None,
+                            questions=(matched_q or {}).get('questions'),
+                            source='board',
+                            provider='codex',
+                            ticket_id=req_qid,
+                        )
+                    except Exception:
+                        pass
                     with self.server.lock:
                         _clear_settled_followup(self.server, session_id)
                     svc = getattr(self.server, '_feishu_service', None)
@@ -222,8 +243,31 @@ class FollowupHandlers:
                 was_expired = getattr(bridge, 'was_question_expired', None)
                 if callable(was_expired) and was_expired(payload.get('question_id') if isinstance(payload, dict) else None):
                     raise BridgeError('此问题已回答或已过期，请刷新看板')
+            matched_native_q = None
+            try:
+                req_qid = payload.get('question_id') if isinstance(payload, dict) else None
+                native_res = self.server.questions.for_session(session_id)
+                native_qs = native_res.get('questions') if isinstance(native_res, dict) else []
+                if isinstance(native_qs, list) and native_qs:
+                    matched_native_q = next(
+                        (q for q in native_qs if isinstance(q, dict) and q.get('id') == req_qid),
+                        native_qs[0] if isinstance(native_qs[0], dict) else None,
+                    )
+            except Exception:
+                matched_native_q = None
             result = self.server.questions.answer(session_id, payload)
             if result.get('ok'):
+                try:
+                    teams.record_user_question_confirmation(
+                        session_id,
+                        payload.get('answers') if isinstance(payload, dict) else None,
+                        questions=(matched_native_q or {}).get('questions'),
+                        source='board',
+                        provider='codex_app',
+                        ticket_id=payload.get('question_id') if isinstance(payload, dict) else None,
+                    )
+                except Exception:
+                    pass
                 with self.server.lock:
                     _clear_settled_followup(self.server, session_id)
                 svc = getattr(self.server, '_feishu_service', None)
@@ -240,14 +284,24 @@ class FollowupHandlers:
     def handle_interrupt(self, session_id):
         from tatai.core import team_orchestrator
         if teams.is_team_session(session_id):
+            payload = {}
             try:
-                self.read_browser_json(1024)
+                raw_payload = self.read_browser_json(1024)
+                if isinstance(raw_payload, dict):
+                    payload = raw_payload
             except PermissionError:
                 self.send_json(403, {'error': 'origin'})
                 return
             except (ValueError, TypeError, json.JSONDecodeError):
                 pass
-            res = team_orchestrator.interrupt_team_session(self.server, session_id)
+            if payload.get('cancel') is True:
+                with self.server.lock:
+                    antigravity_stops(self.server).pop(session_id, None)
+                    claude_stops(self.server).pop(session_id, None)
+                self.server.bump_event_seq()
+                self.send_json(200, {'ok': True, 'canceled': True, 'notice': '已取消停止请求。'})
+                return
+            res = team_orchestrator.interrupt_team_session(self.server, session_id, force=payload.get('force') is True)
             self.send_json(200, res)
             return
         session_id = teams.resolve_single_model_target(session_id) or session_id
@@ -260,6 +314,10 @@ class FollowupHandlers:
             return
         if provider == 'trae':
             now = time.time()
+            try:
+                session_hosts.close_open_turns(session_id)
+            except Exception:
+                pass
             with self.server.lock:
                 task = self.server.sessions.get(session_id)
                 if isinstance(task, dict) and task.get('status') == 'running':
@@ -397,9 +455,11 @@ class FollowupHandlers:
                     )
                 elif state.get('client_request_id') == canceled_id:
                     state.update(status='canceled', notice='已取消排队的追问', updated_at=time.time())
-        followup_outbox.sync_from_followup(session_id, canceled_id, status='canceled')
-        if explicit_id is not None:
-            followup_outbox.dismiss(session_id, canceled_id)
+            followup_outbox.sync_from_followup(session_id, canceled_id, status='canceled')
+            if explicit_id is not None or provider == 'team':
+                followup_outbox.dismiss(session_id, canceled_id)
+        if provider == 'team':
+            self.server.bump_event_seq()
         public_followup, outbox_items, _ = self._session_followup_payload(session_id)
         self.send_json(200, {
             'ok': True,
@@ -430,7 +490,14 @@ class FollowupHandlers:
                 self.send_json(400, {'error': '追问内容不能为空'})
                 return
             quote_val = existing.get('quote')
-            if image_tool:
+            img_ids = [Path(p).name for p in img_paths if isinstance(p, (str, Path)) and str(p).strip()]
+            is_team = provider == 'team'
+            if is_team:
+                guest_name = existing.get('guest_name')
+                if guest_name and cleaned:
+                    cleaned = _decorate_guest_prompt(cleaned, guest_name)
+                base_q = quoted_followup(cleaned, quote_val)
+            elif image_tool:
                 base_q = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths, tool=image_tool), quote_val))
             else:
                 base_q = with_reply_language(quoted_followup(image_prompt(cleaned, img_paths), quote_val))
@@ -445,14 +512,33 @@ class FollowupHandlers:
                 spec['clean_prompt'] = cleaned
                 spec['raw_prompt'] = req_prompt
                 spec['prompt'] = antigravity_queue.delivery_text(req_prompt, req_id) if is_sidecar else req_prompt
+            if is_team:
+                # Outbox upsert preserves the original content of an existing receipt.
+                if followup_outbox.has_request(session_id, req_id):
+                    with closing(session_hosts.database()) as db:
+                        updated_rows = db.execute(
+                            "UPDATE board_outbox SET text=?, updated_at=? "
+                            "WHERE session_id=? AND request_id=? AND state='queued'",
+                            (cleaned, time.time(), session_id, req_id),
+                        ).rowcount
+                    if not updated_rows:
+                        self.send_json(409, {'error': '该排队消息已发出或不存在'})
+                        return
+                    followup_outbox._bump_cache()
+                else:
+                    followup_outbox.upsert(
+                        req_id, session_id, provider, cleaned, image_ids=img_ids,
+                        quote=quote_val, state='queued', now=existing.get('created_at'),
+                    )
             updated = update_queued_cli_followup(self.server, session_id, req_id, _apply)
             state = self.server.followups.get(session_id)
             if updated and state and state.get('status') == 'waiting_session' and state.get('client_request_id') == req_id:
                 state.update(original_prompt=cleaned, updated_at=time.time())
-            img_ids = [Path(p).name for p in img_paths if isinstance(p, (str, Path)) and str(p).strip()]
             model = updated.get('model') if updated else None
             effort = updated.get('effort') if updated else None
-        if updated:
+        if updated and is_team:
+            self.server.bump_event_seq()
+        elif updated:
             followup_outbox.upsert(
                 req_id,
                 session_id,
@@ -474,12 +560,22 @@ class FollowupHandlers:
         })
 
     def _send_now_queued_cli_followup(self, session_id, provider, payload):
+        from tatai.core import team_orchestrator
+
         req_id = payload.get('send_now')
         if not isinstance(req_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', req_id):
             self.send_json(400, {'error': '无效的排队消息 ID'})
             return
         dispatch_now = False
         with self.server.lock:
+            if provider == 'team':
+                specs = queued_followups_list(self.server, session_id)
+                if any(spec.get('request_id') == req_id for spec in specs):
+                    for spec in specs:
+                        if spec.get('request_id') == req_id:
+                            spec['auto_dispatch_on_stop'] = True
+                        else:
+                            spec.pop('auto_dispatch_on_stop', None)
             promoted = promote_queued_cli_followup(self.server, session_id, req_id)
             if promoted is None:
                 self.send_json(409, {'error': '该排队消息已发出或不存在'})
@@ -497,17 +593,41 @@ class FollowupHandlers:
                 isinstance(state, dict)
                 and (state.get('status') in {'starting', 'running', 'waiting_relay', 'needs_approval'} or state.get('confirmation_pending'))
             )
-            dispatch_now = bool(task and task.get('status') == 'completed' and not busy_followup)
+            if provider == 'team':
+                tstate = (teams.get_team_session(session_id) or {}).get('state') or {}
+                dispatch_now = (
+                    not team_orchestrator.is_team_run_active(session_id)
+                    and tstate.get('status') not in {'running', 'paused_checkpoint'}
+                    and (task or {}).get('status') != 'running'
+                )
+            else:
+                dispatch_now = bool(task and task.get('status') == 'completed' and not busy_followup)
         if dispatch_now:
-            dispatch_ready_cli_followups(self.server)
+            if provider == 'team':
+                dispatch_ready_cli_followups(self.server, team_session_id=session_id)
+            else:
+                dispatch_ready_cli_followups(self.server)
+        if provider == 'team':
+            self.server.bump_event_seq()
         public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+        queued = self._public_queued_messages(session_id)
+        if provider == 'team':
+            still_queued = any(item['request_id'] == req_id for item in queued)
+            receipt = followup_outbox.request_status(session_id, req_id) or {}
+            dispatched = not still_queued and receipt.get('status') == 'delivered'
+            need_interrupt = still_queued and (
+                not dispatch_now or team_orchestrator.is_team_run_active(session_id)
+            )
+        else:
+            dispatched = dispatch_now
+            need_interrupt = not dispatch_now
         self.send_json(200, {
             'ok': True,
             'promoted': req_id,
-            'dispatched': dispatch_now,
-            'need_interrupt': not dispatch_now,
+            'dispatched': dispatched,
+            'need_interrupt': need_interrupt,
             'followup': public_followup,
-            'queued_messages': self._public_queued_messages(session_id),
+            'queued_messages': queued,
             'outbox': outbox_items,
         })
 
@@ -753,7 +873,10 @@ class FollowupHandlers:
                 )
             )
             if use_app_sidecar:
-                sidecar_envelope = antigravity_queue.delivery_text(request_prompt, request_id)
+                record = bound_worktree(self.server, session_id)
+                sidecar_envelope = antigravity_queue.delivery_text(
+                    antigravity_worktree_prompt(request_prompt, record), request_id,
+                )
                 spec = {
                     'provider': 'antigravity',
                     'transport': 'app_sidecar',
@@ -798,7 +921,7 @@ class FollowupHandlers:
                         task.pop('last_event', None)
                     sidecar_job_id = 'sc_' + secrets.token_hex(8)
                     sidecar_native_id = task.get('native_session_id') or session_id
-                    sidecar_cwd = task.get('cwd')
+                    sidecar_cwd = record['repo_root'] if record else task.get('cwd')
                     self.server.followups[session_id] = {
                         'status': 'starting' if sidecar_connected else 'waiting_relay',
                         'notice': None if sidecar_connected else '正在连接 Antigravity 桌面端桥接…',
@@ -948,9 +1071,21 @@ class FollowupHandlers:
 
     def handle_followup(self, session_id, *, workflow=None):
         from tatai.core import team_orchestrator
+        with self.server.lock:
+            task = self.server.sessions.get(session_id) or {}
+            wait_status = (task.get('worktree_wait') or {}).get('status')
+        if wait_status in {'waiting', 'dispatching', 'promoted', 'dispatched', 'cancelled', 'failed'}:
+            waiter = worktree_store(self.server).get_waiter(session_id)
+            if waiter and not waiter['payload'].get('bound_session_id'):
+                self.send_json(409, {'error': '会话尚未启动，请等待主目录空闲或使用 Worktree 启动'})
+                return
         guest_ctx = self._guest_followup_context(session_id)
         if guest_ctx and guest_ctx.get('denied'):
             self.send_json(403, {'error': '该分享链接为仅查看模式，无法发送追问'})
+            return
+        record = bound_worktree(self.server, session_id, include_inactive=True)
+        if record and not Path(record['worktree_path']).is_dir():
+            self.send_json(409, {'error': '此会话的 Worktree 目录已不可用'})
             return
         if workflow is None and teams.is_team_session(session_id):
             try:
@@ -970,6 +1105,16 @@ class FollowupHandlers:
                 dismiss_id = payload.get('dismiss') if 'dismiss' in payload else payload.get('dismiss_request_id')
                 self._handle_dismiss_outbox(session_id, dismiss_id)
                 return
+            if payload.get('cancel') or 'edit_queued' in payload or 'send_now' in payload:
+                if guest_ctx is not None:
+                    self.send_json(403, {'error': '访客无权管理排队消息'})
+                elif payload.get('cancel'):
+                    self._cancel_queued_cli_followup(session_id, 'team', request_id=payload.get('request_id'))
+                elif 'edit_queued' in payload:
+                    self._edit_queued_cli_followup(session_id, 'team', payload)
+                else:
+                    self._send_now_queued_cli_followup(session_id, 'team', payload)
+                return
             if guest_ctx is not None:
                 if payload.get('resume_checkpoint'):
                     self.send_json(403, {'error': '访客无权操作协同检查点'})
@@ -978,8 +1123,11 @@ class FollowupHandlers:
                     self.send_json(403, {'error': '多 Agent 协同会话暂仅支持「完全信任」或「仅查看」模式分享'})
                     return
             try:
-                prompt = (payload.get('prompt') or '').strip()
+                prompt = payload.get('prompt') or ''
                 image_ids = payload.get('image_ids', [])
+                if not isinstance(prompt, str):
+                    raise ValueError('prompt')
+                prompt = prompt.strip()
                 if not isinstance(image_ids, list) or len(image_ids) > 4 or any(not isinstance(x, str) for x in image_ids):
                     raise ValueError('image_ids')
                 image_paths = [uploaded_image_path(session_id, item) for item in image_ids]
@@ -991,24 +1139,73 @@ class FollowupHandlers:
                 if guest_ctx and prompt:
                     prompt = _decorate_guest_prompt(prompt, guest_ctx['guest_name'])
                 request_id = payload.get('client_request_id') or str(uuid.uuid4())
+                if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{4,100}', request_id):
+                    raise ValueError('client_request_id')
                 quote = payload.get('quote')
-                effective_prompt = quoted_followup(prompt, quote) if quote and prompt else prompt
-                req_id = team_orchestrator.start_team_turn(
-                    self.server,
-                    session_id,
-                    prompt=effective_prompt,
-                    image_paths=image_paths,
-                    image_ids=image_ids,
-                    quote=quote,
-                    request_id=request_id,
-                    resume_checkpoint=resume_cp,
-                )
+                effective_prompt = quoted_followup(prompt, quote)
+                with self.server.lock:
+                    task = self.server.sessions.get(session_id)
+                    if task is None:
+                        self.send_json(404, {'error': '任务未被看板收录'})
+                        return
+                    pending = queued_followups_list(self.server, session_id)
+                    queued = not resume_cp and any(spec.get('request_id') == request_id for spec in pending)
+                    duplicate = queued or (
+                        not resume_cp and f'{session_id}:{request_id}' in self.server.followup_requests
+                    )
+                    if not duplicate:
+                        state = (teams.get_team_session(session_id) or {}).get('state') or {}
+                        queued = not resume_cp and (
+                            bool(pending)
+                            or state.get('status') == 'running'
+                            or task.get('status') == 'running'
+                            or team_orchestrator.is_team_run_active(session_id)
+                        )
+                        if not queued:
+                            try:
+                                request_id = team_orchestrator.start_team_turn(
+                                    self.server, session_id,
+                                    prompt=effective_prompt, display_text=prompt,
+                                    image_paths=image_paths, image_ids=image_ids, quote=quote,
+                                    request_id=request_id, resume_checkpoint=resume_cp,
+                                )
+                            except team_orchestrator.TeamBusyError:
+                                if resume_cp:
+                                    raise
+                                queued = True
+                        if queued:
+                            if len(pending) >= MAX_QUEUED_FOLLOWUPS:
+                                self.send_json(409, {'error': f'最多同时排队 {MAX_QUEUED_FOLLOWUPS} 条追问'})
+                                return
+                            now = time.time()
+                            spec = {
+                                'provider': 'team',
+                                'team_turn': True,
+                                'request_id': request_id,
+                                'prompt': effective_prompt,
+                                'clean_prompt': prompt,
+                                'image_paths': [str(p) for p in image_paths],
+                                'image_ids': list(image_ids),
+                                'quote': quote,
+                                'created_at': now,
+                            }
+                            if guest_ctx:
+                                spec.update(guest_name=guest_ctx['guest_name'], guest_tool_policy=guest_ctx['tool_policy'])
+                            followup_outbox.upsert(
+                                request_id, session_id, 'team', prompt,
+                                image_ids=image_ids, quote=quote, state='queued', now=now,
+                            )
+                            enqueue_cli_followup(self.server, session_id, spec)
+                            self.server.record_followup_request(session_id, request_id)
+                            self.server.bump_event_seq()
                 public_followup, outbox_items, _ = self._session_followup_payload(session_id)
                 self.send_json(202, {
                     'ok': True,
-                    'client_request_id': req_id,
-                    'queued': False,
+                    'client_request_id': request_id,
+                    'queued': queued,
+                    **({'duplicate': True} if duplicate else {}),
                     'followup': public_followup,
+                    'queued_messages': self._public_queued_messages(session_id),
                     'outbox': outbox_items,
                 })
             except ValueError as exc:
@@ -1304,6 +1501,17 @@ class FollowupHandlers:
                 except Exception:
                     ans_ok = False
                 if ans_ok:
+                    try:
+                        teams.record_user_question_confirmation(
+                            session_id,
+                            ans_map,
+                            questions=codex_direct_q.get('questions'),
+                            source='board',
+                            provider='codex' if codex_bridge_ref is not None else 'codex_app',
+                            ticket_id=codex_direct_q.get('id'),
+                        )
+                    except Exception:
+                        pass
                     with self.server.lock:
                         self.server.record_followup_request(session_id, request_id)
                         _clear_settled_followup(self.server, session_id)

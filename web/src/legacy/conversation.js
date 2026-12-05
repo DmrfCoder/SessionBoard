@@ -82,6 +82,147 @@ function conversationIsRunning(task,status){
   return task?.team?.enabled?task.team.status==='running':task?.status==='running'||['starting','running'].includes(status)
 }
 
+const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error']);
+const teamProcessKinds=new Set(['process','thinking','tool']);
+
+function isTeamOrchestrationItem(item){
+  const meta=item.team_meta;
+  const kind=meta?.kind||item.kind;
+  if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
+  if(kind==='gate')return ['PASS','REJECT'].includes(meta?.gate_verdict??item.gate_verdict);
+  if(kind==='role_live')return item.phase!=='final_answer'||meta?.is_intermediate===true;
+  return kind==='handoff'||kind==='plan'||((!kind||kind==='role_reply')&&meta?.is_intermediate===true)
+}
+
+// Retain existing nodes and loaded images; only insert/remove changed children.
+function syncConversationChildren(parent,nodes){
+  let cursor=parent.firstChild;
+  for(const node of nodes){
+    if(node===cursor)cursor=cursor.nextSibling;else parent.insertBefore(node,cursor)
+  }
+  while(cursor){const next=cursor.nextSibling;cursor.remove();cursor=next}
+}
+
+function renderTeamOrchestrationGroup(groups,nodes,inProgress,keep){
+  const foldKey='team-orch:'+selected+':'+groups[0].start;
+  keep.add(foldKey);
+  let cached=messageNodes.get(foldKey);
+  if(!cached){
+    const node=document.createElement('details');
+    node.className='team-orchestration-group';
+    node.dataset.foldKey=foldKey;
+    node.dataset.scrollKey=foldKey;
+    const summary=document.createElement('summary');
+    summary.className='team-orchestration-summary';
+    const title=document.createElement('span');
+    title.className='team-orchestration-title';
+    const count=document.createElement('span');
+    count.className='team-orchestration-count';
+    const metrics=document.createElement('span');
+    metrics.className='team-orchestration-metrics';
+    const action=document.createElement('span');
+    action.className='team-orchestration-action';
+    action.setAttribute('aria-hidden','true');
+    const expand=document.createElement('span');
+    expand.textContent=uiText('common.expand','展开');
+    const collapse=document.createElement('span');
+    collapse.textContent=uiText('common.collapse','收起');
+    action.append(expand,collapse);
+    summary.append(title,count,metrics,action);
+    const body=document.createElement('div');
+    body.className='team-orchestration-body';
+    node.append(summary,body);
+    const rememberOpen=()=>{
+      if(node.open===cached.lastRenderedOpen)return;
+      cached.lastRenderedOpen=node.open;
+      if(cached.inProgress)cached.liveManualOpen=node.open;
+      else writeFoldExpanded(foldKey,node.open);
+    };
+    cached={node,title,count,metrics,body,rememberOpen,lastRenderedOpen:node.open,liveManualOpen:null};
+    node.addEventListener('toggle',rememberOpen);
+    messageNodes.set(foldKey,cached);
+  }
+  // A click or jump can change open before the browser delivers its toggle event.
+  cached.rememberOpen();
+  const wasInProgress=cached.inProgress;
+  cached.inProgress=inProgress;
+  if(wasInProgress&&!inProgress){
+    cached.liveManualOpen=null;
+    writeFoldExpanded(foldKey,false);
+  }
+  const targetOpen=inProgress?(cached.liveManualOpen??true):readFoldExpanded(foldKey)===true;
+  cached.lastRenderedOpen=targetOpen;
+  if(cached.node.open!==targetOpen)cached.node.open=targetOpen;
+  let count=0,durationMs=0,tokens=0;
+  for(const [index,group] of groups.entries()){
+    count+=group.items.length;
+    for(const item of group.items){
+      const meta=item.team_meta;
+      const metrics=item.turn_metrics||meta?.turn_metrics;
+      const duration=Number(metrics?.duration_ms??meta?.duration_ms);
+      const tokenCount=Number(metrics?.tokens??metrics?.total_tokens??meta?.tokens);
+      if(Number.isFinite(duration)&&duration>0)durationMs+=duration;
+      if(Number.isFinite(tokenCount)&&tokenCount>0)tokens+=tokenCount;
+    }
+    if(group.process&&group.items.length>1){
+      const entries=nodes[index].querySelector('.process-list')?.children;
+      for(let i=1;i<(entries?.length||0);i++)entries[i].dataset.scrollKey='server-'+(group.start+i);
+    }
+  }
+  const title=inProgress?'编排进行中':'编排过程';
+  const countText=count+' 项';
+  const metricsText=[
+    durationMs&&typeof durationText==='function'?durationText(durationMs):'',
+    tokens&&typeof compactTokens==='function'?compactTokens(tokens):'',
+  ].filter(Boolean).join(' · ');
+  // Avoid replacing summary text nodes carrying an active chat-search highlight.
+  if(wasInProgress!==inProgress){
+    cached.node.dataset.running=inProgress?'1':'0';
+    cached.title.textContent=title;
+  }
+  if(cached.count.textContent!==countText)cached.count.textContent=countText;
+  if(cached.metrics.textContent!==metricsText)cached.metrics.textContent=metricsText;
+  syncConversationChildren(cached.body,nodes);
+  return cached.node
+}
+
+function hasTeamFinalReplyAfter(groups,end){
+  for(let i=end;i<groups.length;i++){
+    const group=groups[i];
+    if(group.optimistic||group.items[0]?.role==='user')break;
+    if(group.items.some(item=>{
+      const kind=item.team_meta?.kind||item.kind;
+      return item.role==='assistant'&&item.phase==='final_answer'&&item.team_meta?.is_intermediate!==true&&
+        !teamConversationCards.has(kind)&&!teamOrchestrationBoundaries.has(kind)&&
+        !teamOrchestrationBoundaries.has(item.kind);
+    }))return true;
+  }
+  return false
+}
+
+function groupTeamOrchestration(groups,nodes,liveGroup,keep){
+  const result=[];
+  let start=0;
+  while(start<groups.length){
+    let end=start,team=false;
+    // An ordinary process run joins only when it touches a team step in the same run.
+    while(groups[end]?.processLike||groups[end]?.orchestration){
+      team=team||groups[end].orchestration;
+      end++;
+    }
+    if(end===start)end++;
+    const children=nodes.slice(start,end);
+    if(team){
+      const steps=groups.slice(start,end);
+      const live=steps.at(-1)===liveGroup;
+      result.push(renderTeamOrchestrationGroup(steps,children,live&&!hasTeamFinalReplyAfter(groups,end),keep));
+    }else result.push(...children);
+    start=end;
+  }
+  return result
+}
+
 function renderConversation(){
   if(!selected)return;
   const currentTask=tasks.find(x=>x.session_id===selected);
@@ -91,12 +232,30 @@ function renderConversation(){
   conversationScroller.beforeRender();
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
-  for(const [index,item] of serverMessages.entries()){
-    const isTeamCard=['handoff','checkpoint','plan','gate','mode_divider'].includes(item.team_meta?.kind);
+  for(const [index,rawItem] of serverMessages.entries()){
+    const kind=rawItem.team_meta?.kind||rawItem.kind;
+    const isTeamCard=teamConversationCards.has(kind);
+    const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
+    let item=rawItem;
+    if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
+      (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
+      item={...rawItem,team_meta:{...rawItem.team_meta,kind,gate_verdict:rawItem.team_meta?.gate_verdict??rawItem.gate_verdict}};
+    }else if(!isTeamCard&&rawItem.role==='assistant'&&boundary){
+      item={...rawItem,phase:'final_answer',team_meta:rawItem.team_meta?.is_intermediate
+        ?{...rawItem.team_meta,is_intermediate:false}:rawItem.team_meta};
+    }else if(kind==='role_reply'&&rawItem.phase!=='final_answer'){
+      item={...rawItem,phase:'final_answer'};
+    }
+    const orchestration=isTeamOrchestrationItem(item);
     const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
     if(item.kind==='compaction'&&last?.process)last.items.push(item);
-    else if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey)last.items.push(item);
-    else groups.push({key:'server-'+index,start:index,process,replySource,teamRoleKey,items:[item]});
+    else if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey){
+      last.items.push(item);
+      last.orchestration=last.orchestration||orchestration;
+    }else{
+      const processLike=process||(!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
+      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,items:[item]});
+    }
   }
   const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
   const sessionRunning=conversationIsRunning(currentTask,typeof followup!=='undefined'?followup?.status:null);
@@ -179,7 +338,8 @@ function renderConversation(){
     });
     groups.splice(at<0?groups.length:at,0,group)
   }
-  const nodes=[],keep=new Set();
+  let nodes=[];
+  const keep=new Set();
   const extraLastMs=typeof latestServerMessageMs==='function'?latestServerMessageMs(currentTask):0;
   const liveStaleSec=sessionRunning&&typeof runningStaleSeconds==='function'?runningStaleSeconds(currentTask,Date.now(),extraLastMs):0;
   const liveSubagents=sessionRunning&&typeof activeSubagentsOf==='function'?activeSubagentsOf(currentTask):[];
@@ -242,6 +402,10 @@ function renderConversation(){
     }
     nodes.push(cached.node);
   }
+  if(groups.some(group=>group.orchestration)){
+    const liveGroup=currentTask?.team?.enabled&&sessionRunning?lastServerGroup:null;
+    nodes=groupTeamOrchestration(groups,nodes,liveGroup,keep);
+  }
   if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){
     const subKey='live-subagents';
     keep.add(subKey);
@@ -274,12 +438,7 @@ function renderConversation(){
     }
   }
   if(!nodes.length)nodes.push(empty(uiText('conversation.empty','还没有可显示的文字消息。')));
-  // Retain existing nodes and loaded images; only insert/remove changed groups.
-  let cursor=messages.firstChild;
-  for(const node of nodes){
-    if(node===cursor)cursor=cursor.nextSibling;else messages.insertBefore(node,cursor)
-  }
-  while(cursor){const next=cursor.nextSibling;cursor.remove();cursor=next}
+  syncConversationChildren(messages,nodes);
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   conversationScroller.afterRender();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});

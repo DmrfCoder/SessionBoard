@@ -22,7 +22,7 @@ import session_hosts
 from tatai.core import hook_bridge
 from tatai import paths
 from tatai.core.approvals.policy import TURBO as TIER_TURBO
-from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session
+from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
@@ -114,6 +114,17 @@ class ClaudeHandlers:
         if not waits.resolve(session_id, 'question', ticket['id'], result):
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
+        try:
+            from tatai.core import teams as _teams
+            _teams.record_user_question_confirmation(
+                session_id,
+                result,
+                source='board',
+                provider='claude',
+                ticket_id=ticket['id'],
+            )
+        except Exception:
+            pass
         with self.server.lock:
             _clear_settled_followup(self.server, session_id)
         svc = getattr(self.server, '_feishu_service', None)
@@ -121,52 +132,67 @@ class ClaudeHandlers:
             svc.notify_question_answered(session_id)
         self.send_json(200, {'ok': True, 'resolved': True, 'notice': '答案已提交，等待 Claude 接收'})
 
-    def handle_create_claude_session(self, payload):
+    def handle_create_claude_session(self, payload, *, launch=None):
         """Start a brand-new Claude session directly via non-interactive `claude -p` in Turbo mode."""
+        respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
-            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+            images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
         except ValueError:
-            self.send_json(400, {'error': '图片已失效，请重新添加后再发送'})
+            respond(400, {'error': '图片已失效，请重新添加后再发送'})
             return
         if not isinstance(prompt, str) or (not prompt.strip() and not images) or len(prompt) > MAX_PROMPT_CHARS:
-            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
+            respond(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
             return
         prompt = prompt.strip()
         model, effort = payload.get('model') or None, payload.get('effort') or None
         try:
             cli_turn_runner.validate_model_effort('claude', model, effort)
         except ValueError:
-            self.send_json(400, {'error': '不支持的模型或思考深度'})
+            respond(400, {'error': '不支持的模型或思考深度'})
             return
         trust_now = False
+        requires_original_trust = False
         if payload.get('chat') is True:
             root = chat_folder()
             trust_now = not claude_launch.is_trusted(root)
         elif payload.get('folderPath') is not None:
             folder, new_name = payload.get('folderPath'), payload.get('newFolder')
             if folder_picker.inside_home(folder) is None:
-                self.send_json(400, {'error': '请选择个人目录下的文件夹'})
+                respond(400, {'error': '请选择个人目录下的文件夹'})
                 return
             if new_name or not claude_launch.is_trusted(folder):
                 if payload.get('trustFolder') is not True:
-                    self.send_json(400, {'error': '这个文件夹 Claude 还没有信任过，请先勾选"我信任这个文件夹"'})
-                    return
-                trust_now = True
+                    requires_original_trust = True
+                    if not launch or new_name:
+                        respond(400, {'error': '这个文件夹 Claude 还没有信任过，请先勾选"我信任这个文件夹"'})
+                        return
+                else:
+                    trust_now = True
             try:
                 root = folder_picker.target_folder(folder, new_name)
             except (ValueError, OSError) as exc:
-                self.send_json(400, {'error': str(exc)[:200]})
+                respond(400, {'error': str(exc)[:200]})
                 return
         else:
             root = payload.get('projectId')
             trusted = {item['rootPath'] for item in claude_launch.trusted_projects()}
-            if not isinstance(root, str) or root not in trusted:
-                self.send_json(400, {'error': '请选择 Claude 已信任的项目'})
+            requires_original_trust = not isinstance(root, str) or root not in trusted
+            if requires_original_trust and (not launch or folder_picker.inside_home(root) is None):
+                respond(400, {'error': '请选择 Claude 已信任的项目'})
                 return
+        title = (prompt or '查看图片').splitlines()[0][:120]
+        project_name = Path(root).name if root else '本地任务'
+        if launch:
+            root = launch.prepare(root, 'claude', title, channel='cli', uses_claude=True,
+                                  can_launch_main=not requires_original_trust)
+            if root is None:
+                return
+            trust_now = trust_now and launch.record is None
         native = str(uuid.uuid4())
         session_id = session_hosts.register('claude', native, root)
-        title = (prompt or '查看图片').splitlines()[0][:120]
+        if launch:
+            launch.bind(session_id)
         try:
             if trust_now:
                 claude_launch.ensure_trusted_folder(root)
@@ -219,7 +245,7 @@ class ClaudeHandlers:
                     'native_session_id': native,
                     'title': title,
                     'cwd': root,
-                    'project_name': Path(root).name if root else '本地任务',
+                    'project_name': project_name,
                     'created_at': now,
                     'updated_at': now,
                     'last_activity_at': now,
@@ -248,9 +274,18 @@ class ClaudeHandlers:
                 persist_observed(self.server)
             runner.start()
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            self.send_json(503, {'error': str(exc)[:300] or '启动 Claude 会话失败'})
+            with self.server.lock:
+                removed = self.server.sessions.pop(session_id, None)
+                self.server.followups.pop(session_id, None)
+                if removed is not None:
+                    mark_deleted = getattr(self.server, 'mark_observed_deleted', None)
+                    if callable(mark_deleted):
+                        mark_deleted(session_id)
+            if removed is not None:
+                persist_observed(self.server)
+            respond(503, {'error': str(exc)[:300] or '启动 Claude 会话失败'})
             return
-        self.send_json(201, {'threadId': session_id, 'hostId': 'claude', 'pending': False, 'launchId': native})
+        respond(201, {'threadId': session_id, 'hostId': 'claude', 'pending': False, 'launchId': native})
 
     def handle_claude_stop(self, session_id):
         """Stop an active board CLI runner immediately, or signal a native Desktop App turn via hook."""
@@ -479,6 +514,8 @@ class ClaudeHandlers:
                 svc = getattr(self.server, '_feishu_service', None)
                 if svc is not None:
                     svc.trigger_scan()
+            if event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'} and not continuing:
+                wake_worktree_waiters(self.server)
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
             if (not event.get('subagent') and not is_child and not event.get('cli_runner')

@@ -1,4 +1,5 @@
 """Tests for Workstream 1C: Active multi-agent team run guard across guards, app_installer, and admin."""
+from contextlib import closing
 import http.client
 import json
 import os
@@ -96,6 +97,55 @@ class GuardsUnitTests(unittest.TestCase):
         # Empty sqlite file lacking team_sessions table returns [] cleanly.
         (self.data / 'teams.sqlite3').write_bytes(b'')
         self.assertEqual(guards.list_active_team_runs(self.data), [])
+
+    def test_query_time_wal_failure_falls_back_after_sidecars_are_removed(self):
+        if os.getuid() == 0:
+            self.skipTest('The ordinary SQLite reader must be unable to create WAL sidecars')
+        db = self.data / 'teams.sqlite3'
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+            conn.execute('CREATE TABLE team_sessions (root_session_id, config_json, state_json, updated_at)')
+            conn.execute('INSERT INTO team_sessions VALUES (?, ?, ?, ?)',
+                         ('active-in-wal-db', '{}', '{"status":"running"}', 100))
+            conn.commit()
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+        sidecars = [db.with_name(db.name + suffix) for suffix in ('-wal', '-shm')]
+        for sidecar in sidecars:
+            sidecar.unlink(missing_ok=True)
+        self.assertEqual(db.read_bytes()[18:20], b'\x02\x02')
+        self.addCleanup(self.data.chmod, 0o700)
+        self.data.chmod(0o500)
+
+        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute('SELECT * FROM team_sessions').fetchall()
+        result = guards.list_active_team_runs(self.data, now=101)
+        self.assertEqual([run['session_id'] for run in result], ['active-in-wal-db'])
+        self.assertFalse(any(sidecar.exists() for sidecar in sidecars))
+
+    def test_multi_aggregates_and_keeps_the_latest_record_with_its_source(self):
+        desktop, legacy = guards.default_tower_data_dirs(self.data)
+        self.assertEqual(desktop, self.data / 'Library/Application Support/Tower')
+        self.assertEqual(guards.default_tower_data_dirs(self.data, 'legacy'), [legacy])
+        self.assertEqual(guards.default_tower_data_dirs(self.data, 'tatai')[0].name, 'Tatai')
+        for directory, rows in (
+            (desktop, [('shared', 90), ('only-desktop', 105)]),
+            (legacy, [('shared', 110), ('only-legacy', 95), ('excluded', 120)]),
+        ):
+            directory.mkdir(parents=True)
+            with closing(sqlite3.connect(directory / 'teams.sqlite3')) as conn:
+                conn.execute('CREATE TABLE team_sessions (root_session_id, config_json, state_json, updated_at)')
+                conn.executemany('INSERT INTO team_sessions VALUES (?, ?, ?, ?)', [
+                    (session_id, '{}', '{"status":"running"}', updated_at) for session_id, updated_at in rows
+                ])
+                conn.commit()
+
+        active = guards.list_active_team_runs_multi([desktop, legacy, desktop], now=121,
+                                                    exclude_session_ids=['excluded'])
+        self.assertEqual([(run['session_id'], run['updated_at'], run['data_dir']) for run in active], [
+            ('shared', 110, str(legacy)), ('only-desktop', 105, str(desktop)), ('only-legacy', 95, str(legacy)),
+        ])
 
     def test_filters_running_fresh_runs_and_ignores_stale_idle_paused(self):
         now = time.time()

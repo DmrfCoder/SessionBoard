@@ -39,6 +39,115 @@ def _wait_until(predicate, timeout=6.0):
     return bool(predicate())
 
 
+class ConvergenceTrackerTests(unittest.TestCase):
+    def test_empty_wave_updates_acceptance_baseline_without_counting_as_progress(self):
+        tracker = team_orchestrator._ConvergenceTracker(0, resume_state={
+            'role_stall_counts': {'ops': 2}, 'rework_loop_streak': 1, 'last_revise_mention': 'reviewer',
+        })
+        self.assertFalse(tracker.observe_wave([], 1))
+        state = tracker.checkpoint_state()
+        self.assertEqual(state['passed_acceptance_count'], 1)
+        self.assertEqual(state['role_stall_counts'], {})
+        self.assertEqual(state['rework_loop_streak'], 0)
+        coder = dict(id='coder', permission_mode='write')
+        empty_write = [(coder, '修复逻辑', {}, {'changed_files': [], 'clean_reply': '已处理'})]
+        self.assertFalse(tracker.observe_wave(empty_write, 1))
+        self.assertTrue(tracker.observe_wave(empty_write, 2))
+
+    def test_coordinator_only_records_acceptance_or_actual_writes(self):
+        tracker = team_orchestrator._ConvergenceTracker(3, resume_state={
+            'role_stall_counts': {'lead': 1, 'ops': 2, 'qa': 2},
+            'role_last_step': {'lead': {'changed_files': []}, 'ops': {'changed_files': []}},
+            'rework_loop_streak': 2, 'last_revise_mention': 'reviewer',
+        })
+        lead = dict(id='lead', permission_mode='write')
+        tracker.observe_coordinator_progress(lead, {'changed_files': []}, 0)
+        tracker.observe_coordinator_progress(lead, {
+            'changed_files': ['other.py'], 'reply_meta': {'permission_mode': 'read_only'},
+        }, 0)
+        self.assertEqual(tracker.role_stall_counts, {'lead': 1, 'ops': 2, 'qa': 2})
+        self.assertEqual(tracker.role_last_step, {'lead': {'changed_files': []}, 'ops': {'changed_files': []}})
+        tracker.observe_coordinator_progress(lead, {'changed_files': ['main.py']}, 0)
+        self.assertEqual(tracker.role_stall_counts, {'lead': 1})
+        self.assertEqual(tracker.role_last_step, {'lead': {'changed_files': []}})
+        self.assertEqual(tracker.rework_loop_streak, 2)
+
+    def test_external_writes_progress_only_when_paths_advance(self):
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        coder = dict(id='coder', name='开发', mention='coder', permission_mode='write')
+
+        def observe(*paths):
+            return tracker.observe_wave([(coder, '修改外部仓库', {}, {
+                'clean_reply': '已处理。', 'changed_files': [],
+                'reply_meta': {'scoped_changed_files': [], 'external_changed_files': list(paths)},
+            })], 0)
+
+        self.assertTrue(observe('/other/a.py'))
+        self.assertTrue(observe('/other/b.py'))
+        self.assertFalse(observe('/other/b.py (已删除/还原)'))
+        self.assertEqual(tracker.role_stall_counts['coder'], 1)
+        self.assertFalse(observe())
+        self.assertEqual(tracker.should_pause(coder)[:2], ('role_stall', 2))
+        lead = dict(id='lead', permission_mode='write')
+        tracker.observe_coordinator_progress(lead, {'changed_files': [], 'external_changed_files': ['/other/c.py']}, 0)
+        self.assertEqual(tracker.role_stall_counts, {})
+        tracker.observe_coordinator_progress(lead, {'changed_files': []}, 1)
+        self.assertEqual(tracker.role_stall_counts, {})
+        self.assertEqual(tracker.role_last_step, {})
+        self.assertEqual((tracker.rework_loop_streak, tracker.last_revise_mention), (0, ''))
+
+    def test_writer_progress_on_disjoint_files_clears_stale_stalls(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        coder = dict(id='coder', permission_mode='write')
+        tracker.observe_wave([(coder, '阶段一', {}, {'changed_files': ['a.py'], 'clean_reply': '执行退出码 3'})], 0)
+        self.assertEqual(tracker.role_stall_counts, {'coder': 1})
+        tracker.role_stall_counts['ops'] = 2  # Old state can have a count without a matching prior step.
+        tracker.observe_wave([(coder, '阶段二', {}, {'changed_files': ['b.py'], 'clean_reply': '已实现并通过'})], 0)
+        self.assertEqual(tracker.role_stall_counts, {'coder': 0})
+
+    def test_acceptance_progress_does_not_clear_a_concurrent_failure(self):
+        tracker = team_orchestrator._ConvergenceTracker(3, resume_state={
+            'role_stall_counts': {'ops': 1}, 'rework_loop_streak': 1, 'last_revise_mention': 'reviewer',
+        })
+        coder = dict(id='coder', permission_mode='write')
+        ops = dict(id='ops', permission_mode='standard')
+        steps = [
+            (coder, '实现另一项检查', {}, {'changed_files': ['checks.py'], 'clean_reply': '已实现'}),
+            (ops, '执行回测', {}, {'clean_reply': '回归失败'}),
+        ]
+
+        self.assertFalse(tracker.observe_wave(steps, 1))
+        self.assertEqual(tracker.passed_acceptance_count, 1)
+        self.assertEqual(tracker.role_stall_counts, {'coder': 0, 'ops': 2})
+        self.assertEqual((tracker.rework_loop_streak, tracker.last_revise_mention), (1, 'reviewer'))
+
+    def test_clean_retries_need_a_distinct_phase_to_reset_stall(self):
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        role = dict(id='ops', mention='ops', name='排障回测', permission_mode='standard', action_mode='ops')
+        brief = '请先检查生产机反向代理重载权限'
+        dispatch = {'slice': '代理', 'scope': ['service/proxy']}
+        result = {'clean_reply': '检查完成，无错误'}
+        tracker.observe_wave([(role, brief, dispatch, result)], 0)
+        previous = tracker.role_last_step['ops']
+        for text, mode, label, scope, distinct in (
+            ('再跑一次', 'ops', '代理', ['service/proxy'], False),
+            ('检查生产机反向代理重载权限。', 'ops', '代理', ['service/proxy/reload.conf'], False),
+            ('采集固件下载测速期间的吞吐变化', 'ops', '代理', ['service/proxy'], True),
+            ('重测', 'research', '代理', ['service/proxy'], True),
+            ('重测', 'ops', '构建', ['service/proxy'], True),
+            ('重测', 'ops', '代理', ['service/build'], True),
+        ):
+            with self.subTest(text=text, mode=mode, label=label, scope=scope):
+                self.assertEqual(team_orchestrator._is_distinct_phase_brief(
+                    previous, text, action_mode=mode, slice_label=label, scope_paths=scope,
+                ), distinct)
+
+        for retry in ('重测', '再跑一次'):
+            self.assertIsNone(tracker.should_pause(role))
+            tracker.observe_wave([(role, retry, dispatch, result)], 0)
+        self.assertEqual(tracker.should_pause(role)[:2], ('role_stall', 2))
+
+
 class TeamParallelAndLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -282,7 +391,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         replies = [e['role_id'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] != 'lead']
         self.assertEqual(replies, ['researcher', 'reviewer', 'ops'])
         pub_done = teams.public_session_info(sid, data_dir=self.data)
-        self.assertEqual(pub_done['hop_count'], 3)
+        self.assertEqual(pub_done['hop_count'], 1)
         self.assertEqual(pub_done['active_roles'], [])
 
     def test_parallel_batching_respects_write_roles_duplicates_caps_and_cycle_guard(self):
@@ -315,11 +424,11 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                         '<tower-delegate to="ops">o2</tower-delegate>\n'
                         '<tower-delegate to="qa">q1</tower-delegate>\n'
                         '<tower-delegate to="coder">c1</tower-delegate>\n'
-                        '<tower-delegate to="reviewer">rev1</tower-delegate>',
+                        '<tower-delegate to="reviewer" mode="review">rev1</tower-delegate>',
                         sid,
                     )
                 if lead_calls['n'] == 2:
-                    # ops already ran 2 times (at limit 2): researcher should run first, then convergence_guard on ops!
+                    # ops stalled twice; the researcher still runs before the guard pauses ops.
                     return (
                         '<tower-delegate to="researcher">r2</tower-delegate>\n'
                         '<tower-delegate to="ops">o3</tower-delegate>\n'
@@ -337,6 +446,10 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 max_seen_concurrent['n'] = max(max_seen_concurrent['n'], len(inflight))
             try:
                 time.sleep(0.03)
+                if rid == 'ops' and instruction in {'o1', 'o2'}:
+                    return ('检查失败：无法读取服务状态', 'w-ops')
+                if rid == 'reviewer':
+                    return ('<tower-verdict status="REVISE">缺少边界证据</tower-verdict>', 'w-reviewer')
                 return (f'{rid} done', f'w-{rid}')
             finally:
                 with inflight_lock:
@@ -352,6 +465,9 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         pub_paused = teams.public_session_info(sid, data_dir=self.data)
         self.assertEqual(pub_paused['checkpoint']['kind'], 'convergence_guard')
         self.assertEqual(pub_paused['checkpoint']['next_role_id'], 'ops')
+        self.assertEqual(pub_paused['checkpoint']['stall_kind'], 'role_stall')
+        self.assertEqual(pub_paused['checkpoint']['stall_count'], 2)
+        self.assertEqual(pub_paused['checkpoint']['stall_limit'], 2)
         # researcher (r2) completed before convergence_guard halted on ops, and qa (q2) stayed remaining!
         self.assertEqual(len(pub_paused['checkpoint']['dynamic_feedback_blocks']), 1)
         self.assertIn('@researcher', pub_paused['checkpoint']['dynamic_feedback_blocks'][0])
@@ -367,6 +483,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
     def test_parallel_partial_harness_pause_preserves_completed_siblings(self):
         sid = '1b000005-0000-4000-8000-000000000005'
         cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 2
         cfg['final_gate']['enabled'] = False
         self._init_session(sid, cfg)
 
@@ -395,6 +512,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                     role=role, host='codex', reason='Codex App 离线', can_fallback_cli=True,
                 )
             time.sleep(0.02)
+            if role['id'] in {'qa', 'operator'}:
+                return (f"{role['id']} 完整回执：检查失败", f"ws-{role['id']}")
             return (f"{role['id']} 完整回执", f"ws-{role['id']}")
 
         team_orchestrator.start_team_turn(self.board, sid, prompt='并发部分暂停', worker_executor=fake_exec)
@@ -413,7 +532,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertIn('researcher 完整回执', cp['dynamic_feedback_blocks'][0])
         self.assertIn('qa 完整回执', cp['dynamic_feedback_blocks'][1])
         self.assertEqual([d['role_id'] for d in cp['dynamic_remaining_delegations']], ['coder'])
-        self.assertEqual(pub['hop_count'], 3)  # researcher + operator + qa logged before launch
+        self.assertEqual(pub['hop_count'], 1)  # 1 parallel wave logged before launch
+        self.assertEqual(cp['dynamic_budget_hops'], 1)
 
         # Connect and resume -> runs operator (no duplicate run of researcher/qa!), then coder, then lead
         app_connected['ok'] = True
@@ -425,7 +545,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(calls.count('researcher'), 1)
         self.assertEqual(calls.count('qa'), 1)
         self.assertEqual(calls.count('coder'), 1)
-        self.assertEqual(teams.public_session_info(sid, data_dir=self.data)['hop_count'], 4)
+        final = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((final['hop_count'], final['budget_hop_count']), (2, 2))
         for token in ('researcher 完整回执', 'qa 完整回执', 'operator 完整回执', 'coder 完整回执'):
             self.assertIn(token, lead_final_prompt['text'])
 
@@ -799,6 +920,1164 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         proto = prompt.split('委派协议')[1]
         self.assertIn('fresh="true"', proto)
         self.assertNotIn('@reviewer', proto)
+
+    def test_final_gate_reject_does_not_charge_exhausted_budget(self):
+        sid = '1b000040-0000-4000-8000-000000000040'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 1
+        self._init_session(sid, cfg)
+        budget_at_audit = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'ops':
+                return ('回归失败：缺少耗时证据', 'w-ops')
+            if '终验门禁驳回单' in instruction:
+                return ('<tower-delegate to="ops">补充实测耗时</tower-delegate>', sid)
+            if '执行反馈' in instruction:
+                return ('已完成优化并验收', sid)
+            return ('<tower-delegate to="ops">回测耗时</tower-delegate>', sid)
+
+        def audit(target, cwd, **kwargs):
+            budget_at_audit.append(teams.public_session_info(sid, data_dir=self.data)['budget_hop_count'])
+            return {
+                'verdict': 'REJECT', 'summary': '缺少耗时证据',
+                'hard_issues': [{
+                    'category': 'unmet_criterion', 'item_key': kwargs['items'][0]['item_key'],
+                    'reason': '缺少实测耗时', 'action_required': 'needs_execution',
+                }],
+                'item_updates': [],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=audit):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='请优化并验收。\n1. 耗时必须在30秒以内。', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        self.assertEqual(budget_at_audit, [1])
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(pub['status'], 'paused_checkpoint', pub['last_error'])
+        self.assertEqual(pub['final_gate_state']['gate_verdict'], 'REJECT')
+        self.assertEqual((pub['hop_count'], pub['budget_hop_count']), (1, 1))
+        cp = pub['checkpoint']
+        self.assertEqual((cp['kind'], cp['hop_count'], cp['hop_limit']), ('hop_limit_guard', 1, 1))
+        self.assertEqual(cp['pending_instruction'], '补充实测耗时')
+
+    def test_post_reject_delegation_never_enters_final_gate_and_pauses_hop_limit_guard(self):
+        # 1) Exact 89d58c1d invariant: max_hops=1, Wave 1 ops -> REJECT -> lead emits ops + coder
+        sid = '1b000010-0000-4000-8000-000000000010'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 1
+        cfg['final_gate']['max_rejections'] = 2
+        self._init_session(sid, cfg)
+
+        calls = []
+        gate_calls = []
+        lead_feedbacks = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append(rid)
+            if rid == 'ops':
+                return ('已运行部分检查，耗时数据待补齐', f'w-ops-{len(calls)}')
+            if rid == 'coder':
+                return ('已补全性能埋点与修复逻辑', f'w-coder-{len(calls)}')
+            # lead
+            if '执行反馈' in instruction:
+                lead_feedbacks.append(instruction)
+            if len(calls) == 1:
+                return ('<tower-delegate to="ops">执行首轮回测</tower-delegate>', sid)
+            if '终验门禁驳回单' in instruction:
+                return (
+                    '按要求安排补测与修复：\n'
+                    '<tower-delegate to="ops">补充30秒内实测耗时</tower-delegate>\n'
+                    '<tower-delegate to="coder">修复潜在耗时瓶颈</tower-delegate>',
+                    sid,
+                )
+            return ('最终总结：已完成修复与30秒内回测，全部达标。', sid)
+
+        def fake_eval(target, cwd, **kwargs):
+            gate_calls.append(kwargs)
+            key = kwargs['items'][0]['item_key']
+            if len(gate_calls) == 1:
+                return {
+                    'verdict': 'REJECT',
+                    'summary': '缺少30秒内实测证据',
+                    'hard_issues': [{
+                        'category': 'unmet_criterion', 'item_key': key,
+                        'reason': '缺少实测耗时', 'action_required': 'needs_execution',
+                    }],
+                    'item_updates': [{'item_key': key, 'status': 'failed', 'evidence': '未提供耗时'}],
+                }
+            return {
+                'verdict': 'PASS',
+                'summary': '复核通过',
+                'hard_issues': [],
+                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '实测24秒'}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='请优化并验收。\n1. 耗时必须在30秒以内。', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(
+                lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+                and not team_orchestrator.is_team_run_active(sid)
+            ))
+            # final_gate must NEVER be invoked on the <tower-delegate> reply!
+            self.assertEqual(len(gate_calls), 1)
+            pub = teams.public_session_info(sid, data_dir=self.data)
+            self.assertNotIn('emergency_hop', pub.get('final_gate_state') or {})
+            cp = pub['checkpoint']
+            self.assertEqual(cp['kind'], 'hop_limit_guard')
+            self.assertEqual(cp['next_role_id'], 'ops')
+            self.assertEqual(cp['pending_count'], 2)
+            self.assertEqual(cp['hop_count'], 1)
+            self.assertEqual(cp['hop_limit'], 1)
+            self.assertEqual((cp['total_hop_count'], cp['dynamic_budget_hops']), (1, 1))
+            self.assertEqual([d['role_id'] for d in cp['dynamic_remaining_delegations']], ['coder'])
+
+            # Resume 1 extends budget 1 -> 2, runs ops, then pauses cleanly for serial write role coder at 2/2
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(
+                lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+                and not team_orchestrator.is_team_run_active(sid)
+            ))
+            self.assertEqual(len(gate_calls), 1)
+            cp2 = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+            self.assertEqual(cp2['kind'], 'hop_limit_guard')
+            self.assertEqual(cp2['next_role_id'], 'coder')
+            self.assertEqual(cp2['pending_count'], 1)
+            self.assertEqual(cp2['hop_count'], 2)
+            self.assertEqual(cp2['hop_limit'], 2)
+            self.assertEqual((cp2['total_hop_count'], cp2['dynamic_budget_hops']), (2, 2))
+            self.assertEqual(len(cp2['dynamic_feedback_blocks']), 1)
+            self.assertIn('@ops', cp2['dynamic_feedback_blocks'][0])
+
+            # Resume 2 extends budget 2 -> 3, runs coder, feeds both receipts to lead, and final_gate Round 2 PASSes
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp2['checkpoint_id'],
+                worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(
+                lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'
+                and not team_orchestrator.is_team_run_active(sid)
+            ))
+
+        self.assertEqual(len(gate_calls), 2)
+        self.assertEqual(calls.count('ops'), 2)
+        self.assertEqual(calls.count('coder'), 1)
+        self.assertIn('@ops', lead_feedbacks[-1])
+        self.assertIn('@coder', lead_feedbacks[-1])
+        self.assertEqual({r['role'] for r in gate_calls[1]['receipts']}, {'ops', 'coder'})
+        pub_done = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(pub_done['status'], 'idle')
+        self.assertEqual((pub_done['hop_count'], pub_done['budget_hop_count']), (3, 3))
+        self.assertEqual(pub_done['final_gate_state']['gate_verdict'], 'PASS')
+        self.assertNotIn('emergency_hop', pub_done['final_gate_state'])
+
+        # 2) Parallelizable post-REJECT delegations (ops + qa) execute BOTH in a single resume wave
+        sid2 = '1b000011-0000-4000-8000-000000000011'
+        self._init_session(sid2, cfg)
+        gate_calls2 = []
+        calls2 = []
+
+        def worker2(role, full_prompt, instruction):
+            rid = role['id']
+            calls2.append(rid)
+            if rid in ('ops', 'qa'):
+                return (f'{rid} 实测完成：22秒达标', f'w-{rid}-{len(calls2)}')
+            if len(calls2) == 1:
+                return ('<tower-delegate to="ops">首轮回测</tower-delegate>', sid2)
+            if '终验门禁驳回单' in instruction:
+                return (
+                    '<tower-delegate to="ops">并发补测服务端</tower-delegate>\n'
+                    '<tower-delegate to="qa">并发核验移动端</tower-delegate>',
+                    sid2,
+                )
+            return ('总结完成：全部达标。', sid2)
+
+        def fake_eval2(target, cwd, **kwargs):
+            gate_calls2.append(kwargs)
+            key = kwargs['items'][0]['item_key']
+            if len(gate_calls2) == 1:
+                return {
+                    'verdict': 'REJECT', 'summary': '需要补测',
+                    'hard_issues': [{'category': 'unmet_criterion', 'item_key': key, 'reason': '未复核', 'action_required': 'needs_execution'}],
+                    'item_updates': [{'item_key': key, 'status': 'failed', 'evidence': '缺证据'}],
+                }
+            return {
+                'verdict': 'PASS', 'summary': '全部通过', 'hard_issues': [],
+                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '22秒通过'}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval2):
+            team_orchestrator.start_team_turn(
+                self.board, sid2, prompt='请验收。\n1. 耗时必须在30秒以内。', worker_executor=worker2,
+            )
+            self.assertTrue(_wait_until(
+                lambda: (teams.public_session_info(sid2, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+                and not team_orchestrator.is_team_run_active(sid2)
+            ))
+            cp_par = teams.public_session_info(sid2, data_dir=self.data)['checkpoint']
+            self.assertEqual(cp_par['kind'], 'hop_limit_guard')
+            self.assertEqual(len(gate_calls2), 1)
+            team_orchestrator.start_team_turn(
+                self.board, sid2, resume_checkpoint=True, expected_checkpoint_id=cp_par['checkpoint_id'],
+                worker_executor=worker2,
+            )
+            self.assertTrue(_wait_until(
+                lambda: (teams.public_session_info(sid2, data_dir=self.data) or {}).get('status') == 'idle'
+                and not team_orchestrator.is_team_run_active(sid2)
+            ))
+
+        self.assertEqual(len(gate_calls2), 2)
+        self.assertEqual(calls2.count('ops'), 2)
+        self.assertEqual(calls2.count('qa'), 1)
+        self.assertEqual(teams.public_session_info(sid2, data_dir=self.data)['hop_count'], 2)
+
+    def test_mid_delegation_hop_limit_guard_preserves_feedback_and_avoids_rerun(self):
+        sid = '1b000012-0000-4000-8000-000000000012'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 1
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+
+        calls = []
+        lead_second_prompt = {}
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append(rid)
+            if rid == 'lead':
+                if '执行反馈' not in instruction:
+                    return (
+                        '<tower-delegate to="ops">检查服务状态</tower-delegate>\n'
+                        '<tower-delegate to="coder">修改核心逻辑</tower-delegate>',
+                        sid,
+                    )
+                lead_second_prompt['text'] = instruction
+                return ('已收齐 ops 与 coder 反馈并结单', sid)
+            if rid == 'ops':
+                return ('ops 执行完成回执：检查失败', f'w-{rid}-{len(calls)}')
+            return (f'{rid} 执行完成回执', f'w-{rid}-{len(calls)}')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='顺序派单测试', worker_executor=worker)
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        cp = pub['checkpoint']
+        self.assertEqual(pub['hop_count'], 1)
+        self.assertEqual(cp['kind'], 'hop_limit_guard')
+        self.assertEqual(cp['next_role_id'], 'coder')
+        self.assertEqual(cp['pending_count'], 1)
+        self.assertEqual(
+            cp['reason'],
+            '本轮非产出/返修波次已消耗 1/1 预算，下一棒待派发 @coder。请确认是否继续追加下一段预算。',
+        )
+        self.assertNotIn('stall_kind', cp)
+        self.assertEqual(cp['dynamic_remaining_delegations'], [])
+        self.assertEqual(len(cp['dynamic_feedback_blocks']), 1)
+        self.assertIn('ops 执行完成回执', cp['dynamic_feedback_blocks'][0])
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        self.assertEqual(calls.count('ops'), 1)
+        self.assertEqual(calls.count('coder'), 1)
+        self.assertIn('ops 执行完成回执', lead_second_prompt['text'])
+        self.assertIn('coder 执行完成回执', lead_second_prompt['text'])
+        self.assertEqual(teams.public_session_info(sid, data_dir=self.data)['hop_count'], 2)
+
+    def test_extended_hop_budget_preserved_across_harness_unavailable_checkpoint(self):
+        sid = '1b000013-0000-4000-8000-000000000013'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 1
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+
+        app_connected = {'ok': False}
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append(rid)
+            if rid == 'lead':
+                if calls.count('lead') == 1:
+                    return ('<tower-delegate to="ops">第一波探查</tower-delegate>', sid)
+                if calls.count('lead') == 2:
+                    return ('<tower-delegate to="operator">第二波桌面端核验</tower-delegate>', sid)
+                return ('两波全部完成并交付', sid)
+            if rid == 'operator' and not app_connected['ok']:
+                raise team_orchestrator._HarnessUnavailablePause(
+                    role=role, host='codex', reason='Codex App 离线', can_fallback_cli=True,
+                )
+            if rid == 'ops':
+                return ('检查失败：第一波探针无响应', 'w-ops')
+            return (f'{rid} 完成回执', f'w-{rid}-{len(calls)}')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='预算延续跨暂停测试', worker_executor=worker)
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        cp1 = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual(cp1['kind'], 'hop_limit_guard')
+        self.assertEqual(cp1['hop_limit'], 1)
+
+        # Resume 1 extends budget from 1 -> 2; operator hits harness_unavailable during hop 2
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp1['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        cp2 = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual(cp2['kind'], 'harness_unavailable')
+        self.assertEqual(cp2['blocked_role_id'], 'operator')
+        self.assertEqual(cp2['dynamic_hops'], 2)
+        self.assertEqual(cp2['dynamic_budget_hops'], 1)
+        self.assertEqual(cp2['dynamic_hop_budget'], 2)
+        self.assertNotIn('dynamic_safety_cap', cp2)
+
+        # Resume 2 preserves extended budget (2) and finishes cleanly without re-triggering hop_limit_guard
+        app_connected['ok'] = True
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp2['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        self.assertEqual(calls, ['lead', 'ops', 'lead', 'operator', 'operator', 'lead'])
+        final = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((final['hop_count'], final['budget_hop_count']), (2, 1))
+        cp_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'checkpoint']
+        self.assertEqual([e['meta']['kind'] for e in cp_entries], ['hop_limit_guard', 'harness_unavailable'])
+
+    def test_productive_waves_continue_past_the_former_cumulative_limit(self):
+        sid = '1b000032-0000-4000-8000-000000000032'
+        cfg = teams.daily_dev_preset()
+        cfg.update(max_hops=20, max_role_cycles=3)
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        phases = [f'调研阶段{i}' for i in range(1, 86)]
+        completed = []
+        summaries = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                if '执行反馈' in instruction:
+                    summaries.append(instruction)
+                    return ('全部调研已汇总', sid)
+                return (''.join(
+                    f'<tower-delegate to="researcher" parallel="false" slice="{phase}">{phase}</tower-delegate>'
+                    for phase in phases
+                ), sid)
+            completed.append(instruction)
+            return (f'{instruction}的证据已核对', 'w-researcher')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='逐阶段核验全部模块', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid), timeout=30.0))
+
+        final = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(final['status'], 'idle', final['last_error'])
+        self.assertEqual((final['hop_count'], final['budget_hop_count']), (85, 0))
+        self.assertEqual(completed, phases)
+        summary, = summaries
+        self.assertNotIn('累计执行波次已触达安全上限', summary)
+        self.assertNotIn('非产出/返修波次预算已用尽', summary)
+        self.assertFalse(any(e['entry_kind'] == 'checkpoint' for e in teams.list_ledger_entries(sid)))
+
+    def test_legacy_cumulative_limit_checkpoint_resumes_with_the_saved_budget(self):
+        sid = '1b000041-0000-4000-8000-000000000041'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 2
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        cp = {
+            'checkpoint_id': 'legacy-cap',
+            'kind': 'hop_limit_guard',
+            'hop_limit_kind': 'safety_cap',
+            'hop_count': 80,
+            'hop_limit': 80,
+            'total_hop_count': 80,
+            'dynamic_hops': 80,
+            'dynamic_budget_hops': 1,
+            'dynamic_hop_budget': 3,
+            'dynamic_safety_cap': 80,
+            'dynamic_resume_role_id': 'researcher',
+            'dynamic_coordinator_role_id': 'lead',
+            'dynamic_handoff_logged': False,
+            'pending_instruction': '核对路由边界',
+            'parallel': False,
+            'dynamic_remaining_delegations': [{'role_id': 'ops', 'brief': '验证健康探针'}],
+            'dynamic_feedback_blocks': ['前 80 波执行回执'],
+        }
+        teams.update_team_state(sid, status='paused_checkpoint', checkpoint=cp, hop_count=80, budget_hop_count=1)
+        calls = []
+        resume_frames = []
+
+        def worker(role, full_prompt, instruction):
+            calls.append((role['id'], instruction))
+            resume_frames.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
+            return (f'{role["name"]}已核对证据', f'w-{role["id"]}')
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        final = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(final['status'], 'idle', final['last_error'])
+        self.assertEqual((final['hop_count'], final['budget_hop_count']), (82, 1))
+        self.assertEqual(calls[:2], [('researcher', '核对路由边界'), ('ops', '验证健康探针')])
+        self.assertEqual([rid for rid, _ in calls], ['researcher', 'ops', 'lead'])
+        self.assertIn('前 80 波执行回执', calls[-1][1])
+        self.assertEqual([frame['dynamic_hop_budget'] for frame in resume_frames], [3, 3, 3])
+        self.assertTrue(all('dynamic_safety_cap' not in frame for frame in resume_frames))
+        self.assertFalse(any(e['entry_kind'] == 'checkpoint' for e in teams.list_ledger_entries(sid)))
+
+    def test_service_restart_preserves_expanded_hop_budget_and_zero_budget_usage(self):
+        sid = '1b000033-0000-4000-8000-000000000033'
+        cfg = teams.daily_dev_preset()
+        cfg.update(max_hops=2, max_role_cycles=0)
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        progress = {
+            'dynamic_hops': 7,
+            'dynamic_budget_hops': 0,
+            'dynamic_hop_budget': 4,
+        }
+        tracker = team_orchestrator._ConvergenceTracker(0)
+        step_role = next(role for role in cfg['roles'] if role['id'] == 'ops')
+        brief = '核验同一个预发布服务健康探针'
+        self.assertTrue(tracker.observe_wave([(step_role, brief, {}, {'clean_reply': '返回 HTTP 200'})], 0))
+        teams.update_team_state(
+            sid, status='running', turn_id='restart-test', hop_count=7, budget_hop_count=0,
+            inflight_checkpoint={
+                **progress,
+                'dynamic_resume_role_id': 'ops',
+                'dynamic_coordinator_role_id': 'lead',
+                'dynamic_handoff_logged': True,
+                'dynamic_convergence_state': tracker.checkpoint_state(),
+                'pending_instruction': brief,
+                'updated_at': time.time(),
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
+            self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 1)
+        cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual(cp['kind'], 'service_restart')
+        self.assertEqual({key: cp[key] for key in progress}, progress)
+        executed = []
+
+        def worker(role, full_prompt, instruction):
+            executed.append((role['id'], teams.get_team_session(sid)['state']['inflight_checkpoint']))
+            if role['id'] == 'ops':
+                return ('返回 HTTP 200', 'w-ops')
+            return ('已汇总探针结果', sid)
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual([rid for rid, _ in executed], ['ops', 'lead'])
+        self.assertEqual({key: executed[0][1][key] for key in progress}, progress)
+        summary_frame = executed[1][1]
+        self.assertEqual({key: summary_frame[key] for key in progress}, dict(progress, dynamic_budget_hops=1))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((pub['status'], pub['hop_count'], pub['budget_hop_count']), ('idle', 7, 1))
+
+    def test_wave_counting_no_batch_truncation_and_wave_based_cycle_limit(self):
+        # 1) max_hops=1 must NOT truncate a 3-way parallel read-only batch to 1 worker
+        sid1 = '1b000014-0000-4000-8000-000000000014'
+        cfg1 = teams.daily_dev_preset()
+        cfg1['max_hops'] = 1
+        cfg1['final_gate']['enabled'] = False
+        self._init_session(sid1, cfg1)
+
+        barrier = Barrier(3, timeout=3.0)
+        worker_calls1 = []
+        worker_lock1 = Lock()
+
+        def worker_wave1(role, full_prompt, instruction):
+            rid = role['id']
+            if rid == 'lead':
+                if '执行反馈' not in instruction:
+                    return (
+                        '<tower-delegate to="researcher">摸底前端</tower-delegate>\n'
+                        '<tower-delegate to="researcher">摸底后端</tower-delegate>\n'
+                        '<tower-delegate to="reviewer">审阅边界</tower-delegate>',
+                        sid1,
+                    )
+                return ('三路并发一跳完成', sid1)
+            barrier.wait()
+            with worker_lock1:
+                worker_calls1.append(rid)
+            return (f'{rid} done', f'w-{rid}')
+
+        team_orchestrator.start_team_turn(self.board, sid1, prompt='一跳三路并发', worker_executor=worker_wave1)
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid1, data_dir=self.data) or {}).get('status') == 'idle'
+            and not team_orchestrator.is_team_run_active(sid1)
+        ))
+        self.assertEqual(sorted(worker_calls1), ['researcher', 'researcher', 'reviewer'])
+        self.assertEqual(teams.public_session_info(sid1, data_dir=self.data)['hop_count'], 1)
+        self.assertEqual(teams.public_session_info(sid1, data_dir=self.data)['budget_hop_count'], 0)
+
+        # 2) Multiple failures in the same wave count as one stalled wave.
+        sid2 = '1b000015-0000-4000-8000-000000000015'
+        cfg2 = teams.daily_dev_preset()
+        cfg2['max_role_cycles'] = 2
+        cfg2['max_hops'] = 20
+        cfg2['final_gate']['enabled'] = False
+        self._init_session(sid2, cfg2)
+
+        lead_wave = {'n': 0}
+        res_calls = {'n': 0}
+        res_lock = Lock()
+
+        def worker_waves(role, full_prompt, instruction):
+            rid = role['id']
+            if rid == 'lead':
+                lead_wave['n'] += 1
+                if lead_wave['n'] in (1, 2):
+                    return (
+                        f'<tower-delegate to="researcher">波{lead_wave["n"]}-A</tower-delegate>\n'
+                        f'<tower-delegate to="researcher">波{lead_wave["n"]}-B</tower-delegate>',
+                        sid2,
+                    )
+                return ('<tower-delegate to="researcher">波3应被拦截</tower-delegate>', sid2)
+            with res_lock:
+                res_calls['n'] += 1
+                idx = res_calls['n']
+            return ('检查失败：依赖未就绪', f'w-res-{idx}')
+
+        team_orchestrator.start_team_turn(self.board, sid2, prompt='多波并发收敛测试', worker_executor=worker_waves)
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid2, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+            and not team_orchestrator.is_team_run_active(sid2)
+        ))
+        pub2 = teams.public_session_info(sid2, data_dir=self.data)
+        self.assertEqual(res_calls['n'], 4)
+        self.assertEqual(pub2['hop_count'], 2)
+        self.assertEqual(pub2['budget_hop_count'], 2)
+        self.assertEqual(pub2['checkpoint']['kind'], 'convergence_guard')
+        self.assertEqual(pub2['checkpoint']['next_role_id'], 'researcher')
+        self.assertEqual(pub2['checkpoint']['stall_kind'], 'role_stall')
+        self.assertEqual(pub2['checkpoint']['stall_count'], 2)
+
+    def test_convergence_takes_priority_over_exhausted_budget_and_resumes_with_both_extended(self):
+        sid = '1b000017-0000-4000-8000-000000000017'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 3
+        cfg['max_role_cycles'] = 3
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        briefs = (
+            '检查远端镜像仓库的健康状态和配额',
+            '采集进程退出状态与部署回滚事件',
+            '核验反向代理重载权限和端口绑定',
+            '读取会话汇总和健康探针执行结果',
+        )
+        replies = iter(('构建失败：镜像层不可用', '执行退出码 3', '请求未能完成', '检查通过'))
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                if '执行反馈' in instruction:
+                    return ('结单', sid)
+                return (''.join(
+                    f'<tower-delegate to="ops" parallel="false">{brief}</tower-delegate>' for brief in briefs
+                ), sid)
+            calls.append(instruction)
+            return (next(replies), 'w-ops')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='验证运维回执熔断', worker_executor=worker)
+        self.assertTrue(_wait_until(
+            lambda: not team_orchestrator.is_team_run_active(sid)
+            and teams.public_session_info(sid, data_dir=self.data)['status'] == 'paused_checkpoint'
+        ))
+        cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count'], cp['stall_limit']),
+                         ('convergence_guard', 'role_stall', 3, 3))
+        self.assertEqual((cp['dynamic_hops'], cp['dynamic_hop_budget']), (3, 3))
+        self.assertEqual(cp['dynamic_budget_hops'], 3)
+        self.assertIn('连续 3 轮未产生实质新进展', cp['reason'])
+        self.assertEqual(cp['pending_instruction'], briefs[3])
+        self.assertEqual(calls, list(briefs[:3]))
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(
+            lambda: not team_orchestrator.is_team_run_active(sid)
+            and teams.public_session_info(sid, data_dir=self.data)['status'] == 'idle'
+        ))
+        self.assertEqual(calls, list(briefs))
+        checkpoints = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'checkpoint']
+        self.assertEqual(len(checkpoints), 1)
+        self.assertEqual(teams.public_session_info(sid, data_dir=self.data)['hop_count'], 4)
+
+    def test_harness_resume_preserves_stalls_across_single_parallel_and_coordinator_pauses(self):
+        for idx, paused_step in enumerate(('single', 'parallel', 'coordinator'), start=20):
+            with self.subTest(paused_step=paused_step):
+                sid = f'1b0000{idx}-0000-4000-8000-0000000000{idx}'
+                cfg = teams.daily_dev_preset()
+                cfg['final_gate']['enabled'] = False
+                self._init_session(sid, cfg)
+                connected = False
+                ops_calls = []
+                probe = '<tower-delegate to="ops" parallel="false">重测</tower-delegate>'
+
+                def worker(role, _full_prompt, instruction):
+                    rid = role['id']
+                    if rid == 'lead':
+                        if '执行反馈' in instruction:
+                            if paused_step == 'coordinator':
+                                if not connected:
+                                    raise team_orchestrator._HarnessUnavailablePause(
+                                        role=role, host=role['host'], reason='主控宿主断开',
+                                    )
+                                return probe * 2, sid
+                            return '已收齐回执', sid
+                        if paused_step == 'coordinator':
+                            return probe * 2, sid
+                        operator = '<tower-delegate to="operator">核对桌面</tower-delegate>'
+                        sibling = '<tower-delegate to="qa">核对手机</tower-delegate>'
+                        return probe * 2 + operator + (sibling if paused_step == 'parallel' else '') + probe * 2, sid
+                    if rid == 'operator' and not connected:
+                        raise team_orchestrator._HarnessUnavailablePause(
+                            role=role, host=role['host'], reason='执行宿主断开',
+                        )
+                    if rid == 'ops':
+                        ops_calls.append(instruction)
+                        return '检查失败：服务无法连接', 'w-ops'
+                    return '核对通过', f'w-{rid}'
+
+                team_orchestrator.start_team_turn(self.board, sid, prompt='验证宿主恢复保留状态', worker_executor=worker)
+                self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+                self.assertEqual(cp['kind'], 'harness_unavailable')
+                self.assertEqual(cp['dynamic_hops'], 2 if paused_step == 'coordinator' else 3)
+                self.assertEqual(cp['dynamic_convergence_state']['role_stall_counts']['ops'], 2)
+                self.assertEqual(len(ops_calls), 2)
+
+                connected = True
+                team_orchestrator.start_team_turn(
+                    self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                    worker_executor=worker,
+                )
+                self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+                self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count']),
+                                 ('convergence_guard', 'role_stall', 3))
+                self.assertEqual(len(ops_calls), 3)
+
+    def test_initial_coordinator_harness_resume_receives_zero_hop_state(self):
+        sid = '1b000023-0000-4000-8000-000000000023'
+        self._init_session(sid)
+        blocked = True
+
+        def worker(role, _full_prompt, _instruction):
+            if blocked:
+                raise team_orchestrator._HarnessUnavailablePause(role=role, host=role['host'], reason='主控宿主断开')
+            return '主控已恢复', sid
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='验证首棒恢复', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual((cp['kind'], cp['dynamic_hops'], cp['dynamic_coordinator_role_id']),
+                         ('harness_unavailable', 0, None))
+        convergence_state = cp['dynamic_convergence_state']
+
+        blocked = False
+        with patch.object(team_orchestrator, '_run_dynamic_flow', wraps=team_orchestrator._run_dynamic_flow) as flow:
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual(flow.call_args.kwargs['resume_frame']['convergence_state'], convergence_state)
+        self.assertEqual(teams.public_session_info(sid, data_dir=self.data)['status'], 'idle')
+
+    def test_new_acceptance_pass_resets_stall_before_next_dispatch(self):
+        sid = '1b000018-0000-4000-8000-000000000018'
+        cfg = teams.daily_dev_preset()
+        cfg['max_role_cycles'] = 2
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        teams.upsert_acceptance_items(sid, ['健康检查返回 HTTP 200'])
+        item_key = teams.list_acceptance_items(sid)[0]['item_key']
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            if rid == 'lead':
+                if '执行反馈' in instruction:
+                    return ('已收齐验收回执', sid)
+                probe = '<tower-delegate to="ops" parallel="false">重测</tower-delegate>'
+                return (probe * 2 + '<tower-delegate to="qa">核对健康检查</tower-delegate>' + probe, sid)
+            calls.append(rid)
+            if rid == 'qa':
+                teams.apply_gate_acceptance_updates(sid, [
+                    {'item_key': item_key, 'status': 'passed', 'evidence': '健康探针 HTTP 200'},
+                ])
+                return ('验收项已通过', 'w-qa')
+            return ('检查失败：预发布探针不可用', 'w-ops')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='验收项推进后继续派单', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(pub['status'], 'idle', pub['last_error'])
+        self.assertEqual(calls, ['ops', 'ops', 'qa', 'ops'])
+        self.assertEqual(pub['acceptance_items'][0]['status'], 'passed')
+
+    def test_adding_wave_budget_preserves_consecutive_stalls(self):
+        sid = '1b000019-0000-4000-8000-000000000019'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 2
+        cfg['max_role_cycles'] = 3
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                return ('<tower-delegate to="ops" parallel="false">重测</tower-delegate>' * 4, sid)
+            calls.append(instruction)
+            return ('检查失败：服务无法连接', 'w-ops')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='分别核验波次预算与连续停滞', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        budget_pause = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual(budget_pause['kind'], 'hop_limit_guard')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            budget_pause['reason'],
+            '本轮非产出/返修波次已消耗 2/2 预算，还有 2 项待派发任务（下一棒 @ops）。请确认是否继续追加下一段预算。',
+        )
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=budget_pause['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        stall_pause = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual((stall_pause['kind'], stall_pause['stall_kind'], stall_pause['stall_count']),
+                         ('convergence_guard', 'role_stall', 3))
+        self.assertEqual(stall_pause['dynamic_hop_budget'], 4)
+        self.assertEqual(len(calls), 3)
+
+    def test_repeated_self_review_cannot_keep_dispatching_after_budget_is_spent(self):
+        sid = '1b000034-0000-4000-8000-000000000034'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 1
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+        calls = []
+        self_review = '<tower-delegate to="coder" mode="review">审查自己的改动</tower-delegate>'
+
+        def worker(role, full_prompt, instruction):
+            calls.append((role['id'], role.get('action_mode')))
+            if role['id'] == 'coder':
+                (self.workspace / 'implementation.py').write_text('value = 1\n', encoding='utf-8')
+                return ('改动已实现', 'w-coder')
+            if '执行反馈' not in instruction:
+                return ('<tower-delegate to="coder">实现改动</tower-delegate>' + self_review, sid)
+            self.assertIn('已阻止 @coder 审查自己在本轮的改动', instruction)
+            return (self_review, sid)
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='实现改动并发起审查', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((pub['status'], pub['hop_count'], pub['budget_hop_count']), ('paused_checkpoint', 2, 1))
+        self.assertEqual(pub['checkpoint']['hop_limit_kind'], 'budget')
+        self.assertEqual(calls, [('lead', None), ('coder', None), ('lead', None)])
+        blocked = [e for e in teams.list_ledger_entries(sid) if e['meta'].get('self_review_blocked')]
+        self.assertEqual(len(blocked), 1)
+
+    def test_escalation_at_hop_limit_pauses_cleanly_and_resumes_takeover(self):
+        sid = '1b000016-0000-4000-8000-000000000016'
+        cfg = teams.daily_dev_preset()
+        cfg['max_hops'] = 1
+        cfg['entry_role'] = 'researcher'
+        cfg['final_gate']['enabled'] = False
+        next(r for r in cfg['roles'] if r['id'] == 'researcher')['can_delegate'] = True
+        self._init_session(sid, cfg)
+
+        calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            calls.append((rid, role.get('action_mode'), role.get('phase_label'), instruction))
+            if rid == 'researcher':
+                if '执行反馈' not in instruction:
+                    return ('<tower-delegate to="ops">先查运行态</tower-delegate>', sid)
+                return ('<tower-delegate to="lead" escalate="true">需要主控升级接管</tower-delegate>', sid)
+            if rid == 'ops':
+                return ('检查失败：运行态探针无法连接', 'w-ops-esc')
+            return ('主控已接管并完成交付', sid)
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='一线摸底后升级测试', worker_executor=worker)
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        cp = pub['checkpoint']
+        self.assertEqual(cp['kind'], 'hop_limit_guard')
+        self.assertEqual(cp['next_role_id'], 'lead')
+        self.assertEqual(cp['dynamic_resume_role_id'], 'lead')
+        self.assertIsNone(cp['dynamic_coordinator_role_id'])
+        self.assertTrue(cp['escalated_to_coordinator'])
+        self.assertTrue(cp['pending_escalation_takeover'])
+        self.assertEqual(cp['action_mode'], 'escalate')
+        self.assertEqual(cp['phase_label'], '升级总控')
+        self.assertEqual(cp['hop_count'], 1)
+        self.assertEqual(cp['hop_limit'], 1)
+        self.assertEqual(cp['pending_count'], 1)
+
+        team_orchestrator.start_team_turn(
+            self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+            worker_executor=worker,
+        )
+        self.assertTrue(_wait_until(
+            lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'
+            and not team_orchestrator.is_team_run_active(sid)
+        ))
+        self.assertEqual([c[0] for c in calls], ['researcher', 'ops', 'researcher', 'lead'])
+        finished = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((finished['hop_count'], finished['budget_hop_count']), (2, 1))
+        self.assertEqual((calls[-1][1], calls[-1][2]), ('escalate', '升级总控'))
+        self.assertIn('需要主控升级接管', calls[-1][3])
+        entries = teams.list_ledger_entries(sid)
+        self.assertEqual(sum(bool(e['meta'].get('escalated')) for e in entries), 1)
+
+    def test_receipts_have_clean_independent_review_and_gate_forwarding(self):
+        roles = {
+            'coder': {'id': 'coder', 'permission_mode': 'write', 'review_gate': False},
+            'reviewer': {'id': 'reviewer', 'permission_mode': 'read_only', 'review_gate': True},
+            'qa': {'id': 'qa', 'permission_mode': 'read_only', 'review_gate': False},
+        }
+        write_entry = {
+            'seq': 10,
+            'role_id': 'coder',
+            'text': '已完成实现并通过定向单测',
+            'meta': {'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['api.py']},
+        }
+        clean_review = {
+            'seq': 11,
+            'role_id': 'reviewer',
+            'text': '审查通过，未发现 P0/P1 阻断缺陷，无 P0/P1，0 个 P0，建议放行。',
+            'meta': {'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS'},
+        }
+        self.assertTrue(team_orchestrator._receipts_have_clean_independent_review([write_entry, clean_review], roles))
+
+        # Action mode review from read-only non-reviewer role also counts
+        qa_clean = {
+            'seq': 12,
+            'role_id': 'qa',
+            'text': '独立核查通过，无阻断缺陷。',
+            'meta': {'permission_mode': 'read_only', 'action_mode': 'review'},
+        }
+        self.assertTrue(team_orchestrator._receipts_have_clean_independent_review([write_entry, qa_clean], roles))
+
+        # Blocking phrases must return False
+        for bad_text in (
+            'REQUEST_CHANGES: 缺少鉴权检查',
+            '存在 P0 阻断：空指针风险',
+            '发现 P1 阻断缺陷，请处理',
+            '不建议直接放行，边界未覆盖',
+            '打回返修',
+            '必须修复后再提交',
+            '<tower-verdict status="REVISE">未通过</tower-verdict>',
+        ):
+            bad_review = {
+                'seq': 12,
+                'role_id': 'reviewer',
+                'text': bad_text,
+                'meta': {'permission_mode': 'read_only', 'action_mode': 'review'},
+            }
+            with self.subTest(bad_text=bad_text):
+                self.assertFalse(
+                    team_orchestrator._receipts_have_clean_independent_review([write_entry, bad_review], roles)
+                )
+
+        # Later write after review invalidates prior review
+        later_write = {
+            'seq': 13,
+            'role_id': 'coder',
+            'text': '补充修改',
+            'meta': {'permission_mode': 'write', 'changed_files': ['api.py']},
+        }
+        self.assertFalse(
+            team_orchestrator._receipts_have_clean_independent_review([write_entry, clean_review, later_write], roles)
+        )
+
+        # Non-read-only reviewer is NOT independent
+        write_reviewer = {
+            'seq': 14,
+            'role_id': 'reviewer',
+            'text': '审查通过',
+            'meta': {'permission_mode': 'write', 'action_mode': 'review'},
+        }
+        self.assertFalse(
+            team_orchestrator._receipts_have_clean_independent_review([write_entry, write_reviewer], {
+                'coder': roles['coder'],
+                'reviewer': {'id': 'reviewer', 'permission_mode': 'write', 'review_gate': True},
+            })
+        )
+
+        # End-to-end check: _audit_closing_reply forwards has_independent_review in turn_ctx
+        sid = '1b000020-0000-4000-8000-000000000020'
+        cfg = teams.daily_dev_preset()
+        self._init_session(sid, cfg)
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '开发并审查')
+        teams.append_ledger_entry(
+            sid, 'role_reply', write_entry['text'], role_id='coder', meta=write_entry['meta'],
+        )
+        teams.append_ledger_entry(
+            sid, 'role_reply', clean_review['text'], role_id='reviewer', meta=clean_review['meta'],
+        )
+        lead = next(r for r in teams.active_roles(cfg) if r['id'] == 'lead')
+        captured_ctx = {}
+
+        def fake_classify(team_cfg, turn_ctx):
+            captured_ctx.update(turn_ctx)
+            return 'skip'
+
+        with patch.object(final_gate, 'classify_gate_mode', side_effect=fake_classify):
+            res = team_orchestrator._audit_closing_reply(
+                self.board, sid, cfg, lead,
+                {'clean_reply': '已完成', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                teams.normalize_final_gate(cfg.get('final_gate')), str(self.workspace),
+                user_goal='开发并审查', turn_user_text='开发并审查',
+                turn_start_seq=turn_start_seq, initial_workspace={}, round_number=1,
+                stop_event=Event(),
+            )
+        self.assertIsNone(res)
+        self.assertTrue(captured_ctx.get('has_independent_review'))
+
+    def test_parallel_batch_partial_failure_commits_error_and_preserves_siblings(self):
+        sid = '1b000021-0000-4000-8000-000000000021'
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+
+        lead_calls = []
+
+        def worker(role, _full_prompt, instruction):
+            rid = role['id']
+            if rid == 'lead':
+                lead_calls.append(instruction)
+                if '执行反馈' in instruction:
+                    return ('主控已收到成功回执与异常报告', sid)
+                return (
+                    '<tower-delegate to="reviewer" slice="逻辑审查">请审查逻辑</tower-delegate>'
+                    '<tower-delegate to="reviewer" slice="安全审查">请审查安全</tower-delegate>'
+                    '<tower-delegate to="ops">请核查运行态</tower-delegate>',
+                    sid,
+                )
+            if rid == 'reviewer':
+                return (f'审查完成：{instruction[:20]}<tower-verdict status="PASS"/>', f'w-{rid}')
+            raise RuntimeError('上游通道连接超时')
+
+        team_orchestrator.start_team_turn(self.board, sid, prompt='并行核验并容忍局部异常', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(pub['status'], 'idle', pub['last_error'])
+        self.assertEqual(len(lead_calls), 2)
+        self.assertIn('审查完成', lead_calls[1])
+        self.assertIn('【子角色执行异常】上游通道连接超时', lead_calls[1])
+
+        entries = teams.list_ledger_entries(sid)
+        role_replies = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] != 'lead']
+        self.assertEqual(len(role_replies), 3)
+        ops_reply = next(e for e in role_replies if e['role_id'] == 'ops')
+        self.assertTrue(ops_reply['meta'].get('worker_error'))
+        self.assertIn('上游通道连接超时', ops_reply['meta'].get('error') or '')
+        self.assertIn('【子角色执行异常】上游通道连接超时', ops_reply['text'])
+
+        # If ALL workers in the batch fail, preserve raise behavior
+        sid_all_fail = '1b000022-0000-4000-8000-000000000022'
+        self._init_session(sid_all_fail, cfg)
+
+        def all_fail_worker(role, _full_prompt, _instruction):
+            if role['id'] == 'lead':
+                return (
+                    '<tower-delegate to="reviewer">审查</tower-delegate>'
+                    '<tower-delegate to="ops">运维</tower-delegate>',
+                    sid_all_fail,
+                )
+            raise RuntimeError(f"{role['id']} 全部失败")
+
+        team_orchestrator.start_team_turn(self.board, sid_all_fail, prompt='全员失败测试', worker_executor=all_fail_worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_all_fail)))
+        pub_fail = teams.public_session_info(sid_all_fail, data_dir=self.data)
+        self.assertEqual(pub_fail['status'], 'failed')
+        self.assertIn('全部失败', pub_fail['last_error'])
+
+    def test_parallel_batch_empty_reply_worker_synthesizes_explicit_failure_receipt(self):
+        sid = '1b000023-0000-4000-8000-000000000023'
+        cfg = teams.daily_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        self._init_session(sid, cfg)
+
+        lead_calls = []
+        orig_execute = team_orchestrator._execute_role_step
+
+        def patched_execute(*args, **kwargs):
+            step_role = args[3]
+            if step_role['id'] == 'ops':
+                return {
+                    'reply_meta': {
+                        'role_name': step_role['name'],
+                        'mention': step_role['mention'],
+                        'color': step_role['color'],
+                        'host': step_role['host'],
+                        'harness': step_role['harness'],
+                        'actual_harness': 'cli',
+                        'permission_mode': step_role['permission_mode'],
+                        'is_intermediate': True,
+                        'is_coordinator': False,
+                        'changed_files': [],
+                        'error': 'Codex task_complete error with null last_agent_message',
+                    },
+                    'seq': None,
+                    'raw_reply': '',
+                    'clean_reply': '   ',
+                    'changed_files': [],
+                    'verdict': None,
+                    'verdict_reason': '',
+                    'delegations': [],
+                    'actual_harness': 'cli',
+                    'worker_binding_role_id': kwargs.get('worker_binding_role_id') or step_role['id'],
+                }
+            return orig_execute(*args, **kwargs)
+
+        def worker(role, _full_prompt, instruction):
+            if role['id'] == 'lead':
+                lead_calls.append(instruction)
+                if '执行反馈' in instruction:
+                    return ('主控已收到回执', sid)
+                return (
+                    '<tower-delegate to="reviewer">请审查代码</tower-delegate>'
+                    '<tower-delegate to="ops">请检查环境</tower-delegate>',
+                    sid,
+                )
+            return ('代码审查通过<tower-verdict status="PASS"/>', 'w-rev')
+
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=patched_execute):
+            team_orchestrator.start_team_turn(self.board, sid, prompt='空回执兜底测试', worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        pub = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual(pub['status'], 'idle', pub['last_error'])
+        self.assertEqual(len(lead_calls), 2)
+        self.assertIn('代码审查通过', lead_calls[1])
+        self.assertIn('【子角色执行异常 · 无有效回执】Codex task_complete error with null last_agent_message', lead_calls[1])
+
+        ops_entries = [
+            e for e in teams.list_ledger_entries(sid)
+            if e['entry_kind'] == 'role_reply' and e['role_id'] == 'ops'
+        ]
+        self.assertEqual(len(ops_entries), 1)
+        self.assertTrue(ops_entries[0]['meta'].get('worker_error'))
+        self.assertIn('【子角色执行异常 · 无有效回执】', ops_entries[0]['text'])
+
+    def test_non_git_workspace_snapshot_and_audit_only_sends_changed_files(self):
+        # Non-git workspace with ignored noisy dirs and regular files
+        (self.workspace / 'unchanged.py').write_text('keep = 1\n', encoding='utf-8')
+        (self.workspace / 'to_modify.py').write_text('val = 1\n', encoding='utf-8')
+        (self.workspace / 'to_delete.py').write_text('gone = 1\n', encoding='utf-8')
+        (self.workspace / 'node_modules' / 'pkg').mkdir(parents=True)
+        (self.workspace / 'node_modules' / 'pkg' / 'index.js').write_text('x', encoding='utf-8')
+        (self.workspace / '__pycache__').mkdir()
+        (self.workspace / '__pycache__' / 'mod.pyc').write_bytes(b'\x00\x01')
+
+        init_ws = team_orchestrator._snapshot_workspace_files(str(self.workspace))
+        self.assertEqual(set(init_ws), {'unchanged.py', 'to_modify.py', 'to_delete.py'})
+        self.assertTrue(all(v[0] == 'FS' for v in init_ws.values()))
+
+        # Mutate workspace: modify, add nested file, delete
+        (self.workspace / 'to_modify.py').write_text('val = 2\nextra = 3\n', encoding='utf-8')
+        (self.workspace / 'sub').mkdir()
+        (self.workspace / 'sub' / 'added.py').write_text('new = True\n', encoding='utf-8')
+        (self.workspace / 'to_delete.py').unlink()
+
+        after_ws = team_orchestrator._snapshot_workspace_files(str(self.workspace))
+        diff = team_orchestrator._diff_workspace_snapshots(init_ws, after_ws)
+        self.assertEqual(diff, ['sub/added.py', 'to_delete.py (已删除/还原)', 'to_modify.py'])
+        self.assertEqual(
+            team_orchestrator._measure_turn_change_scope(str(self.workspace), init_ws, after_ws, []),
+            (3, None),
+        )
+
+        # Bounds enforcement returns {} cleanly
+        self.assertEqual(team_orchestrator._snapshot_non_git_workspace(str(self.workspace), max_files=2), {})
+        self.assertEqual(team_orchestrator._snapshot_non_git_workspace(str(self.workspace), time_budget=0.0), {})
+        deep = self.workspace / 'd1' / 'd2' / 'd3'
+        deep.mkdir(parents=True)
+        (deep / 'deep.py').write_text('x = 1\n', encoding='utf-8')
+        # Depth cap prunes deep subtrees without discarding shallow source files; explicit scope_paths still tracks scoped files.
+        shallow = team_orchestrator._snapshot_non_git_workspace(str(self.workspace), max_depth=2)
+        self.assertIn('to_modify.py', shallow)
+        self.assertNotIn('d1/d2/d3/deep.py', shallow)
+        scoped = team_orchestrator._snapshot_workspace_files(str(self.workspace), scope_paths=['d1/d2/d3/deep.py'])
+        self.assertEqual(set(scoped.keys()), {'d1/d2/d3/deep.py'})
+
+        # Clean up deep dir and verify _audit_closing_reply never dumps unchanged 'FS' entries
+        (deep / 'deep.py').unlink()
+        deep.rmdir()
+        (self.workspace / 'd1' / 'd2').rmdir()
+        (self.workspace / 'd1').rmdir()
+
+        sid = '1b000024-0000-4000-8000-000000000024'
+        cfg = teams.daily_dev_preset()
+        self._init_session(sid, cfg)
+        turn_start_seq = teams.append_ledger_entry(sid, 'user', '修改非 Git 目录文件')
+        teams.append_ledger_entry(
+            sid, 'role_reply', '已修改并验证通过', role_id='coder',
+            meta={'permission_mode': 'write',
+                  'changed_files': ['to_modify.py', 'sub/added.py', 'to_delete.py (已删除/还原)']},
+        )
+        lead = next(r for r in teams.active_roles(cfg) if r['id'] == 'lead')
+        eval_kwargs = {}
+
+        def fake_eval(*args, **kwargs):
+            eval_kwargs.update(kwargs)
+            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': []}
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+            team_orchestrator._audit_closing_reply(
+                self.board, sid, cfg, lead,
+                {'clean_reply': '已完成交付', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                teams.normalize_final_gate(cfg.get('final_gate')), str(self.workspace),
+                user_goal='修改非 Git 目录文件', turn_user_text='修改非 Git 目录文件',
+                turn_start_seq=turn_start_seq, initial_workspace=init_ws, round_number=1,
+                stop_event=Event(),
+            )
+        ws_status = eval_kwargs.get('workspace_status')
+        self.assertEqual(ws_status, ['A sub/added.py', 'M to_modify.py', 'D to_delete.py'])
+        self.assertFalse(any('unchanged.py' in line for line in ws_status))
 
 
 if __name__ == '__main__':

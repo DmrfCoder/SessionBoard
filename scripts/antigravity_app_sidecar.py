@@ -42,6 +42,38 @@ MAX_CONCURRENT_JOBS = 8
 RETRY_SLEEP = 2.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
+_CONV_ID_KEYS = (
+    'conversation_id',
+    'conversationId',
+    'new_conversation_id',
+    'newConversationId',
+    'cascade_id',
+    'cascadeId',
+    'new_cascade_id',
+    'newCascadeId',
+    'id',
+    'session_id',
+    'sessionId',
+)
+_NESTED_CONTAINER_KEYS = (
+    'response',
+    'result',
+    'data',
+    'conversation',
+    'newConversation',
+    'new_conversation',
+    'event',
+    'payload',
+)
+_EXPLICIT_TEXT_CONV_RE = re.compile(
+    r'(?:conversation|cascade|session)(?:[\s_-]+id)?[\s:=]+[\'"]?'
+    r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
+    re.IGNORECASE,
+)
+_NON_CONV_PREFIX_RE = re.compile(
+    r'(?:project|workspace|launch|request|root(?:_session)?|draft|job|parent)(?:[\s_-]*id)?[\s:=\\"\']{0,8}$',
+    re.IGNORECASE,
+)
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 UNSUPPORTED_SEND_MODEL_FLAG_RE = re.compile(
     r'(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:(?:command.line)\s+)?'
@@ -62,6 +94,13 @@ def resolve_agentapi(env=None):
     return [found or 'agentapi'], bool(found)
 
 
+def uuids_in_text(text):
+    """Return a lowercase set of all UUID substrings present in `text`."""
+    if not isinstance(text, str) or not text:
+        return set()
+    return {m.group(0).lower() for m in UUID_RE.finditer(text)}
+
+
 def extract_conversation_id(stdout, stderr='', exclude_ids=()):
     """Find a canonical lowercase UUID from agentapi new-conversation stdout/stderr."""
     excluded = {str(x).lower() for x in (exclude_ids or ()) if x}
@@ -69,13 +108,13 @@ def extract_conversation_id(stdout, stderr='', exclude_ids=()):
     def _from_dict(obj):
         if not isinstance(obj, dict):
             return None
-        for key in ('conversation_id', 'conversationId', 'cascade_id', 'cascadeId', 'id', 'session_id', 'sessionId'):
+        for key in _CONV_ID_KEYS:
             value = obj.get(key)
             if isinstance(value, str):
                 match = UUID_RE.search(value)
                 if match and match.group(0).lower() not in excluded:
                     return match.group(0).lower()
-        for nested_key in ('result', 'data', 'conversation'):
+        for nested_key in _NESTED_CONTAINER_KEYS:
             found = _from_dict(obj.get(nested_key))
             if found:
                 return found
@@ -85,17 +124,37 @@ def extract_conversation_id(stdout, stderr='', exclude_ids=()):
         if not isinstance(text, str) or not text.strip():
             continue
         parsed = None
+        is_json = False
         try:
             parsed = json.loads(text)
+            is_json = True
         except ValueError:
             parsed = None
-        found = _from_dict(parsed)
-        if found:
-            return found
-        for match in UUID_RE.finditer(text):
-            cand = match.group(0).lower()
+        if is_json:
+            if isinstance(parsed, dict):
+                found = _from_dict(parsed)
+                if found:
+                    return found
+                # Structured JSON without a recognized conversation-ID field must never
+                # fall through to raw regex scanning (echoed prompt/error/projectId UUIDs).
+                continue
+            if isinstance(parsed, str):
+                match = UUID_RE.fullmatch(parsed.strip())
+                if match and match.group(0).lower() not in excluded:
+                    return match.group(0).lower()
+            continue
+        for match in _EXPLICIT_TEXT_CONV_RE.finditer(text):
+            cand = match.group(1).lower()
             if cand not in excluded:
                 return cand
+        for match in UUID_RE.finditer(text):
+            cand = match.group(0).lower()
+            if cand in excluded:
+                continue
+            prefix = text[max(0, match.start() - 40):match.start()]
+            if _NON_CONV_PREFIX_RE.search(prefix):
+                continue
+            return cand
     return None
 
 
@@ -141,8 +200,11 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
             'stderr': f'unsupported Sidecar job kind: {kind}',
             'conversation_id': None,
         }
+    options = {}
+    if project_id := job.get('project_id'):
+        options['env'] = {**os.environ, 'ANTIGRAVITY_PROJECT_ID': project_id}
     try:
-        proc = run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = run(cmd, capture_output=True, text=True, timeout=timeout, **options)
         rc = int(proc.returncode)
         stdout = proc.stdout or ''
         stderr = proc.stderr or ''
@@ -159,7 +221,16 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
             '当前 Antigravity 桌面端不支持在续写时指定模型。请升级 Antigravity 桌面端，'
             '或省略派单中的 effort 覆盖后重试，也可改用命令行通道。\n' + stderr
         )
-    conv_id = extract_conversation_id(stdout, stderr) if (kind == 'new_conversation' and rc == 0) else None
+    conv_id = None
+    if kind == 'new_conversation' and rc == 0:
+        exclude = uuids_in_text(job.get('prompt'))
+        for key in ('launch_id', 'session_id', 'native_session_id', 'root_session_id', 'project_id'):
+            exclude.update(uuids_in_text(job.get(key)))
+        extra_excludes = job.get('exclude_ids')
+        if isinstance(extra_excludes, (list, tuple, set, frozenset)):
+            for item in extra_excludes:
+                exclude.update(uuids_in_text(item))
+        conv_id = extract_conversation_id(stdout, stderr, exclude_ids=exclude)
     return {
         'job_id': job_id,
         'ok': rc == 0,

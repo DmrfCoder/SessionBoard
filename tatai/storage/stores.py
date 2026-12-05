@@ -1,4 +1,5 @@
 """Domain storage repositories backed by `<DATA_DIR>/board-state.sqlite3`."""
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -10,6 +11,7 @@ from tatai.storage.db import (
     db_exists,
     open_db,
     read_regular_bytes,
+    read_schema_version,
     resolve_data_dir,
     write_transaction,
 )
@@ -20,6 +22,7 @@ from tatai.storage.migrate import (
     sanitize_observed_metadata,
     upsert_observed_row_in_tx,
 )
+from tatai.storage.schema import SCHEMA_VERSION
 
 
 def _is_finite_number(value):
@@ -649,3 +652,228 @@ def save_feishu_state(data_dir, state, *, extra_sources=None):
                     ''',
                     (key, _json_dumps(value), now),
                 )
+
+
+class WorktreeStore:
+    """Session worktrees, repository preferences, and durable FIFO launch reservations."""
+
+    _WORKTREE_FIELDS = frozenset({
+        'repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit',
+        'host', 'channel', 'managed_by_tower', 'status', 'size_bytes', 'file_count',
+        'meta', 'cleaned_at',
+    })
+    _WAITER_FIELDS = frozenset({
+        'payload', 'waiting_for', 'status', 'dirty_warning', 'error_message', 'started_at',
+    })
+
+    def __init__(self, data_dir=None):
+        self.data_dir = resolve_data_dir(data_dir)
+
+    @staticmethod
+    def _decode(row):
+        if row is None:
+            return None
+        result = dict(row)
+        for field in ('meta', 'payload', 'waiting_for'):
+            column = field + '_json'
+            if column in result:
+                result[field] = json.loads(result.pop(column))
+        if 'managed_by_tower' in result:
+            result['managed_by_tower'] = bool(result['managed_by_tower'])
+        return result
+
+    @staticmethod
+    def _encode(values, allowed):
+        unsupported = values.keys() - allowed
+        if unsupported:
+            raise ValueError(f'Invalid worktree store fields: {sorted(unsupported)}')
+        return {
+            key + '_json' if key in ('meta', 'payload', 'waiting_for') else key:
+            _json_dumps(value) if key in ('meta', 'payload', 'waiting_for') else value
+            for key, value in values.items()
+        }
+
+    def _read(self, sql, params=()):
+        if not db_exists(self.data_dir):
+            return []
+        with open_db(self.data_dir, readonly=True) as conn:
+            if read_schema_version(conn) == SCHEMA_VERSION:
+                return [self._decode(row) for row in conn.execute(sql, params)]
+
+        # The first Worktree query can be the first access to a v1 database.
+        with open_db(self.data_dir) as conn:
+            return [self._decode(row) for row in conn.execute(sql, params)]
+
+    @contextmanager
+    def _write(self):
+        ensure_migrated(self.data_dir)
+        with open_db(self.data_dir) as conn, write_transaction(conn):
+            yield conn
+
+    def _insert(self, table, session_id, values, *, ignore_existing=False):
+        now = time.time()
+        values = dict(values, session_id=session_id, created_at=now, updated_at=now)
+        placeholders = ', '.join('?' for _ in values)
+        on_conflict = ' ON CONFLICT(session_id) DO NOTHING' if ignore_existing else ''
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"INSERT INTO {table} ({', '.join(values)}) VALUES ({placeholders}){on_conflict}",
+                tuple(values.values()),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return self._decode(conn.execute(
+                f'SELECT * FROM {table} WHERE session_id=?', (session_id,)
+            ).fetchone())
+
+    @staticmethod
+    def _update_in_tx(conn, table, session_id, values, expected_status):
+        values = dict(values, updated_at=time.time())
+        assignments = ', '.join(f'{key}=?' for key in values)
+        sql = f'UPDATE {table} SET {assignments} WHERE session_id=?'
+        params = (*values.values(), session_id)
+        if expected_status is not None:
+            sql += ' AND status=?'
+            params += (expected_status,)
+        if conn.execute(sql, params).rowcount != 1:
+            return None
+        return WorktreeStore._decode(conn.execute(
+            f'SELECT * FROM {table} WHERE session_id=?', (session_id,)
+        ).fetchone())
+
+    def _list(self, table, *, repo_root=None, status=None):
+        conditions, params = [], []
+        if repo_root is not None:
+            conditions.append('repo_root=?')
+            params.append(str(repo_root))
+        if status is not None:
+            statuses = (status,) if isinstance(status, str) else tuple(status)
+            if not statuses:
+                return []
+            conditions.append('status IN (' + ', '.join('?' for _ in statuses) + ')')
+            params.extend(statuses)
+        where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        return self._read(f'SELECT * FROM {table}{where} ORDER BY created_at, rowid', params)
+
+    def create_worktree(self, session_id, **fields):
+        """Reserve the session ID before creating anything on disk."""
+        return self._insert(
+            'session_worktrees', session_id, self._encode(fields, self._WORKTREE_FIELDS),
+            ignore_existing=True,
+        )
+
+    def get_worktree(self, session_id):
+        rows = self._read('SELECT * FROM session_worktrees WHERE session_id=?', (session_id,))
+        return rows[0] if rows else None
+
+    def list_worktrees(self, *, repo_root=None, status=None):
+        return self._list('session_worktrees', repo_root=repo_root, status=status)
+
+    def update_worktree(self, session_id, *, expected_status=None, **fields):
+        with self._write() as conn:
+            return self._update_in_tx(
+                conn, 'session_worktrees', session_id,
+                self._encode(fields, self._WORKTREE_FIELDS), expected_status,
+            )
+
+    def delete_worktree(self, session_id):
+        with self._write() as conn:
+            return conn.execute(
+                'DELETE FROM session_worktrees WHERE session_id=?', (session_id,)
+            ).rowcount == 1
+
+    def managed_total_bytes(self):
+        rows = self._read(
+            """SELECT COALESCE(SUM(size_bytes), 0) AS total FROM session_worktrees
+               WHERE managed_by_tower=1 AND status NOT IN ('cleaned', 'orphaned')"""
+        )
+        return rows[0]['total'] if rows else 0
+
+    def get_repo_preference(self, repo_root):
+        rows = self._read(
+            'SELECT preference FROM worktree_repo_prefs WHERE repo_root=?', (str(repo_root),)
+        )
+        return rows[0]['preference'] if rows else None
+
+    def set_repo_preference(self, repo_root, preference):
+        with self._write() as conn:
+            conn.execute(
+                """INSERT INTO worktree_repo_prefs (repo_root, preference, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(repo_root) DO UPDATE
+                   SET preference=excluded.preference, updated_at=excluded.updated_at""",
+                (str(repo_root), preference, time.time()),
+            )
+
+    def delete_repo_preference(self, repo_root):
+        with self._write() as conn:
+            return conn.execute(
+                'DELETE FROM worktree_repo_prefs WHERE repo_root=?', (str(repo_root),)
+            ).rowcount == 1
+
+    def enqueue_waiter(self, session_id, *, repo_root, host, title, payload, waiting_for):
+        return self._insert('worktree_wait_queue', session_id, {
+            'repo_root': str(repo_root), 'host': host, 'title': title,
+            'payload_json': _json_dumps(payload), 'waiting_for_json': _json_dumps(waiting_for),
+            'status': 'waiting',
+        }, ignore_existing=True)
+
+    def get_waiter(self, session_id):
+        rows = self._read('SELECT * FROM worktree_wait_queue WHERE session_id=?', (session_id,))
+        return rows[0] if rows else None
+
+    def list_waiters(self, *, repo_root=None, status=None):
+        return self._list('worktree_wait_queue', repo_root=repo_root, status=status)
+
+    def update_waiter(self, session_id, *, expected_status=None, **fields):
+        with self._write() as conn:
+            return self._update_in_tx(
+                conn, 'worktree_wait_queue', session_id,
+                self._encode(fields, self._WAITER_FIELDS), expected_status,
+            )
+
+    def delete_waiter(self, session_id):
+        with self._write() as conn:
+            return conn.execute(
+                'DELETE FROM worktree_wait_queue WHERE session_id=?', (session_id,)
+            ).rowcount == 1
+
+    def claim_waiter(self, repo_root):
+        """Reserve one main checkout and its FIFO head in the same SQLite transaction."""
+        with self._write() as conn:
+            row = conn.execute(
+                """SELECT session_id FROM worktree_wait_queue
+                   WHERE repo_root=? AND status='waiting'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM worktree_wait_queue WHERE repo_root=? AND status='dispatching'
+                     )
+                   ORDER BY created_at, rowid LIMIT 1""",
+                (str(repo_root), str(repo_root)),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._update_in_tx(conn, 'worktree_wait_queue', row['session_id'], {
+                'status': 'dispatching', 'started_at': time.time(),
+            }, 'waiting')
+
+    def fail_interrupted_waiters(self, error_message):
+        """Release all reservations left by the previous board process."""
+        if not db_exists(self.data_dir):
+            return []
+        with self._write() as conn:
+            recovered = [
+                row['session_id'] for row in conn.execute(
+                    "SELECT session_id FROM worktree_wait_queue WHERE status='dispatching' ORDER BY created_at, rowid"
+                )
+            ]
+            if recovered:
+                conn.execute(
+                    """UPDATE worktree_wait_queue SET status='failed', error_message=?, updated_at=?
+                       WHERE status='dispatching'""",
+                    (error_message, time.time()),
+                )
+        return recovered
+
+
+def get_worktree_store(data_dir=None):
+    """Get the Worktree domain repository for the board storage location."""
+    return WorktreeStore(data_dir)

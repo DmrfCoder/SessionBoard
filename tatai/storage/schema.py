@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -139,6 +139,60 @@ CREATE TABLE IF NOT EXISTS feishu_state (
 );
 '''
 
+SCHEMA_V2_NAME = 'session_worktrees_and_wait_queue'
+
+SCHEMA_V2_DDL = '''
+CREATE TABLE IF NOT EXISTS session_worktrees (
+    session_id       TEXT PRIMARY KEY,
+    repo_root        TEXT NOT NULL,
+    worktree_path    TEXT NOT NULL,
+    branch_name      TEXT NOT NULL,
+    base_ref         TEXT NOT NULL,
+    base_commit      TEXT NOT NULL,
+    host             TEXT NOT NULL,
+    channel          TEXT,
+    managed_by_tower INTEGER NOT NULL CHECK (managed_by_tower IN (0, 1)),
+    status           TEXT NOT NULL CHECK (status IN (
+        'creating', 'active', 'ready_to_merge', 'merged', 'abandoned', 'cleaned', 'orphaned', 'broken'
+    )),
+    size_bytes       INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+    file_count       INTEGER NOT NULL DEFAULT 0 CHECK (file_count >= 0),
+    meta_json        TEXT NOT NULL DEFAULT '{}',
+    created_at       REAL NOT NULL,
+    updated_at       REAL NOT NULL,
+    cleaned_at       REAL
+);
+CREATE INDEX IF NOT EXISTS idx_session_worktrees_repo ON session_worktrees(repo_root);
+CREATE INDEX IF NOT EXISTS idx_session_worktrees_status ON session_worktrees(status);
+
+CREATE TABLE IF NOT EXISTS worktree_wait_queue (
+    session_id       TEXT PRIMARY KEY,
+    repo_root        TEXT NOT NULL,
+    host             TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    waiting_for_json TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN (
+        'waiting', 'dispatching', 'dispatched', 'promoted', 'cancelled', 'failed'
+    )),
+    dirty_warning    TEXT,
+    error_message    TEXT,
+    created_at       REAL NOT NULL,
+    updated_at       REAL NOT NULL,
+    started_at       REAL
+);
+CREATE INDEX IF NOT EXISTS idx_worktree_wait_queue_fifo
+    ON worktree_wait_queue(repo_root, status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_worktree_wait_queue_dispatching
+    ON worktree_wait_queue(repo_root) WHERE status = 'dispatching';
+
+CREATE TABLE IF NOT EXISTS worktree_repo_prefs (
+    repo_root  TEXT PRIMARY KEY,
+    preference TEXT NOT NULL CHECK (preference IN ('wait_main', 'use_worktree', 'direct_main')),
+    updated_at REAL NOT NULL
+);
+'''
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -151,8 +205,12 @@ DATA_TABLES = (
     'confirmation_settings',
     'confirmation_pending',
     'feishu_state',
+    'session_worktrees',
+    'worktree_wait_queue',
+    'worktree_repo_prefs',
 )
 
 MIGRATIONS = (
     (1, SCHEMA_V1_NAME, SCHEMA_V1_DDL),
+    (2, SCHEMA_V2_NAME, SCHEMA_V2_DDL),
 )

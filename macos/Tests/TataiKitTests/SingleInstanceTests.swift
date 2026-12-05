@@ -51,6 +51,62 @@ final class SingleInstanceTests: XCTestCase {
         let lock = FileInstanceLock(url: URL(fileURLWithPath: "/nonexistent-\(UUID().uuidString)/menubar.lock"))
         XCTAssertEqual(SingleInstance.decide(lock), .secondary)
     }
+
+    func testAcquiresWhenOldInstanceReleasesAtThirdPoll() throws {
+        let url = try temporaryDirectory().appendingPathComponent("menubar.lock")
+        let first = FileInstanceLock(url: url)
+        let second = FileInstanceLock(url: url)
+        XCTAssertTrue(first.tryAcquire())
+        var elapsed: TimeInterval = 0
+        let role = SingleInstance.decide(second, waitTimeout: 6, pollInterval: 1, sleep: { interval in
+            elapsed += interval
+            if elapsed == 3 { first.release() }
+        }, now: { Date(timeIntervalSinceReferenceDate: elapsed) })
+        XCTAssertEqual(role, .primary)
+        XCTAssertEqual(elapsed, 3)
+        XCTAssertFalse(first.tryAcquire())
+    }
+
+    func testContendedLockTimesOutWithoutSleepingPastDeadline() throws {
+        let url = try temporaryDirectory().appendingPathComponent("menubar.lock")
+        let first = FileInstanceLock(url: url)
+        let second = FileInstanceLock(url: url)
+        XCTAssertTrue(first.tryAcquire())
+        var elapsed: TimeInterval = 0
+        var intervals: [TimeInterval] = []
+        let role = SingleInstance.decide(second, waitTimeout: 2.5, pollInterval: 1, sleep: { interval in
+            intervals.append(interval)
+            elapsed += interval
+        }, now: { Date(timeIntervalSinceReferenceDate: elapsed) })
+        XCTAssertEqual(role, .secondary)
+        XCTAssertEqual(intervals, [1, 1, 0.5])
+        withExtendedLifetime(first) {}
+    }
+
+    func testNonpositiveWaitReturnsImmediately() throws {
+        let url = try temporaryDirectory().appendingPathComponent("menubar.lock")
+        let first = FileInstanceLock(url: url)
+        let second = FileInstanceLock(url: url)
+        XCTAssertTrue(first.tryAcquire())
+        for timeout: TimeInterval in [0, -1] {
+            XCTAssertEqual(SingleInstance.decide(second, waitTimeout: timeout, sleep: { _ in
+                XCTFail("immediate decision must not sleep")
+            }), .secondary)
+        }
+        withExtendedLifetime(first) {}
+    }
+
+    func testConcurrentReleaseIsIdempotentEvenAfterTakeover() throws {
+        let url = try temporaryDirectory().appendingPathComponent("menubar.lock")
+        let first = FileInstanceLock(url: url)
+        let second = FileInstanceLock(url: url)
+        XCTAssertTrue(first.tryAcquire())
+        DispatchQueue.concurrentPerform(iterations: 128) { _ in first.release() }
+        XCTAssertTrue(second.tryAcquire())
+        DispatchQueue.concurrentPerform(iterations: 128) { _ in first.release() }
+        XCTAssertFalse(first.tryAcquire())
+        withExtendedLifetime(second) {}
+    }
 }
 
 final class LoginItemPolicyTests: XCTestCase {

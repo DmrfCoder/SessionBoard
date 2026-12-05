@@ -24,7 +24,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai import storage
-from tatai.core.dispatch import dispatch_ready_cli_followups
+from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups, single_model_task_view
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
@@ -96,6 +96,7 @@ class Board(ThreadingHTTPServer):
         self.sessions = {}
         self.observed_sessions_path = paths.DATA_DIR / 'observed-sessions.json'
         self.excluded_sessions = set()
+        self._pending_observed_deletions = set()
         extra_sources = {}
         for kind, cur_path, init_path in (
             ('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE),
@@ -135,6 +136,22 @@ class Board(ThreadingHTTPServer):
                 self.sessions[sid] = observed_sessions.metadata(row, restoring=True)
         except (OSError, ValueError, TypeError) as exc:
             print('SessionBoard observation metadata unavailable: ' + str(exc)[:200], file=__import__('sys').stderr)
+        pruned_created = False
+        try:
+            from tatai.hosts.antigravity.app import prune_phantom_antigravity_launches
+            phantom_sids = prune_phantom_antigravity_launches(
+                self.sessions,
+                has_transcript=lambda nid: antigravity_sessions.find_transcript(nid) is not None,
+            )
+            if phantom_sids:
+                for sid in phantom_sids:
+                    removed = self.sessions.pop(sid, None)
+                    if isinstance(removed, dict) and removed.get('created_by_board'):
+                        pruned_created = True
+                    self._pending_observed_deletions.add(sid)
+                pruned_restored = True
+        except Exception:
+            pass
         for row in session_hosts.observed_sessions():
             if row['provider'] != 'trae':
                 continue
@@ -161,6 +178,7 @@ class Board(ThreadingHTTPServer):
         self.aiden_usage_updated_at = 0
         self.quota_usage = QuotaUsage()
         self.lock = threading.RLock()
+        self.worktree_dispatch_lock = threading.Lock()
         self._team_native_resume_stop = threading.Event()
         self.transcript_lock = threading.RLock()
         self.usage_lock = threading.Lock()
@@ -185,7 +203,12 @@ class Board(ThreadingHTTPServer):
         self._legacy_feishu_stoppers = []
         self.permissions = PermissionSettings(paths.DATA_DIR / PERMISSIONS_FILENAME, board=self)
         self.approvals = create_board_approvals(self, self.permissions)
-        if pruned_restored:
+        if pruned_created:
+            try:
+                self.save_created_threads()
+            except Exception:
+                pass
+        elif pruned_restored:
             try:
                 persist_observed(self)
             except Exception:
@@ -223,15 +246,48 @@ class Board(ThreadingHTTPServer):
         except Exception:
             pass
 
+        from tatai.core import worktree_queue
+        from tatai.core.worktree import reconcile_worktrees
+        from tatai.storage.stores import WorktreeStore
+        from tatai.web.handlers.worktree import restore_worktree_waiters
+        self.worktree_store = WorktreeStore(paths.DATA_DIR)
+        try:
+            reconcile_worktrees(self.worktree_store)
+        except Exception as exc:
+            print('Worktree checkout recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
+            worktree_queue.reconcile_wait_queue(self.worktree_store)
+            restore_worktree_waiters(self)
+        except Exception as exc:
+            print('Worktree queue recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+
+    def mark_observed_deleted(self, *sids):
+        """Queue observed-session IDs for removal on the next `save_observed_sessions()` without blacklisting them."""
+        with self.lock:
+            pending = getattr(self, '_pending_observed_deletions', None)
+            if not isinstance(pending, set):
+                pending = self._pending_observed_deletions = set()
+            for sid in sids:
+                if isinstance(sid, str) and sid:
+                    pending.add(sid)
+
     def save_observed_sessions(self):
         with self.lock:
             rows = []
             for row in self.sessions.values():
+                if row.get('_worktree_wait_placeholder'):
+                    continue
                 try:
                     rows.append(observed_sessions.metadata(row))
                 except ValueError:
                     continue
-            observed_sessions.upsert(self.observed_sessions_path, rows, excluded=self.excluded_sessions)
+            pending_deletions = set(getattr(self, '_pending_observed_deletions', ()) or ())
+            # Never delete a session that is currently live in memory.
+            pending_deletions.difference_update(self.sessions.keys())
+            excluded = set(self.excluded_sessions) | pending_deletions
+            observed_sessions.upsert(self.observed_sessions_path, rows, excluded=excluded)
+            if isinstance(getattr(self, '_pending_observed_deletions', None), set):
+                self._pending_observed_deletions.difference_update(pending_deletions)
 
     def record_followup_request(self, session_id, request_id):
         """Persist accepted IDs before dispatch so retries cannot deliver twice."""
@@ -244,7 +300,10 @@ class Board(ThreadingHTTPServer):
         storage.record_followup_request(fr_dir, session_id, request_id, now, extra_sources=fr_extra)
 
     def save_created_threads(self):
-        created = {sid: task for (sid, task) in self.sessions.items() if task.get('created_by_board')}
+        created = {
+            sid: task for sid, task in self.sessions.items()
+            if task.get('created_by_board') and not task.get('_worktree_wait_placeholder')
+        }
         ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
         storage.save_created_threads(ct_dir, created, extra_sources=ct_extra)
         persist_observed(self)
@@ -345,6 +404,7 @@ class Board(ThreadingHTTPServer):
 
         persist_observed(self)
         if event in {'task_complete', 'turn_aborted'}:
+            wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
             if not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
@@ -480,6 +540,7 @@ class Board(ThreadingHTTPServer):
         if root_sid and teams.resolve_single_model_target(root_sid) == session_id:
             self.bump_event_seq()
         if values.get('status') in {'completed', 'failed'}:
+            wake_worktree_waiters(self)
             from tatai.core import team_orchestrator
             if not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)

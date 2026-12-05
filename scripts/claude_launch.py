@@ -16,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import uuid
 
 CLAUDE_CONFIG = Path.home() / '.claude.json'
@@ -26,6 +27,7 @@ MAX_PROMPT = 34000  # a new session's first message, including image notes
 MODELS = ('fable', 'opus', 'sonnet', 'haiku')  # Claude Code aliases for the latest model of each family
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 ATTACHMENT_ALLOWANCE = 4000  # the board's image attachment note for up to four images
+_TRUST_CONFIG_LOCK = threading.Lock()
 
 # macOS `getattrlist(ATTR_CMN_FULLPATH)` resolves canonical on-disk letter case using a metadata-only
 # syscall without `open(path, O_RDONLY)`, which would otherwise trigger macOS TCC prompts and hang
@@ -78,7 +80,23 @@ def real_path(path):
     return resolved
 
 
-def trusted_projects(config_path=None):
+def is_managed_worktree_path(path, data_dir=None):
+    """Whether a path is inside Tower's managed worktree directory."""
+    if not path:
+        return False
+    if data_dir is None:
+        from tatai import paths
+        data_dir = paths.DATA_DIR
+    try:
+        root = Path(data_dir) / 'worktrees'
+        root = real_path(root) or os.path.realpath(root)
+        candidate = real_path(path) or os.path.realpath(path)
+        return candidate != root and os.path.commonpath((root, candidate)) == root
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def trusted_projects(config_path=None, data_dir=None):
     """Folders Claude Code already trusts on this Mac (no trust dialog would block a launch)."""
     try:
         config = json.loads(Path(config_path or CLAUDE_CONFIG).read_text(encoding='utf-8'))
@@ -96,7 +114,8 @@ def trusted_projects(config_path=None):
         path = real_path(recorded)
         trust = projects.get(path)
         if (not path or path in seen or not isinstance(trust, dict) or trust.get('hasTrustDialogAccepted') is not True
-                or path.startswith(TEMPORARY_ROOTS) or (home_real and path == home_real)):
+                or path.startswith(TEMPORARY_ROOTS) or (home_real and path == home_real)
+                or is_managed_worktree_path(path, data_dir)):
             continue
         seen.add(path)
         result.append({'projectId': path, 'name': Path(path).name, 'rootPath': path,
@@ -114,30 +133,7 @@ def is_trusted(path, config_path=None):
     return isinstance(item, dict) and item.get('hasTrustDialogAccepted') is True
 
 
-def ensure_trusted_folder(path, config_path=None):
-    """Record folder trust in ~/.claude.json ONLY after explicit user confirmation on the board."""
-    real = real_path(path)
-    if not real:
-        raise ValueError('项目文件夹不存在')
-    target = Path(config_path or CLAUDE_CONFIG)
-    try:
-        config = json.loads(target.read_text(encoding='utf-8')) if target.is_file() else {}
-    except (OSError, ValueError):
-        config = {}
-    if not isinstance(config, dict):
-        config = {}
-    projects = config.get('projects')
-    if not isinstance(projects, dict):
-        projects = {}
-        config['projects'] = projects
-    entry = projects.get(real)
-    if not isinstance(entry, dict):
-        entry = {}
-        projects[real] = entry
-    if entry.get('hasTrustDialogAccepted') is True:
-        return real
-    entry['hasTrustDialogAccepted'] = True
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _replace_trust_config(target, config):
     tmp = target.with_name(f'.{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}')
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -148,7 +144,57 @@ def ensure_trusted_folder(path, config_path=None):
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def ensure_trusted_folder(path, config_path=None):
+    """Record folder trust in ~/.claude.json ONLY after explicit user confirmation on the board."""
+    real = real_path(path)
+    if not real:
+        raise ValueError('项目文件夹不存在')
+    target = Path(config_path or CLAUDE_CONFIG)
+    with _TRUST_CONFIG_LOCK:
+        try:
+            config = json.loads(target.read_text(encoding='utf-8')) if target.is_file() else {}
+        except (OSError, ValueError):
+            config = {}
+        if not isinstance(config, dict):
+            config = {}
+        projects = config.get('projects')
+        if not isinstance(projects, dict):
+            projects = {}
+            config['projects'] = projects
+        entry = projects.get(real)
+        if not isinstance(entry, dict):
+            entry = {}
+            projects[real] = entry
+        if entry.get('hasTrustDialogAccepted') is not True:
+            entry['hasTrustDialogAccepted'] = True
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _replace_trust_config(target, config)
     return real
+
+
+def revoke_trusted_folder(path, config_path=None):
+    """Remove the folder's trust flag while preserving its other Claude settings."""
+    if not path:
+        return False
+    target = Path(config_path or CLAUDE_CONFIG)
+    with _TRUST_CONFIG_LOCK:
+        try:
+            # Cleanup may already have removed the worktree. Its stored key is absolute.
+            real = real_path(path) or os.path.realpath(path)
+            config = json.loads(target.read_text(encoding='utf-8'))
+            projects = config.get('projects') if isinstance(config, dict) else None
+            entry = projects.get(real) if isinstance(projects, dict) else None
+            if not isinstance(entry, dict) or 'hasTrustDialogAccepted' not in entry:
+                return False
+            del entry['hasTrustDialogAccepted']
+            if not entry:
+                del projects[real]
+            _replace_trust_config(target, config)
+        except (OSError, TypeError, ValueError):
+            return False
+    return True
 
 
 def needs_trust(config_path=None):
@@ -164,7 +210,7 @@ def needs_trust(config_path=None):
         if (isinstance(recorded, str) and isinstance(item, dict) and item.get('hasTrustDialogAccepted') is True
                 and os.path.isdir(recorded) and not recorded.startswith(TEMPORARY_ROOTS)):
             path = real_path(recorded)
-            if path and path not in offered:
+            if path and path not in offered and not is_managed_worktree_path(path):
                 names.add(path)
     return sorted(names)
 

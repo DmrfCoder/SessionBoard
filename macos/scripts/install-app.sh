@@ -1,0 +1,645 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Keep the transaction in a single process so flock and rollback share its lifetime.
+export PYTHONDONTWRITEBYTECODE=1
+exec python3 -B -u - "${BASH_SOURCE[0]}" "$@" <<'PY'
+import argparse
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+SCRIPT = Path(sys.argv[1]).resolve()
+ROOT = SCRIPT.parents[2]
+sys.path.insert(0, str(ROOT))
+
+from tatai.install import guards, rename_switch
+from service_control import _python_server_command
+
+PROFILES = {
+    'tower': rename_switch.TOWER_TARGET_IDENTITY,
+    'tatai': rename_switch.TATAI_TARGET_IDENTITY,
+    'legacy': rename_switch.LEGACY_IDENTITY,
+}
+PAYLOAD = Path('Contents/Resources/payload')
+HOME_PAGE = 'assets/dashboard.html'
+VERIFY_FILES = (
+    HOME_PAGE,
+    'tatai/core/team_orchestrator.py',
+    'tatai/hosts/antigravity/watch.py',
+    'tatai/install/guards.py',
+    'tatai/web/handlers/antigravity.py',
+)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+LOOPBACK = build_opener(ProxyHandler({}), NoRedirect())
+
+
+class InstallError(RuntimeError):
+    pass
+
+
+class GuardBlocked(InstallError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog=SCRIPT.name, description='验证、替换并重启 Tower macOS 客户端。')
+    parser.add_argument('--source', type=Path, help='源 App，默认 dist/Tower.app')
+    parser.add_argument('--target', type=Path, help='目标 App，默认 /Applications/Tower.app')
+    parser.add_argument('--profile', choices=PROFILES, default='tower')
+    parser.add_argument('--build', action='store_true', help='先构建并保留 ad-hoc 签名的 App')
+    parser.add_argument('--data-dir', type=Path, help='客户端数据目录')
+    parser.add_argument('--extra-data-dir', type=Path, action='append', default=[], help='额外守卫目录，可重复')
+    parser.add_argument('--data-dir-only', action='store_true', help='隔离测试仅检查显式指定的数据目录')
+    parser.add_argument('--port', type=int, help='本地端口，默认读取运行配置或使用 50544')
+    parser.add_argument('--force', action='store_true', help='显式允许中断活跃协同会话')
+    parser.add_argument('--wait-idle', nargs='?', const=180, type=int, metavar='SECONDS', help='每 2 秒检查空闲，默认等 180 秒')
+    parser.add_argument('--detach', action='store_true', help='在独立后台会话执行，需指定 --log')
+    parser.add_argument('--log', type=Path, help='追加保存后台执行日志')
+    parser.add_argument('--dry-run', action='store_true', help='只校验源包、守卫并打印计划')
+    parser.add_argument('--skip-codesign', action='store_true', help='隔离测试跳过严格验签')
+    parser.add_argument('--skip-relaunch', action='store_true', help='隔离测试跳过拉起')
+    parser.add_argument('--skip-http-verify', action='store_true', help='隔离测试跳过 HTTP 及运行态哈希验收')
+    parser.add_argument('--launch-cmd', help='隔离测试用 shell 命令代替 open')
+    args = parser.parse_args(sys.argv[2:])
+    if args.detach and (args.log is None or args.dry_run):
+        parser.error('--detach 需要 --log，且不能与 --dry-run 同用')
+    if args.wait_idle is not None and args.wait_idle < 0:
+        parser.error('--wait-idle 等待秒数须为非负整数')
+    if args.force and args.wait_idle is not None:
+        parser.error('--force 和 --wait-idle 只能选择其一')
+    if args.data_dir_only and args.data_dir is None:
+        parser.error('--data-dir-only 需要 --data-dir')
+    return args
+
+
+def bundle_path(path):
+    path = path.expanduser().absolute()
+    if path.suffix != '.app' or path.is_symlink():
+        raise InstallError(f'App 路径须为非符号链接的 .app 目录：{path}')
+    return path.resolve()
+
+
+def read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise InstallError(f'JSON 须为对象：{path}')
+    return value
+
+
+def bundle_executable(bundle, identity):
+    with (bundle / 'Contents/Info.plist').open('rb') as stream:
+        info = plistlib.load(stream)
+    if info.get('CFBundleIdentifier') != identity['BUNDLE_IDENTIFIER']:
+        raise InstallError(f'App 标识须为 {identity["BUNDLE_IDENTIFIER"]}：{bundle}')
+    name = info.get('CFBundleExecutable')
+    if not isinstance(name, str) or not name or Path(name).name != name or name in {'.', '..'}:
+        raise InstallError(f'CFBundleExecutable 无效：{bundle}')
+    executable = bundle / 'Contents/MacOS' / name
+    if executable.resolve() != executable or not executable.is_file() or not os.access(executable, os.X_OK):
+        raise InstallError(f'App 可执行文件缺失或无效：{executable}')
+    return executable
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pyc_inventory(bundle):
+    return {str(path.relative_to(bundle)): file_hash(path) for path in bundle.rglob('*.pyc') if path.is_file()}
+
+
+@contextmanager
+def file_lock(path, *, create=False):
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        yield True
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise InstallError(f'锁文件须为普通文件：{path}')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def clear_tree(path):
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise InstallError(f'暂存或备份路径须为非符号链接的目录：{path}')
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def lock_pid(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise InstallError(f'锁文件须为普通文件：{path}')
+        try:
+            return int(stream.read(64))
+        except ValueError:
+            return None
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    parent: int
+    state: str
+    started: str
+    command: str
+
+    def alive(self):
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+
+def processes(pid=None):
+    selection = ['-p', str(pid)] if pid is not None else ['-ax']
+    result = subprocess.run(
+        ['ps', *selection, '-ww', '-o', 'pid=,ppid=,uid=,state=,lstart=,command='],
+        text=True, capture_output=True, timeout=2, env={**os.environ, 'LC_ALL': 'C'},
+    )
+    if result.returncode and not (pid is not None and result.returncode == 1 and not result.stderr):
+        raise InstallError(f'读取进程表失败：{result.stderr.strip()}')
+    table = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 9)
+        if len(fields) >= 9 and int(fields[2]) == os.getuid():
+            number = int(fields[0])
+            table[number] = Process(number, int(fields[1]), fields[3], ' '.join(fields[4:9]),
+                                    fields[9] if len(fields) == 10 else '')
+    return table
+
+
+if sys.platform == 'darwin':
+    proc_pidpath = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidpath
+    proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    proc_pidpath.restype = ctypes.c_int
+
+
+def executable_path(pid):
+    if sys.platform == 'darwin':
+        buffer = ctypes.create_string_buffer(4096)
+        if proc_pidpath(pid, buffer, len(buffer)) > 0:
+            return Path(os.fsdecode(buffer.value))
+        return None
+    try:
+        return Path(os.readlink(f'/proc/{pid}/exe'))
+    except OSError:
+        return None
+
+
+def same_process(previous, observed):
+    return (observed is not None and not observed.state.startswith('Z')
+            and previous.started == observed.started and observed.alive())
+
+
+def send_signal(process, signum, executable):
+    observed = processes(process.pid).get(process.pid)
+    if not same_process(process, observed):
+        return
+    if executable_path(process.pid) != executable:
+        return
+    try:
+        os.kill(process.pid, signum)
+        print(f'PROCESS_SIGNAL={signum.name} pid={process.pid}')
+    except ProcessLookupError:
+        pass
+
+
+class Installer:
+    def __init__(self, args):
+        self.args = args
+        self.identity = PROFILES[args.profile]
+        app_name = self.identity['BUNDLE_NAME'] + '.app'
+        self.source = bundle_path(args.source or ROOT / 'dist' / app_name)
+        self.target = bundle_path(args.target or Path('/Applications') / app_name)
+        self.staging = self.target.with_name(f'.{self.target.name}.staging')
+        self.backup = self.target.with_name(f'.{self.target.name}.prev')
+        self.install_lock = self.target.with_name(f'.{self.target.name}.install.lock')
+        if self.target == Path('/Applications/Tower.app') and (
+            args.profile != 'tower' or args.data_dir_only or args.skip_codesign or args.skip_relaunch
+            or args.skip_http_verify or args.launch_cmd
+        ):
+            raise InstallError('/Applications/Tower.app 须使用 tower 标识及完整安装验证')
+        for path in (self.target, self.staging, self.backup, self.install_lock):
+            if path == self.source or path in self.source.parents or self.source in path.parents:
+                raise InstallError('源包、目标包和事务路径须彼此独立')
+        defaults = guards.default_tower_data_dirs(profile=args.profile)
+        data_dir = args.data_dir if args.data_dir is not None else os.environ.get(self.identity['ENV_DATA_DIR'])
+        self.data = Path(data_dir).expanduser().resolve() if data_dir else defaults[0]
+        self.guard_dirs = [self.data, *args.extra_data_dir]
+        if not args.data_dir_only:
+            self.guard_dirs.extend(defaults)
+        self.instance_lock = self.data / 'menubar.lock'
+        self.locator = self.data / 'runtime-location.json'
+        self.releases = self.data / 'runtime/releases'
+        port = args.port
+        if port is None:
+            port = os.environ.get(self.identity['ENV_PORT']) or read_json(self.locator).get('port')
+        if port is None:
+            port = self.identity['DEFAULT_PORT']
+        if not re.fullmatch(r'[0-9]+', str(port)) or not 1024 <= int(port) <= 65535:
+            raise InstallError(f'端口须在 1024–65535 之间：{port}')
+        self.url = f'http://127.0.0.1:{port}'
+        self.port = str(port)
+
+    def codesign(self, bundle):
+        if not self.args.skip_codesign:
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(bundle)], check=True, timeout=120)
+
+    def guard(self, deadline):
+        first = True
+        while True:
+            runs = guards.list_active_team_runs_multi(self.guard_dirs, max_age_seconds=None)
+            if not runs:
+                print('TEAM_GUARD=IDLE')
+                return
+            if first or deadline is None or time.monotonic() >= deadline:
+                print(guards.format_active_team_warning(runs))
+                for run in runs:
+                    print('TEAM_RUNNING ' + json.dumps(run, ensure_ascii=False, sort_keys=True))
+                first = False
+            if self.args.force:
+                print('TEAM_GUARD=FORCED')
+                return
+            if deadline is None or self.args.dry_run:
+                raise GuardBlocked(2, '活跃协同会话阻止安装')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GuardBlocked(3, '等待协同会话空闲超时')
+            time.sleep(min(2, remaining))
+
+    def health(self):
+        try:
+            with LOOPBACK.open(self.url + '/health?scope=runtime', timeout=0.5) as response:
+                value = json.loads(response.read(65537))
+                if response.geturl() == self.url + '/health?scope=runtime' and response.status == 200:
+                    return value if isinstance(value, dict) else None
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def owned_runtime(self, value):
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            return None
+        path = Path(value).resolve()
+        if path == self.target / PAYLOAD or path.parent == self.releases:
+            return path
+        return None
+
+    def service_from_health(self, health, table):
+        if not health or health.get('service') != self.identity['SERVICE']:
+            return None, None
+        runtime = health.get('runtime')
+        pid = health.get('pid')
+        if not isinstance(runtime, dict) or type(pid) is not int or runtime.get('pid', pid) != pid:
+            return None, None
+        data = runtime.get('data_dir')
+        root = self.owned_runtime(runtime.get('root'))
+        if not isinstance(data, str) or Path(data).resolve() != self.data or root is None:
+            return None, None
+        process = table.get(pid)
+        if process and process.alive() and _python_server_command(process.command, root):
+            executable = executable_path(pid)
+            if executable and executable.name.lower().startswith('python'):
+                return process, root
+        return None, None
+
+    def app_processes(self, table, executable):
+        recorded = lock_pid(self.instance_lock)
+        candidates = table.values()
+        if recorded in table:
+            candidates = [table[recorded], *(p for p in candidates if p.pid != recorded)]
+        return [p for p in candidates if not p.state.startswith('Z') and
+                executable_path(p.pid) == executable and p.alive()]
+
+    def stop(self, app_executable, *, reject_other_service=False):
+        known_apps = {}
+        known_backends = {}
+        known_releases = set()
+        try:
+            locator_root = self.owned_runtime(read_json(self.locator).get('root'))
+        except (InstallError, ValueError):
+            if reject_other_service:
+                raise
+            locator_root = None
+        if locator_root and locator_root.parent == self.releases:
+            known_releases.add(locator_root)
+
+        def discover(*, check_listener=False):
+            table = processes()
+            health = self.health()
+            app_processes = self.app_processes(table, app_executable)
+            known_apps.update((p.pid, p) for p in app_processes)
+            backend, root = self.service_from_health(health, table)
+            if backend:
+                known_backends[backend.pid] = (backend, executable_path(backend.pid))
+                if root.parent == self.releases:
+                    known_releases.add(root)
+            elif health and check_listener:
+                raise InstallError(f'端口 {self.port} 的健康响应无法确认归属，停止安装')
+            for process in table.values():
+                parent = table.get(process.parent)
+                app_parent = known_apps.get(process.parent)
+                if 'server.py' not in process.command:
+                    continue
+                roots = known_releases
+                if app_parent is not None and same_process(app_parent, parent):
+                    roots = {*roots, self.target / PAYLOAD}
+                if any(_python_server_command(process.command, root) for root in roots):
+                    executable = executable_path(process.pid)
+                    if executable and executable.name.lower().startswith('python'):
+                        known_backends[process.pid] = (process, executable)
+            return table
+
+        discover(check_listener=reject_other_service)
+        print(f'OLD_PROCESSES app={sorted(known_apps)} backend={sorted(known_backends)}')
+        start = time.monotonic()
+        for signum, seconds in ((signal.SIGTERM, 12), (signal.SIGKILL, 3)):
+            deadline = (start if signum == signal.SIGTERM else time.monotonic()) + seconds
+            sent = set()
+            while True:
+                table = discover()
+                remaining = {}
+                for process, executable in [
+                    *((p, app_executable) for p in known_apps.values()),
+                    *known_backends.values(),
+                ]:
+                    if same_process(process, table.get(process.pid)):
+                        remaining[process.pid] = (process, executable)
+                if not remaining:
+                    with file_lock(self.instance_lock) as released:
+                        if released:
+                            return set(known_apps), set(known_backends)
+                app_remaining = any(pid in known_apps for pid in remaining)
+                for process, executable in remaining.values():
+                    key = (process.pid, process.started)
+                    if key not in sent and (signum == signal.SIGKILL or process.pid in known_apps or not app_remaining):
+                        send_signal(process, signum, executable)
+                        sent.add(key)
+                delay = deadline - time.monotonic()
+                if delay <= 0:
+                    break
+                time.sleep(min(0.2, delay))
+        raise InstallError(f'进程未退出或实例锁未释放：pids={sorted(remaining)} lock={self.instance_lock}')
+
+    def launch(self, app_executable, prior_pids, *, expected_payload):
+        if self.args.skip_relaunch:
+            return None
+        if self.args.launch_cmd:
+            command = ['/bin/bash', '-c', self.args.launch_cmd]
+        else:
+            command = [
+                'open', '-n', '-a', str(self.target), '--env', 'TOWER_LOCK_WAIT_SECONDS=8',
+                '--args', '--data-dir', str(self.data), '--port', self.port,
+            ]
+        env = {
+            **os.environ, 'TOWER_LOCK_WAIT_SECONDS': '8',
+            'TOWER_INSTALL_TARGET': str(self.target), 'TOWER_INSTALL_DATA_DIR': str(self.data),
+            'TOWER_INSTALL_PORT': self.port,
+        }
+        deadline = time.monotonic() + 30
+        subprocess.run(command, check=True, timeout=30, env=env)
+        expected_manifest = read_json(expected_payload / 'manifest.json') if not self.args.skip_http_verify else {}
+        while time.monotonic() < deadline:
+            table = processes()
+            recorded = lock_pid(self.instance_lock)
+            app = table.get(recorded)
+            if (app is None or app.pid in prior_pids[0] or executable_path(app.pid) != app_executable
+                    or not app.alive()):
+                app = None
+            if app:
+                with file_lock(self.instance_lock) as released:
+                    if released or lock_pid(self.instance_lock) != app.pid:
+                        app = None
+            if app and self.args.skip_http_verify:
+                print(f'APP_READY pid={app.pid}')
+                return None
+            if app:
+                health = self.health()
+                backend, runtime = self.service_from_health(health, table)
+                locator = read_json(self.locator)
+                if (
+                    backend and backend.pid not in prior_pids[1] and backend.parent == app.pid
+                    and runtime == self.owned_runtime(locator.get('root'))
+                    and runtime == self.releases / str(expected_manifest.get('content_hash'))
+                    and expected_manifest.get('version')
+                    and health['runtime'].get('version') == expected_manifest['version']
+                ):
+                    print(f'APP_READY pid={app.pid} backend={backend.pid}')
+                    return runtime
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        raise InstallError('等待新 App 与健康后端超时')
+
+    def verify_files(self, payload, expected):
+        for relative, digest in expected.items():
+            if file_hash(payload / relative) != digest:
+                raise InstallError(f'SHA256 不一致：{payload / relative}')
+
+    def verify(self, runtime, expected, baseline):
+        self.verify_files(self.target / PAYLOAD, expected)
+        self.verify_files(ROOT, expected)
+        if runtime is not None:
+            self.verify_files(runtime, expected)
+            token = (self.data / 'token').read_text(encoding='utf-8').strip()
+            request = Request(self.url + '/', headers={'X-Board-Token': token})
+            try:
+                with LOOPBACK.open(request, timeout=3) as response:
+                    page_hash = hashlib.sha256(response.read()).hexdigest()
+                    if response.geturl() != self.url + '/' or response.status != 200 or page_hash != expected[HOME_PAGE]:
+                        raise InstallError('运行态 HTTP 首页 SHA256 不一致')
+            except HTTPError as exc:
+                if exc.code != 401:
+                    raise
+                print('VERIFIED_HTTP_AUTH_GATED status=401')
+        for relative, digest in expected.items():
+            print(f'VERIFIED_SHA256 {digest} {relative}')
+        if pyc_inventory(self.target) != baseline:
+            raise InstallError('目标 App 的 .pyc 清单与源包不一致')
+        print(f'VERIFIED_PYC count={len(baseline)}')
+
+    def rollback(self, old_executable, new_executable, *, swapped, stopped_pids):
+        if swapped:
+            stopped_pids = self.stop(new_executable)
+        self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with file_lock(self.instance_lock, create=True) as released:
+            if not released:
+                raise InstallError('实例锁仍被占用，无法安全回滚')
+            if swapped:
+                self.target.rename(self.staging)
+            if self.backup.exists():
+                self.backup.rename(self.target)
+        if old_executable:
+            self.codesign(self.target)
+            self.launch(old_executable, stopped_pids, expected_payload=self.target / PAYLOAD)
+        print('INSTALL_STATUS=ROLLED_BACK', file=sys.stderr)
+
+    def replace(self, old_executable, new_executable, staged_pyc, expected):
+        print('INSTALL_PHASE=stop')
+        stopped_pids = self.stop(old_executable or new_executable, reject_other_service=True)
+        self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        confirmed_stopped = False
+        try:
+            print('INSTALL_PHASE=replace')
+            with file_lock(self.instance_lock, create=True) as released:
+                if not released or self.app_processes(processes(), old_executable or new_executable):
+                    raise InstallError('实例在替换前重新启动，停止安装')
+                confirmed_stopped = True
+                if self.target.exists():
+                    self.target.rename(self.backup)
+                self.staging.rename(self.target)
+                self.codesign(self.target)
+            print('INSTALL_PHASE=launch')
+            runtime = self.launch(new_executable, stopped_pids, expected_payload=self.target / PAYLOAD)
+            print('INSTALL_PHASE=verify')
+            self.verify(runtime, expected, staged_pyc)
+        except (InstallError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f'INSTALL_FAILURE {exc}', file=sys.stderr)
+            swapped = not self.staging.exists() and self.target.exists()
+            if swapped or self.backup.exists() or (old_executable and confirmed_stopped):
+                try:
+                    self.rollback(old_executable, new_executable, swapped=swapped,
+                                  stopped_pids=stopped_pids)
+                except (InstallError, OSError, ValueError, subprocess.SubprocessError) as rollback_error:
+                    raise InstallError(f'INSTALL_STATUS=ROLLBACK_FAILED backup={self.backup}: {rollback_error}') from exc
+            raise
+        clear_tree(self.backup)
+
+    def run(self):
+        print('INSTALL_PHASE=source')
+        if self.args.build:
+            generated = self.source.parent / (self.identity['BUNDLE_NAME'] + '.app')
+            if Path('/Applications') in self.source.parents:
+                raise InstallError('--build 的输出目录须位于 /Applications 之外')
+            if generated != self.source:
+                raise InstallError(f'--build 的 --source 文件名须为 {generated.name}')
+            if not self.args.dry_run:
+                subprocess.run([
+                    str(SCRIPT.with_name('build-release-dmg.sh')), '--output-dir', str(self.source.parent),
+                    '--profile', self.args.profile, '--ad-hoc', '--keep-app',
+                ], check=True)
+            else:
+                print(f'INSTALL_PLAN_BUILD profile={self.args.profile} output={self.source.parent}')
+        executable = bundle_executable(self.source, self.identity)
+        new_executable = self.target / executable.relative_to(self.source)
+        self.codesign(self.source)
+        old_executable = bundle_executable(self.target, self.identity) if self.target.exists() else None
+
+        print('INSTALL_PHASE=guard')
+        deadline = None if self.args.wait_idle is None else time.monotonic() + self.args.wait_idle
+        self.guard(deadline)
+        if self.args.dry_run:
+            print(f'INSTALL_STATUS=DRY_RUN source={self.source} target={self.target} port={self.port}')
+            return
+
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.install_lock, create=True) as acquired:
+            if not acquired:
+                raise InstallError(f'已有安装正在进行：{self.target}')
+            if self.backup.exists() or self.backup.is_symlink():
+                raise InstallError(f'存在上次安装的备份，请先检查：{self.backup}')
+            old_executable = bundle_executable(self.target, self.identity) if self.target.exists() else None
+            print('INSTALL_PHASE=staging')
+            clear_tree(self.staging)
+            try:
+                expected = {
+                    relative: file_hash(ROOT / relative)
+                    for relative in VERIFY_FILES
+                } if not self.args.skip_http_verify and not self.args.skip_relaunch else {}
+                baseline = pyc_inventory(self.source)
+                subprocess.run(['ditto', str(self.source), str(self.staging)], check=True, timeout=180)
+                self.codesign(self.staging)
+                self.verify_files(self.staging / PAYLOAD, expected)
+                if pyc_inventory(self.staging) != baseline:
+                    raise InstallError('暂存包的 .pyc 清单与源包不一致')
+                # Copying and signing take time; check again immediately before stopping anything.
+                self.guard(deadline)
+                self.replace(old_executable, new_executable, baseline, expected)
+            finally:
+                clear_tree(self.staging)
+        print('INSTALL_STATUS=OK')
+
+
+def interrupted(signum, frame):
+    raise InstallError(f'安装收到 {signal.Signals(signum).name}')
+
+
+def main():
+    args = parse_args()
+    installer = Installer(args)
+    if args.detach:
+        arguments = list(sys.argv[2:])
+        arguments.remove('--detach')
+        log = args.log.expanduser().resolve()
+        for path in (installer.source, installer.target, installer.staging, installer.backup, installer.install_lock):
+            if log == path or path in log.parents:
+                raise InstallError(f'安装日志须位于 App 和事务路径之外：{log}')
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open('a', encoding='utf-8') as stream:
+            child = subprocess.Popen(
+                [str(SCRIPT), *arguments], stdin=subprocess.DEVNULL,
+                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        print(f'INSTALL_STATUS=DETACHED pid={child.pid} log={log}')
+        return
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    installer.run()
+
+
+try:
+    main()
+except GuardBlocked as exc:
+    print(f'INSTALL_STATUS=BLOCKED {exc}', file=sys.stderr)
+    sys.exit(exc.status)
+except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    print(f'INSTALL_STATUS=FAILED {exc}', file=sys.stderr)
+    sys.exit(1)
+PY

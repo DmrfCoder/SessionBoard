@@ -418,6 +418,87 @@ def _extract_mismatched_target_project_id(stdout, stderr=''):
     return None
 
 
+def excluded_launch_conv_ids(*, launch_id=None, root_session_id=None, texts=(), extra=()):
+    """Collect lowercase UUIDs that must never be bound as a new Antigravity conversation ID."""
+    excluded = set()
+    for val in (launch_id, root_session_id):
+        excluded.update(sidecar_worker.uuids_in_text(val))
+    for text in (texts or ()):
+        excluded.update(sidecar_worker.uuids_in_text(text))
+    for item in (extra or ()):
+        excluded.update(sidecar_worker.uuids_in_text(item))
+    return excluded
+
+
+def prune_phantom_antigravity_launches(sessions, *, has_transcript=None):
+    """Identify provably phantom Antigravity launch rows created from mis-parsed UUIDs.
+
+    Returns the set of phantom `session_id`s without mutating `sessions`.
+    """
+    if not isinstance(sessions, dict) or not sessions:
+        return set()
+    all_sids_lower = {str(sid).lower() for sid in sessions}
+    by_launch = {}
+    phantoms = set()
+
+    def _has_disk(nid):
+        if not callable(has_transcript) or not isinstance(nid, str) or not nid:
+            return False
+        try:
+            return bool(has_transcript(nid))
+        except Exception:
+            return False
+
+    for sid, row in sessions.items():
+        if not isinstance(row, dict) or row.get('provider') != 'antigravity':
+            continue
+        if row.get('is_team_root'):
+            continue
+        lid = row.get('launch_id')
+        nid = row.get('native_session_id')
+        if isinstance(lid, str) and lid:
+            lid_low = lid.lower()
+            by_launch.setdefault(lid_low, []).append((sid, row))
+            if isinstance(nid, str) and nid and nid.lower() == lid_low:
+                phantoms.add(sid)
+                continue
+            if (
+                row.get('created_by_board')
+                and not row.get('last_event')
+                and isinstance(nid, str)
+                and nid
+                and nid.lower() in all_sids_lower
+                and nid.lower() != str(sid).lower()
+                and not _has_disk(nid)
+            ):
+                phantoms.add(sid)
+
+    for group in by_launch.values():
+        if len(group) < 2:
+            continue
+        has_real = any(
+            sid not in phantoms
+            and (
+                bool(row.get('last_event'))
+                or row.get('status') == 'completed'
+                or _has_disk(row.get('native_session_id'))
+            )
+            for sid, row in group
+        )
+        if not has_real:
+            continue
+        for sid, row in group:
+            if sid in phantoms or row.get('is_team_root'):
+                continue
+            if (
+                not row.get('last_event')
+                and row.get('status') == 'running'
+                and not _has_disk(row.get('native_session_id'))
+            ):
+                phantoms.add(sid)
+    return phantoms
+
+
 def run_direct_agentapi_job(
     job,
     *,
@@ -477,6 +558,12 @@ def run_direct_agentapi_job(
     job_cwd = job.get('cwd')
     exec_cwd = job_cwd if (isinstance(job_cwd, str) and os.path.isdir(job_cwd)) else tempfile.gettempdir()
 
+    exec_job = dict(job)
+    if exec_job.get('kind') == 'new_conversation' and initial_project_id:
+        merged_excludes = list(exec_job.get('exclude_ids') or ())
+        merged_excludes.append(initial_project_id)
+        exec_job['exclude_ids'] = merged_excludes
+
     last_result = None
     for hub in ordered_hubs:
         child_env = {
@@ -492,7 +579,7 @@ def run_direct_agentapi_job(
                 if run is subprocess.run:
                     kwargs.setdefault('cwd', exec_cwd)
                 return run(cmd, env=env_dict, **kwargs)
-            return sidecar_worker.execute_job(job, base_cmd, True, run=_runner, timeout=timeout)
+            return sidecar_worker.execute_job(exec_job, base_cmd, True, run=_runner, timeout=timeout)
 
         result = _invoke(child_env)
         if result.get('ok'):
@@ -512,6 +599,10 @@ def run_direct_agentapi_job(
                 return result
 
         last_result = result
+        # Never retry `new_conversation` on a second hub after timeout: hub #1 may
+        # have already created the conversation, which would spawn duplicates.
+        if exec_job.get('kind') == 'new_conversation' and result.get('returncode') == 124:
+            break
 
     if last_result is not None:
         sidecar_worker.log_error(paths.DATA_DIR, job, last_result)
@@ -526,15 +617,44 @@ def run_direct_agentapi_job(
     }
 
 
-def _bind_antigravity_app_launch(board, launch_id, conv_id):
-    """Bind an App new-conversation launch to its native Antigravity UUID."""
+def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=False):
+    """Bind an App new-conversation launch to its native Antigravity UUID.
+
+    `authoritative=True` is reserved for Antigravity hooks and disk transcripts that
+    matched our unique `launch_req_id`. Non-authoritative bindings (parsed from
+    `agentapi` stdout/stderr) are rejected if `conv_id` matches `launch_id`, any
+    excluded/prompt UUID, or an already-existing session, and can never overwrite an
+    already-bound launch. When an authoritative binding later replaces a mismatched
+    tentative binding for the same `launch_id`, the stale tentative row is cleaned up.
+    """
     if not launch_id or not isinstance(conv_id, str) or not UUID_TEXT.fullmatch(conv_id.lower()):
         return None
     conv_id = conv_id.lower()
+    launch_id_low = str(launch_id).lower()
+    if conv_id == launch_id_low:
+        return None
+    candidate_sid = session_hosts.canonical('antigravity', conv_id)
     with board.lock:
         info = antigravity_launches(board).get(launch_id)
         if not isinstance(info, dict):
             return None
+        if not authoritative:
+            existing_bound = info.get('session_id')
+            if existing_bound:
+                return existing_bound
+            excluded = excluded_launch_conv_ids(
+                launch_id=launch_id,
+                root_session_id=info.get('team_root_session_id'),
+                texts=(info.get('prompt'),),
+                extra=info.get('excluded_conv_ids') or (),
+            )
+            if conv_id in excluded:
+                return None
+            if conv_id in board.sessions:
+                return None
+            existing_cand = board.sessions.get(candidate_sid)
+            if isinstance(existing_cand, dict) and existing_cand.get('launch_id') != launch_id:
+                return None
         root = info.get('cwd')
         title = info.get('title') or 'Antigravity 任务'
         prompt = info.get('prompt') or ''
@@ -542,10 +662,29 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
         launch_model = info.get('model')
     sid = session_hosts.register('antigravity', conv_id, root)
     now = time.time()
+    stale_tentative_sid = None
     with board.lock:
         info = antigravity_launches(board).get(launch_id)
-        if isinstance(info, dict):
-            info['session_id'] = sid
+        if not isinstance(info, dict):
+            return None
+        if not authoritative and info.get('session_id') and info.get('session_id') != sid:
+            return info['session_id']
+        if authoritative:
+            prev_sid = info.get('session_id')
+            was_auth = bool(info.get('bound_authoritative'))
+            if prev_sid and prev_sid != sid and not was_auth:
+                prev_task = board.sessions.get(prev_sid)
+                if (
+                    isinstance(prev_task, dict)
+                    and prev_task.get('launch_id') == launch_id
+                    and not prev_task.get('last_event')
+                ):
+                    board.sessions.pop(prev_sid, None)
+                    board.followups.pop(prev_sid, None)
+                    stale_tentative_sid = prev_sid
+        info['session_id'] = sid
+        if authoritative:
+            info['bound_authoritative'] = True
         existing = board.sessions.get(sid) or {}
         effective_cwd = root or existing.get('cwd')
         existing_title = existing.get('title')
@@ -572,7 +711,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
         }
         if launch_model and not session_row.get('model'):
             session_row['model'] = launch_model
-        if isinstance(info, dict) and info.get('is_team_worker'):
+        if info.get('is_team_worker'):
             session_row['is_team_worker'] = True
         board.sessions[sid] = session_row
         antigravity_stops(board).pop(sid, None)
@@ -587,8 +726,12 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id):
                 'submitted_at': now,
                 'client_request_id': launch_req_id,
                 'original_prompt': prompt,
-                **({'internal_team_step': True} if isinstance(info, dict) and info.get('is_team_worker') else {}),
+                **({'internal_team_step': True} if info.get('is_team_worker') else {}),
             }
+        if stale_tentative_sid:
+            mark_deleted = getattr(board, 'mark_observed_deleted', None)
+            if callable(mark_deleted):
+                mark_deleted(stale_tentative_sid)
     persist_observed(board)
     return sid
 
@@ -671,7 +814,7 @@ def apply_antigravity_job_result(board, job, result):
                     board.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}')
     elif kind == 'new_conversation':
         if ok and conv_id and UUID_TEXT.fullmatch(conv_id.lower()):
-            _bind_antigravity_app_launch(board, job.get('launch_id'), conv_id.lower())
+            _bind_antigravity_app_launch(board, job.get('launch_id'), conv_id.lower(), authoritative=False)
 
 
 def start_direct_antigravity_send(

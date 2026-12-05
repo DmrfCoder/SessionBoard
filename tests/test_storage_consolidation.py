@@ -40,6 +40,7 @@ import confirmation_gate
 import feishu_bridge
 import observed_sessions
 import session_hosts
+from tatai.storage.schema import SCHEMA_V2_NAME
 from tatai import paths, storage
 from tatai.core import board as core_board
 from tatai.hosts.antigravity import state as antigravity_state
@@ -277,16 +278,19 @@ class StorageConsolidationTests(unittest.TestCase):
         self.assertEqual(report['corrupt_skipped'], {})
         self.assertEqual(report['unsafe_skipped'], {})
 
-        # DB exists with 0600 permissions, WAL mode, busy_timeout=5000, synchronous=NORMAL, schema v1.
+        # DB exists with 0600 permissions, WAL mode, busy_timeout=5000, synchronous=NORMAL, schema v2.
         db_file = self.data / storage.DB_FILENAME
         self.assertTrue(db_file.is_file())
         self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
         with storage.open_db(self.data, readonly=True) as conn:
-            self.assertEqual(storage.read_schema_version(conn), storage.SCHEMA_VERSION)
+            self.assertEqual(storage.read_schema_version(conn), 2)
+            self.assertEqual(storage.SCHEMA_VERSION, 2)
+            tables = {row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertTrue({'session_worktrees', 'worktree_wait_queue', 'worktree_repo_prefs'} <= tables)
             self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'wal')
             self.assertEqual(conn.execute('PRAGMA busy_timeout').fetchone()[0], 5000)
             migs = conn.execute('SELECT version, name FROM schema_migrations').fetchall()
-            self.assertEqual([(r['version'], r['name']) for r in migs], [(1, 'initial_board_state_consolidation')])
+            self.assertEqual([(r['version'], r['name']) for r in migs], [(1, 'initial_board_state_consolidation'), (2, SCHEMA_V2_NAME)])
 
         # All 14 legacy JSON files were archived out of data_dir and backed up verbatim with 0600 mode.
         backup_dir = Path(report['backup_dir'])
@@ -683,7 +687,7 @@ class StorageConsolidationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         st_after = json.loads(out)
         self.assertTrue(st_after['db_exists'])
-        self.assertEqual(st_after['schema_version'], 1)
+        self.assertEqual(st_after['schema_version'], 2)
         self.assertEqual(st_after['tables']['observed_sessions'], 3)
         self.assertEqual(st_after['tables']['read_markers'], 2)
         self.assertEqual(st_after['tables']['confirmation_settings'], 2)

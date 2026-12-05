@@ -1,0 +1,275 @@
+from contextlib import closing
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.parse import quote_plus
+from uuid import UUID
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import antigravity_sessions
+import claude_sessions
+import cli_continuations
+import session_hosts
+
+from tatai import paths
+from tatai.core import session_search, teams
+from tatai.web import auth, handler
+
+SID, OTHER, ARCHIVED, WORKER, CHILD = (str(UUID(int=i)) for i in range(1, 6))
+STAMP = '2026-12-01T12:34:56Z'
+SEARCH = '/api/sessions/search'
+
+
+def write_jsonl(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf-8')
+
+
+def codex_message(text, role='user', timestamp=STAMP):
+    return {'type': 'response_item', 'timestamp': timestamp, 'payload': {
+        'type': 'message', 'role': role,
+        'content': [{'type': 'input_text' if role == 'user' else 'output_text', 'text': text}],
+    }}
+
+
+class SessionSearchTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for module, updates in (
+            (paths, {'DATA_DIR': self.folder, 'SESSIONS_DIR': self.folder / 'codex'}),
+            (session_hosts, {'DATA_DIR': self.folder, 'DB': self.folder / 'hosts.sqlite3'}),
+            (claude_sessions, {'PROJECTS_DIR': self.folder / 'claude'}),
+            (antigravity_sessions, {'GEMINI_HOME': self.folder / 'gemini'}),
+        ):
+            for key, value in updates.items():
+                self.enterContext(patch.object(module, key, value))
+        self.board = SimpleNamespace(lock=threading.RLock(), sessions={}, rollout_paths={},
+                                     claude_transcripts={}, antigravity_transcripts={}, archived_sessions={})
+
+    def add_session(self, sid=SID, *, provider='codex', updated_at=1, **fields):
+        self.board.sessions[sid] = {
+            'session_id': sid, 'provider': provider, 'native_session_id': sid,
+            'status': 'completed', 'updated_at': updated_at, 'observed_by_board': True, **fields,
+        }
+
+    def codex(self, sid, *records, **fields):
+        self.add_session(sid, **fields)
+        path = paths.SESSIONS_DIR / f'rollout-{sid}.jsonl'
+        write_jsonl(path, records)
+        self.board.rollout_paths[sid] = path
+        return path
+
+    def search(self, query, **kwargs):
+        return session_search.search_sessions(self.board, query, **kwargs)
+
+    def test_search_reads_each_host_through_its_transcript_reader(self):
+        self.codex(SID, codex_message('Codex 联合消息'))
+        self.add_session(OTHER, provider='claude', updated_at=2)
+        self.add_session(ARCHIVED, provider='antigravity', updated_at=3)
+        self.add_session(WORKER, provider='trae', updated_at=4)
+        claude_path = self.folder / 'claude' / 'project' / f'{OTHER}.jsonl'
+        self.board.claude_transcripts[OTHER] = claude_path
+        write_jsonl(claude_path, [
+            {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': STAMP,
+             'message': {'role': 'user', 'content': 'Claude 联合消息'}},
+            {'type': 'user', 'timestamp': STAMP,
+             'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'tool-only-private'}]}},
+        ])
+        agy_path = (self.folder / 'gemini' / 'antigravity' / 'brain' / ARCHIVED
+                    / '.system_generated' / 'logs' / 'transcript_full.jsonl')
+        self.board.antigravity_transcripts[ARCHIVED] = agy_path
+        write_jsonl(agy_path, [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': STAMP,
+             'content': 'Antigravity 联合消息'},
+        ])
+        with closing(session_hosts.database()) as conn:
+            conn.execute('INSERT INTO trae_messages(session_id,turn_id,role,text,timestamp) VALUES(?,?,?,?,?)',
+                         (WORKER, 'turn', 'assistant', 'TRAE 联合消息', 1796128496))
+        result = self.search('联合消息')
+        self.assertFalse(result['truncated'])
+        self.assertEqual([(m['session_id'], m['role'], m['snippet']) for m in result['matches']], [
+            (WORKER, 'assistant', 'TRAE 联合消息'), (ARCHIVED, 'user', 'Antigravity 联合消息'),
+            (OTHER, 'user', 'Claude 联合消息'), (SID, 'user', 'Codex 联合消息'),
+        ])
+        self.assertEqual(self.search('tool-only-private')['matches'], [])
+
+    def test_multiterm_matches_prefer_latest_complete_message_and_clip_snippet(self):
+        long_text = '前' * 160 + '\n SEARCH 中文！ C++ \t' + '后' * 160
+        self.codex(SID, codex_message('search 中文！ C++ 旧', timestamp='2026-12-01T12:00:00Z'),
+                   codex_message(long_text, 'assistant'),
+                   codex_message('search 部分词', timestamp='2026-12-01T13:00:00Z'))
+        self.codex(OTHER, codex_message('search'), codex_message('中文！ 和 C++', 'assistant', '2026-12-01T14:00:00Z'))
+        self.codex(ARCHIVED, codex_message('search 中文！'))
+        result = self.search('  sEaRcH   中文！ c++  ')
+        self.assertEqual(result['query'], 'sEaRcH   中文！ c++')
+        matches = {m['session_id']: m for m in result['matches']}
+        self.assertEqual(set(matches), {SID, OTHER})
+        full = matches[SID]
+        self.assertEqual((full['match_count'], full['role'], full['timestamp']), (3, 'assistant', STAMP))
+        self.assertIn('SEARCH 中文！ C++', full['snippet'])
+        self.assertTrue(full['snippet'].startswith('…') and full['snippet'].endswith('…'))
+        self.assertLessEqual(len(full['snippet']), 120)
+        self.assertEqual(matches[OTHER]['snippet'], '中文！ 和 C++')
+        self.assertEqual(matches[OTHER]['match_count'], 2)
+
+    def test_casefold_expansion_keeps_hit_in_snippet(self):
+        self.codex(SID, codex_message('ß' * 200 + ' Straße ' + '后' * 300))
+        self.assertIn('Straße', self.search('STRASSE')['matches'][0]['snippet'])
+
+    def test_ledger_messages_merge_with_native_and_drop_protocol_and_events(self):
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        teams.enable_team_session(SID, preset)
+        self.codex(SID, codex_message('共享正文'),
+                   codex_message('<tower-team-context><tower-archive-policy>{"user_input": false}'
+                                 '</tower-archive-policy></tower-team-context>隐藏调度内容'),
+                   codex_message('原始可见 <SESSION-BOARD-REQUEST>secret_request</SESSION-BOARD-REQUEST> 正文'))
+        teams.append_ledger_entry(SID, 'user', '共享正文')
+        teams.append_ledger_entry(SID, 'role_reply',
+                                  '<tower-team-context>secret_context <tower-delegate to="a">secret_child'
+                                  '</tower-delegate></tower-team-context> 协作结论 '
+                                  '<tower-verdict status="PASS">secret_verdict</tower-verdict>'
+                                  '<session-board-interaction>secret_interaction</session-board-interaction>'
+                                  '<board-reply-language>secret_language</board-reply-language>'
+                                  '<SYSTEM_MESSAGE>secret_system</SYSTEM_MESSAGE>'
+                                  '<tower-delegate to="b">secret_delegate</tower-delegate>')
+        teams.append_ledger_entry(SID, 'gate', '隐去编排事件')
+
+        self.assertEqual(self.search('共享正文')['matches'][0]['match_count'], 1)
+        self.assertEqual(self.search('协作结论')['matches'][0]['snippet'], '协作结论')
+        self.assertEqual(self.search('原始可见')['matches'][0]['snippet'], '原始可见 正文')
+        for term in ('secret_', 'tower-team-context', '隐藏调度内容', '隐去编排事件'):
+            with self.subTest(term=term):
+                self.assertEqual(self.search(term)['matches'], [])
+
+    def test_visible_only_archives_and_limit_follow_latest_activity(self):
+        self.codex(SID, codex_message('共同词'), updated_at=10, last_activity_at=25)
+        self.codex(OTHER, codex_message('共同词'), updated_at=20)
+        self.codex(ARCHIVED, codex_message('共同词'), updated_at=30)
+        self.board.archived_sessions[ARCHIVED] = 40
+        self.codex(WORKER, codex_message('共同词'), updated_at=50)
+        self.codex(CHILD, codex_message('child term'), updated_at=60)
+        flagged = str(UUID(int=6))
+        self.codex(flagged, codex_message('共同词'), updated_at=70, is_team_worker=True)
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        teams.enable_team_session(SID, preset)
+        teams.bind_worker_session(SID, 'coder', WORKER, 'codex', WORKER)
+        cli_continuations.bind_child(OTHER, 'codex', CHILD)
+
+        limited = self.search('共同词', limit=1)
+        self.assertTrue(limited['truncated'])
+        self.assertEqual([m['session_id'] for m in limited['matches']], [SID])
+        self.assertEqual([m['session_id'] for m in self.search('共同词')['matches']], [SID, OTHER])
+        self.assertEqual([m['session_id'] for m in self.search('共同词', include_archived=True)['matches']],
+                         [ARCHIVED, SID, OTHER])
+        self.assertEqual([m['session_id'] for m in self.search('child term')['matches']], [OTHER])
+
+    def test_cache_hit_and_same_size_transcript_rewrite(self):
+        rollout = self.codex(SID, codex_message('cached alpha'))
+        adapter = session_search.get_adapter('codex')
+        with patch.object(adapter, 'read_messages', wraps=adapter.read_messages) as read:
+            self.assertEqual(len(self.search('alpha')['matches']), 1)
+            self.assertEqual(len(self.search('cached')['matches']), 1)
+            self.assertEqual(read.call_count, 1)
+            before = rollout.stat()
+            write_jsonl(rollout, [codex_message('cached blond')])
+            os.utime(rollout, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+            self.assertEqual(rollout.stat().st_size, before.st_size)
+            self.assertEqual(self.search('alpha')['matches'], [])
+            self.assertEqual(len(self.search('blond')['matches']), 1)
+            self.assertEqual(read.call_count, 2)
+
+    def test_ledger_append_invalidates_cached_messages(self):
+        self.add_session(is_team_root=True)
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        teams.enable_team_session(SID, preset, virtual_root=True)
+        teams.append_ledger_entry(SID, 'user', '起始消息')
+        with patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as read:
+            self.assertEqual(self.search('继续讨论')['matches'], [])
+            self.assertEqual(len(self.search('起始')['matches']), 1)
+            self.assertEqual(read.call_count, 1)
+            teams.append_ledger_entry(SID, 'role_reply', '继续讨论')
+            self.assertEqual(len(self.search('继续讨论')['matches']), 1)
+            self.assertEqual(read.call_count, 2)
+
+    def test_timeout_returns_matches_already_found(self):
+        self.add_session(SID, updated_at=2)
+        self.add_session(OTHER)
+        blocked = threading.Event()
+        released = threading.Event()
+        finished = threading.Event()
+
+        def messages(board, task, cache, deadline):
+            if task['session_id'] == SID:
+                return (session_search._index_message({'role': 'user', 'text': 'budget match'}),)
+            blocked.set()
+            released.wait(3)
+            finished.set()
+            return ()
+
+        try:
+            with patch.object(session_search, '_session_messages', side_effect=messages):
+                result = self.search('budget', budget=0.5)
+                self.assertTrue(blocked.is_set())
+                self.assertFalse(finished.is_set())
+                self.assertTrue(result['truncated'])
+                self.assertEqual([m['session_id'] for m in result['matches']], [SID])
+        finally:
+            released.set()
+            self.assertTrue(finished.wait(1))
+
+    def test_http_search_allows_authenticated_callers_and_checks_parameters(self):
+        self.codex(SID, codex_message('完整正文 HTTP'))
+        listener = ThreadingHTTPServer(('127.0.0.1', 0), handler.Handler)
+        listener.__dict__.update(vars(self.board))
+        listener.token = 'fixture-local-token'
+        listener.connector_token = 'fixture-relay-token'
+        listener.auth = auth.AuthManager(listener.token, listener.connector_token, data_dir=self.folder, enforce=True)
+        thread = threading.Thread(target=listener.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(listener.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(listener.shutdown)
+        tool = {auth.HEADER_BOARD_TOKEN: listener.token}
+
+        def call(target=SEARCH, headers=None):
+            with closing(HTTPConnection('127.0.0.1', listener.server_port, timeout=4)) as connection:
+                connection.request('GET', target, headers=headers or {})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read())
+
+        target = SEARCH + '?q=' + quote_plus(' 完整正文 HTTP ')
+        cookie = {'Cookie': listener.auth.session_cookie_header().split(';', 1)[0]}
+        remote = {
+            auth.HEADER_CONNECTOR_TOKEN: listener.connector_token,
+            auth.HEADER_REMOTE_PRINCIPAL: auth.REMOTE_PRINCIPAL_VALUE,
+            auth.HEADER_REMOTE_DEVICE_ID: 'A' * 43,
+        }
+        self.assertEqual(call(target)[0], 401)
+        for headers in (tool, cookie, remote):
+            status, result = call(target, headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(result['query'], '完整正文 HTTP')
+            self.assertEqual(result['matches'][0]['session_id'], SID)
+        empty = {'query': '', 'matches': [], 'truncated': False}
+        self.assertEqual(call(headers=tool), (200, empty))
+        self.assertEqual(call(SEARCH + '?q=+%20', tool), (200, empty))
+        for query in ('q=x&limit=0', 'q=x&limit=201', 'q=x&limit=1.5', 'q=x&include_archived=yes',
+                      'q=x&q=y', 'q=%FF', 'q=%', 'q=x%00y'):
+            with self.subTest(query=query):
+                self.assertEqual(call(SEARCH + '?' + query, tool)[0], 400)
+
+        for mode in ('view', 'chat'):
+            guest = auth.Principal(kind='share_guest', is_local=False, via='remote', device_id=None,
+                                   authenticated=True, share_session_id=SID, share_mode=mode)
+            with patch.object(handler.Handler, '_resolve_current_principal', return_value=(guest, None)):
+                self.assertEqual(call(target)[0], 403)
+                with patch.object(handler, 'authorize_request', return_value=None):
+                    self.assertEqual(call(target), (403, {'error': 'forbidden'}))

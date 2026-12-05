@@ -1,0 +1,157 @@
+/* Git checkout controls use the board's existing surface and status tokens. */
+.worktree-create {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  text-align: left;
+  font-size: 12px;
+}
+#new-task-worktree { margin-top: 12px; }
+#new-task-modal .modal { max-height: calc(100dvh - 36px); overflow: auto; }
+.draft-options .worktree-create { flex-basis: 100%; }
+.worktree-create > * + *, .worktree-dialog-body > * + * { margin-top: 9px; }
+.worktree-create .worktree-check, .worktree-dialog .worktree-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--text-primary);
+}
+.worktree-check input { flex: none; margin: 2px 0 0; accent-color: var(--accent-ink); }
+.worktree-create .worktree-check { margin-block: 0 6px; }
+.worktree-create .worktree-check:last-child { margin-bottom: 0; }
+.worktree-field { display: grid; gap: 5px; min-width: 0; }
+.worktree-field input:not([type="checkbox"]) {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+.worktree-create select { width: 100%; }
+.worktree-hint { font-size: 12px; color: var(--text-secondary); line-height: 1.5; overflow-wrap: anywhere; }
+.worktree-alert {
+  border-inline-start: 2px solid var(--status-ask);
+  border-radius: 4px;
+  background: var(--amber-50);
+  padding: 7px 10px;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.worktree-danger { color: var(--status-err); }
+.worktree-badge {
+  display: inline-block;
+  max-width: 11ch;
+  flex: 0 1 auto;
+  padding: 1px 5px;
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.worktree-badge-readonly { border-style: dashed; background: transparent; }
+.worktree-badge-warning { max-width: 13ch; background: var(--amber-50); color: var(--text-primary); }
+.worktree-detail { flex: none; padding: 7px 14px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-canvas); }
+.worktree-detail > * + * { margin-top: 6px; }
+.worktree-detail[data-waiting="true"] ~ #composer-area { display: none; }
+.worktree-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.worktree-row button { flex: none; }
+.worktree-detail .worktree-badge { max-width: min(100%, 48ch); font-size: 11px; }
+.worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
+.worktree-dialog {
+  width: min(540px, calc(100% - 24px));
+  max-height: calc(100dvh - 28px);
+  padding: 18px;
+  overflow: auto;
+  color: var(--text-primary);
+}
+.worktree-dialog::backdrop { background: rgba(9,9,11,.52); }
+.worktree-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.worktree-dialog-head h2 { margin: 0; }
+.worktree-dialog button:focus-visible, .worktree-create button:focus-visible, .worktree-detail button:focus-visible,
+.worktree-dialog input:focus-visible, .worktree-create input:focus-visible, .worktree-dialog textarea:focus-visible,
+.worktree-dialog select:focus-visible, .worktree-create select:focus-visible, .worktree-patch:focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.worktree-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(128px,1fr));
+  gap: 7px;
+  margin: 0;
+}
+.worktree-metrics div { min-width: 0; padding: 8px; border: 1px solid var(--border-default); border-radius: 8px; }
+.worktree-metrics dt { color: var(--text-secondary); font-size: 11px; }
+.worktree-metrics dd { margin: 4px 0 0; font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.worktree-sessions, .worktree-commits ul { padding-inline-start: 18px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.worktree-sessions { margin-block: 4px 0; }
+.worktree-reasons { display: flex; flex-wrap: wrap; gap: 5px; }
+.worktree-reasons .worktree-badge { max-width: 100%; white-space: normal; }
+.worktree-choices { display: grid; gap: 7px; }
+.worktree-choices > button { display: grid; gap: 2px; min-height: 44px; text-align: start; white-space: normal; }
+.worktree-choices small { font-weight: 400; }
+.worktree-diff-dialog { width: min(1080px, calc(100% - 24px)); }
+.worktree-commits { margin-bottom: 10px; font-size: 12px; color: var(--text-secondary); }
+.worktree-commits summary { cursor: pointer; }
+.worktree-commits ul { max-height: 18dvh; overflow: auto; }
+.worktree-diff-layout { display: grid; grid-template-columns: minmax(150px, 26%) minmax(0, 1fr); gap: 10px; height: min(58dvh, 640px); }
+#worktree-diff-files { min-height: 0; overflow: auto; border-radius: 8px; border: 1px solid var(--border-default); padding: 4px; }
+#worktree-diff-files button {
+  display: block;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  text-align: start;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+#worktree-diff-files button:is(:hover,[aria-current="true"]) { background: var(--bg-hover); }
+#worktree-diff-files button small { display: block; color: var(--text-secondary); }
+.worktree-diff-content { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
+.worktree-patch {
+  flex: 1;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  tab-size: 4;
+}
+.worktree-patch code { display: block; min-width: max-content; }
+.worktree-patch span { display: block; padding-inline: 8px; min-height: 1.55em; }
+.worktree-patch .wt-add { background: color-mix(in srgb, var(--green-600) 16%, var(--bg-canvas)); }
+.worktree-patch .wt-del { background: var(--red-50); }
+.worktree-patch .wt-hunk { color: var(--status-run); background: var(--blue-50); }
+.worktree-patch .wt-meta { color: var(--text-secondary); background: var(--bg-muted); font-weight: 650; }
+@media (max-width: 600px) {
+  .worktree-detail { padding-inline: 10px; }
+  .worktree-detail button, #worktree-diff-files button { min-height: 36px; }
+  .worktree-dialog { padding: 13px; }
+  .worktree-diff-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr) minmax(0,3fr); height: 64dvh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .worktree-dialog { animation: none; }
+}

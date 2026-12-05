@@ -47,7 +47,7 @@ $('copy-screen').addEventListener('click',async event=>{
 });
 
 $('copy-session-id')?.addEventListener('click',async event=>{
-  const btn=event.currentTarget,task=tasks.find(x=>x.session_id===selected),sid=task?.native_session_id||selected;
+  const btn=event.currentTarget,sid=selected;
   if(!sid)return;
   const ok=await copyText(sid);
   btn.textContent=ok?'已复制 ID':'复制失败';

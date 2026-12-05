@@ -47,6 +47,10 @@ class AntigravitySidecarQueue:
             }
             if job.get('model'):
                 claimed['model'] = job['model']
+            if job.get('launch_id'):
+                claimed['launch_id'] = job['launch_id']
+            if job.get('exclude_ids'):
+                claimed['exclude_ids'] = list(job['exclude_ids'])
             return claimed
         return None
 
@@ -77,7 +81,7 @@ class AntigravitySidecarQueue:
                 self.last_poll_at = time.time()
 
     def enqueue(self, kind, *, job_id=None, session_id=None, native_session_id=None, prompt='',
-                model=None, request_id=None, launch_id=None, launch_req_id=None, now=None):
+                model=None, request_id=None, launch_id=None, launch_req_id=None, exclude_ids=None, now=None):
         jid = job_id or ('sc_' + secrets.token_hex(8))
         ts = time.time() if now is None else float(now)
         job = {
@@ -90,6 +94,7 @@ class AntigravitySidecarQueue:
             'request_id': request_id,
             'launch_id': launch_id,
             'launch_req_id': launch_req_id,
+            'exclude_ids': list(exclude_ids) if exclude_ids else [],
             'created_at': ts,
             'claimed_at': None,
             'completed_at': None,

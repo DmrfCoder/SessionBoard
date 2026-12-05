@@ -89,11 +89,30 @@ def _file_ref(value):
     )
 
 
+def _search_query(value):
+    if len(value) > 1000 or re.search(r'%(?![0-9A-Fa-f]{2})', value):
+        return False
+    decoded = unquote_plus(value, errors='strict')
+    return 0 < len(decoded.strip()) <= 200 and not any(char in decoded for char in '\x00\r\n')
+
+
 def _quota_model(value):
     if len(value) > 1800 or re.search(r'%(?![0-9A-Fa-f]{2})', value):
         return False
     decoded = unquote_plus(value, errors='strict')
     return 0 < len(decoded) <= 150 and decoded == decoded.strip() and decoded.isprintable()
+
+
+def _worktree_file(value):
+    """A URL-encoded repository-relative file path for Worktree diff."""
+    if not re.fullmatch("[A-Za-z0-9._~!*'()%/+:@,-]+", value) or re.search('%(?![0-9A-Fa-f]{2})', value):
+        return False
+    decoded = unquote_plus(value, errors='strict')
+    return (
+        len(decoded) <= 4096
+        and not any(ch in decoded for ch in '\x00\r\n\\')
+        and all(part not in ('', '.', '..') for part in decoded.split('/'))
+    )
 
 
 class Param:
@@ -127,6 +146,9 @@ ROUTES = (
     # ---- GET ----
     Route('GET', '/api/summary', note='轻量状态摘要'),
     Route('GET', '/api/sessions', note='会话列表'),
+    Route('GET', '/api/sessions/search', params=[
+        Param('q', _search_query), Param('limit', NUMBER), Param('include_archived', '0|1|true|false'),
+    ], note='按消息关键字搜索会话'),
     Route('GET', '/api/events', note='事件流，不缓冲，逐块转发'),
     Route('GET', '/api/models'),
     Route('GET', '/api/projects', params=[Param('host', 'claude|antigravity')]),
@@ -154,6 +176,9 @@ ROUTES = (
     Route('GET', '/api/feishu/settings', note='飞书通知配置（不含密钥）'),
     Route('GET', '/api/teams/catalog', note='多 Agent 协同编队与角色模板库'),
     Route('GET', '/api/ui-preferences', note='看板界面偏好（多设备排序等）'),
+    Route('GET', '/api/worktrees'),
+    Route('GET', S + '/worktree/status'),
+    Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/messages', params=[Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM)]),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
     Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
@@ -168,6 +193,13 @@ ROUTES = (
     # ---- POST ----
     Route('POST', '/api/threads', body=JSON, max_body=256 * KIB, note='新建会话'),
     Route('POST', '/api/ui-preferences', body=JSON, max_body=UI_PREFERENCES_MAX_BODY, note='同步看板界面偏好'),
+    Route('POST', '/api/worktrees/preflight', body=JSON, max_body=16 * KIB),
+    Route('POST', '/api/worktrees/preference', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/merge-preview', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/merge', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/remove', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/wait-promote', body=JSON, max_body=16 * KIB),
+    Route('POST', S + '/worktree/wait-cancel', body=JSON, max_body=16 * KIB),
     Route('POST', '/api/antigravity-transport', body=JSON, max_body=1 * KIB, capability=GLOBAL_SETTINGS,
           note='修改全局设置'),
     Route('POST', '/api/approvals/' + TICKET_ID + '/decide', body=JSON, max_body=8 * KIB, note='审批票据决定'),

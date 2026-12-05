@@ -1,6 +1,7 @@
 // Rendering a draft and its composer.
 
 function renderDraft(){
+  if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
   if(typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
@@ -11,7 +12,7 @@ function renderDraft(){
   if($('rename-task-inline'))$('rename-task-inline').hidden=true;
   $('detail-status').textContent='草稿';
   $('detail-status').className='status';
-  $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='team'?'多 Agent 协同':draft.host==='claude'?'Claude':draft.host==='antigravity'?'Antigravity':'ChatGPT'));
+  $('detail-id').replaceChildren(hostIcon(draft.host),document.createTextNode(draft.host==='codex'?'ChatGPT':providerName(draft.host)));
   $('detail-usage').textContent='';
   $('detail-usage').title='';
   $('detail-usage').classList?.remove?.('is-live');
@@ -27,7 +28,7 @@ function renderDraft(){
 }
 
 function renderDraftComposer(){
-  const send=$('send'),toggle=$('settings-toggle'),codex=draft.host==='codex',claude=draft.host==='claude',agy=draft.host==='antigravity',agyApp=agy&&!antigravityUsesCli();
+  const send=$('send'),toggle=$('settings-toggle'),codex=draft.host==='codex',claude=draft.host==='claude',agy=draft.host==='antigravity',agyApp=agy&&!antigravityUsesCli(),trae=draft.host==='trae';
   const codexModels=codex&&typeof modelCatalog!=='undefined'&&Array.isArray(modelCatalog)&&modelCatalog.length>0;
   const configurable=claude||agy||codexModels;
   document.body.classList.toggle('draft-claude',configurable);
@@ -81,13 +82,13 @@ function renderDraftComposer(){
     $('settings-panel').hidden=true;
     if($('settings-backdrop'))$('settings-backdrop').hidden=true
   }
-  $('prompt').disabled=draft.sending;
-  $('photo-picker').disabled=draft.sending;
-  $('prompt').placeholder='输入新会话的第一条消息，可粘贴图片…';
+  $('prompt').disabled=draft.sending||trae;
+  $('photo-picker').disabled=draft.sending||trae;
+  $('prompt').placeholder=trae?'请在 TRAE IDE 中发起会话':'输入新会话的第一条消息，可粘贴图片…';
   send.dataset.mode='send';
   send.classList.remove('stop-mode');
-  send.disabled=draft.sending;
-  send.textContent=draft.sending?'创建中…':'创建并发送';
+  send.disabled=draft.sending||!!draft.checkingWorktree||trae;
+  send.textContent=draft.sending?'创建中…':draft.checkingWorktree?'正在确认执行方式…':'创建并发送';
   const state=$('followup-state');
   state.textContent=draft.error;
   state.classList.toggle('error',!!draft.error);

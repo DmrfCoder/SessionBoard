@@ -1,6 +1,7 @@
 """Focused regressions for the role ladder and its delegation protocol."""
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,16 +39,265 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual({role['id']: role['level'] for role in roles},
                          {'3-1': '3-1', '2-2': '2-2', '2-1': '2-1', '1-2': '1-2', 'operator': '1-2', 'qa': '1-2'})
 
+    def _replace_tiered_baseline(self, **fields):
+        catalog = teams.load_catalog()
+        preset = next(p for p in catalog['presets'] if p['id'] == 'tiered-dev')
+        preset.update(fields)
+        teams.save_catalog({'presets': catalog['presets']})
+        return teams.validate_team_config(preset)
+
+    def _stored_config(self):
+        conn = teams._open_db()
+        try:
+            row = conn.execute('SELECT config_json FROM team_sessions WHERE root_session_id=?', (self.sid,)).fetchone()
+            return json.loads(row['config_json'])
+        finally:
+            conn.close()
+
+    def _store_legacy_config(self, config):
+        teams.enable_team_session(self.sid, config)
+        self._store_session_snapshot(config)
+
+    def _store_session_snapshot(self, config):
+        conn = teams._open_db(write=True)
+        try:
+            with conn:
+                conn.execute('UPDATE team_sessions SET config_json=? WHERE root_session_id=?',
+                             (json.dumps(config), self.sid))
+        finally:
+            conn.close()
+
+    def _store_preset_before_migration(self, config, markers):
+        conn = teams._open_db(write=True)
+        try:
+            with conn:
+                conn.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?',
+                             (json.dumps(config), config['id']))
+                conn.executemany('DELETE FROM team_meta WHERE key=?', [(marker,) for marker in markers])
+        finally:
+            conn.close()
+
+    def test_default_session_inherits_baseline_and_falls_back_to_snapshot_after_removal(self):
+        old_baseline = self._replace_tiered_baseline(
+            final_gate=dict(self.cfg['final_gate'], effort='xhigh'),
+            roles=[dict(r, prompt='初版提示词') if r['id'] == '2-2' else r for r in self.cfg['roles']],
+        )
+        teams.enable_team_session(self.sid, dict(old_baseline, _session_overrides={'max_hops': 1}))
+        self.assertEqual(self._stored_config(), dict(old_baseline, _session_overrides={}))
+
+        teams.save_catalog({'presets': [self.cfg]})
+        self.assertEqual(teams.get_team_session(self.sid)['config'], self.cfg)
+        projected = teams.public_session_info(self.sid)
+        self.assertEqual(projected['final_gate']['effort'], 'medium')
+        self.assertEqual(next(r['prompt'] for r in projected['roles'] if r['id'] == '2-2'), self.roles['2-2']['prompt'])
+        self.assertNotIn('_session_overrides', projected)
+        self.assertEqual(self._stored_config()['final_gate']['effort'], 'xhigh')
+
+        teams.save_catalog({'presets': []})
+        self.assertEqual(teams.get_team_session(self.sid)['config'], old_baseline)
+
+    def test_session_update_keeps_only_differences_against_baseline(self):
+        teams.enable_team_session(self.sid, self.cfg)
+        submitted = teams.public_session_info(self.sid)
+        submitted.update(entry_role='operator', max_hops=27, final_gate=dict(submitted['final_gate'], effort='xhigh'))
+        roles = {r['id']: r for r in submitted['roles']}
+        roles['2-2'].update(mention='triage', enabled=False)
+        roles.pop('qa')
+        roles['custom'] = dict(roles['1-2'], id='custom', mention='custom')
+        submitted['roles'] = list(roles.values())
+        teams.update_team_session_config(self.sid, submitted)
+        stored = self._stored_config()
+        self.assertEqual(stored['_session_overrides'], {
+            'entry_role': 'operator', 'max_hops': 27, 'final_gate': {'effort': 'xhigh'},
+            'roles': {'2-2': {'mention': 'triage', 'enabled': False}, 'qa': None,
+                      'custom': teams.validate_role_spec(roles['custom'])},
+        })
+        self.assertEqual(stored['description'], self.cfg['description'])
+
+        self._replace_tiered_baseline(
+            description='新模板描述', max_revisions=4, max_role_cycles=5,
+            final_gate=dict(self.cfg['final_gate'], effort='high', max_rejections=1),
+            roles=[dict(r, prompt='新版首接提示词') if r['id'] == '2-2' else r for r in self.cfg['roles']]
+            + [dict(self.roles['qa'], id='extra', mention='extra')],
+        )
+        config = teams.get_team_session(self.sid)['config']
+        self.assertEqual((config['description'], config['entry_role'], config['max_hops'],
+                          config['max_revisions'], config['max_role_cycles']), ('新模板描述', 'operator', 27, 4, 5))
+        self.assertEqual((config['final_gate']['effort'], config['final_gate']['max_rejections']), ('xhigh', 1))
+        by_id = {r['id']: r for r in config['roles']}
+        self.assertEqual((by_id['2-2']['mention'], by_id['2-2']['enabled'], by_id['2-2']['prompt']),
+                         ('triage', False, '新版首接提示词'))
+        self.assertNotIn('qa', by_id)
+        self.assertIn('custom', by_id)
+        self.assertIn('extra', by_id)
+
+    def test_legacy_tiered_session_adopts_historical_defaults_field_by_field(self):
+        for customized in (False, True):
+            with self.subTest(customized=customized):
+                legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
+                legacy['entry_role'] = '2-2'
+                legacy['roles'][1] = dict(self.roles['2-2'], prompt=teams._TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED)
+                if customized:
+                    legacy['max_hops'] = 26
+                    legacy['roles'][1]['prompt'] += ' 保留我的首接规则'
+                    legacy['final_gate']['model'] = 'custom-model'
+                    legacy['roles'].remove(next(r for r in legacy['roles'] if r['id'] == 'qa'))
+                self._store_legacy_config(legacy)
+
+                config = teams.get_team_session(self.sid)['config']
+                expected = teams.validate_team_config(self.cfg)
+                if customized:
+                    expected['max_hops'] = 26
+                    expected['roles'][1]['prompt'] = legacy['roles'][1]['prompt']
+                    expected['final_gate'] = legacy['final_gate']
+                    expected['roles'] = [r for r in expected['roles'] if r['id'] != 'qa']
+                self.assertEqual(config, expected)
+                self.assertNotIn('_session_overrides', self._stored_config())
+
+    def test_legacy_daily_session_recognizes_factory_ops_and_preserves_custom_ops(self):
+        for customized in (False, True):
+            with self.subTest(customized=customized):
+                legacy = teams.validate_team_config(teams.daily_dev_preset())
+                ops = next(r for r in legacy['roles'] if r['id'] == 'ops')
+                ops.update(effort='high', prompt=teams._DAILY_DEV_V5_FACTORY_OPS_PROMPT)
+                if customized:
+                    ops['prompt'] += ' 自定义回测规范'
+                self._store_legacy_config(legacy)
+                current = next(r for r in teams.get_team_session(self.sid)['config']['roles'] if r['id'] == 'ops')
+                expected = ops if customized else teams.validate_role_spec(
+                    next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'ops')
+                )
+                self.assertEqual(current, expected)
+
+    def test_legacy_daily_session_inherits_read_only_reviewer_gate(self):
+        legacy = teams.validate_team_config(teams.daily_dev_preset())
+        reviewer = next(r for r in legacy['roles'] if r['id'] == 'reviewer')
+        reviewer.update(review_gate=False, prompt='我的只读审查规范')
+        self._store_legacy_config(legacy)
+        config = teams.get_team_session(self.sid)['config']
+        self.assertEqual(next(r for r in config['roles'] if r['id'] == 'reviewer'),
+                         dict(reviewer, review_gate=True))
+
+        catalog = teams.load_catalog()
+        teams.save_catalog(catalog)
+        self.assertEqual(self._stored_config()['_session_overrides'],
+                         {'roles': {'reviewer': {'prompt': reviewer['prompt']}}})
+
+    def test_legacy_session_inherits_gate_effort_with_custom_rejection_limit(self):
+        legacy_gate = dict(self.cfg['final_gate'], effort='xhigh', max_rejections=1)
+        self._store_legacy_config(dict(self.cfg, final_gate=legacy_gate))
+        config = teams.get_team_session(self.sid)['config']
+        self.assertEqual(config['final_gate'], dict(legacy_gate, effort='medium'))
+
+        teams.save_catalog({'presets': [self.cfg]})
+        self.assertEqual(self._stored_config()['_session_overrides'], {'final_gate': {'max_rejections': 1}})
+
+    def test_first_session_access_migrates_preset_without_loading_catalog(self):
+        legacy = teams.validate_team_config(self.cfg)
+        legacy['max_role_cycles'] = 6
+        legacy['final_gate']['effort'] = 'xhigh'
+        next(r for r in legacy['roles'] if r['id'] == '2-2')['prompt'] = teams._TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT
+        legacy = teams.validate_team_config(legacy)
+        markers = ('seed_tiered_dev_v5', 'seed_convergence_stall_v1', 'seed_final_gate_medium_v1')
+        for access in ('read', 'update'):
+            with self.subTest(access=access):
+                self._store_legacy_config(legacy)
+                self._store_preset_before_migration(legacy, markers)
+                with patch.object(teams, 'ensure_seeded', wraps=teams.ensure_seeded) as ensure_seeded:
+                    expected = self.cfg
+                    if access == 'update':
+                        expected = dict(self.cfg, max_hops=27)
+                        teams.update_team_session_config(self.sid, expected, data_dir=self.data)
+                        self.assertEqual(self._stored_config()['_session_overrides'], {'max_hops': 27})
+                    else:
+                        self.assertEqual(teams.get_team_session(self.sid, data_dir=self.data)['config'], expected)
+                    self.assertEqual(teams.get_team_session(self.sid, data_dir=self.data)['config'], expected)
+                    ensure_seeded.assert_called_once_with(self.data)
+                conn = teams._open_db()
+                try:
+                    self.assertTrue(set(markers) <= {row['key'] for row in conn.execute('SELECT key FROM team_meta')})
+                finally:
+                    conn.close()
+
+    def test_first_session_read_uses_existing_preset_when_migration_is_read_only(self):
+        legacy = dict(self.cfg, final_gate=dict(self.cfg['final_gate'], effort='xhigh'))
+        self._store_legacy_config(legacy)
+        self._store_preset_before_migration(legacy, ('seed_final_gate_medium_v1',))
+        open_db = teams._open_db
+
+        def open_read_only(data_dir=None, *, write=False):
+            if not write:
+                return open_db(data_dir)
+            conn = sqlite3.connect(teams._db_file(data_dir).as_uri() + '?mode=ro', uri=True)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        with patch.object(teams, '_open_db', side_effect=open_read_only):
+            self.assertEqual(teams.get_team_session(self.sid)['config'], legacy)
+        with patch.object(teams, 'ensure_seeded', side_effect=PermissionError) as ensure_seeded:
+            self.assertEqual(teams.get_team_session(self.sid)['config'], legacy)
+            ensure_seeded.assert_called_once_with(None)
+        self.assertEqual(teams.get_team_session(self.sid)['config'], self.cfg)
+
+    def test_malformed_session_overrides_fall_back_to_saved_snapshot(self):
+        snapshot = dict(self.cfg, description='会话快照', max_hops=27)
+        teams.enable_team_session(self.sid, snapshot)
+        teams.save_catalog({'presets': [dict(self.cfg, description='新模板描述', max_hops=30)]})
+        for overrides in (
+            None, [], {'roles': None}, {'roles': {'2-2': []}}, {'final_gate': []},
+            {'role_order': '2-2'}, {'role_order': [{}]}, {'roles': {'missing': {'enabled': True}}},
+            {'roles': {'2-2': {'mention': None}}},
+        ):
+            with self.subTest(overrides=overrides):
+                self._store_session_snapshot(dict(snapshot, _session_overrides=overrides))
+                self.assertEqual(teams.get_team_session(self.sid)['config'], snapshot)
+
+    def test_catalog_edit_preserves_legacy_custom_template_inheritance(self):
+        preset = dict(self.cfg, id='my-template', max_hops=25)
+        teams.save_catalog({'presets': [preset]})
+        self._store_legacy_config(dict(preset, max_revisions=3))
+        teams.save_catalog({'presets': [dict(preset, max_hops=30, max_revisions=4)]})
+        config = teams.get_team_session(self.sid)['config']
+        self.assertEqual((config['max_hops'], config['max_revisions']), (30, 3))
+        self.assertEqual(self._stored_config()['_session_overrides'], {'max_revisions': 3})
+
+    def test_session_role_selection_survives_template_removal(self):
+        teams.enable_team_session(self.sid, dict(self.cfg, coordinator_role='2-1', entry_role='operator'))
+        self._replace_tiered_baseline(
+            name='调整后的职级梯队',
+            roles=[dict(r, enabled=False) if r['id'] == '2-1' else r for r in self.cfg['roles'] if r['id'] != 'operator'],
+        )
+        config = teams.get_team_session(self.sid)['config']
+        self.assertEqual((config['name'], config['coordinator_role'], config['entry_role']),
+                         ('调整后的职级梯队', '2-1', 'operator'))
+        self.assertTrue(next(r['enabled'] for r in config['roles'] if r['id'] == '2-1'))
+
+    def test_single_model_keeps_the_coordinator_worker_at_disable_time(self):
+        teams.enable_team_session(self.sid, self.cfg)
+        teams.bind_worker_session(self.sid, '3-1', 'architect-worker', 'antigravity', 'architect-worker')
+        teams.bind_worker_session(self.sid, '2-2', 'triage-worker', 'antigravity', 'triage-worker')
+        self._replace_tiered_baseline(coordinator_role='2-2')
+        self.assertTrue(teams.disable_team_session(self.sid))
+        self._replace_tiered_baseline(coordinator_role='3-1')
+        info = teams.get_team_session(self.sid)
+        self.assertEqual(info['config']['coordinator_role'], '3-1')
+        self.assertEqual(teams.coordinator_worker_sid(info), 'triage-worker')
+        self.assertEqual(teams.resolve_single_model_target(self.sid), 'triage-worker')
+        teams.enable_team_session(self.sid, info['config'], delta_messages=[{'role': 'assistant', 'text': '补充回执'}])
+        receipt = next(e for e in teams.list_ledger_entries(self.sid) if e['text'] == '补充回执')
+        self.assertEqual(receipt['role_id'], '2-2')
+        self.assertEqual(teams.coordinator_worker_sid(teams.get_team_session(self.sid)), 'architect-worker')
+
     def test_tiered_preset(self):
         preset = teams.tiered_dev_preset()
-        self.assertEqual((preset['id'], preset['name'], preset['mode'], preset['coordinator_role']),
-                         ('tiered-dev', '研发职级梯队', 'dynamic', '3-1'))
-        self.assertEqual((preset['max_hops'], preset['max_revisions'], preset['max_role_cycles']), (20, 2, 6))
+        self.assertEqual((preset['id'], preset['name'], preset['mode'], preset['coordinator_role'], preset['entry_role']),
+                         ('tiered-dev', '研发职级梯队', 'dynamic', '3-1', '2-2'))
+        self.assertEqual((preset['max_hops'], preset['max_revisions'], preset['max_role_cycles']), (20, 2, 3))
         self.assertEqual(preset['final_gate'], teams.DEFAULT_FINAL_GATE)
         self.assertIsNot(preset['final_gate'], teams.DEFAULT_FINAL_GATE)
         expected = {
             '3-1': ('antigravity', 'auto', 'gemini-4-neon-xhigh', 'xhigh', 'write', '#1e3a8a'),
-            '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'read_only', '#7c3aed'),
+            '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'write', '#7c3aed'),
             '2-1': ('codex', 'cli', 'gpt-6.2-sol', 'high', 'write', '#0f766e'),
             '1-2': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0284c7'),
             'operator': ('codex', 'app', 'gpt-6.1-terra', 'medium', 'standard', '#059669'),
@@ -55,11 +305,11 @@ class TeamLevelTests(unittest.TestCase):
         }
         fields = ('host', 'harness', 'model', 'effort', 'permission_mode', 'color')
         self.assertEqual({key: tuple(role[field] for field in fields) for key, role in self.roles.items()}, expected)
-        self.assertEqual([role['id'] for role in self.roles.values() if role['can_delegate']], ['3-1'])
-        self.assertEqual(self.roles['2-2']['session_policy'], 'fresh')
+        self.assertEqual([role['id'] for role in self.roles.values() if role['can_delegate']], ['3-1', '2-2'])
+        self.assertEqual(self.roles['2-2']['session_policy'], 'auto')
         self.assertFalse(self.roles['2-2']['review_gate'])
-        self.assertEqual(self.roles['2-2']['archive_mode'], 'read_only')
-        self.assertEqual(self.roles['qa']['archive_mode'], 'skip_context')
+        self.assertEqual(self.roles['2-2']['archive_mode'], 'auto')
+        self.assertEqual(self.roles['qa']['archive_mode'], 'read_only')
         self.assertTrue(self.roles['qa']['optional'])
 
     def test_tiered_migration_preserves_existing_and_custom_presets(self):
@@ -88,6 +338,348 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(migrated[2]['name'], '用户自定义职级梯队' if existing_tier else self.cfg['name'])
         self.assertIn(self.cfg, teams.reset_seed_catalog()['presets'])
 
+    def test_entry_role_normalizes_enabled_id_or_mention_and_falls_back(self):
+        raw = dict(self.cfg, roles=[
+            dict(self.roles['3-1'], mention='architect'),
+            dict(self.roles['2-2'], mention='triage'),
+            dict(self.roles['qa'], enabled=False),
+        ])
+        for supplied, mention, role_id in (
+            (' @2-2 ', 'triage', '2-2'), ('@triage', 'triage', '2-2'), ('qa', 'architect', '3-1'),
+            ('missing', 'architect', '3-1'), (None, 'architect', '3-1'),
+        ):
+            with self.subTest(supplied=supplied):
+                cfg = teams.validate_team_config(dict(raw, entry_role=supplied))
+                self.assertEqual(cfg['entry_role'], mention)
+                self.assertEqual(teams.entry_role_id(cfg), role_id)
+                teams.enable_team_session(self.sid, cfg)
+                self.assertEqual(teams.public_session_info(self.sid)['entry_role'], mention)
+
+    def test_tiered_v2_only_migrates_the_unchanged_v1_factory_preset(self):
+        teams.load_catalog()
+        for customization in ('none', 'entry', 'prompt', 'coordinator', 'other-role', 'deleted'):
+            with self.subTest(customization=customization):
+                legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
+                legacy.pop('entry_role')
+                if customization == 'entry':
+                    legacy['entry_role'] = '3-1'
+                elif customization == 'prompt':
+                    legacy['roles'][1]['prompt'] += '用户定制'
+                elif customization == 'coordinator':
+                    legacy['coordinator_role'] = '2-1'
+                elif customization == 'other-role':
+                    legacy['roles'][2]['effort'] = 'medium'
+                conn = teams._open_db(write=True)
+                try:
+                    with conn:
+                        conn.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_v2'")
+                        conn.execute("DELETE FROM team_presets WHERE preset_id='tiered-dev'")
+                        if customization != 'deleted':
+                            conn.execute('INSERT INTO team_presets VALUES(?,?,?,?)',
+                                         ('tiered-dev', json.dumps(legacy), 7, 1))
+                finally:
+                    conn.close()
+                preset = next((p for p in teams.load_catalog()['presets'] if p['id'] == 'tiered-dev'), None)
+                if customization == 'none':
+                    self.assertEqual(preset, self.cfg)
+                elif customization == 'deleted':
+                    self.assertIsNone(preset)
+                else:
+                    legacy.setdefault('entry_role', legacy['coordinator_role'])
+                    self.assertEqual(preset, legacy)
+
+    def test_tiered_v1_factory_limit_and_entry_migrate_together(self):
+        teams.reset_seed_catalog()
+        legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
+        legacy.pop('entry_role')
+        legacy['max_role_cycles'] = 6
+        legacy['final_gate']['effort'] = 'xhigh'
+        operator = next(role for role in legacy['roles'] if role['id'] == 'operator')
+        operator['prompt'] = teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT
+        markers = ('seed_tiered_dev_v2', 'seed_convergence_stall_v1', 'seed_tiered_dev_entry_archive_v1')
+        conn = teams._open_db(write=True)
+        try:
+            with conn:
+                conn.executemany('DELETE FROM team_meta WHERE key=?', [(key,) for key in markers])
+                conn.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'",
+                             (json.dumps(legacy),))
+            preset = next(p for p in teams.load_catalog()['presets'] if p['id'] == 'tiered-dev')
+            self.assertEqual((preset['entry_role'], preset['max_role_cycles']), ('2-2', 3))
+            self.assertEqual(preset, self.cfg)
+            self.assertEqual(next(r for r in preset['roles'] if r['id'] == '2-2')['archive_mode'], 'auto')
+            for key in markers:
+                self.assertEqual(conn.execute('SELECT value FROM team_meta WHERE key=?', (key,)).fetchone()['value'], '1')
+        finally:
+            conn.close()
+
+    def test_tiered_v4_migrates_only_the_factory_triage_prompt(self):
+        teams.reset_seed_catalog()
+        for customized in (False, True):
+            with self.subTest(customized=customized):
+                legacy = teams.validate_team_config(teams.tiered_dev_preset())
+                legacy['name'] = '我的研发梯队'
+                triage = next(role for role in legacy['roles'] if role['id'] == '2-2')
+                triage['prompt'] = teams._TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED.replace('使用 <tower', '使用\n <tower')
+                if customized:
+                    triage['prompt'] += '\n用户定制提示词'
+
+                conn = teams._open_db(write=True)
+                try:
+                    self.assertIsNotNone(conn.execute(
+                        "SELECT 1 FROM team_meta WHERE key='seed_tiered_dev_v4'"
+                    ).fetchone())
+                    with conn:
+                        conn.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_v4'")
+                        conn.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='tiered-dev'",
+                                     (json.dumps(legacy),))
+                    teams.ensure_seeded()
+                    first = conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+                    teams.ensure_seeded()
+                    second = conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+                    self.assertEqual(first, second)
+                    self.assertIsNotNone(conn.execute(
+                        "SELECT 1 FROM team_meta WHERE key='seed_tiered_dev_v4'"
+                    ).fetchone())
+                finally:
+                    conn.close()
+
+                if not customized:
+                    triage['prompt'] = self.roles['2-2']['prompt']
+                self.assertEqual(json.loads(first['spec_json']), legacy)
+                self.assertEqual(first['updated_at'] == 1, customized)
+
+    def test_protocol_seed_migrations_only_upgrade_previous_factory_prompts(self):
+        cases = (
+            ('seed_tiered_dev_v5', '2-2', teams.tiered_dev_preset, teams._TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT),
+            ('seed_tiered_dev_v6', '2-2', teams.tiered_dev_preset, teams._TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT),
+            ('seed_tiered_dev_v6', '3-1', teams.tiered_dev_preset, teams._TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT),
+            ('seed_tiered_dev_v7', '2-2', teams.tiered_dev_preset, teams._TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT),
+            ('seed_tiered_dev_v7', '3-1', teams.tiered_dev_preset, teams._TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT),
+            ('seed_tiered_dev_v8', '2-2', teams.tiered_dev_preset, teams._TIERED_DEV_V7_FACTORY_TRIAGE_PROMPT),
+            ('seed_tiered_dev_v8', '3-1', teams.tiered_dev_preset, teams._TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT),
+            ('seed_daily_dev_v8', 'lead', teams.daily_dev_preset, teams._DAILY_DEV_V7_FACTORY_LEAD_PROMPT),
+        )
+        teams.reset_seed_catalog()
+        conn = teams._open_db(write=True)
+        try:
+            for marker, rid, factory, previous in cases:
+                for variant in ('factory', 'customized', 'deleted'):
+                    with self.subTest(marker=marker, variant=variant):
+                        preset = teams.validate_team_config(factory())
+                        preset['max_hops'] = 23
+                        role = next(r for r in preset['roles'] if r['id'] == rid)
+                        latest = role['prompt']
+                        saved = '  ' + previous.replace('\n', '\n\n')
+                        if variant == 'customized':
+                            saved += ' 保留我的附加规则'
+                        role['prompt'] = saved
+                        with conn:
+                            self.assertIsNotNone(conn.execute('SELECT 1 FROM team_meta WHERE key=?', (marker,)).fetchone())
+                            conn.execute('DELETE FROM team_meta WHERE key=?', (marker,))
+                            conn.execute('DELETE FROM team_presets WHERE preset_id=?', (preset['id'],))
+                            if variant != 'deleted':
+                                conn.execute('INSERT INTO team_presets VALUES(?,?,?,?)',
+                                             (preset['id'], json.dumps(preset), 8, 1))
+                        teams.ensure_seeded()
+                        row = conn.execute('SELECT * FROM team_presets WHERE preset_id=?', (preset['id'],)).fetchone()
+                        self.assertIsNotNone(conn.execute('SELECT 1 FROM team_meta WHERE key=?', (marker,)).fetchone())
+                        if variant == 'deleted':
+                            self.assertIsNone(row)
+                        else:
+                            role['prompt'] = latest if variant == 'factory' else saved
+                            self.assertEqual(json.loads(row['spec_json']), preset)
+                            self.assertEqual(row['updated_at'] == 1, variant == 'customized')
+                            teams.ensure_seeded()
+                            self.assertEqual(
+                                conn.execute('SELECT * FROM team_presets WHERE preset_id=?', (preset['id'],)).fetchone(),
+                                row,
+                            )
+        finally:
+            conn.close()
+
+    def test_tiered_v6_migrates_both_factory_roles_and_legacy_sessions_selectively(self):
+        teams.reset_seed_catalog()
+        for custom_triage, custom_arch in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(custom_triage=custom_triage, custom_arch=custom_arch):
+                v5_preset = teams.validate_team_config(self.cfg)
+                triage = next(r for r in v5_preset['roles'] if r['id'] == '2-2')
+                arch = next(r for r in v5_preset['roles'] if r['id'] == '3-1')
+                triage['prompt'] = teams._TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT + (' 自定义首接' if custom_triage else '')
+                arch['prompt'] = teams._TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT + (' 自定义总控' if custom_arch else '')
+                saved_triage, saved_arch = triage['prompt'], arch['prompt']
+
+                conn = teams._open_db(write=True)
+                try:
+                    with conn:
+                        conn.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_v6'")
+                        conn.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='tiered-dev'",
+                                     (json.dumps(v5_preset),))
+                    teams.ensure_seeded()
+                    row = conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+                    teams.ensure_seeded()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone(), row,
+                    )
+                    self.assertIsNotNone(conn.execute("SELECT 1 FROM team_meta WHERE key='seed_tiered_dev_v6'").fetchone())
+                finally:
+                    conn.close()
+
+                migrated = {r['id']: r['prompt'] for r in json.loads(row['spec_json'])['roles']}
+                self.assertEqual(migrated['2-2'], saved_triage if custom_triage else self.roles['2-2']['prompt'])
+                self.assertEqual(migrated['3-1'], saved_arch if custom_arch else self.roles['3-1']['prompt'])
+                self.assertEqual(row['updated_at'] == 1, custom_triage and custom_arch)
+
+        # Legacy session snapshots saved at v5 adopt v6 baseline unless individually customized.
+        teams.reset_seed_catalog()
+        for custom_triage, custom_arch in ((False, False), (True, False), (False, True)):
+            with self.subTest(session_custom=(custom_triage, custom_arch)):
+                legacy = teams.validate_team_config(self.cfg)
+                triage = next(r for r in legacy['roles'] if r['id'] == '2-2')
+                arch = next(r for r in legacy['roles'] if r['id'] == '3-1')
+                triage['prompt'] = teams._TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT + (' 会话首接' if custom_triage else '')
+                arch['prompt'] = teams._TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT + (' 会话总控' if custom_arch else '')
+                self._store_legacy_config(legacy)
+                resolved = {r['id']: r['prompt'] for r in teams.get_team_session(self.sid)['config']['roles']}
+        self.assertEqual(resolved['2-2'], triage['prompt'] if custom_triage else self.roles['2-2']['prompt'])
+        self.assertEqual(resolved['3-1'], arch['prompt'] if custom_arch else self.roles['3-1']['prompt'])
+
+    def test_tiered_v7_migrates_both_factory_roles_and_legacy_sessions_selectively(self):
+        teams.reset_seed_catalog()
+        for custom_triage, custom_arch in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(custom_triage=custom_triage, custom_arch=custom_arch):
+                v6_preset = teams.validate_team_config(self.cfg)
+                triage = next(r for r in v6_preset['roles'] if r['id'] == '2-2')
+                arch = next(r for r in v6_preset['roles'] if r['id'] == '3-1')
+                triage['prompt'] = teams._TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT + (' 自定义四象限首接' if custom_triage else '')
+                arch['prompt'] = teams._TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT + (' 自定义总控v6' if custom_arch else '')
+                saved_triage, saved_arch = triage['prompt'], arch['prompt']
+
+                conn = teams._open_db(write=True)
+                try:
+                    with conn:
+                        conn.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_v7'")
+                        conn.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='tiered-dev'",
+                                     (json.dumps(v6_preset),))
+                    teams.ensure_seeded()
+                    row = conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+                    teams.ensure_seeded()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone(), row,
+                    )
+                    self.assertIsNotNone(conn.execute("SELECT 1 FROM team_meta WHERE key='seed_tiered_dev_v7'").fetchone())
+                finally:
+                    conn.close()
+
+                migrated = {r['id']: r['prompt'] for r in json.loads(row['spec_json'])['roles']}
+                self.assertEqual(migrated['2-2'], saved_triage if custom_triage else self.roles['2-2']['prompt'])
+                self.assertEqual(migrated['3-1'], saved_arch if custom_arch else self.roles['3-1']['prompt'])
+                self.assertEqual(row['updated_at'] == 1, custom_triage and custom_arch)
+
+        teams.reset_seed_catalog()
+        for custom_triage, custom_arch in ((False, False), (True, False), (False, True)):
+            with self.subTest(session_custom=(custom_triage, custom_arch)):
+                legacy = teams.validate_team_config(self.cfg)
+                triage = next(r for r in legacy['roles'] if r['id'] == '2-2')
+                arch = next(r for r in legacy['roles'] if r['id'] == '3-1')
+                triage['prompt'] = teams._TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT + (' 会话首接v6' if custom_triage else '')
+                arch['prompt'] = teams._TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT + (' 会话总控v6' if custom_arch else '')
+                self._store_legacy_config(legacy)
+                resolved = {r['id']: r['prompt'] for r in teams.get_team_session(self.sid)['config']['roles']}
+                self.assertEqual(resolved['2-2'], triage['prompt'] if custom_triage else self.roles['2-2']['prompt'])
+                self.assertEqual(resolved['3-1'], arch['prompt'] if custom_arch else self.roles['3-1']['prompt'])
+
+    def test_tiered_dev_v7_four_quadrant_topology_routing_prompts(self):
+        teams.reset_seed_catalog()
+        conn = teams._open_db()
+        try:
+            marker = conn.execute("SELECT value FROM team_meta WHERE key='seed_tiered_dev_v7'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(marker['value'], '1')
+
+        triage = self.roles['2-2']
+        p_first, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, triage, '按任务结构评估分流', allow_delegation=True, is_coordinator=True,
+        )
+        first_line = p_first.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
+        for content in (triage['prompt'], first_line):
+            for phrase in (
+                '任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）',
+                '① 强串行 + 轻执行 + 低风险',
+                '② 强串行 + 重体力/高噪音/专职通道',
+                '③ 可并行 + 局部只读/验证',
+                '④ 可并行写码或高风险跨模块契约',
+                '压平 2–3 波并行闭环',
+            ):
+                self.assertIn(phrase, content)
+
+        p_arch, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, self.roles['3-1'], '接管并行重构', allow_delegation=True, is_coordinator=True,
+        )
+        for content in (self.roles['3-1']['prompt'], p_arch):
+            self.assertIn('铁证即止停止条件与已知锚点，要求精简回传', content)
+
+    def test_role_ladder_prompt_delegates_research_heavy_operations_and_slice_review(self):
+        triage = self.roles['2-2']
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, triage, '审查外部会话的部署日志', allow_delegation=True, is_coordinator=True,
+        )
+        first_line = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
+        for content in (triage['prompt'], first_line):
+            for rule in (
+                '已知事实且无需跨会话翻长日志',
+                '1–2 条轻量只读命令即可核清的状态/配置核查',
+                '跨多模块或全仓定位',
+                '<tower-delegate to="1-2" mode="research">',
+                '并发拆多张 @1-2 mode="research" 分片',
+                '严禁一线主控长时间自行翻查原始日志或扫全仓',
+            ):
+                self.assertIn(rule, content)
+        daily_lead = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'lead')
+        for content in (prompt, daily_lead['prompt']):
+            for rule in ('本机安装、服务重启、打包构建部署与并发合龙构建', '独立原始回执',
+                         '按对应边界对称并发派出独立只读审查分身（mode="review"）', '差异与关联测试',
+                         '同波回归回执已全绿且对应代码未变'):
+                self.assertIn(rule, content)
+        reviewer_prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, triage, '审查所分配的后端切片', action_mode='review',
+        )
+        self.assertIn('切片审查只检查工单所列 scope 的差异与关联测试', reviewer_prompt)
+        self.assertIn('同波全绿回归的原始回执', reviewer_prompt)
+
+    def test_first_line_prompt_requires_escalation_for_multi_stage_work(self):
+        triage = self.roles['2-2']
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, triage, '规划配置校验模块', allow_delegation=True, is_coordinator=True,
+        )
+        protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
+        for text in (triage['prompt'], protocol):
+            for rule in ('零派单', '1–2 文件小', '既有单一模块', '单路编码', '新增独立模块', '跨模块接口契约',
+                         '核心实现与入口接入等多路编码并分别审查验收', '多方向并行拆分', '高风险不确定需求',
+                         '首棒已能判断时立即交棒', '最多做 1 步简短只读摸底，最迟下一棒交棒',
+                         '禁止自行派发编码或同身份审查工单', '<tower-delegate to="3-1" escalate="true">',
+                         '已验证事实、关键文件路径、模块边界'):
+                self.assertIn(rule, text)
+        self.assertIn('由 @3-1 以 mode="review" 委派你独立只读审查', triage['prompt'])
+
+    def test_architect_prompt_flattens_waves_and_differentiates_tiers(self):
+        architect = self.roles['3-1']
+        prompt, _ = teams.build_worker_prompt_with_delta(
+            self.sid, self.cfg, architect, '接管跨模块重构', allow_delegation=True, is_coordinator=True,
+        )
+        protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
+        for content in (architect['prompt'], protocol):
+            for rule in (
+                '严禁自己重做长耗时串行全仓扫读',
+                '直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波',
+                '并发派出多张 @1-2 mode="research" 分片调研',
+                '常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium）',
+                '将 @2-1（high）保留给核心实现、复杂重构与深层排障',
+                '独立只读 @2-2 mode="review"（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）',
+                '与 @1-2 mode="ops" 回归验证在同一波并发派出',
+            ):
+                self.assertIn(rule, content)
+
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']
         patterns = teams._role_match_patterns(self.cfg['roles'])
@@ -114,6 +706,15 @@ class TeamLevelTests(unittest.TestCase):
             self.assertEqual(orchestrator._normalize_delegation_tuple(v4[0][:size], include_routing=True)[7], {})
         self.assertEqual(orchestrator._serialize_delegation_item(v4[0])['routing_meta'], v4[0][7])
 
+    def test_escalate_attribute_is_boolean_and_round_trips(self):
+        for value in ('1', ' TRUE ', 'yes', '0', 'false', 'other'):
+            with self.subTest(value=value):
+                raw = f'<tower-delegate to="3-1" escalate="{value}">复杂契约</tower-delegate>'
+                item, = teams.parse_delegations_v4(raw, self.cfg['roles'])
+                expected = {'escalate': True} if value in ('1', ' TRUE ', 'yes') else {}
+                self.assertEqual(orchestrator._serialize_delegation_item(item).get('routing_meta', {}), expected)
+                self.assertEqual(teams.parse_delegations_v3(raw, self.cfg['roles']), [item[:7]])
+
     def test_route_modes_and_effort(self):
         route = orchestrator._apply_level_and_mode_routing
         light, dev, reviewer = (self.roles[key] for key in ('1-2', '2-1', '2-2'))
@@ -132,7 +733,7 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(effort['effort'], 'high')
         self.assertEqual(route(dev, action_mode='plan')['permission_mode'], 'read_only')
         self.assertEqual(route(dev, action_mode='ops')['permission_mode'], 'standard')
-        self.assertEqual(route(reviewer, action_mode='code')['permission_mode'], 'read_only')
+        self.assertEqual(route(dict(reviewer, permission_mode='read_only'), action_mode='code')['permission_mode'], 'read_only')
         review = route(dev, action_mode='review')
         self.assertEqual((review['permission_mode'], review['session_policy'], review['review_gate'], review['phase_label']),
                          ('read_only', 'fresh', True, '代码审查'))
@@ -198,8 +799,327 @@ class TeamLevelTests(unittest.TestCase):
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
         self.cfg['final_gate']['enabled'] = False
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
-        board = Mock(lock=threading.RLock(), sessions={self.sid: {'cwd': str(repo), 'provider': 'antigravity'}})
+        board = Mock(lock=threading.RLock(), sessions={self.sid: {'cwd': str(repo), 'provider': 'antigravity'}},
+                     followups={}, _feishu_service=None)
         return board, repo
+
+    def _start_turn(self, board, worker, *, expected_error=None, **options):
+        with patch.object(orchestrator.threading, 'Thread', side_effect=lambda *, target, **_: Mock(start=target)), \
+             patch.object(orchestrator, '_ensure_native_resume_watcher'), \
+             patch.object(orchestrator, 'persist_observed'):
+            orchestrator.start_team_turn(board, self.sid, worker_executor=worker, **options)
+        self.assertEqual(board.followups[self.sid]['error'], expected_error)
+
+    def test_each_turn_defaults_to_first_line_and_architect_can_be_addressed_directly(self):
+        board, repo = self._flow_fixture()
+        self.cfg['final_gate']['enabled'] = True
+        teams.update_team_session_config(self.sid, self.cfg)
+        calls = []
+
+        def worker(role, prompt, instruction):
+            calls.append((role['id'], instruction))
+            self.assertTrue(teams.get_team_session(self.sid)['state']['active_role_is_coordinator'])
+            self.assertIn('"archive_mode":"coordinator_write"', prompt)
+            if role['id'] == '2-2':
+                self.assertIn('一线首接协议', prompt)
+                self.assertIn('to="3-1" escalate="true"', prompt)
+                self.assertNotIn('Fast-Track', prompt)
+            else:
+                self.assertIn('架构总控协议', prompt)
+            if instruction == '修复局部参数':
+                (repo / 'params.py').write_text('value = 1\n')
+                return '已修复参数，定向单测通过。', None
+            return '直接回答。', None
+
+        with patch.object(orchestrator.final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '已独立核验', 'hard_issues': [], 'item_updates': [],
+        }) as gate:
+            self._start_turn(board, worker, prompt='参数是什么？')
+            gate.assert_not_called()
+            self._start_turn(board, worker, prompt='@3-1 请解释接口')
+            gate.assert_not_called()
+            self._start_turn(board, worker, prompt='修复局部参数')
+            gate.assert_called_once()
+            self.assertEqual(gate.call_args.args[0]['host'], 'codex')
+
+        self.assertEqual(calls, [('2-2', '参数是什么？'), ('3-1', '请解释接口'), ('2-2', '修复局部参数')])
+        entries = teams.list_ledger_entries(self.sid)
+        self.assertFalse(any(e['entry_kind'] == 'handoff' for e in entries))
+        replies = [e for e in entries if e['entry_kind'] == 'role_reply']
+        self.assertTrue(all(not e['meta']['is_intermediate'] for e in replies))
+        self.assertEqual(replies[-1]['meta']['changed_files'], ['params.py'])
+
+    def test_discussion_escalation_does_not_trigger_final_gate_with_pending_acceptance(self):
+        board, _ = self._flow_fixture()
+        self.cfg['final_gate']['enabled'] = True
+        teams.update_team_session_config(self.sid, self.cfg)
+        criterion = '必须补齐配置校验的独立测试'
+        teams.upsert_acceptance_items(self.sid, [criterion])
+
+        def worker(role, prompt, instruction):
+            if role['id'] == '2-2':
+                return '<tower-delegate to="3-1" escalate="true">解释两种接口边界的取舍</tower-delegate>', None
+            self.assertEqual(role['id'], '3-1')
+            return '方案 A 集中维护规则，方案 B 便于各组件独立演进。', None
+
+        with patch.object(orchestrator.final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '核对结束', 'hard_issues': [], 'item_updates': [],
+        }) as gate:
+            self._start_turn(board, worker, prompt='请解释两种接口边界各自有什么优缺点？')
+        gate.assert_not_called()
+        replies = [e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'role_reply']
+        self.assertEqual([(e['role_id'], e['meta']['is_coordinator']) for e in replies], [('2-2', True), ('3-1', True)])
+        item = next(it for it in teams.list_acceptance_items(self.sid) if it['text'] == criterion)
+        self.assertEqual(item['status'], 'pending')
+
+    def test_closing_turn_recovers_historical_worker_receipts_without_coordinator_plans(self):
+        board, _ = self._flow_fixture()
+        self.cfg['final_gate']['enabled'] = True
+        teams.update_team_session_config(self.sid, self.cfg)
+        teams.upsert_acceptance_items(self.sid, ['必须完成接口审查'])
+        for role_id, reply, meta in (
+            ('3-1', '旧版升级接管后的派单', {'delegated_to': ['2-1']}),
+            ('3-1', '新版前任主控的规划说明', {'is_coordinator': True}),
+            ('2-2', '旧版首接角色的规划说明', {}),
+            ('2-2', '旧版单路审查回执', {'action_mode': ' Review '}),
+            ('2-2', '旧版并行审查回执', {'slot_id': '2-2#1', 'is_coordinator': None}),
+        ):
+            teams.append_ledger_entry(self.sid, 'role_reply', reply, role_id=role_id, meta=meta)
+
+        with patch.object(orchestrator.final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '已核对历史审查回执', 'hard_issues': [], 'item_updates': [],
+        }) as gate:
+            self._start_turn(board, lambda *_: ('已核对接口审查结果。', None), prompt='请按已有回执结单。')
+
+        gate.assert_called_once()
+        receipts = gate.call_args.kwargs['receipts']
+        self.assertEqual([r['reply'] for r in receipts], ['旧版单路审查回执', '旧版并行审查回执'])
+
+    def test_implicit_upgrade_discards_sibling_orders_and_entry_remains_read_only_as_child(self):
+        board, _ = self._flow_fixture()
+        roles_called = []
+
+        def worker(role, prompt, instruction):
+            roles_called.append(role['id'])
+            state = teams.get_team_session(self.sid)['state']
+            if len(roles_called) == 1:
+                return ('发现双端契约冲突。'
+                        '<tower-delegate to="1-2" mode="research">同批调研</tower-delegate>'
+                        '<tower-delegate to="3-1">双端需要重定契约</tower-delegate>'), None
+            if len(roles_called) == 2:
+                self.assertIn('发现双端契约冲突', instruction)
+                self.assertIn('双端需要重定契约', instruction)
+                self.assertEqual(state['active_roles'][0]['action_mode'], 'escalate')
+                return (
+                    '<tower-delegate to="2-2" escalate="true">拒绝反向升级</tower-delegate>'
+                    '<tower-delegate to="2-2" mode="review">独立审查契约</tower-delegate>', None,
+                )
+            if len(roles_called) == 3:
+                self.assertEqual((role['permission_mode'], role['worker_binding_role_id']), ('read_only', '2-2#review'))
+                self.assertIn('"archive_mode":"read_only"', prompt)
+                self.assertFalse(state['active_role_is_coordinator'])
+                teams.update_team_state(self.sid, active_worker_sid='live-reviewer')
+                with patch.object(orchestrator, 'read_raw_host_transcript', return_value={
+                    'messages': [{'role': 'assistant', 'text': '审查中'}],
+                }):
+                    live = orchestrator.read_team_transcript(board, self.sid)['messages'][-1]['team_meta']
+                self.assertTrue(live['is_intermediate'])
+                self.assertEqual(live['action_mode'], 'review')
+                return '审查完成 <tower-verdict status="PASS">通过</tower-verdict>', None
+            self.assertIn('审查完成', instruction)
+            return '架构交付完成 <tower-delegate to="2-2" escalate="true">再次尝试反向升级</tower-delegate>', None
+
+        self._start_turn(board, worker, prompt='统一双端契约')
+        self.assertEqual(roles_called, ['2-2', '3-1', '2-2', '3-1'])
+        entries = teams.list_ledger_entries(self.sid)
+        upgrade, = [e for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('escalated')]
+        self.assertEqual(
+            tuple(upgrade['meta'][key] for key in ('from_mention', 'to_mention', 'action_mode', 'phase_label')),
+            ('2-2', '3-1', 'escalate', '升级总控'),
+        )
+        replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
+        self.assertEqual(replies[0]['meta']['delegated_to'], ['3-1'])
+        self.assertEqual([entry['meta']['is_intermediate'] for entry in replies], [True, True, True, False])
+        self.assertEqual([entry['meta']['is_coordinator'] for entry in replies], [True, True, False, True])
+        self.assertEqual(teams.public_session_info(self.sid)['hop_count'], 2)
+        final = orchestrator.read_team_transcript(board, self.sid)['messages'][-1]
+        self.assertEqual(final['text'], '架构交付完成')
+        self.assertEqual(final['team_meta']['delegated_to'], [])
+
+    def test_first_line_coordination_and_upgrade_do_not_stall_later_plan_and_review(self):
+        board, _ = self._flow_fixture()
+        self.assertEqual(self.cfg['max_role_cycles'], 3)
+        triage_orders = iter((
+            '<tower-delegate to="operator">核对桌面现状</tower-delegate>',
+            '<tower-delegate to="qa">核对手机现状</tower-delegate>',
+            '<tower-delegate to="3-1" escalate="true">需要统一双端契约</tower-delegate>',
+        ))
+        calls = []
+
+        def worker(role, prompt, instruction):
+            rid, mode = role['id'], role.get('action_mode')
+            calls.append((rid, mode))
+            if rid == '2-2':
+                if not mode:
+                    return next(triage_orders), None
+                self.assertEqual(role['permission_mode'], 'read_only')
+                if mode == 'review':
+                    return '<tower-verdict status="PASS">审查通过</tower-verdict>', None
+                return '方案已梳理', None
+            if rid == '3-1' and mode == 'escalate':
+                return (
+                    '<tower-delegate to="2-2" mode="plan" parallel="false">规划双端契约</tower-delegate>'
+                    '<tower-delegate to="2-2" mode="review">独立审查契约</tower-delegate>', None,
+                )
+            return '已核对并回报', None
+
+        self._start_turn(board, worker, prompt='统一双端契约')
+        self.assertEqual(calls, [
+            ('2-2', None), ('operator', None), ('2-2', None), ('qa', None), ('2-2', None),
+            ('3-1', 'escalate'), ('2-2', 'plan'), ('2-2', 'review'), ('3-1', None),
+        ])
+        self.assertEqual(teams.public_session_info(self.sid)['status'], 'idle')
+        self.assertFalse(any(entry['entry_kind'] == 'checkpoint' for entry in teams.list_ledger_entries(self.sid)))
+
+    def _check_upgrade_with_coder(self, *, pause_child):
+        board, _ = self._flow_fixture()
+        calls = []
+
+        def worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if role['id'] == '2-2':
+                return '<tower-delegate to="3-1" escalate="true">修改跨端契约</tower-delegate>', None
+            if role['id'] == '2-1':
+                if pause_child and calls.count('2-1') == 1:
+                    raise orchestrator._HarnessUnavailablePause(role=role, host=role['host'], reason='待宿主恢复')
+                return '契约修改完成', None
+            if calls.count('3-1') == 1:
+                return '<tower-delegate to="2-1" mode="code">实现跨端契约</tower-delegate>', None
+            self.assertIn('契约修改完成', instruction)
+            return '架构交付完成', None
+
+        self._start_turn(board, worker, prompt='统一双端契约')
+        if pause_child:
+            checkpoint = teams.public_session_info(self.sid)['checkpoint']
+            self.assertEqual(checkpoint['dynamic_coordinator_role_id'], '3-1')
+            self.assertEqual(checkpoint['dynamic_resume_role_id'], '2-1')
+            self.assertTrue(checkpoint['escalated_to_coordinator'])
+            self.assertIs(checkpoint['pending_escalation_takeover'], False)
+            self._start_turn(board, worker, resume_checkpoint=True, record_user_entry=False)
+
+        child_calls = ['2-1', '2-1'] if pause_child else ['2-1']
+        self.assertEqual(calls, ['2-2', '3-1', *child_calls, '3-1'])
+        entries = teams.list_ledger_entries(self.sid)
+        upgrade, delegated, returned = [entry['meta'] for entry in entries if entry['entry_kind'] == 'handoff']
+        self.assertEqual((upgrade['from_mention'], upgrade['to_mention']), ('2-2', '3-1'))
+        self.assertTrue(upgrade['escalated'])
+        self.assertEqual((delegated['from_mention'], delegated['to_mention']), ('3-1', '2-1'))
+        self.assertEqual(delegated['action_mode'], 'code')
+        self.assertEqual((returned['from_mention'], returned['to_mention']), ('2-1', '3-1'))
+        takeover, final = [
+            entry['meta'] for entry in entries if entry['entry_kind'] == 'role_reply' and entry['role_id'] == '3-1'
+        ]
+        self.assertTrue(takeover['is_intermediate'])
+        self.assertFalse(final['is_intermediate'])
+        for meta in (upgrade, takeover):
+            self.assertEqual((meta['action_mode'], meta['phase_label']), ('escalate', '升级总控'))
+        for meta in (returned, final):
+            self.assertNotIn('action_mode', meta)
+            self.assertNotEqual(meta.get('phase_label'), '升级总控')
+        self.assertNotIn('from_action_mode', delegated)
+        self.assertNotIn('from_phase_label', delegated)
+
+    def test_upgrade_label_only_marks_the_handoff_and_takeover_reply(self):
+        self._check_upgrade_with_coder(pause_child=False)
+
+    def test_resuming_a_delegated_role_does_not_restore_the_upgrade_label(self):
+        self._check_upgrade_with_coder(pause_child=True)
+
+    def test_upgrade_resumes_architect_and_restores_first_line_writer_history(self):
+        board, repo = self._flow_fixture()
+
+        def paused_worker(role, prompt, instruction):
+            if role['id'] == '2-2':
+                (repo / 'api.py').write_text('value = 1\n')
+                return '<tower-delegate to="3-1" escalate="true">接口需重新设计</tower-delegate>', None
+            raise orchestrator._HarnessUnavailablePause(role=role, host=role['host'], reason='待宿主恢复')
+
+        self._start_turn(board, paused_worker, prompt='修复接口')
+        checkpoint = teams.public_session_info(self.sid)['checkpoint']
+        self.assertTrue(checkpoint['escalated_to_coordinator'])
+        self.assertIs(checkpoint['pending_escalation_takeover'], True)
+        self.assertEqual((checkpoint['dynamic_resume_role_id'], checkpoint['dynamic_hops']), ('3-1', 1))
+        self.assertEqual(checkpoint['phase_label'], '升级总控')
+        calls = []
+
+        def resumed_worker(role, prompt, instruction):
+            calls.append(role['id'])
+            if len(calls) == 1:
+                self.assertEqual((role['action_mode'], role['phase_label']), ('escalate', '升级总控'))
+                self.assertIn('接口需重新设计', instruction)
+                return '<tower-delegate to="2-2" mode="review">审查接口改动</tower-delegate>', None
+            self.assertNotIn('action_mode', role)
+            self.assertNotIn('phase_label', role)
+            self.assertIn('已阻止 @2-2 审查自己在本轮的改动', instruction)
+            return '已交付', None
+
+        self._start_turn(board, resumed_worker, resume_checkpoint=True, record_user_entry=False)
+        self.assertEqual(calls, ['3-1', '3-1'])
+        entries = teams.list_ledger_entries(self.sid)
+        self.assertEqual(sum(bool(e['meta'].get('escalated')) for e in entries), 1)
+        self.assertTrue(any(e['meta'].get('self_review_blocked') for e in entries))
+
+    def test_same_turn_retry_keeps_architect_even_when_upgrade_used_last_hop(self):
+        board, _ = self._flow_fixture()
+        self.cfg['max_hops'] = 1
+        teams.update_team_session_config(self.sid, self.cfg)
+
+        def interrupted_worker(role, prompt, instruction):
+            if role['id'] == '2-2':
+                return '<tower-delegate to="3-1" escalate="true">接手复杂需求</tower-delegate>', None
+            raise InterruptedError('本轮停止')
+
+        self._start_turn(board, interrupted_worker, prompt='复杂需求', expected_error='本轮停止')
+        self.assertEqual(teams.public_session_info(self.sid)['status'], 'stopped')
+        calls = []
+
+        def retry_worker(role, prompt, instruction):
+            calls.append(role['id'])
+            self.assertEqual(role['action_mode'], 'escalate')
+            self.assertIn('"is_coordinator":true', prompt)
+            self.assertIn('接手复杂需求', instruction)
+            return '接手并完成', None
+
+        self._start_turn(board, retry_worker, prompt='复杂需求', record_user_entry=False)
+        self.assertEqual(calls, ['3-1'])
+        entries = teams.list_ledger_entries(self.sid)
+        self.assertEqual(sum(bool(e['meta'].get('escalated')) for e in entries), 1)
+        self.assertFalse(entries[-1]['meta']['is_intermediate'])
+
+    def test_same_turn_retry_does_not_repeat_a_completed_takeover(self):
+        board, _ = self._flow_fixture()
+
+        def interrupted_worker(role, prompt, instruction):
+            if role['id'] == '2-2':
+                return '<tower-delegate to="3-1" escalate="true">接手复杂需求</tower-delegate>', None
+            if role['id'] == '3-1':
+                return '<tower-delegate to="2-1" mode="code">实现架构方案</tower-delegate>', None
+            raise InterruptedError('子任务停止')
+
+        self._start_turn(board, interrupted_worker, prompt='复杂需求', expected_error='子任务停止')
+
+        def retry_worker(role, prompt, instruction):
+            self.assertEqual(role['id'], '3-1')
+            self.assertIn('接手复杂需求', instruction)
+            self.assertNotIn('action_mode', role)
+            self.assertNotIn('phase_label', role)
+            return '恢复并交付', None
+
+        self._start_turn(board, retry_worker, prompt='复杂需求', record_user_entry=False)
+        replies = [entry['meta'] for entry in teams.list_ledger_entries(self.sid)
+                   if entry['entry_kind'] == 'role_reply' and entry['role_id'] == '3-1']
+        self.assertEqual([meta.get('action_mode') for meta in replies], ['escalate', None])
+        self.assertEqual([meta['phase_label'] for meta in replies], ['升级总控', ''])
 
     def test_dynamic_research_preserves_execution_binding_and_exposes_metadata(self):
         board, _ = self._flow_fixture()
@@ -262,6 +1182,35 @@ class TeamLevelTests(unittest.TestCase):
         blocked = [entry for entry in teams.list_ledger_entries(self.sid) if entry['meta'].get('self_review_blocked')]
         self.assertEqual([entry['meta']['to_mention'] for entry in blocked], ['2-1'])
         self.assertEqual(blocked[0]['meta']['action_mode'], 'review')
+
+    def test_self_review_is_blocked_before_exhausted_budget_can_pause(self):
+        board, repo = self._flow_fixture()
+        self.cfg['max_hops'] = 1
+        teams.update_team_session_config(self.sid, self.cfg)
+        calls = []
+
+        def worker(role, prompt, instruction):
+            rid, mode = role['id'], role.get('action_mode')
+            calls.append((rid, mode))
+            if rid == '2-1':
+                self.assertEqual(mode, 'code')
+                (repo / 'app.py').write_text('value = 1\n')
+                return '改动完成，但单测失败', None
+            if '执行反馈' in instruction:
+                self.assertIn('已阻止 @2-1 审查自己在本轮的改动', instruction)
+                return '已记录独立审查待办', None
+            return (
+                '<tower-delegate to="2-1" mode="code">实现</tower-delegate>'
+                '<tower-delegate to="2-1" mode="review">自审</tower-delegate>', None,
+            )
+
+        self._start_turn(board, worker, prompt='@3-1 实现并评审')
+        self.assertEqual(calls, [('3-1', None), ('2-1', 'code'), ('3-1', None)])
+        session = teams.public_session_info(self.sid)
+        self.assertEqual((session['status'], session['hop_count']), ('idle', 1))
+        blocked, = [e for e in teams.list_ledger_entries(self.sid) if e['meta'].get('self_review_blocked')]
+        self.assertEqual(blocked['meta']['to_mention'], '2-1')
+        self.assertEqual(session['budget_hop_count'], 1)
 
     def _run_parallel_review(self, light_changed_path=None):
         board, repo = self._flow_fixture()
@@ -444,6 +1393,155 @@ class TeamLevelTests(unittest.TestCase):
         handoffs = [entry['meta'] for entry in teams.list_ledger_entries(self.sid) if entry['entry_kind'] == 'handoff']
         self.assertEqual([(meta['from_role_level'], meta['role_level']) for meta in handoffs],
                          [('2-1', '2-2'), ('2-2', '2-1'), ('2-1', '2-2')])
+
+    def test_is_acceptance_query_status_example_and_diagnostic_cases(self):
+        positive_queries = (
+            '当前llm_wiki 2.5版本是否已经生效了',
+            '还是没懂，你给我举个实例',
+            '你给我举个例子',
+            '你再看看这个会话显示待人工裁决，但是我没看到弹窗之类的让我裁决',
+        )
+        action_requests = (
+            '帮我部署并确认是否已经生效',
+            '看下这个 bug 并修复掉',
+            '你给我举个例子并把代码改好',
+            '新建个md文档，写入到文档里',
+        )
+        for prompt in positive_queries:
+            self.assertTrue(teams.is_acceptance_query(prompt), prompt)
+            self.assertEqual(teams.extract_user_acceptance_items(prompt), [], prompt)
+        for prompt in action_requests:
+            self.assertFalse(teams.is_acceptance_query(prompt), prompt)
+
+    def test_turn_scoped_acceptance_items_boundary_and_filter(self):
+        # 1) Legacy DB missing origin_turn_seq receives idempotent ALTER TABLE migration on write open
+        conn = teams._open_db(write=True)
+        try:
+            with conn:
+                conn.execute('DROP TABLE team_acceptance_items')
+                conn.execute(
+                    'CREATE TABLE team_acceptance_items ('
+                    'id INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
+                    'item_key TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL DEFAULT "user", '
+                    'required INTEGER NOT NULL DEFAULT 1, requires_human INTEGER NOT NULL DEFAULT 0, '
+                    'status TEXT NOT NULL DEFAULT "pending", evidence TEXT NOT NULL DEFAULT "", '
+                    'updated_by TEXT NOT NULL DEFAULT "system", created_at REAL NOT NULL, updated_at REAL NOT NULL, '
+                    'UNIQUE(root_session_id, item_key))'
+                )
+        finally:
+            conn.close()
+
+        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=3)
+        items = teams.list_acceptance_items(self.sid)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['origin_turn_seq'], 3)
+
+        # Mark passed & verify re-stating in a later turn advances origin_turn_seq without resetting status/evidence
+        teams.apply_gate_acceptance_updates(self.sid, [{
+            'item_key': items[0]['item_key'], 'status': 'passed', 'evidence': 'test_ok',
+        }])
+        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=None)
+        self.assertEqual(teams.list_acceptance_items(self.sid)[0]['origin_turn_seq'], 3)
+        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=12)
+        updated = teams.list_acceptance_items(self.sid)[0]
+        self.assertEqual((updated['origin_turn_seq'], updated['status'], updated['evidence']), (12, 'passed', 'test_ok'))
+
+        # 2) last_closed_gate_boundary detects both PASS and ACCEPTED, and honors before_seq
+        self.assertEqual(teams.last_closed_gate_boundary(self.sid), (0, 0.0))
+        teams.append_ledger_entry(self.sid, 'gate', 'REJECT', meta={'gate_verdict': 'REJECT'})
+        self.assertEqual(teams.last_closed_gate_boundary(self.sid), (0, 0.0))
+        pass_seq = teams.append_ledger_entry(self.sid, 'gate', 'PASS', meta={'gate_verdict': 'PASS'})
+        b_seq, b_ts = teams.last_closed_gate_boundary(self.sid)
+        self.assertEqual(b_seq, pass_seq)
+        self.assertGreater(b_ts, 0.0)
+        accept_seq = teams.append_ledger_entry(self.sid, 'gate', 'ACCEPTED', meta={'gate_verdict': 'ACCEPTED'})
+        self.assertEqual(teams.last_closed_gate_boundary(self.sid)[0], accept_seq)
+        self.assertEqual(teams.last_closed_gate_boundary(self.sid, before_seq=accept_seq)[0], pass_seq)
+
+        # 3) Pure helper filter_active_turn_acceptance_items + format_acceptance_block(active_items=...)
+        sample_items = [
+            {'id': 1, 'item_key': 'k1', 'text': '历史已关闭项', 'source': 'user', 'required': True,
+             'status': 'pending', 'origin_turn_seq': 4, 'created_at': 100.0},
+            {'id': 2, 'item_key': 'k2', 'text': '重提延续项', 'source': 'user', 'required': True,
+             'status': 'pending', 'origin_turn_seq': 12, 'created_at': 105.0},
+            {'id': 3, 'item_key': 'k3', 'text': '时间戳兜底旧项', 'source': 'user', 'required': True,
+             'status': 'failed', 'origin_turn_seq': 0, 'created_at': 150.0},
+            {'id': 4, 'item_key': 'k4', 'text': '本轮新增项', 'source': 'user', 'required': True,
+             'status': 'pending', 'origin_turn_seq': 15, 'created_at': 300.0},
+        ]
+        # Pure query keeps only current-turn items
+        self.assertEqual(
+            [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
+                sample_items, turn_start_seq=15, turn_started_at=250.0, pure_query=True,
+                last_closed_seq=10, last_closed_at=200.0,
+            )],
+            ['k4'],
+        )
+        # Substantive new goal after closure drops pre-closure items (seq <= 10 or ts <= 200)
+        self.assertEqual(
+            [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
+                sample_items, turn_start_seq=15, turn_started_at=250.0, substantive_new_goal=True,
+                last_closed_seq=10, last_closed_at=200.0,
+            )],
+            ['k2', 'k4'],
+        )
+        # Unclosed / continuation keeps all items
+        self.assertEqual(
+            [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
+                sample_items, turn_start_seq=15, turn_started_at=250.0, substantive_new_goal=False,
+                last_closed_seq=10, last_closed_at=200.0,
+            )],
+            ['k1', 'k2', 'k3', 'k4'],
+        )
+        self.assertEqual(teams.format_acceptance_block(self.sid, active_items=[]), '')
+        block = teams.format_acceptance_block(self.sid, active_items=[sample_items[3]])
+        self.assertIn('本轮新增项', block)
+        self.assertNotIn('历史已关闭项', block)
+
+    def test_tiered_v8_migrates_both_factory_roles_and_legacy_sessions_selectively(self):
+        teams.reset_seed_catalog()
+        for custom_triage, custom_arch in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(custom_triage=custom_triage, custom_arch=custom_arch):
+                v7_preset = teams.validate_team_config(self.cfg)
+                triage = next(r for r in v7_preset['roles'] if r['id'] == '2-2')
+                arch = next(r for r in v7_preset['roles'] if r['id'] == '3-1')
+                triage['prompt'] = teams._TIERED_DEV_V7_FACTORY_TRIAGE_PROMPT + (' 自定义首接v7' if custom_triage else '')
+                arch['prompt'] = teams._TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT + (' 自定义总控v7' if custom_arch else '')
+                saved_triage, saved_arch = triage['prompt'], arch['prompt']
+
+                conn = teams._open_db(write=True)
+                try:
+                    with conn:
+                        conn.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_v8'")
+                        conn.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='tiered-dev'",
+                                     (json.dumps(v7_preset),))
+                    teams.ensure_seeded()
+                    row = conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+                    teams.ensure_seeded()
+                    self.assertEqual(
+                        conn.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev'").fetchone(), row,
+                    )
+                    self.assertIsNotNone(conn.execute("SELECT 1 FROM team_meta WHERE key='seed_tiered_dev_v8'").fetchone())
+                finally:
+                    conn.close()
+
+                migrated = {r['id']: r['prompt'] for r in json.loads(row['spec_json'])['roles']}
+                self.assertEqual(migrated['2-2'], saved_triage if custom_triage else self.roles['2-2']['prompt'])
+                self.assertEqual(migrated['3-1'], saved_arch if custom_arch else self.roles['3-1']['prompt'])
+                self.assertEqual(row['updated_at'] == 1, custom_triage and custom_arch)
+
+        teams.reset_seed_catalog()
+        for custom_triage, custom_arch in ((False, False), (True, False), (False, True)):
+            with self.subTest(session_custom=(custom_triage, custom_arch)):
+                legacy = teams.validate_team_config(self.cfg)
+                triage = next(r for r in legacy['roles'] if r['id'] == '2-2')
+                arch = next(r for r in legacy['roles'] if r['id'] == '3-1')
+                triage['prompt'] = teams._TIERED_DEV_V7_FACTORY_TRIAGE_PROMPT + (' 会话首接v7' if custom_triage else '')
+                arch['prompt'] = teams._TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT + (' 会话总控v7' if custom_arch else '')
+                self._store_legacy_config(legacy)
+                resolved = {r['id']: r['prompt'] for r in teams.get_team_session(self.sid)['config']['roles']}
+                self.assertEqual(resolved['2-2'], triage['prompt'] if custom_triage else self.roles['2-2']['prompt'])
+                self.assertEqual(resolved['3-1'], arch['prompt'] if custom_arch else self.roles['3-1']['prompt'])
 
 
 if __name__ == '__main__':

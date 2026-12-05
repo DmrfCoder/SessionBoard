@@ -185,13 +185,13 @@ function processSnippet(text){
   return clean.length>52?clean.slice(0,51)+'…':clean
 }
 
+function formatMessageTime(ts){
+  const ms=typeof parseMessageTimeMs==='function'?parseMessageTimeMs(ts):Date.parse(ts);
+  return ms?dateTime.format(new Date(ms)):''
+}
+
 function formatSubagentTime(ts){
-  const ms=typeof parseMessageTimeMs==='function'
-    ?parseMessageTimeMs(ts)
-    :(Number(ts)>0?(Number(ts)<1e12?Number(ts)*1000:Number(ts)):0);
-  if(!ms)return '[--:--]';
-  const d=new Date(ms);
-  return Number.isNaN(d.getTime())?'[--:--]':'['+dateTime.format(d)+']'
+  return '['+(formatMessageTime(ts)||'--:--')+']'
 }
 
 function subagentLiveRow(sub){
@@ -499,8 +499,7 @@ function processEntry(item,entryKey=''){
   line.className='process-entry';
   const stamp=document.createElement('span');
   stamp.className='process-time';
-  const d=new Date(item.timestamp);
-  stamp.textContent=Number.isNaN(d.getTime())?'[--:--]':'['+dateTime.format(d)+']';
+  stamp.textContent='['+(formatMessageTime(item.timestamp)||'--:--')+']';
   const content=document.createElement('div');
   content.className='process-content';
   const sid=typeof selected!=='undefined'&&selected?selected:'';
@@ -637,10 +636,10 @@ function messageNode(item,msgKey=''){
     head.append(badge)
   }
   if(item.timestamp&&!process){
-    const d=new Date(item.timestamp);
-    if(!Number.isNaN(d.getTime())){
+    const time=formatMessageTime(item.timestamp);
+    if(time){
       const when=document.createElement('span');
-      when.textContent=dateTime.format(d);
+      when.textContent=time;
       head.append(when)
     }
   }

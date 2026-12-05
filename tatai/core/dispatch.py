@@ -1,7 +1,10 @@
 """Dispatching board follow-ups across hosts: the CLI or App Server turn for a queued or typed
 follow-up, the queue that waits for a session to go idle, mapping child continuations back to their
 root session, terminal resume commands and the confirmation hand-off."""
+import logging
 from pathlib import Path
+import secrets
+import threading
 import time
 import uuid
 
@@ -13,10 +16,17 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core.followup_state import _is_cli_runner, pending_cli_followups, persist_queued_cli_followups, pop_next_cli_followup
-from tatai.core.prompts import editable_prompt
-from tatai.hosts.antigravity.app import dispatch_antigravity_sidecar_followup, expire_stale_sidecar_jobs
-from tatai.hosts.antigravity.state import effective_antigravity_transport
+from tatai.core import teams
+from tatai.core.followup_state import (
+    _is_cli_runner, _set_followup_state, pending_cli_followups, persist_queued_cli_followups,
+    pop_next_cli_followup, queued_followups_list,
+)
+from tatai.core.prompts import editable_prompt, quoted_followup
+from tatai.hosts.antigravity.app import (
+    direct_bridge_available, dispatch_antigravity_sidecar_followup as dispatch_app_followup,
+    expire_stale_sidecar_jobs, start_direct_antigravity_send,
+)
+from tatai.hosts.antigravity.state import antigravity_stops, effective_antigravity_transport
 from tatai.hosts.antigravity.turns import launch_antigravity_followup
 from tatai.hosts.claude.turns import launch_claude_followup
 from tatai.hosts.codex.turns import launch_codex_followup
@@ -244,6 +254,48 @@ def sticky_model_effort(provider, task, model, effort):
     return model, effort
 
 
+def dispatch_antigravity_sidecar_followup(board, session_id, spec):
+    """Deliver a desktop follow-up with the isolated prompt and original App project."""
+    from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree
+
+    record = bound_worktree(board, session_id)
+    if not record:
+        return dispatch_app_followup(board, session_id, spec)
+    request_id = spec['request_id']
+    raw = spec.get('raw_prompt') or editable_prompt(spec['prompt']) or ''
+    prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(raw, record), request_id)
+    if spec.get('team_step_model') is not None or not direct_bridge_available():
+        return dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
+
+    # The App sender resolves the project ID from cwd. Keep the real session
+    # cwd isolated, and use the main checkout only for addressing agentapi.
+    job_id, now = 'sc_' + secrets.token_hex(8), time.time()
+    with board.lock:
+        task = board.sessions.get(session_id)
+        if not task:
+            raise RuntimeError('任务未被看板收录')
+        antigravity_stops(board).pop(session_id, None)
+        if task.get('last_event') == 'board_stopped':
+            task.pop('last_event', None)
+        native = task.get('native_session_id') or session_id
+        _set_followup_state(board, session_id, {
+            'provider': 'antigravity', 'transport': 'app_sidecar', 'sidecar_job_id': job_id,
+            'status': 'starting', 'notice': None, 'error': None, 'approval': None,
+            'updated_at': now, 'submitted_at': now, 'client_request_id': request_id,
+            'confirmation_stage': spec.get('stage'), 'confirmation_pending': False,
+            'original_prompt': spec.get('clean_prompt') or editable_prompt(raw) or '',
+            'image_paths': [str(p) for p in spec.get('image_paths') or ()],
+            **{key: spec[key] for key in (
+                'guest_tool_policy', 'workflow_read_only', 'guest_name', 'internal_team_step',
+            ) if spec.get(key)},
+        })
+    followup_outbox.sync_from_followup(session_id, request_id, status='starting')
+    return start_direct_antigravity_send(
+        board, job_id=job_id, session_id=session_id, native_session_id=native,
+        prompt=prompt, cwd=record['repo_root'], request_id=request_id, now=now,
+    )
+
+
 def launch_cli_followup_spec(board, session_id, spec):
     """Launch one Turbo CLI / AppServer continuation turn for Codex, Claude, or Antigravity."""
     provider = spec['provider']
@@ -261,7 +313,9 @@ def launch_cli_followup_spec(board, session_id, spec):
         task = dict(board.sessions.get(session_id) or {})
     if not task:
         raise RuntimeError('任务未被看板收录')
-    cwd = task.get('cwd')
+    from tatai.web.handlers.worktree import bound_worktree
+    record = bound_worktree(board, session_id)
+    cwd = record['worktree_path'] if record else task.get('cwd')
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
         model, effort = sticky_model_effort(provider, task, model, effort)
@@ -287,17 +341,70 @@ def launch_cli_followup_spec(board, session_id, spec):
     raise ValueError(f'unsupported CLI continuation provider: {provider}')
 
 
-def dispatch_ready_cli_followups(board):
+def _dispatch_ready_team_followup(board, sid, task, head):
+    """Start a ready team queue head under board.lock, preserving it if admission races."""
+    from tatai.core import team_orchestrator
+
+    if team_orchestrator.is_team_run_active(sid):
+        return
+    state = (teams.get_team_session(sid) or {}).get('state') or {}
+    status = state.get('status')
+    if not state.get('enabled', True) or status in {'running', 'paused_checkpoint'} or task.get('status') == 'running':
+        return
+    send_now = head.get('auto_dispatch_on_stop') is True
+    if not (status == 'idle' and task.get('status') == 'completed'
+            or send_now and status in {'idle', 'stopped', 'failed'}):
+        return
+
+    req_id = head['request_id']
+    receipt = followup_outbox.request_status(sid, req_id)
+    if receipt and (receipt['landed'] or receipt['status'] != 'queued'):
+        pop_next_cli_followup(board, sid)
+        _bump_board_events(board)
+        return
+    try:
+        images = [Path(path) for path in (head.get('image_paths') or [])]
+        prompt = head['prompt']
+        if head.get('provider') == 'team' and not head.get('team_turn'):
+            # A queued receipt recovered without its persisted spec uses the generic CLI wrapper.
+            prompt = quoted_followup(head.get('clean_prompt') or '', head.get('quote'))
+        team_orchestrator.start_team_turn(
+            board, sid, prompt=prompt, display_text=head.get('clean_prompt'),
+            image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
+            quote=head.get('quote'), request_id=req_id,
+        )
+    except team_orchestrator.TeamBusyError:
+        return
+    except Exception as exc:
+        followup_outbox.sync_from_followup(sid, req_id, status='failed', error=str(exc)[:500])
+    else:
+        followup_outbox.sync_from_followup(sid, req_id, status='running')
+    pop_next_cli_followup(board, sid)
+    _bump_board_events(board)
+
+
+def dispatch_ready_cli_followups(board, *, team_session_id=None):
     """Auto-start the next queued follow-up for any session whose active turn has finished."""
     ready = []
     with board.lock:
         queued = pending_cli_followups(board)
         pruned = False
-        for sid in list(queued.keys()):
+        session_ids = list(queued) if team_session_id is None else [team_session_id]
+        for sid in session_ids:
+            if sid not in queued:
+                continue
             task = board.sessions.get(sid)
             if not task:
                 queued.pop(sid, None)
                 pruned = True
+                continue
+            pending = queued_followups_list(board, sid)
+            if pending:
+                head = pending[0]
+                if head.get('team_turn') or head.get('provider') == 'team' or teams.is_team_session(sid):
+                    _dispatch_ready_team_followup(board, sid, task, head)
+                    continue
+            if team_session_id is not None:
                 continue
             fstate = board.followups.get(sid)
             if isinstance(fstate, dict) and (
@@ -333,8 +440,56 @@ def dispatch_ready_cli_followups(board):
                 pass
 
 
+def dispatch_ready_worktree_waiters(board):
+    """Wake one eligible FIFO reservation per checkout, isolated from follow-ups."""
+    from tatai.core.worktree_queue import dispatch_ready_waiters
+    from tatai.web.handlers.worktree import (
+        active_main_sessions, launch_waiter, reconcile_pending_antigravity_launches, settle_waiter, worktree_store,
+    )
+
+    try:
+        reconcile_pending_antigravity_launches(board)
+    except Exception:
+        logging.getLogger(__name__).exception('Antigravity Worktree launch reconciliation failed')
+
+    try:
+        outcomes = dispatch_ready_waiters(
+            worktree_store(board),
+            active_main_sessions_fn=lambda repo_root: active_main_sessions(board, repo_root),
+            launcher=lambda waiter: launch_waiter(board, waiter),
+        )
+        for outcome in outcomes:
+            if outcome['status'] == 'failed':
+                settle_waiter(board, outcome)
+        if outcomes:
+            board.bump_event_seq()
+        return outcomes
+    except Exception:
+        logging.getLogger(__name__).exception('Worktree wait queue dispatch failed')
+        return []
+
+
+def wake_worktree_waiters(board):
+    guard = getattr(board, 'worktree_dispatch_lock', None)
+    if guard is None or not guard.acquire(blocking=False):
+        return
+
+    def dispatch():
+        try:
+            dispatch_ready_worktree_waiters(board)
+        finally:
+            guard.release()
+
+    worker = threading.Thread(target=dispatch, name='worktree-queue', daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        guard.release()
+
+
 def watch_waiting_followups(board):
     while True:
+        wake_worktree_waiters(board)
         try:
             retry_waiting_followups(board)
             from tatai.hosts.claude.turns import end_orphaned_cli_turns

@@ -17,8 +17,18 @@ import session_hosts
 
 from tatai.core.followup_state import pending_cli_followups
 from tatai.core.observed import persist_observed
-from tatai.hosts.antigravity.app import schedule_hide_background_conversation
-from tatai.hosts.antigravity.state import _latest_antigravity_assistant_text, antigravity_stops, antigravity_waits
+from tatai.hosts.antigravity.app import (
+    _bind_antigravity_app_launch,
+    prune_phantom_antigravity_launches,
+    schedule_hide_background_conversation,
+)
+from tatai.hosts.antigravity.state import (
+    _latest_antigravity_assistant_text,
+    antigravity_launches,
+    antigravity_sidecar,
+    antigravity_stops,
+    antigravity_waits,
+)
 from tatai.hosts.origins import apply_session_origin
 
 
@@ -105,6 +115,19 @@ def sync_antigravity_sessions(board, gemini_home=None):
 
     from tatai.core import teams
     child_ids = cli_continuations.all_child_ids()
+    sidecar = antigravity_sidecar(board)
+    with board.lock:
+        has_pending_app_launches = any(
+            isinstance(info, dict)
+            and info.get('transport') == 'app_sidecar'
+            and (not info.get('session_id') or not info.get('bound_authoritative'))
+            for info in antigravity_launches(board).values()
+        )
+    discovered_native_ids = {
+        str(item.get('native_session_id') or '').lower()
+        for item in sessions
+        if item.get('native_session_id')
+    }
     sidecar_idle_completions = []
     dispatch_queued = []
     view_markers = []
@@ -113,6 +136,31 @@ def sync_antigravity_sessions(board, gemini_home=None):
         cwd = item.get('cwd')
         view_at = item.get('last_view_at')
         sid = session_hosts.register('antigravity', native_id, cwd)
+        if has_pending_app_launches and item.get('transcript_path'):
+            with board.lock:
+                cur_for_launch = board.sessions.get(sid)
+                needs_launch_match = cur_for_launch is None or not cur_for_launch.get('launch_id')
+            if needs_launch_match:
+                req_id = antigravity_sessions.first_board_request_id(item['transcript_path'])
+                matched_launch = sidecar.lookup_launch_request(req_id) if req_id else None
+                if matched_launch:
+                    bound = _bind_antigravity_app_launch(board, matched_launch, native_id, authoritative=True)
+                    if bound:
+                        changed = True
+                        with board.lock:
+                            launch_meta = dict(antigravity_launches(board).get(matched_launch) or {})
+                        if launch_meta.get('is_team_worker'):
+                            l_root = launch_meta.get('team_root_session_id')
+                            if l_root and l_root != sid:
+                                teams.record_worker_history(
+                                    l_root,
+                                    sid,
+                                    role_id=launch_meta.get('team_role_id'),
+                                    provider='antigravity',
+                                    native_session_id=native_id,
+                                )
+                            if not item.get('archived'):
+                                schedule_hide_background_conversation(native_id, gemini_home=gemini_home, force=True)
         root_sid = cli_continuations.root_for_child(sid, 'antigravity') if sid in child_ids else None
         team_root = teams.root_for_worker_session(sid)
         if not team_root and not teams.has_team_history(sid) and item.get('transcript_path'):
@@ -401,6 +449,22 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     changed = True
             if _sync_subagent_fields(current, item):
                 changed = True
+    with board.lock:
+        phantom_sids = prune_phantom_antigravity_launches(
+            board.sessions,
+            has_transcript=lambda nid: (
+                (isinstance(nid, str) and nid.lower() in discovered_native_ids)
+                or antigravity_sessions.find_transcript(nid, gemini_home=gemini_home) is not None
+            ),
+        )
+        if phantom_sids:
+            mark_deleted = getattr(board, 'mark_observed_deleted', None)
+            for psid in phantom_sids:
+                board.sessions.pop(psid, None)
+                board.followups.pop(psid, None)
+            if callable(mark_deleted):
+                mark_deleted(*phantom_sids)
+            changed = True
     if view_markers:
         advance = getattr(board, 'advance_read_marker', None)
         if callable(advance):

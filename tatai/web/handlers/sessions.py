@@ -20,6 +20,7 @@ import followup_outbox
 
 from tatai import paths
 from tatai.core.outbox import _synthetic_followup_id
+from tatai.core.session_search import search_sessions
 from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGES, prune_drafts
 from tatai.core.workspace import chat_folder
 from tatai.remote.envelope import normalize_slug
@@ -406,6 +407,33 @@ def set_pinned_session(board, session_id, pinned):
 class SessionHandlers:
     """Session list side: projects, image uploads, read and archive marks, dismissing outbox entries."""
 
+    def handle_session_search(self):
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            raw = urlsplit(self.path).query
+            if re.search(r'%(?![0-9A-Fa-f]{2})', raw):
+                raise ValueError
+            params = parse_qs(raw, keep_blank_values=True, strict_parsing=True, errors='strict', max_num_fields=3)
+            if any(key not in {'q', 'limit', 'include_archived'} or len(values) != 1
+                   for key, values in params.items()):
+                raise ValueError
+            query = params.get('q', [''])[0]
+            raw_limit = params.get('limit', ['50'])[0]
+            archived = params.get('include_archived', ['0'])[0]
+            if (len(query.strip()) > 200 or any(char in query for char in '\x00\r\n')
+                    or not re.fullmatch(r'[0-9]+', raw_limit)
+                    or archived not in {'0', '1', 'true', 'false'}):
+                raise ValueError
+            limit = int(raw_limit)
+            if not 1 <= limit <= 200:
+                raise ValueError
+        except ValueError:
+            self.send_json(400, {'error': '会话搜索参数无效'})
+            return
+        self.send_json(200, search_sessions(self.server, query, limit=limit, include_archived=archived in {'1', 'true'}))
+
     def handle_projects(self):
         try:
             chat = chat_folder()
@@ -618,6 +646,10 @@ class SessionHandlers:
             task_snap = dict(task) if task else None
         if task_snap is None:
             return None, None
+        from tatai.web.handlers.worktree import bound_worktree
+        worktree = bound_worktree(self.server, session_id)
+        if worktree:
+            task_snap['cwd'] = worktree['worktree_path']
         child_ids = []
         cont = cli_continuations.get(session_id)
         if cont:

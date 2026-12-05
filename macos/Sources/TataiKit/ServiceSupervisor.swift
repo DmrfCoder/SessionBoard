@@ -74,6 +74,45 @@ public enum ServicePhase: Equatable, Sendable {
 /// launcher and a fake HTTP client, so no real process or port is involved.
 @MainActor
 public final class ServiceSupervisor {
+    /// A watchdog can signal the current OS process even if the main actor is blocked.
+    public final class EmergencyStop: @unchecked Sendable {
+        private struct ProcessIdentity: Equatable {
+            let pid: Int32
+            let startSeconds: UInt64
+            let startMicroseconds: UInt64
+
+            init?(pid: Int32) {
+                guard pid > 0 else { return nil }
+                var info = proc_bsdinfo()
+                let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+                guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+                self.pid = pid
+                startSeconds = info.pbi_start_tvsec
+                startMicroseconds = info.pbi_start_tvusec
+            }
+        }
+
+        private let lock = NSLock()
+        private var process: ProcessIdentity?
+
+        public init() {}
+
+        fileprivate func track(pid: Int32?) {
+            let identity = pid.flatMap(ProcessIdentity.init(pid:))
+            lock.lock()
+            process = identity
+            lock.unlock()
+        }
+
+        public func killManagedProcess() {
+            lock.lock()
+            defer { lock.unlock() }
+            // A process may have already exited while its supervisor was blocked.
+            guard let process, ProcessIdentity(pid: process.pid) == process else { return }
+            Darwin.kill(process.pid, SIGKILL)
+        }
+    }
+
     /// What follows a stop: stay paused, stay stopped (quit), restart after
     /// a failure (counts as an exit, with backoff), or start again at once (resume).
     private enum AfterStop { case pause, quit, restart, relaunch }
@@ -88,6 +127,7 @@ public final class ServiceSupervisor {
     public private(set) var rolledBackFromUpgrade = false
     public private(set) var pendingUpgradeVerification = false
     public let policy: SupervisorPolicy
+    private let emergencyStop: EmergencyStop
     private let launcher: ProcessLauncher
     private let http: BoardHTTPClient
     private let clock: SupervisorClock
@@ -96,7 +136,15 @@ public final class ServiceSupervisor {
     private let upgradeRollbackHandler: ((URL?) -> RollbackResult?)?
     private let log: (String) -> Void
 
-    private var process: ManagedProcess?
+    private var process: ManagedProcess? {
+        didSet {
+            if let process, process is ChildProcess || process is AttachedProcess {
+                emergencyStop.track(pid: process.pid)
+            } else {
+                emergencyStop.track(pid: nil)
+            }
+        }
+    }
     private var launchedAt: TimeInterval = 0
     private var healthySince: TimeInterval?
     private var failedProbes = 0
@@ -118,6 +166,7 @@ public final class ServiceSupervisor {
         legacyInstallPresent: @escaping () -> Bool = { false },
         makeCommand: @escaping (RuntimeConfiguration) -> ServiceCommand,
         upgradeRollbackHandler: ((URL?) -> RollbackResult?)? = nil,
+        emergencyStop: EmergencyStop = EmergencyStop(),
         log: @escaping (String) -> Void = { _ in }
     ) {
         self.configuration = configuration
@@ -128,6 +177,7 @@ public final class ServiceSupervisor {
         self.legacyInstallPresent = legacyInstallPresent
         self.makeCommand = makeCommand
         self.upgradeRollbackHandler = upgradeRollbackHandler
+        self.emergencyStop = emergencyStop
         self.log = log
     }
 
@@ -217,6 +267,13 @@ public final class ServiceSupervisor {
         }
     }
 
+    /// Reap or escalate a stopping process even while an earlier health probe is suspended.
+    public func pollShutdown() {
+        if case .stopping = phase, afterStop == .quit {
+            checkStopping()
+        }
+    }
+
     /// True once nothing of ours is running any more (after pause or shutdown).
     public var isQuiescent: Bool {
         switch phase {
@@ -270,8 +327,8 @@ public final class ServiceSupervisor {
         switch verdict {
         case .ours(let pid):
             if let existing = launcher.attach(pid: pid) {
-                log("adopting running service pid \(pid)")
                 process = existing
+                log("adopting running service pid \(pid)")
                 healthySince = clock.now
                 failedProbes = 0
                 phase = .running(pid: pid, adopted: true)
@@ -366,8 +423,8 @@ public final class ServiceSupervisor {
         let command = makeCommand(configuration)
         do {
             let launched = try launcher.launch(command)
-            log("launched service pid \(launched.pid): " + ([command.executable.path] + command.arguments).joined(separator: " "))
             process = launched
+            log("launched service pid \(launched.pid): " + ([command.executable.path] + command.arguments).joined(separator: " "))
             launchedAt = clock.now
             killSent = false
             healthySince = nil
@@ -390,8 +447,8 @@ public final class ServiceSupervisor {
         }
         stopDeadline = clock.now + policy.stopGrace
         killSent = false
-        log("stopping service pid \(current.pid)")
         current.send(signal: SIGTERM)
+        log("stopping service pid \(current.pid)")
         phase = .stopping(pid: current.pid)
     }
 

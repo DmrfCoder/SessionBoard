@@ -61,9 +61,19 @@ ACCEPTANCE_ITEM_RE = re.compile(r'<item\b([^>]*)>(.*?)</item\s*>', re.DOTALL | r
 _TAG_ATTR_RE = re.compile(r"""\s+([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""", re.IGNORECASE)
 DEFAULT_FINAL_GATE = {
     'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
-    'effort': 'xhigh', 'max_rejections': 2,
+    'effort': 'medium', 'max_rejections': 2,
 }
 WAIT_TAG_RE = re.compile(r'<tower-wait>(.*?)</tower-wait>', re.DOTALL | re.IGNORECASE)
+_RUNBOOK_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
+_RUNBOOK_MARKER_RE = re.compile(
+    r'(?P<open>^[ \t]*<tower-runbook-note[ \t]*>)'
+    r'|(?P<close></tower-runbook-note[ \t]*>[ \t]*(?=\r?$))'
+    r'|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)',
+    re.DOTALL | re.MULTILINE | re.IGNORECASE,
+)
+_RUNBOOK_TAIL_CONTROL_RE = re.compile(r'</?tower-[a-z][a-z0-9-]*', re.IGNORECASE)
+_RUNBOOK_NOTE_LIMIT = 768
+_RUNBOOK_REPLY_LIMIT = 8
 USER_MENTION_PREFIX_RE = re.compile(r'^\s*@([a-zA-Z0-9_\u4e00-\u9fff-]{1,32})(?:[\s:：,，]+|$)(.*)$', re.DOTALL)
 
 HOST_HARNESS_HINTS = {
@@ -268,6 +278,74 @@ _DAILY_DEV_V5_FACTORY_OPS_PROMPT = (
     '命令退出码为零时仍需核验深层指标和覆盖范围。'
 )
 _DAILY_DEV_V5_FACTORY_OPS_PROMPT_NORMALIZED = ' '.join(_DAILY_DEV_V5_FACTORY_OPS_PROMPT.split())
+_DAILY_DEV_V6_FACTORY_LEAD_PROMPT = (
+    '你是本编队的总控架构师、大白话需求翻译官、验收清单维护者与最终拍板汇报官。'
+    '将用户原始目标拆成带范围、输入、产物路径和验收条件的明确工单。\n'
+    '主控减负红线：严禁亲自执行重型开发机或服务端部署、长耗时全链路回测、反复捞海量日志或大面积全仓扫读；'
+    '上下文压缩（compaction）后严禁亲自连续执行大量只读检索/检查工具调用，须派给 @researcher 或 @ops。\n'
+    '分角色派单：大仓摸底派 @researcher，编码和返修派 @coder，服务端或开发机部署、全链路脚本回测和日志根因排障派 @ops，'
+    'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
+    '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
+    '多需求拆单与轻量并行编码：遇到 2 个及以上功能独立的需求时，不要揉成一张超长编码大单，拆分为多张聚焦 @coder 工单；'
+    '若 2–3 张 @coder 工单修改的文件/目录范围完全不重叠，可连续输出并同时标注 slice="简短需求名" 与 scope="路径1,路径2"，'
+    '系统校验范围零重叠后会自动同目录并发编码（共享入口文件与全局打包构建留到下一波统一合龙）；'
+    '若存在公共文件重叠或先后逻辑依赖，不要并发或标 parallel="false" 顺序执行。\n'
+    '并行调研与多端验收：可同时输出多个同角色只读调研/审查单（如 2 个 @researcher / @reviewer 分头摸底），'
+    '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
+    '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
+    '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
+    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
+    '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
+    '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
+    '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
+)
+_DAILY_DEV_V6_FACTORY_LEAD_PROMPT_NORMALIZED = ' '.join(_DAILY_DEV_V6_FACTORY_LEAD_PROMPT.split())
+_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT = (
+    '负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。'
+    '回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。'
+)
+_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT_NORMALIZED = ' '.join(_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT.split())
+_DAILY_DEV_OPERATOR_PROMPT = (
+    '负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。'
+    'Web 页面优先用内置浏览器，严禁干扰用户系统浏览器；若内置浏览器不可用，降级用独立临时目录无头浏览器完成核验并保存截图。'
+    '回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。'
+)
+
+
+_DAILY_DEV_V7_FACTORY_LEAD_PROMPT = (
+    '你是本编队的总控架构师、大白话需求翻译官、验收清单维护者与最终拍板汇报官。'
+    '将用户原始目标拆成带范围、输入、产物路径和验收条件的明确工单。\n'
+    '主控减负红线：严禁亲自执行重型开发机或服务端部署、长耗时全链路回测、反复捞海量日志或大面积全仓扫读；'
+    '上下文压缩（compaction）后严禁亲自连续执行大量只读检索/检查工具调用，须派给 @researcher 或 @ops；'
+    '严禁在子角色验证失败后亲自代跑浏览器或回测并直接写进结单，须改派子角色留下原始回执。\n'
+    '分角色派单：大仓摸底派 @researcher，编码和返修派 @coder，服务端或开发机部署、全链路脚本回测和日志根因排障派 @ops，'
+    'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
+    '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
+    '多需求拆单与轻量并行编码：遇到 2 个及以上功能独立的需求时，不要揉成一张超长编码大单，拆分为多张聚焦 @coder 工单；'
+    '若 2–3 张 @coder 工单修改的文件/目录范围完全不重叠，可连续输出并同时标注 slice="简短需求名" 与 scope="路径1,路径2"，'
+    '系统校验范围零重叠后会自动同目录并发编码（共享入口文件与全局打包构建留到下一波统一合龙）；'
+    '若存在公共文件重叠或先后逻辑依赖，不要并发或标 parallel="false" 顺序执行。\n'
+    '并行调研与多端验收：可同时输出多个同角色只读调研/审查单（如 2 个 @researcher / @reviewer 分头摸底），'
+    '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
+    '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
+    '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
+    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
+    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
+    '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
+    '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
+    '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
+)
+_COORDINATOR_HEAVY_OPERATIONS = (
+    '进入委派流程后，主控只统筹、审阅证据与裁决。两轮间严禁自行完成或口头自报本机安装、服务重启、'
+    '打包构建部署与并发合龙构建。派给专职执行角色（职级梯队的 @1-2 / @2-1，日常开发的 @ops），'
+    '要求其返回对应操作与结果的独立原始回执，再据实收口。'
+)
+_PARALLEL_SLICE_REVIEW = (
+    '按 slice / scope 并发编码合龙后，按对应边界对称并发派出独立只读审查分身（mode="review"）。'
+    '每单带上对应 slice、scope，并在工单正文写明只审该范围内的差异与关联测试。'
+    '同波回归回执已全绿且对应代码未变时直接引用回执，严禁重复跑全套回归。'
+)
 
 
 def daily_dev_preset():
@@ -280,7 +358,7 @@ def daily_dev_preset():
         'coordinator_role': 'lead',
         'max_hops': 20,
         'max_revisions': 2,
-        'max_role_cycles': 6,
+        'max_role_cycles': 3,
         'final_gate': dict(DEFAULT_FINAL_GATE),
         'roles': [
             {
@@ -289,26 +367,9 @@ def daily_dev_preset():
                 'effort': 'xhigh', 'permission_mode': 'write', 'can_delegate': True,
                 'enabled': True, 'optional': False,
                 'prompt': (
-                    '你是本编队的总控架构师、大白话需求翻译官、验收清单维护者与最终拍板汇报官。'
-                    '将用户原始目标拆成带范围、输入、产物路径和验收条件的明确工单。\n'
-                    '主控减负红线：严禁亲自执行重型开发机或服务端部署、长耗时全链路回测、反复捞海量日志或大面积全仓扫读；'
-                    '上下文压缩（compaction）后严禁亲自连续执行大量只读检索/检查工具调用，须派给 @researcher 或 @ops。\n'
-                    '分角色派单：大仓摸底派 @researcher，编码和返修派 @coder，服务端或开发机部署、全链路脚本回测和日志根因排障派 @ops，'
-                    'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
-                    '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
-                    '多需求拆单与轻量并行编码：遇到 2 个及以上功能独立的需求时，不要揉成一张超长编码大单，拆分为多张聚焦 @coder 工单；'
-                    '若 2–3 张 @coder 工单修改的文件/目录范围完全不重叠，可连续输出并同时标注 slice="简短需求名" 与 scope="路径1,路径2"，'
-                    '系统校验范围零重叠后会自动同目录并发编码（共享入口文件与全局打包构建留到下一波统一合龙）；'
-                    '若存在公共文件重叠或先后逻辑依赖，不要并发或标 parallel="false" 顺序执行。\n'
-                    '并行调研与多端验收：可同时输出多个同角色只读调研/审查单（如 2 个 @researcher / @reviewer 分头摸底），'
-                    '以及编码完成后并发派发互不干扰的 @reviewer、@operator、@qa、@ops；'
-                    '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
-                    '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
-                    '对重型执行角色开启全新主要阶段时，可用 <tower-delegate to="..." fresh="true"> 开启全新干净会话。\n'
-                    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
-                    '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
-                    '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
-                    '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
+                    _DAILY_DEV_V7_FACTORY_LEAD_PROMPT + '\n'
+                    + _COORDINATOR_HEAVY_OPERATIONS + '\n'
+                    + _PARALLEL_SLICE_REVIEW
                 ),
             },
             {
@@ -344,7 +405,7 @@ def daily_dev_preset():
             {
                 'id': 'qa', 'mention': 'qa', 'name': 'App 测试员', 'color': '#16a34a',
                 'host': 'codex', 'harness': 'cli', 'model': 'gpt-6.2-sol',
-                'effort': 'medium', 'permission_mode': 'standard', 'archive_mode': 'skip_context',
+                'effort': 'medium', 'permission_mode': 'standard', 'archive_mode': 'read_only',
                 'can_delegate': False, 'enabled': True, 'optional': True,
                 'prompt': (
                     '负责 Android 本地手机与云真机功能测试、装包交互和终态 UI 截图，截图保存到工作区 .ui-audit/。'
@@ -356,16 +417,13 @@ def daily_dev_preset():
                 'host': 'codex', 'harness': 'app', 'model': 'gpt-6.1-terra',
                 'effort': 'medium', 'permission_mode': 'standard', 'can_delegate': False,
                 'enabled': True, 'optional': False,
-                'prompt': (
-                    '负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。'
-                    '回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。'
-                ),
+                'prompt': _DAILY_DEV_OPERATOR_PROMPT,
             },
             {
                 'id': 'reviewer', 'mention': 'reviewer', 'name': '代码审查官', 'color': '#7c3aed',
                 'host': 'antigravity', 'harness': 'auto', 'model': 'gemini-4-neon-high',
                 'effort': 'high', 'permission_mode': 'read_only', 'can_delegate': False,
-                'enabled': True, 'optional': True,
+                'review_gate': True, 'enabled': True, 'optional': True,
                 'prompt': (
                     '独立只读代码 Review，默认聚焦本轮代码差异（git diff 与编码回执变更文件），排查逻辑、并发、安全与回归风险，严禁无目的全仓扫描。\n'
                     '若编码工程师回执中已给出刚通过的精准单测/构建结果且工作区无新增改动，严禁机械重跑同一批常规单测；'
@@ -376,8 +434,8 @@ def daily_dev_preset():
     }
 
 
-def tiered_dev_preset():
-    """Built-in skill ladder for architecture, implementation and independent review."""
+def _tiered_dev_v1_preset():
+    """Original factory configuration used to identify safe migration targets."""
     device_roles = {role['id']: role for role in daily_dev_preset()['roles'] if role['id'] in {'operator', 'qa'}}
     return {
         'id': 'tiered-dev',
@@ -388,7 +446,10 @@ def tiered_dev_preset():
         'max_hops': 20,
         'max_revisions': 2,
         'max_role_cycles': 6,
-        'final_gate': dict(DEFAULT_FINAL_GATE),
+        'final_gate': {
+            'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
+            'effort': 'xhigh', 'max_rejections': 2,
+        },
         'roles': [
             {
                 'id': '3-1', 'mention': '3-1', 'name': '高级架构师', 'level': '3-1', 'color': '#1e3a8a',
@@ -419,10 +480,195 @@ def tiered_dev_preset():
                 'prompt': '按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。'
                           '收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。',
             },
-            dict(device_roles['operator'], level='1-2'),
+            dict(device_roles['operator'], level='1-2', prompt=_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT),
             dict(device_roles['qa'], level='1-2'),
         ],
     }
+
+
+_TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED = ' '.join((
+    '作为一线首接时，简单问答依据事实直接回答，零派单。根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
+    '中等独立需求由你制定子方案，交 @2-1 / @1-2 编码、@operator / @qa 验证，按需派单。'
+    '向下派单改源码后保持只读审查，由你核对证据并收口。写过的代码由其他角色复核。'
+    '首接跨模块架构选型、多方向并行拆分或高风险不确定需求时，使用 '
+    '<tower-delegate to="3-1" escalate="true">摸底现状与升级原因</tower-delegate> 单独交棒。'
+    '作为受委派角色时，按工单权限执行只读规划或独立审查，向当前主控回报。'
+).split())
+_FACTORY_QA_PROMPT = (
+    '负责 Android 本地手机与云真机功能测试、装包交互和终态 UI 截图，截图保存到工作区 .ui-audit/。'
+    '严禁修改业务源码，服务端与开发机全链路脚本回测交给 @ops。用完云真机必须核验归还。'
+)
+_FACTORY_QA_PROMPT_NORMALIZED = ' '.join(_FACTORY_QA_PROMPT.split())
+_FIRST_LINE_SMALL_TASK_SCOPE = (
+    '只有边界明确、局限于既有单一模块且只需单路编码的小型需求，才由你制定子方案并按需委派实施与验证。'
+    '派出写码工单后保持只读审查并收口，写过的代码由其他角色复核。'
+)
+_FIRST_LINE_ESCALATION_POLICY = (
+    '④ 可并行写码或高风险跨模块契约（新增独立模块、跨模块接口契约或架构选型、多路并行编码、多方向并行拆分、高风险不确定需求，'
+    '以及先调研定方案再拆分为核心实现与入口接入等多路编码并分别审查验收）均须一次性升级。'
+    '首棒已能判断时立即交棒。边界尚不明确时，最多做 1 步简短只读摸底，最迟下一棒交棒。'
+    '交棒前只做只读摸底，禁止自行派发编码或同身份审查工单。'
+)
+_FIRST_LINE_V6_ESCALATION_POLICY = (
+    '新增独立模块、跨模块接口契约或架构选型、多方向并行拆分、高风险不确定需求均须升级。'
+    '先调研定方案，再拆分为核心实现与入口接入等多路编码并分别审查验收，也必须升级。'
+    '首棒已能判断时立即交棒。边界尚不明确时，最多做 1 步简短只读摸底，最迟下一棒交棒。'
+    '交棒前只做只读摸底，禁止自行派发编码或同身份审查工单。'
+)
+
+
+_TIERED_DEV_V4_TRIAGE_SUFFIX = (
+    _FIRST_LINE_SMALL_TASK_SCOPE
+    + _FIRST_LINE_V6_ESCALATION_POLICY
+    + '升级时单独输出 <tower-delegate to="3-1" escalate="true">摸底现状与升级原因</tower-delegate>，由 @3-1 接管到交付。'
+    '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
+)
+_TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT = (
+    '作为一线首接时，简单问答依据事实直接回答，零派单。'
+    '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
+    + _TIERED_DEV_V4_TRIAGE_SUFFIX
+)
+_TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT = (
+    '作为一线首接时，已知事实且无需跨会话翻长日志的简单问答直接回答，零派单。'
+    '凡需翻看外部会话、海量日志或全仓定位，一律作为只读调研。'
+    '严禁一线主控长时间自行翻查原始日志。'
+    '首棒派 <tower-delegate to="1-2" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>，'
+    '这张调研工单计为 1 步只读摸底。收到回执后按边界直答、收口或单独升级。'
+    '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
+    + _TIERED_DEV_V4_TRIAGE_SUFFIX
+)
+_TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT = (
+    '用户直接点名或收到 @2-2 的升级交棒时，接管本轮全局架构、接口契约、跨端统筹与最终验收，直到交付。'
+    '复杂子方向可交由 @2-2 只读规划（mode="plan"）或独立审查（mode="review"），编码按复杂度交给 @2-1 或 @1-2。'
+    '核对原始验收证据后申请终验。'
+)
+_TIERED_DEV_V6_TRIAGE_SUFFIX = (
+    _FIRST_LINE_SMALL_TASK_SCOPE
+    + _FIRST_LINE_V6_ESCALATION_POLICY
+    + '升级时单独输出 <tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
+    '让 @3-1 无需重复摸底即可直接接管拆单到交付。'
+    '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
+)
+_TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT = (
+    '作为一线首接时，'
+    '已知事实且无需跨会话翻长日志的简单问答，'
+    '以及 1–2 条轻量只读命令即可核清的状态/配置核查（不翻海量日志、不跨会话、不扫全仓），直接回答，零派单。'
+    '凡需翻看外部会话、海量日志、跨多模块或全仓定位，一律作为只读调研，'
+    '严禁一线主控长时间自行翻查原始日志或扫全仓。'
+    '首棒派 <tower-delegate to="1-2" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>'
+    '（多模块互不重叠时可并发拆多张 @1-2 mode="research" 分片），'
+    '这张调研工单计为 1 步只读摸底。收到回执后按边界直答、收口或单独升级。'
+    '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
+    + _TIERED_DEV_V6_TRIAGE_SUFFIX
+)
+_TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT = (
+    '用户直接点名或收到 @2-2 的升级交棒时，接管本轮全局架构、接口契约、跨端统筹与最终验收，直到交付。'
+    '复杂子方向可交由 @2-2 只读规划（mode="plan"）或独立审查（mode="review"），'
+    '收到 @2-2 升级交棒后，直接复用交棒中的已验证事实、关键路径与模块边界，严禁自己重做长耗时串行全仓扫读；'
+    '若交棒边界已清晰，直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
+    '仅在确实缺少跨模块现状摸底时，先并发派出多张 @1-2 mode="research" 分片调研。'
+    '严格分层派单：常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium），'
+    '将 @2-1（high）保留给核心实现、复杂重构与深层排障。'
+    '编码合龙后的验证波中，将独立只读 @2-2 mode="review"'
+    '（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）与 @1-2 mode="ops" 回归验证在同一波并发派出，'
+    '核对原始证据后收口。'
+    '核对原始验收证据后申请终验。'
+)
+_TIERED_DEV_V7_TRIAGE_SUFFIX = (
+    _FIRST_LINE_SMALL_TASK_SCOPE
+    + _FIRST_LINE_ESCALATION_POLICY
+    + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，单独输出 '
+    '<tower-delegate to="3-1" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
+    '一次性交棒 @3-1 压平 2–3 波并行闭环，让 @3-1 无需重复摸底即可直接接管拆单到交付。'
+    '作为受委派角色时，按工单权限执行只读规划或独立审查。升级任务编码完成后，由 @3-1 以 mode="review" 委派你独立只读审查并回报。'
+)
+_FIRST_LINE_DIRECT_ANSWER = (
+    '按任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）路由：'
+    '① 强串行 + 轻执行 + 低风险（已知事实且无需跨会话翻长日志的简单问答、单线因果排查，'
+    '以及 1–2 条轻量只读命令即可核清的状态/配置核查，不翻海量日志、不跨会话、不扫全仓）：直接回答，零派单；'
+)
+
+
+def _first_line_research_policy(mention, *, heavy_mentions='@1-2 / @operator / @qa'):
+    return (
+        '② 强串行 + 重体力/高噪音/专职通道（全量回归、重型构建部署、真机/浏览器操作、海量原始日志提取）'
+        f'及单一外部会话/日志取证：直派单个专职低阶（{heavy_mentions}），不升级；'
+        '③ 可并行 + 局部只读/验证（跨多模块独立调研、多端同步取证、全仓定位）：'
+        '一律作为只读调研或并行验证，严禁一线主控长时间自行翻查原始日志或扫全仓，'
+        f'首棒一波并发派单回收（单点派 <tower-delegate to="{mention}" mode="research">只读提取关键事实、证据位置与摘要</tower-delegate>，'
+        f'跨多模块或全仓定位互不重叠时并发拆多张 @{mention} mode="research" 分片，多端同步取证可并发派出），不升级；'
+        '调研或重体力工单仅写核心待证问题与铁证即止停止条件，计为 1 步只读摸底，收到精简回执后按边界直答、收口或单独升级。'
+    )
+
+
+_TIERED_DEV_V7_FACTORY_TRIAGE_PROMPT = (
+    '作为一线首接时，' + _FIRST_LINE_DIRECT_ANSWER
+    + '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
+    + _first_line_research_policy('1-2')
+    + _TIERED_DEV_V7_TRIAGE_SUFFIX
+)
+_TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT = (
+    '用户直接点名或收到 @2-2 的升级交棒时，接管本轮全局架构、接口契约、跨端统筹与最终验收，直到交付。'
+    '复杂子方向可交由 @2-2 只读规划（mode="plan"）或独立审查（mode="review"），'
+    '收到 @2-2 升级交棒后，直接复用交棒中的已验证事实、关键路径与模块边界，严禁自己重做长耗时串行全仓扫读；'
+    '若交棒边界已清晰，直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
+    '仅在确实缺少跨模块现状摸底时，先并发派出多张 @1-2 mode="research" 分片调研'
+    '（每单只写核心待证问题、铁证即止停止条件与已知锚点，要求精简回传）。'
+    '严格分层派单：常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium），'
+    '将 @2-1（high）保留给核心实现、复杂重构与深层排障。'
+    '编码合龙后的验证波中，将独立只读 @2-2 mode="review"'
+    '（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）与 @1-2 mode="ops" 回归验证在同一波并发派出，'
+    '核对精简原始证据后收口。'
+    '核对原始验收证据后申请终验。'
+)
+_TIERED_DEV_V8_TRIAGE_SUFFIX = (
+    _TIERED_DEV_V7_TRIAGE_SUFFIX
+    + '执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。'
+)
+
+
+def _architect_coordination_policy(entry_mention, light_mention, senior_mention):
+    return (
+        f'收到 @{entry_mention} 升级交棒后，直接复用交棒中的已验证事实、关键路径与模块边界，严禁自己重做长耗时串行全仓扫读；'
+        f'若交棒边界已清晰，直接并发派发多路互不重叠的 @{senior_mention} 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波；'
+        f'仅在确实缺少跨模块现状摸底时，先并发派出多张 @{light_mention} mode="research" 分片调研'
+        '（每单只写核心待证问题、铁证即止停止条件与已知锚点，要求精简回传）。'
+        f'严格分层派单：常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @{light_mention}（medium），'
+        f'将 @{senior_mention}（high）保留给核心实现、复杂重构与深层排障。'
+        '派发编码、部署或收口工单时，必须前置写明本单必交验收命令与实测证据要求'
+        '（改码须自跑定向单测通过后再回传，涉及构建/部署/重启须附带原始命令与输出回执），力争首轮即一次通过终验；'
+        '若审查或终验发现局部缺陷，尽量合并为一张返修工单一次性闭环，禁止碎片化多轮来回。'
+        f'编码合龙后的验证波中，将独立只读 @{entry_mention} mode="review"'
+        f'（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）与 @{light_mention} mode="ops" 回归验证在同一波并发派出，'
+        '核对精简原始证据后收口。'
+    )
+
+
+def tiered_dev_preset():
+    """Built-in skill ladder with first-line triage and architecture escalation."""
+    preset = _tiered_dev_v1_preset()
+    preset['entry_role'] = '2-2'
+    preset['max_role_cycles'] = 3
+    preset['final_gate'] = dict(DEFAULT_FINAL_GATE)
+    next(role for role in preset['roles'] if role['id'] == 'operator')['prompt'] = _DAILY_DEV_OPERATOR_PROMPT
+    preset['description'] = '@2-2 一线首接，直接答疑或处理小修，复杂任务升级 @3-1，保留桌面和真机专用通道。'
+    architect, triage = preset['roles'][:2]
+    architect['prompt'] = (
+        '用户直接点名或收到 @2-2 的升级交棒时，接管本轮全局架构、接口契约、跨端统筹与最终验收，直到交付。'
+        '复杂子方向可交由 @2-2 只读规划（mode="plan"）或独立审查（mode="review"），'
+        + _architect_coordination_policy('2-2', '1-2', '2-1')
+        + '核对原始验收证据后申请终验。'
+    )
+    triage.update(
+        permission_mode='write', can_delegate=True, archive_mode='auto', session_policy='auto',
+        prompt=(
+            '作为一线首接时，' + _FIRST_LINE_DIRECT_ANSWER
+            + '根因明确的 1–2 文件小 Bug 直接修改，跑定向单测后收口，零子 Agent 调度。'
+            + _first_line_research_policy('1-2')
+            + _TIERED_DEV_V8_TRIAGE_SUFFIX
+        ),
+    )
+    return preset
 
 
 def default_seed_presets():
@@ -550,6 +796,7 @@ CREATE TABLE IF NOT EXISTS team_acceptance_items (
     source TEXT NOT NULL DEFAULT 'user',
     required INTEGER NOT NULL DEFAULT 1,
     requires_human INTEGER NOT NULL DEFAULT 0,
+    origin_turn_seq INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     evidence TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL DEFAULT 'system',
@@ -563,7 +810,7 @@ CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(roo
 _lock = threading.RLock()
 _runtime_cache = {
     'db_path': None,
-    'mtime_ns': None,
+    'fingerprint': None,
     'team_ids': set(),
     'history_ids': set(),
     'single_targets': {},
@@ -588,52 +835,71 @@ def _open_db(data_dir=None, *, write=False):
     except FileNotFoundError:
         pass
     conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    if write:
-        try:
-            os.chmod(str(db_path), 0o600)
-        except OSError:
-            pass
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.executescript(_SCHEMA)
-        if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
-            conn.execute('BEGIN IMMEDIATE')
-            with conn:
-                if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
-                    conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
-                    conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
-        if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-            conn.execute('BEGIN IMMEDIATE')
-            with conn:
-                if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                    conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
-    else:
-        conn.execute('PRAGMA query_only=ON')
+    try:
+        conn.row_factory = sqlite3.Row
+        if write:
+            try:
+                os.chmod(str(db_path), 0o600)
+            except OSError:
+                pass
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.executescript(_SCHEMA)
+            if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
+                conn.execute('BEGIN IMMEDIATE')
+                with conn:
+                    if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
+                        conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
+                        conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
+            if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                conn.execute('BEGIN IMMEDIATE')
+                with conn:
+                    if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                        conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
+            if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                conn.execute('BEGIN IMMEDIATE')
+                with conn:
+                    if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                        conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
+        else:
+            conn.execute('PRAGMA query_only=ON')
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
 def _invalidate_cache():
     with _lock:
-        _runtime_cache['mtime_ns'] = None
+        _runtime_cache['fingerprint'] = None
 
 
 def _refresh_cache(data_dir=None):
     db_path = _db_file(data_dir)
     with _lock:
-        if not db_path.is_file():
-            _runtime_cache.update(db_path=str(db_path), mtime_ns=-1, team_ids=set(),
+        try:
+            main = db_path.stat()
+        except FileNotFoundError:
+            _runtime_cache.update(db_path=str(db_path), fingerprint=None, team_ids=set(),
                                   history_ids=set(), single_targets={}, hidden_workers={})
             return
-        try:
-            mtime_ns = db_path.stat().st_mtime_ns
         except OSError:
             return
-        if _runtime_cache['db_path'] == str(db_path) and _runtime_cache['mtime_ns'] == mtime_ns:
-            return
-        conn = _open_db(data_dir, write=False)
-        if conn is None:
-            return
         try:
+            wal = db_path.with_name(db_path.name + '-wal').stat()
+            wal_fingerprint = (wal.st_mtime_ns, wal.st_size)
+        except FileNotFoundError:
+            wal_fingerprint = (0, 0)
+        except OSError:
+            return
+        fingerprint = (main.st_mtime_ns, main.st_size, *wal_fingerprint)
+        if _runtime_cache['db_path'] == str(db_path) and _runtime_cache['fingerprint'] == fingerprint:
+            return
+        conn = None
+        try:
+            conn = _open_db(data_dir, write=False)
+            if conn is None:
+                return
+            conn.execute('BEGIN')
             team_ids, single_targets = set(), {}
             history_ids = {r['root_session_id'] for r in conn.execute('SELECT DISTINCT root_session_id FROM team_ledger')}
             for row in conn.execute('SELECT root_session_id, config_json, state_json FROM team_sessions'):
@@ -644,7 +910,7 @@ def _refresh_cache(data_dir=None):
                     if state.get('enabled', True) is True:
                         team_ids.add(sid)
                     else:
-                        role_id = coordinator_role_id(json.loads(row['config_json']))
+                        role_id = state.get('single_model_role_id') or coordinator_role_id(json.loads(row['config_json']))
                         worker = conn.execute(
                             'SELECT worker_session_id FROM team_workers WHERE root_session_id=? AND role_id=?',
                             (sid, role_id),
@@ -658,35 +924,70 @@ def _refresh_cache(data_dir=None):
                 for r in conn.execute('SELECT root_session_id, worker_session_id FROM team_worker_history'):
                     if r['worker_session_id'] and r['worker_session_id'] != r['root_session_id']:
                         hidden[r['worker_session_id']] = r['root_session_id']
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                if str(exc) != 'no such table: team_worker_history':
+                    raise
             for r in conn.execute('SELECT root_session_id, worker_session_id FROM team_workers'):
                 if r['worker_session_id'] and r['worker_session_id'] != r['root_session_id']:
                     hidden[r['worker_session_id']] = r['root_session_id']
         except sqlite3.Error:
-            team_ids, history_ids, single_targets, hidden = set(), set(), {}, {}
+            # Keep the last complete snapshot and retry with the next caller.
+            return
         finally:
-            conn.close()
-        _runtime_cache.update(db_path=str(db_path), mtime_ns=mtime_ns, team_ids=team_ids,
+            if conn is not None:
+                conn.close()
+        _runtime_cache.update(db_path=str(db_path), fingerprint=fingerprint, team_ids=team_ids,
                               history_ids=history_ids, single_targets=single_targets, hidden_workers=hidden)
+
+
+def _cached_team_field(field, data_dir):
+    with _lock:
+        _refresh_cache(data_dir)
+        if _runtime_cache['db_path'] != str(_db_file(data_dir)):
+            return {}
+        return _runtime_cache[field]
+
+
+_REQUIRED_SEED_MARKERS = frozenset({
+    'seed_v1',
+    'seed_daily_dev_v2',
+    'seed_daily_dev_v3',
+    'seed_daily_dev_v4',
+    'seed_daily_dev_v5',
+    'seed_daily_dev_v6',
+    'seed_daily_dev_v7',
+    'seed_daily_dev_v8',
+    'seed_tiered_dev_v1',
+    'seed_tiered_dev_v2',
+    'seed_tiered_dev_v3',
+    'seed_tiered_dev_v4',
+    'seed_tiered_dev_v5',
+    'seed_tiered_dev_v6',
+    'seed_tiered_dev_v7',
+    'seed_tiered_dev_v8',
+    'seed_tiered_dev_entry_archive_v1',
+    'seed_archive_multi_reader_v1',
+    'seed_final_gate_medium_v1',
+    'seed_convergence_stall_v1',
+    'seed_daily_dev_reviewer_gate_v1',
+})
+
+
+def _applied_seed_markers(conn):
+    return {row['key'] for row in conn.execute('SELECT key FROM team_meta')}
 
 
 def ensure_seeded(data_dir=None):
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            row = conn.execute("SELECT value FROM team_meta WHERE key='seed_v1'").fetchone()
-            daily_row = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v2'").fetchone()
-            daily_v3 = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v3'").fetchone()
-            daily_v4 = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v4'").fetchone()
-            daily_v5 = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v5'").fetchone()
-            daily_v6 = conn.execute("SELECT value FROM team_meta WHERE key='seed_daily_dev_v6'").fetchone()
-            tiered_v1 = conn.execute("SELECT value FROM team_meta WHERE key='seed_tiered_dev_v1'").fetchone()
-            if row and daily_row and daily_v3 and daily_v4 and daily_v5 and daily_v6 and tiered_v1:
+            if _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn):
                 return
             now = time.time()
+            conn.execute('BEGIN IMMEDIATE')
             with conn:
-                if not row:
+                applied = _applied_seed_markers(conn)
+                if 'seed_v1' not in applied:
                     for idx, role in enumerate(default_seed_roles()):
                         clean = validate_role_spec(role)
                         conn.execute(
@@ -704,7 +1005,7 @@ def ensure_seeded(data_dir=None):
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_v1', '1')")
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v2', '1')")
-                elif not daily_row:
+                elif 'seed_daily_dev_v2' not in applied:
                     existing_daily = conn.execute(
                         "SELECT spec_json FROM team_presets WHERE preset_id='daily-dev'"
                     ).fetchone()
@@ -716,19 +1017,22 @@ def ensure_seeded(data_dir=None):
                         )
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v2', '1')")
-                if not daily_v3:
+                if 'seed_daily_dev_v3' not in applied:
                     _migrate_daily_dev_v3(conn, now)
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v3', '1')")
-                if not daily_v4:
+                if 'seed_daily_dev_v4' not in applied:
                     _migrate_daily_dev_v4(conn, now)
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v4', '1')")
-                if not daily_v5:
+                if 'seed_daily_dev_v5' not in applied:
                     _migrate_daily_dev_v5(conn, now)
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v5', '1')")
-                if not daily_v6:
+                if 'seed_daily_dev_v6' not in applied:
                     _migrate_daily_dev_v6(conn, now)
                     conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v6', '1')")
-                if not tiered_v1:
+                if 'seed_daily_dev_v7' not in applied:
+                    _migrate_daily_dev_v7(conn, now)
+                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v7', '1')")
+                if 'seed_tiered_dev_v1' not in applied:
                     preset = validate_team_config(tiered_dev_preset())
                     conn.execute(
                         'INSERT OR IGNORE INTO team_presets(preset_id, spec_json, sort_order, updated_at) '
@@ -736,9 +1040,182 @@ def ensure_seeded(data_dir=None):
                         (preset['id'], json.dumps(preset, ensure_ascii=False), now),
                     )
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v1', '1')")
+                if 'seed_tiered_dev_v2' not in applied:
+                    _migrate_tiered_dev_v2(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v2', '1')")
+                if 'seed_tiered_dev_entry_archive_v1' not in applied:
+                    _migrate_tiered_dev_entry_archive_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_entry_archive_v1', '1')")
+                if 'seed_tiered_dev_v3' not in applied:
+                    _migrate_tiered_dev_v3(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v3', '1')")
+                if 'seed_tiered_dev_v4' not in applied:
+                    _migrate_tiered_dev_v4(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v4', '1')")
+                if 'seed_final_gate_medium_v1' not in applied:
+                    _migrate_final_gate_medium_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_final_gate_medium_v1', '1')")
+                if 'seed_convergence_stall_v1' not in applied:
+                    _migrate_convergence_stall_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_convergence_stall_v1', '1')")
+                if 'seed_daily_dev_reviewer_gate_v1' not in applied:
+                    _migrate_daily_dev_reviewer_gate_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_daily_dev_reviewer_gate_v1', '1')")
+                if 'seed_archive_multi_reader_v1' not in applied:
+                    _migrate_archive_multi_reader_v1(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_archive_multi_reader_v1', '1')")
+                for version, preset_factory, previous_by_role in (
+                    ('seed_daily_dev_v8', daily_dev_preset, {'lead': _DAILY_DEV_V7_FACTORY_LEAD_PROMPT}),
+                    ('seed_tiered_dev_v5', tiered_dev_preset, {'2-2': _TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT}),
+                    (
+                        'seed_tiered_dev_v6',
+                        tiered_dev_preset,
+                        {
+                            '2-2': _TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT,
+                            '3-1': _TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT,
+                        },
+                    ),
+                    (
+                        'seed_tiered_dev_v7',
+                        tiered_dev_preset,
+                        {
+                            '2-2': _TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT,
+                            '3-1': _TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT,
+                        },
+                    ),
+                    (
+                        'seed_tiered_dev_v8',
+                        tiered_dev_preset,
+                        {
+                            '2-2': _TIERED_DEV_V7_FACTORY_TRIAGE_PROMPT,
+                            '3-1': _TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT,
+                        },
+                    ),
+                ):
+                    if version in applied:
+                        continue
+                    preset = preset_factory()
+                    preset_roles = {r['id']: r['prompt'] for r in preset['roles']}
+                    replacements = {
+                        role_id: ({' '.join(prev.split())}, preset_roles[role_id])
+                        for role_id, prev in previous_by_role.items()
+                    }
+                    _upgrade_preset_role_prompts(conn, preset['id'], replacements, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (version,))
         finally:
             conn.close()
         _invalidate_cache()
+
+
+def _upgrade_preset_role_prompts(conn, preset_id, replacements, now):
+    """Non-destructively replace unmodified factory role prompts for ``preset_id``."""
+    row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+        raw_roles = preset.get('roles') if isinstance(preset, dict) else None
+    except (TypeError, ValueError):
+        return
+    if not isinstance(raw_roles, list) or not raw_roles:
+        return
+    changed = False
+    for role in raw_roles:
+        if not isinstance(role, dict):
+            continue
+        spec = replacements.get(role.get('id'))
+        prompt = role.get('prompt')
+        if not spec or not isinstance(prompt, str):
+            continue
+        expected_norms, updated_prompt = spec
+        if ' '.join(prompt.split()) in expected_norms:
+            role['prompt'] = updated_prompt
+            changed = True
+    if changed:
+        conn.execute(
+            'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+            (json.dumps(preset, ensure_ascii=False), now, preset_id),
+        )
+
+
+def _migrate_tiered_dev_v3(conn, now):
+    """Non-destructively upgrade unmodified v2 `tiered-dev` `operator` prompt."""
+    latest_roles = {r['id']: r['prompt'] for r in validate_team_config(tiered_dev_preset())['roles']}
+    _upgrade_preset_role_prompts(
+        conn,
+        'tiered-dev',
+        {
+            'operator': (frozenset({_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT_NORMALIZED}), latest_roles['operator']),
+        },
+        now,
+    )
+
+
+def _migrate_tiered_dev_v4(conn, now):
+    """Upgrade the factory first-line prompt while preserving catalog customizations."""
+    latest_roles = {r['id']: r['prompt'] for r in validate_team_config(tiered_dev_preset())['roles']}
+    _upgrade_preset_role_prompts(
+        conn,
+        'tiered-dev',
+        {
+            '2-2': (frozenset({_TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED}), latest_roles['2-2']),
+        },
+        now,
+    )
+
+
+def _migrate_daily_dev_v7(conn, now):
+    """Non-destructively upgrade unmodified v6 `daily-dev` `lead` and `operator` prompts."""
+    latest_roles = {r['id']: r['prompt'] for r in validate_team_config(daily_dev_preset())['roles']}
+    _upgrade_preset_role_prompts(
+        conn,
+        'daily-dev',
+        {
+            'lead': (frozenset({_DAILY_DEV_V6_FACTORY_LEAD_PROMPT_NORMALIZED}), latest_roles['lead']),
+            'operator': (frozenset({_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT_NORMALIZED}), latest_roles['operator']),
+        },
+        now,
+    )
+
+
+def _migrate_tiered_dev_v2(conn, now):
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+    except json.JSONDecodeError:
+        return
+    legacy = validate_team_config(_tiered_dev_v1_preset())
+    legacy.pop('entry_role')
+    if preset == legacy:
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+            (json.dumps(validate_team_config(tiered_dev_preset()), ensure_ascii=False), now),
+        )
+
+
+def _migrate_tiered_dev_entry_archive_v1(conn, now):
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+    except (TypeError, ValueError):
+        return
+    roles = preset.get('roles') if isinstance(preset, dict) else None
+    if not isinstance(roles, list):
+        return
+    valid_roles = [role for role in roles if isinstance(role, dict) and role.get('id')]
+    entry = next((role for role in valid_roles if role['id'] == '2-2'), None)
+    if entry and entry.get('archive_mode') == 'read_only' and (
+        entry.get('can_delegate') is True or entry_role_id(dict(preset, roles=valid_roles)) == '2-2'
+    ):
+        entry['archive_mode'] = 'auto'
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+            (json.dumps(preset, ensure_ascii=False), now),
+        )
 
 
 def _is_unmodified_v5_ops_role(role):
@@ -908,12 +1385,135 @@ def _migrate_daily_dev_v3(conn, now):
     )
 
 
+def _is_legacy_factory_final_gate(gate):
+    return (
+        isinstance(gate, dict)
+        and gate.get('effort') == 'xhigh'
+        and gate.get('host') == 'auto'
+        and gate.get('model', '') == ''
+        and gate.get('enabled') is True
+    )
+
+
+def _migrate_final_gate_medium_v1(conn, now):
+    """Non-destructively migrate unmodified factory final_gate effort from xhigh to medium."""
+    for preset_id in ('daily-dev', 'tiered-dev'):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if not row:
+            continue
+        try:
+            preset = json.loads(row['spec_json'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(preset, dict):
+            continue
+        gate = preset.get('final_gate')
+        if _is_legacy_factory_final_gate(gate):
+            gate['effort'] = 'medium'
+            conn.execute(
+                'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                (json.dumps(preset, ensure_ascii=False), now, preset_id),
+            )
+
+
+def _migrate_convergence_stall_v1(conn, now):
+    """Replace the old factory limit without rewriting other preset fields."""
+    rows = conn.execute(
+        "SELECT preset_id, spec_json FROM team_presets WHERE preset_id IN ('daily-dev', 'tiered-dev')"
+    ).fetchall()
+    for row in rows:
+        try:
+            preset = json.loads(row['spec_json'])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(preset, dict) and preset.get('max_role_cycles') == 6:
+            preset['max_role_cycles'] = 3
+            conn.execute(
+                'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                (json.dumps(preset, ensure_ascii=False), now, row['preset_id']),
+            )
+
+
+def _is_unmodified_legacy_qa_role(role):
+    """Return True when ``role`` is the unmodified factory ``qa`` role with legacy ``skip_context``."""
+    if not isinstance(role, dict) or role.get('id') != 'qa':
+        return False
+    if str(role.get('archive_mode') or '').strip().lower() != 'skip_context':
+        return False
+    if str(role.get('host') or '').strip().lower() != 'codex':
+        return False
+    if str(role.get('permission_mode') or '').strip().lower() != 'standard':
+        return False
+    prompt = role.get('prompt')
+    return isinstance(prompt, str) and ' '.join(prompt.split()) == _FACTORY_QA_PROMPT_NORMALIZED
+
+
+def _migrate_archive_multi_reader_v1(conn, now):
+    """Non-destructively upgrade unmodified legacy ``qa`` role ``archive_mode`` to ``read_only``."""
+    for preset_id in ('daily-dev', 'tiered-dev'):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if not row:
+            continue
+        try:
+            preset = json.loads(row['spec_json'])
+            raw_roles = preset.get('roles') if isinstance(preset, dict) else None
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(raw_roles, list) or not raw_roles:
+            continue
+        changed = False
+        for role in raw_roles:
+            if _is_unmodified_legacy_qa_role(role):
+                role['archive_mode'] = 'read_only'
+                changed = True
+        if changed:
+            conn.execute(
+                'UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                (json.dumps(preset, ensure_ascii=False), now, preset_id),
+            )
+    role_row = conn.execute("SELECT spec_json FROM team_roles WHERE role_id='qa'").fetchone()
+    if role_row:
+        try:
+            role_spec = json.loads(role_row['spec_json'])
+        except (TypeError, ValueError):
+            role_spec = None
+        if _is_unmodified_legacy_qa_role(role_spec):
+            role_spec['archive_mode'] = 'read_only'
+            conn.execute(
+                "UPDATE team_roles SET spec_json=?, updated_at=? WHERE role_id='qa'",
+                (json.dumps(role_spec, ensure_ascii=False), now),
+            )
+
+
+def _migrate_daily_dev_reviewer_gate_v1(conn, now):
+    """Enable verdicts for the saved read-only reviewer in the daily-dev preset."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='daily-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+    except (TypeError, ValueError):
+        return
+    roles = preset.get('roles') if isinstance(preset, dict) else None
+    if not isinstance(roles, list):
+        return
+    reviewer = next((r for r in roles if isinstance(r, dict) and r.get('id') == 'reviewer'), None)
+    if reviewer and reviewer.get('permission_mode') == 'read_only' and reviewer.get('review_gate') is False:
+        reviewer['review_gate'] = True
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='daily-dev'",
+            (json.dumps(preset, ensure_ascii=False), now),
+        )
+
+
 def reset_seed_catalog(data_dir=None):
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
             now = time.time()
+            conn.execute('BEGIN IMMEDIATE')
             with conn:
+                _record_legacy_session_overrides(conn)
                 conn.execute('DELETE FROM team_roles')
                 conn.execute('DELETE FROM team_presets')
                 for idx, role in enumerate(default_seed_roles()):
@@ -928,17 +1528,10 @@ def reset_seed_catalog(data_dir=None):
                         'INSERT INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
                         (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
                     )
-                conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_v1', '1')")
-                for version in (
-                    'seed_daily_dev_v1',
-                    'seed_daily_dev_v2',
-                    'seed_daily_dev_v3',
-                    'seed_daily_dev_v4',
-                    'seed_daily_dev_v5',
-                    'seed_daily_dev_v6',
-                    'seed_tiered_dev_v1',
-                ):
-                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')", (version,))
+                conn.executemany(
+                    "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
+                    [(version,) for version in sorted(_REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'})],
+                )
         finally:
             conn.close()
         _invalidate_cache()
@@ -1034,15 +1627,6 @@ def resolve_role_archive_mode(team_config, role_spec, *, is_coordinator=False, i
     team_mode = str((team_config or {}).get('mode') or 'dynamic').strip().lower()
     if is_root_worker or (team_mode != 'pipeline' and is_coordinator):
         return 'coordinator_write'
-    role_id = str(role.get('id') or '').strip().lower()
-    mention = str(role.get('mention') or '').strip().lstrip('@').lower()
-    name = str(role.get('name') or '')
-    if (
-        role_id in _OPERATOR_ROLE_IDS
-        or mention in _OPERATOR_ROLE_IDS
-        or any(tok in name for tok in ('操作员', '电脑操作', '浏览器操作'))
-    ):
-        return 'skip_context'
     return 'read_only'
 
 
@@ -1066,7 +1650,7 @@ def normalize_final_gate(raw):
         'host': host if host in ('auto', *VALID_HOSTS) else DEFAULT_FINAL_GATE['host'],
         'harness': 'cli',
         'model': model.strip()[:120] if isinstance(model, str) else '',
-        'effort': effort if effort in ('high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
+        'effort': effort if effort in ('medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
         'max_rejections': max(0, min(3, limit)) if type(limit) is int else DEFAULT_FINAL_GATE['max_rejections'],
     }
 
@@ -1111,6 +1695,8 @@ def validate_team_config(raw):
     else:
         delegator = next((r['mention'] for r in enabled_roles if r.get('can_delegate')), None)
         coordinator_role = delegator or enabled_roles[0]['mention']
+    entry = str(raw.get('entry_role') or '').strip().lstrip('@')
+    entry_role = valid_mentions.get(entry) or valid_ids.get(entry) or coordinator_role
     try:
         max_hops = max(1, min(40, int(raw.get('max_hops', 12))))
     except (TypeError, ValueError):
@@ -1120,22 +1706,236 @@ def validate_team_config(raw):
     except (TypeError, ValueError):
         max_revisions = 2
     try:
-        raw_cycle = raw.get('max_role_cycles', 4)
-        max_role_cycles = max(0, min(20, int(4 if raw_cycle is None or raw_cycle == '' else raw_cycle)))
+        raw_cycle = raw.get('max_role_cycles', 3)
+        max_role_cycles = max(0, min(20, int(3 if raw_cycle is None or raw_cycle == '' else raw_cycle)))
     except (TypeError, ValueError):
-        max_role_cycles = 4
+        max_role_cycles = 3
+    auto_resume_on_restart = raw.get('auto_resume_on_restart', True) is not False
     return {
         'id': preset_id,
         'name': name,
         'description': description,
         'mode': mode,
         'coordinator_role': coordinator_role,
+        'entry_role': entry_role,
         'max_hops': max_hops,
         'max_revisions': max_revisions,
         'max_role_cycles': max_role_cycles,
+        'auto_resume_on_restart': auto_resume_on_restart,
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         'roles': roles,
     }
+
+
+def _session_preset(conn, preset_id):
+    row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+    if row:
+        try:
+            return validate_team_config(json.loads(row['spec_json']))
+        except ValueError:
+            pass
+    return None
+
+
+def _role_index(config):
+    return {role['id']: role for role in config['roles']}
+
+
+def _changed_fields(config, baseline):
+    return {key: value for key, value in config.items() if value != baseline.get(key)}
+
+
+def _session_overrides(config, baseline):
+    overrides = _changed_fields(config, baseline)
+    for key in ('id', 'roles', 'final_gate'):
+        overrides.pop(key, None)
+    for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', entry_role_id)):
+        if role_id(config) == role_id(baseline):
+            overrides.pop(key, None)
+        else:
+            overrides[key] = config[key]
+
+    gate = _changed_fields(config['final_gate'], baseline['final_gate'])
+    if gate:
+        overrides['final_gate'] = gate
+
+    roles = _role_index(config)
+    base_roles = _role_index(baseline)
+    # A null value removes a role. An added role carries its full spec.
+    role_changes = {rid: None for rid in base_roles if rid not in roles}
+    for rid, spec in roles.items():
+        changes = _changed_fields(spec, base_roles[rid]) if rid in base_roles else spec
+        if changes:
+            role_changes[rid] = changes
+    if role_changes:
+        overrides['roles'] = role_changes
+    inherited_order = [rid for rid in base_roles if rid in roles] + [rid for rid in roles if rid not in base_roles]
+    if list(roles) != inherited_order:
+        overrides['role_order'] = list(roles)
+    return overrides
+
+
+def _legacy_session_overrides(config, baseline):
+    """Infer intent for rows saved before the session recorded explicit overrides."""
+    overrides = _session_overrides(config, baseline)
+    preset_id = config['id']
+    if preset_id not in ('daily-dev', 'tiered-dev'):
+        return overrides
+    tiered = preset_id == 'tiered-dev'
+    factory = validate_team_config(tiered_dev_preset() if tiered else daily_dev_preset())
+    early_tiered = validate_team_config(_tiered_dev_v1_preset()) if tiered else None
+    for key in tuple(overrides.keys() - {'roles', 'role_order', 'final_gate', 'entry_role', 'coordinator_role'}):
+        if config[key] == factory[key] or (early_tiered and config[key] == early_tiered[key]):
+            overrides.pop(key)
+    if config['max_role_cycles'] == 6:
+        overrides.pop('max_role_cycles', None)
+
+    for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', entry_role_id)):
+        if role_id(config) == role_id(factory):
+            overrides.pop(key, None)
+
+    gate = overrides.get('final_gate', {})
+    if _is_legacy_factory_final_gate(config['final_gate']):
+        gate.pop('effort', None)
+    for key in tuple(gate):
+        if config['final_gate'][key] == DEFAULT_FINAL_GATE[key]:
+            gate.pop(key)
+    if not gate:
+        overrides.pop('final_gate', None)
+
+    roles = _role_index(config)
+    factory_roles = _role_index(factory)
+    early_roles = _role_index(early_tiered) if early_tiered else {}
+    factory_prompts = {
+        'operator': (_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT, _DAILY_DEV_OPERATOR_PROMPT),
+        '2-2': (_TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED, _TIERED_DEV_V4_FACTORY_TRIAGE_PROMPT,
+                _TIERED_DEV_V5_FACTORY_TRIAGE_PROMPT, _TIERED_DEV_V6_FACTORY_TRIAGE_PROMPT,
+                _TIERED_DEV_V7_FACTORY_TRIAGE_PROMPT),
+        '3-1': (_TIERED_DEV_V5_FACTORY_ARCHITECT_PROMPT, _TIERED_DEV_V6_FACTORY_ARCHITECT_PROMPT,
+                _TIERED_DEV_V7_FACTORY_ARCHITECT_PROMPT),
+    } if tiered else {
+        'lead': (*_DAILY_DEV_LEGACY_LEAD_PROMPTS, _DAILY_DEV_V3_FACTORY_LEAD_PROMPT,
+                 _DAILY_DEV_V4_FACTORY_LEAD_PROMPT, _DAILY_DEV_V6_FACTORY_LEAD_PROMPT,
+                 _DAILY_DEV_V7_FACTORY_LEAD_PROMPT),
+        'operator': (_DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT, _DAILY_DEV_OPERATOR_PROMPT),
+        'ops': (_DAILY_DEV_V5_FACTORY_OPS_PROMPT,),
+        'reviewer': (_DAILY_DEV_V4_FACTORY_REVIEWER_PROMPT,),
+    }
+    if early_roles and roles.get('2-2') == early_roles['2-2'] and entry_role_id(config) == coordinator_role_id(early_tiered):
+        overrides.pop('entry_role', None)
+    role_changes = overrides.get('roles', {})
+    base_roles = _role_index(baseline)
+    for rid, changes in list(role_changes.items()):
+        if changes is None or rid not in base_roles or rid not in factory_roles:
+            continue
+        spec = roles[rid]
+        factory_role = factory_roles[rid]
+        early_role = early_roles.get(rid, {})
+        for key in tuple(changes):
+            if spec[key] == factory_role[key] or (spec == early_role and key in early_role):
+                changes.pop(key)
+        prompts = (*factory_prompts.get(rid, ()), factory_role['prompt'], early_role.get('prompt', factory_role['prompt']))
+        if ' '.join(spec['prompt'].split()) in {' '.join(prompt.split()) for prompt in prompts}:
+            changes.pop('prompt', None)
+        if not tiered and _is_unmodified_v5_ops_role(spec):
+            changes.pop('effort', None)
+        if _is_unmodified_legacy_qa_role(spec):
+            changes.pop('archive_mode', None)
+        if (not tiered and rid == 'reviewer' and spec.get('permission_mode') == 'read_only'
+                and spec.get('review_gate') is False):
+            changes.pop('review_gate', None)
+        if not changes:
+            role_changes.pop(rid)
+    if not role_changes:
+        overrides.pop('roles', None)
+    return overrides
+
+
+def _resolve_session_config(conn, snapshot):
+    config = validate_team_config(snapshot)
+    baseline = _session_preset(conn, config['id'])
+    if baseline is None:
+        return config
+    try:
+        if '_session_overrides' in snapshot:
+            overrides = snapshot['_session_overrides']
+            if not isinstance(overrides, dict):
+                return config
+        else:
+            overrides = _legacy_session_overrides(config, baseline)
+        if not overrides:
+            return baseline
+
+        role_changes = overrides.get('roles', {})
+        gate_changes = overrides.get('final_gate', {})
+        role_order = overrides.get('role_order', [])
+        if (
+            not isinstance(role_changes, dict)
+            or any(changes is not None and not isinstance(changes, dict) for changes in role_changes.values())
+            or not isinstance(gate_changes, dict)
+            or not isinstance(role_order, list)
+            or any(not isinstance(rid, str) for rid in role_order)
+        ):
+            return config
+
+        roles = _role_index(baseline)
+        snapshot_roles = _role_index(config)
+        for rid, changes in role_changes.items():
+            if changes is None:
+                roles.pop(rid, None)
+            else:
+                # Keep a locally customized role if its template removes it.
+                roles[rid] = dict(roles.get(rid) or snapshot_roles[rid], **changes)
+        merged = dict(baseline, **overrides)
+        for key, role_id in (('coordinator_role', coordinator_role_id), ('entry_role', entry_role_id)):
+            rid = role_id(config if key in overrides else baseline)
+            if key in overrides:
+                # A session's explicit selection keeps its role available across template edits.
+                roles[rid] = dict(roles.get(rid) or snapshot_roles[rid], enabled=True)
+            # Resolve the selection by role id even when the merge changes its mention.
+            merged[key] = roles[rid]['mention'] if rid in roles else ''
+        if (
+            len(roles) > 12 or not any(r['enabled'] for r in roles.values())
+            or len({r['mention'].lower() for r in roles.values()}) != len(roles)
+        ):
+            # A conflicting template edit cannot invalidate an existing session.
+            return config
+        order = dict.fromkeys([*role_order, *roles])
+        merged['roles'] = [roles[rid] for rid in order if rid in roles]
+        merged['final_gate'] = dict(baseline['final_gate'], **gate_changes)
+        return validate_team_config(merged)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return config
+
+
+def _session_config_snapshot(conn, config):
+    baseline = _session_preset(conn, config['id'])
+    if baseline is None:
+        return config
+    return dict(config, _session_overrides=_session_overrides(config, baseline))
+
+
+def _record_legacy_session_overrides(conn):
+    """Capture the old baseline before replacing the catalog."""
+    baselines = {}
+    for row in conn.execute('SELECT root_session_id, config_json FROM team_sessions'):
+        try:
+            snapshot = json.loads(row['config_json'])
+            if not isinstance(snapshot, dict) or '_session_overrides' in snapshot:
+                continue
+            config = validate_team_config(snapshot)
+        except ValueError:
+            continue
+        preset_id = config['id']
+        if preset_id not in baselines:
+            baselines[preset_id] = _session_preset(conn, preset_id)
+        baseline = baselines[preset_id]
+        if baseline is not None:
+            snapshot['_session_overrides'] = _legacy_session_overrides(config, baseline)
+            conn.execute(
+                'UPDATE team_sessions SET config_json=? WHERE root_session_id=?',
+                (json.dumps(snapshot, ensure_ascii=False), row['root_session_id']),
+            )
 
 
 def load_catalog(data_dir=None):
@@ -1147,7 +1947,10 @@ def load_catalog(data_dir=None):
             try:
                 for row in conn.execute('SELECT spec_json FROM team_presets ORDER BY sort_order ASC, updated_at ASC'):
                     try:
-                        presets.append(json.loads(row['spec_json']))
+                        preset = json.loads(row['spec_json'])
+                        if isinstance(preset, dict):
+                            preset.setdefault('entry_role', preset.get('coordinator_role'))
+                        presets.append(preset)
                     except json.JSONDecodeError:
                         continue
                 for row in conn.execute('SELECT spec_json FROM team_roles ORDER BY sort_order ASC, updated_at ASC'):
@@ -1188,8 +1991,10 @@ def save_catalog(payload, data_dir=None):
         conn = _open_db(data_dir, write=True)
         try:
             now = time.time()
+            conn.execute('BEGIN IMMEDIATE')
             with conn:
                 if validated_presets is not None:
+                    _record_legacy_session_overrides(conn)
                     conn.execute('DELETE FROM team_presets')
                     for idx, p in enumerate(validated_presets):
                         conn.execute(
@@ -1214,32 +2019,40 @@ def save_catalog(payload, data_dir=None):
 def is_team_session(session_id, data_dir=None):
     if not isinstance(session_id, str) or not session_id:
         return False
-    _refresh_cache(data_dir)
-    with _lock:
-        return session_id in _runtime_cache['team_ids']
+    return session_id in _cached_team_field('team_ids', data_dir)
 
 
 def has_team_history(session_id, data_dir=None):
-    _refresh_cache(data_dir)
-    with _lock:
-        return session_id in _runtime_cache['history_ids']
+    return session_id in _cached_team_field('history_ids', data_dir)
+
+
+def _role_id_for_key(config, key):
+    roles = active_roles(config)
+    return next(
+        (r['id'] for r in roles if key == r.get('mention')),
+        next((r['id'] for r in roles if key == r['id']), None),
+    )
 
 
 def coordinator_role_id(config):
     key = config.get('coordinator_role') or 'lead'
-    return next((r['id'] for r in config.get('roles', []) if key in (r['id'], r.get('mention'))), key)
+    return _role_id_for_key(config, key) or key
+
+
+def entry_role_id(config):
+    key = config.get('entry_role')
+    role_id = _role_id_for_key(config, key) if key else None
+    return role_id or coordinator_role_id(config)
 
 
 def resolve_single_model_target(session_id, data_dir=None):
-    _refresh_cache(data_dir)
-    with _lock:
-        return _runtime_cache['single_targets'].get(session_id)
+    return _cached_team_field('single_targets', data_dir).get(session_id)
 
 
 def coordinator_worker_sid(info):
     if not info:
         return None
-    role_id = coordinator_role_id(info['config'])
+    role_id = (info.get('state') or {}).get('single_model_role_id') or coordinator_role_id(info['config'])
     return (info['workers'].get(role_id) or {}).get('worker_session_id')
 
 
@@ -1251,26 +2064,20 @@ def question_session_id(session_id, data_dir=None):
 
 
 def all_hidden_worker_session_ids(data_dir=None):
-    _refresh_cache(data_dir)
-    with _lock:
-        return set(_runtime_cache['hidden_workers'].keys())
+    return set(_cached_team_field('hidden_workers', data_dir))
 
 
 def list_team_session_ids(data_dir=None):
-    _refresh_cache(data_dir)
-    with _lock:
-        return list(_runtime_cache['team_ids'])
+    return list(_cached_team_field('team_ids', data_dir))
 
 
 def root_for_worker_session(worker_sid, data_dir=None):
     if not isinstance(worker_sid, str) or not worker_sid:
         return None
-    _refresh_cache(data_dir)
-    with _lock:
-        return _runtime_cache['hidden_workers'].get(worker_sid)
+    return _cached_team_field('hidden_workers', data_dir).get(worker_sid)
 
 
-def get_team_session(root_session_id, data_dir=None):
+def get_team_session(root_session_id, data_dir=None, *, allow_migration=True):
     if not isinstance(root_session_id, str) or not root_session_id:
         return None
     with _lock:
@@ -1278,12 +2085,28 @@ def get_team_session(root_session_id, data_dir=None):
         if conn is None:
             return None
         try:
-            row = conn.execute(
-                'SELECT config_json, state_json, updated_at FROM team_sessions WHERE root_session_id=?',
-                (root_session_id,),
-            ).fetchone()
+            session_query = 'SELECT config_json, state_json, updated_at FROM team_sessions WHERE root_session_id=?'
+            conn.execute('BEGIN')
+            row = conn.execute(session_query, (root_session_id,)).fetchone()
             if not row:
                 return None
+            if allow_migration and not _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn):
+                # Release the old read snapshot before migrating and re-read the session and preset together.
+                conn.rollback()
+                try:
+                    ensure_seeded(data_dir)
+                except PermissionError:
+                    pass
+                except sqlite3.DatabaseError as exc:
+                    error_name = getattr(exc, 'sqlite_errorname', '')
+                    if not (error_name.startswith('SQLITE_READONLY')
+                            or error_name in ('SQLITE_PERM', 'SQLITE_AUTH')
+                            or str(exc) == 'attempt to write a readonly database'):
+                        raise
+                conn.execute('BEGIN')
+                row = conn.execute(session_query, (root_session_id,)).fetchone()
+                if not row:
+                    return None
             workers = {}
             for w in conn.execute(
                 'SELECT * FROM team_workers WHERE root_session_id=?',
@@ -1292,16 +2115,18 @@ def get_team_session(root_session_id, data_dir=None):
                 worker = {key: w[key] for key in ('role_id', 'worker_session_id', 'provider', 'native_session_id', 'cursor_seq')}
                 worker['app_model'] = w['app_model'] if 'app_model' in w.keys() else None
                 workers[w['role_id']] = worker
-            config = json.loads(row['config_json'])
-            config['final_gate'] = normalize_final_gate(config.get('final_gate'))
+            snapshot = json.loads(row['config_json'])
+            state = json.loads(row['state_json'])
+            if state.get('enabled', True) is not True and not state.get('single_model_role_id'):
+                state['single_model_role_id'] = coordinator_role_id(snapshot)
             return {
                 'root_session_id': root_session_id,
-                'config': config,
-                'state': json.loads(row['state_json']),
+                'config': _resolve_session_config(conn, snapshot),
+                'state': state,
                 'workers': workers,
                 'updated_at': row['updated_at'],
             }
-        except (sqlite3.Error, json.JSONDecodeError):
+        except (sqlite3.Error, ValueError):
             return None
         finally:
             conn.close()
@@ -1321,28 +2146,105 @@ _QUERY_END_RE = re.compile(
     r'(?:吗|么|呢|是什么|怎么样|多少|几次|几条|过没|了没|没有|对不对|好不好|'
     r'有遗漏吗|没漏吧|是这(?:些|几个|三|两|俩)?吧|对吧|理解对吗|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
+_CHOICE_OR_HOWTO_END_RE = re.compile(
+    r'(?:还是[^\n，,。；;]{1,20}'
+    r'|(?:应该|该|要)?(?:如何|怎么)[^\n，,。；;]{1,20}'
+    r'|(?:到)?(?:什么|啥|哪(?:个|里|一步))[^\n，,。；;]{0,12}(?:了|呢)?)$'
+)
+_RECAP_LINE_RE = re.compile(
+    r'(?:给我|帮我|请)?(?:完整|简要|详细)?(?:总结|汇总|梳理|概括|复盘|回顾)(?:一下|下)'
+)
+_RECAP_ACTION_EXCLUDE_RE = re.compile(
+    r'(?:修改|修复|修(?:掉|好|一下|下)|改(?:代码|一下|下|掉|好|完)|把[^\n。；;]{1,20}(?:改|修|写|删|补)|'
+    r'落地|部署|打包|安装|发布|重构|新增|新建|写入|删除|补测|补齐|回测|写(?:代码|单测|脚本|文档|文件)|执行|实施|优化|解决)'
+)
+_STATUS_QUERY_RE = re.compile(r'(?:是否|是不是|有没有)[^\n。；;]{1,32}')
+_EXPLAIN_QUERY_RE = re.compile(
+    r'(?:举个(?:例子|实例|示例|案例|demo)|举例(?:说明)?|(?:还是|依然|有点)?没(?:看|听|太|完全)?懂)',
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_LOOK_RE = re.compile(
+    r'^(?:(?:你|我|麻烦|请|帮我)(?:再|先)?|再)?(?:看看|看下|看一眼|查(?:一下|下|看))'
+)
 _QUERY_ACTION_RE = re.compile(
     r'(?:请|帮我|麻烦|能不能|现在开始)(?:再|先|直接)?'
     r'(?:实现|修改|修复|改|跑|部署|执行|落地|补测|回测|验证|打包|发布|测试)'
 )
 _HYPOTHETICAL_LINE_RE = re.compile(
-    r'^(?:比如|例如|假设|如果|假如|万一|打个比方)|有可能[^\n。；;]*吗'
+    r'^(?:比如|例如|假设|假如|万一|打个比方)'
+    r'|^如果[^\n。；;]*(?:会不会|能不能|是不是|可不可以|行不行|好不好|对不对|算不算|怎么办)'
+    r'|^如果(?![^\n。；;]*[，,][^\n。；;]*(?:必须|严禁|禁止|不能|不得|至少|至多|不超过|不低于|不高于|(?<!不)需(?:要)?(?:[^\n。；;]{0,12})(?:通过|验证|测试|检查|重新)|只(?:能|允许)|验收|实测|覆盖|打包|以内))'
+    r'|有可能[^\n。；;]*吗'
 )
+_DEFER_CODING_RE = re.compile(
+    r'先别(?:着急|急着)?(?:改|动|写|做|实施|落地|编码)'
+    r'|先不(?:着急|急着)?(?:改|动|写|做|实施|落地|编码)'
+    r'|先(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚(?:再|后再)(?:改|动|写|做|实施|落地|编码)?'
+    r'|(?:把)?(?:方案|思路|细节)都?(?:聊|讨论|对齐|理)清楚再(?:改|动|写|做|实施|落地|编码)'
+    r'|先(?:聊|讨论|对齐)(?:一下)?方案(?:再|，|,|。|$)'
+    r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|实施|落地)'
+)
+_MID_QUESTION_END_RE = re.compile(
+    r'(?:吗|(?<![什怎这那多要])么|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
+)
+_RHETORICAL_CHALLENGE_RE = re.compile(
+    r'(?:你们?|咱们|我们|这(?:个|里)?)(?:是)?(?:打算|准备|想要?)[^\n。；;，,]{1,28}(?:吗|(?<![什怎这那多要])么|呢)'
+)
+_DISCUSSION_CLAUSE_SPLIT_RE = re.compile(r'[，,；;：:。\n]|(?<=？)\s*|(?<=\?)(?:\s+|$)')
+_IMPERATIVE_ACTION_CLAUSE_RE = re.compile(r'^(?:请|帮我|麻烦)')
+
+
+def is_discussion_noise_acceptance_item(text):
+    """Return True when `text` is a discussion, defer-coding, or question clause, not a hard acceptance item."""
+    if not isinstance(text, str):
+        return False
+    cleaned = _ACCEPTANCE_LIST_RE.sub('', strip_team_envelopes(text), count=1).strip()
+    if not cleaned:
+        return False
+    if is_acceptance_query(cleaned) or _HYPOTHETICAL_LINE_RE.search(cleaned):
+        return True
+    if _DEFER_CODING_RE.search(cleaned):
+        return True
+    raw_clauses = [c.strip() for c in _DISCUSSION_CLAUSE_SPLIT_RE.split(cleaned) if c.strip()]
+    for idx, raw_clause in enumerate(raw_clauses):
+        clause = raw_clause.rstrip('。？? ')
+        if _RHETORICAL_CHALLENGE_RE.search(clause):
+            return True
+        if raw_clause.endswith(('？', '?')) or _MID_QUESTION_END_RE.search(clause):
+            # Preserve trailing polite action requests such as `耗时必须在30秒以内，请修复并确认能跑通吗？`.
+            if (
+                idx > 0
+                and idx == len(raw_clauses) - 1
+                and _IMPERATIVE_ACTION_CLAUSE_RE.match(clause)
+                and _QUERY_ACTION_RE.search(clause)
+            ):
+                continue
+            return True
+    return False
 
 
 def _is_question_clause(line):
-    clause = re.split(r'[，,]', line.rstrip('。？? '))[-1].strip()[-16:]
+    clause = re.split(r'[，,]', line.rstrip('。？? '))[-1].strip()[-24:]
     return bool(
         _QUERY_START_RE.match(line)
         or line.endswith(('？', '?'))
         or _QUERY_END_RE.search(clause)
+        or _CHOICE_OR_HOWTO_END_RE.search(clause)
     )
 
 
 def _is_query_line(line):
+    has_action = bool(_RECAP_ACTION_EXCLUDE_RE.search(line))
+    has_req = bool(_ACCEPTANCE_REQUEST_RE.search(line))
     return bool(
         _is_question_clause(line)
         or re.match(r'^(?:只读|只(?:问|看)|方案讨论|问题复盘|先(?:聊|讨论|分析|看看)|请解释)', line)
+        or (_RECAP_LINE_RE.search(line) and not has_action)
+        or (not has_action and not has_req and (
+            _STATUS_QUERY_RE.search(line)
+            or _EXPLAIN_QUERY_RE.search(line)
+            or _DIAGNOSTIC_LOOK_RE.match(line)
+        ))
     )
 
 
@@ -1397,6 +2299,7 @@ def extract_user_acceptance_items(text):
                 len(part) >= 6
                 and not part.endswith(('：', ':'))
                 and not is_acceptance_query(part)
+                and not is_discussion_noise_acceptance_item(part)
                 and _ACCEPTANCE_REQUEST_RE.search(part)
             ):
                 items.append(part)
@@ -1503,14 +2406,24 @@ def list_acceptance_items(root_sid, data_dir=None):
                 row,
                 required=bool(row['required']),
                 requires_human=bool(row['requires_human']) if 'requires_human' in row.keys() else False,
+                origin_turn_seq=(
+                    int(row['origin_turn_seq'])
+                    if 'origin_turn_seq' in row.keys() and row['origin_turn_seq'] is not None
+                    else 0
+                ),
             )
             for row in rows
         ]
 
 
-def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='system', data_dir=None):
+def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='system', turn_start_seq=None, data_dir=None):
     if source not in {'user', 'lead'}:
         raise ValueError('无效的验收项来源')
+    origin_turn_seq = (
+        turn_start_seq
+        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
+        else 0
+    )
     now = time.time()
     rows = {}
     for item in items:
@@ -1543,28 +2456,108 @@ def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='syste
                 requires_human = _detect_requires_human(value)
         else:
             requires_human = bool(raw_rh)
-        rows[key] = (root_sid, key, value, source, int(required), int(requires_human), updated_by, now, now)
+        rows[key] = (
+            root_sid, key, value, source, int(required), int(requires_human), origin_turn_seq, updated_by, now, now,
+        )
     if not rows:
         return 0
     with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
         before = conn.total_changes
         conn.executemany(
             'INSERT INTO team_acceptance_items '
-            '(root_session_id, item_key, text, source, required, requires_human, updated_by, created_at, updated_at) '
-            'VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(root_session_id, item_key) DO UPDATE SET '
+            '(root_session_id, item_key, text, source, required, requires_human, origin_turn_seq, updated_by, created_at, updated_at) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_session_id, item_key) DO UPDATE SET '
             "source=CASE WHEN excluded.source='user' THEN 'user' ELSE team_acceptance_items.source END, "
             'required=MAX(team_acceptance_items.required, excluded.required), '
             'requires_human=CASE '
             "WHEN excluded.source='user' THEN excluded.requires_human "
             'ELSE MAX(team_acceptance_items.requires_human, excluded.requires_human) END, '
+            'origin_turn_seq=MAX(team_acceptance_items.origin_turn_seq, excluded.origin_turn_seq), '
             'updated_by=excluded.updated_by, updated_at=excluded.updated_at '
             "WHERE (excluded.source='user' AND (team_acceptance_items.source<>'user' "
             'OR team_acceptance_items.required < excluded.required '
             'OR team_acceptance_items.requires_human <> excluded.requires_human)) '
-            'OR (team_acceptance_items.requires_human < excluded.requires_human)',
+            'OR (team_acceptance_items.requires_human < excluded.requires_human) '
+            'OR excluded.origin_turn_seq > team_acceptance_items.origin_turn_seq',
             list(rows.values())[-20:],
         )
         return conn.total_changes - before
+
+
+def last_closed_gate_boundary(root_sid, *, before_seq=None, data_dir=None):
+    """Return `(seq, created_at)` of the latest PASS/ACCEPTED gate ledger entry before `before_seq`, or `(0, 0.0)`."""
+    if not isinstance(root_sid, str) or not root_sid:
+        return (0, 0.0)
+    conn = _open_db(data_dir)
+    if conn is None:
+        return (0, 0.0)
+    with closing(conn):
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_ledger'"
+        ).fetchone():
+            return (0, 0.0)
+        sql = "SELECT seq, meta_json, created_at FROM team_ledger WHERE root_session_id=? AND entry_kind='gate'"
+        params = [root_sid]
+        if isinstance(before_seq, int) and not isinstance(before_seq, bool) and before_seq > 0:
+            sql += ' AND seq < ?'
+            params.append(before_seq)
+        sql += ' ORDER BY seq DESC'
+        for row in conn.execute(sql, params):
+            try:
+                meta = json.loads(row['meta_json'] or '{}')
+            except (TypeError, ValueError):
+                continue
+            if isinstance(meta, dict) and meta.get('gate_verdict') in ('PASS', 'ACCEPTED'):
+                return (int(row['seq']), float(row['created_at'] or 0.0))
+    return (0, 0.0)
+
+
+def filter_active_turn_acceptance_items(
+    items,
+    *,
+    turn_start_seq=0,
+    turn_started_at=0.0,
+    pure_query=False,
+    substantive_new_goal=False,
+    last_closed_seq=0,
+    last_closed_at=0.0,
+):
+    """Filter acceptance items according to current-turn scope and closed-gate boundary."""
+    item_list = list(items or ())
+    turn_seq = (
+        turn_start_seq
+        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
+        else 0
+    )
+    closed_seq = (
+        last_closed_seq
+        if isinstance(last_closed_seq, int) and not isinstance(last_closed_seq, bool) and last_closed_seq > 0
+        else 0
+    )
+    turn_ts = float(turn_started_at or 0.0)
+    closed_ts = float(last_closed_at or 0.0)
+
+    def _in_current_turn(item):
+        origin = item.get('origin_turn_seq')
+        if turn_seq > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
+            return origin >= turn_seq
+        if turn_ts and item.get('created_at'):
+            return float(item['created_at']) >= turn_ts
+        return False
+
+    def _is_pre_closure(item):
+        origin = item.get('origin_turn_seq')
+        if closed_seq > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
+            return origin <= closed_seq
+        if closed_ts and item.get('created_at'):
+            return float(item['created_at']) <= closed_ts
+        return False
+
+    if pure_query:
+        return [item for item in item_list if _in_current_turn(item)]
+    if substantive_new_goal and (closed_seq > 0 or closed_ts > 0):
+        return [item for item in item_list if _in_current_turn(item) or not _is_pre_closure(item)]
+    return item_list
 
 
 def apply_gate_acceptance_updates(root_sid, updates, *, snapshot=None, data_dir=None):
@@ -1616,17 +2609,66 @@ def delete_acceptance_item(root_sid, item_key, data_dir=None):
         ).rowcount)
 
 
-def format_acceptance_block(root_sid, *, required_only=False, data_dir=None):
+_AUTO_WAIVE_REASON = '系统自动识别为历史方案讨论/提问句，无需作为硬性验收项'
+
+
+def auto_waive_discussion_acceptance_items(root_sid, *, data_dir=None):
+    """Auto-waive historical auto-extracted discussion noise items without touching user/lead items."""
+    if not isinstance(root_sid, str) or not root_sid:
+        return []
+    conn = _open_db(data_dir)
+    if conn is None:
+        return []
+    with closing(conn):
+        # Older stores receive the table on their next write.
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_acceptance_items'"
+        ).fetchone():
+            return []
+        rows = conn.execute(
+            "SELECT item_key, text FROM team_acceptance_items "
+            "WHERE root_session_id=? AND source='user' "
+            "AND updated_by IN ('system', 'final_gate') "
+            "AND status IN ('pending', 'failed') "
+            "ORDER BY id",
+            (root_sid,),
+        ).fetchall()
+    candidates = [
+        row['item_key']
+        for row in rows
+        if is_discussion_noise_acceptance_item(row['text'])
+    ]
+    if not candidates:
+        return []
+    now = time.time()
+    waived = []
+    with _lock, closing(_open_db(data_dir, write=True)) as conn, conn:
+        for key in candidates:
+            cur = conn.execute(
+                "UPDATE team_acceptance_items "
+                "SET status='waived', evidence=?, updated_by='system_filter', updated_at=? "
+                "WHERE root_session_id=? AND item_key=? AND source='user' "
+                "AND updated_by IN ('system', 'final_gate') "
+                "AND status IN ('pending', 'failed')",
+                (_AUTO_WAIVE_REASON, now, root_sid, key),
+            )
+            if cur.rowcount:
+                waived.append(key)
+    return waived
+
+
+def format_acceptance_block(root_sid, *, required_only=False, active_items=None, data_dir=None):
+    source_items = active_items if active_items is not None else list_acceptance_items(root_sid, data_dir=data_dir)
     items = [
-        item for item in list_acceptance_items(root_sid, data_dir=data_dir)
+        item for item in source_items
         if item['status'] in ('pending', 'failed') and (not required_only or item['required'])
     ]
     if not items:
         return ''
     lines = ['外部持久任务验收清单（不可自行删改或降格）：']
-    recent = sorted(items, key=lambda item: (item['source'] == 'user', item['id']))[-20:]
+    recent = sorted(items, key=lambda item: (item.get('source') == 'user', item.get('id', 0)))[-20:]
     has_human = False
-    for item in sorted(recent, key=lambda item: item['id']):
+    for item in sorted(recent, key=lambda item: item.get('id', 0)):
         status = '未达标' if item['status'] == 'failed' else '待核验'
         text = item['text'].replace('<', '＜').replace('>', '＞')
         human_tag = '[需人工前置] ' if item.get('requires_human') else ''
@@ -1655,9 +2697,11 @@ def public_session_info(root_session_id, data_dir=None):
         'name': cfg.get('name'),
         'mode': cfg.get('mode', 'dynamic'),
         'coordinator_role': cfg.get('coordinator_role'),
+        'entry_role': cfg.get('entry_role') or cfg.get('coordinator_role'),
         'max_hops': cfg.get('max_hops', 6),
         'max_revisions': cfg.get('max_revisions', 2),
-        'max_role_cycles': cfg.get('max_role_cycles', 4),
+        'max_role_cycles': cfg.get('max_role_cycles', 3),
+        'auto_resume_on_restart': cfg.get('auto_resume_on_restart', True) is not False,
         'final_gate': cfg['final_gate'],
         'phase_label': st.get('phase_label'),
         'final_gate_state': st.get('final_gate_state'),
@@ -1678,6 +2722,7 @@ def public_session_info(root_session_id, data_dir=None):
         'total_stages': st.get('total_stages'),
         'revision_count': st.get('revision_count', 0),
         'hop_count': st.get('hop_count', 0),
+        'budget_hop_count': st.get('budget_hop_count', 0),
         'checkpoint': st.get('checkpoint'),
         'last_error': st.get('last_error'),
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
@@ -1723,6 +2768,7 @@ def enable_team_session(
 ):
     """Create or upgrade `root_session_id` into a Multi-Agent Team Session."""
     clean_cfg = validate_team_config(team_config)
+    ensure_seeded(data_dir)
     now = time.time()
     with _lock:
         conn = _open_db(data_dir, write=True)
@@ -1742,6 +2788,7 @@ def enable_team_session(
                 'stage_index': 0,
                 'total_stages': len(clean_cfg['roles']),
                 'hop_count': 0,
+                'budget_hop_count': 0,
                 'revision_count': 0,
                 'checkpoint': None,
                 'last_error': None,
@@ -1749,6 +2796,7 @@ def enable_team_session(
             if virtual_root:
                 state['virtual_root'] = True
             reopening = existing and state.get('enabled', True) is not True
+            single_model_role_id = state.pop('single_model_role_id', None)
             legacy_history = not existing and conn.execute(
                 'SELECT 1 FROM team_ledger WHERE root_session_id=? LIMIT 1', (root_session_id,),
             ).fetchone()
@@ -1757,15 +2805,16 @@ def enable_team_session(
                 state.pop('disabled_at', None)
                 state.pop('single_model_baseline_count', None)
             state['total_stages'] = len(clean_cfg['roles'])
+            snapshot = _session_config_snapshot(conn, clean_cfg)
             with conn:
                 conn.execute(
                     'INSERT OR REPLACE INTO team_sessions(root_session_id, config_json, state_json, updated_at) VALUES(?,?,?,?)',
-                    (root_session_id, json.dumps(clean_cfg, ensure_ascii=False), json.dumps(state, ensure_ascii=False), now),
+                    (root_session_id, json.dumps(snapshot, ensure_ascii=False), json.dumps(state, ensure_ascii=False), now),
                 )
                 last_seq = 0
                 if reopening or legacy_history:
                     previous_config = json.loads(existing['config_json']) if existing else clean_cfg
-                    previous_coordinator = coordinator_role_id(previous_config)
+                    previous_coordinator = single_model_role_id or coordinator_role_id(previous_config)
                     worker = conn.execute(
                         'SELECT worker_session_id FROM team_workers WHERE root_session_id=? AND role_id=?',
                         (root_session_id, previous_coordinator),
@@ -1850,22 +2899,29 @@ def enable_team_session(
 
 def update_team_session_config(root_session_id, team_config, data_dir=None):
     clean_cfg = validate_team_config(team_config)
+    ensure_seeded(data_dir)
     now = time.time()
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
+            conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(
-                'SELECT state_json FROM team_sessions WHERE root_session_id=?',
+                'SELECT config_json, state_json FROM team_sessions WHERE root_session_id=?',
                 (root_session_id,),
             ).fetchone()
             if not row:
                 raise KeyError(root_session_id)
+            if 'description' not in team_config:
+                # The session editor submits all editable fields but omits the preset description.
+                previous = _resolve_session_config(conn, json.loads(row['config_json']))
+                clean_cfg['description'] = previous['description']
             state = json.loads(row['state_json'])
             state['total_stages'] = len(clean_cfg['roles'])
+            snapshot = _session_config_snapshot(conn, clean_cfg)
             with conn:
                 conn.execute(
                     'UPDATE team_sessions SET config_json=?, state_json=?, updated_at=? WHERE root_session_id=?',
-                    (json.dumps(clean_cfg, ensure_ascii=False), json.dumps(state, ensure_ascii=False), now, root_session_id),
+                    (json.dumps(snapshot, ensure_ascii=False), json.dumps(state, ensure_ascii=False), now, root_session_id),
                 )
         finally:
             conn.close()
@@ -1896,6 +2952,86 @@ def update_team_state(root_session_id, data_dir=None, **updates):
             conn.close()
 
 
+def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, data_dir=None):
+    """Record the human ruling and its ledger event in the same transaction."""
+    clean_note = note.strip()
+    with _lock:
+        conn = _open_db(data_dir, write=True)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            with conn:
+                row = conn.execute('SELECT state_json FROM team_sessions WHERE root_session_id=?', (root_session_id,)).fetchone()
+                if not row:
+                    raise KeyError(root_session_id)
+                state = json.loads(row['state_json'])
+                if state.get('enabled', True) is not True:
+                    raise ValueError('当前会话尚未开启多 Agent 协作')
+                if state.get('status') == 'running':
+                    raise RuntimeError('当前协同任务正在运行，请等待结束后再裁决')
+                gate = state.get('final_gate_state') or {}
+                changed = gate.get('status') != 'accepted'
+                if changed:
+                    if gate.get('status') != 'fuse_warning':
+                        raise RuntimeError('当前会话不处于终验门禁待裁决状态')
+                    if expected_round is not None and expected_round != gate.get('round'):
+                        raise RuntimeError('终验状态已变化，请刷新后重试')
+                    now = time.time()
+                    accepted = {
+                        key: gate[key] for key in (
+                            'round', 'max_rejections', 'model', 'effort', 'host', 'gate_tier',
+                            'summary', 'hard_issues', 'target_goal_snippet', 'stagnation_stop_loss',
+                        ) if key in gate
+                    }
+                    accepted.update(status='accepted', gate_verdict='ACCEPTED', accepted_at=now, accepted_by='user')
+                    if clean_note:
+                        accepted['accept_note'] = clean_note
+                    state['final_gate_state'] = accepted
+                    conn.execute(
+                        'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
+                        (json.dumps(state, ensure_ascii=False), now, root_session_id),
+                    )
+                    _insert_ledger_entry(conn, root_session_id, 'gate', '人工已采纳当前结果', None, {
+                        'gate_verdict': 'ACCEPTED',
+                        'round': gate.get('round'),
+                        'max_rejections': gate.get('max_rejections'),
+                        'summary': clean_note or '你已确认采纳当前结果，已解除终验门禁待裁决状态。',
+                        'accepted_at': now,
+                        'previous_verdict': 'FUSE_WARNING',
+                        'previous_summary': gate.get('summary'),
+                        'previous_hard_issues': gate.get('hard_issues') or [],
+                    }, now)
+        finally:
+            conn.close()
+        if changed:
+            _invalidate_cache()
+        return public_session_info(root_session_id, data_dir=data_dir), changed
+
+
+def build_gate_rework_prompt(gate_state, *, note=''):
+    """Use the pending findings as concrete instructions for the next turn."""
+    def clean(value):
+        if not isinstance(value, str):
+            return ''
+        value = re.sub(r'(?:执行与验证角色的)?原始回执共\s*\d+\s*条[，,]\s*省略\s*\d+\s*条[。.;；]?', '', value)
+        value = re.sub(r'\b(?:needs_execution|needs_report_fix|needs_user_waiver|unmet_criterion|hidden_failure|scope_shrinkage|FUSE_WARNING)\b', '', value)
+        return re.sub(r'仍为\s*failed\b', '仍未通过', value, flags=re.I).strip(' ：:，,。\n\t')
+
+    findings = []
+    for issue in gate_state.get('hard_issues') or []:
+        parts = [clean(issue.get('item_text')), clean(issue.get('reason'))] if isinstance(issue, dict) else [clean(issue)]
+        text = '：'.join(dict.fromkeys(filter(None, parts)))
+        if text:
+            findings.append(text)
+    if not findings:
+        findings.append(clean(gate_state.get('summary')) or '核对上一轮终验熔断卡所列的未完成事项。')
+    lines = ['请按上一轮终验门禁指出的缺口继续返修，逐项核对并完成必要的修复或补测。']
+    lines.extend(f'{index}. {finding}' for index, finding in enumerate(findings, 1))
+    lines.append('完成后给出各项的验证结果和证据。仍有阻塞时，请说明原因和所需的前置条件。')
+    if note.strip():
+        lines.append(f'我的补充要求：{note.strip()}')
+    return '\n'.join(lines)
+
+
 def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None):
     """Exit multi-agent mode for `root_session_id` and revert to single-model session."""
     if not root_session_id:
@@ -1905,13 +3041,14 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
         try:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(
-                'SELECT state_json FROM team_sessions WHERE root_session_id=?', (root_session_id,),
+                'SELECT config_json, state_json FROM team_sessions WHERE root_session_id=?', (root_session_id,),
             ).fetchone()
             if not row:
                 return False
             state = json.loads(row['state_json'])
             if state.get('enabled', True) is not True:
                 return False
+            config = _resolve_session_config(conn, json.loads(row['config_json']))
             now = time.time()
             state.update(
                 enabled=False, disabled_at=now, status='idle', active_role_id=None,
@@ -1919,6 +3056,8 @@ def disable_team_session(root_session_id, *, baseline_count=None, data_dir=None)
                 active_worker_baseline=0, active_task_brief=None, active_role_name=None,
                 active_role_host=None, turn_id=None, turn_read_only=False, workflow_actor_sid=None,
                 phase_label=None, final_gate_state=None, hold_coordinator_draft=False, last_error=None,
+                inflight_checkpoint=None, restart_recovery_attempts=[],
+                single_model_role_id=coordinator_role_id(config),
             )
             if baseline_count is not None:
                 state['single_model_baseline_count'] = baseline_count
@@ -2092,6 +3231,89 @@ def append_ledger_entry(root_session_id, entry_kind, text='', *, role_id=None, m
                 return seq
         finally:
             conn.close()
+
+
+def _normalize_qa_pairs(answers, questions=None):
+    if not isinstance(answers, dict) or not answers:
+        return []
+    q_by_id = {}
+    if isinstance(questions, (list, tuple)):
+        for idx, item in enumerate(questions):
+            if not isinstance(item, dict):
+                continue
+            q_text = str(item.get('orig_question') or item.get('question') or item.get('prompt') or '').strip()
+            if not q_text:
+                continue
+            for key in (item.get('id'), item.get('qid'), f'q{idx}'):
+                if key is not None and str(key).strip():
+                    q_by_id.setdefault(str(key).strip(), q_text)
+    pairs = []
+    for raw_key, raw_val in answers.items():
+        if isinstance(raw_val, (list, tuple)):
+            a_text = '、'.join(str(v).strip() for v in raw_val if str(v).strip())
+        elif isinstance(raw_val, dict):
+            vals = raw_val.get('answers') or raw_val.get('values') or []
+            if isinstance(vals, (list, tuple)):
+                a_text = '、'.join(str(v).strip() for v in vals if str(v).strip())
+            else:
+                a_text = str(raw_val.get('answer') or raw_val.get('value') or '').strip()
+        else:
+            a_text = str(raw_val or '').strip()
+        if not a_text:
+            continue
+        k_str = str(raw_key or '').strip()
+        q_text = q_by_id.get(k_str) or k_str or '确认项'
+        pairs.append({
+            'question': q_text[:1000],
+            'answer': a_text[:2000],
+        })
+    return pairs
+
+
+def record_user_question_confirmation(
+    session_id,
+    answers,
+    *,
+    questions=None,
+    source='board',
+    provider=None,
+    ticket_id=None,
+    data_dir=None,
+):
+    """Persist an authoritative user question-card answer into the owning team's ledger."""
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    root_sid = session_id if is_team_session(session_id, data_dir) else root_for_worker_session(session_id, data_dir)
+    if not root_sid:
+        return None
+    qa_pairs = _normalize_qa_pairs(answers, questions=questions)
+    if not qa_pairs:
+        return None
+    info = get_team_session(root_sid, data_dir)
+    if not info:
+        return None
+    role_id = None
+    for rid, worker in (info.get('workers') or {}).items():
+        if isinstance(worker, dict) and worker.get('worker_session_id') == session_id:
+            role_id = rid
+            break
+    if not role_id:
+        role_id = (info.get('state') or {}).get('active_role_id')
+    tid = str(ticket_id).strip() if ticket_id is not None and str(ticket_id).strip() else None
+    if tid:
+        recent = list_ledger_entries(root_sid, data_dir=data_dir)[-5:]
+        for entry in recent:
+            if entry.get('entry_kind') == 'user_confirmation' and (entry.get('meta') or {}).get('ticket_id') == tid:
+                return entry['seq']
+    text = '\n'.join(f"- {pair['question']}：{pair['answer']}" for pair in qa_pairs)
+    meta = {
+        'qa_pairs': qa_pairs,
+        'source': str(source or 'board'),
+        'provider': str(provider or ''),
+        'ticket_id': tid,
+        'worker_session_id': session_id,
+    }
+    return append_ledger_entry(root_sid, 'user_confirmation', text, role_id=role_id, meta=meta, data_dir=data_dir)
 
 
 def list_ledger_entries(root_session_id, *, after_seq=0, data_dir=None):
@@ -2279,11 +3501,79 @@ def strip_acceptance_tags(text):
     return _ACCEPTANCE_PARTIAL_TAIL_RE.sub('', text)
 
 
-def clean_display_reply(text):
-    """Strip internal `<tower-team-context>` while keeping human-readable reply clean."""
+def _runbook_markers(text):
+    """Find marker lines outside Markdown fences and inline code spans."""
+    fence = None
+    start = 0
+    for match in _RUNBOOK_FENCE_RE.finditer(text):
+        marker, info = match.groups()
+        if fence:
+            if marker[0] == fence[0] and len(marker) >= len(fence) and not info.strip():
+                fence = None
+                start = match.end()
+        elif marker[0] == '~' or '`' not in info:
+            yield from _RUNBOOK_MARKER_RE.finditer(text, start, match.start())
+            fence = marker
+    if not fence:
+        yield from _RUNBOOK_MARKER_RE.finditer(text, start)
+
+
+def _runbook_note_blocks(text):
+    """Yield the opening and closing markers, with None for a final unmatched opener."""
+    if '<tower-runbook-note' not in text.lower():
+        return
+    opening = None
+    for marker in _runbook_markers(text):
+        if marker['open']:
+            opening = marker
+        elif marker['close'] and opening:
+            yield opening, marker
+            opening = None
+    if opening:
+        yield opening, None
+
+
+def extract_runbook_notes(text):
+    """Extract distinct, bounded notes while preserving their command formatting."""
+    if not isinstance(text, str):
+        return []
+    notes = {}
+    for opening, closing in _runbook_note_blocks(text):
+        if closing is None:
+            break
+        note = text[opening.end():closing.start()].replace('\r\n', '\n').strip()
+        if len(note) > _RUNBOOK_NOTE_LIMIT:
+            note = note[:_RUNBOOK_NOTE_LIMIT - 1].rstrip() + '…'
+        if note:
+            notes[note] = None
+        if len(notes) >= _RUNBOOK_REPLY_LIMIT:
+            break
+    return list(notes)
+
+
+def strip_runbook_notes(text, *, strip_open_tail=False):
+    """Remove complete notes. Streaming previews may also hide an isolated unfinished tail."""
     if not isinstance(text, str):
         return ''
-    s = strip_team_envelopes(text)
+    parts, start = [], 0
+    for opening, closing in _runbook_note_blocks(text):
+        if closing is None:
+            if not strip_open_tail or _RUNBOOK_TAIL_CONTROL_RE.search(text, opening.end()):
+                break
+            parts.append(text[start:opening.start()])
+            start = len(text)
+        else:
+            parts.append(text[start:opening.start()])
+            start = closing.end()
+    parts.append(text[start:])
+    return ''.join(parts)
+
+
+def clean_display_reply(text):
+    """Strip internal team envelopes and control blocks from a displayed reply."""
+    if not isinstance(text, str):
+        return ''
+    s = strip_runbook_notes(strip_team_envelopes(text))
     s = ARCHIVE_POLICY_TAG_RE.sub('', s)
     s = strip_acceptance_tags(s)
     s = DELEGATE_TAG_RE.sub('', s)
@@ -2292,11 +3582,26 @@ def clean_display_reply(text):
     return s.strip()
 
 
+def supports_async_wait(host, harness='auto', *, antigravity_transport_mode=None):
+    """Return True only when the host+harness supports post-turn reactive wakeup for `<tower-wait>`."""
+    norm_host = str(host or '').strip().lower()
+    if norm_host != 'antigravity':
+        return False
+    norm_harness = str(harness or 'auto').strip().lower() or 'auto'
+    if norm_harness == 'app':
+        return True
+    if norm_harness == 'cli':
+        return False
+    if antigravity_transport_mode is not None:
+        return str(antigravity_transport_mode).strip().lower() == 'app'
+    return True
+
+
 def parse_wait_directive(text):
     """Return a brief for a standalone wait directive at the end of a role reply."""
     if not isinstance(text, str):
         return None
-    text = strip_acceptance_tags(text)
+    text = strip_acceptance_tags(strip_runbook_notes(text))
     if DELEGATE_TAG_RE.search(text) or VERDICT_TAG_RE.search(text):
         return None
     matches = list(WAIT_TAG_RE.finditer(text.rstrip()))
@@ -2465,6 +3770,7 @@ def _parse_delegations(text, roles, include_fresh, include_verify, include_paral
                 row.append({
                     'level': normalize_role_level(attrs.get('level')),
                     'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
+                    **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
                 })
             delegations.append(tuple(row))
     return delegations
@@ -2493,10 +3799,10 @@ def parse_delegations_v4(text, roles):
     return _parse_delegations(text, roles, True, True, True, True)
 
 
-def parse_verdict(text):
-    """Return `('PASS' | 'REVISE', reason_str)` from `<tower-verdict>` or explicit verdict wording."""
+def parse_verdict(text, *, default='PASS'):
+    """Parse a review verdict, or return the caller's fallback for an unmarked reply."""
     if not isinstance(text, str) or not text.strip():
-        return ('PASS', '')
+        return (default, '')
     matches = list(VERDICT_TAG_RE.finditer(text))
     if matches:
         last = matches[-1]
@@ -2524,7 +3830,7 @@ def parse_verdict(text):
     ))
     if has_fail_cue and not has_pass_cue:
         return ('REVISE', text.strip()[-1500:])
-    return ('PASS', '')
+    return ('PASS' if has_pass_cue else default, '')
 
 
 _HOST_ALIASES = {
@@ -2720,6 +4026,11 @@ def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_
             if len(snippet) > 1800:
                 snippet = snippet[:1800] + '…'
             formatted.append(f"[#{e['seq']} 用户]：{snippet}")
+        elif kind == 'user_confirmation':
+            snippet = e['text'].strip()
+            if len(snippet) > 1800:
+                snippet = snippet[:1800] + '…'
+            formatted.append(f"[#{e['seq']} 用户卡片确认]：\n{snippet}")
         elif kind == 'role_reply':
             if exclude_role_id and e['role_id'] == exclude_role_id:
                 continue
@@ -2758,10 +4069,14 @@ _LEVEL_DISCIPLINES = {
     '3-1': '负责全局架构、接口契约和验收，按复杂度派单并核对原始证据。',
 }
 _ACTION_DISCIPLINES = {
-    'research': '只读调查指定范围，回传现状、相关路径和待确认事项。',
+    'research': '只读调查指定范围；坚持铁证即止（定位到能直接回答核心问题的最小充分证据链即刻收口停手，严禁发散深挖无关源码或假设），仅按「1 句结论 + 3–5 条关键事实 + 证据坐标」精简回传。',
     'plan': '只读梳理方案、接口契约及验证路径，回传设计决策和风险。',
-    'ops': '按工单执行部署、排障和回测，严禁修改业务源码，回传原始执行结果。',
-    'review': '独立审阅变更，按严重程度列出证据和修复要求。',
+    'ops': '按工单执行部署、排障和回测，严禁修改业务源码；排障取证坚持铁证即止，精简回传结论、结构化原始指标与关键证据坐标。',
+    'review': (
+        '独立审阅本轮变更差异，按严重程度精简列出真实缺陷与证据坐标，严禁无目的全仓扫描或冗长复述。'
+        '只读锚定 git diff / 工单 scope 改动文件与直接关联测试，严禁通读无关大文件或重跑已全绿常规测试套件；'
+        '输出严格收口：PASS 仅用 3–5 行确认已查范围与结论；REVISE 仅按严重程度列真实阻塞缺陷（文件行号 + 触发条件 + 最小改点），禁止代码复述或非阻塞风格挑刺。'
+    ),
 }
 
 
@@ -2786,11 +4101,16 @@ def build_worker_prompt_with_delta(
     user_input=True,
     verify_mode=None,
     parallel_scope_note=None,
+    allow_async_wait=None,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
     roles = active_roles(team_config)
     other_roles = [r for r in roles if r['id'] != role_spec['id']]
+    coord_id = coordinator_role_id(team_config)
+    entry_id = entry_role_id(team_config)
+    is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
+    downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
     roster_lines = [
@@ -2865,17 +4185,43 @@ def build_worker_prompt_with_delta(
         parts.append(f"职级纪律（{role_level}）：{_LEVEL_DISCIPLINES[role_level]}")
     if action in _ACTION_DISCIPLINES:
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
+    if not is_coordinator:
+        parts.append(
+            "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"
+            "一旦拿到直接因果铁证或完成本单目标即刻停手，仅回传精简结论、关键事实与证据坐标（路径/行号/时间戳/ID），"
+            "严禁堆砌冗长排查流水。"
+        )
+        parts.append(
+            "仅当本轮首次摸通可跨月复用的操作或验证方法，或既有方法发生变更时，在回执末尾附以下标记块，正文只写 2–3 行。"
+            "重复跑测或未产出新方法时禁止附块。省略报错和一次性日志，总控无需在用户回复中复述。\n"
+            "<tower-runbook-note>\n"
+            "- 名称：...\n"
+            "- 命令/入口：...\n"
+            "- 关键参数与前提：...\n"
+            "</tower-runbook-note>"
+        )
     if turn_read_only:
         parts.append("本轮为研发工作流只读阶段。主控和所有受委派角色仅可只读查证与分析，严禁修改文件或执行写操作。")
     elif role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
     if (
-        role_spec.get('permission_mode') == 'read_only'
-        and (role_spec.get('review_gate') or role_spec.get('id') in {'reviewer', 'code-reviewer'})
+        action == 'review'
+        or (role_spec.get('permission_mode') == 'read_only'
+            and (role_spec.get('review_gate') or role_spec.get('id') in {'reviewer', 'code-reviewer'}))
     ):
         parts.append(
             "审查聚焦与去重纪律：优先基于本轮变更差异审查，勿机械重复执行编码刚跑通的常规测试套件；"
+            "切片审查只检查工单所列 scope 的差异与关联测试，严格锚定 git diff 改动块与直接关联用例，严禁读取无关大文件或扫全仓，"
+            "沿用对应代码未变时同波全绿回归的原始回执。"
             "仅针对新发现的疑似漏洞或边界风险执行最小针对性复现验证。"
+            "结论强制极简：PASS 仅用 3–5 行确认核查范围与通过结论；REVISE 仅列真实阻塞缺陷（路径行号 + 触发条件 + 最小改点），严禁冗长代码复述或非阻塞风格吹毛求疵。"
+        )
+    if base_role_id(role_spec.get('id') or '') == 'operator':
+        parts.append(
+            "浏览器实测兜底纪律：Web 页面核验优先使用宿主内置浏览器，严禁操控或干扰用户日常系统浏览器窗口；"
+            "若内置浏览器不可用或报错，直接降级启动独立临时用户目录（--user-data-dir=/tmp/...）的无头浏览器"
+            "（如 Chrome --headless=new / CDP / Playwright）完成页面加载、网络状态、控制台校验与截图落盘"
+            "（保存到工作区 .ui-audit/），不得仅因内置浏览器不可用而直接放弃验证。"
         )
     clean_scope_note = parallel_scope_note.strip() if isinstance(parallel_scope_note, str) else ''
     if clean_scope_note:
@@ -2933,8 +4279,59 @@ def build_worker_prompt_with_delta(
     if delta_block:
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
-    if allow_delegation and other_roles:
-        valid_mentions = ', '.join(f"@{r['mention']}" for r in other_roles)
+    if is_first_line:
+        first_line_protocol = (
+            '一线首接协议：' + _FIRST_LINE_DIRECT_ANSWER
+            + '本单允许写入时，根因明确的 1–2 文件小修与 1–2 文件小 Bug 由你直接修改并跑定向单测，零子 Agent 调度，交由既有终验门禁核对。'
+            + _FIRST_LINE_SMALL_TASK_SCOPE
+        )
+        researcher = next((r for r in downward_roles if r['id'] == '1-2'), None)
+        if researcher is None:
+            researcher = next((r for r in downward_roles if r['id'] == 'researcher'), None)
+        if allow_delegation and researcher:
+            heavy_list = [
+                f"@{r['mention']}" for r in downward_roles
+                if r['id'] in {'1-2', 'researcher', 'ops', 'operator', 'qa', 'verifier'}
+            ]
+            heavy_mentions = ' / '.join(heavy_list[:3]) if heavy_list else f"@{researcher['mention']}"
+            first_line_protocol += _first_line_research_policy(researcher['mention'], heavy_mentions=heavy_mentions)
+        coord = next((r for r in roles if r['id'] == coord_id), None)
+        if allow_delegation and coord:
+            first_line_protocol += (
+                _FIRST_LINE_ESCALATION_POLICY
+                + '升级时带齐已验证事实、关键文件路径、模块边界与升级原因，在回复末尾单独输出 '
+                f'<tower-delegate to="{coord["mention"]}" escalate="true">写明已验证事实、关键文件路径、模块边界与升级原因</tower-delegate>，'
+                f'一次性交棒 @{coord["mention"]} 压平 2–3 波并行闭环，让 @{coord["mention"]} 无需重复摸底。'
+                f'本轮仅可升级一次，交棒后由 @{coord["mention"]} 接管到交付。'
+            )
+        parts.append(first_line_protocol)
+    elif is_coordinator and role_spec['id'] == coord_id and entry_id != coord_id:
+        entry = next(r for r in roles if r['id'] == entry_id)
+        light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
+            (r for r in downward_roles if r['id'] == 'researcher'), None,
+        )
+        senior_role = next((r for r in downward_roles if r['id'] == '2-1'), None) or next(
+            (r for r in downward_roles if r.get('permission_mode') == 'write' and r['id'] != entry_id), None,
+        )
+        parts.append(
+            f'架构总控协议：收到一线升级或用户直接点名时，由你统筹本轮直到交付。'
+            f'可委派 @{entry["mention"]} 执行只读规划（mode="plan"）或审查（mode="review"），由你继续统筹收口。'
+            + _architect_coordination_policy(
+                entry['mention'],
+                light_role['mention'] if light_role else '1-2',
+                senior_role['mention'] if senior_role else '2-1',
+            )
+        )
+
+    if is_coordinator:
+        parts.append(
+            "禁止主控代跑终验取证：独立终验门禁仅核对专职执行角色的原始回执，看不到主控自己的终端或浏览器工具输出。"
+            "若派出的验证/测试角色因环境或工具受限未能完成检查，严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结，"
+            "必须改派合适的执行角色（或要求其改用独立临时目录的无头浏览器兜底）重新取证，留下真实子角色回执后再收口。"
+            + _COORDINATOR_HEAVY_OPERATIONS
+        )
+    if allow_delegation and downward_roles:
+        valid_mentions = ', '.join(f"@{r['mention']}" for r in downward_roles)
         parts.append(
             "主控拆解与委派协议（你是团队的意图翻译官与责任委派员）：\n"
             "1. 用户可能用口语化大白话下达需求（未必写了 @角色名、文件路径或验收步骤），请你先理解用户真实目标，"
@@ -2943,11 +4340,13 @@ def build_worker_prompt_with_delta(
             "<tower-delegate to=\"角色标识\">写明交给该角色的具体任务目标、输入条件、约束与期望产出路径</tower-delegate>\n"
             "3. 若涉及页面实机审查或截图，请在派单中要求对方把截图保存在当前工作区目录（如 .ui-audit/）并返回路径，以便你直接读取图片做视觉判断；"
             "若修改完成后需要复验，请主动再派单复验确认达标后再做最终汇报。\n"
-            "4. 若无需继续委派且全部任务已验收收口，直接给出面向用户的完整结论，不要输出 <tower-delegate> 标签。"
+            "4. 若无需继续委派且全部任务已验收收口，直接给出面向用户的完整结论，不要输出 <tower-delegate> 标签。\n"
+            "5. 派发只读调研或排障工单时，只写核心待证问题、明确停止条件与已知关键路径/档案锚点，严禁罗列发散式穷举清单逼迫下级过度交付。\n"
+            "6. 派发编码、部署或收口验证工单时，前置写明本单必交的测试命令与原始证据要求（改码须自跑关联定向单测通过后再回传，涉及构建/部署/重启须留存对应命令与输出回执），减少因缺证据被打回返工；回答纯状态查询时如实区分历史已生效状态与本轮新执行动作。"
         )
         if is_coordinator:
-            other_by_id = {r['id']: r for r in other_roles}
-            light_role = next((r for r in other_roles if r.get('level') == '1-2' and r.get('permission_mode') == 'write'), None)
+            other_by_id = {r['id']: r for r in downward_roles}
+            light_role = next((r for r in downward_roles if r.get('level') == '1-2' and r.get('permission_mode') == 'write'), None)
             if any(normalize_role_level(r.get('level')) for r in roles):
                 parts.append(
                     '职级派单：可附 level="1-2|2-1|2-2|3-1" 临时指定本单职级。省略 effort 时按职级自动调档。'
@@ -2955,7 +4354,8 @@ def build_worker_prompt_with_delta(
                     '写过本轮代码的角色须由其他角色复核。'
                 )
             coder_role = other_by_id.get('coder') or next(
-                (r for r in other_roles if r.get('permission_mode') == 'write'), None,
+                (r for r in downward_roles if r.get('permission_mode') == 'write'
+                 and (r['id'] != entry_id or entry_id == coord_id)), None,
             )
             coder_mention = coder_role['mention'] if coder_role else 'coder'
             coder_ref = f'@{coder_mention}' if coder_role else '编码角色'
@@ -2967,13 +4367,19 @@ def build_worker_prompt_with_delta(
                 f'@{light_role["mention"]} 并附 mode="code"、level="1-2"、verify="targeted"'
                 if light_role else f'{coder_ref} 并附 verify="targeted"（按需可设 effort="medium"）'
             )
+            fast_track_hint = '' if is_first_line else (
+                '简单问题/小修直通通道（Fast-Track）：'
+                '无需调研的已知事实问答由主控直接回答，不要派单；'
+                '简单局部 bug 修复（1-2 个文件、根因明确、改动很小且无复杂多阶段验收清单）直接单次派发 '
+                f'{light_order}，跳过不必要的 {researcher_ref} 与冗余的 {reviewer_ref}/重型部署环节。'
+            )
             ops_role = other_by_id.get('ops')
             ops_effort_hint = (
                 f'排障与回测员（@{ops_role["mention"]}）默认采用中等思考深度（medium）以加快部署与测试轮询；'
                 '仅在极复杂多服务根因排障时按单临时指定 effort="high"。'
             ) if ops_role else ''
             readonly_mentions = [
-                f"@{r['mention']}" for r in other_roles
+                f"@{r['mention']}" for r in downward_roles
                 if r.get('permission_mode') == 'read_only'
             ]
             readonly_hint = f"（如多张 {' / '.join(readonly_mentions[:2])}）" if readonly_mentions else ''
@@ -2984,7 +4390,7 @@ def build_worker_prompt_with_delta(
             ]
             if not verify_mentions:
                 verify_mentions = [
-                    f"@{r['mention']}" for r in other_roles
+                    f"@{r['mention']}" for r in downward_roles
                     if r.get('permission_mode') != 'write' and r.get('id') != 'researcher'
                 ]
             verify_hint = f"（如 {' + '.join(verify_mentions[:4])}）" if verify_mentions else ''
@@ -3002,17 +4408,15 @@ def build_worker_prompt_with_delta(
                 'verify="full"（复杂改动最终收口前集中执行一次全量回归或打包部署），'
                 'verify="none"（纯文档、注释或草稿仅做静态检查）。'
                 f'若审查发现多项问题，合并为一次 verify="targeted" 返修工单交给 {coder_ref} 集中修改，严禁每改一处就跑全量测试。'
-                '简单问题/小修直通通道（Fast-Track）：'
-                '纯问答或事实查询由主控直接依据客观事实回答，不要派单；'
-                '简单局部 bug 修复（1-2 个文件、根因明确、改动很小且无复杂多阶段验收清单）直接单次派发 '
-                f'{light_order}，跳过不必要的 {researcher_ref} 与冗余的 {reviewer_ref}/重型部署环节。'
-                '对重型执行角色开启全新主要阶段或需要摆脱旧上下文包袱时，可附带 fresh="true"（如 <tower-delegate to="coder" fresh="true">任务</tower-delegate>）强制新开干净子会话；'
+                + fast_track_hint
+                + '对重型执行角色开启全新主要阶段或需要摆脱旧上下文包袱时，可附带 fresh="true"（如 <tower-delegate to="coder" fresh="true">任务</tower-delegate>）强制新开干净子会话；'
                 '同阶段连续返修请省略 fresh 以复用热缓存。'
                 f'多需求拆单与轻量并行编码协议：遇到多个独立功能时拆分委派，若连续输出 2–3 张文件/目录范围完全不重叠的 {coder_ref} 工单，'
                 f'可同时标注 slice="简短需求名" 与 scope="路径1,路径2"（如 <tower-delegate to="{coder_mention}" slice="需求简称" scope="tatai/core/a.py,tests/test_a.py">任务</tower-delegate>），'
                 '系统校验范围零重叠后会自动同目录并发编码；存在公共入口文件重叠或前后依赖时请勿并发或标注 parallel="false" 顺序执行；'
-                '共享入口集成与全局打包构建留待并发合龙后统一执行一次，再组织并行审查/验收。'
-                f'同角色只读分身{readonly_hint}和跨角色非写源码验证单{verify_hint}可在同一回复并发输出自动并行。'
+                '共享入口集成与全局打包构建留待并发合龙后，交对应执行角色统一执行一次。'
+                + _PARALLEL_SLICE_REVIEW
+                + f'同角色只读分身{readonly_hint}和跨角色非写源码验证单{verify_hint}可在同一回复并发输出自动并行。'
             )
     if expect_verdict:
         parts.append(
@@ -3021,12 +4425,24 @@ def build_worker_prompt_with_delta(
             "- 若存在必须修复的实质缺陷需打回上一棒返修：<tower-verdict status=\"REVISE\">逐条列出必须修复的具体问题与位置</tower-verdict>"
         )
 
-    parts.append(
-        "后台等待协议：本棒尚未完成，需要等待已启动的后台命令、定时器或子代理回执时，"
-        "在回复末尾仅附一个 <tower-wait>简要说明正在等待什么</tower-wait>。"
-        "等待标签不得与 <tower-delegate> 或 <tower-verdict> 同用。"
-        "收到回执后继续当前任务。直接向用户交付时不附任何控制标签。"
+    async_wait_enabled = (
+        supports_async_wait(role_spec.get('host'), effective_harness)
+        if allow_async_wait is None else bool(allow_async_wait)
     )
+    if async_wait_enabled:
+        parts.append(
+            "后台等待协议：本棒尚未完成，需要等待已启动的后台命令、定时器或子代理回执时，"
+            "在回复末尾仅附一个 <tower-wait>简要说明正在等待什么</tower-wait>。"
+            "等待标签不得与 <tower-delegate> 或 <tower-verdict> 同用。"
+            "收到回执后继续当前任务。直接向用户交付时不附任何控制标签。"
+        )
+    else:
+        parts.append(
+            "长耗时任务纪律：当前执行通道不支持回合结束后自动异步唤醒，"
+            "严禁输出 <tower-wait> 标签或提前结束回合挂起干等。"
+            "若遇超长构建、下载或远端回测无法在合理有界轮询窗口内完成，"
+            "请直接回传当前客观进度、在途进程状态与下一步拆分建议，交回主控拆单跟进。"
+        )
 
     header = TEAM_CONTEXT_OPEN + '\n\n'.join(parts) + TEAM_CONTEXT_CLOSE
     return header + instruction_text.strip(), (unseen[-1]['seq'] if unseen else cursor_seq)

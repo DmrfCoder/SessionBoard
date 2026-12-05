@@ -174,6 +174,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/approvals', True),
         ('/api/approvals/' + TICKET_SAMPLE, True),
         ('/api/sessions', True),
+        ('/api/sessions/search?q=hello&limit=50&include_archived=0', True),
         ('/api/events', True),
         ('/api/models', True),
         ('/api/claude-launch/' + SID, False),
@@ -203,6 +204,9 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/peers', False),
         (f'/api/peers/{DEVICE_ID_SAMPLE}/api/sessions', False),
         ('/api/ui-preferences', True),
+        ('/api/worktrees', True),
+        (f'/api/sessions/{SID}/worktree/status', True),
+        (f'/api/sessions/{SID}/worktree/diff?file=src%2FREADME.md', True),
         ('/api/shares', True),
         ('/api/share/session', False),
         ('/api/feishu/status', True),
@@ -226,6 +230,13 @@ _SERVER_ROUTE_SAMPLES = {
         ('/internal/antigravity-sidecar/complete', False),
         ('/api/antigravity-transport', 'global_settings'),
         ('/api/threads', True),
+        ('/api/worktrees/preflight', True),
+        ('/api/worktrees/preference', True),
+        (f'/api/sessions/{SID}/worktree/merge-preview', True),
+        (f'/api/sessions/{SID}/worktree/merge', True),
+        (f'/api/sessions/{SID}/worktree/remove', True),
+        (f'/api/sessions/{SID}/worktree/wait-promote', True),
+        (f'/api/sessions/{SID}/worktree/wait-cancel', True),
         (f'/api/sessions/{SID}/uploads', 'image'),
         (f'/api/drafts/{SID}/uploads', 'image'),
         (f'/api/sessions/{SID}/followup', True),
@@ -297,7 +308,7 @@ def _extract_web_api_calls():
     """Statically scan ``web/src/`` JS files for ``/api/...`` requests and normalize them to sample targets."""
     calls = []
     call_re = re.compile(
-        r"""(?:fetchBoardJson|Tatai\.net\.(?:request|upload|events|image)|\bfetch)\s*\(([^;\n]{1,360})"""
+        r"""(?:fetchBoardJson|requestWorktreeJson|Tatai\.net\.(?:request|upload|events|image)|\bfetch)\s*\(([^;\n]{1,360})"""
     )
     js_files = sorted((ROOT / 'web' / 'src').rglob('*.js'))
     method_re = re.compile(r"""(?:method\s*:\s*|\(\s*)['"](GET|POST|PUT|DELETE|HEAD)['"]""", re.I)
@@ -322,6 +333,11 @@ def _extract_web_api_calls():
                 if 'Tatai.net.upload(' in match.group(0):
                     method = 'POST'
                     kind = 'image'
+                elif match.group(0).startswith('requestWorktreeJson'):
+                    # The helper posts exactly when its body argument is defined.
+                    body = stmt.split(',', 1)[1].lstrip() if ',' in expr else ''
+                    method = 'POST' if body and not re.match(r'undefined\b', body) else 'GET'
+                    kind = 'json' if method == 'POST' else None
                 else:
                     method = method_m.group(1).upper() if method_m else 'GET'
                     kind = 'json' if method in ('POST', 'PUT') else None
@@ -396,6 +412,8 @@ def _reconstruct_js_api_target(expr):
         return None
     if base == '/api/folders?path=' or (base == '/api/folders' and '?path=' in arg0):
         return '/api/folders?path=%2FUsers%2Fdemo'
+    if base == '/api/sessions/search?q=':
+        return base + 'hello'
     if base == '/api/projects' and '?host=' in arg0:
         return '/api/projects?host=claude'
     if base in ('/api/claude-usage-limits', '/api/antigravity-usage-limits', '/api/aiden-usage-limits') and '?refresh=1' in arg0:
@@ -446,6 +464,12 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
         self.assertIn(('GET', f'/api/sessions/{SID}/file-raw'), seen_paths)
         self.assertIn(('GET', '/api/events'), seen_paths)
         self.assertIn(('GET', '/api/sessions'), seen_paths)
+        self.assertIn(('GET', '/api/sessions/search'), seen_paths)
+        self.assertIn(('POST', '/api/worktrees/preflight'), seen_paths)
+        for operation in ('status', 'diff'):
+            self.assertIn(('GET', f'/api/sessions/{SID}/worktree/{operation}'), seen_paths)
+        for operation in ('merge-preview', 'merge', 'remove', 'wait-promote', 'wait-cancel'):
+            self.assertIn(('POST', f'/api/sessions/{SID}/worktree/{operation}'), seen_paths)
 
     def test_server_routes_and_connector_whitelist_reconcile_completely(self):
         route_tables = {

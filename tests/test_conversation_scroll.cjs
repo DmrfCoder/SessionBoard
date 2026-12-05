@@ -131,5 +131,5 @@ assert.ok(html.includes('<div class="composer-area" id="composer-area" hidden><b
 assert.ok(html.includes('.scroll-bottom-btn{position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%)'),'scroll-bottom button must sit horizontally centered directly above composer bar');
 assert.ok(html.includes("if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages("),'old-selection responses must be rejected');
 assert.ok(html.includes('function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy}'),'one conversation request at a time, so replies cannot land out of order');
-assert.ok(html.includes('messages.insertBefore(node,cursor)'),'unchanged message nodes must be retained');
+assert.ok(html.includes('messages.insertBefore(node,cursor)') || html.includes('parent.insertBefore(node,cursor)'), 'unchanged message nodes must be retained');
 console.log('Conversation scroll regression checks passed');

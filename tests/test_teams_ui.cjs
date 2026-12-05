@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const vm = require('node:vm');
+const {legacy} = require('./harness/frontend.cjs');
 
 const root = path.resolve(__dirname, '..');
 const teamsSrc = fs.readFileSync(path.join(root, 'web/src/legacy/teams.js'), 'utf8');
@@ -72,6 +73,52 @@ function findAllElements(node, predicate, out = []) {
   return out;
 }
 
+function makeConversationEl(tag) {
+  const el = makeEl(tag);
+  Object.defineProperties(el, {
+    firstChild: {get() { return this.children[0] || null; }},
+    nextSibling: {get() {
+      const siblings = this.parentNode?.children;
+      return siblings?.[siblings.indexOf(this) + 1] || null;
+    }},
+  });
+  const hasClass = el.classList.contains.bind(el.classList);
+  el.classList.contains = (name) => hasClass(name) || el.className.split(/\s+/).includes(name);
+  el.insertBefore = function (node, next) {
+    if (node === next) return;
+    if (node.parentNode) node.remove();
+    const index = next ? this.children.indexOf(next) : this.children.length;
+    assert.ok(index >= 0);
+    node.parentNode = this;
+    this.children.splice(index, 0, node);
+  };
+  el.remove = function () {
+    const siblings = this.parentNode?.children;
+    if (siblings) siblings.splice(siblings.indexOf(this), 1);
+    this.parentNode = null;
+  };
+  el.append = (...nodes) => nodes.forEach((node) => el.insertBefore(node, null));
+  el.prepend = (...nodes) => {
+    const first = el.firstChild;
+    nodes.forEach((node) => el.insertBefore(node, first));
+  };
+  el.querySelectorAll = (selector) => findAllElements(el, (node) => node !== el && selector.split(',').some((part) => {
+    const key = /^\[data-scroll-key="([^"]+)"\]$/.exec(part.trim());
+    if (key) return node.dataset.scrollKey === key[1];
+    const cls = /^(\w*)\.([\w-]+)$/.exec(part.trim());
+    return cls && (!cls[1] || node.tagName === cls[1].toUpperCase()) && node.classList.contains(cls[2]);
+  }));
+  el.querySelector = (selector) => el.querySelectorAll(selector)[0] || null;
+  el.click = () => {
+    el.dispatch('click');
+    if (el.tagName === 'SUMMARY' && el.parentNode?.tagName === 'DETAILS') {
+      el.parentNode.open = !el.parentNode.open;
+      el.parentNode.dispatch('toggle');
+    }
+  };
+  return el;
+}
+
 function collectButtons(node, out = []) {
   if (!node || typeof node !== 'object') return out;
   if (node.tagName === 'BUTTON') out.push(node);
@@ -135,9 +182,138 @@ sandbox.Tatai = {teamGate: {defaults: sandbox.defaultFinalGate, renderEditor: sa
 vm.runInContext(teamsSrc, sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/task-row.js'), 'utf8'), sandbox);
 vm.runInContext(composerSrc, sandbox);
+vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/message-cache.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), 'utf8'), sandbox);
 
+{
+  const task = {session_id: 'team-1', status: 'completed',
+    team: {enabled: true, status: 'idle', final_gate_state: {status: 'fuse_warning'}}};
+  const list = makeEl();
+  const row = makeEl();
+  const empty = makeEl();
+  const listEnv = vm.createContext({list, tasks: [task], selected: task.session_id, listSignature: ''});
+  vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/task-list.js'), 'utf8'), listEnv);
+  assert.equal(listEnv.isTaskPending(task), true);
+  vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/task-row.js'), 'utf8'), listEnv);
+  Object.assign(listEnv, {
+    isListVisible: () => false,
+    listTools: () => [],
+    listRows: () => listEnv.visibleTasks().map(() => row),
+    emptyListNode: () => empty,
+  });
+  vm.runInContext("statusFilter = 'pending'", listEnv);
+  assert.equal(listEnv.isTaskPending(task), true);
+  listEnv.renderList();
+  assert.deepEqual(list.children, [row]);
+  const previousRender = list.children;
+  listEnv.renderList();
+  assert.equal(list.children, previousRender);
+
+  task.team.final_gate_state.status = 'accepted';
+  assert.equal(listEnv.isTaskPending(task), false);
+  listEnv.renderList();
+  assert.deepEqual(list.children, [empty]);
+}
+
 (async () => {
+  {
+    const nodes = new Map();
+    const getEl = (id) => {
+      if (!nodes.has(id)) nodes.set(id, makeEl());
+      return nodes.get(id);
+    };
+    const task = {session_id: 'queue-team', status: 'completed', provider: 'codex',
+      team: {enabled: true, status: 'running'}};
+    const requests = [];
+    let interrupts = 0;
+    const itemId = 'queued-team-1';
+    const scope = vm.createContext({
+      ...sandbox,
+      $: getEl,
+      document: {...sandbox.document, querySelectorAll: () => []},
+      tasks: [task],
+      selected: task.session_id,
+      pendingPhotos: [],
+      questionGroups: [],
+      optimisticBySession: new Map(),
+      promptDrafts: {save() {}},
+      renderPendingPhotos() {},
+      schedulePromptResize() {},
+      conversationScroller: {latest() {}},
+      newRequestId: () => itemId,
+      quote: null,
+      chosenModel: '',
+      chosenEffort: '',
+      settingsSignature: '',
+      interruptBusy: false,
+      hookQueuedProvider: () => false,
+      fetch: async (url, {body}) => {
+        const payload = JSON.parse(body);
+        requests.push([url, payload]);
+        const text = payload.prompt || '改后追问';
+        return {ok: true, _json: {
+          queued: !payload.cancel,
+          queued_messages: payload.cancel ? [] : [{request_id: itemId, text}],
+          need_interrupt: !!payload.send_now,
+          followup: {status: 'running'},
+          outbox: payload.cancel ? [] : [{requestId: itemId, state: 'queued', text}],
+        }};
+      },
+    });
+    vm.runInContext(legacy('composer.js', 'outbox.js', 'conversation.js', 'followups.js', 'composer-bindings.js'), scope);
+    scope.renderConversation = () => {};
+    scope.showTask = () => scope.renderQueuedPanel(task);
+    scope.interruptCurrent = async () => { interrupts++; };
+    const sendFollowup = scope.sendFollowup;
+    let sent;
+    scope.sendFollowup = (item) => {
+      assert.equal(item.willQueue, true);
+      assert.equal(getEl('queued-panel').hidden, false);
+      assert.match(getEl('queued-list').children[0].className, /is-pending/);
+      sent = sendFollowup(item);
+    };
+
+    const action = getEl('send');
+    scope.renderClaudeComposer(task, action);
+    assert.equal(action.dataset.mode, 'interrupt');
+    assert.equal(action.textContent, '停止');
+    scope.pendingPhotos = [{}];
+    scope.renderClaudeComposer(task, action);
+    assert.equal(action.dataset.mode, 'send');
+    assert.equal(action.disabled, false);
+    scope.pendingPhotos = [];
+    getEl('prompt').value = '追加排队追问';
+    scope.renderClaudeComposer(task, action);
+    assert.equal(action.textContent, '发送');
+    assert.equal(action.disabled, false);
+    getEl('form').dispatch('submit');
+    assert.ok(sent);
+    await sent;
+
+    const [item] = scope.optimisticItems(task.session_id);
+    assert.equal(item.state, 'queued');
+    assert.equal(item.error, '');
+    assert.equal(requests[0][0], '/api/sessions/queue-team/followup');
+    assert.equal(requests[0][1].prompt, '追加排队追问');
+    assert.equal(getEl('queued-count').textContent, '1');
+    assert.equal(getEl('queued-sub').textContent, '本轮结束后自动发送');
+    const actions = collectButtons(getEl('queued-list'));
+    assert.deepEqual(actions.map((btn) => [btn.dataset.queuedAct, btn.disabled]), [
+      ['send-now', false], ['edit', false], ['delete', false],
+    ]);
+    actions[1].click();
+    assert.equal(findElement(getEl('queued-list'), (el) => el.tagName === 'TEXTAREA').value, '追加排队追问');
+    await scope.saveEditedQueuedMessage(itemId, '改后追问');
+    assert.equal(requests[1][1].edit_queued, itemId);
+    assert.match(collectText(getEl('queued-list')), /改后追问/);
+    await scope.sendQueuedMessageNow(itemId);
+    assert.equal(requests[2][1].send_now, itemId);
+    assert.equal(interrupts, 1);
+    await scope.deleteQueuedMessage(itemId);
+    assert.deepEqual(requests[3][1], {cancel: true, request_id: itemId});
+    assert.equal(getEl('queued-panel').hidden, true);
+  }
+
   for (const [mode, text] of [
     ['single', '已切回单模型模式 · 后续消息直接由单模型回复'],
     ['team', '已重新开启多 Agent 协作'],
@@ -412,7 +588,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   sandbox.tasks = [levelTask];
   sandbox.selected = levelTask.session_id;
   const roleBadges = (node) => findAllElements(node, (el) => el.className === 'team-level-badge').map((el) => el.dataset.level);
-  const actionBadges = (node) => findAllElements(node, (el) => el.className === 'team-action-badge').map((el) => el.textContent);
+  const actionBadges = (node) => findAllElements(node, (el) => el.className?.split(/\s+/).includes('team-action-badge')).map((el) => el.textContent);
   for (const [query, expectedBadges, activate, inserted] of [
     ['@1', ['1-2'], (buttons) => buttons[0].click(), '@1-2 '],
     ['@2-', ['2-1', '2-2'], () => {
@@ -569,6 +745,67 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     for (const ch of root.children || []) collectByClass(ch, cls, acc);
     return acc;
   };
+  {
+    const gemini = 'gemini-4-neon';
+    const codex = 'gpt-6.2-sol';
+    const roles = doneTask.team.roles.map((role) => ({...role, model: gemini}));
+    const modelTask = {...doneTask, team: {...doneTask.team, roles}};
+    const switched = {...tokenMsgs.at(-1), team_meta: {...tokenMsgs.at(-1).team_meta, host: 'codex', model: codex}};
+    const modelMsgs = [...tokenMsgs, switched];
+    const metrics = sandbox.buildTeamFlowModel(modelTask, modelMsgs);
+    assert.deepEqual(Array.from(metrics.roleTokenStats, (stat) =>
+      [stat.role_id, stat.host, stat.model, stat.tokens, stat.hops]), [
+      ['coder', 'antigravity', gemini, 1200000, 1],
+      ['lead', 'antigravity', gemini, 600000, 2],
+      ['lead', 'codex', codex, 400000, 1],
+    ]);
+    assert.equal(new Set(metrics.roleTokenStats.map((stat) => stat.agg_key)).size, 3);
+    assert.deepEqual(Array.from(metrics.modelTokenStats, (stat) => [stat.host, stat.model, stat.tokens, stat.share]), [
+      ['antigravity', gemini, 1800000, (1800000 / 2200000) * 100],
+      ['codex', codex, 400000, (400000 / 2200000) * 100],
+    ]);
+    assert.deepEqual(Array.from(metrics.modelDurationStats, (stat) => [stat.host, stat.model, stat.duration_ms, stat.share]), [
+      ['antigravity', gemini, 66000, (66000 / 81000) * 100],
+      ['codex', codex, 15000, (15000 / 81000) * 100],
+    ]);
+    const sameHost = {...switched, team_meta: {...switched.team_meta, host: 'antigravity'}};
+    const sameHostStats = sandbox.buildTeamFlowModel(modelTask, [...tokenMsgs, sameHost]);
+    assert.deepEqual(Array.from(sameHostStats.roleTokenStats.filter((stat) => stat.role_id === 'lead'), (stat) => stat.model), [gemini, codex]);
+    const originalIcon = sandbox.hostIcon;
+    sandbox.hostIcon = (host) => Object.assign(makeEl('span'), {className: 'host-icon', title: host});
+    const tones = new Map(metrics.roleTokenStats.map((stat) => [stat.agg_key, stat.color]));
+    const tokenGroup = sandbox.renderTeamFlowMetricGroup(metrics.roleTokenStats, 'token', tones, metrics.modelTokenStats);
+    const [coderRow, , switchedRow] = collectByClass(tokenGroup, 'team-flow-token-item');
+    assert.equal(coderRow.children[1].title, 'antigravity');
+    assert.ok(coderRow.children[1].classList.contains('team-flow-token-host-icon'));
+    assert.equal(switchedRow.children[1].title, 'codex');
+    assert.match(switchedRow.title, /gpt-6\.2-sol/);
+    assert.deepEqual(collectByClass(tokenGroup, 'team-flow-model-pill').map((pill) => collectText(pill).trim()), [
+      'gemini-4-neon 1.8M tok (81.8%)', 'gpt-6.2-sol 400K tok (18.2%)',
+    ]);
+    const durationGroup = sandbox.renderTeamFlowMetricGroup(metrics.roleDurationStats, 'duration', tones, metrics.modelDurationStats);
+    assert.deepEqual(collectByClass(durationGroup, 'team-flow-model-pill').map((pill) => collectText(pill).trim()), [
+      'gemini-4-neon 1.1 分钟 (81.5%)', 'gpt-6.2-sol 0.3 分钟 (18.5%)',
+    ]);
+    sandbox.hostIcon = originalIcon;
+
+    const liveTask = {...modelTask, team: {...modelTask.team, status: 'running',
+      active_roles: [
+        {role_id: 'lead', slot_id: 'lead#1', host: 'codex', model: codex},
+        {role_id: 'lead', slot_id: 'lead#2', host: 'antigravity', model: gemini},
+      ]}};
+    const originalSelected = sandbox.selected;
+    const originalMetrics = sandbox.currentTurnMetrics;
+    sandbox.selected = liveTask.session_id;
+    sandbox.currentTurnMetrics = {active_roles: [{role_id: 'lead', slot_id: 'lead#1', tokens: 100000, duration_ms: 4000}]};
+    const liveStats = sandbox.buildTeamFlowModel(liveTask, modelMsgs);
+    assert.deepEqual(Array.from(liveStats.roleTokenStats, (stat) => [stat.model, stat.tokens, !!stat.active]), [
+      [gemini, 1200000, false], [gemini, 600000, false], [codex, 500000, true],
+    ]);
+    assert.equal(liveStats.modelDurationStats[1].duration_ms, 19000);
+    sandbox.currentTurnMetrics = originalMetrics;
+    sandbox.selected = originalSelected;
+  }
   const chips = collectByClass(flowBar, 'team-flow-chip');
   assert.ok(chips.some((c) => c.textContent === '共 1.8M tok'), 'missing total tokens chip');
   const segs = collectByClass(flowBar, 'team-flow-token-seg');
@@ -869,6 +1106,17 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     .find(button => button.textContent === '退出多 Agent 模式'), 'an idle container can leave team mode');
   const editor = findElement(sandbox.document.body.children.at(-1), (element) => element.className === 'tm-final-gate-editor');
   assert.ok(editor);
+  assert.equal(sandbox.defaultFinalGate().effort, 'medium');
+  const effortField = findElement(editor, (element) => element.name === 'final-gate-effort');
+  assert.deepEqual(
+    effortField.children.map((opt) => [opt.value, opt.textContent]),
+    [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']],
+  );
+  const gateHint = findElement(editor, (element) => element.className === 'tm-static-hint');
+  assert.equal(
+    gateHint.textContent,
+    '主控结单前，以独立只读命令行核对核心需求是否漏做及终态结果是否达标。仅实质缺口触发自动返修；纯口径或人工前置提醒直接放行并附在回复下方。',
+  );
   const modelField = findElement(editor, (element) => element.name === 'final-gate-model');
   assert.equal(modelField.value, 'opus');
   modelField.value = 'sonnet';
@@ -1062,7 +1310,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
 
   const gateStates = {
     running: '终验核对中', pass: '终验已通过', reject: '终验打回 1/2 返修中',
-    fuse_warning: '终验熔断 · 待裁决', error: '终验暂不可用',
+    fuse_warning: '终验熔断 · 待裁决', accepted: '已人工采纳', error: '终验暂不可用',
   };
   for (const [state, label] of Object.entries(gateStates)) {
     const gateInfo = {status: state, host: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', round: 1, max_rejections: 2};
@@ -1094,6 +1342,138 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
       assert.equal(sandbox.taskStatusLabel(checklistTask), '终验打回返修');
       assert.match(sandbox.teamStateSummaryText(checklistTask), /终验第 1\/2 次打回返修中/);
     }
+    if (state === 'accepted') {
+      assert.equal(flowModel.tone, 'done');
+      assert.equal(flowModel.nodes[gateIndex].state, 'done');
+      assert.equal(collectByClass(gateNode, 'team-flow-node-mark')[0].textContent, '✓');
+      assert.equal(sandbox.teamStateSummaryText(checklistTask), '本轮协同已完成 · 已人工采纳结果');
+    }
+  }
+
+  {
+    const {fetch, $, showTask, refresh, tasks, selected, serverMessages} = sandbox;
+    const card = makeEl('div');
+    card.id = 'composer-card';
+    const form = makeEl('form');
+    form.id = 'form';
+    card.append(form);
+    const inner = makeEl('div');
+    inner.className = 'composer-inner';
+    inner.append(card);
+    const detailId = makeEl('div');
+    card.closest = (selector) => selector === '.composer-inner' ? inner : null;
+    inner.insertBefore = (element, before) => inner.children.splice(inner.children.indexOf(before), 0, element);
+    sandbox.$ = (id) => id === 'detail-id' ? detailId : findElement(inner, (el) => el.id === id) || $(id);
+
+    const gate = {status: 'fuse_warning', round: 3, stagnation_stop_loss: true,
+      summary: '原始回执共 8 条，省略 2 条。移动端缺少实测。',
+      hard_issues: ['安卓', '平板', '窄屏', '深色', '弱网', '重连', '并发'].map((name) => (
+        {item_text: name, reason: '<b>缺少截图</b>', category: 'unmet_criterion', action_required: 'needs_execution'})),
+    };
+    const rulingTask = {...fuseTask, provider: 'codex', team: {...fuseTask.team, final_gate_state: gate}};
+    sandbox.tasks = [rulingTask];
+    sandbox.selected = rulingTask.session_id;
+    sandbox.serverMessages = [{role: 'user', text: '验收'}, {role: 'assistant', team_meta: {...gate, kind: 'gate', gate_verdict: 'FUSE_WARNING'}}];
+    sandbox.showTask = () => sandbox.renderTeamGateRulingBar(rulingTask);
+    sandbox.renderTeamGateRulingBar(rulingTask);
+    const bar = sandbox.$('team-gate-ruling-bar');
+    assert.deepEqual(inner.children, [bar, card]);
+    assert.equal(bar.hidden, false);
+    assert.equal(bar.role, 'region');
+    assert.match(collectText(bar), /终验门禁熔断 · 待人工裁决.*止损熔断.*移动端缺少实测.*安卓：<b>缺少截图<\/b>.*等共 7 项/);
+    assert.doesNotMatch(collectText(bar), /原始回执共|弱网/);
+    assert.equal(collectByClass(bar, 'team-gate-ruling-issue').length, 3);
+    assert.equal(findElement(bar, (el) => el.tagName === 'B'), undefined);
+    const cachedGate = sandbox.slimTaskForCache(rulingTask).team.final_gate_state;
+    assert.equal(cachedGate.hard_issues.length, 6);
+    assert.equal(cachedGate.hard_issue_count, 7);
+    assert.equal(cachedGate.summary, gate.summary);
+    assert.equal(cachedGate.stagnation_stop_loss, true);
+    assert.equal(cachedGate.hard_issues[0].action_required, 'needs_execution');
+
+    const fuseCard = sandbox.renderGateCard(sandbox.serverMessages[1].team_meta);
+    let fuseScroll = null;
+    fuseCard.scrollIntoView = (opts) => { fuseScroll = opts; };
+    messages.querySelectorAll = (selector) => selector === '.team-gate-card.is-fuse' ? [gateCard, fuseCard] : [];
+    collectByClass(bar, 'team-gate-ruling-locate')[0].click();
+    assert.equal(fuseScroll.behavior, 'smooth');
+    assert.ok(fuseCard.classList.contains('team-gate-highlight'));
+    assert.ok(!gateCard.classList.contains('team-gate-highlight'));
+    delete messages.querySelectorAll;
+    jumped = null;
+    collectByClass(bar, 'team-gate-ruling-locate')[0].click();
+    assert.equal(jumped.block, 'center');
+    clearTimeout(messages._teamGateHighlightTimer);
+
+    const sent = [];
+    let refreshes = 0;
+    let messagesRefreshed = 0;
+    let listRenders = 0;
+    sandbox.refresh = () => { refreshes++; };
+    sandbox.refreshMessages = () => { messagesRefreshed++; };
+    sandbox.renderList = () => { listRenders++; };
+    let resolveRequest;
+    sandbox.fetch = (url, opts) => {
+      assert.equal(url, '/api/sessions/team-1/team');
+      sent.push(JSON.parse(opts.body));
+      return new Promise((resolve) => { resolveRequest = resolve; });
+    };
+    const action = (name) => findElement(bar, (el) => el.dataset?.gateAction === name);
+    const accept = action('accept');
+    const rework = action('rework');
+    const failed = accept.click();
+    assert.equal(accept.disabled, true);
+    assert.equal(rework.disabled, true);
+    rework.click();
+    assert.equal(sent.length, 1);
+    resolveRequest({ok: false, _json: {error: '终验状态已变化，请刷新后重试'}});
+    await failed;
+    const error = collectByClass(bar, 'team-gate-ruling-error')[0];
+    assert.equal(error.hidden, false);
+    assert.match(error.textContent, /终验状态已变化/);
+    assert.equal(accept.disabled, false);
+    const accepting = accept.click();
+    const accepted = {...gate, status: 'accepted', accepted_at: 1760000000};
+    resolveRequest({ok: true, _json: {team: {...rulingTask.team, final_gate_state: accepted}}});
+    await accepting;
+    assert.equal(rulingTask.team.final_gate_state.status, 'accepted');
+    assert.equal(sandbox.slimTaskForCache(rulingTask).team.final_gate_state.accepted_at, 1760000000);
+    assert.equal(bar.hidden, true);
+    assert.equal(sandbox.taskStatusLabel(rulingTask), '已完成');
+    assert.equal(sandbox.teamGateNeedsRuling(rulingTask), false);
+    const acceptedRow = sandbox.taskRow(rulingTask);
+    assert.ok(!findElement(acceptedRow, (el) => el.className.includes('approval') || el.className === 'ask-dot'));
+    const acceptedCard = sandbox.renderGateCard({gate_verdict: 'ACCEPTED', round: 3, summary: '已解除待裁决状态'});
+    assert.equal(acceptedCard.className, 'team-gate-card is-accepted');
+    assert.match(collectText(acceptedCard), /已人工采纳当前结果.*第 3 轮.*已解除待裁决状态/);
+    assert.equal(messagesRefreshed, 1);
+    assert.equal(listRenders, 1);
+
+    rulingTask.team.final_gate_state = gate;
+    sandbox.renderTeamGateRulingBar(rulingTask);
+    const reworking = action('rework').click();
+    resolveRequest({ok: true, _json: {team: {...rulingTask.team, status: 'running', active_role_id: null, final_gate_state: null}}});
+    await reworking;
+    assert.deepEqual(sent, [{action: 'gate_accept', gate_round: 3}, {action: 'gate_accept', gate_round: 3}, {action: 'gate_rework', gate_round: 3}]);
+    assert.equal(rulingTask.status, 'running');
+    assert.equal(bar.hidden, true);
+    assert.equal(refreshes, 1);
+    assert.equal(sandbox.buildTeamFlowModel(rulingTask, sandbox.serverMessages).gate, null);
+
+    rulingTask.team = {...rulingTask.team, status: 'idle', final_gate_state: gate};
+    sandbox.renderTeamGateRulingBar(rulingTask);
+    sandbox.renderShareGuestComposer(rulingTask);
+    assert.equal(bar.hidden, true);
+    sandbox.isShareGuest = () => true;
+    sandbox.renderTeamGateRulingBar(rulingTask);
+    assert.equal(bar.hidden, true);
+    delete sandbox.isShareGuest;
+    sandbox.renderTeamGateRulingBar(rulingTask);
+    sandbox.renderTeamGateRulingBar(null);
+    assert.equal(bar.hidden, true);
+    delete sandbox.refreshMessages;
+    delete sandbox.renderList;
+    Object.assign(sandbox, {fetch, $, showTask, refresh, tasks, selected, serverMessages});
   }
 
   for (const [effort, label] of Object.entries({minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极高'})) {
@@ -1326,6 +1706,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
       name: '日常开发',
       mode: 'dynamic',
       coordinator_role: 'lead',
+      entry_role: 'coder',
       roles: [
         {id: 'lead', mention: 'lead', name: '主控架构师', host: 'antigravity', harness: 'auto', enabled: true},
         {id: 'coder', mention: 'coder', name: '编码工程师', host: 'codex', harness: 'cli', session_policy: 'reuse', enabled: true, level: '2-1', optional: true},
@@ -1356,6 +1737,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   const modalSaveBtn = collectButtons(policyModal).find((b) => b.textContent === '保存编队变更');
   modalSaveBtn.click();
   const modalSaveReq = fetchCalls.find((e) => e.url === '/api/sessions/policy-team/team');
+  assert.equal(modalSaveReq.opts.body.team.entry_role, 'coder');
   assert.equal(modalSaveReq.opts.body.team.roles[0].session_policy, 'fresh');
   assert.equal(modalSaveReq.opts.body.team.roles[1].session_policy, 'reuse');
   assert.equal(modalSaveReq.opts.body.team.roles[1].level, '2-1');
@@ -1392,7 +1774,9 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
       if (url === '/api/teams/catalog' && opts.method === 'PUT') {
         const body = JSON.parse(opts.body);
         savedSettingsBodies.push(body);
-        settingsCatalog = {...settingsCatalog, presets: body.presets, roles: body.roles};
+        settingsCatalog = {...settingsCatalog, roles: body.roles, presets: body.presets.map((preset) => ({
+          ...preset, entry_role: preset.entry_role || preset.coordinator_role,
+        }))};
         return reply({ok: true, ...settingsCatalog});
       }
       return reply({models: []});
@@ -1406,6 +1790,12 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   const tabRoot = makeEl('div');
   const teamsTab = createTeamsTab({net: fakeNet, doc: tabDoc});
   await teamsTab.mount(tabRoot);
+  const entrySelect = (root) => findElement(root, (el) => el.dataset?.teamField === 'entry_role');
+  const entryOptions = (root) => entrySelect(root).children.map((option) => [option.value, collectText(option).trim()]);
+  assert.equal(entrySelect(tabRoot).value, '');
+  assert.deepEqual(entryOptions(tabRoot), [['', '同最高总控'], ['lead', '主控 (@lead)'], ['reviewer', '审查 (@reviewer) 【2-2】']]);
+  assert.equal(findElement(tabRoot, (el) => el.dataset?.teamField === 'coordinator_role').value, 'lead');
+  assert.match(collectText(tabRoot), /最高总控角色.*默认首接入口/);
   const indigoOption = findElement(tabRoot, (el) => el.tagName === 'OPTION' && el.value === '#1e3a8a');
   assert.equal(collectText(indigoOption).trim(), '深靛蓝');
   const tabPolicySelects = findAllElements(tabRoot, (el) => el.dataset?.roleField === 'session_policy');
@@ -1430,9 +1820,12 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   levelSelects[0].dispatch('change');
   assert.deepEqual(roleBadges(tabRoot), ['3-1', '2-2']);
   assert.ok(findElement(tabRoot, (el) => el.tagName === 'OPTION' && /@lead.*【3-1】/.test(collectText(el))));
+  entrySelect(tabRoot).value = 'reviewer';
+  entrySelect(tabRoot).dispatch('change');
   findElement(tabRoot, (el) => el.dataset?.action === 'save-teams-catalog').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedSettingsBodies.length, 1);
+  assert.equal(savedSettingsBodies[0].presets[0].entry_role, 'reviewer');
   assert.equal(savedSettingsBodies[0].presets[0].roles[0].session_policy, 'fresh');
   assert.equal(savedSettingsBodies[0].presets[0].roles[1].session_policy, 'reuse');
   assert.equal(savedSettingsBodies[0].presets[0].roles[0].level, '3-1');
@@ -1444,6 +1837,17 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   const reloadedSelects = findAllElements(tabRootReload, (el) => el.dataset?.roleField === 'session_policy');
   assert.equal(reloadedSelects[0].value, 'fresh');
   assert.equal(reloadedSelects[1].value, 'reuse');
+  assert.equal(entrySelect(tabRootReload).value, 'reviewer');
+  const reviewerCard = findAllElements(tabRootReload, (el) => el.className === 'tm-role-card')[1];
+  const reviewerEnabled = findElement(reviewerCard, (el) => el.type === 'checkbox');
+  reviewerEnabled.checked = false;
+  reviewerEnabled.dispatch('change');
+  assert.equal(entrySelect(tabRootReload).value, '');
+  assert.deepEqual(entryOptions(tabRootReload).map(([value]) => value), ['', 'lead']);
+  findElement(tabRootReload, (el) => el.dataset?.action === 'save-teams-catalog').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(savedSettingsBodies[1].presets[0].entry_role, '');
+  assert.equal(entrySelect(tabRootReload).value, '', '服务端回传最高总控时仍显示同最高总控');
 
   // Wave 2 (5): Cold-cache snapshot & usage tooltip `context_source_role`
   const cacheEnv = {setTimeout};
@@ -1659,9 +2063,61 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     collectByClass(fuseFallbackCard, 'team-gate-next')[0].textContent,
     '已达自动打回上限，下方/上方将直接展示当前回复；你可继续追问，或在顶部验收清单中豁免或删除不适用项。',
   );
+  assert.equal(collectByClass(fullGateCard, 'team-gate-title')[0].textContent, '终验通过');
+  assert.equal(collectByClass(fullGateCard, 'team-gate-issues').length, 0);
   assert.equal(collectByClass(fullGateCard, 'team-gate-goal').length, 0);
   assert.equal(collectByClass(fullGateCard, 'team-gate-next').length, 0);
 
+  // PASS with advisory_notes renders gentle non-blocking transparent reminders
+  const advisoryPassCard = sandbox.renderTeamEventCard({
+    team_meta: {
+      kind: 'gate',
+      gate_verdict: 'PASS',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      summary: '核心功能及单测已验证通过。',
+      advisory_notes: [
+        {action_required: 'needs_report_fix', item_text: '文档 <img src=x onerror=alert(1)> 说明', reason: '草稿中未展开说明边界条件 <script>bad()</script>'},
+        {action_required: 'needs_user_waiver', item_text: '真机扫码', reason: '需你人工扫码确认'},
+        {category: 'hidden_failure', reason: '存在一条非阻塞告警'},
+        {category: 'other_note', reason: '补充说明供参考'},
+      ],
+    },
+  }, 'team-1');
+  assert.equal(advisoryPassCard.className, 'team-gate-card is-pass has-notes');
+  assert.equal(collectByClass(advisoryPassCard, 'team-gate-title')[0].textContent, '复核通过 · 附透明提醒');
+  const advisoryList = collectByClass(advisoryPassCard, 'team-gate-issues')[0];
+  assert.ok(advisoryList);
+  assert.equal(advisoryList.className, 'team-gate-issues is-advisory');
+  assert.deepEqual(
+    collectByClass(advisoryPassCard, 'team-gate-issue-tag').map((el) => [el.className, el.textContent]),
+    [
+      ['team-gate-issue-tag is-report', '口径提示'],
+      ['team-gate-issue-tag is-waiver', '待你确认'],
+      ['team-gate-issue-tag is-report', '口径提示'],
+      ['team-gate-issue-tag is-report', '补充提醒'],
+    ],
+  );
+  const advisoryFirstItem = collectByClass(advisoryPassCard, 'team-gate-issue-item')[0];
+  assert.equal(advisoryFirstItem.textContent, '「文档 <img src=x onerror=alert(1)> 说明」');
+  assert.equal(advisoryFirstItem.children.length, 0, 'advisory item_text must be plain textContent');
+  const advisoryFirstReason = collectByClass(advisoryPassCard, 'team-gate-issue-reason')[0];
+  assert.equal(advisoryFirstReason.textContent, '本次回复中未展开说明边界条件 <script>bad()</script>');
+  assert.equal(advisoryFirstReason.children.length, 0, 'advisory reason must be plain textContent');
+  assert.equal(
+    collectByClass(advisoryPassCard, 'team-gate-next')[0].textContent,
+    '本次回复已直接放行交付，以上为非阻塞透明提醒，供你参考或按需确认。',
+  );
+  assert.equal(
+    sandbox.teamGateFlowStatus(
+      {status: 'idle', final_gate_state: {status: 'pass', advisory_notes: [{reason: 'tip'}]}},
+      null,
+    ).label,
+    '终验已通过（附提醒）',
+  );
+
+  assert.match(styleSource, /\.team-gate-card\.is-pass\.has-notes/);
+  assert.match(styleSource, /\.team-gate-card\.is-pass \.team-gate-next/);
   assert.match(styleSource, /\.team-gate-goal/);
   assert.match(styleSource, /\.team-gate-summary/);
   assert.match(styleSource, /\.team-gate-issues/);
@@ -1675,6 +2131,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   // Wave 2 (6): Strict CSP & mobile CSS check across ALL modified `web/src/` files
   for (const rel of [
     'web/src/legacy/teams.js',
+    'web/src/settings/final-gate.js',
     'web/src/settings/teams-tab.js',
     'web/src/legacy/message-cache.js',
     'web/src/legacy/usage.js',
@@ -1936,6 +2393,27 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   };
   sandbox.selectedProvider = () => 'antigravity';
   sandbox.renderMarkdown = (el, text) => { el.textContent = text; };
+  {
+    const originalDateTime = sandbox.dateTime;
+    sandbox.dateTime = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit'});
+    const unixMs = 1796435940000;
+    const expected = sandbox.dateTime.format(new Date(unixMs));
+    assert.notEqual(expected, '03:00');
+    for (const timestamp of [1796435940, '1796435940.25', unixMs, String(unixMs), new Date(unixMs).toISOString()]) {
+      const ms = timestamp === '1796435940.25' ? unixMs + 250 : unixMs;
+      assert.equal(sandbox.parseMessageTimeMs(timestamp), ms);
+      const user = sandbox.messageNode({role: 'user', text: '消息', timestamp});
+      assert.ok(collectByClass(user, 'message-head')[0].children.some((el) => el.textContent === expected));
+      assert.equal(collectByClass(sandbox.processEntry({timestamp}), 'process-time')[0].textContent, '[' + expected + ']');
+      const step = makeEl('summary');
+      sandbox.decorateTeamStepSummary(step, {timestamp, team_meta: {role_id: 'lead', host: 'codex'}});
+      assert.equal(collectByClass(step, 'team-step-time')[0].textContent, expected);
+    }
+    for (const timestamp of ['invalid', '', '0', '1'.repeat(30), NaN, Infinity, null]) {
+      assert.equal(sandbox.parseMessageTimeMs(timestamp), 0);
+    }
+    sandbox.dateTime = originalDateTime;
+  }
   const leadInter = sandbox.messageNode({
     role: 'assistant',
     phase: 'final_answer',
@@ -2019,6 +2497,165 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assert.equal(opsInter.children[0].open, true);
   assert.equal(scrolledIntoView, true);
   assert.ok(opsInter.classList.contains('team-gate-highlight'));
+
+  {
+    const messages = makeConversationEl('div');
+    const makeText = (text) => Object.assign(makeConversationEl('#text'), {nodeType: 3, textContent: text});
+    const selected = 'team-orchestration';
+    const task = {session_id: selected, status: 'completed', team: {enabled: true, status: 'idle'}};
+    const foldScope = vm.createContext({
+      messages, selected, tasks: [task], messageNodes: new Map(), finalOnly: false,
+      conversationScroller: {beforeRender() {}, afterRender() {}},
+      $: (id) => id === 'messages' ? messages : null,
+      document: {createElement: makeConversationEl, createTextNode: makeText},
+      dateTime: new Intl.DateTimeFormat('zh-CN'),
+      numberFormat: new Intl.NumberFormat('zh-CN'),
+      hostIcon: () => makeConversationEl('span'),
+      providerName: (host) => host,
+      assistantLabel() {},
+      selectedProvider: () => 'codex',
+      renderMarkdown: (el, text) => el.append(makeText(text)),
+      optimisticItems: () => [],
+      setTimeout: () => 1,
+      clearTimeout() {},
+    });
+    vm.runInContext(legacy('usage.js', 'teams.js', 'messages.js', 'conversation.js', 'ui-polish.js'), foldScope);
+    foldScope.renderTeamFlowBar = () => {};
+    const user = {role: 'user', text: '请验收'};
+    const event = (kind, meta) => ({role: 'assistant', phase: 'final_answer', text: kind, team_meta: {kind, ...meta}});
+    const handoff = event('handoff');
+    const step = {...event('role_reply', {is_intermediate: true, duration_ms: 8000, tokens: 2000}), text: '编排正文命中词'};
+    const plan = {role: 'assistant', kind: 'plan', text: '本轮分工'};
+    const gate = (gate_verdict) => event('gate', {gate_verdict, is_intermediate: true});
+    const final = {...event('role_reply'), text: '交付完成'};
+    const render = (items) => { foldScope.serverMessages = items; foldScope.renderConversation(); };
+    const at = (index) => messages.querySelector(`[data-scroll-key="server-${index}"]`);
+
+    render([user, handoff, step, plan, gate('PASS'), gate('REJECT'), final]);
+    let [group] = collectByClass(messages, 'team-orchestration-group');
+    let [summary, body] = group.children;
+    assert.deepEqual(messages.children, [at(0), group, at(6)]);
+    assert.equal(group.tagName, 'DETAILS');
+    assert.equal(group.open, false);
+    assert.equal(summary.tagName, 'SUMMARY');
+    assert.match(collectText(summary), /编排过程.*5 项.*8\.0秒.*2K tok/);
+    assert.deepEqual(body.children, [at(1), at(2), at(3), at(4), at(5)]);
+    assert.ok(at(3).classList.contains('team-plan-card'));
+    assert.doesNotMatch(at(6).className, /\bprocess\b/);
+
+    const protectedItems = [
+      event('checkpoint', {is_intermediate: true}), gate('FUSE_WARNING'), gate('ACCEPTED'), gate('ERROR'), gate('NEEDS_REVIEW'),
+      event('mode_divider', {is_intermediate: true}), {...user, kind: 'user_confirmation'},
+      {role: 'assistant', kind: 'error', text: '执行失败', team_meta: {is_intermediate: true}},
+    ];
+    render([user, handoff, ...protectedItems.flatMap((item) => [item, handoff]), final]);
+    for (let i = 0; i < protectedItems.length; i++) {
+      assert.equal(at(2 + i * 2).parentNode, messages);
+    }
+    assert.equal(collectByClass(at(2 + (protectedItems.length - 1) * 2), 'team-step-details').length, 0);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, protectedItems.length + 1);
+
+    task.team.status = 'running';
+    render([user, handoff, step]);
+    const details = at(2).children[0];
+    assert.equal(group.open, true);
+    assert.match(collectText(summary), /编排进行中.*2 项/);
+    group.dispatch('toggle'); // Delayed echo of the default open.
+    assert.equal(foldScope.readFoldExpanded(group.dataset.foldKey), undefined);
+    summary.click();
+    assert.equal(group.open, false);
+    foldScope.renderConversation();
+    assert.equal(group.open, false);
+    at(2).scrollIntoView = () => {};
+    assert.equal(foldScope.scrollToTeamServerMessage(2), true);
+    assert.equal(foldScope.readFoldExpanded(group.dataset.foldKey), undefined);
+    foldScope.renderConversation(); // Refresh can beat the jump's toggle event.
+    group.dispatch('toggle');
+    assert.equal(group.open, true);
+    assert.equal(foldScope.readFoldExpanded(group.dataset.foldKey), undefined);
+    assert.equal(details.open, true);
+    assert.equal(foldScope.readFoldExpanded(details.dataset.foldKey), true);
+    const thought = {role: 'assistant', phase: 'commentary', kind: 'thinking', text: '工具处理过程'};
+    const tool = {...thought, kind: 'tool', text: '工具检查完成'};
+    render([user, handoff, step, plan, thought, tool]);
+    assert.equal(messages.children[1], group);
+    assert.equal(group.open, true);
+    assert.equal(at(2).children[0], details);
+    assert.equal(details.open, true);
+    assert.equal(at(5).className, 'process-entry');
+    assert.match(collectText(summary), /编排进行中.*5 项/);
+    render([user, handoff, {...step, text: '编排正文命中词 · 已更新'}, plan, thought, tool, final]);
+    assert.equal(group.open, false); // The final reply can arrive before the idle status.
+    group.dispatch('toggle');
+    assert.equal(foldScope.readFoldExpanded(group.dataset.foldKey), false);
+    task.team.status = 'idle';
+    foldScope.renderConversation();
+    assert.equal(group.open, false);
+    const target = at(2);
+    const updatedDetails = target.children[0];
+    assert.equal(updatedDetails.open, true);
+    assert.match(collectText(summary), /编排过程.*5 项/);
+
+    foldScope.messageNodes.delete(group.dataset.foldKey);
+    foldScope.renderConversation();
+    [group] = collectByClass(messages, 'team-orchestration-group');
+    [summary] = group.children;
+    assert.equal(group.open, false);
+    summary.click();
+    foldScope.renderConversation();
+    assert.equal(group.open, true);
+    summary.click();
+    updatedDetails.children[0].click();
+    foldScope.renderConversation();
+    assert.equal(group.open, false);
+    assert.equal(updatedDetails.open, false);
+    let scrolled = false;
+    target.scrollIntoView = (options) => {
+      assert.equal(group.open, true);
+      assert.equal(updatedDetails.open, true);
+      assert.equal(options.block, 'center');
+      scrolled = true;
+    };
+    assert.equal(foldScope.scrollToTeamServerMessage(2, true), true);
+    assert.ok(scrolled);
+    foldScope.renderConversation();
+    assert.equal(group.open, true);
+    assert.equal(foldScope.readFoldExpanded(group.dataset.foldKey), true);
+    assert.equal(foldScope.readFoldExpanded(updatedDetails.dataset.foldKey), true);
+    assert.ok(target.classList.contains('team-gate-highlight'));
+    foldScope.messageNodes.clear();
+    foldScope.renderConversation();
+    const [restoredGroup] = collectByClass(messages, 'team-orchestration-group');
+    assert.equal(restoredGroup.open, true);
+    assert.equal(at(2).children[0].open, true);
+
+    // A body hit opens both details even when neither summary contains the search text.
+    restoredGroup.children[0].click();
+    at(2).children[0].children[0].click();
+    vm.runInContext('chatSearchOpen = true', foldScope);
+    assert.equal(foldScope.setChatSearchQuery('已更新', {scroll: false}), 1);
+    assert.equal(restoredGroup.open, true);
+    assert.equal(at(2).children[0].open, true);
+    restoredGroup.dispatch('toggle');
+    assert.equal(collectByClass(at(2), 'chat-search-hit')[0].textContent, '已更新');
+
+    foldScope.setChatSearchQuery('');
+    restoredGroup.children[0].click();
+    const processDetails = at(4).querySelector('.process-details');
+    assert.equal(processDetails.open, false);
+    let processScrolled = false;
+    at(5).scrollIntoView = () => {
+      assert.equal(restoredGroup.open, true);
+      assert.equal(processDetails.open, true);
+      processScrolled = true;
+    };
+    assert.equal(foldScope.scrollToTeamServerMessage(5, true), true);
+    assert.ok(processScrolled);
+
+    render([user, handoff, final, user, thought, tool, final]);
+    assert.equal(at(4).parentNode, messages);
+    assert.equal(collectByClass(at(4), 'process-entry').length, 2);
+  }
 
   const planningReply = {
     role: 'assistant', phase: 'final_answer', text: '方案已完成',
@@ -2146,7 +2783,479 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assert.deepEqual(activeLevelNodes.map(roleBadges), [['2-2'], ['1-2']]);
   assert.deepEqual(activeLevelNodes.map(actionBadges), [['代码审查'], ['只读调研']]);
   assert.deepEqual(collectByClass(levelFlowBar, 'team-flow-parallel-pill').map(roleBadges), [['2-2'], ['1-2']]);
+  // Default entry and highest coordinator are distinct standby roles.
+  const escalationTask = {...levelTask, team: {...levelTask.team, entry_role: '2-2', coordinator_role: '3-1'}};
+  sandbox.tasks = [escalationTask];
+  sandbox.serverMessages = [];
+  sandbox.renderTeamFlowBar(escalationTask);
+  const standbyLabels = () => collectByClass(levelFlowBar, 'team-flow-node-subtext').map((n) => n.textContent);
+  assert.deepEqual(standbyLabels(), ['按需委派', '按需委派', '@2-2 · 一线入口', '@3-1 · 最高总控', '按需委派']);
+  for (const entry of ['', 'architect']) {
+    sandbox.renderTeamFlowBar({...escalationTask, team: {...escalationTask.team, entry_role: entry}});
+    assert.ok(!standbyLabels().some((label) => label.includes('一线入口')));
+    assert.ok(standbyLabels().includes('@3-1 · 最高总控'));
+  }
+
+  const escalationEvent = {
+    role: 'assistant', text: '交接跨端改动',
+    team_meta: {kind: 'handoff', from_mention: '2-2', to_mention: '3-1'},
+  };
+  for (const marker of [
+    {escalated: true, phase_label: '方案规划'},
+    {action_mode: 'escalate'},
+    {phase_label: '升级总控'},
+  ]) {
+    const event = {...escalationEvent, team_meta: {...escalationEvent.team_meta, ...marker}};
+    const card = sandbox.renderTeamEventCard(event, escalationTask.session_id);
+    assert.match(card.className, /\bis-escalate\b/);
+    assert.deepEqual(roleBadges(card), ['2-2', '3-1']);
+    assert.deepEqual(collectByClass(card, 'team-escalate-badge').map((n) => n.textContent), ['升级总控']);
+    const model = sandbox.buildTeamFlowModel(escalationTask, [{role: 'user'}, reviewReply, event, planningReply]);
+    assert.equal(model.nodes.find((node) => node.type === 'arrow').escalate, true);
+    const summary = makeEl('summary');
+    sandbox.decorateTeamStepSummary(summary, {...reviewReply, team_meta: {...reviewReply.team_meta, ...marker}});
+    assert.deepEqual(roleBadges(summary), ['2-2']);
+    assert.deepEqual(actionBadges(summary), ['升级总控']);
+    const head = makeEl();
+    sandbox.decorateTeamAssistantHead(head, makeEl(), {...planningReply, team_meta: {
+      ...planningReply.team_meta, phase_label: '', ...marker,
+    }}, false);
+    assert.deepEqual(roleBadges(head), ['3-1']);
+    assert.deepEqual(actionBadges(head), ['升级总控']);
+  }
+
+  const escalatedHandoff = {...escalationEvent, team_meta: {...escalationEvent.team_meta, escalated: true}};
+  sandbox.serverMessages = [{role: 'user'}, reviewReply, escalationEvent, planningReply];
+  sandbox.renderTeamFlowBar(escalationTask);
+  const [initialArrow] = collectByClass(levelFlowBar, 'team-flow-arrow');
+  assert.equal(initialArrow.textContent, '→');
+  sandbox.serverMessages[2] = escalatedHandoff;
+  sandbox.renderTeamFlowBar(escalationTask);
+  const [escalationArrow] = collectByClass(levelFlowBar, 'team-flow-arrow');
+  assert.notEqual(escalationArrow, initialArrow);
+  assert.match(escalationArrow.className, /\bis-escalate\b/);
+  assert.equal(escalationArrow.textContent, '升级总控 →');
+  assert.equal(escalationArrow.title, '升级总控 · 交接跨端改动');
+  const arrow = {type: 'arrow', title: escalationArrow.title};
+  assert.notEqual(sandbox.buildTeamFlowNodesKey([arrow]), sandbox.buildTeamFlowNodesKey([{...arrow, escalate: true}]));
+  const [takeoverNode] = collectByClass(levelFlowBar, 'team-flow-node').filter((node) => node.className.includes('is-escalate'));
+  assert.deepEqual(roleBadges(takeoverNode), ['3-1']);
+  assert.deepEqual(actionBadges(takeoverNode), ['升级总控']);
+  sandbox.renderTeamFlowBar(escalationTask);
+  assert.equal(collectByClass(levelFlowBar, 'team-flow-arrow')[0], escalationArrow, '升级元数据未变时复用流转箭头');
+
+  sandbox.serverMessages.pop();
+  for (const teamState of [
+    {status: 'running', active_role_id: 'architect'},
+    {status: 'paused_checkpoint', checkpoint: {blocked_role_id: 'architect'}},
+  ]) {
+    sandbox.renderTeamFlowBar({...escalationTask, team: {...escalationTask.team, ...teamState}});
+    assert.equal(collectByClass(levelFlowBar, 'team-flow-arrow')[0].textContent, '升级总控 →');
+    const [node] = collectByClass(levelFlowBar, 'team-flow-node').filter((node) => node.className.includes('is-escalate'));
+    assert.deepEqual(roleBadges(node), ['3-1']);
+    assert.deepEqual(actionBadges(node), ['升级总控']);
+  }
+  sandbox.serverMessages[2] = escalationEvent;
+  sandbox.renderTeamFlowBar({...escalationTask, team: {...escalationTask.team, status: 'running', active_role_id: 'architect'}});
+  assert.equal(collectByClass(levelFlowBar, 'team-flow-arrow')[0].textContent, '→');
+  assert.deepEqual(collectByClass(levelFlowBar, 'team-escalate-badge'), []);
   sandbox.$ = prevLevelDollar;
+
+  const guardConfig = sandbox.defaultFallbackTeamConfig();
+  assert.equal(guardConfig.max_role_cycles, 3);
+  delete guardConfig.max_role_cycles;
+  const guardEditor = sandbox.buildCompactTeamEditor(guardConfig, () => {});
+  const [cycleLabel, hopsLabel] = collectByClass(guardEditor, 'draft-team-limit-item');
+  assert.match(cycleLabel.title, /返修闭环连续无实质进展/);
+  assert.equal(hopsLabel.title, '有实际产出的推进波次不扣减该预算；仅失败、空写或返修波次计入（1–40 波），触顶后可一键追加');
+  assert.equal(cycleLabel.children[0].textContent, '连续无进展熔断');
+  assert.equal(hopsLabel.children[0].textContent, '非产出波次预算');
+  assert.equal(hopsLabel.children[2].textContent, '波');
+  const cycleInput = cycleLabel.children[1];
+  assert.equal(cycleInput.value, '3');
+  cycleInput.value = '0';
+  cycleInput.dispatch('input');
+  assert.equal(guardConfig.max_role_cycles, 0);
+  const hopsInput = hopsLabel.children[1];
+  assert.equal(hopsInput.min, '1');
+  assert.equal(hopsInput.max, '40');
+  for (const blank of ['', '   ']) {
+    guardConfig.max_role_cycles = 0;
+    guardConfig.max_hops = 9;
+    cycleInput.value = blank;
+    cycleInput.dispatch('input');
+    hopsInput.value = blank;
+    hopsInput.dispatch('input');
+    assert.equal(guardConfig.max_role_cycles, 3);
+    assert.equal(guardConfig.max_hops, 20);
+  }
+
+  // 8. `hop_limit_guard` and `convergence_guard` checkpoint UI, summaries, and flow-model paused states
+  const hopLimitTask = {
+    session_id: 'team-hop',
+    provider: 'codex',
+    status: 'completed',
+    team: {
+      enabled: true,
+      name: '动态多角色协作',
+      mode: 'dynamic',
+      status: 'paused_checkpoint',
+      roles: [
+        {id: 'lead', mention: 'lead', name: '主控架构师', host: 'codex', color: 'violet'},
+        {id: 'coder', mention: 'coder', name: '编码工程师', host: 'codex', color: 'blue'},
+      ],
+      checkpoint: {
+        checkpoint_id: 'cp-hop-1',
+        kind: 'hop_limit_guard',
+        next_role_id: 'coder',
+        next_role_name: '编码工程师',
+        next_role_mention: 'coder',
+        hop_count: 20,
+        hop_limit: 20,
+        pending_count: 2,
+        reason: '本轮已达到 20 波调度上限，仍有 2 项待派发任务。',
+      },
+    },
+  };
+  sandbox.tasks = [hopLimitTask];
+
+  const hopCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    text: '本轮已达到 20 波调度上限，仍有 2 项待派发任务。',
+    team_meta: {
+      kind: 'checkpoint',
+      checkpoint_kind: 'hop_limit_guard',
+      checkpoint_id: 'cp-hop-1',
+      next_role_id: 'coder',
+      next_role_name: '编码工程师',
+      next_role_mention: 'coder',
+      hop_count: 20,
+      hop_limit: 20,
+      pending_count: 2,
+      reason: '本轮已达到 20 波调度上限，仍有 2 项待派发任务。',
+    },
+  }, 'team-hop');
+  assert.match(hopCard.className, /team-checkpoint-card is-warning/);
+  assert.equal(
+    collectByClass(hopCard, 'team-checkpoint-title')[0].textContent,
+    '非产出波次预算已达上限（20/20 波）· 确认是否追加（@coder）',
+  );
+  assert.match(collectText(hopCard), /本轮已达到 20 波调度上限，仍有 2 项待派发任务。/);
+  const hopBtns = collectButtons(hopCard);
+  assert.equal(hopBtns.length, 1);
+  assert.equal(hopBtns[0].className, 'send');
+  assert.equal(hopBtns[0].textContent, '放行继续执行（@coder）');
+
+  fetchCalls.length = 0;
+  hopBtns[0].click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, '/api/sessions/team-hop/team');
+  assert.deepEqual(fetchCalls[0].opts.body, {
+    action: 'continue_checkpoint',
+    note: '',
+    checkpoint_id: 'cp-hop-1',
+  });
+
+  const hopFallbackCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    team_meta: {
+      kind: 'checkpoint',
+      checkpoint_kind: 'hop_limit_guard',
+      checkpoint_id: 'cp-hop-1',
+      next_role_mention: 'coder',
+    },
+  }, 'team-hop');
+  assert.equal(
+    collectByClass(hopFallbackCard, 'team-checkpoint-title')[0].textContent,
+    '非产出波次预算已达上限 · 确认是否追加（@coder）',
+  );
+  assert.match(
+    collectText(hopFallbackCard),
+    /本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。/,
+  );
+
+  // Historical hop_limit_guard card hides its action button
+  sandbox.tasks = [{
+    ...hopLimitTask,
+    team: {...hopLimitTask.team, checkpoint: {...hopLimitTask.team.checkpoint, checkpoint_id: 'cp-hop-2'}},
+  }];
+  const historicalHopCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    team_meta: {
+      kind: 'checkpoint',
+      checkpoint_kind: 'hop_limit_guard',
+      checkpoint_id: 'cp-hop-1',
+      next_role_mention: 'coder',
+      hop_count: 20,
+      hop_limit: 20,
+    },
+  }, 'team-hop');
+  assert.equal(collectButtons(historicalHopCard).length, 0);
+
+  sandbox.tasks = [{...hopLimitTask, team: {...hopLimitTask.team, status: 'running'}}];
+  const resumedHopCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    team_meta: {
+      kind: 'checkpoint',
+      checkpoint_kind: 'hop_limit_guard',
+      checkpoint_id: 'cp-hop-1',
+      next_role_mention: 'coder',
+      hop_count: 20,
+      hop_limit: 20,
+    },
+  }, 'team-hop');
+  assert.equal(collectButtons(resumedHopCard).length, 0);
+
+  // `teamStateSummaryText` for hop_limit_guard, convergence_guard, and preserved kinds
+  assert.equal(
+    sandbox.teamStateSummaryText(hopLimitTask),
+    '本轮非产出波次已消耗 20/20 波预算并已暂停，点击上方「放行继续执行」可继续派发 @coder，或在下方输入指令收口。',
+  );
+  assert.equal(
+    sandbox.teamStateSummaryText({
+      ...hopLimitTask,
+      team: {
+        ...hopLimitTask.team,
+        checkpoint: {checkpoint_id: 'cp-hop-nolimit', kind: 'hop_limit_guard', next_role_mention: 'coder'},
+      },
+    }),
+    '本轮非产出波次已消耗完当前预算并已暂停，点击上方「放行继续执行」可继续派发 @coder，或在下方输入指令收口。',
+  );
+  assert.equal(
+    sandbox.teamStateSummaryText({
+      ...hopLimitTask,
+      team: {
+        ...hopLimitTask.team,
+        checkpoint: {checkpoint_id: 'cp-hop-minimal', kind: 'hop_limit_guard'},
+      },
+    }),
+    '本轮非产出波次已消耗完当前预算并已暂停，点击上方「放行继续执行」可继续执行待派发任务，或在下方输入指令收口。',
+  );
+
+  const convergenceTask = {
+    ...hopLimitTask,
+    team: {
+      ...hopLimitTask.team,
+      checkpoint: {
+        checkpoint_id: 'cp-conv-1',
+        kind: 'convergence_guard',
+        next_role_id: 'coder',
+        next_role_name: '编码工程师',
+        next_role_mention: 'coder',
+        stall_count: 3,
+        stall_kind: 'role_stall',
+        reason: '编码工程师连续 3 轮未产生实质新进展。',
+      },
+    },
+  };
+  assert.equal(
+    sandbox.teamStateSummaryText(convergenceTask),
+    '角色 @coder 连续 3 轮未见新进展已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。',
+  );
+  assert.equal(
+    sandbox.teamStateSummaryText({
+      ...convergenceTask,
+      team: {
+        ...convergenceTask.team,
+        checkpoint: {kind: 'convergence_guard', next_role_name: '编码工程师'},
+      },
+    }),
+    '角色「编码工程师」连续多轮未见新进展已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。',
+  );
+  assert.equal(
+    sandbox.teamStateSummaryText({
+      ...convergenceTask,
+      team: {
+        ...convergenceTask.team,
+        checkpoint: {kind: 'convergence_guard'},
+      },
+    }),
+    '当前角色连续多轮未见新进展已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。',
+  );
+  assert.equal(
+    sandbox.teamStateSummaryText({
+      ...hopLimitTask,
+      team: {
+        ...hopLimitTask.team,
+        checkpoint: {kind: 'stage_confirm', completed_role_name: '架构设计', next_role_mention: 'coder'},
+      },
+    }),
+    '阶段「架构设计」已完成，可点击上方「确认并继续」交由 @coder，或在下方补充说明。',
+  );
+
+  // `buildTeamFlowModel` paused node subtext, next_role_id fallback, and headlines
+  sandbox.serverMessages = [];
+  const hopFlowModel = sandbox.buildTeamFlowModel(hopLimitTask, []);
+  const hopPausedNode = hopFlowModel.nodes.find((n) => n.state === 'paused');
+  assert.equal(hopPausedNode.role_id, 'coder');
+  assert.equal(hopPausedNode.subtext, '预算触顶 · 待追加');
+  assert.equal(hopFlowModel.headline, '已暂停：本轮非产出波次预算已达上限，待确认追加放行「编码工程师」');
+
+  for (const scenario of [
+    {
+      fields: {hop_limit_kind: 'budget', hop_count: 20, hop_limit: 20, total_hop_count: 36},
+      title: '非产出波次预算已达上限（20/20 波，累计 36 波）· 确认是否追加（@coder）',
+      detail: '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。',
+      summary: '有效产出波次已免扣预算（累计 36 波），本轮非产出波次已消耗 20/20 波预算并已暂停',
+      subtext: '预算触顶 · 待追加',
+      headline: '已暂停：本轮非产出波次预算已达上限，待确认追加放行「编码工程师」',
+    },
+    {
+      fields: {hop_limit_kind: 'safety_cap', hop_count: 80, hop_limit: 80, total_hop_count: 80},
+      title: '累计执行已达安全上限（80/80 波）· 确认是否继续（@coder）',
+      detail: '本轮累计执行已达安全上限，已保留待派发任务等待你确认追加执行窗口。',
+      summary: '本轮累计已执行 80/80 波并已暂停',
+      subtext: '安全上限触顶 · 待追加',
+      headline: '已暂停：本轮累计执行已达安全上限，待确认追加放行「编码工程师」',
+    },
+  ]) {
+    const checkpoint = {...hopLimitTask.team.checkpoint, reason: '', ...scenario.fields};
+    const pausedTask = {...hopLimitTask, team: {...hopLimitTask.team, checkpoint}};
+    sandbox.tasks = [pausedTask];
+    const card = sandbox.renderTeamEventCard({
+      role: 'assistant',
+      team_meta: {...checkpoint, kind: 'checkpoint', checkpoint_kind: checkpoint.kind},
+    }, pausedTask.session_id);
+    assert.equal(collectByClass(card, 'team-checkpoint-title')[0].textContent, scenario.title);
+    assert.equal(collectByClass(card, 'team-checkpoint-body')[0].children[1].textContent, scenario.detail);
+    assert.equal(collectButtons(card)[0].textContent, '放行继续执行（@coder）');
+    assert.equal(
+      sandbox.teamStateSummaryText(pausedTask),
+      `${scenario.summary}，点击上方「放行继续执行」可继续派发 @coder，或在下方输入指令收口。`,
+    );
+    const flow = sandbox.buildTeamFlowModel(pausedTask, []);
+    assert.equal(flow.nodes.find((n) => n.state === 'paused').subtext, scenario.subtext);
+    assert.equal(flow.headline, scenario.headline);
+  }
+
+  // Also verify role resolution via `next_role_id` when mention/name are omitted
+  const hopByIdModel = sandbox.buildTeamFlowModel({
+    ...hopLimitTask,
+    team: {
+      ...hopLimitTask.team,
+      checkpoint: {kind: 'hop_limit_guard', next_role_id: 'coder'},
+    },
+  }, []);
+  const hopByIdNode = hopByIdModel.nodes.find((n) => n.state === 'paused');
+  assert.equal(hopByIdNode.role_id, 'coder');
+  assert.equal(hopByIdNode.role_name, '编码工程师');
+  assert.equal(hopByIdNode.mention, 'coder');
+  assert.equal(hopByIdNode.subtext, '预算触顶 · 待追加');
+
+  const convFlowModel = sandbox.buildTeamFlowModel(convergenceTask, []);
+  const convPausedNode = convFlowModel.nodes.find((n) => n.state === 'paused');
+  assert.equal(convPausedNode.role_id, 'coder');
+  assert.equal(convPausedNode.subtext, '连续无进展 · 已止损');
+  assert.equal(convFlowModel.headline, '已暂停：「编码工程师」连续无进展已止损，等待介入或放行');
+
+  sandbox.tasks = [convergenceTask];
+  const convergenceCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    team_meta: {
+      ...convergenceTask.team.checkpoint,
+      kind: 'checkpoint',
+      checkpoint_kind: 'convergence_guard',
+    },
+  }, 'team-hop');
+  assert.equal(collectByClass(convergenceCard, 'team-checkpoint-title')[0].textContent,
+    '连续 3 轮无进展 · 已暂停（@coder）');
+  assert.ok(collectText(convergenceCard).includes(convergenceTask.team.checkpoint.reason));
+  const convergenceButtons = collectButtons(convergenceCard);
+  assert.deepEqual(convergenceButtons.map((btn) => btn.textContent), ['继续执行下一轮（@coder）']);
+  fetchCalls.length = 0;
+  convergenceButtons[0].click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, '/api/sessions/team-hop/team');
+  assert.deepEqual(fetchCalls[0].opts.body, {
+    action: 'continue_checkpoint',
+    note: '',
+    checkpoint_id: 'cp-conv-1',
+  });
+
+  const legacyConvergenceTask = {
+    ...convergenceTask,
+    team: {...convergenceTask.team, checkpoint: {kind: 'convergence_guard'}},
+  };
+  const legacyConvergenceCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    team_meta: {kind: 'checkpoint', checkpoint_kind: 'convergence_guard'},
+  }, 'team-hop');
+  assert.equal(collectByClass(legacyConvergenceCard, 'team-checkpoint-title')[0].textContent,
+    '连续无进展 · 自动止损暂停（@成员）');
+  assert.match(collectText(legacyConvergenceCard), /当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。/);
+  const legacyConvergenceFlow = sandbox.buildTeamFlowModel(legacyConvergenceTask, []);
+  assert.equal(legacyConvergenceFlow.nodes.find((n) => n.state === 'paused').subtext, '连续无进展 · 已止损');
+  assert.equal(legacyConvergenceFlow.headline, '已暂停：「成员」连续无进展已止损，等待介入或放行');
+
+  for (const stallCount of [3, undefined]) {
+    const checkpoint = {
+      ...convergenceTask.team.checkpoint,
+      stall_kind: 'rework_loop',
+      stall_count: stallCount,
+      reason: '',
+    };
+    const task = {...convergenceTask, team: {...convergenceTask.team, checkpoint}};
+    const card = sandbox.renderTeamEventCard({
+      role: 'assistant',
+      team_meta: {...checkpoint, kind: 'checkpoint', checkpoint_kind: 'convergence_guard'},
+    }, task.session_id);
+    const title = stallCount
+      ? '连续 3 轮返修未收敛 · 已暂停（@coder）'
+      : '返修闭环未收敛 · 自动止损暂停（@coder）';
+    assert.equal(collectByClass(card, 'team-checkpoint-title')[0].textContent, title);
+    assert.match(collectText(card), /返修闭环连续多轮未收敛，已自动暂停。/);
+    const rounds = stallCount ? ' 3 ' : '多';
+    assert.equal(sandbox.teamStateSummaryText(task),
+      `返修闭环连续${rounds}轮未收敛已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。`);
+    const flow = sandbox.buildTeamFlowModel(task, []);
+    assert.equal(flow.nodes.find((n) => n.state === 'paused').subtext, '返修未收敛 · 已止损');
+    assert.equal(flow.headline, '已暂停：「编码工程师」返修未收敛已止损，等待介入或放行');
+  }
+
+  const markup = '<img src="invalid" onerror="alert(1)">';
+  const guardFlowBar = makeEl('section');
+  const originalDollar = sandbox.$;
+  sandbox.$ = (id) => id === 'team-flow-bar' ? guardFlowBar : null;
+  for (const pausedTask of [hopLimitTask, convergenceTask]) {
+    const cp = {...pausedTask.team.checkpoint, next_role_name: markup, next_role_mention: markup};
+    const task = {...pausedTask, team: {...pausedTask.team, checkpoint: cp}};
+    const card = sandbox.renderTeamEventCard({
+      role: 'assistant',
+      text: markup,
+      team_meta: {...cp, kind: 'checkpoint', checkpoint_kind: cp.kind, reason: '备用说明'},
+    }, task.session_id);
+    assert.ok(collectByClass(card, 'team-checkpoint-title')[0].textContent.includes(markup));
+    assert.equal(collectByClass(card, 'team-checkpoint-body')[0].children[1].textContent, markup);
+    assert.deepEqual(findAllElements(card, (el) => el.tagName === 'IMG'), []);
+    assert.ok(sandbox.teamStateSummaryText(task).includes(`@${markup}`));
+    sandbox.renderTeamFlowBar(task);
+    const headline = collectByClass(guardFlowBar, 'team-flow-headline')[0];
+    assert.ok(headline.textContent.includes(markup));
+    assert.deepEqual(findAllElements(headline, (el) => el.tagName === 'IMG'), []);
+  }
+  sandbox.$ = originalDollar;
+
+  const stageFlowModel = sandbox.buildTeamFlowModel({
+    ...hopLimitTask,
+    team: {
+      ...hopLimitTask.team,
+      checkpoint: {kind: 'stage_confirm', next_role_id: 'coder', next_role_name: '编码工程师', next_role_mention: 'coder'},
+    },
+  }, []);
+  assert.equal(stageFlowModel.nodes.find((n) => n.state === 'paused').subtext, '等待确认继续');
+  assert.equal(stageFlowModel.headline, '已暂停：等待「编码工程师」确认或连接桌面端');
+
+  const harnessFlowModel = sandbox.buildTeamFlowModel({
+    ...hopLimitTask,
+    team: {
+      ...hopLimitTask.team,
+      checkpoint: {kind: 'harness_unavailable', blocked_role_id: 'coder', blocked_role_name: '编码工程师', blocked_role_mention: 'coder'},
+    },
+  }, []);
+  assert.equal(harnessFlowModel.nodes.find((n) => n.state === 'paused').subtext, '等待桌面端/切换 CLI');
+  assert.equal(harnessFlowModel.headline, '已暂停：等待「编码工程师」确认或连接桌面端');
 
   console.log('test_teams_ui.cjs OK');
 })().catch((err) => {

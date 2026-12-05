@@ -229,10 +229,13 @@ _PYTHON_IDENTITY_KEYS = (
     'LOGO_BUNDLE_ID',
 )
 
+_READ_SESSION_SCRIPT = 'scripts/read_session.py'
+
 # Top-level runtime helper scripts carrying default data directory / env var constants.
 _TOP_LEVEL_SCRIPT_PATHS = (
     'scripts/run-python.sh',
     'scripts/trae_hook_client.py',
+    _READ_SESSION_SCRIPT,
 )
 
 # Relative paths of legacy plugin hook clients (kept for callers/tests inspecting legacy layout).
@@ -257,6 +260,7 @@ def _plugin_dir_specs_for_target(target_spec):
                 'scripts/hook_client.py',
                 'scripts/relay_launcher.py',
                 'scripts/run-python.sh',
+                _READ_SESSION_SCRIPT,
                 '.mcp.json',
             ),
             'manifest_rewrites': (
@@ -275,6 +279,7 @@ def _plugin_dir_specs_for_target(target_spec):
             'client_files': (
                 'scripts/claude_hook_client.py',
                 'scripts/run-python.sh',
+                _READ_SESSION_SCRIPT,
             ),
             'manifest_rewrites': (
                 (
@@ -291,6 +296,7 @@ def _plugin_dir_specs_for_target(target_spec):
             'client_files': (
                 'scripts/antigravity_hook_client.py',
                 'scripts/run-python.sh',
+                _READ_SESSION_SCRIPT,
                 'sidecars/app_bridge/bridge_client.py',
             ),
             'manifest_rewrites': (
@@ -555,6 +561,15 @@ def _rewrite_plugin_client_text(source, profile, *, from_spec=None):
     return source.replace(new_rel, old_rel).replace(new_env, old_env)
 
 
+def _rewrite_runtime_helper(path, source, profile, from_spec):
+    if path == _READ_SESSION_SCRIPT:
+        # This client probes all identities. Only change its preferred profile directory.
+        spec = IDENTITY_PROFILES[profile]
+        data_dir = f"{spec['DATA_DIR_PARENT']}/{spec['DATA_DIR_NAME']}"
+        return re.sub(r"^DEFAULT_DATA_DIR = '[^']*'$", f'DEFAULT_DATA_DIR = {data_dir!r}', source, flags=re.MULTILINE)
+    return _rewrite_plugin_client_text(source, profile, from_spec=from_spec)
+
+
 def _rewrite_manifest_text(source, pairs, profile, *, from_spec=None, label='manifest'):
     """Apply exact reversible string/regex substitutions to a JSON plugin manifest and verify JSON."""
     updated = source
@@ -637,7 +652,7 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
         p = root / rel
         if p.is_file() and not p.is_symlink():
             before = p.read_text(encoding='utf-8')
-            after = _rewrite_plugin_client_text(before, profile, from_spec=current_profile_spec)
+            after = _rewrite_runtime_helper(rel, before, profile, current_profile_spec)
             planned.append((p, before != after, after.encode('utf-8')))
 
     if include_plugins:
@@ -669,7 +684,7 @@ def apply_identity_profile(repo_root, profile='tatai', *, dry_run=False, include
                 src_file = read_dir / rel
                 if src_file.is_file() and not src_file.is_symlink():
                     before = src_file.read_text(encoding='utf-8')
-                    after = _rewrite_plugin_client_text(before, profile, from_spec=current_profile_spec)
+                    after = _rewrite_runtime_helper(rel, before, profile, current_profile_spec)
                     if rel.endswith('.json'):
                         try:
                             json.loads(after)

@@ -665,6 +665,89 @@ function mountCodexVisualizations(element,visualizations,sid){
   walk(element);
 }
 
+const MERMAID_VIEW_CACHE_MAX=128;
+const mermaidViewCache=new Map();
+
+function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey}){
+  const {dataUrl,width,height}=rendered;
+  const altText=uiText('codeBlock.mermaidAlt','Mermaid 流程图预览');
+  const zoomLabel=uiText('codeBlock.mermaidZoomAria','放大查看流程图');
+  const zoom=event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    if(typeof openLightbox==='function')openLightbox(dataUrl,altText)
+  };
+  const stage=document.createElement('div');
+  stage.className='mermaid-preview-stage';
+  const trigger=document.createElement('button');
+  trigger.type='button';
+  trigger.className='mermaid-preview-trigger';
+  trigger.setAttribute('aria-label',zoomLabel);
+  trigger.addEventListener('click',zoom);
+  const img=document.createElement('img');
+  img.className='mermaid-preview-img';
+  img.alt=altText;
+  img.decoding='async';
+  img.setAttribute('width',Math.max(1,Math.round(width)));
+  img.setAttribute('height',Math.max(1,Math.round(height)));
+  img.src=dataUrl;
+  trigger.append(img);
+  stage.append(trigger);
+  wrap.insertBefore(stage,pre);
+
+  const actions=document.createElement('div');
+  actions.className='code-block-actions';
+  const viewSwitch=document.createElement('div');
+  viewSwitch.className='mermaid-view-switch';
+  viewSwitch.setAttribute('role','group');
+  viewSwitch.setAttribute('aria-label',uiText('codeBlock.mermaidViewSwitchAria','切换流程图预览与源码'));
+  const zoomBtn=document.createElement('button');
+  zoomBtn.type='button';
+  zoomBtn.className='mermaid-zoom-btn';
+  zoomBtn.textContent=uiText('codeBlock.mermaidZoom','放大');
+  zoomBtn.setAttribute('aria-label',zoomLabel);
+  zoomBtn.addEventListener('click',zoom);
+  actions.append(viewSwitch,zoomBtn,copyBtn);
+  bar.append(actions);
+  langLabel.textContent=uiText('codeBlock.mermaidLang','mermaid · 流程图');
+  wrap.classList.add('has-mermaid-preview');
+
+  const viewButtons=new Map();
+  const syncView=view=>{
+    const isPreview=view==='preview';
+    wrap.classList.toggle('is-mermaid-preview',isPreview);
+    wrap.dataset.mermaidView=view;
+    stage.hidden=!isPreview;
+    pre.hidden=isPreview;
+    zoomBtn.hidden=!isPreview;
+    if(foldBtn)foldBtn.hidden=isPreview;
+    for(const [mode,btn] of viewButtons){
+      btn.classList.toggle('is-active',mode===view);
+      btn.setAttribute('aria-pressed',String(mode===view))
+    }
+  };
+  for(const [view,label] of [
+    ['preview',uiText('codeBlock.mermaidPreview','预览')],
+    ['source',uiText('codeBlock.mermaidSource','源码')],
+  ]){
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='mermaid-view-btn';
+    btn.textContent=label;
+    btn.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      mermaidViewCache.delete(viewKey);
+      mermaidViewCache.set(viewKey,view);
+      if(mermaidViewCache.size>MERMAID_VIEW_CACHE_MAX)mermaidViewCache.delete(mermaidViewCache.keys().next().value);
+      syncView(view)
+    });
+    viewButtons.set(view,btn);
+    viewSwitch.append(btn)
+  }
+  syncView(mermaidViewCache.get(viewKey)||'preview');
+}
+
 function enhanceMarkdownCodeBlocks(element,options={}){
   if(typeof document==='undefined'||typeof element?.querySelectorAll!=='function')return;
   const foldLimit=typeof CODE_FOLD_LINES==='number'?CODE_FOLD_LINES:28;
@@ -706,12 +789,13 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     parent.insertBefore(wrap,pre);
     wrap.append(bar,pre);
     const lineCount=rawCode?rawCode.replace(/\r?\n$/,'').split(/\r?\n/).length:0;
+    let foldBtn;
     if(!options.inPreview&&lineCount>foldLimit){
       const foldKey=(options.sessionId||'')+':code:'+(options.foldPrefix||'')+':'+index+':'+lineCount+':'+rawCode.slice(0,40);
       const expanded=typeof readFoldExpanded==='function'&&readFoldExpanded(foldKey)===true;
       wrap.classList?.add('is-foldable');
       wrap.classList?.toggle('is-collapsed',!expanded);
-      const foldBtn=document.createElement('button');
+      foldBtn=document.createElement('button');
       foldBtn.type='button';
       foldBtn.className='fold-toggle code-fold-toggle';
       foldBtn.dataset.foldKey=foldKey;
@@ -732,6 +816,19 @@ function enhanceMarkdownCodeBlocks(element,options={}){
         syncLabel(next)
       });
       wrap.append(foldBtn)
+    }
+    const language=lang.toLowerCase();
+    if(language!=='mermaid'&&language!=='mmd')continue;
+    let rendered;
+    try{
+      if(typeof Tatai==='undefined'||typeof Tatai?.mermaid?.render!=='function')continue;
+      rendered=Tatai.mermaid.render(rawCode)
+    }catch{
+      continue
+    }
+    if(rendered?.ok&&rendered.dataUrl){
+      const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
+      mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey})
     }
   }
 }

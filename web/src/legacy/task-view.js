@@ -131,6 +131,7 @@ function showTask(){
   if(!selected){
     cancelTitleEdit(false);
     if(draft){renderDraft();return}
+    if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
     $('detail-head').hidden=true;
     $('composer-area').hidden=true;
     if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(null);
@@ -142,6 +143,7 @@ function showTask(){
   if(titleEditSessionId&&titleEditSessionId!==selected)cancelTitleEdit(false);
   $('detail-head').hidden=false;
   $('composer-area').hidden=false;
+  if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(task);
   if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(task);
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
   const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
@@ -160,7 +162,12 @@ function showTask(){
   const isStalled=staleSec>=(typeof STALE_RUNNING_SECONDS==='number'?STALE_RUNNING_SECONDS:180);
   const statusEl=$('detail-status');
   const formatSubLines=list=>list.map(s=>s.name+(s.summary?'：'+s.summary:'')).join('\n');
-  if(pendingCount>0){
+  const worktreeWaitStatus=task?.worktree_wait?.status;
+  if(worktreeWaitStatus==='waiting'||worktreeWaitStatus==='dispatching'){
+    statusEl.textContent=worktreeWaitStatus==='waiting'?'等待主目录空闲':'正在启动';
+    statusEl.className='status';
+    statusEl.title=''
+  }else if(pendingCount>0){
     statusEl.textContent=uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pendingCount});
     statusEl.className='status approval';
     statusEl.title=''

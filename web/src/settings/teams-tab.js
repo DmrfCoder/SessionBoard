@@ -58,11 +58,23 @@ function normalizeSessionPolicy(value) {
   return v === 'reuse' || v === 'fresh' ? v : 'auto';
 }
 
+function findEnabledRole(roles, value) {
+  const key = String(value || '').trim().replace(/^@+/, '');
+  if (!key) return undefined;
+  const enabled = roles.filter((r) => r && r.enabled !== false);
+  return enabled.find((r) => r.mention === key) || enabled.find((r) => r.id === key);
+}
+
 function normalizeTeamDefaults(list, {isPresetList = false} = {}) {
   if (!Array.isArray(list)) return [];
   for (const entry of list) {
     const roles = isPresetList ? entry?.roles : [entry];
     if (!Array.isArray(roles)) continue;
+    if (isPresetList) {
+      const entryRole = findEnabledRole(roles, entry.entry_role);
+      const coordinator = findEnabledRole(roles, entry.coordinator_role);
+      entry.entry_role = entryRole && entryRole !== coordinator ? entryRole.mention : '';
+    }
     for (const role of roles) {
       if (!role || typeof role !== 'object') continue;
       role.session_policy = normalizeSessionPolicy(role.session_policy);
@@ -258,7 +270,10 @@ export function createTeamsTab({net, doc, onNotify}) {
     saving = true;
     banner = null;
     render();
-    const res = await saveTeamsCatalog(net, {presets, roles: roleLibrary});
+    const res = await saveTeamsCatalog(net, {
+      presets: normalizeTeamDefaults(deepClone(presets), {isPresetList: true}),
+      roles: roleLibrary,
+    });
     saving = false;
     if (!res.ok) {
       banner = {tone: 'error', text: res.data?.error || '保存失败'};
@@ -439,6 +454,7 @@ export function createTeamsTab({net, doc, onNotify}) {
           placeholder: '如：coder / verifier',
           on: {
             input: (e) => {
+              if (preset.entry_role && preset.entry_role === role.mention) preset.entry_role = role.id;
               role.mention = e.target.value.replace(/^@+/, '').trim();
               mentionChip.textContent = `@${role.mention}`;
               dirty = true;
@@ -799,9 +815,10 @@ export function createTeamsTab({net, doc, onNotify}) {
                 description: '',
                 mode: 'pipeline',
                 coordinator_role: 'agent-1',
+                entry_role: '',
                 max_hops: 6,
                 max_revisions: 2,
-                max_role_cycles: 4,
+                max_role_cycles: 3,
                 final_gate: defaultFinalGate(),
                 roles: [makeBlankRole(1), makeBlankRole(2)],
               });
@@ -879,6 +896,11 @@ export function createTeamsTab({net, doc, onNotify}) {
     }
 
     // Active Preset metadata card
+    const enabledRoles = active.roles.filter((r) => r.enabled !== false);
+    const roleOptions = enabledRoles.map((r) => [r.mention, `${r.name} (@${r.mention})${r.level ? ` 【${r.level}】` : ''}`]);
+    const coordinator = findEnabledRole(enabledRoles, active.coordinator_role)
+      || enabledRoles.find((r) => r.can_delegate) || enabledRoles[0];
+    const entryRole = findEnabledRole(enabledRoles, active.entry_role);
     const metaCard = el(
       doc,
       'div',
@@ -943,47 +965,56 @@ export function createTeamsTab({net, doc, onNotify}) {
           },
         }),
       ),
-      el(
+      active.mode === 'dynamic' ? el(
         doc,
         'div',
-        {className: 'tm-grid-3'},
-        active.mode === 'dynamic'
-          ? el(
-            doc,
-            'label',
-            {className: 'tm-field'},
-            el(doc, 'span', {className: 'tm-field-label'}, '默认主控角色'),
-            makeSelect(
-              doc,
-              active.roles.map((r) => [r.mention, `${r.name} (@${r.mention})${r.level ? ` 【${r.level}】` : ''}`]),
-              active.coordinator_role || active.roles[0]?.mention || '',
-              (v) => {
-                active.coordinator_role = v;
-                dirty = true;
-              },
-            ),
-          )
-          : el(
-            doc,
-            'div',
-            {className: 'tm-field'},
-            el(doc, 'span', {className: 'tm-field-label'}, '流水线说明'),
-            el(doc, 'div', {className: 'tm-static-hint'}, '按下方第 1 棒 → 第 N 棒依次执行；对话中仍可随时用 @角色 单独追问'),
-          ),
+        {className: 'tm-grid-2'},
         el(
           doc,
           'label',
           {className: 'tm-field'},
-          el(doc, 'span', {className: 'tm-field-label'}, '单轮最大接力次数（防死循环）'),
+          el(doc, 'span', {className: 'tm-field-label'}, '最高总控角色'),
+          makeSelect(doc, roleOptions, coordinator?.mention || '', (v) => {
+            active.coordinator_role = v;
+            dirty = true;
+          }, 'cn-select', {dataset: {teamField: 'coordinator_role'}}),
+        ),
+        el(
+          doc,
+          'label',
+          {className: 'tm-field'},
+          el(doc, 'span', {className: 'tm-field-label'}, '默认首接入口'),
+          makeSelect(doc, [['', '同最高总控'], ...roleOptions], entryRole?.mention || '', (v) => {
+            active.entry_role = v;
+            dirty = true;
+          }, 'cn-select', {dataset: {teamField: 'entry_role'}}),
+        ),
+      ) : el(
+        doc,
+        'div',
+        {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, '流水线说明'),
+        el(doc, 'div', {className: 'tm-static-hint'}, '按下方第 1 棒 → 第 N 棒依次执行；对话中仍可随时用 @角色 单独追问'),
+      ),
+      el(
+        doc,
+        'div',
+        {className: 'tm-grid-3'},
+        el(
+          doc,
+          'label',
+          {className: 'tm-field', title: '有实际产出的推进波次不计入该预算；仅失败、空写或返修波次扣减，1–40 波'},
+          el(doc, 'span', {className: 'tm-field-label'}, '非产出波次预算（有效产出免扣）'),
           el(doc, 'input', {
             type: 'number',
             className: 'cn-input',
             min: 1,
             max: 40,
-            value: active.max_hops ?? 6,
+            value: active.max_hops ?? 20,
             on: {
               input: (e) => {
-                active.max_hops = Number(e.target.value) || 6;
+                const v = Number(e.target.value.trim() || NaN);
+                active.max_hops = Number.isFinite(v) ? Math.max(1, Math.min(40, Math.round(v))) : 20;
                 dirty = true;
               },
             },
@@ -993,17 +1024,17 @@ export function createTeamsTab({net, doc, onNotify}) {
           doc,
           'label',
           {className: 'tm-field'},
-          el(doc, 'span', {className: 'tm-field-label'}, '单角色连续执行熔断上限（0=不限）'),
+          el(doc, 'span', {className: 'tm-field-label'}, '连续无进展熔断上限（0=不限）'),
           el(doc, 'input', {
             type: 'number',
             className: 'cn-input',
             min: 0,
             max: 20,
-            value: active.max_role_cycles ?? 4,
+            value: active.max_role_cycles ?? 3,
             on: {
               input: (e) => {
-                const v = Number(e.target.value);
-                active.max_role_cycles = Number.isFinite(v) ? Math.max(0, Math.min(20, Math.round(v))) : 4;
+                const v = Number(e.target.value.trim() || NaN);
+                active.max_role_cycles = Number.isFinite(v) ? Math.max(0, Math.min(20, Math.round(v))) : 3;
                 dirty = true;
               },
             },

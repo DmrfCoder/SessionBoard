@@ -51,6 +51,8 @@ class TraeAdapter(HostAdapter):
         'Trae CN.app/Contents/Resources/app/bin/trae-cn',
     )
     version_ranges = {'trae': TRAE_VERSION_RANGE}
+    supports_worktree = False
+    worktree_reason = 'TRAE 仅支持追问已有 IDE 会话，无法由看板新建或切换 Worktree。已有 Worktree 会话支持只读观测与项目归并。'
 
     def _endpoint_detections(self, cli_info, app_info):
         primary = app_info if app_info.get('installed') else (cli_info if cli_info.get('installed') else app_info)
@@ -98,25 +100,25 @@ class TraeAdapter(HostAdapter):
         }
 
     def capabilities(self, *, board=None, data_dir=None):
-        return {
-            'trae': build_endpoint_capabilities(
-                endpoint='trae',
-                host=self.host_id,
-                display_name='TRAE',
-                permission_tiers=(approval_policy.HOST,),
-                supports_followup=True,
-                supports_new_session=False,
-                supports_stop=False,
-                supports_model_switch=False,
-                supports_effort_switch=False,
-                supports_question_card=False,
-                supports_direct_app=True,
-                models=(),
-                efforts=(),
-                models_source='none',
-                notes='通过 IDE 钩子与原生扩展桥接在原对话内执行追问，沿用原对话权限与模型设置。',
-            ),
-        }
+        capabilities = build_endpoint_capabilities(
+            endpoint='trae',
+            host=self.host_id,
+            display_name='TRAE',
+            permission_tiers=(approval_policy.HOST,),
+            supports_followup=True,
+            supports_new_session=False,
+            supports_stop=False,
+            supports_model_switch=False,
+            supports_effort_switch=False,
+            supports_question_card=False,
+            supports_direct_app=True,
+            models=(),
+            efforts=(),
+            models_source='none',
+            notes='通过 IDE 钩子与原生扩展桥接在原对话内执行追问，沿用原对话权限与模型设置。',
+        )
+        capabilities.update(supports_worktree=self.supports_worktree, worktree_reason=self.worktree_reason)
+        return {'trae': capabilities}
 
     def classify_origin(self, task, **hints):
         return classify_trae()

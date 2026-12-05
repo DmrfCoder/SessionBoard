@@ -455,6 +455,10 @@ class ShareEndToEndBoardTest(unittest.TestCase):
             self.assertEqual(payload['share']['guest_name'], '小李')
             self.assertEqual(payload['share']['mode'], 'view')
 
+            code, _ = self._guest_http(ws, session, 'GET',
+                                       f'/api/sessions/{self.sid1}/messages?include_meta=1&resolve_alias=1')
+            self.assertEqual(code, 400)
+
             # Guest CANNOT read /api/sessions, other session SID_2, /api/shares, /api/approvals, or file preview.
             for forbidden in (
                 '/api/sessions',

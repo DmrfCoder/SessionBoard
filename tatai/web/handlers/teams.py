@@ -69,10 +69,11 @@ class TeamHandlers:
         self.server.bump_event_seq()
         self.send_json(200, {'ok': True, **catalog})
 
-    def handle_create_team_session(self, payload):
+    def handle_create_team_session(self, payload, *, launch=None):
+        respond = launch.respond if launch else self.send_json
         try:
             prompt = (payload.get('prompt') or '').strip()
-            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+            images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
             if not prompt and not images:
                 raise ValueError('请输入任务内容或添加图片')
             if len(prompt) > MAX_PROMPT_CHARS:
@@ -89,30 +90,40 @@ class TeamHandlers:
             team_cfg = teams.validate_team_config(raw_team)
             root, project_name = _resolve_team_workspace_root(payload)
         except PermissionError:
-            self.send_json(403, {'error': 'origin'})
+            respond(403, {'error': 'origin'})
             return
         except (ValueError, TypeError, OSError) as exc:
-            self.send_json(400, {'error': str(exc)[:300]})
+            respond(400, {'error': str(exc)[:300]})
             return
 
         uses_claude = any(r['host'] == 'claude' for r in team_cfg['roles'])
-        if uses_claude and root and not claude_launch.is_trusted(root):
+        lead_host = team_cfg['roles'][0]['host']
+        title = (prompt or '查看图片').splitlines()[0][:120]
+        requires_trust = uses_claude and root and not claude_launch.is_trusted(root)
+        if launch:
+            payload['team'] = team_cfg
+            root = launch.prepare(
+                root, 'team', title, uses_claude=uses_claude, provider=lead_host,
+                can_launch_main=not requires_trust or payload.get('trustFolder') is True or payload.get('chat') is True,
+            )
+            if root is None:
+                return
+            requires_trust = requires_trust and launch.record is None
+        if requires_trust:
             if payload.get('trustFolder') is True or payload.get('chat') is True:
                 try:
                     claude_launch.ensure_trusted_folder(root)
                 except OSError as exc:
-                    self.send_json(503, {'error': f'写入 Claude 目录信任失败：{exc}'})
+                    respond(503, {'error': f'写入 Claude 目录信任失败：{exc}'})
                     return
             else:
-                self.send_json(400, {'error': '编队中包含 Claude 角色，请先勾选“我信任这个文件夹”'})
+                respond(400, {'error': '编队中包含 Claude 角色，请先勾选“我信任这个文件夹”'})
                 return
 
-        session_id = str(uuid.uuid4())
-        lead_host = team_cfg['roles'][0]['host']
+        session_id = launch.reservation_id if launch else str(uuid.uuid4())
         now = time.time()
         adopted_paths = adopt_draft_images(images, session_id)
         image_ids = [p.name for p in adopted_paths]
-        title = (prompt or '查看图片').splitlines()[0][:120]
 
         session_row = {
             'session_id': session_id,
@@ -141,8 +152,8 @@ class TeamHandlers:
                 pass
             persist_observed(self.server)
 
-        teams.enable_team_session(session_id, team_cfg, virtual_root=True)
         try:
+            teams.enable_team_session(session_id, team_cfg, virtual_root=True)
             team_orchestrator.start_team_turn(
                 self.server,
                 session_id,
@@ -151,10 +162,20 @@ class TeamHandlers:
                 image_ids=image_ids,
             )
         except Exception as exc:
-            self.send_json(503, {'error': f'启动协同编队失败：{str(exc)[:300]}'})
+            with self.server.lock:
+                self.server.sessions.pop(session_id, None)
+                self.server.followups.pop(session_id, None)
+                mark_deleted = getattr(self.server, 'mark_observed_deleted', None)
+                if callable(mark_deleted):
+                    mark_deleted(session_id)
+                try:
+                    self.server.save_created_threads()
+                except OSError:
+                    persist_observed(self.server)
+            respond(503, {'error': f'启动协同编队失败：{str(exc)[:300]}'})
             return
 
-        self.send_json(201, {
+        respond(201, {
             'threadId': session_id,
             'hostId': 'team',
             'pending': False,
@@ -243,6 +264,10 @@ class TeamHandlers:
                 info = teams.update_team_session_config(session_id, payload.get('team') or {})
                 self.server.bump_event_seq()
                 self.send_json(200, {'ok': True, 'team': info})
+                return
+
+            if action in {'gate_accept', 'gate_rework'}:
+                self.handle_team_gate_ruling(session_id, action, payload)
                 return
 
             if action in {'acceptance_add', 'acceptance_waive', 'acceptance_reopen', 'acceptance_delete'}:
@@ -389,3 +414,50 @@ class TeamHandlers:
             self.send_json(409, {'error': str(exc)[:300]})
         except Exception as exc:
             self.send_json(503, {'error': str(exc)[:300]})
+
+    def handle_team_gate_ruling(self, session_id, action, payload):
+        note_limit = 500 if action == 'gate_accept' else 2000
+        note = payload.get('note', '')
+        gate_round = payload.get('gate_round')
+        if not isinstance(note, str) or len(note) > note_limit:
+            raise ValueError(f'备注须为不超过 {note_limit} 字的文本')
+        if gate_round is not None and (type(gate_round) is not int or gate_round <= 0):
+            raise ValueError('终验轮次须为正整数')
+
+        # Serialize rulings with the orchestrator's turn reservation on the same board.
+        with self.server.lock:
+            if not teams.is_team_session(session_id):
+                self.send_json(404, {'error': '当前会话尚未开启多 Agent 协作'})
+                return
+            if team_orchestrator.is_team_run_active(session_id):
+                raise RuntimeError('当前协同任务正在运行，请等待结束后再裁决')
+            if action == 'gate_accept':
+                try:
+                    info, changed = teams.accept_final_gate_fuse(session_id, note=note, expected_round=gate_round)
+                except KeyError:
+                    self.send_json(404, {'error': '会话不存在'})
+                    return
+                task = self.server.sessions.get(session_id)
+                if task is not None:
+                    if str(task.get('last_error') or '').startswith('终验门禁熔断，待人工裁决。'):
+                        task.pop('last_error', None)
+                    task['updated_at'] = time.time()
+                self.server.bump_event_seq()
+                status, result = 200, {'accepted': changed, 'team': info}
+            else:
+                state = (teams.get_team_session(session_id) or {}).get('state') or {}
+                gate = state.get('final_gate_state') or {}
+                if state.get('status') == 'running':
+                    raise RuntimeError('当前协同任务正在运行，请等待结束后再裁决')
+                if gate.get('status') != 'fuse_warning':
+                    raise RuntimeError('当前会话不处于终验门禁待裁决状态')
+                if gate_round is not None and gate_round != gate.get('round'):
+                    raise RuntimeError('终验状态已变化，请刷新后重试')
+                req_id = team_orchestrator.start_team_turn(
+                    self.server, session_id,
+                    prompt=teams.build_gate_rework_prompt(gate, note=note),
+                    record_user_entry=True,
+                    user_meta={'gate_rework': True, 'from_gate_round': gate.get('round')},
+                )
+                status, result = 202, {'client_request_id': req_id, 'team': teams.public_session_info(session_id)}
+        self.send_json(status, {'ok': True, **result})

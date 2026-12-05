@@ -17,13 +17,29 @@ class ActiveTeamRunsError(RuntimeError):
         self.runs = [dict(r) for r in (runs or ())]
 
 
-def _open_readonly_teams_db(db_path):
-    resolved = db_path.resolve()
-    base_uri = resolved.as_uri()
+def _query_team_session_rows(db_path):
+    base_uri = db_path.resolve().as_uri()
+
+    def query(uri):
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA query_only=ON')
+            return conn.execute(
+                'SELECT root_session_id, config_json, state_json, updated_at '
+                'FROM team_sessions ORDER BY updated_at DESC'
+            ).fetchall()
+
     try:
-        return sqlite3.connect(f'{base_uri}?mode=ro', uri=True, timeout=1.0)
+        return query(f'{base_uri}?mode=ro')
     except sqlite3.OperationalError:
-        return sqlite3.connect(f'{base_uri}?mode=ro&immutable=1', uri=True, timeout=1.0)
+        # An immutable reader can miss uncheckpointed commits in a live WAL.
+        wal = db_path.with_name(db_path.name + '-wal')
+        if wal.exists():
+            raise
+        rows = query(f'{base_uri}?mode=ro&immutable=1')
+        if wal.exists():
+            return query(f'{base_uri}?mode=ro')
+        return rows
 
 
 def _resolve_active_role_name(config, state, active_role_id):
@@ -71,14 +87,25 @@ def _collect_active_role_names(config, state, active_role_id, active_role_name):
 
 def list_active_team_runs(data_dir, *, max_age_seconds=DEFAULT_MAX_AGE_SECONDS, now=None):
     """Return active running multi-agent team runs from `<data_dir>/teams.sqlite3` strictly read-only."""
+    return _list_active_team_runs(data_dir, max_age_seconds, now, strict=False)
+
+
+def _list_active_team_runs(data_dir, max_age_seconds, now, *, strict):
     if data_dir is None:
         return []
+    db_path = Path(data_dir) / 'teams.sqlite3'
     try:
-        db_path = Path(data_dir) / 'teams.sqlite3'
-        if db_path.is_symlink() or not db_path.is_file():
-            return []
-    except OSError:
+        if db_path.is_symlink():
+            raise OSError(f'Unexpected team database symlink: {db_path}')
+        db_path.stat()
+        if not db_path.is_file():
+            raise OSError(f'Expected a regular team database: {db_path}')
+    except FileNotFoundError:
         return []
+    except OSError:
+        if not strict:
+            return []
+        raise
 
     now_ts = float(time.time() if now is None else now)
     cutoff = None
@@ -86,18 +113,11 @@ def list_active_team_runs(data_dir, *, max_age_seconds=DEFAULT_MAX_AGE_SECONDS, 
         cutoff = now_ts - max(0.0, float(max_age_seconds))
 
     try:
-        with closing(_open_readonly_teams_db(db_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            try:
-                conn.execute('PRAGMA query_only=ON')
-            except sqlite3.Error:
-                pass
-            rows = conn.execute(
-                'SELECT root_session_id, config_json, state_json, updated_at '
-                'FROM team_sessions ORDER BY updated_at DESC'
-            ).fetchall()
-    except (sqlite3.Error, OSError, ValueError):
-        return []
+        rows = _query_team_session_rows(db_path)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        if not strict or str(exc) == 'no such table: team_sessions':
+            return []
+        raise RuntimeError(f'Cannot read team database {db_path}: {exc}') from exc
 
     active = []
     for row in rows:
@@ -141,6 +161,36 @@ def list_active_team_runs(data_dir, *, max_age_seconds=DEFAULT_MAX_AGE_SECONDS, 
             'updated_at': float(updated_at),
         })
     return active
+
+
+def default_tower_data_dirs(home=None, profile='tower'):
+    """Return the bundled app's data directory followed by the compatibility directory."""
+    home = Path(home).expanduser() if home is not None else Path.home()
+    legacy = home / '.codex' / 'session-board-ui'
+    primary = {
+        'tower': home / 'Library' / 'Application Support' / 'Tower',
+        'tatai': home / 'Library' / 'Application Support' / 'Tatai',
+        'legacy': legacy,
+    }[profile]
+    return list(dict.fromkeys(path.resolve() for path in (primary, legacy)))
+
+
+def list_active_team_runs_multi(data_dirs, *, max_age_seconds=DEFAULT_MAX_AGE_SECONDS,
+                                now=None, exclude_session_ids=()):
+    """Merge active runs across directories, raising if an existing database is unreadable."""
+    now = time.time() if now is None else now
+    excluded = set(exclude_session_ids)
+    active = {}
+    directories = dict.fromkeys(Path(path).expanduser().resolve() for path in data_dirs)
+    for data_dir in directories:
+        for run in _list_active_team_runs(data_dir, max_age_seconds, now, strict=True):
+            session_id = run['session_id']
+            if session_id in excluded:
+                continue
+            previous = active.get(session_id)
+            if previous is None or run['updated_at'] > previous['updated_at']:
+                active[session_id] = dict(run, data_dir=str(data_dir))
+    return sorted(active.values(), key=lambda run: run['updated_at'], reverse=True)
 
 
 def format_active_team_warning(runs):

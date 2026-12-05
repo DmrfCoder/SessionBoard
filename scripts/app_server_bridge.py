@@ -487,9 +487,68 @@ def _normalize_codex_file_changes(raw_changes):
     return files
 
 
+TRANSIENT_CODEX_ERROR_RE = re.compile(
+    r"(?:workspace routing discovery failed"
+    r"|connection\s+(?:reset|refused|closed|aborted|timed?\s*out)"
+    r"|broken pipe|unexpected eof|timed?\s*out|timeout"
+    r"|temporary failure|service unavailable|bad gateway|gateway timeout"
+    r"|stream disconnected|network error|transport error|overloaded"
+    r"|rate[\s_-]*limit|\b(?:429|502|503|504)\b|dns|upstream)",
+    re.IGNORECASE,
+)
+TRANSIENT_CODEX_ERROR_CODES = frozenset({
+    "httpconnectionfailed",
+    "serveroverloaded",
+    "internalservererror",
+    "responsestreamdisconnected",
+    "ratelimitexceeded",
+    "timeout",
+    "networkerror",
+})
+
+
+def _extract_codex_error_message(raw_err):
+    """Return `(message, code)` extracted from a Codex error dict or string."""
+    if isinstance(raw_err, str):
+        return raw_err.strip(), ""
+    if not isinstance(raw_err, dict):
+        return "", ""
+    code = raw_err.get("codexErrorInfo") or raw_err.get("codex_error_info") or raw_err.get("code") or ""
+    if isinstance(code, dict):
+        code = next((str(k) for k in code.keys()), "")
+    code_str = str(code).strip() if code else ""
+    for key in ("message", "additionalDetails", "detail", "reason"):
+        val = raw_err.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip(), code_str
+    return code_str, code_str
+
+
+def _extract_turn_completed_error(params):
+    """Return `(is_failed, err_msg, err_code)` from a `turn/completed` notification payload."""
+    if not isinstance(params, dict):
+        return False, "", ""
+    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+    turn_status = str(turn.get("status") or params.get("status") or "").strip().lower()
+    raw_err = turn.get("error") or params.get("error")
+    err_msg, err_code = _extract_codex_error_message(raw_err)
+    is_failed = (turn_status == "failed") or bool(err_msg)
+    return is_failed, err_msg, err_code
+
+
+def _is_transient_codex_turn_error(err_msg, err_code=""):
+    """True when a Codex turn failed due to a transient routing/network/upstream error."""
+    if isinstance(err_code, str) and err_code.strip().lower() in TRANSIENT_CODEX_ERROR_CODES:
+        return True
+    if isinstance(err_msg, str) and TRANSIENT_CODEX_ERROR_RE.search(err_msg):
+        return True
+    return False
+
+
 class AppServerBridge:
     DEFAULT_QUESTION_TIMEOUT = 3600.0
     INTERRUPT_COMPLETE_GRACE = 5.0
+    TRANSIENT_TURN_RETRY_DELAYS = (3.0, 8.0)
 
     def __init__(
         self,
@@ -556,6 +615,13 @@ class AppServerBridge:
         self.waiting_on_approval = False
         self.denied_and_stopped = False
         self._stopped_by_user = False
+        self.turn_error = None
+        self._turn_error_code = ""
+        self._last_turn_error = None
+        self._last_turn_error_code = ""
+        self._turn_had_items = False
+        self._turn_retry_count = 0
+        self._defer_terminal_error = False
         self.tickets = []
         self.auto_approvals = []
         self._send_lock = threading.Lock()
@@ -1160,18 +1226,30 @@ class AppServerBridge:
             self.send({"id": message["id"], "error": {"code": -32601, "message": "不支持的交互请求"}})
         elif method == "item/started":
             self._record_item_started(params)
+            started_item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if str(started_item.get("type") or "") not in {"", "userMessage"}:
+                self._turn_had_items = True
         elif method == "serverRequest/resolved":
             self._handle_server_request_resolved(params)
         elif method == "thread/status/changed":
             self._handle_thread_status_changed(params)
+        elif method == "error":
+            if params.get("willRetry") is not True:
+                em, ec = _extract_codex_error_message(params.get("error") or params)
+                if em:
+                    self._last_turn_error = em
+                    self._last_turn_error_code = ec
         elif method == "item/agentMessage/delta":
             delta = params.get("delta")
             if isinstance(delta, str):
+                if delta:
+                    self._turn_had_items = True
                 self.latest_agent_text = (self.latest_agent_text + delta)[-8000:]
         elif method == "item/completed":
             item = params.get("item") or {}
             if item.get("type") == "agentMessage":
                 if isinstance(item.get("text"), str) and item["text"].strip():
+                    self._turn_had_items = True
                     self.latest_agent_text = item["text"].strip()[-8000:]
                 raw_questions = item.get("questions")
                 if isinstance(raw_questions, list) and raw_questions:
@@ -1201,7 +1279,26 @@ class AppServerBridge:
                     error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
                 )
             else:
-                self.changed(status="completed", approval=None, awaiting_question=False, waiting_on_approval=False)
+                is_failed, err_msg, err_code = _extract_turn_completed_error(params)
+                if is_failed:
+                    self.turn_error = err_msg or self._last_turn_error or "Codex 执行失败"
+                    self._turn_error_code = err_code or self._last_turn_error_code
+                    if not self._defer_terminal_error:
+                        self.changed(
+                            status="failed",
+                            approval=None,
+                            awaiting_question=False,
+                            waiting_on_approval=False,
+                            error=f"Codex 执行失败：{self.turn_error}"[:1000],
+                        )
+                else:
+                    self.changed(
+                        status="completed",
+                        approval=None,
+                        awaiting_question=False,
+                        waiting_on_approval=False,
+                        notice=None,
+                    )
 
     def _fork_thread(self, source_thread_id):
         def _build_fork():
@@ -1310,46 +1407,94 @@ class AppServerBridge:
                         params["effort"] = self.effort
                     return params
 
-                try:
-                    started = self._request_with_policy_fallback("turn/start", _build_turn_params)
-                except BridgeError as exc:
-                    if self.start_params or self.forked or not _active_writer_conflict(str(exc)):
-                        raise
-                    self._fork_thread(self.task_id)
-                    started = self._request_with_policy_fallback("turn/start", _build_turn_params)
+                self._defer_terminal_error = True
+                retry_delays = tuple(self.TRANSIENT_TURN_RETRY_DELAYS or ())
+                attempt = 0
+                while True:
+                    self.completed = False
+                    self.turn_error = None
+                    self._turn_error_code = ""
+                    self._last_turn_error = None
+                    self._last_turn_error_code = ""
+                    self._turn_had_items = False
+                    self.latest_agent_text = ""
 
-                self.active_turn_id = (started.get("turn") or {}).get("id")
-                if not self.completed:
-                    self.changed(status="running", error=None, turn_id=self.active_turn_id, child_task_id=self.task_id)
-                interrupt_sent_at = None
-                while not self.completed:
-                    if self.interrupt_requested.is_set():
-                        self.interrupt_requested.clear()
-                        self._stopped_by_user = True
-                        if self.active_turn_id:
-                            try:
-                                self.request(
-                                    "turn/interrupt",
-                                    {"threadId": self.task_id, "turnId": self.active_turn_id},
-                                    timeout=5,
-                                )
-                                interrupt_sent_at = time.monotonic()
-                            except BridgeError:
-                                break
-                        else:
-                            break
                     try:
-                        message = self.receive(timeout=0.25)
+                        started = self._request_with_policy_fallback("turn/start", _build_turn_params)
                     except BridgeError as exc:
-                        if "响应超时" in str(exc):
-                            if (
-                                interrupt_sent_at is not None
-                                and (time.monotonic() - interrupt_sent_at) >= self.INTERRUPT_COMPLETE_GRACE
-                            ):
+                        if attempt > 0 or self.start_params or self.forked or not _active_writer_conflict(str(exc)):
+                            raise
+                        self._fork_thread(self.task_id)
+                        started = self._request_with_policy_fallback("turn/start", _build_turn_params)
+
+                    self.active_turn_id = (started.get("turn") or {}).get("id")
+                    if not self.completed:
+                        self.changed(
+                            status="running",
+                            error=None,
+                            notice=None if attempt == 0 else f"已自动重试第 {attempt} 次，等待 Codex 响应…",
+                            turn_id=self.active_turn_id,
+                            child_task_id=self.task_id,
+                        )
+                    interrupt_sent_at = None
+                    while not self.completed:
+                        if self.interrupt_requested.is_set():
+                            self.interrupt_requested.clear()
+                            self._stopped_by_user = True
+                            if self.active_turn_id:
+                                try:
+                                    self.request(
+                                        "turn/interrupt",
+                                        {"threadId": self.task_id, "turnId": self.active_turn_id},
+                                        timeout=5,
+                                    )
+                                    interrupt_sent_at = time.monotonic()
+                                except BridgeError:
+                                    break
+                            else:
                                 break
-                            continue
-                        raise
-                    self.handle_message(message)
+                        try:
+                            message = self.receive(timeout=0.25)
+                        except BridgeError as exc:
+                            if "响应超时" in str(exc):
+                                if (
+                                    interrupt_sent_at is not None
+                                    and (time.monotonic() - interrupt_sent_at) >= self.INTERRUPT_COMPLETE_GRACE
+                                ):
+                                    break
+                                continue
+                            raise
+                        self.handle_message(message)
+
+                    if (
+                        self.turn_error
+                        and not self._stopped_by_user
+                        and not self.denied_and_stopped
+                        and not self.interrupt_requested.is_set()
+                        and attempt < len(retry_delays)
+                        and not self._turn_had_items
+                        and not self.latest_agent_text.strip()
+                        and _is_transient_codex_turn_error(self.turn_error, self._turn_error_code)
+                    ):
+                        delay = max(0.0, float(retry_delays[attempt]))
+                        attempt += 1
+                        self._turn_retry_count = attempt
+                        self.changed(
+                            status="running",
+                            error=None,
+                            notice=(
+                                f"Codex 瞬时故障（{self.turn_error[:120]}），"
+                                f"{delay:g} 秒后自动重试（{attempt}/{len(retry_delays)}）…"
+                            ),
+                        )
+                        if delay > 0 and self.interrupt_requested.wait(timeout=delay):
+                            self.interrupt_requested.clear()
+                            self._stopped_by_user = True
+                            self.completed = False
+                            break
+                        continue
+                    break
+
                 if not self.completed and (self._stopped_by_user or self.denied_and_stopped):
                     self.completed = True
                     self.waiting_on_approval = False
@@ -1360,7 +1505,21 @@ class AppServerBridge:
                         approval=None,
                         awaiting_question=False,
                         waiting_on_approval=False,
+                        notice=None,
                         error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
+                    )
+                elif self.turn_error and not self._stopped_by_user and not self.denied_and_stopped:
+                    if self._turn_retry_count > 0:
+                        final_err = f"Codex 执行失败（自动重试 {self._turn_retry_count} 次后仍失败）：{self.turn_error}"
+                    else:
+                        final_err = f"Codex 执行失败：{self.turn_error}"
+                    self.changed(
+                        status="failed",
+                        approval=None,
+                        awaiting_question=False,
+                        waiting_on_approval=False,
+                        notice=None,
+                        error=final_err[:1000],
                     )
                 elif self.completed and not self._stopped_by_user and not self.denied_and_stopped and self.on_complete is not None:
                     try:

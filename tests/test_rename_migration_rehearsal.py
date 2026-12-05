@@ -4,6 +4,7 @@ Runs 100% inside `$TMPDIR` with temporary repo copies, temporary HOME, WAL-enabl
 sensitive relay/remote/Feishu/permission files, and injected launchctl/plugin hooks.
 Never touches the active repository's `tatai/identity.py` / `Identity.swift` or real user directories.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / 'scripts') not in sys.path:
     sys.path.insert(1, str(ROOT / 'scripts'))
 
-from tatai.install import rename_switch  # noqa: E402
+from tatai.install import app_installer, rename_switch  # noqa: E402
 
 
 def _mode(path):
@@ -61,6 +62,34 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         report = rename_switch.verify_identity_alignment(ROOT, expected_profile='legacy')
         self.assertTrue(report['ok'])
         self.assertEqual(report['profile'], 'legacy')
+
+    def test_read_session_skill_is_identical_across_plugins_and_staged_for_tower(self):
+        relative = 'scripts/read_session.py'
+        skill = 'skills/read-tower-session/SKILL.md'
+        source = (self.repo_copy / relative).read_bytes()
+        names = ('session-board', 'session-board-antigravity', 'session-board-claude')
+        for name in names:
+            plugin = self.repo_copy / 'plugins' / name
+            self.assertEqual((plugin / relative).read_bytes(), source)
+            self.assertTrue((plugin / skill).is_file())
+
+        result = rename_switch.apply_identity_profile(self.repo_copy, profile='tower')
+        self.assertEqual(result['alignment']['profile'], 'tower')
+        expected = source.replace(b"DEFAULT_DATA_DIR = '.codex/session-board-ui'",
+                                  b"DEFAULT_DATA_DIR = 'Library/Application Support/Tower'")
+        self.assertEqual((self.repo_copy / relative).read_bytes(), expected)
+        bundle = self.tmp / 'bundle-plugins'
+        installed = self.tmp / 'runtime' / 'plugins'
+        app_installer.assemble_bundle_plugins(self.repo_copy, bundle)
+        manifest = json.loads((bundle / 'plugins-manifest.json').read_text(encoding='utf-8'))
+        app_installer.stage_bundle_plugins(bundle, installed, manifest)
+        codex = json.loads((installed / 'tower/.codex-plugin/plugin.json').read_text(encoding='utf-8'))
+        self.assertEqual(codex['skills'], './skills/')
+        for name in ('tower', 'tower-antigravity', 'tower-claude'):
+            plugin = installed / name
+            self.assertEqual((plugin / relative).read_bytes(), expected)
+            self.assertTrue((plugin / skill).is_file())
+            self.assertTrue(os.access(plugin / 'scripts/run-python.sh', os.X_OK))
 
     def test_switch_to_tatai_aligns_python_swift_plugins_and_reverts_byte_for_byte(self):
         # 1. Start aligned on legacy profile.
@@ -161,6 +190,11 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
                 p = tatai_dir / rel
                 self.assertTrue(p.is_file(), str(p))
                 text = p.read_text(encoding='utf-8')
+                if rel == 'scripts/read_session.py':
+                    self.assertIn("DEFAULT_DATA_DIR = 'Library/Application Support/Tatai'", text)
+                    self.assertIn('.codex/session-board-ui', text)
+                    self.assertIn('BOARD_DATA_DIR', text)
+                    continue
                 self.assertNotIn('.codex/session-board-ui', text, str(p))
                 self.assertNotIn('BOARD_DATA_DIR', text, str(p))
                 if rel.endswith('.mcp.json'):
@@ -439,7 +473,7 @@ class DataMigrationAndRollbackRehearsalTests(unittest.TestCase):
         self.assertEqual(_mode(new_board_db), 0o600)
         self.assertEqual(_mode(new_hosts_db), 0o600)
 
-        with sqlite3.connect(str(new_board_db)) as conn:
+        with closing(sqlite3.connect(str(new_board_db))) as conn:
             sessions = conn.execute('SELECT session_id, title, provider FROM observed_sessions ORDER BY session_id').fetchall()
             markers = conn.execute('SELECT session_id, seen_at FROM read_markers').fetchall()
         self.assertEqual(
@@ -448,7 +482,7 @@ class DataMigrationAndRollbackRehearsalTests(unittest.TestCase):
         )
         self.assertEqual(markers, [('sess-codex-1', 1763800123.5)])
 
-        with sqlite3.connect(str(new_hosts_db)) as conn:
+        with closing(sqlite3.connect(str(new_hosts_db))) as conn:
             conts = conn.execute('SELECT root_id, child_id FROM cli_continuations').fetchall()
         self.assertEqual(conts, [('sess-claude-2', 'cli-fork-99')])
 
@@ -534,7 +568,7 @@ class DataMigrationAndRollbackRehearsalTests(unittest.TestCase):
         self.assertEqual(plugin_events[-1], ('restore', 'rename-migration'))
 
         # Old SQLite & configs remain 100% readable and intact.
-        with sqlite3.connect(str(self.board_db)) as conn:
+        with closing(sqlite3.connect(str(self.board_db))) as conn:
             old_sessions = conn.execute('SELECT session_id FROM observed_sessions ORDER BY session_id').fetchall()
         self.assertEqual(old_sessions, [('sess-claude-2',), ('sess-codex-1',)])
         self.assertEqual((self.old_data / 'relay' / 'devices.json').read_bytes(), self.relay_devices)

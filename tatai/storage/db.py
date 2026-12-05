@@ -139,16 +139,9 @@ def _apply_schema(conn, target_path):
     if current_ver > SCHEMA_VERSION:
         raise UnsupportedSchemaVersionError(current_ver, SCHEMA_VERSION, target_path)
 
-    # Check if all expected migrations are applied and tables exist.
-    has_migrations_table = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-    ).fetchone() is not None
-    if current_ver == SCHEMA_VERSION and has_migrations_table:
-        row = conn.execute(
-            'SELECT 1 FROM schema_migrations WHERE version=?', (SCHEMA_VERSION,)
-        ).fetchone()
-        if row is not None:
-            return current_ver
+    expected = {version for version, _, _ in MIGRATIONS}
+    if current_ver == SCHEMA_VERSION and expected <= _applied_migrations(conn):
+        return current_ver
 
     conn.execute('BEGIN IMMEDIATE')
     try:
@@ -156,9 +149,10 @@ def _apply_schema(conn, target_path):
         if current_ver > SCHEMA_VERSION:
             conn.execute('ROLLBACK')
             raise UnsupportedSchemaVersionError(current_ver, SCHEMA_VERSION, target_path)
+        applied = _applied_migrations(conn)
         now = time.time()
         for version, name, ddl in MIGRATIONS:
-            if version > current_ver or not has_migrations_table:
+            if version not in applied:
                 for statement in _split_sql(ddl):
                     conn.execute(statement)
                 conn.execute(
@@ -175,6 +169,14 @@ def _apply_schema(conn, target_path):
                 pass
         raise
     return SCHEMA_VERSION
+
+
+def _applied_migrations(conn):
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone() is None:
+        return set()
+    return {row[0] for row in conn.execute('SELECT version FROM schema_migrations')}
 
 
 def _split_sql(ddl):

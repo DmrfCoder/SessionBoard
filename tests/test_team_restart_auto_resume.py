@@ -1,0 +1,406 @@
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT_DIR / 'scripts'
+for _p in (str(ROOT_DIR), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from tatai import paths
+from tatai.core import team_orchestrator, teams
+
+
+def _wait_until(predicate, timeout=6.0, interval=0.03):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+class _DummyBoard:
+    def __init__(self, workspace):
+        self.lock = threading.RLock()
+        self.sessions = {}
+        self.followups = {}
+        self.event_seq = 0
+        self.workspace = str(workspace)
+
+    def bump_event_seq(self):
+        self.event_seq += 1
+
+    def record_followup_request(self, *a, **kw):
+        pass
+
+
+class TeamRestartAutoResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name) / 'data'
+        self.workspace = Path(self.tmp.name) / 'ws'
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.board = _DummyBoard(self.workspace)
+        self._patches = [
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(team_orchestrator, 'persist_observed', lambda *a, **kw: None),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        stop = getattr(self.board, '_team_native_resume_stop', None)
+        if stop is not None:
+            stop.set()
+        for p in reversed(self._patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _make_dynamic_cfg(self, *, auto_resume=True, coder_harness='cli'):
+        return teams.validate_team_config({
+            'id': 'restart-test-team',
+            'name': '重启恢复测试编队',
+            'mode': 'dynamic',
+            'coordinator_role': 'lead',
+            'entry_role': 'lead',
+            'max_hops': 8,
+            'auto_resume_on_restart': auto_resume,
+            'final_gate': {'enabled': False},
+            'roles': [
+                {
+                    'id': 'lead', 'mention': 'lead', 'name': '总控', 'host': 'codex',
+                    'harness': 'cli', 'can_delegate': True, 'permission_mode': 'read_only',
+                },
+                {
+                    'id': 'coder', 'mention': 'coder', 'name': '开发', 'host': 'codex',
+                    'harness': coder_harness, 'can_delegate': False, 'permission_mode': 'write',
+                },
+                {
+                    'id': 'reviewer', 'mention': 'reviewer', 'name': '审查', 'host': 'claude',
+                    'harness': 'cli', 'can_delegate': False, 'permission_mode': 'read_only', 'review_gate': True,
+                },
+            ],
+        })
+
+    def _seed_session(self, sid, cfg):
+        self.board.sessions[sid] = {
+            'session_id': sid,
+            'provider': 'codex',
+            'cwd': str(self.workspace),
+            'status': 'running',
+            'updated_at': time.time(),
+        }
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+
+    def test_reconcile_schedules_precise_checkpoint_auto_resume_and_completes(self):
+        sid = 'restart-precise-1'
+        cfg = self._make_dynamic_cfg(auto_resume=True, coder_harness='cli')
+        self._seed_session(sid, cfg)
+        now = time.time()
+        inflight = {
+            'dynamic_resume_role_id': 'coder',
+            'dynamic_coordinator_role_id': 'lead',
+            'dynamic_remaining_delegations': [
+                {'role_id': 'reviewer', 'brief': '复核改动', 'handoff_logged': False},
+            ],
+            'dynamic_feedback_blocks': ['已完成前期调研'],
+            'dynamic_hops': 1,
+            'dynamic_hop_budget': 8,
+            'dynamic_handoff_logged': True,
+            'pending_instruction': '实现重启恢复逻辑',
+            'user_goal': '支持服务重启自动恢复',
+            'role_mandates': {},
+            'worker_attaches': {},
+            'updated_at': now - 5,
+        }
+        teams.update_team_state(
+            sid,
+            status='running',
+            turn_id='team_req_before_restart',
+            last_user_prompt='支持服务重启自动恢复',
+            active_role_id='coder',
+            inflight_checkpoint=inflight,
+        )
+
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+            count = team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        self.assertEqual(count, 1)
+        watch_mock.assert_called_once_with(self.board, [sid])
+
+        st = teams.get_team_session(sid)['state']
+        self.assertEqual(st['status'], 'paused_checkpoint')
+        self.assertIsNone(st['inflight_checkpoint'])
+        self.assertEqual(len(st['restart_recovery_attempts']), 1)
+        cp = st['checkpoint']
+        self.assertEqual(cp['kind'], 'service_restart')
+        self.assertEqual(cp['dynamic_resume_role_id'], 'coder')
+        self.assertEqual(cp['dynamic_coordinator_role_id'], 'lead')
+        self.assertEqual(cp['required_hosts'], [])
+        self.assertEqual(cp['restart_attempt'], 1)
+
+        # Before auto_resume_at grace period passes, watcher should wait
+        executed_roles = []
+        orig_start = team_orchestrator.start_team_turn
+
+        def fake_exec(role, full_prompt, instruction):
+            executed_roles.append(role['id'])
+            if role['id'] == 'coder':
+                return ('开发已完成实现', 'worker-coder-1')
+            if role['id'] == 'reviewer':
+                return ('<tower-verdict status="PASS">审查通过</tower-verdict>', 'worker-rev-1')
+            return ('全部开发与审查已完成，交付成功。', sid)
+
+        with patch.object(
+            team_orchestrator,
+            'start_team_turn',
+            side_effect=lambda *a, **kw: orig_start(*a, worker_executor=fake_exec, **kw),
+        ) as start_mock:
+            # Too early -> not triggered
+            team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+            start_mock.assert_not_called()
+
+            # Past grace delay -> triggered immediately for CLI-only step
+            cp_ready = dict(cp, auto_resume_at=time.time() - 1)
+            teams.update_team_state(sid, checkpoint=cp_ready)
+            team_orchestrator._poll_native_resume(self.board, {sid: cp_ready}, set())
+            start_mock.assert_called_once()
+
+        self.assertTrue(_wait_until(lambda: (teams.get_team_session(sid)['state']['status']) == 'idle'))
+        # Resumed directly at coder -> reviewer -> lead (never re-ran initial lead!)
+        self.assertEqual(executed_roles, ['coder', 'reviewer', 'lead'])
+        final_st = teams.get_team_session(sid)['state']
+        self.assertIsNone(final_st.get('inflight_checkpoint'))
+        self.assertEqual(final_st.get('restart_recovery_attempts'), [])
+
+    def test_native_host_restart_waits_for_host_readiness(self):
+        sid = 'restart-native-wait'
+        cfg = self._make_dynamic_cfg(auto_resume=True, coder_harness='app')
+        self._seed_session(sid, cfg)
+        teams.update_team_state(
+            sid,
+            status='running',
+            turn_id='team_req_native',
+            last_user_prompt='测试原生等待',
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'coder',
+                'dynamic_coordinator_role_id': 'lead',
+                'pending_instruction': '继续开发',
+                'user_goal': '测试原生等待',
+                'worker_attaches': {},
+                'updated_at': time.time() - 2,
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        cp = teams.get_team_session(sid)['state']['checkpoint']
+        self.assertEqual(cp['required_hosts'], ['codex'])
+        cp['auto_resume_at'] = time.time() - 1
+        teams.update_team_state(sid, checkpoint=cp)
+
+        with patch.object(team_orchestrator, 'start_team_turn') as start_mock:
+            # Host offline -> does not resume
+            with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(False, 'offline', {})):
+                ready1 = team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+            self.assertEqual(ready1, set())
+            start_mock.assert_not_called()
+
+            # Host online first poll -> records steady key
+            with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {})):
+                ready2 = team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+                self.assertEqual(len(ready2), 1)
+                start_mock.assert_not_called()
+                # Host online second poll -> triggers resume
+                team_orchestrator._poll_native_resume(self.board, {sid: cp}, ready2)
+            start_mock.assert_called_once()
+
+    def test_try_attach_inflight_worker_harvests_finished_and_awaits_running_app(self):
+        sid = 'restart-attach-root'
+        cfg = self._make_dynamic_cfg(auto_resume=True, coder_harness='app')
+        self._seed_session(sid, cfg)
+        role = cfg['roles'][1]  # coder (codex, app)
+        stop_ev = threading.Event()
+
+        # Case 1: Worker already finished on disk -> harvest directly
+        wsid_done = 'worker-already-done'
+        self.board.sessions[wsid_done] = {'session_id': wsid_done, 'provider': 'codex', 'status': 'completed'}
+        attach_done = {
+            'worker_sid': wsid_done, 'baseline_count': 2, 'host': 'codex',
+            'harness': 'app', 'dispatched_at': time.time() - 10,
+        }
+        with patch.object(team_orchestrator, '_extract_latest_assistant_reply', return_value='已完成的子会话回执'):
+            reply, wsid, base, harness, attached = team_orchestrator._try_attach_inflight_worker(
+                self.board, sid, role, attach_done, stop_ev,
+            )
+        self.assertTrue(attached)
+        self.assertEqual(reply, '已完成的子会话回执')
+        self.assertEqual(wsid, wsid_done)
+        self.assertEqual(base, 2)
+        self.assertEqual(harness, 'app')
+
+        # Case 2: Desktop-native worker still running -> attach and await completion
+        wsid_run = 'worker-still-running'
+        self.board.sessions[wsid_run] = {'session_id': wsid_run, 'provider': 'codex', 'status': 'running'}
+        attach_run = {
+            'worker_sid': wsid_run, 'baseline_count': 4, 'host': 'codex',
+            'harness': 'app', 'dispatched_at': time.time() - 15,
+        }
+        with patch.object(team_orchestrator, '_await_worker_reply', return_value='等待到的桌面端回执') as await_mock:
+            reply, wsid, base, harness, attached = team_orchestrator._try_attach_inflight_worker(
+                self.board, sid, role, attach_run, stop_ev,
+            )
+        self.assertTrue(attached)
+        self.assertEqual(reply, '等待到的桌面端回执')
+        self.assertEqual(wsid, wsid_run)
+        await_mock.assert_called_once()
+
+        # Case 3: CLI worker whose process died with no reply -> do not attach, fall back to dispatch
+        wsid_cli = 'worker-cli-dead'
+        self.board.sessions[wsid_cli] = {'session_id': wsid_cli, 'provider': 'codex', 'status': 'running'}
+        attach_cli = {
+            'worker_sid': wsid_cli, 'baseline_count': 1, 'host': 'codex',
+            'harness': 'cli', 'dispatched_at': time.time() - 10,
+        }
+        _, _, _, _, attached_cli = team_orchestrator._try_attach_inflight_worker(
+            self.board, sid, role, attach_cli, stop_ev,
+        )
+        self.assertFalse(attached_cli)
+
+    def test_guardrails_disabled_expired_and_crash_loop_circuit_breaker(self):
+        now = time.time()
+
+        # 1. Setting disabled -> marks failed, no auto-resume
+        sid_off = 'restart-guard-off'
+        self._seed_session(sid_off, self._make_dynamic_cfg(auto_resume=False))
+        teams.update_team_state(
+            sid_off, status='running',
+            inflight_checkpoint={'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x', 'updated_at': now - 2},
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch_mock.assert_not_called()
+        st_off = teams.get_team_session(sid_off)['state']
+        self.assertEqual(st_off['status'], 'failed')
+        self.assertIn('已关闭重启自动恢复', st_off['last_error'])
+
+        # 2. Expired freshness window (> 30 min) -> marks failed, no auto-resume
+        sid_old = 'restart-guard-old'
+        self._seed_session(sid_old, self._make_dynamic_cfg(auto_resume=True))
+        teams.update_team_state(
+            sid_old, status='running',
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x',
+                'updated_at': now - (team_orchestrator.RESTART_AUTO_RESUME_MAX_AGE + 120),
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch_mock.assert_not_called()
+        st_old = teams.get_team_session(sid_old)['state']
+        self.assertEqual(st_old['status'], 'failed')
+        self.assertIn('时效窗口', st_old['last_error'])
+
+        # 3. Crash-loop circuit breaker (already 2 recent attempts) -> trips on 3rd
+        sid_loop = 'restart-guard-loop'
+        self._seed_session(sid_loop, self._make_dynamic_cfg(auto_resume=True))
+        teams.update_team_state(
+            sid_loop, status='running',
+            restart_recovery_attempts=[now - 60, now - 20],
+            inflight_checkpoint={'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x', 'updated_at': now - 3},
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        watch_mock.assert_not_called()
+        st_loop = teams.get_team_session(sid_loop)['state']
+        self.assertEqual(st_loop['status'], 'failed')
+        self.assertIn('防循环保护', st_loop['last_error'])
+
+    def test_manual_stop_cancels_pending_service_restart_recovery(self):
+        sid = 'restart-manual-stop'
+        self._seed_session(sid, self._make_dynamic_cfg(auto_resume=True))
+        teams.update_team_state(
+            sid, status='running',
+            inflight_checkpoint={'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x', 'updated_at': time.time() - 2},
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        self.assertEqual(teams.get_team_session(sid)['state']['status'], 'paused_checkpoint')
+
+        team_orchestrator.interrupt_team_session(self.board, sid)
+        st = teams.get_team_session(sid)['state']
+        self.assertEqual(st['status'], 'stopped')
+        self.assertIsNone(st['checkpoint'])
+        self.assertIsNone(st['inflight_checkpoint'])
+        self.assertEqual(st['restart_recovery_attempts'], [])
+        self.assertFalse(team_orchestrator._is_auto_resumable(st, time.time()))
+
+    def test_interrupt_team_session_cancels_antigravity_remote_and_supports_force_and_cleanup(self):
+        sid = 'team-agy-stop-root'
+        wsid = 'team-agy-stop-worker'
+        cfg = self._make_dynamic_cfg(auto_resume=True)
+        self._seed_session(sid, cfg)
+        self.board.sessions[sid]['provider'] = 'antigravity'
+        self.board.sessions[wsid] = {
+            'session_id': wsid,
+            'native_session_id': wsid,
+            'provider': 'antigravity',
+            'status': 'running',
+        }
+        teams.update_team_state(
+            sid,
+            status='running',
+            active_role_id='lead',
+            active_worker_sid=wsid,
+            active_roles=[{'role_id': 'lead', 'worker_sid': wsid}],
+        )
+        ev = threading.Event()
+        team_orchestrator._active_stop_events[sid] = ev
+        try:
+            with patch.object(team_orchestrator, 'cancel_antigravity_invocation', return_value=True) as cancel_mock:
+                res = team_orchestrator.interrupt_team_session(self.board, sid)
+            self.assertTrue(res['ok'])
+            self.assertTrue(res.get('canceled_remote'))
+            self.assertTrue(ev.is_set())
+            cancel_mock.assert_called_once_with(wsid)
+            self.assertIn(wsid, team_orchestrator.antigravity_stops(self.board))
+
+            # Force stop clears stop markers and immediately completes stuck sessions
+            team_orchestrator.antigravity_stops(self.board)[sid] = time.time() - 10
+            teams.update_team_state(
+                sid, status='running', active_worker_sid=wsid,
+                active_roles=[{'role_id': 'lead', 'worker_sid': wsid}],
+            )
+            self.board.sessions[sid]['status'] = 'running'
+            self.board.sessions[wsid]['status'] = 'running'
+            with patch.object(team_orchestrator, 'cancel_antigravity_invocation', return_value=True) as cancel_mock2:
+                res_force = team_orchestrator.interrupt_team_session(self.board, sid, force=True)
+            self.assertEqual(res_force.get('status'), 'stopped')
+            cancel_mock2.assert_called_once_with(wsid)
+            self.assertNotIn(sid, team_orchestrator.antigravity_stops(self.board))
+            self.assertNotIn(wsid, team_orchestrator.antigravity_stops(self.board))
+            self.assertEqual(self.board.sessions[sid]['status'], 'completed')
+            self.assertEqual(self.board.sessions[wsid]['status'], 'completed')
+        finally:
+            team_orchestrator._active_stop_events.pop(sid, None)
+
+        # Starting a new turn clears any stale stop marker left on root_session_id
+        team_orchestrator.antigravity_stops(self.board)[sid] = time.time() - 5
+        team_orchestrator.start_team_turn(
+            self.board,
+            sid,
+            prompt='新的一轮',
+            worker_executor=lambda role, fp, ins: ('已完成', sid),
+        )
+        self.assertTrue(_wait_until(lambda: teams.get_team_session(sid)['state']['status'] == 'idle'))
+        self.assertNotIn(sid, team_orchestrator.antigravity_stops(self.board))
+
+
+if __name__ == '__main__':
+    unittest.main()

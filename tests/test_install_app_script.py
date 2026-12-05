@@ -1,0 +1,502 @@
+"""Exercise the macOS installer with temporary bundles and real process locks."""
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'macos/scripts/install-app.sh'
+PAYLOAD = Path('Contents/Resources/payload')
+VERIFY_FILES = (
+    'assets/dashboard.html',
+    'tatai/core/team_orchestrator.py',
+    'tatai/hosts/antigravity/watch.py',
+    'tatai/install/guards.py',
+    'tatai/web/handlers/antigravity.py',
+)
+
+APP_SOURCE = r"""
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stopping;
+static void request_stop(int signo) { stopping = signo; }
+
+int main(int argc, char *argv[]) {
+    if (argc != 3 && argc != 5) return 2;
+    const char *stop_file = getenv("TOWER_FIXTURE_STOP_FILE");
+    if (strcmp(argv[2], "stuck") == 0) {
+        signal(SIGTERM, SIG_IGN);
+    } else {
+        signal(SIGTERM, request_stop);
+    }
+    int lock = open(argv[1], O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) < 0) return 3;
+    pid_t backend = -1;
+    if (argc == 5) {
+        backend = fork();
+        if (backend == 0) {
+            execl(argv[3], argv[3], argv[4], (char *) NULL);
+            _exit(4);
+        }
+        if (backend < 0) return 4;
+    }
+    ftruncate(lock, 0);
+    dprintf(lock, "%d\n", getpid());
+    while (!stopping) {
+        if (stop_file && access(stop_file, F_OK) == 0) break;
+        usleep(10000);
+    }
+    if (backend > 0) {
+        kill(backend, SIGTERM);
+        waitpid(backend, NULL, 0);
+    }
+    return 0;
+}
+"""
+
+BACKEND_SOURCE = """
+import http.server
+import json
+import os
+from pathlib import Path
+import signal
+import threading
+import time
+
+root = Path(__file__).resolve().parents[1]
+data = Path(os.environ['TOWER_INSTALL_DATA_DIR'])
+stop_file = Path(os.environ['TOWER_FIXTURE_STOP_FILE'])
+(data / 'backend-pid').write_text(str(os.getpid()))
+
+def request_stop(signum, frame):
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, request_stop)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health?scope=runtime':
+            runtime = {'root': str(root), 'data_dir': str(data), 'pid': os.getpid(),
+                       'version': json.loads((root / 'manifest.json').read_text())['version']}
+            body = json.dumps({'service': 'tower', 'pid': os.getpid(), 'runtime': runtime}).encode()
+        elif self.path == '/' and self.headers.get('X-Board-Token') == 'test-token':
+            if os.environ.get('TEST_BAD_PAGE') == '1' and root.name == 'new':
+                body = b'bad homepage'
+            else:
+                body = (root / 'assets/dashboard.html').read_bytes()
+        else:
+            self.send_error(403)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+server = http.server.HTTPServer(('127.0.0.1', int(os.environ['TOWER_INSTALL_PORT'])), Handler)
+
+def watch_for_stop():
+    while not stop_file.exists():
+        time.sleep(0.02)
+    server.shutdown()
+
+try:
+    threading.Thread(target=watch_for_stop, daemon=True).start()
+    server.serve_forever(poll_interval=0.02)
+finally:
+    server.server_close()
+    (data / 'backend-stopped').write_text(str(os.getpid()))
+"""
+
+MOCK_LAUNCHER = """
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+target = Path(os.environ['TOWER_INSTALL_TARGET'])
+data = Path(os.environ['TOWER_INSTALL_DATA_DIR'])
+marker = (target / 'marker').read_text()
+if os.environ.get('TEST_LAUNCH_FAIL_NEW') == '1' and marker == 'new':
+    sys.exit(19)
+
+with (data / 'launches').open('a') as stream:
+    stream.write(marker + ' ' + os.environ['TOWER_LOCK_WAIT_SECONDS'] + '\\n')
+args = [str(target / 'Contents/MacOS/Tower'), str(data / 'menubar.lock'), 'normal']
+if os.environ.get('TEST_BACKEND') == '1':
+    payload = target / 'Contents/Resources/payload'
+    runtime = data / 'runtime/releases' / marker
+    shutil.copytree(payload, runtime, dirs_exist_ok=True)
+    (data / 'runtime-location.json').write_text(json.dumps({'root': str(runtime)}))
+    args.extend([sys.executable, str(runtime / 'scripts/server.py')])
+
+subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+"""
+
+
+class InstallAppScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temporary = tempfile.TemporaryDirectory(prefix='tower-install-fixture-')
+        cls.addClassCleanup(temporary.cleanup)
+        cls.executable = Path(temporary.name) / 'app'
+        source = cls.executable.with_suffix('.c')
+        source.write_text(APP_SOURCE, encoding='utf-8')
+        subprocess.run(['cc', str(source), '-o', str(cls.executable)], check=True, capture_output=True)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='tower-install-test-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / 'home'
+        self.data = self.home / 'Library/Application Support/Tower'
+        self.legacy = self.home / '.codex/session-board-ui'
+        self.data.mkdir(parents=True)
+        self.target = self.root / 'Applications' / 'Tower.app'
+        self.source = self.root / 'dist' / 'Tower.app'
+        self.staging = self.target.with_name('.Tower.app.staging')
+        self.backup = self.target.with_name('.Tower.app.prev')
+        self.lock = self.data / 'menubar.lock'
+        self.stop_file = self.data / 'fixture-stop'
+        self.make_bundle(self.source, 'new')
+        self.make_bundle(self.target, 'old')
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            self.port = listener.getsockname()[1]
+        self.env = {
+            'HOME': str(self.home), 'PATH': os.environ['PATH'], 'PYTHONDONTWRITEBYTECODE': '1',
+            'TOWER_INSTALL_DATA_DIR': str(self.data), 'TOWER_INSTALL_PORT': str(self.port),
+            'TOWER_FIXTURE_STOP_FILE': str(self.stop_file),
+        }
+        launcher = self.root / 'launcher.py'
+        launcher.write_text(MOCK_LAUNCHER, encoding='utf-8')
+        self.launch_cmd = shlex.join([sys.executable, '-B', str(launcher)])
+        mock_bin = self.root / 'bin'
+        mock_bin.mkdir()
+        if not shutil.which('ditto'):
+            ditto = mock_bin / 'ditto'
+            ditto.write_text('#!/bin/sh\nexec cp -Rp "$1" "$2"\n')
+            ditto.chmod(0o755)
+        codesign = mock_bin / 'codesign'
+        codesign.write_text(
+            '#!/bin/sh\n'
+            'printf "%s|%s|%s|%s\n" "$1" "$2" "$3" "$4" >> "$TEST_SIGNATURES"\n'
+            'if [ "${TEST_FAIL_VERIFY_TARGET:-}" = "$4" ] && [ "$(cat "$4/marker")" = new ]; then exit 4; fi\n'
+        )
+        codesign.chmod(0o755)
+        self.env['PATH'] = str(mock_bin) + os.pathsep + self.env['PATH']
+        self.env['TEST_SIGNATURES'] = str(self.root / 'signatures')
+        self.addCleanup(self.stop_fixture)
+
+    def make_bundle(self, bundle, version):
+        executable = bundle / 'Contents/MacOS/Tower'
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(self.executable, executable)
+        info = {'CFBundleIdentifier': 'net.jofun.tower', 'CFBundleExecutable': 'Tower'}
+        (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        (bundle / 'marker').write_text(version, encoding='utf-8')
+        cache = bundle / 'Contents/Resources/python/lib/mock.pyc'
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(version.encode())
+
+    def add_payload(self, bundle, version):
+        payload = bundle / PAYLOAD
+        for relative in VERIFY_FILES:
+            path = payload / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, path)
+        backend = payload / 'scripts/server.py'
+        backend.parent.mkdir()
+        backend.write_text(BACKEND_SOURCE, encoding='utf-8')
+        (payload / 'manifest.json').write_text(json.dumps({'content_hash': version, 'version': f'code-{version}'}))
+        (self.data / 'token').write_text('test-token')
+
+    def set_status(self, directory, status):
+        directory.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(directory / 'teams.sqlite3')) as conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS team_sessions '
+                         '(root_session_id TEXT PRIMARY KEY, config_json, state_json, updated_at)')
+            conn.execute('INSERT OR REPLACE INTO team_sessions VALUES (?, ?, ?, ?)',
+                         ('guard-session', '{}', json.dumps({'status': status}), time.time()))
+            conn.commit()
+
+    def wait_for(self, predicate, *, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail('Timed out waiting for the isolated installer fixture')
+
+    def stop_fixture(self):
+        # The launcher can exit before its fixture, leaving that process under PID 1.
+        self.stop_file.write_text('1')
+
+        def fixtures_stopped():
+            for pid_path in (self.lock, self.data / 'backend-pid'):
+                try:
+                    pid = int(pid_path.read_text())
+                    if pid > 1:
+                        os.kill(pid, 0)
+                        return False
+                except (FileNotFoundError, ProcessLookupError, ValueError):
+                    pass
+            return True
+
+        self.wait_for(fixtures_stopped, timeout=3)
+
+    def start_old(self, *, stuck=False, backend=False, reap=True):
+        command = [str(self.target / 'Contents/MacOS/Tower'), str(self.lock), 'stuck' if stuck else 'normal']
+        if backend:
+            self.add_payload(self.target, 'old')
+            runtime = self.data / 'runtime/releases/old'
+            shutil.copytree(self.target / PAYLOAD, runtime)
+            (self.data / 'runtime-location.json').write_text(json.dumps({'root': str(runtime)}))
+            command.extend([sys.executable, str(runtime / 'scripts/server.py')])
+        process = subprocess.Popen(command, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if reap:
+            watcher = threading.Thread(target=process.wait, daemon=True)
+            watcher.start()
+        self.addCleanup(lambda: process.wait(timeout=5))
+
+        def terminate():
+            if process.poll() is None:
+                process.kill()
+
+        self.addCleanup(terminate)
+        self.wait_for(lambda: self.lock.exists() and self.lock.read_text().strip() == str(process.pid))
+        if backend:
+            def backend_ready():
+                try:
+                    with urlopen(f'http://127.0.0.1:{self.port}/health?scope=runtime', timeout=0.2) as response:
+                        return response.status == 200
+                except OSError:
+                    return False
+
+            self.wait_for(backend_ready)
+        return process
+
+    def args(self, *args, offline=True):
+        command = [str(SCRIPT), '--source', str(self.source), '--target', str(self.target), '--port', str(self.port)]
+        if offline:
+            command += ['--skip-codesign', '--skip-http-verify']
+        return [*command, *args]
+
+    def run_install(self, *args, offline=True, timeout=65):
+        return subprocess.run(self.args(*args, offline=offline), env=self.env, text=True, capture_output=True,
+                              timeout=timeout)
+
+    def assert_installed(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('INSTALL_STATUS=OK', result.stdout)
+        self.assertEqual((self.target / 'marker').read_text(), 'new')
+        self.assertFalse(self.backup.exists())
+        self.assertFalse(self.staging.exists())
+
+    def assert_rolled_back(self, result):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('INSTALL_STATUS=ROLLED_BACK', result.stderr)
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+        self.assertFalse(self.backup.exists())
+        self.assertFalse(self.staging.exists())
+
+    def test_bash_syntax(self):
+        subprocess.run(['bash', '-n', str(SCRIPT)], check=True)
+
+    def test_legacy_guard_blocks_and_force_explicitly_allows(self):
+        self.set_status(self.legacy, 'running')
+        result = self.run_install('--skip-relaunch')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('guard-session', result.stdout)
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+        self.assertFalse(self.staging.exists())
+        result = self.run_install('--force', '--skip-relaunch')
+        self.assertIn('TEAM_GUARD=FORCED', result.stdout)
+        self.assert_installed(result)
+
+    def test_wait_idle_times_out_without_stopping_app(self):
+        process = self.start_old()
+        self.set_status(self.data, 'running')
+        result = self.run_install('--wait-idle', '0', '--skip-relaunch')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIsNone(process.poll())
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+
+    def test_wait_idle_continues_after_session_finishes(self):
+        self.set_status(self.data, 'running')
+        with subprocess.Popen(self.args('--wait-idle', '10', '--skip-relaunch'), env=self.env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as installer:
+            initial = []
+            for line in installer.stdout:
+                initial.append(line)
+                if line.startswith('TEAM_RUNNING '):
+                    break
+            self.assertTrue(any(line.startswith('TEAM_RUNNING ') for line in initial), initial)
+            self.assertEqual((self.target / 'marker').read_text(), 'old')
+            self.set_status(self.data, 'idle')
+            stdout, stderr = installer.communicate(timeout=15)
+            result = subprocess.CompletedProcess(installer.args, installer.returncode, ''.join(initial) + stdout, stderr)
+        self.assert_installed(result)
+
+    def test_dry_run_checks_sig_and_guard_without_staging(self):
+        result = self.run_install('--dry-run', offline=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('INSTALL_STATUS=DRY_RUN', result.stdout)
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.target.with_name('.Tower.app.install.lock').exists())
+        self.assertEqual((self.root / 'signatures').read_text().splitlines(),
+                         [f'--verify|--deep|--strict|{self.source}'])
+
+    def test_detached_install_waits_then_finishes_in_own_session(self):
+        self.set_status(self.data, 'running')
+        log = self.root / 'install.log'
+        result = self.run_install('--detach', '--log', str(log), '--wait-idle', '10', '--skip-relaunch')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('INSTALL_STATUS=DETACHED', result.stdout)
+        self.wait_for(lambda: 'TEAM_RUNNING' in log.read_text())
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+        self.set_status(self.data, 'idle')
+        self.wait_for(lambda: 'INSTALL_STATUS=OK' in log.read_text())
+        self.assertEqual((self.target / 'marker').read_text(), 'new')
+
+    def test_sigterm_releases_lock_and_starts_a_different_app(self):
+        old = self.start_old()
+        result = self.run_install('--launch-cmd', self.launch_cmd)
+        self.assert_installed(result)
+        self.assertIn(f'PROCESS_SIGNAL=SIGTERM pid={old.pid}', result.stdout)
+        self.assertNotIn('PROCESS_SIGNAL=SIGKILL', result.stdout)
+        self.assertEqual(old.wait(timeout=3), 0)
+        self.assertNotEqual(int(self.lock.read_text()), old.pid)
+        self.assertEqual((self.data / 'launches').read_text(), 'new 8\n')
+
+    def test_stop_ignores_unreaped_app_after_sigterm(self):
+        old = self.start_old(reap=False)
+        result = self.run_install('--skip-relaunch', timeout=8)
+        self.assert_installed(result)
+        self.assertIn(f'PROCESS_SIGNAL=SIGTERM pid={old.pid}', result.stdout)
+        state = subprocess.check_output(['ps', '-p', str(old.pid), '-o', 'state='], text=True).strip()
+        self.assertTrue(state.startswith('Z'), state)
+        self.assertEqual(old.wait(timeout=3), 0)
+
+    def test_stop_sends_sigterm_to_orphaned_backend(self):
+        old = self.start_old(stuck=True, backend=True)
+        backend_pid = int((self.data / 'backend-pid').read_text())
+        old.kill()
+        self.assertEqual(old.wait(timeout=3), -signal.SIGKILL)
+
+        result = self.run_install('--skip-relaunch', timeout=8)
+        self.assert_installed(result)
+        self.assertIn(f'OLD_PROCESSES app=[] backend=[{backend_pid}]', result.stdout)
+        self.assertIn(f'PROCESS_SIGNAL=SIGTERM pid={backend_pid}', result.stdout)
+        self.assertNotIn('PROCESS_SIGNAL=SIGKILL', result.stdout)
+        self.assertEqual((self.data / 'backend-stopped').read_text(), str(backend_pid))
+
+    def test_stuck_old_app_is_force_stopped_and_lock_is_released(self):
+        old = self.start_old(stuck=True, backend=True)
+        backend_pid = int((self.data / 'backend-pid').read_text())
+        result = self.run_install('--skip-relaunch')
+        self.assert_installed(result)
+        self.assertIn(f'PROCESS_SIGNAL=SIGTERM pid={old.pid}', result.stdout)
+        self.assertIn(f'PROCESS_SIGNAL=SIGKILL pid={old.pid}', result.stdout)
+        self.assertIn(f'PROCESS_SIGNAL=SIGKILL pid={backend_pid}', result.stdout)
+        self.assertEqual(old.wait(timeout=3), -signal.SIGKILL)
+        with self.lock.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_stale_lock_pid_cannot_signal_an_unrelated_process(self):
+        with subprocess.Popen(['sleep', '15']) as unrelated:
+            try:
+                self.lock.write_text(str(unrelated.pid))
+                result = self.run_install('--skip-relaunch')
+                self.assert_installed(result)
+                self.assertIsNone(unrelated.poll())
+                self.assertNotIn('PROCESS_SIGNAL', result.stdout)
+            finally:
+                unrelated.terminate()
+
+    def test_failed_launch_restores_previous_bundle_and_restarts_it(self):
+        self.env['TEST_LAUNCH_FAIL_NEW'] = '1'
+        result = self.run_install('--launch-cmd', self.launch_cmd)
+        self.assert_rolled_back(result)
+        self.assertEqual((self.data / 'launches').read_text(), 'old 8\n')
+
+    def test_old_app_reacquiring_lock_before_replace_aborts_without_rollback(self):
+        source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
+        namespace = {'__name__': __name__}
+
+        def stop_then_restart(*args, **kwargs):
+            self.start_old()
+            return set(), set()
+
+        argv = ['-', *self.args('--skip-relaunch')]
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            installer = namespace['Installer'](namespace['parse_args']())
+            with patch.object(installer, 'stop', side_effect=stop_then_restart), \
+                 patch.object(installer, 'rollback', wraps=installer.rollback) as rollback:
+                with self.assertRaisesRegex(namespace['InstallError'], '^实例在替换前重新启动，停止安装$'):
+                    installer.run()
+                rollback.assert_not_called()
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+        self.assertEqual((self.target / 'Contents/Resources/python/lib/mock.pyc').read_bytes(), b'old')
+        self.assertFalse(self.backup.exists())
+        self.assertFalse(self.staging.exists())
+
+    def test_failed_installed_signature_restores_previous_bundle(self):
+        self.env['TEST_FAIL_VERIFY_TARGET'] = str(self.target)
+        result = self.run_install('--skip-relaunch', offline=False)
+        self.assert_rolled_back(result)
+        self.assertEqual((self.root / 'signatures').read_text().splitlines(), [
+            f'--verify|--deep|--strict|{path}' for path in (self.source, self.staging, self.target, self.target)
+        ])
+
+    def test_full_verification_checks_runtime_files_homepage_and_pyc(self):
+        self.add_payload(self.source, 'new')
+        self.env['TEST_BACKEND'] = '1'
+        result = self.run_install('--launch-cmd', self.launch_cmd, offline=False)
+        self.assert_installed(result)
+        self.assertIn('VERIFIED_PYC count=1', result.stdout)
+        for relative in VERIFY_FILES:
+            self.assertIn(relative, result.stdout)
+        self.assertEqual((self.root / 'signatures').read_text().splitlines(), [
+            f'--verify|--deep|--strict|{path}' for path in (self.source, self.staging, self.target)
+        ])
+
+    def test_unhealthy_homepage_stops_new_backend_and_rolls_back(self):
+        self.add_payload(self.source, 'new')
+        self.add_payload(self.target, 'old')
+        self.env.update(TEST_BACKEND='1', TEST_BAD_PAGE='1')
+        result = self.run_install('--launch-cmd', self.launch_cmd, offline=False)
+        self.assert_rolled_back(result)
+        self.assertIn('运行态 HTTP 首页 SHA256 不一致', result.stderr)
+        self.assertEqual((self.data / 'launches').read_text(), 'new 8\nold 8\n')
+        with urlopen(f'http://127.0.0.1:{self.port}/health?scope=runtime', timeout=1) as response:
+            self.assertEqual(json.load(response)['runtime']['version'], 'code-old')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -22,6 +22,193 @@ function setupConversationKeyboardDismiss(convEl){
 }
 if(typeof conversation!=='undefined')setupConversationKeyboardDismiss(conversation);
 
+const mobileComposerActionIds=['approval','confirmation-review','question-panel','reopen-question-btn'];
+let mobileChromeSessionKey;
+
+function mobileChromeVisible(id){
+  const el=$(id);
+  return el&&!el.hidden?el:null
+}
+
+function mobileComposerAttention(){
+  if(mobileChromeVisible('team-gate-ruling-bar'))return '待裁决';
+  if($('followup-state')?.classList.contains('error')||$('photo-error')?.textContent.trim()||mobileChromeVisible('retry-turn-btn'))return '请检查';
+  return mobileComposerActionIds.some(id=>!!mobileChromeVisible(id))?'待处理':''
+}
+
+function setMobileAuxOpen(open){
+  $('shell')?.classList.toggle('mobile-aux-open',open);
+  $('mobile-aux-toggle')?.setAttribute('aria-expanded',String(open));
+  if(!open&&mobileChromeVisible('chat-search-bar')&&typeof closeChatSearch==='function')closeChatSearch();
+  if(!open&&mobileChromeVisible('detail-more-menu')&&typeof closeDetailMore==='function')closeDetailMore()
+}
+
+function setMobileHeaderCollapsed(collapsed){
+  if(collapsed)setMobileAuxOpen(false);
+  $('shell')?.classList.toggle('mobile-header-collapsed',collapsed);
+  $('mobile-header-restore')?.setAttribute('aria-expanded',String(!collapsed))
+}
+
+function setMobileComposerToolsOpen(open){
+  $('composer-area')?.classList.toggle('mobile-composer-tools-open',open);
+  $('mobile-composer-tools-toggle')?.setAttribute('aria-expanded',String(open));
+  if(!open){
+    if(mobileChromeVisible('settings-panel')&&typeof closeSettings==='function')closeSettings();
+    if(mobileChromeVisible('permission-panel'))globalThis.Tatai?.approvals?.closePermissionPanel?.()
+  }
+  if(typeof schedulePromptResize==='function')schedulePromptResize()
+}
+
+function setMobileComposerCollapsed(collapsed){
+  if(collapsed&&mobileComposerAttention())return false;
+  if(collapsed){
+    if($('composer-area')?.contains(document.activeElement))document.activeElement.blur?.();
+    if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
+    setMobileComposerToolsOpen(false)
+  }
+  $('shell')?.classList.toggle('mobile-composer-collapsed',collapsed);
+  $('mobile-compose-fab')?.setAttribute('aria-expanded',String(!collapsed));
+  return true
+}
+
+function updateMobileChromeButton(button,label,tone=''){
+  if(button.firstElementChild.textContent!==label)button.firstElementChild.textContent=label;
+  if(button.dataset.tone!==tone)button.dataset.tone=tone
+}
+
+function refreshMobileChromeSummary(){
+  const shell=$('shell'),aux=$('mobile-aux-toggle');
+  if(!shell||!aux)return;
+  const sessionKey=JSON.stringify([
+    typeof currentComputerEpoch==='function'?currentComputerEpoch():'',
+    typeof selected==='undefined'?null:selected,
+    typeof draft==='undefined'?null:draft?.id
+  ]);
+  if(sessionKey!==mobileChromeSessionKey){
+    mobileChromeSessionKey=sessionKey;
+    setMobileHeaderCollapsed(false);
+    setMobileAuxOpen(false);
+    setMobileComposerToolsOpen(false);
+    setMobileComposerCollapsed(false)
+  }
+
+  const flow=mobileChromeVisible('team-flow-bar');
+  const acceptance=mobileChromeVisible('team-acceptance-bar');
+  const passed=acceptance?.querySelector('.team-acceptance-count.is-pass')?.textContent.match(/\d+\/\d+/)?.[0];
+  const fuse=mobileChromeVisible('team-gate-ruling-bar')||flow?.querySelector('.gate-fuse_warning');
+  const flowTone=flow?.dataset.tone;
+  const flowLabel=fuse?'熔断':({running:'编排中',paused:'编排暂停',failed:'编排异常'})[flowTone]||'编排';
+  const summary=[flow||fuse?flowLabel:'',acceptance?'验收'+(passed?' '+passed:''):''].filter(Boolean).join(' · ');
+  const tone=fuse?'failed':flowTone||'';
+  updateMobileChromeButton(aux,summary||'信息',tone);
+  updateMobileChromeButton($('mobile-header-restore'),summary||'展开顶栏',tone);
+
+  const attention=mobileComposerAttention();
+  const queued=mobileChromeVisible('queued-panel')&&Number($('queued-count')?.textContent);
+  const tools=$('mobile-composer-tools-toggle');
+  const collapse=$('mobile-composer-collapse');
+  const fab=$('mobile-compose-fab');
+  const queueLabel=queued?'排队 '+queued:'';
+  updateMobileChromeButton(tools,attention||queueLabel,attention?'failed':queued?'running':'');
+  tools.setAttribute('aria-label',['输入工具',attention,queueLabel].filter(Boolean).join(' · '));
+  updateMobileChromeButton(fab,queued?'回复 · '+queueLabel:'回复',queued?'running':'');
+  collapse.disabled=!!attention;
+  if((attention||shell.classList.contains('keyboard-open'))&&shell.classList.contains('mobile-composer-collapsed')){
+    setMobileComposerCollapsed(false)
+  }
+}
+
+function setupMobileCollapsibleChrome(){
+  if(typeof document==='undefined'||typeof document.createElement!=='function'||typeof matchMedia!=='function')return;
+  const shell=$('shell'),head=$('detail-head'),area=$('composer-area'),form=$('form');
+  const detail=head?.parentElement;
+  if(!shell||!detail||!area||!form||$('mobile-aux-toggle'))return;
+  const mobile=matchMedia('(max-width:760px)');
+  let observer;
+  function sync(){
+    if(!mobile.matches){
+      observer?.disconnect();
+      return
+    }
+    if(!$('mobile-aux-toggle'))mount();
+    refreshMobileChromeSummary();
+    if(typeof MutationObserver!=='function')return;
+    observer??=new MutationObserver(records=>{
+      if(records.every(record=>record.target.closest?.('.mobile-only-ctrl')))return;
+      sync()
+    });
+    // Selection updates detail-id even when the detail pane stays open.
+    observer.observe(shell,{attributes:true,attributeFilter:['class']});
+    observer.observe(detail,{childList:true});
+    observer.observe(head,{attributes:true,attributeFilter:['hidden']});
+    const detailId=$('detail-id');
+    if(detailId)observer.observe(detailId,{childList:true});
+    observer.observe(area,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','class']});
+    const flow=$('team-flow-bar'),acceptance=$('team-acceptance-bar');
+    if(flow)observer.observe(flow,{attributes:true,attributeFilter:['hidden','data-tone']});
+    if(acceptance)observer.observe(acceptance,{childList:true,attributes:true,attributeFilter:['hidden']})
+  }
+  function mount(){
+    const button=(id,label,controls,icon,click)=>{
+      const el=document.createElement('button');
+      el.type='button';
+      el.id=id;
+      el.className='mobile-only-ctrl';
+      if(label)el.setAttribute('aria-label',label);
+      el.setAttribute('aria-controls',controls);
+      const caption=document.createElement('span');
+      caption.className='mobile-chrome-label';
+      const glyph=document.createElement('span');
+      glyph.className='mobile-chrome-icon';
+      glyph.setAttribute('aria-hidden','true');
+      glyph.textContent=icon;
+      el.append(caption,glyph);
+      el.addEventListener('click',click);
+      return el
+    };
+    const aux=button('mobile-aux-toggle','','detail-context-usage team-flow-bar team-acceptance-bar','⌄',()=>{
+      setMobileAuxOpen(!shell.classList.contains('mobile-aux-open'))
+    });
+    const hideHead=button('mobile-header-collapse','收起顶栏','detail-head','⌃',()=>{
+      setMobileHeaderCollapsed(true);
+      restoreHead.focus({preventScroll:true})
+    });
+    const restoreHead=button('mobile-header-restore','','detail-head','⌄',()=>{
+      setMobileHeaderCollapsed(false);
+      aux.focus({preventScroll:true})
+    });
+    const tools=button('mobile-composer-tools-toggle','输入工具','composer-toolbar team-mention-menu photo-picker settings-toggle queued-panel','＋',()=>{
+      const open=!area.classList.contains('mobile-composer-tools-open');
+      if(open&&shell.classList.contains('keyboard-open')&&document.activeElement===$('prompt'))document.activeElement.blur?.();
+      setMobileComposerToolsOpen(open)
+    });
+    const hideComposer=button('mobile-composer-collapse','收起输入区','composer-area','⌄',()=>{
+      if(setMobileComposerCollapsed(true))restoreComposer.focus({preventScroll:true})
+    });
+    const restoreComposer=button('mobile-compose-fab','','composer-area','✎',()=>{
+      setMobileComposerCollapsed(false);
+      $('prompt')?.focus({preventScroll:true})
+    });
+    head.append(aux,hideHead);
+    detail.insertBefore(restoreHead,head);
+    form.prepend(tools);
+    form.append(hideComposer);
+    detail.append(restoreComposer);
+    $('prompt')?.addEventListener('focus',()=>{if(mobile.matches)setMobileComposerCollapsed(false)});
+    $('conversation')?.addEventListener('click',event=>{
+      if(mobile.matches&&shell.classList.contains('mobile-composer-collapsed')&&event.target.closest?.('.quote-button:not(.copy-button)')){
+        setMobileComposerCollapsed(false)
+      }
+    },true);
+    shell.classList.add('mobile-chrome-ready')
+  }
+  mobile.addEventListener?.('change',sync);
+  sync()
+}
+
+// The legacy bundle declares draft and the computer epoch below this file.
+document.addEventListener('DOMContentLoaded',setupMobileCollapsibleChrome,{once:true});
+
 $('prompt').addEventListener('focus',()=>{if(typeof closeSettings==='function')closeSettings()});
 
 $('prompt').addEventListener('input',()=>{

@@ -10,6 +10,7 @@ from app_native_bridge import AppNativeBridge, NativeUnavailable, native_session
 from app_server_bridge import query_app_server
 import cli_continuations
 import followup_outbox
+import project_groups
 
 from tatai import paths
 from tatai.core.ids import SESSION_ID_RE
@@ -155,6 +156,20 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     stats['last_turn_tokens'] = stats.get('current_turn_tokens')
                     if 'current_turn_usage' in stats:
                         stats['last_turn_usage'] = stats['current_turn_usage']
+                    raw_err = payload.get('error')
+                    err_text = None
+                    if isinstance(raw_err, dict):
+                        for ek in ('message', 'detail', 'reason', 'codex_error_info'):
+                            ev = raw_err.get(ek)
+                            if isinstance(ev, str) and ev.strip():
+                                err_text = ev.strip()[:300]
+                                break
+                    elif isinstance(raw_err, str) and raw_err.strip():
+                        err_text = raw_err.strip()[:300]
+                    if err_text:
+                        stats['last_error'] = err_text
+                    elif event == 'task_complete':
+                        stats['last_error'] = None
                     stats.pop('turn_baseline_tokens', None)
                     stats.pop('turn_baseline_usage', None)
                     stats.pop('turn_started_at', None)
@@ -186,6 +201,11 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                 ):
                     if key in stats and (key != 'cwd' or not task.get('cwd')):
                         task[key] = stats[key]
+                if 'last_error' in stats:
+                    if stats['last_error']:
+                        task['last_error'] = stats['last_error']
+                    else:
+                        task.pop('last_error', None)
                 if task.get('status') == 'running':
                     if 'turn_started_at' in stats:
                         task['turn_started_at'] = stats['turn_started_at']
@@ -286,6 +306,17 @@ def sync_codex_app_unread(board, state=None):
     return changed
 
 
+def _display_project_name(cwd, project, project_names):
+    project_name = project.get('name') if isinstance(project, dict) else None
+    if project_name or not cwd:
+        return project_name or '本地任务'
+    if cwd in project_names:
+        return project_names[cwd]
+    # Resolve linked worktrees to the main checkout, preserving the session cwd.
+    project_root = project_groups.project_root(cwd, tuple(project_names))
+    return project_names.get(project_root) or Path(project_root).name or '本地任务'
+
+
 def refresh_display_metadata(board):
     """Use Codex's saved task names and local project labels for the sidebar."""
     while True:
@@ -299,6 +330,13 @@ def refresh_display_metadata(board):
                     state = {}
                 projects = state.get('local-projects') or {}
                 assignments = state.get('thread-project-assignments') or {}
+                project_names = {
+                    root: project['name']
+                    for project in projects.values()
+                    if isinstance(project, dict) and project.get('name')
+                    for root in project.get('rootPaths') or ()
+                    if isinstance(root, str)
+                }
                 sync_codex_app_unread(board, state=state)
                 results = query_app_server([('thread/read', {'threadId': sid, 'includeTurns': False}) for sid in session_ids])
                 stale_ephemeral_candidates = []
@@ -330,11 +368,8 @@ def refresh_display_metadata(board):
                         if isinstance(cwd, str):
                             task['cwd'] = cwd
                         assignment = assignments.get(session_id) or {}
-                        project = projects.get(assignment.get('projectId')) or {}
-                        if not project and cwd:
-                            project = next((p for p in projects.values() if cwd in p.get('rootPaths', [])), {})
-                        project_name = project.get('name') if isinstance(project, dict) else None
-                        task['project_name'] = project_name or (Path(cwd).name if cwd else '本地任务')
+                        project = projects.get(assignment.get('projectId'))
+                        task['project_name'] = _display_project_name(cwd, project, project_names)
                         updated_at = thread.get('updatedAt')
                         if isinstance(updated_at, (int, float)):
                             task['last_activity_at'] = max(task.get('last_activity_at', 0), updated_at)
@@ -365,6 +400,9 @@ def refresh_display_metadata(board):
         time.sleep(20)
 
 
+TRAE_STALE_IDLE_SECONDS = 1800.0
+
+
 def _trae_app_running():
     """Return True if a TRAE desktop app main process is running on macOS; None if undetermined."""
     import subprocess
@@ -386,7 +424,7 @@ def reconcile_observed_status(board):
         pending = [(sid, row.get('turn_id'), row.get('updated_at')) for sid, row in board.sessions.items()
             if row.get('status') == 'running' and row.get('status_pending') and codex_task(row)]
         running_trae = [
-            (sid, row.get('updated_at'))
+            (sid, row.get('updated_at'), max(float(row.get('last_activity_at') or 0), float(row.get('updated_at') or 0)))
             for sid, row in board.sessions.items()
             if row.get('status') == 'running' and row.get('provider') == 'trae'
         ]
@@ -402,6 +440,7 @@ def reconcile_observed_status(board):
                 continue
             current.update(status='completed', status_pending=False, last_event='host_idle_verified', updated_at=time.time())
     if running_trae:
+        now = time.time()
         closed_trae_sids = set()
         try:
             import session_hosts
@@ -409,22 +448,38 @@ def reconcile_observed_status(board):
                 if row.get('provider') == 'trae' and row.get('open') == 0:
                     closed_trae_sids.add(row['session_id'])
         except Exception:
-            pass
-        trae_exited = (_trae_app_running() is False) if any(sid not in closed_trae_sids for sid, _ in running_trae) else False
-        if closed_trae_sids or trae_exited:
-            now = time.time()
+            session_hosts = None
+        stale_trae_sids = {
+            sid for sid, _, last_act in running_trae
+            if sid not in closed_trae_sids and last_act > 0 and (now - last_act) >= TRAE_STALE_IDLE_SECONDS
+        }
+        remaining_trae = [sid for sid, _, _ in running_trae if sid not in closed_trae_sids and sid not in stale_trae_sids]
+        trae_exited = (_trae_app_running() is False) if remaining_trae else False
+        if closed_trae_sids or stale_trae_sids or trae_exited:
             changed_trae = False
+            sids_to_close_db = []
             with board.lock:
-                for sid, updated in running_trae:
+                for sid, updated, _ in running_trae:
                     current = board.sessions.get(sid)
                     if not current or current.get('status') != 'running' or current.get('updated_at') != updated:
                         continue
                     if sid in closed_trae_sids:
                         current.update(status='completed', status_pending=False, last_event='host_turn_closed', updated_at=now)
                         changed_trae = True
+                    elif sid in stale_trae_sids:
+                        current.update(status='completed', status_pending=False, last_event='host_idle_timeout', updated_at=now)
+                        changed_trae = True
+                        sids_to_close_db.append(sid)
                     elif trae_exited:
                         current.update(status='completed', status_pending=False, last_event='host_exited', updated_at=now)
                         changed_trae = True
+                        sids_to_close_db.append(sid)
+            if sids_to_close_db and session_hosts is not None:
+                for sid in sids_to_close_db:
+                    try:
+                        session_hosts.close_open_turns(sid)
+                    except Exception:
+                        pass
             if changed_trae:
                 board.bump_event_seq()
     persist_observed(board)

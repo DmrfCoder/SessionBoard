@@ -1,6 +1,6 @@
 // Shared by the catalog editor and the per-session team editor.
 export function defaultFinalGate() {
-  return {enabled: true, host: 'auto', harness: 'cli', model: '', effort: 'xhigh', max_rejections: 2};
+  return {enabled: true, host: 'auto', harness: 'cli', model: '', effort: 'medium', max_rejections: 2};
 }
 
 export function renderFinalGateEditor(doc, team, onChange = () => {}) {
@@ -43,11 +43,11 @@ export function renderFinalGateEditor(doc, team, onChange = () => {}) {
   model.value = config.model;
   model.maxLength = 120;
   model.placeholder = '留空自动选模';
-  const effort = select('effort', [['high', '高'], ['xhigh', '超高']]);
+  const effort = select('effort', [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']]);
   const limit = select('max_rejections', [[0, '0 · 直接提示待裁决'], [1, '1'], [2, '2'], [3, '3']]);
   const grid = node('div', '', 'tm-grid-2');
   grid.append(field('审查宿主', host), field('模型', model), field('思考深度', effort), field('最多自动打回次数', limit));
-  const hint = node('p', '主控结单前，以独立只读命令行核对验收清单和原始回执。用完打回次数后，复核仍未通过则交由用户裁决。', 'tm-static-hint');
+  const hint = node('p', '主控结单前，以独立只读命令行核对核心需求是否漏做及终态结果是否达标。仅实质缺口触发自动返修；纯口径或人工前置提醒直接放行并附在回复下方。', 'tm-static-hint');
   const controls = {host, model, effort, max_rejections: limit};
   function syncEnabled() {
     for (const input of Object.values(controls)) input.disabled = !enabled.checked;

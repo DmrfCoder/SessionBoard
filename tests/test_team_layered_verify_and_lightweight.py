@@ -345,9 +345,70 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         medium_ctx = dict(trivial_ctx, changed_files=['a.py', 'b.py', 'c.py'], changed_file_count=3, changed_lines=120)
         self.assertEqual(final_gate.classify_gate_mode(cfg, medium_ctx), 'light')
 
-        # Large fix (>5 files or >150 lines) -> 'full'
+        # Large fix (>5 files or >150 lines) -> 'full' unless independent review + passing verification allow 'light'
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(medium_ctx, changed_file_count=6)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(medium_ctx, changed_lines=151)), 'full')
+
+        large_reviewed_ctx = {
+            'executed_roles': ['coder', 'reviewer'],
+            'changed_files': [f'm{i}.py' for i in range(12)],
+            'changed_file_count': 12,
+            'changed_lines': 600,
+            'acceptance_items': [],
+            'has_independent_review': True,
+            'has_passing_verification': True,
+            'has_failure_signal': False,
+            'explicit_full_verification': False,
+            'previous_rejection': False,
+        }
+        large_mode = final_gate.classify_gate_mode(cfg, large_reviewed_ctx)
+        self.assertEqual(large_mode, 'light')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=one_unmet)), 'light')
+
+        # Non-Git workspace (None/None diff metrics) WITH independent review + passing verification -> 'light'
+        non_git_reviewed_ctx = dict(large_reviewed_ctx, changed_file_count=None, changed_lines=None)
+        self.assertEqual(final_gate.classify_gate_mode(cfg, non_git_reviewed_ctx), 'light')
+
+        # Missing independent review / missing passing verification / blockers -> stays 'full'
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_independent_review=False)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_independent_review=False)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_passing_verification=False)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_passing_verification=False)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_failure_signal=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, previous_rejection=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, explicit_full_verification=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=three_unmet)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_failure_signal=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, acceptance_items=three_unmet)), 'full')
+
+        # Pure query with stale unmet items and claims_completion (no heavy delivery, zero execution) -> 'skip'
+        self.assertEqual(
+            final_gate.classify_gate_mode(
+                cfg,
+                {
+                    'pure_query': True,
+                    'claims_completion': True,
+                    'heavy_delivery': False,
+                    'acceptance_items': one_unmet,
+                },
+            ),
+            'skip',
+        )
+        # Pure query with false heavy_delivery claim -> 'full'
+        self.assertEqual(
+            final_gate.classify_gate_mode(
+                cfg,
+                {
+                    'pure_query': True,
+                    'claims_completion': True,
+                    'heavy_delivery': True,
+                    'acceptance_items': one_unmet,
+                },
+            ),
+            'full',
+        )
 
         # resolve_gate_target steps down effort to 'medium' on light tier and sets gate_tier
         target_light = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
@@ -362,7 +423,15 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(target_agy_light['model'], 'gemini-4-neon-medium')
         self.assertEqual(target_agy_light['gate_tier'], 'light')
 
-        target_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
+        target_default_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
+        self.assertEqual(target_default_full['effort'], 'medium')
+        self.assertEqual(target_default_full['gate_tier'], 'full')
+
+        xhigh_cfg = json.loads(json.dumps(cfg))
+        xhigh_cfg['final_gate']['effort'] = 'xhigh'
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='light')['effort'], 'medium')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode=large_mode)['effort'], 'medium')
+        target_full = final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='full')
         self.assertEqual(target_full['effort'], 'xhigh')
         self.assertEqual(target_full['gate_tier'], 'full')
 
@@ -508,6 +577,123 @@ class LayeredVerifyUnitTests(unittest.TestCase):
             {'text': '已修改 app.py'},
         ]))
 
+    def test_timeout_signals_require_execution_failure_context(self):
+        benign = [
+            '通过默认 0.8 秒超时的 loopback 桥接发送',
+            '30s 超时，timeout=0.8，timeout_seconds=30',
+            '新增请求超时配置和超时保护',
+            'timeouts: 0，timeout=0，超时 0',
+        ]
+        failures = [
+            '已修复超时，但单测运行超时 (timeout)', '1 failed, 2 passed',
+            '执行退出码 3', '检查失败', '回归失败', '验证失败', 'verdict: REVISE',
+            '连接超时', '等待超时', '出现超时', '超时无响应', '超时：2', '90 秒超时退出',
+            'request timed out', '1 timeout', 'timeouts=2', 'timeout: 1.', 'TimeoutError',
+            'TimeoutException', 'ReadTimeout', 'ConnectTimeout', 'deadline exceeded', '(timeout)',
+            '设置 timeout=0.8 后调用超时',
+        ]
+        for expected, replies in ((False, benign), (True, failures)):
+            for reply in replies:
+                with self.subTest(reply=reply):
+                    self.assertEqual(team_orchestrator._step_has_stall_signal({'clean_reply': reply}), expected)
+
+    def test_terminal_wave_failure_and_verification_scoping_helpers(self):
+        cfg = teams.tiered_dev_preset()
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+
+        # Wave 1: @2-1 code (with failure text) + @2-2 REVISE
+        # Wave 2: @2-1 fix + @2-2 PASS + @1-2 passing verification -> supersedes Wave 1!
+        wave_entries = [
+            {
+                'seq': 10, 'role_id': '2-1',
+                'text': '初版修改，1 failed',
+                'meta': {'action_mode': 'code', 'changed_files': ['app.py']},
+            },
+            {
+                'seq': 11, 'role_id': '2-2',
+                'text': '边界未处理 <tower-verdict status="REVISE">REVISE</tower-verdict>',
+                'meta': {'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'REVISE'},
+            },
+            {
+                'seq': 12, 'role_id': '2-1',
+                'text': '已修复边界并补充处理',
+                'meta': {'action_mode': 'code', 'changed_files': ['app.py']},
+            },
+            {
+                'seq': 13, 'role_id': '2-2',
+                'text': '复核通过 <tower-verdict status="PASS">PASS</tower-verdict>',
+                'meta': {'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
+            },
+            {
+                'seq': 14, 'role_id': '1-2',
+                'text': '全量验证 Ran 12 tests in 0.1s OK',
+                'meta': {'action_mode': 'verify', 'permission_mode': 'standard'},
+            },
+        ]
+        latest_seq = team_orchestrator._latest_write_receipt_seq(wave_entries, roles)
+        self.assertEqual(latest_seq, 12)
+        self.assertFalse(team_orchestrator._receipts_have_unresolved_failure_signal(wave_entries, roles))
+        self.assertTrue(team_orchestrator._receipts_have_clean_independent_review(wave_entries, roles))
+        self.assertTrue(team_orchestrator._receipts_have_passing_verification(wave_entries, after_seq=latest_seq))
+
+        # Unresolved failure AFTER latest write -> stays True -> blocks light downgrade
+        unresolved_after_write = [
+            *wave_entries[:-1],
+            {
+                'seq': 14, 'role_id': '1-2',
+                'text': '全量验证 1 failed, 11 passed',
+                'meta': {'action_mode': 'verify', 'permission_mode': 'standard'},
+            },
+        ]
+        self.assertTrue(team_orchestrator._receipts_have_unresolved_failure_signal(unresolved_after_write, roles))
+
+        # Later non-reviewer receipt from same role cleanly passing supersedes earlier failure after write
+        recovered_after_write = [
+            *unresolved_after_write,
+            {
+                'seq': 15, 'role_id': '1-2',
+                'text': '复跑验证 Ran 12 tests in 0.1s OK',
+                'meta': {'action_mode': 'verify', 'permission_mode': 'standard'},
+            },
+        ]
+        self.assertFalse(team_orchestrator._receipts_have_unresolved_failure_signal(recovered_after_write, roles))
+
+        # Pre-fix passing test WITHOUT post-fix re-test -> after_seq=latest_write_seq returns False
+        prefixed_pass_only = [
+            {
+                'seq': 10, 'role_id': '1-2',
+                'text': '改前基线 Ran 12 tests in 0.1s OK',
+                'meta': {'action_mode': 'verify', 'permission_mode': 'standard'},
+            },
+            {
+                'seq': 11, 'role_id': '2-1',
+                'text': '仅改动实现，尚未重跑测试',
+                'meta': {'action_mode': 'code', 'changed_files': ['app.py']},
+            },
+            {
+                'seq': 12, 'role_id': '2-2',
+                'text': '代码审查通过 <tower-verdict status="PASS">PASS</tower-verdict>',
+                'meta': {'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
+            },
+        ]
+        latest_prefixed = team_orchestrator._latest_write_receipt_seq(prefixed_pass_only, roles)
+        self.assertEqual(latest_prefixed, 11)
+        self.assertFalse(
+            team_orchestrator._receipts_have_passing_verification(prefixed_pass_only, after_seq=latest_prefixed),
+        )
+        self.assertTrue(team_orchestrator._receipts_have_passing_verification(prefixed_pass_only))
+
+        # No write receipts -> conservative fallback to _receipts_have_failure_signal
+        read_only_failure = [
+            {
+                'seq': 20, 'role_id': '1-2',
+                'text': '探针检查失败',
+                'meta': {'action_mode': 'verify', 'permission_mode': 'read_only'},
+            },
+        ]
+        self.assertEqual(team_orchestrator._latest_write_receipt_seq(read_only_failure, roles), 0)
+        self.assertTrue(team_orchestrator._receipts_have_unresolved_failure_signal(read_only_failure, roles))
+
 
 class LayeredVerifyOrchestratorTests(unittest.TestCase):
     def setUp(self):
@@ -637,9 +823,12 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         self.assertEqual(gate_entries_med[-1]['meta']['gate_tier'], 'light')
 
         # 2) Reset repo clean, then run trivial 1-file fix where worker receipt has failure signal -> full gate!
+        # With explicit xhigh config, full preserves xhigh while light caps to medium.
         _git(self.repo, 'checkout', '--', '.')
         sid_fail = '2b000012-0000-4000-8000-000000000012'
-        self._init_session(sid_fail)
+        cfg_fail = teams.daily_dev_preset()
+        cfg_fail['final_gate']['effort'] = 'xhigh'
+        self._init_session(sid_fail, cfg=cfg_fail)
         lead_calls_fail = {'n': 0}
 
         def worker_fail(role, full_prompt, instruction):
@@ -663,8 +852,9 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         target_fail = gate_eval_fail.call_args.args[0]
         self.assertEqual(target_fail['effort'], 'xhigh')
         self.assertEqual(target_fail['gate_tier'], 'full')
+        self.assertEqual(final_gate.resolve_gate_target(cfg_fail, str(self.repo), gate_mode='light')['effort'], 'medium')
 
-        # 3) Trivial 1-file fix where user explicitly demands full regression -> full gate!
+        # 3) Trivial 1-file fix where user explicitly demands full regression -> full gate with default medium effort!
         _git(self.repo, 'checkout', '--', '.')
         sid_full = '2b000014-0000-4000-8000-000000000014'
         self._init_session(sid_full)
@@ -689,7 +879,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
 
         gate_eval_full.assert_called_once()
         target_full = gate_eval_full.call_args.args[0]
-        self.assertEqual(target_full['effort'], 'xhigh')
+        self.assertEqual(target_full['effort'], 'medium')
         self.assertEqual(target_full['gate_tier'], 'full')
 
     def test_parallel_batch_and_legacy_checkpoint_resume(self):
@@ -978,7 +1168,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         # 1) REJECT round + FUSE_WARNING round enrich target_goal_snippet, item_text, and next_step_hint
         sid = '9bc37dc4-0000-4000-8000-000000000002'
         cfg = self._init_session(sid)
-        cfg['max_hops'] = 1
+        cfg['max_hops'] = 2
         cfg['final_gate']['max_rejections'] = 1
         teams.enable_team_session(sid, cfg, data_dir=self.data)
         seen_turn_prompts = []
@@ -989,9 +1179,9 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 return ('已运行部分检查，但未测耗时。', 'w-ops')
             if '终验门禁驳回单' in instruction:
                 return ('<tower-delegate to="ops">再跑一次</tower-delegate>', sid) if len(seen_turn_prompts) == 1 else ('补充说明完成。', sid)
-            if len(seen_turn_prompts) == 0:
-                return ('<tower-delegate to="ops">执行回归</tower-delegate>', sid)
-            return ('已整理好结果。', sid)
+            if '执行反馈' in instruction:
+                return ('已整理好结果。', sid)
+            return ('<tower-delegate to="ops">执行回归</tower-delegate>', sid)
 
         def fake_eval(target, cwd, **kwargs):
             seen_turn_prompts.append(kwargs.get('turn_user_prompt'))
@@ -1027,6 +1217,1101 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             fuse_meta['next_step_hint'],
             '已达到自动复核打回上限，上方已展示当前回复；你可直接采纳、继续追问，或在顶部验收清单中豁免/删除不适用项。',
         )
+
+    def test_short_confirmation_and_mention_confirmation_resolve_effective_goal_for_final_gate(self):
+        real_goal = '重构移动端离线存档并在30秒内完成回测'
+        for idx, followup in enumerate(('确认', '@lead 按方案做')):
+            with self.subTest(followup=followup):
+                sid = f'9bc37dc4-0000-4000-8000-00000000001{idx}'
+                cfg = self._init_session(sid)
+                teams.enable_team_session(sid, cfg, data_dir=self.data)
+                seen_prompts = []
+
+                def worker(role, full_prompt, instruction):
+                    rid = role['id']
+                    if rid in ('coder', 'ops'):
+                        return (f'{rid} 实测 21 秒通过', f'w-{rid}-{idx}')
+                    if '执行反馈' in instruction:
+                        return ('已完成移动端离线存档重构并通过 21 秒回测。', sid)
+                    if '确认' in instruction or '按方案做' in instruction:
+                        return (
+                            '<tower-delegate to="coder">实现离线存档重构</tower-delegate>\n'
+                            '<tower-delegate to="ops">跑全链路回测</tower-delegate>',
+                            sid,
+                        )
+                    return ('已完成方案拆解，请确认是否继续执行。', sid)
+
+                def fake_eval(target, cwd, **kwargs):
+                    seen_prompts.append(kwargs.get('turn_user_prompt'))
+                    return {
+                        'verdict': 'PASS',
+                        'summary': '已核对通过',
+                        'hard_issues': [],
+                        'item_updates': [],
+                    }
+
+                with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+                    # Turn 1: substantive user goal (no completion claim -> skips gate)
+                    team_orchestrator.start_team_turn(self.board, sid, prompt=real_goal, worker_executor=worker)
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                    self.assertEqual(seen_prompts, [])
+
+                    # Turn 2: short confirmation / @lead confirmation triggers ops + final_gate
+                    team_orchestrator.start_team_turn(self.board, sid, prompt=followup, worker_executor=worker)
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+                self.assertEqual(len(seen_prompts), 1)
+                self.assertIn(real_goal, seen_prompts[0])
+                self.assertNotIn('本轮用户指令为继续执行', seen_prompts[0])
+                bare_confirm = followup.removeprefix('@lead ').strip()
+                self.assertIn(bare_confirm, seen_prompts[0])
+
+                gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+                self.assertEqual(len(gate_entries), 1)
+                self.assertEqual(gate_entries[0]['meta']['target_goal_snippet'], real_goal)
+
+    def test_discussion_noise_classifier_and_extraction_89d58c1d_regression(self):
+        historical_noise = (
+            '把云真机测完整：这个你是打算打补丁吗，针对刘佳这个case单点补上抄设备号等逻辑',
+            '云真机不打单点补丁，升级为**「租期内可交互的通用真机工作台 + 统一回滚护栏」 这个思路我觉得可以，不过先别着急改，我们把方案都聊清楚再改代码',
+        )
+        more_noise = (
+            '先不改代码，先对齐一下方案再实施',
+            '真机测试必须覆盖全部场景，咱们准备这样硬写吗？',
+            '先讨论方案，真机实测覆盖率暂不落地',
+            '真机测试必须覆盖全链路，这样合理吗，再看下一步',
+            '如果必须真机实测会不会太慢。',
+            '暂时不动代码，先把细节理清楚再编码',
+        )
+        for text in historical_noise + more_noise:
+            self.assertTrue(teams.is_discussion_noise_acceptance_item(text), text)
+            self.assertEqual(teams.extract_user_acceptance_items(text), [], text)
+
+        real_criteria_89d58c1d = (
+            '短期内值班活档案结案沉淀进个人 LLM Wiki 之前，必须经过本人人工审批同意后再入库',
+            'Agent Loop 复用现有 AI Coding 问题档案内核，且须建立可持续同步机制确保后续迭代能安全应用到值班会话档案而不分叉',
+            '取消阶段 1 死磕固定秒数首答的硬性耗时限制，改为长耗时任务“尽早不冷场首答 + 后台并行深查最终收口”，且严守线索级与实锤级分层口径、未读穿代码逻辑前绝不给反向结论',
+            '云真机单设备定向测试推等不影响线上用户和真实线上配置的受控测试动作，赋予模型受控自动执行灵活度，无需人工中途确认；仍须硬锁目标为当前租用云机并强制退出回滚还机',
+        )
+        conditional_and_perf = (
+            '如果没有缓存，必须重新拉取并实测通过',
+            '耗时必须在30秒以内',
+        )
+        for text in real_criteria_89d58c1d + conditional_and_perf:
+            self.assertFalse(teams.is_discussion_noise_acceptance_item(text), text)
+
+        # Extractable items must be extracted intact (including conditional `如果...，必须...` and performance bound)
+        for text in (
+            real_criteria_89d58c1d[0],
+            '如果没有缓存，必须重新拉取并实测通过',
+            '如果没有，必须重新拉取并实测通过',
+            '不管发生什么，必须保留完整现场日志并验收通过',
+            'https://example.com/api?foo=1，必须返回200并通过实测',
+            '耗时必须在30秒以内',
+        ):
+            self.assertFalse(teams.is_discussion_noise_acceptance_item(text), text)
+            self.assertEqual(teams.extract_user_acceptance_items(text), [text], text)
+
+        self.assertEqual(
+            teams.extract_user_acceptance_items(real_criteria_89d58c1d[3]),
+            ['云真机单设备定向测试推等不影响线上用户和真实线上配置的受控测试动作，赋予模型受控自动执行灵活度，无需人工中途确认；'],
+        )
+        # Mixed turn keeps genuine criteria while filtering out discussion noise sentences
+        mixed_turn = '\n'.join([
+            f'1. {historical_noise[0]}',
+            f'2. {historical_noise[1]}',
+            f'3. {real_criteria_89d58c1d[0]}',
+            '4. 如果没有缓存，必须重新拉取并实测通过',
+            '5. 耗时必须在30秒以内',
+        ])
+        self.assertEqual(
+            teams.extract_user_acceptance_items(mixed_turn),
+            [
+                real_criteria_89d58c1d[0],
+                '如果没有缓存，必须重新拉取并实测通过',
+                '耗时必须在30秒以内',
+            ],
+        )
+
+    def test_auto_waive_discussion_acceptance_items_preserves_user_and_lead_items(self):
+        from contextlib import closing
+        import sqlite3
+
+        sid = '89d58c1d-0000-4000-8000-000000000001'
+        # 1) Non-existent DB and DB missing team_acceptance_items table return [] without writing
+        self.assertEqual(teams.auto_waive_discussion_acceptance_items(sid, data_dir=self.data), [])
+        self.assertFalse((self.data / 'teams.sqlite3').exists())
+
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as legacy_conn, legacy_conn:
+            legacy_conn.execute('CREATE TABLE IF NOT EXISTS team_meta (key TEXT PRIMARY KEY, value TEXT)')
+        self.assertEqual(teams.auto_waive_discussion_acceptance_items(sid, data_dir=self.data), [])
+
+        noise_pending = '把云真机测完整：这个你是打算打补丁吗，针对刘佳这个case单点补上抄设备号等逻辑'
+        noise_failed = '云真机不打单点补丁，升级为**「租期内可交互的通用真机工作台 + 统一回滚护栏」 这个思路我觉得可以，不过先别着急改，我们把方案都聊清楚再改代码'
+        manual_noise = '先别着急改，人工显式要求保留这条待定项'
+        real_user = '短期内值班活档案结案沉淀进个人 LLM Wiki 之前，必须经过本人人工审批同意后再入库'
+        real_lead = 'Agent Loop 复用现有 AI Coding 问题档案内核，且须建立可持续同步机制确保后续迭代能安全应用到值班会话档案而不分叉'
+
+        teams.upsert_acceptance_items(sid, [noise_pending, noise_failed, real_user], source='user', updated_by='system', data_dir=self.data)
+        teams.upsert_acceptance_items(sid, [manual_noise], source='user', updated_by='user', data_dir=self.data)
+        teams.upsert_acceptance_items(sid, [real_lead], source='lead', updated_by='lead', data_dir=self.data)
+
+        by_text = {item['text']: item for item in teams.list_acceptance_items(sid, data_dir=self.data)}
+        teams.apply_gate_acceptance_updates(
+            sid,
+            [{'item_key': by_text[noise_failed]['item_key'], 'status': 'failed', 'evidence': '未打补丁'}],
+            data_dir=self.data,
+        )
+
+        waived_keys = teams.auto_waive_discussion_acceptance_items(sid, data_dir=self.data)
+        expected_waived = {by_text[noise_pending]['item_key'], by_text[noise_failed]['item_key']}
+        self.assertEqual(set(waived_keys), expected_waived)
+
+        after = {item['text']: item for item in teams.list_acceptance_items(sid, data_dir=self.data)}
+        for txt in (noise_pending, noise_failed):
+            self.assertEqual(after[txt]['status'], 'waived')
+            self.assertEqual(after[txt]['updated_by'], 'system_filter')
+            self.assertEqual(after[txt]['evidence'], '系统自动识别为历史方案讨论/提问句，无需作为硬性验收项')
+
+        # Real user/lead items and manually-added item remain untouched
+        self.assertEqual((after[real_user]['status'], after[real_user]['updated_by']), ('pending', 'system'))
+        self.assertEqual((after[real_lead]['status'], after[real_lead]['updated_by']), ('pending', 'lead'))
+        self.assertEqual((after[manual_noise]['status'], after[manual_noise]['updated_by']), ('pending', 'user'))
+
+        # Re-running with zero remaining noise candidates must NOT open a write DB connection
+        with patch.object(teams, '_open_db', wraps=teams._open_db) as open_spy:
+            self.assertEqual(teams.auto_waive_discussion_acceptance_items(sid, data_dir=self.data), [])
+            self.assertTrue(all(not call.kwargs.get('write') for call in open_spy.call_args_list))
+
+        # Manually reopened item (updated_by='user') must NEVER be re-waived
+        self.assertTrue(teams.reopen_acceptance_item(sid, by_text[noise_pending]['item_key'], data_dir=self.data))
+        reopened = {item['text']: item for item in teams.list_acceptance_items(sid, data_dir=self.data)}[noise_pending]
+        self.assertEqual((reopened['status'], reopened['updated_by']), ('pending', 'user'))
+        self.assertEqual(teams.auto_waive_discussion_acceptance_items(sid, data_dir=self.data), [])
+        still_pending = {item['text']: item for item in teams.list_acceptance_items(sid, data_dir=self.data)}[noise_pending]
+        self.assertEqual((still_pending['status'], still_pending['updated_by']), ('pending', 'user'))
+
+    def test_start_team_turn_and_audit_closing_reply_auto_waive_historical_noise(self):
+        sid = '89d58c1d-0000-4000-8000-000000000002'
+        cfg = self._init_session(sid)
+        noise_pending = '把云真机测完整：这个你是打算打补丁吗，针对刘佳这个case单点补上抄设备号等逻辑'
+        noise_failed = '云真机不打单点补丁，升级为**「租期内可交互的通用真机工作台 + 统一回滚护栏」 这个思路我觉得可以，不过先别着急改，我们把方案都聊清楚再改代码'
+        real_item = '耗时必须在30秒以内'
+
+        teams.upsert_acceptance_items(sid, [noise_pending, noise_failed, real_item])
+        seeded = {item['text']: item for item in teams.list_acceptance_items(sid)}
+        teams.apply_gate_acceptance_updates(
+            sid,
+            [{'item_key': seeded[noise_failed]['item_key'], 'status': 'failed', 'evidence': '未打补丁'}],
+        )
+
+        gate_seen_items = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'ops':
+                return ('全链路实测 18 秒通过', 'w-ops-89d58c1d')
+            if '执行反馈' in instruction:
+                return ('已完成 18 秒实测，验收达标。', sid)
+            return ('<tower-delegate to="ops">执行全链路实测</tower-delegate>', sid)
+
+        def fake_eval(target, cwd, **kwargs):
+            gate_seen_items.append(kwargs['items'])
+            real_key = seeded[real_item]['item_key']
+            return {
+                'verdict': 'PASS',
+                'summary': '已满足耗时指标',
+                'hard_issues': [],
+                'item_updates': [{'item_key': real_key, 'status': 'passed', 'evidence': '实测 18 秒'}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+            team_orchestrator.start_team_turn(self.board, sid, prompt='请跑全链路回测并验收', worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        self.assertEqual(len(gate_seen_items), 1)
+        seen_by_text = {item['text']: item for item in gate_seen_items[0]}
+        self.assertEqual(seen_by_text[noise_pending]['status'], 'waived')
+        self.assertEqual(seen_by_text[noise_failed]['status'], 'waived')
+        self.assertEqual(seen_by_text[real_item]['status'], 'pending')
+
+        final_items = {item['text']: item for item in teams.list_acceptance_items(sid)}
+        self.assertEqual(final_items[noise_pending]['status'], 'waived')
+        self.assertEqual(final_items[noise_failed]['status'], 'waived')
+        self.assertEqual(final_items[real_item]['status'], 'passed')
+        gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+        self.assertEqual([e['meta']['gate_verdict'] for e in gate_entries], ['PASS'])
+
+        # Direct _audit_closing_reply coverage for a turn already mid-flight across an upgrade
+        sid_mid = '89d58c1d-0000-4000-8000-000000000003'
+        cfg_mid = self._init_session(sid_mid)
+        teams.upsert_acceptance_items(sid_mid, [noise_pending, noise_failed, real_item])
+        mid_seeded = {item['text']: item for item in teams.list_acceptance_items(sid_mid)}
+        teams.apply_gate_acceptance_updates(
+            sid_mid,
+            [{'item_key': mid_seeded[noise_failed]['item_key'], 'status': 'failed', 'evidence': '历史失败'}],
+        )
+        teams.append_ledger_entry(sid_mid, 'role_reply', 'ops 实测 19 秒通过', role_id='ops', meta={'permission_mode': 'standard'})
+        mid_gate_seen = []
+
+        def fake_mid_eval(target, cwd, **kwargs):
+            mid_gate_seen.append(kwargs['items'])
+            return {
+                'verdict': 'PASS',
+                'summary': '已核对通过',
+                'hard_issues': [],
+                'item_updates': [{'item_key': mid_seeded[real_item]['item_key'], 'status': 'passed', 'evidence': '19 秒'}],
+            }
+
+        lead_role = next(r for r in cfg_mid['roles'] if r['id'] == 'lead')
+        with patch.object(final_gate, 'evaluate', side_effect=fake_mid_eval):
+            audit_res = team_orchestrator._audit_closing_reply(
+                self.board,
+                sid_mid,
+                cfg_mid,
+                lead_role,
+                {'clean_reply': '已全部完成并验收通过。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                cfg_mid['final_gate'],
+                str(self.repo),
+                user_goal='完成验收',
+                turn_user_text='请验收',
+                turn_start_seq=0,
+                initial_workspace={},
+                round_number=1,
+                stop_event=None,
+            )
+        self.assertIsNotNone(audit_res)
+        self.assertEqual(audit_res['gate_verdict'], 'PASS')
+        mid_by_text = {item['text']: item for item in mid_gate_seen[0]}
+        self.assertEqual(mid_by_text[noise_pending]['status'], 'waived')
+        self.assertEqual(mid_by_text[noise_failed]['status'], 'waived')
+        self.assertEqual(mid_by_text[real_item]['status'], 'pending')
+
+        # Noise-only mid-flight session skips final_gate completely once auto-waived
+        sid_only_noise = '89d58c1d-0000-4000-8000-000000000005'
+        cfg_only = self._init_session(sid_only_noise)
+        teams.upsert_acceptance_items(sid_only_noise, [noise_pending, noise_failed])
+        only_seeded = {item['text']: item for item in teams.list_acceptance_items(sid_only_noise)}
+        teams.apply_gate_acceptance_updates(
+            sid_only_noise,
+            [{'item_key': only_seeded[noise_failed]['item_key'], 'status': 'failed', 'evidence': '历史失败'}],
+        )
+        with patch.object(final_gate, 'evaluate') as only_gate_eval:
+            only_audit = team_orchestrator._audit_closing_reply(
+                self.board,
+                sid_only_noise,
+                cfg_only,
+                lead_role,
+                {'clean_reply': '已完成梳理并验收通过。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                cfg_only['final_gate'],
+                str(self.repo),
+                user_goal='完成梳理',
+                turn_user_text='请验收',
+                turn_start_seq=0,
+                initial_workspace={},
+                round_number=1,
+                stop_event=None,
+            )
+        self.assertIsNone(only_audit)
+        only_gate_eval.assert_not_called()
+        only_items = {item['text']: item for item in teams.list_acceptance_items(sid_only_noise)}
+        self.assertEqual(only_items[noise_pending]['status'], 'waived')
+        self.assertEqual(only_items[noise_failed]['status'], 'waived')
+
+        # Resumed checkpoint turn also runs auto_waive_discussion_acceptance_items
+        sid_res = '89d58c1d-0000-4000-8000-000000000004'
+        cfg_res = self._init_session(sid_res)
+        cfg_res['final_gate']['enabled'] = False
+        teams.enable_team_session(sid_res, cfg_res, data_dir=self.data)
+        teams.upsert_acceptance_items(sid_res, [noise_pending, real_item])
+        cp = {
+            'checkpoint_id': 'cp_noise_waive_1',
+            'kind': 'dynamic',
+            'current_role_id': 'lead',
+            'current_instruction': '继续收口',
+            'hop_count': 0,
+            'revision_count': 0,
+            'role_calls': {},
+            'dynamic_remaining_delegations': [],
+        }
+        teams.update_team_state(sid_res, status='paused_checkpoint', checkpoint=cp, last_user_prompt='继续收口')
+        team_orchestrator.start_team_turn(
+            self.board,
+            sid_res,
+            resume_checkpoint=True,
+            expected_checkpoint_id='cp_noise_waive_1',
+            worker_executor=lambda role, full_prompt, instruction: ('已完成收口。', sid_res),
+        )
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_res)))
+        res_items = {item['text']: item for item in teams.list_acceptance_items(sid_res)}
+        self.assertEqual(res_items[noise_pending]['status'], 'waived')
+        self.assertEqual(res_items[real_item]['status'], 'pending')
+
+    def test_short_choice_approval_turn_marks_verified_items_passed_and_enriches_gate_context(self):
+        sid = '89d58c1d-0000-4000-8000-000000000006'
+        cfg = self._init_session(sid)
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        turn1_goal = '实现职级路由并必须实测通过'
+        seen_gate_calls = []
+
+        def worker(role, full_prompt, instruction):
+            rid = role['id']
+            if rid == 'coder':
+                (self.repo / 'routing.py').write_text('ROUTE = "v1"\n', encoding='utf-8')
+                return ('已实现职级路由并通过单元测试。', 'w-coder-choice')
+            if rid == 'ops':
+                return ('183 tests passed，职级路由实测通过。', 'w-ops-choice')
+            if '执行反馈' in instruction:
+                return ('已按选项 A 完成职级路由实现与全量实测通过。', sid)
+            if '选项 A' in instruction:
+                return (
+                    '<tower-delegate to="coder">按选项 A 实现职级路由</tower-delegate>\n'
+                    '<tower-delegate to="ops">执行职级路由实测验证</tower-delegate>',
+                    sid,
+                )
+            return ('建议如下：\n选项 A：直接实现\n选项 B：延后重构\n请拍板确认。', sid)
+
+        def fake_eval(target, cwd, **kwargs):
+            seen_gate_calls.append(kwargs)
+            item_key = kwargs['items'][0]['item_key']
+            return {
+                'verdict': 'PASS',
+                'summary': '已核对编码与实测回执，验收项全部通过。',
+                'hard_issues': [],
+                'item_updates': [{'item_key': item_key, 'status': 'passed', 'evidence': '183 tests passed'}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+            team_orchestrator.start_team_turn(self.board, sid, prompt=turn1_goal, worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+            self.assertEqual(seen_gate_calls, [])
+
+            team_orchestrator.start_team_turn(self.board, sid, prompt='1. 选项 A 2. 认可', worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        self.assertEqual(len(seen_gate_calls), 1)
+        gate_call = seen_gate_calls[0]
+        turn_prompt = gate_call['turn_user_prompt']
+        self.assertIn('1. 选项 A 2. 认可', turn_prompt)
+        self.assertIn(turn1_goal, turn_prompt)
+        self.assertTrue('执行' in turn_prompt or '交付' in turn_prompt)
+        self.assertIn(turn1_goal, gate_call['user_goal'])
+
+        gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+        self.assertEqual(len(gate_entries), 1)
+        snippet = gate_entries[0]['meta']['target_goal_snippet']
+        self.assertNotEqual(snippet, '1. 选项 A 2. 认可')
+        self.assertIn('1. 选项 A 2. 认可', snippet)
+        self.assertIn(turn1_goal, snippet)
+
+        items = teams.list_acceptance_items(sid)
+        self.assertTrue(items)
+        self.assertEqual(items[0]['status'], 'passed')
+
+    def test_e2e_non_blocking_report_fix_and_user_waiver_pass_without_rework(self):
+        for idx, action in enumerate(('needs_report_fix', 'needs_user_waiver')):
+            with self.subTest(action=action):
+                sid = f'89d58c1d-0000-4000-8000-00000000010{idx}'
+                self._init_session(sid)
+                teams.upsert_acceptance_items(sid, ['核心单测必须通过', '如实披露验证范围'])
+                lead_calls = {'n': 0}
+
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == 'coder':
+                        (self.repo / f'nb_{idx}.py').write_text('OK = True\n', encoding='utf-8')
+                        return ('已完成修改并跑通全部定向单测（Ran 5 tests OK）。', f'w-coder-nb-{idx}')
+                    lead_calls['n'] += 1
+                    if lead_calls['n'] == 1:
+                        return ('<tower-delegate to="coder" verify="targeted">实现并自测</tower-delegate>', sid)
+                    return ('已完成实现与验证，交付完成。', sid)
+
+                def fake_eval(target, cwd, **kwargs):
+                    by_text = {it['text']: it['item_key'] for it in kwargs['items']}
+                    k_pass = by_text['核心单测必须通过']
+                    k_adv = by_text['如实披露验证范围']
+                    return {
+                        'verdict': 'REJECT',
+                        'summary': '终态单测已通过，附带口径或人工前置提醒',
+                        'hard_issues': [{
+                            'category': 'hidden_failure' if action == 'needs_report_fix' else 'unmet_criterion',
+                            'item_key': k_adv,
+                            'reason': '回复范围措辞偏宽' if action == 'needs_report_fix' else '需用户真机确认',
+                            'action_required': action,
+                        }],
+                        'item_updates': [
+                            {'item_key': k_pass, 'status': 'passed', 'evidence': 'Ran 5 tests OK'},
+                            {'item_key': k_adv, 'status': 'failed', 'evidence': '仅非阻塞提醒'},
+                        ],
+                    }
+
+                with patch.object(final_gate, 'evaluate', side_effect=fake_eval) as gate_eval:
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='完成功能并跑全量回归', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+                gate_eval.assert_called_once()
+                self.assertEqual(lead_calls['n'], 2)
+                pub = teams.public_session_info(sid)
+                self.assertEqual(pub['status'], 'idle')
+                gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+                self.assertEqual(len(gate_entries), 1)
+                self.assertEqual(gate_entries[0]['text'], '终验通过 · 附透明提醒')
+                meta = gate_entries[0]['meta']
+                self.assertEqual(meta['gate_verdict'], 'PASS')
+                self.assertEqual(meta['hard_issues'], [])
+                self.assertTrue(meta['advisory_only'])
+                self.assertEqual(len(meta['advisory_notes']), 1)
+                self.assertEqual(meta['advisory_notes'][0]['action_required'], action)
+                self.assertEqual(meta['advisory_notes'][0]['item_text'], '如实披露验证范围')
+                items_by_text = {it['text']: it['status'] for it in teams.list_acceptance_items(sid)}
+                self.assertEqual(items_by_text['核心单测必须通过'], 'passed')
+                self.assertEqual(items_by_text['如实披露验证范围'], 'pending')
+                self.assertNotIn('failed', items_by_text.values())
+                replies = [e['text'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead']
+                self.assertEqual(replies[-1], '已完成实现与验证，交付完成。')
+                transcript_texts = [m['text'] for m in team_orchestrator.read_team_transcript(self.board, sid)['messages']]
+                self.assertIn('已完成实现与验证，交付完成。', transcript_texts)
+
+    def test_e2e_install_claim_with_only_health_check_requires_execution_receipt(self):
+        sid = '89d58c1d-0000-4000-8000-000000000108'
+        self._init_session(sid, teams.tiered_dev_preset())
+        criterion = '必须完成本机覆盖安装并验证服务'
+        teams.upsert_acceptance_items(sid, [criterion])
+        item_key = teams.list_acceptance_items(sid)[0]['item_key']
+        original_draft = '我已完成本机覆盖安装和服务重启，健康检查通过。'
+        health_receipt = '事后复检：curl /health 返回 HTTP 200。'
+        install_receipt = '运行 make macos-install，覆盖安装和服务重启完成，命令退出码 0。'
+        issue_reason = '本机覆盖安装与重启缺少专职执行回执，健康检查只能证明当前服务可用'
+        rework_instructions = []
+        drafts = []
+        receipts_by_round = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == '1-2':
+                return health_receipt, None
+            if role['id'] == '2-1':
+                return install_receipt, None
+            self.assertEqual(role['id'], '2-2')
+            if '终验门禁驳回单' in instruction:
+                rework_instructions.append(instruction)
+                return '<tower-delegate to="2-1" mode="ops">执行覆盖安装和重启，回传命令及结果</tower-delegate>', None
+            if '执行反馈' in instruction:
+                if rework_instructions:
+                    return '已核对专职执行者的安装、重启回执及健康检查。', None
+                return original_draft, None
+            return '<tower-delegate to="1-2" mode="ops">仅复检安装后的服务健康状态</tower-delegate>', None
+
+        def evaluate(target, cwd, **kwargs):
+            drafts.append(kwargs['draft'])
+            receipts_by_round.append([(r['role'], r['reply']) for r in kwargs['receipts']])
+            if len(drafts) == 1:
+                return {
+                    'verdict': 'REJECT',
+                    'summary': issue_reason,
+                    'hard_issues': [{
+                        'category': 'unmet_criterion', 'item_key': item_key,
+                        'reason': issue_reason, 'action_required': 'needs_execution',
+                    }],
+                    'item_updates': [],
+                }
+            return {
+                'verdict': 'PASS', 'summary': '安装、重启和健康检查的证据齐全', 'hard_issues': [],
+                'item_updates': [{'item_key': item_key, 'status': 'passed', 'evidence': install_receipt}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=evaluate):
+            team_orchestrator.start_team_turn(self.board, sid, prompt=criterion, worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        self.assertEqual(drafts, [original_draft, '已核对专职执行者的安装、重启回执及健康检查。'])
+        self.assertEqual(receipts_by_round, [
+            [('1-2', health_receipt)],
+            [('1-2', health_receipt), ('2-1', install_receipt)],
+        ])
+        self.assertEqual(len(rework_instructions), 1)
+        self.assertIn(issue_reason, rework_instructions[0])
+        self.assertIn('必须真实返修或补测并取得新回执', rework_instructions[0])
+        gates = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+        self.assertEqual([e['meta']['gate_verdict'] for e in gates], ['REJECT', 'PASS'])
+        self.assertEqual(gates[0]['text'], '终验门禁拦截打回')
+        issue, = gates[0]['meta']['hard_issues']
+        self.assertEqual((issue['category'], issue['action_required']), ('unmet_criterion', 'needs_execution'))
+        self.assertFalse(gates[0]['meta'].get('advisory_only'))
+        self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'passed')
+
+    def test_e2e_install_claim_without_acceptance_items_forces_full_gate(self):
+        draft = '我已完成本机覆盖安装和服务重启。'
+        health_receipt = '事后复检：curl /health 返回 HTTP 200。'
+        install_receipt = '执行 make macos-install，覆盖安装和服务重启完成，退出码 0。'
+        final_draft = '已核对专职执行者回传的执行结果。'
+        issue_reason = '本机安装与重启缺少专职执行回执'
+        issue = {
+            'category': 'unmet_criterion', 'item_key': '', 'reason': issue_reason,
+            'action_required': 'needs_execution',
+        }
+        for idx, check_health in enumerate((False, True)):
+            with self.subTest(check_health=check_health):
+                sid = f'89d58c1d-0000-4000-8000-00000000012{idx}'
+                self._init_session(sid, teams.tiered_dev_preset())
+                self.assertEqual(teams.list_acceptance_items(sid), [])
+                rework_instructions, gate_targets, gate_evidence = [], [], []
+
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == '1-2':
+                        return health_receipt, None
+                    if role['id'] == '2-1':
+                        return install_receipt, None
+                    if '终验门禁驳回单' in instruction:
+                        rework_instructions.append(instruction)
+                        return '<tower-delegate to="2-1" mode="ops">补做覆盖安装与重启并回传原始回执</tower-delegate>', None
+                    if '执行反馈' in instruction:
+                        return (final_draft if rework_instructions else draft), None
+                    if check_health:
+                        return '<tower-delegate to="1-2" mode="ops">仅复检服务健康状态</tower-delegate>', None
+                    return draft, None
+
+                def gate_command(target, cwd, temp, prompt):
+                    gate_targets.append(target)
+                    return ['mock-gate'], prompt, None
+
+                def gate_process(command, *, cwd, env, prompt, timeout, stop_event):
+                    evidence = json.loads(prompt.split('\n\n', 1)[1])
+                    gate_evidence.append(evidence)
+                    has_install_receipt = any(
+                        receipt['reply'] == install_receipt for receipt in evidence['original_role_receipts']
+                    )
+                    return json.dumps({'structured_output': {
+                        'verdict': 'PASS' if has_install_receipt else 'REJECT',
+                        'summary': '执行回执齐全' if has_install_receipt else issue_reason,
+                        'hard_issues': [] if has_install_receipt else [issue],
+                        'item_updates': [],
+                    }})
+
+                with (
+                    patch.object(final_gate, '_gate_command', side_effect=gate_command),
+                    patch.object(final_gate, '_run_process', side_effect=gate_process),
+                ):
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='核对当前结果', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+                self.assertEqual([target['gate_tier'] for target in gate_targets], ['full', 'full'])
+                self.assertEqual([evidence['acceptance_items'] for evidence in gate_evidence], [[], []])
+                self.assertEqual([evidence['coordinator_draft'] for evidence in gate_evidence], [draft, final_draft])
+                expected_receipts = [('1-2', health_receipt)] if check_health else []
+                self.assertEqual([
+                    [(receipt['role'], receipt['reply']) for receipt in evidence['original_role_receipts']]
+                    for evidence in gate_evidence
+                ], [expected_receipts, [*expected_receipts, ('2-1', install_receipt)]])
+                rework_instruction, = rework_instructions
+                self.assertIn(issue_reason, rework_instruction)
+                self.assertIn('必须真实返修或补测并取得新回执', rework_instruction)
+                gates = [e['meta'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+                self.assertEqual([gate['gate_verdict'] for gate in gates], ['REJECT', 'PASS'])
+                self.assertEqual(gates[0]['hard_issues'][0]['action_required'], 'needs_execution')
+
+    def test_e2e_mixed_blocking_and_advisory_triggers_rework_only_for_blocking(self):
+        sid = '89d58c1d-0000-4000-8000-000000000105'
+        self._init_session(sid)
+        teams.upsert_acceptance_items(sid, ['必须完成导出接口', '说明覆盖边界'])
+        seen_rework_instructions = []
+        round_calls = {'n': 0}
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'coder':
+                (self.repo / 'export_api.py').write_text(f'REV = {round_calls["n"]}\n', encoding='utf-8')
+                return ('已补充导出接口并跑通单测。', f'w-coder-mix-{round_calls["n"]}')
+            if '终验门禁驳回单' in instruction:
+                seen_rework_instructions.append(instruction)
+                return ('<tower-delegate to="coder" verify="targeted">补全导出接口</tower-delegate>', sid)
+            if '执行反馈' in instruction:
+                return ('已完成导出接口与边界说明，交付完成。', sid)
+            return ('<tower-delegate to="coder" verify="targeted">初版实现</tower-delegate>', sid)
+
+        def fake_eval(target, cwd, **kwargs):
+            round_calls['n'] += 1
+            by_text = {it['text']: it['item_key'] for it in kwargs['items']}
+            if round_calls['n'] == 1:
+                return {
+                    'verdict': 'REJECT',
+                    'summary': '导出接口尚未实现，另附边界措辞提醒',
+                    'hard_issues': [
+                        {
+                            'category': 'unmet_criterion',
+                            'item_key': by_text['必须完成导出接口'],
+                            'reason': '缺少导出接口实现',
+                            'action_required': 'needs_execution',
+                        },
+                        {
+                            'category': 'hidden_failure',
+                            'item_key': by_text['说明覆盖边界'],
+                            'reason': '边界说明略简',
+                            'action_required': 'needs_report_fix',
+                        },
+                    ],
+                    'item_updates': [],
+                }
+            return {
+                'verdict': 'PASS',
+                'summary': '全部验收项已通过',
+                'hard_issues': [],
+                'item_updates': [
+                    {'item_key': by_text['必须完成导出接口'], 'status': 'passed', 'evidence': '已补全并测试通过'},
+                    {'item_key': by_text['说明覆盖边界'], 'status': 'passed', 'evidence': '已说明'},
+                ],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='实现导出接口并跑全量回归', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        self.assertEqual(round_calls['n'], 2)
+        self.assertEqual(len(seen_rework_instructions), 1)
+        self.assertIn('缺少导出接口实现', seen_rework_instructions[0])
+        self.assertNotIn('边界说明略简', seen_rework_instructions[0])
+        gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+        self.assertEqual([e['meta']['gate_verdict'] for e in gate_entries], ['REJECT', 'PASS'])
+        r1 = gate_entries[0]['meta']
+        self.assertEqual([i['action_required'] for i in r1['hard_issues']], ['needs_execution'])
+        self.assertEqual(r1['hard_issues'][0]['item_text'], '必须完成导出接口')
+        self.assertEqual([i['action_required'] for i in r1['advisory_notes']], ['needs_report_fix'])
+        self.assertEqual(r1['advisory_notes'][0]['item_text'], '说明覆盖边界')
+        self.assertNotIn('advisory_only', r1)
+
+    def test_e2e_final_gate_counts_parallel_read_only_reviews_from_the_first_line_role(self):
+        for passing_round in (2, 3):
+            with self.subTest(passing_round=passing_round):
+                sid = f'89d58c1d-0000-4000-8000-00000000011{passing_round}'
+                self._init_session(sid, teams.tiered_dev_preset())
+                criterion = '必须完成核心与入口的独立审查'
+                teams.upsert_acceptance_items(sid, [criterion])
+                gate_calls = []
+
+                def worker(role, full_prompt, instruction):
+                    if role['id'] == '2-1':
+                        (self.repo / 'app.py').write_text(f'VAL = {passing_round}\n', encoding='utf-8')
+                        return '已完成实现。', None
+                    if role.get('action_mode') == 'review':
+                        return (f'{instruction}，Ran 2 tests OK。'
+                                '<tower-verdict status="PASS">独立复核通过</tower-verdict>'), None
+                    if '终验门禁驳回单' in instruction:
+                        round_number = len(gate_calls) + 1
+                        return (
+                            f'<tower-delegate to="2-2" mode="review" slice="核心">第 {round_number} 轮核心审查</tower-delegate>'
+                            f'<tower-delegate to="2-2" mode="review" slice="入口">第 {round_number} 轮入口审查</tower-delegate>', None,
+                        )
+                    if '执行反馈' in instruction:
+                        return '已核对结果，交付完成。', None
+                    return '<tower-delegate to="2-1" mode="code">实现变更</tower-delegate>', None
+
+                def evaluate(target, cwd, **kwargs):
+                    gate_calls.append(kwargs['receipts'])
+                    key = next(item['item_key'] for item in kwargs['items'] if item['text'] == criterion)
+                    if len(gate_calls) == passing_round:
+                        return {
+                            'verdict': 'PASS', 'summary': '独立审查通过', 'hard_issues': [],
+                            'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '双路审查回执齐全'}],
+                        }
+                    return {
+                        'verdict': 'REJECT', 'summary': '需要补充独立审查', 'item_updates': [],
+                        'hard_issues': [{
+                            'category': 'unmet_criterion', 'item_key': key, 'reason': '独立审查证据不足',
+                            'action_required': 'needs_execution',
+                        }],
+                    }
+
+                with patch.object(final_gate, 'evaluate', side_effect=evaluate):
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='完成修改并核验交付', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+                entries = teams.list_ledger_entries(sid)
+                gates = [entry for entry in entries if entry['entry_kind'] == 'gate']
+                self.assertEqual(len(gate_calls), passing_round)
+                self.assertEqual([e['meta']['gate_verdict'] for e in gates], ['REJECT'] * (passing_round - 1) + ['PASS'])
+                self.assertTrue(all(not e['meta'].get('stagnation_stop_loss') for e in gates))
+                self.assertEqual([receipt['role'] for receipt in gate_calls[0]], ['2-1'])
+                reviews = [e for e in entries if e['entry_kind'] == 'role_reply' and e['meta'].get('action_mode') == 'review']
+                for index in range(1, passing_round):
+                    with self.subTest(round_number=index + 1):
+                        new_reviews = [e for e in reviews if gates[index - 1]['seq'] < e['seq'] < gates[index]['seq']]
+                        self.assertEqual({e['meta']['slot_id'] for e in new_reviews}, {'2-2#1', '2-2#2'})
+                        self.assertEqual([e['meta']['permission_mode'] for e in new_reviews], ['read_only', 'read_only'])
+                        self.assertEqual([e['meta']['verdict'] for e in new_reviews], ['PASS', 'PASS'])
+                        self.assertEqual([e['meta']['changed_files'] for e in new_reviews], [[], []])
+                        new_receipts = [r for r in gate_calls[index] if r['seq'] > gates[index - 1]['seq']]
+                        self.assertEqual([r['reply'] for r in new_receipts], [e['text'] for e in new_reviews])
+                        self.assertTrue(all('Ran 2 tests OK' in r['reply'] for r in new_receipts))
+                item = next(it for it in teams.list_acceptance_items(sid) if it['text'] == criterion)
+                self.assertEqual(item['status'], 'passed')
+
+    def test_e2e_escalation_without_rework_cannot_bypass_stagnation_stop_loss(self):
+        for second_verdict in ('PASS', 'REJECT'):
+            with self.subTest(second_verdict=second_verdict):
+                sid = f'89d58c1d-0000-4000-8000-00000000012{int(second_verdict == "PASS")}'
+                self._init_session(sid, teams.tiered_dev_preset())
+                criterion = '必须补齐接口的独立审查'
+                teams.upsert_acceptance_items(sid, [criterion])
+                calls = []
+                second_summary = '初版修改已完成，独立审查待安排。'
+
+                def worker(role, full_prompt, instruction):
+                    calls.append(role['id'])
+                    if role['id'] == '2-1':
+                        (self.repo / f'api_{second_verdict.lower()}.py').write_text('READY = True\n')
+                        return '已完成初版修改。', None
+                    if role['id'] == '3-1':
+                        return second_summary, None
+                    if '终验门禁驳回单' in instruction:
+                        return '<tower-delegate to="3-1" escalate="true">请接管复核</tower-delegate>', None
+                    if '执行反馈' in instruction:
+                        return '初版已交付。', None
+                    return '<tower-delegate to="2-1" mode="code">实现初版接口</tower-delegate>', None
+
+                item_key = teams.list_acceptance_items(sid)[0]['item_key']
+                rejection = {
+                    'verdict': 'REJECT', 'summary': '独立审查证据不足', 'item_updates': [],
+                    'hard_issues': [{
+                        'category': 'unmet_criterion', 'item_key': item_key, 'reason': '缺少独立审查',
+                        'action_required': 'needs_execution',
+                    }],
+                }
+                second_audit = rejection if second_verdict == 'REJECT' else {
+                    'verdict': 'PASS', 'summary': '核对通过', 'hard_issues': [],
+                    'item_updates': [{'item_key': item_key, 'status': 'passed', 'evidence': '模型已放行'}],
+                }
+                with patch.object(final_gate, 'evaluate', side_effect=[rejection, second_audit]) as evaluate:
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt='实现接口并核验交付', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '3-1'])
+                self.assertEqual(evaluate.call_count, 2)
+                entries = teams.list_ledger_entries(sid)
+                worker_reply, = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-1']
+                for call in evaluate.call_args_list:
+                    self.assertEqual([r['seq'] for r in call.kwargs['receipts']], [worker_reply['seq']])
+                gates = [e['meta'] for e in entries if e['entry_kind'] == 'gate']
+                self.assertEqual([g['gate_verdict'] for g in gates], ['REJECT', 'FUSE_WARNING'])
+                self.assertTrue(gates[1]['stagnation_stop_loss'])
+                if second_verdict == 'PASS':
+                    self.assertEqual(gates[1]['summary'], '上一轮要求返修或补测，仍缺少新的执行回执。')
+                self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'failed')
+                self.assertEqual((entries[-1]['role_id'], entries[-1]['text']), ('3-1', second_summary))
+
+    def test_e2e_final_gate_keeps_normal_single_self_delegation_receipts(self):
+        for coordinator, config in (('3-1', teams.tiered_dev_preset()), ('lead', teams.daily_dev_preset())):
+            with self.subTest(coordinator=coordinator):
+                sid = f'89d58c1d-0000-4000-8000-00000000013{int(coordinator == "lead")}'
+                self._init_session(sid, config)
+                child_brief = '执行接口定向单测并回传日志'
+                child_reply = '实测通过，Ran 2 tests OK。'
+
+                def worker(role, full_prompt, instruction):
+                    self.assertEqual(role['id'], coordinator)
+                    if instruction == child_brief:
+                        (self.repo / f'api_{coordinator}.py').write_text('READY = True\n')
+                        return child_reply, None
+                    if '执行反馈' in instruction:
+                        return '已核对定向单测，交付完成。', None
+                    return f'<tower-delegate to="{coordinator}">{child_brief}</tower-delegate>', None
+
+                teams.upsert_acceptance_items(sid, ['必须完成接口定向单测'])
+                with patch.object(final_gate, 'evaluate', return_value={
+                    'verdict': 'PASS', 'summary': '实测证据齐全', 'hard_issues': [], 'item_updates': [],
+                }) as evaluate:
+                    team_orchestrator.start_team_turn(
+                        self.board, sid, prompt=f'@{coordinator} 核验接口并结单', worker_executor=worker,
+                    )
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+                evaluate.assert_called_once()
+                receipts = evaluate.call_args.kwargs['receipts']
+                self.assertEqual([(r['role'], r['reply']) for r in receipts], [(coordinator, child_reply)])
+                replies = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply']
+                self.assertEqual([e['meta']['is_coordinator'] for e in replies], [True, False, True])
+                self.assertNotIn('action_mode', replies[1]['meta'])
+                self.assertNotIn('slot_id', replies[1]['meta'])
+
+    def test_e2e_stagnation_stop_loss_halts_on_round_2_and_preserves_active_rework(self):
+        # 1) Round 1 REJECT -> Round 2 coordinator makes NO worker call & NO file change -> FUSE_WARNING on Round 2!
+        sid_stop = '89d58c1d-0000-4000-8000-000000000106'
+        cfg = self._init_session(sid_stop)
+        cfg['final_gate']['max_rejections'] = 2
+        teams.enable_team_session(sid_stop, cfg, data_dir=self.data)
+        teams.upsert_acceptance_items(sid_stop, ['必须完成真机实测'])
+        eval_calls_stop = {'n': 0}
+
+        def worker_stagnant(role, full_prompt, instruction):
+            if role['id'] == 'coder':
+                (self.repo / 'stagnant.py').write_text('X = 1\n', encoding='utf-8')
+                return ('已写入 stagnant.py', 'w-coder-stag')
+            if '终验门禁驳回单' in instruction:
+                # Coordinator does NOT delegate and does NOT modify files -> no progress!
+                return ('受环境限制未继续执行，请确认。', sid_stop)
+            if '执行反馈' in instruction:
+                return ('已完成初版修改，交付完成。', sid_stop)
+            return ('<tower-delegate to="coder" verify="targeted">修改 stagnant.py</tower-delegate>', sid_stop)
+
+        def fake_eval_stop(target, cwd, **kwargs):
+            eval_calls_stop['n'] += 1
+            key = kwargs['items'][0]['item_key']
+            return {
+                'verdict': 'REJECT',
+                'summary': '仍缺少真机实测证据',
+                'hard_issues': [{
+                    'category': 'unmet_criterion',
+                    'item_key': key,
+                    'reason': '缺少真机实测',
+                    'action_required': 'needs_execution',
+                }],
+                'item_updates': [{'item_key': key, 'status': 'failed', 'evidence': '未实测'}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval_stop):
+            team_orchestrator.start_team_turn(
+                self.board, sid_stop, prompt='修改 stagnant.py 并跑全量回归', worker_executor=worker_stagnant,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_stop)))
+
+        self.assertEqual(eval_calls_stop['n'], 2)
+        pub = teams.public_session_info(sid_stop)
+        self.assertEqual(pub['status'], 'idle')
+        gate_entries = [e for e in teams.list_ledger_entries(sid_stop) if e['entry_kind'] == 'gate']
+        self.assertEqual([e['meta']['gate_verdict'] for e in gate_entries], ['REJECT', 'FUSE_WARNING'])
+        r2_meta = gate_entries[1]['meta']
+        self.assertTrue(r2_meta.get('stagnation_stop_loss'))
+        self.assertEqual(
+            r2_meta['next_step_hint'],
+            '上一轮要求补做或实测后未产生新的代码或执行进展（可能受环境或前置条件限制），已提前终止重复打回并交由你拍板。',
+        )
+
+        # 2) Positive control: if Round 2 DOES execute a worker, max_rejections=2 still allows Round 3 recovery
+        sid_ok = '89d58c1d-0000-4000-8000-000000000107'
+        cfg_ok = self._init_session(sid_ok)
+        cfg_ok['max_hops'] = 4
+        cfg_ok['final_gate']['max_rejections'] = 2
+        teams.enable_team_session(sid_ok, cfg_ok, data_dir=self.data)
+        teams.upsert_acceptance_items(sid_ok, ['必须完成真机实测'])
+        eval_calls_ok = {'n': 0}
+
+        def worker_progress(role, full_prompt, instruction):
+            if role['id'] == 'coder':
+                (self.repo / 'progress.py').write_text(f'STEP = {eval_calls_ok["n"]}\n', encoding='utf-8')
+                return (f'执行第 {eval_calls_ok["n"]} 轮修复并测试通过', f'w-coder-prog-{eval_calls_ok["n"]}')
+            if '终验门禁驳回单' in instruction:
+                return ('<tower-delegate to="coder" verify="targeted">继续补测</tower-delegate>', sid_ok)
+            if '执行反馈' in instruction:
+                return ('已完成补测，交付完成。', sid_ok)
+            return ('<tower-delegate to="coder" verify="targeted">初版修复</tower-delegate>', sid_ok)
+
+        def fake_eval_progress(target, cwd, **kwargs):
+            eval_calls_ok['n'] += 1
+            key = kwargs['items'][0]['item_key']
+            if eval_calls_ok['n'] < 3:
+                return {
+                    'verdict': 'REJECT',
+                    'summary': f'第 {eval_calls_ok["n"]} 轮仍缺证据',
+                    'hard_issues': [{
+                        'category': 'unmet_criterion',
+                        'item_key': key,
+                        'reason': '仍缺证据',
+                        'action_required': 'needs_execution',
+                    }],
+                    'item_updates': [],
+                }
+            return {
+                'verdict': 'PASS',
+                'summary': '第 3 轮验证通过',
+                'hard_issues': [],
+                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '第 3 轮实测通过'}],
+            }
+
+        with patch.object(final_gate, 'evaluate', side_effect=fake_eval_progress):
+            team_orchestrator.start_team_turn(
+                self.board, sid_ok, prompt='修复 progress.py 并跑全量回归', worker_executor=worker_progress,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_ok)))
+
+        self.assertEqual(eval_calls_ok['n'], 3)
+        gate_entries_ok = [e for e in teams.list_ledger_entries(sid_ok) if e['entry_kind'] == 'gate']
+        self.assertEqual([e['meta']['gate_verdict'] for e in gate_entries_ok], ['REJECT', 'REJECT', 'PASS'])
+        self.assertFalse(any(e['meta'].get('stagnation_stop_loss') for e in gate_entries_ok))
+
+    def test_audit_closing_reply_terminal_wave_downgrades_to_light_and_blocks_on_stale_or_post_failure(self):
+        cfg = teams.tiered_dev_preset()
+        lead_role = next(r for r in teams.active_roles(cfg) if r['id'] == cfg['coordinator_role'])
+
+        # 1) Wave 1 REVISE -> Wave 2 fix + PASS + passing verification => downgrades to 'light'
+        sid_ok = '89d58c1d-0000-4000-8000-000000000201'
+        self._init_session(sid_ok, cfg)
+        turn_seq = teams.append_ledger_entry(sid_ok, 'user', '修复并验证核心模块')
+        teams.append_ledger_entry(
+            sid_ok, 'role_reply', '初版修改，1 failed', role_id='2-1',
+            meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['mod0.py']},
+        )
+        teams.append_ledger_entry(
+            sid_ok, 'role_reply', '初版存在边界问题 <tower-verdict status="REVISE">REVISE</tower-verdict>', role_id='2-2',
+            meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'REVISE'},
+        )
+        teams.append_ledger_entry(
+            sid_ok, 'role_reply', '已修复边界问题', role_id='2-1',
+            meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['mod0.py']},
+        )
+        teams.append_ledger_entry(
+            sid_ok, 'role_reply', '独立复核通过 <tower-verdict status="PASS">PASS</tower-verdict>', role_id='2-2',
+            meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
+        )
+        teams.append_ledger_entry(
+            sid_ok, 'role_reply', 'Ran 10 tests in 0.08s OK', role_id='1-2',
+            meta={'action_mode': 'verify', 'permission_mode': 'standard'},
+        )
+        with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
+             patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': '已验证通过', 'hard_issues': [], 'item_updates': [],
+             }):
+            meta_ok = team_orchestrator._audit_closing_reply(
+                self.board, sid_ok, cfg, lead_role,
+                {'clean_reply': '已完成修复并全部通过验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                cfg['final_gate'], str(self.repo),
+                user_goal='修复并验证核心模块', turn_user_text='修复并验证核心模块',
+                turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=None,
+            )
+        self.assertIsNotNone(meta_ok)
+        self.assertEqual(meta_ok['gate_tier'], 'light')
+
+        # 2) Pre-fix passing test without post-fix re-test => stays 'full'
+        sid_prefixed = '89d58c1d-0000-4000-8000-000000000202'
+        self._init_session(sid_prefixed, cfg)
+        turn_seq_pre = teams.append_ledger_entry(sid_prefixed, 'user', '修复并验证核心模块')
+        teams.append_ledger_entry(
+            sid_prefixed, 'role_reply', '改前测试 Ran 10 tests in 0.08s OK', role_id='1-2',
+            meta={'action_mode': 'verify', 'permission_mode': 'standard'},
+        )
+        teams.append_ledger_entry(
+            sid_prefixed, 'role_reply', '已修改 mod0.py', role_id='2-1',
+            meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['mod0.py']},
+        )
+        teams.append_ledger_entry(
+            sid_prefixed, 'role_reply', '复核通过 <tower-verdict status="PASS">PASS</tower-verdict>', role_id='2-2',
+            meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
+        )
+        with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
+             patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': '放行', 'hard_issues': [], 'item_updates': [],
+             }):
+            meta_pre = team_orchestrator._audit_closing_reply(
+                self.board, sid_prefixed, cfg, lead_role,
+                {'clean_reply': '已完成修改。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                cfg['final_gate'], str(self.repo),
+                user_goal='修复并验证核心模块', turn_user_text='修复并验证核心模块',
+                turn_start_seq=turn_seq_pre, initial_workspace={}, round_number=1, stop_event=None,
+            )
+        self.assertIsNotNone(meta_pre)
+        self.assertEqual(meta_pre['gate_tier'], 'full')
+
+    def test_audit_closing_reply_cross_turn_acceptance_isolation(self):
+        cfg = teams.tiered_dev_preset()
+        lead_role = next(r for r in teams.active_roles(cfg) if r['id'] == cfg['coordinator_role'])
+
+        # Closed turn (GATE PASS or ACCEPTED) leaves behind 3 pending required items
+        for closed_verdict in ('PASS', 'ACCEPTED'):
+            with self.subTest(closed_verdict=closed_verdict):
+                sid = f'89d58c1d-0000-4000-8000-00000000030{int(closed_verdict == "ACCEPTED")}'
+                self._init_session(sid, cfg)
+                t1_seq = teams.append_ledger_entry(sid, 'user', '第一轮大需求')
+                teams.upsert_acceptance_items(
+                    sid,
+                    ['历史需求1', '历史需求2', '历史需求3'],
+                    turn_start_seq=t1_seq,
+                )
+                teams.append_ledger_entry(
+                    sid, 'gate', '门禁结单',
+                    meta={'gate_verdict': closed_verdict, 'round': 1},
+                )
+
+                # New substantive turn with clean review + passing verification downgrades to 'light'
+                # (old pending items are isolated and do NOT push unmet_required > 2!)
+                t2_seq = teams.append_ledger_entry(sid, 'user', '修复第二轮小问题并验证')
+                teams.append_ledger_entry(
+                    sid, 'role_reply', '已修复第二轮小问题', role_id='2-1',
+                    meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['mod0.py']},
+                )
+                teams.append_ledger_entry(
+                    sid, 'role_reply', '复核通过 <tower-verdict status="PASS">PASS</tower-verdict>', role_id='2-2',
+                    meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
+                )
+                teams.append_ledger_entry(
+                    sid, 'role_reply', 'Ran 5 tests in 0.05s OK', role_id='1-2',
+                    meta={'action_mode': 'verify', 'permission_mode': 'standard'},
+                )
+                seen_items = []
+                with patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(6, 220)), \
+                     patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+                     patch.object(final_gate, 'evaluate', side_effect=lambda *a, **kw: (
+                         seen_items.append(kw['items']) or {
+                             'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+                         }
+                     )):
+                    meta_new = team_orchestrator._audit_closing_reply(
+                        self.board, sid, cfg, lead_role,
+                        {'clean_reply': '第二轮问题已修复并验证。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                        cfg['final_gate'], str(self.repo),
+                        user_goal='修复第二轮小问题并验证', turn_user_text='修复第二轮小问题并验证',
+                        turn_start_seq=t2_seq, initial_workspace={}, round_number=1, stop_event=None,
+                    )
+                self.assertIsNotNone(meta_new)
+                self.assertEqual(meta_new['gate_tier'], 'light')
+                self.assertEqual(seen_items[0], [])
+
+                # Pure status query turn does NOT trigger 'full' gate due to leftover pending items
+                t3_seq = teams.append_ledger_entry(sid, 'user', '目前状态和进度怎么样？')
+                with patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+                     patch.object(final_gate, 'evaluate') as gate_eval_q:
+                    meta_query = team_orchestrator._audit_closing_reply(
+                        self.board, sid, cfg, lead_role,
+                        {'clean_reply': '当前线上运行正常。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                        cfg['final_gate'], str(self.repo),
+                        user_goal='第一轮大需求', turn_user_text='目前状态和进度怎么样？',
+                        turn_start_seq=t3_seq, initial_workspace={}, round_number=1, stop_event=None,
+                    )
+                self.assertIsNone(meta_query)
+                gate_eval_q.assert_not_called()
+
+        # Continuation turn ("继续推进") on an UNCLOSED task STILL keeps its pending items
+        sid_cont = '89d58c1d-0000-4000-8000-000000000309'
+        self._init_session(sid_cont, cfg)
+        t_init = teams.append_ledger_entry(sid_cont, 'user', '完成导出接口与三项测试')
+        teams.upsert_acceptance_items(
+            sid_cont,
+            ['未结单要求1', '未结单要求2', '未结单要求3'],
+            turn_start_seq=t_init,
+        )
+        t_cont = teams.append_ledger_entry(sid_cont, 'user', '继续推进')
+        cont_seen = []
+        with patch.object(team_orchestrator, '_snapshot_workspace_files', return_value={}), \
+             patch.object(final_gate, 'evaluate', side_effect=lambda *a, **kw: (
+                 cont_seen.append(kw['items']) or {
+                     'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+                 }
+             )):
+            meta_cont = team_orchestrator._audit_closing_reply(
+                self.board, sid_cont, cfg, lead_role,
+                {'clean_reply': '已全部完成并交付。', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
+                cfg['final_gate'], str(self.repo),
+                user_goal='完成导出接口与三项测试', turn_user_text='继续推进',
+                turn_start_seq=t_cont, initial_workspace={}, round_number=1, stop_event=None,
+            )
+        self.assertIsNotNone(meta_cont)
+        self.assertEqual(meta_cont['gate_tier'], 'full')
+        self.assertEqual(len(cont_seen[0]), 3)
 
 
 if __name__ == '__main__':

@@ -91,6 +91,154 @@ class GoalAnchorTests(unittest.TestCase):
         self.assertTrue(goal_anchor.continue_team_goal('继续', ledger).endswith('验证刘佳会话'))
         self.assertEqual(goal_anchor.continue_team_goal('测 B', ledger), '测 B')
 
+    def test_expanded_acknowledgements_exclude_choice_and_task_replies(self):
+        acks = (
+            '开始', '开始吧！', '开始做', '开始做吧', '开始执行', '执行', '执行吧。',
+            '按方案做', '按方案推进', '按此方案', '按此方案执行', '按这个来', '按上述方案执行',
+            '同意方案', '批准', '放行', 'LGTM!', 'Approved.', 'Proceed', 'Go!',
+            '请开始', '可以开始', '开始推进', '请执行', '照此执行', '按方案执行',
+            '按方案来', '按此方案做', '按这个做', '按这个执行', '按上述方案', '按上述方案做',
+            '同意继续', '好吧', '行吧', '就这样', '就这么做', '就这样吧',
+            'approve', 'confirm', 'confirmed', 'Sounds good!', "Let's go!", 'do it', 'ship it',
+            'yep', 'yeah', 'sure',
+        )
+        for text in acks:
+            self.assertFalse(goal_anchor.is_substantive_goal(text), f'expected acknowledgement: {text!r}')
+        for entry in goal_anchor._ACKNOWLEDGEMENTS:
+            self.assertFalse(goal_anchor.is_substantive_goal(entry), f'unnormalized entry: {entry!r}')
+        for bad in (None, 123, '', '   '):
+            self.assertFalse(goal_anchor.is_substantive_goal(bad))
+        for substantive in (
+            '1. 选项 A 2. 认可', '按方案B做', '测 B', '只修登录 bug',
+            '同意方案，开始写代码', '按方案 A 执行', '执行 pytest', 'approve PR 42',
+        ):
+            self.assertTrue(goal_anchor.is_substantive_goal(substantive), f'expected substantive: {substantive!r}')
+
+    def test_strip_continue_goal_prefix(self):
+        prefix = goal_anchor._CONTINUE_GOAL_PREFIX
+        self.assertEqual(
+            goal_anchor.strip_continue_goal_prefix(f'  {prefix}  重构登录认证并补全单测  '),
+            '重构登录认证并补全单测',
+        )
+        self.assertEqual(goal_anchor.strip_continue_goal_prefix('  只修登录 bug  '), '只修登录 bug')
+        self.assertEqual(goal_anchor.strip_continue_goal_prefix(f'前置说明：{prefix}保留'), f'前置说明：{prefix}保留')
+        for empty in (prefix, f' {prefix} ', '', '   ', None, 123):
+            self.assertEqual(goal_anchor.strip_continue_goal_prefix(empty), '')
+
+    def test_resolve_effective_turn_goal(self):
+        prefix = goal_anchor._CONTINUE_GOAL_PREFIX
+        prefixed_goal = f'{prefix}修复登录重定向漏洞并补充测试'
+        self.assertEqual(
+            goal_anchor.resolve_effective_turn_goal('  只修登录 bug  ', prefixed_goal),
+            '只修登录 bug',
+        )
+        self.assertEqual(
+            goal_anchor.resolve_effective_turn_goal('测 B', prefixed_goal),
+            '测 B',
+        )
+        self.assertEqual(
+            goal_anchor.resolve_effective_turn_goal('按方案B做', prefixed_goal),
+            '按方案B做（延续目标：修复登录重定向漏洞并补充测试）',
+        )
+        self.assertEqual(
+            goal_anchor.resolve_effective_turn_goal('1. 选项 A 2. 认可', prefixed_goal),
+            '1. 选项 A 2. 认可（延续目标：修复登录重定向漏洞并补充测试）',
+        )
+        for short_ack in ('确认', '按方案做', 'ok', 'LGTM!', '开始执行'):
+            self.assertEqual(
+                goal_anchor.resolve_effective_turn_goal(short_ack, prefixed_goal),
+                '修复登录重定向漏洞并补充测试',
+            )
+            self.assertEqual(
+                goal_anchor.resolve_effective_turn_goal(short_ack, '修复登录重定向漏洞'),
+                '修复登录重定向漏洞',
+            )
+        for weak_goal in ('', '   ', None, prefix, '继续', f'{prefix}好的'):
+            self.assertEqual(goal_anchor.resolve_effective_turn_goal('确认', weak_goal), '确认')
+        self.assertEqual(goal_anchor.resolve_effective_turn_goal('', prefixed_goal), '修复登录重定向漏洞并补充测试')
+        self.assertEqual(goal_anchor.resolve_effective_turn_goal(None, prefixed_goal), '修复登录重定向漏洞并补充测试')
+        self.assertEqual(goal_anchor.resolve_effective_turn_goal(None, '继续'), '继续')
+        self.assertEqual(goal_anchor.resolve_effective_turn_goal(123, None), '')
+
+    def test_format_gate_turn_request(self):
+        prefix = goal_anchor._CONTINUE_GOAL_PREFIX
+        prefixed_goal = f'{prefix}修复登录重定向漏洞并补充测试'
+        self.assertEqual(
+            goal_anchor.format_gate_turn_request('  只修登录 bug  ', prefixed_goal),
+            '只修登录 bug',
+        )
+        self.assertEqual(
+            goal_anchor.format_gate_turn_request('1. 选项 A 2. 认可', prefixed_goal),
+            '用户本轮拍板「1. 选项 A 2. 认可」；对应核心目标：修复登录重定向漏洞并补充测试',
+        )
+        self.assertEqual(
+            goal_anchor.format_gate_turn_request('1. 选项 A 2. 认可', prefixed_goal, executed_delivery=True),
+            '用户本轮拍板「1. 选项 A 2. 认可」并已触发实际编码/验证交付；对应核心目标：修复登录重定向漏洞并补充测试',
+        )
+        formatted = goal_anchor.format_gate_turn_request('确认', prefixed_goal)
+        self.assertEqual(
+            formatted,
+            '用户本轮回复「确认」确认继续/执行以下目标：修复登录重定向漏洞并补充测试',
+        )
+        self.assertNotIn(prefix, formatted)
+        self.assertEqual(
+            goal_anchor.format_gate_turn_request('按方案做', prefixed_goal),
+            '用户本轮回复「按方案做」确认继续/执行以下目标：修复登录重定向漏洞并补充测试',
+        )
+        for empty_turn in ('', '   ', None, 123):
+            self.assertEqual(
+                goal_anchor.format_gate_turn_request(empty_turn, prefixed_goal),
+                '修复登录重定向漏洞并补充测试',
+            )
+        for weak_goal in ('', None, prefix, '好的', f'{prefix}确认'):
+            self.assertEqual(goal_anchor.format_gate_turn_request('确认', weak_goal), '确认')
+        self.assertEqual(goal_anchor.format_gate_turn_request('', ''), '')
+        self.assertEqual(goal_anchor.format_gate_turn_request(None, None), '')
+
+    def test_short_choice_approval_classification_and_goal_recovery(self):
+        choices = (
+            '1. 选项 A 2. 认可', '按方案B做', '选方案 2', '选项 A', '选 A',
+            '选方案 B', '方案 B', '按方案 2 推进', '同意选项1', '1. A 2. 同意',
+            '直接上方案B', '采用方案一', '按方案 A 执行',
+        )
+        for text in choices:
+            self.assertTrue(goal_anchor.is_short_choice_approval(text), f'expected short choice: {text!r}')
+
+        non_choices = (
+            '确认', '认可', '按方案做', '测 B', '只修登录 bug', '查一下为什么慢',
+            '耗时必须在30秒以内', '按方案B修复登录超时并在30秒内完成回测',
+            '同意方案，开始写代码', '选 A 还是选 B', '方案 B 行吗？', '不要选方案 B',
+            '筛选 B', '同意 PR 42', '方案', '按方案' + 'A' * 50, '', None, 123,
+        )
+        for text in non_choices:
+            self.assertFalse(goal_anchor.is_short_choice_approval(text), f'expected non-choice: {text!r}')
+
+        ledger = [
+            {'entry_kind': 'user', 'text': '实现职级路由并必须实测通过'},
+            {'entry_kind': 'user', 'text': '方案 B'},
+            {'entry_kind': 'user', 'text': '确认'},
+        ]
+        continued = goal_anchor.continue_team_goal('1. 选项 A 2. 认可', ledger)
+        self.assertTrue(continued.startswith(goal_anchor._CHOICE_GOAL_PREFIX))
+        self.assertIn('1. 选项 A 2. 认可', continued)
+        self.assertIn('实现职级路由并必须实测通过', continued)
+        self.assertEqual(goal_anchor.strip_continue_goal_prefix(continued), '实现职级路由并必须实测通过')
+        self.assertEqual(goal_anchor.continue_team_goal('测 B', ledger), '测 B')
+        self.assertEqual(goal_anchor.continue_team_goal('1. 选项 A 2. 认可', []), '1. 选项 A 2. 认可')
+
+        resolved = goal_anchor.resolve_effective_turn_goal('1. 选项 A 2. 认可', continued)
+        self.assertIn('1. 选项 A 2. 认可', resolved)
+        self.assertIn('实现职级路由并必须实测通过', resolved)
+        self.assertEqual(goal_anchor.resolve_effective_turn_goal('1. 选项 A 2. 认可', ''), '1. 选项 A 2. 认可')
+
+        delivered = goal_anchor.format_gate_turn_request('1. 选项 A 2. 认可', continued, executed_delivery=True)
+        self.assertIn('1. 选项 A 2. 认可', delivered)
+        self.assertIn('实现职级路由并必须实测通过', delivered)
+        self.assertIn('交付', delivered)
+        delivered_no_goal = goal_anchor.format_gate_turn_request('1. 选项 A 2. 认可', '', executed_delivery=True)
+        self.assertIn('1. 选项 A 2. 认可', delivered_no_goal)
+        self.assertIn('passed', delivered_no_goal)
+
     def test_extract_native_board_and_team_goals_with_budget(self):
         followup = '【看板追问】\n<session-board-request>req_anchor_01</session-board-request>\n'
         first = step('USER_INPUT', 0, 'USER_EXPLICIT', content='<USER_REQUEST>\n检查回放\n</USER_REQUEST>')

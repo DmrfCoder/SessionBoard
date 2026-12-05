@@ -167,6 +167,60 @@ class TataiQuestionTurnTests(unittest.TestCase):
         self.assertEqual(msgs[2]['text'], '选哪套方案？\n回答：方案 A')
         self.assertEqual(msgs[3]['tool_steps'][0]['name'], 'Read')
 
+    def test_antigravity_command_output_echoing_board_answer_is_not_misparsed_as_user_message(self):
+        board = self.make_board()
+        native = 'd1b22016-2ea1-4a43-8177-0e25932b7dab'
+        sid = session_hosts.register('antigravity', native, '/work/demo')
+        tpath = self.gemini / 'antigravity' / 'brain' / native / '.system_generated' / 'logs' / 'transcript.jsonl'
+        board.sessions[sid] = {
+            'session_id': sid, 'provider': 'antigravity', 'native_session_id': native, 'status': 'running',
+        }
+        write_jsonl(tpath, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+             'created_at': '2026-12-04T06:55:00Z',
+             'content': '<USER_REQUEST>\n排查复核节点豁免问题\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-12-04T06:56:00Z', 'status': 'DONE',
+             'content': '先查看另一条会话日志。',
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'python3 dump.py'}}]},
+            # Normal DONE run_command output containing dumped transcript text with the board answer marker
+            {'step_index': 2, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+             'created_at': '2026-12-04T06:59:11Z',
+             'content': (
+                 'Created At: 2026-12-04T14:59:11+08:00\n'
+                 'Completed At: 2026-12-04T14:59:15+08:00\n'
+                 'Command exited with code 0.\n\n'
+                 'Command output:\n'
+                 '=== L72 [GENERIC] ===\n'
+                 'Encountered error in step execution: tool call denied by pre-tool hook: '
+                 '用户在会话看板已回答你的提问（无需再次调用 ask_question 询问同一问题，请直接按以下答复继续执行）：\n'
+                 '- Libra 6032630 缺少 toutiao.settings.settings？：补上配置'
+             )},
+            # Even a failed run_command (status=ERROR) whose stdout contains the marker must not be misparsed
+            {'step_index': 3, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'ERROR',
+             'created_at': '2026-12-04T06:59:20Z',
+             'content': (
+                 'Created At: 2026-12-04T14:59:20+08:00\n'
+                 'Command exited with code 1.\n'
+                 '用户在会话看板已回答你的提问：\n'
+                 '- 假问题？：假回答'
+             )},
+            {'step_index': 4, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+             'created_at': '2026-12-04T06:59:30Z', 'status': 'DONE',
+             'content': '已定位原因。'},
+        ])
+
+        result = core_transcripts.read_transcript(board, sid)
+        msgs = result['messages']
+        user_msgs = [m for m in msgs if m['role'] == 'user']
+        self.assertEqual(len(user_msgs), 1)
+        self.assertEqual(user_msgs[0]['text'], '排查复核节点豁免问题')
+        self.assertFalse(any('Libra 6032630' in (m.get('text') or '') for m in msgs))
+
+        # Turn metrics boundary must also ignore the echoed command output
+        metrics = agy.turn_metrics_summary(tpath)
+        self.assertEqual(metrics.get('turn_started_at'), agy._parse_timestamp('2026-12-04T06:55:00Z'))
+
 
 if __name__ == '__main__':
     unittest.main()

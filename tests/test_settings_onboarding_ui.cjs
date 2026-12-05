@@ -1169,6 +1169,16 @@ test('Teams settings tab supports interactive editing/saving and never flickers 
   await settings.open('teams');
   const panelBefore = doc.querySelector('[data-tab-panel="teams"]');
   const firstChildBefore = panelBefore.children[0];
+  const limitLabel = (labelText) => panelBefore.querySelectorAll('label').find(
+    (label) => label.textContent === labelText,
+  );
+  const limitField = (labelText) => limitLabel(labelText).querySelector('input');
+  const cycleField = () => limitField('连续无进展熔断上限（0=不限）');
+  const hopsLabel = '非产出波次预算（有效产出免扣）';
+  assert.equal(limitLabel(hopsLabel).title, '有实际产出的推进波次不计入该预算；仅失败、空写或返修波次扣减，1–40 波');
+  assert.equal(limitField(hopsLabel).min, '1');
+  assert.equal(limitField(hopsLabel).max, '40');
+  assert.equal(cycleField().value, '3');
 
   // Silent SSE refresh when server data is unchanged MUST NOT rebuild DOM (zero flicker)
   await settings.open('teams');
@@ -1189,6 +1199,34 @@ test('Teams settings tab supports interactive editing/saving and never flickers 
   assert.equal(savedPayloads.length, 1);
   assert.equal(savedPayloads[0].presets[0].roles.length, 2);
   assert.match(doc.body.textContent, /编队配置已保存/);
+
+  doc.querySelector('[data-action="new-team-preset"]').click();
+  assert.equal(cycleField().value, '3');
+  const cycles = cycleField();
+  cycles.value = '0';
+  cycles.dispatchEvent('input');
+  doc.querySelector('[data-action="save-teams-catalog"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(savedPayloads[1].presets.at(-1).max_role_cycles, 0);
+
+  for (const blank of ['', '   ']) {
+    const cycle = cycleField();
+    const hops = limitField(hopsLabel);
+    cycle.value = '0';
+    cycle.dispatchEvent('input');
+    hops.value = '9';
+    hops.dispatchEvent('input');
+    cycle.value = blank;
+    cycle.dispatchEvent('input');
+    hops.value = blank;
+    hops.dispatchEvent('input');
+    const previousSaveCount = savedPayloads.length;
+    doc.querySelector('[data-action="save-teams-catalog"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(savedPayloads.length, previousSaveCount + 1);
+    assert.equal(savedPayloads.at(-1).presets.at(-1).max_role_cycles, 3);
+    assert.equal(savedPayloads.at(-1).presets.at(-1).max_hops, 20);
+  }
   settings.close();
 });
 
@@ -1321,4 +1359,29 @@ test('Remote settings tab never resets unsaved enable toggle/slug/PIN on SSE ref
   assert.match(doc.body.textContent, /iPhone 17/);
 
   settings.close();
+});
+
+test('Final Gate editor defaults effort to medium with 3 effort options and concise hint', async () => {
+  const {defaultFinalGate, renderFinalGateEditor} = await importWebModule('settings/final-gate.js');
+  const {doc} = createMockDocument();
+  assert.equal(defaultFinalGate().effort, 'medium');
+
+  const team = {final_gate: {}};
+  let changed = 0;
+  const editor = renderFinalGateEditor(doc, team, () => { changed += 1; });
+  const effortSelect = editor.querySelectorAll('select').find((el) => el.name === 'final-gate-effort');
+  assert.ok(effortSelect);
+  assert.equal(effortSelect.value, 'medium');
+  assert.deepEqual(
+    effortSelect.options.map((opt) => [opt.value, opt.textContent]),
+    [['medium', '中（推荐）'], ['high', '高'], ['xhigh', '超高']],
+  );
+  assert.equal(
+    editor.querySelector('.tm-static-hint').textContent,
+    '主控结单前，以独立只读命令行核对核心需求是否漏做及终态结果是否达标。仅实质缺口触发自动返修；纯口径或人工前置提醒直接放行并附在回复下方。',
+  );
+  effortSelect.value = 'xhigh';
+  effortSelect.dispatchEvent({type: 'change', target: effortSelect});
+  assert.equal(changed, 1);
+  assert.equal(team.final_gate.effort, 'xhigh');
 });

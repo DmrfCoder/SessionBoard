@@ -43,6 +43,11 @@ def _git_root(cwd):
     return None
 
 
+def invalidate_git_root_cache(path=None):
+    """Invalidate both positive and negative lookups after checkout changes."""
+    _git_root.cache_clear()
+
+
 def _inside(path, root):
     return path == root or path.startswith(root.rstrip('/') + '/')
 

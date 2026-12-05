@@ -34,6 +34,8 @@ DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
 MAX_INPUT = 2 * 1024 * 1024
 MAX_WAIT = 61 * 60          # standby is capped at 60 minutes by the board
 MAX_REWAKE_WAIT = 24 * 60 * 60
+ENTRY_POST_TIMEOUT = 6.5
+ENTRY_TIMEOUT_EVENTS = {'UserPromptSubmit', 'PreInvocation'}
 REWAKE_EVENTS = {'Stop', 'StopFailure', 'SessionStart'}
 
 
@@ -158,7 +160,11 @@ def main():
                 _spool_observation(payload)
             return 0
         token = (DATA_DIR / 'token').read_text().strip()
-        value = post('/internal/claude-hooks', payload, token)
+        event_name = payload.get('hook_event_name')
+        timeout = 5
+        if isinstance(event_name, str) and event_name in ENTRY_TIMEOUT_EVENTS:
+            timeout = ENTRY_POST_TIMEOUT
+        value = post('/internal/claude-hooks', payload, token, timeout=timeout)
         posted = True
         output = value.get('output') if isinstance(value.get('output'), dict) else None
         wait = value.get('wait')

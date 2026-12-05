@@ -36,6 +36,8 @@ MAX_WAIT = 61 * 60
 POLL_INTERVAL = 1.0
 UNREACHABLE_GRACE = 60
 INITIAL_QUESTION_RETRY_GRACE = 20
+ENTRY_POST_TIMEOUT = 6.5
+ENTRY_TIMEOUT_EVENTS = {'PreInvocation', 'UserPromptSubmit'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 REREGISTER_EVENTS = {'PreToolUse'}
 
@@ -77,6 +79,8 @@ def default_output(event_name):
 
 def _fast_post_timeout(payload):
     event_name = payload.get('hookEventName') if isinstance(payload, dict) else None
+    if isinstance(event_name, str) and event_name in ENTRY_TIMEOUT_EVENTS:
+        return ENTRY_POST_TIMEOUT
     return 5.0 if _is_blocking_question_hook(event_name, payload) else 3.0
 
 
@@ -249,7 +253,12 @@ def main():
                 try:
                     if ensure_server(root=ROOT, data_dir=DATA_DIR, timeout=1):
                         token = (DATA_DIR / 'token').read_text().strip()
-                        value = post('/internal/antigravity-hooks', payload, token)
+                        value = post(
+                            '/internal/antigravity-hooks',
+                            payload,
+                            token,
+                            timeout=max(5.0, _fast_post_timeout(payload)),
+                        )
                         posted = True
                         output = _resolve_response(value, token, parent, payload)
                         break

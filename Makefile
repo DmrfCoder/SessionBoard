@@ -20,6 +20,7 @@
 # Menu bar app (docs/design/macos-app.md), Swift Package Manager in macos/. Not part of make test.
 #
 #   make macos-build                    release build and unsigned .app in macos/.build/app
+#   make macos-install                  guarded install and restart of dist/Tower.app
 #   make macos-test                     swift test (fakes only: no real service, port or login item)
 #
 # Every suite runs through tests/harness/isolate.py: a throw-away HOME, an
@@ -42,7 +43,7 @@ ISOLATE = $(TEST_PYTHON) tests/harness/isolate.py
 
 SHELL_OUT = build/shell
 
-.PHONY: test test-py test-js test-changed test-changed-list venv web-deps build build-check build-shell verify-split macos-build macos-test
+.PHONY: test test-py test-js test-changed test-changed-list venv web-deps build build-check build-shell verify-split macos-build macos-install macos-test
 
 test:
 	@$(ISOLATE) all
@@ -102,6 +103,9 @@ verify-split:
 
 macos-build:
 	@macos/scripts/build-app.sh
+
+macos-install:
+	@macos/scripts/install-app.sh $(INSTALL_ARGS)
 
 macos-test:
 	@$(SWIFT) test --package-path macos

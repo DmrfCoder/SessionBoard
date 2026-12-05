@@ -312,6 +312,74 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertNotIn('勿机械重复执行编码刚跑通的常规测试套件', p_res)
         self.assertNotIn('勿机械重复执行编码刚跑通的常规测试套件', p_coder_plain)
 
+    def test_universal_early_stopping_and_compact_return_protocol(self):
+        daily = teams.daily_dev_preset()
+        daily_by_id = {r['id']: r for r in daily['roles']}
+        tiered = teams.tiered_dev_preset()
+        tiered_by_id = {r['id']: r for r in tiered['roles']}
+        custom = teams.validate_team_config({
+            'id': 'custom-compact',
+            'name': '自定义紧凑回传队',
+            'mode': 'dynamic',
+            'coordinator_role': 'owner',
+            'roles': [
+                {'id': 'owner', 'mention': 'owner', 'name': '总控', 'host': 'antigravity', 'can_delegate': True},
+                {'id': 'helper', 'mention': 'helper', 'name': '助手', 'host': 'codex'},
+            ],
+        })
+        sid = 'p-early-stop-001'
+        teams.enable_team_session(sid, daily, data_dir=self.data)
+
+        # 1) All coordinators (`lead`, `2-2`, `3-1`, custom) get the compact delegation rule in 主控拆解与委派协议
+        #    and do NOT get the sub-worker return discipline.
+        for cfg_obj, coord_role in (
+            (daily, daily_by_id['lead']),
+            (tiered, tiered_by_id['2-2']),
+            (tiered, tiered_by_id['3-1']),
+            (custom, custom['roles'][0]),
+        ):
+            p_coord, _ = teams.build_worker_prompt_with_delta(
+                sid, cfg_obj, coord_role, '排查核心问题', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+            )
+            self.assertIn('派发只读调研或排障工单时，只写核心待证问题、明确停止条件与已知关键路径/档案锚点', p_coord)
+            self.assertNotIn('回执纪律（铁证即止 + 精简回传）', p_coord)
+
+        # 2) ALL non-coordinator sub-workers (`1-2`, `2-1`, `2-2` as child, `researcher`, `ops`, `reviewer`, `operator`, `qa`, custom)
+        #    receive the universal early-stopping + compact-return discipline.
+        for cfg_obj, worker_role in (
+            (tiered, tiered_by_id['1-2']),
+            (tiered, tiered_by_id['2-1']),
+            (tiered, tiered_by_id['2-2']),
+            (tiered, tiered_by_id['operator']),
+            (tiered, tiered_by_id['qa']),
+            (daily, daily_by_id['researcher']),
+            (daily, daily_by_id['ops']),
+            (daily, daily_by_id['reviewer']),
+            (custom, custom['roles'][1]),
+        ):
+            p_worker, _ = teams.build_worker_prompt_with_delta(
+                sid, cfg_obj, worker_role, '执行子任务', is_coordinator=False, data_dir=self.data,
+            )
+            self.assertIn('回执纪律（铁证即止 + 精简回传）', p_worker)
+            self.assertIn('仅回传精简结论、关键事实与证据坐标（路径/行号/时间戳/ID）', p_worker)
+
+        # 3) Action disciplines for research, ops, and review enforce early-stopping + compact returns
+        p_research, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, tiered_by_id['1-2'], '定位配置', action_mode='research', data_dir=self.data,
+        )
+        self.assertIn('坚持铁证即止（定位到能直接回答核心问题的最小充分证据链即刻收口停手', p_research)
+        self.assertIn('1 句结论 + 3–5 条关键事实 + 证据坐标', p_research)
+
+        p_ops, _ = teams.build_worker_prompt_with_delta(
+            sid, daily, daily_by_id['ops'], '部署回测', action_mode='ops', data_dir=self.data,
+        )
+        self.assertIn('排障取证坚持铁证即止，精简回传结论、结构化原始指标与关键证据坐标', p_ops)
+
+        p_review, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, tiered_by_id['2-2'], '独立审查', action_mode='review', data_dir=self.data,
+        )
+        self.assertIn('独立审阅本轮变更差异，按严重程度精简列出真实缺陷与证据坐标，严禁无目的全仓扫描或冗长复述', p_review)
+
     def test_ops_default_medium_effort_v6_migration_and_coordinator_hint(self):
         # 1) Fresh factory defaults in both daily_dev_preset() and default_seed_roles()
         daily_ops = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'ops')
@@ -414,6 +482,368 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             sid, cfg, by_id['coder'], '写代码', allow_delegation=True, is_coordinator=False, data_dir=self.data,
         )
         self.assertNotIn('排障与回测员（@ops）默认采用中等思考深度（medium）', p_non_coord)
+        self.assertNotIn('禁止主控代跑终验取证', p_non_coord)
+
+    def test_coordinator_anti_proxy_discipline_operator_fallback_and_v7_v3_migration(self):
+        # 1) Runtime prompt injection for coordinators across daily-dev, tiered-dev, and custom dynamic teams
+        daily = teams.daily_dev_preset()
+        daily_by_id = {r['id']: r for r in daily['roles']}
+        tiered = teams.tiered_dev_preset()
+        tiered_by_id = {r['id']: r for r in tiered['roles']}
+        custom_team = {
+            'id': 'custom-ios',
+            'name': '自定义团队',
+            'mode': 'dynamic',
+            'coordinator_role': 'ios-lead',
+            'roles': [
+                {'id': 'ios-lead', 'mention': 'ios-lead', 'name': '主控', 'host': 'antigravity', 'permission_mode': 'write', 'can_delegate': True},
+                {'id': 'operator', 'mention': 'operator', 'name': '操作员', 'host': 'codex', 'permission_mode': 'standard'},
+                {'id': 'coder', 'mention': 'coder', 'name': '开发', 'host': 'codex', 'permission_mode': 'write'},
+            ],
+        }
+        sid = 'p-anti-proxy-001'
+        teams.enable_team_session(sid, daily, data_dir=self.data)
+
+        for cfg_obj, role_obj in (
+            (daily, daily_by_id['lead']),
+            (tiered, tiered_by_id['3-1']),
+            (tiered, tiered_by_id['2-2']),
+            (custom_team, custom_team['roles'][0]),
+        ):
+            p_coord, _ = teams.build_worker_prompt_with_delta(
+                sid, cfg_obj, role_obj, '完成验收', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+            )
+            self.assertIn('禁止主控代跑终验取证', p_coord)
+            self.assertIn('严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结', p_coord)
+            self.assertNotIn('浏览器实测兜底纪律', p_coord)
+
+        # @operator (and parallel slot id) receives isolated headless fallback; other workers do not
+        for op_role in (daily_by_id['operator'], dict(daily_by_id['operator'], id='operator#b1:1')):
+            p_op, _ = teams.build_worker_prompt_with_delta(
+                sid, daily, op_role, '核验页面', data_dir=self.data,
+            )
+            self.assertIn('浏览器实测兜底纪律', p_op)
+            self.assertIn('独立临时用户目录（--user-data-dir=/tmp/...）', p_op)
+            self.assertNotIn('禁止主控代跑终验取证', p_op)
+
+        for non_op in (daily_by_id['coder'], daily_by_id['qa'], daily_by_id['ops']):
+            p_worker, _ = teams.build_worker_prompt_with_delta(
+                sid, daily, non_op, '执行工单', data_dir=self.data,
+            )
+            self.assertNotIn('浏览器实测兜底纪律', p_worker)
+            self.assertNotIn('禁止主控代跑终验取证', p_worker)
+
+        # 2) Factory presets and reset_seed_catalog include v7 / v3 markers and concise wording
+        self.assertIn('严禁在子角色验证失败后亲自代跑浏览器或回测并直接写进结单', daily_by_id['lead']['prompt'])
+        self.assertIn('独立临时目录无头浏览器', daily_by_id['operator']['prompt'])
+        self.assertIn('独立临时目录无头浏览器', tiered_by_id['operator']['prompt'])
+
+        teams.reset_seed_catalog(self.data)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+            markers = {
+                r[0] for r in db.execute(
+                    "SELECT key FROM team_meta WHERE key IN ('seed_daily_dev_v7', 'seed_tiered_dev_v3')"
+                ).fetchall()
+            }
+        self.assertEqual(markers, {'seed_daily_dev_v7', 'seed_tiered_dev_v3'})
+
+        # 3) Unmodified v6 daily-dev (lead + operator) and v2 tiered-dev (operator) upgrade cleanly
+        catalog = teams.load_catalog(self.data)
+        v6_daily = json.loads(json.dumps(next(p for p in catalog['presets'] if p['id'] == 'daily-dev')))
+        next(r for r in v6_daily['roles'] if r['id'] == 'lead')['prompt'] = '\n' + teams._DAILY_DEV_V6_FACTORY_LEAD_PROMPT + ' '
+        next(r for r in v6_daily['roles'] if r['id'] == 'operator')['prompt'] = ' ' + teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT
+
+        v2_tiered = json.loads(json.dumps(next(p for p in catalog['presets'] if p['id'] == 'tiered-dev')))
+        next(r for r in v2_tiered['roles'] if r['id'] == 'operator')['prompt'] = '\n' + teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT
+
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key IN ('seed_daily_dev_v7', 'seed_tiered_dev_v3')")
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(v6_daily),))
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(v2_tiered),))
+
+        upgraded = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        up_daily = {r['id']: r for r in upgraded['daily-dev']['roles']}
+        up_tiered = {r['id']: r for r in upgraded['tiered-dev']['roles']}
+        self.assertEqual(up_daily['lead']['prompt'], daily_by_id['lead']['prompt'])
+        self.assertEqual(up_daily['operator']['prompt'], daily_by_id['operator']['prompt'])
+        self.assertEqual(up_tiered['operator']['prompt'], tiered_by_id['operator']['prompt'])
+
+        # 4) User-customized lead/operator prompts must NEVER be overwritten by v7 / v3 migrations
+        custom_daily = json.loads(json.dumps(v6_daily))
+        custom_lead_p = teams._DAILY_DEV_V6_FACTORY_LEAD_PROMPT + '\n用户定制主控'
+        custom_op_p = teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT + '\n用户定制操作员'
+        next(r for r in custom_daily['roles'] if r['id'] == 'lead')['prompt'] = custom_lead_p
+        next(r for r in custom_daily['roles'] if r['id'] == 'operator')['prompt'] = custom_op_p
+
+        custom_tiered = json.loads(json.dumps(v2_tiered))
+        custom_t_op_p = teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT + '\n用户定制职级操作员'
+        next(r for r in custom_tiered['roles'] if r['id'] == 'operator')['prompt'] = custom_t_op_p
+
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key IN ('seed_daily_dev_v7', 'seed_tiered_dev_v3')")
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(custom_daily),))
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(custom_tiered),))
+
+        kept = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        k_daily = {r['id']: r for r in kept['daily-dev']['roles']}
+        k_tiered = {r['id']: r for r in kept['tiered-dev']['roles']}
+        self.assertEqual(k_daily['lead']['prompt'], custom_lead_p)
+        self.assertEqual(k_daily['operator']['prompt'], custom_op_p)
+        self.assertEqual(k_tiered['operator']['prompt'], custom_t_op_p)
+
+    def test_final_gate_medium_v1_migration_preserves_customizations(self):
+        # 1) Fresh catalog and reset_seed_catalog default to medium and record marker
+        catalog = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual(catalog['daily-dev']['final_gate']['effort'], 'medium')
+        self.assertEqual(catalog['tiered-dev']['final_gate']['effort'], 'medium')
+
+        teams.reset_seed_catalog(self.data)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+            marker = db.execute(
+                "SELECT value FROM team_meta WHERE key='seed_final_gate_medium_v1'"
+            ).fetchone()
+        self.assertEqual(marker, ('1',))
+
+        # 2) Unmodified factory daily-dev and tiered-dev with old effort='xhigh' migrate to 'medium'
+        for pid in ('daily-dev', 'tiered-dev'):
+            old_preset = json.loads(json.dumps(catalog[pid]))
+            old_preset['final_gate'] = {
+                'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
+                'effort': 'xhigh', 'max_rejections': 2,
+            }
+            with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+                db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id=?", (json.dumps(old_preset), pid))
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+
+        migrated = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual(migrated['daily-dev']['final_gate']['effort'], 'medium')
+        self.assertEqual(migrated['tiered-dev']['final_gate']['effort'], 'medium')
+
+        # 3) Customized built-ins (host/model/enabled changed) and custom presets MUST keep 'xhigh'
+        custom_builtin = json.loads(json.dumps(catalog['daily-dev']))
+        custom_builtin['final_gate'].update(host='claude', effort='xhigh')
+        custom_model_builtin = json.loads(json.dumps(catalog['tiered-dev']))
+        custom_model_builtin['final_gate'].update(model='opus', effort='xhigh')
+        user_preset = json.loads(json.dumps(catalog['daily-dev']))
+        user_preset['id'] = 'user-custom-gate'
+        user_preset['name'] = '用户自建编队'
+        user_preset['final_gate'].update(host='auto', model='', enabled=True, effort='xhigh')
+
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(custom_builtin),))
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(custom_model_builtin),))
+            db.execute(
+                "INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,99,0)",
+                ('user-custom-gate', json.dumps(user_preset)),
+            )
+
+        preserved = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual(preserved['daily-dev']['final_gate']['effort'], 'xhigh')
+        self.assertEqual(preserved['tiered-dev']['final_gate']['effort'], 'xhigh')
+        self.assertEqual(preserved['user-custom-gate']['final_gate']['effort'], 'xhigh')
+
+        # Also verify disabled built-in with xhigh is NOT migrated
+        disabled_builtin = json.loads(json.dumps(catalog['daily-dev']))
+        disabled_builtin['final_gate'].update(host='auto', model='', enabled=False, effort='xhigh')
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
+            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(disabled_builtin),))
+
+        kept_disabled = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual(kept_disabled['daily-dev']['final_gate']['effort'], 'xhigh')
+
+    def test_daily_dev_reviewer_gate_migration_preserves_custom_roles_and_presets(self):
+        def reviewer(preset):
+            return next(role for role in preset['roles'] if role['id'] == 'reviewer')
+
+        catalog = {preset['id']: preset for preset in teams.reset_seed_catalog(self.data)['presets']}
+        self.assertIs(reviewer(catalog['daily-dev'])['review_gate'], True)
+        custom = dict(json.loads(json.dumps(catalog['daily-dev'])), id='custom-team')
+        reviewer(custom)['review_gate'] = False
+        marker = 'seed_daily_dev_reviewer_gate_v1'
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT value FROM team_meta WHERE key=?', (marker,)).fetchone(), ('1',))
+            with db:
+                db.execute('INSERT INTO team_presets VALUES(?,?,?,?)', ('custom-team', json.dumps(custom), 99, 1))
+            for permission, was_enabled, should_enable in (
+                ('read_only', False, True), ('write', False, False), ('read_only', True, True),
+            ):
+                with self.subTest(permission=permission, was_enabled=was_enabled):
+                    saved = json.loads(json.dumps(catalog['daily-dev']))
+                    reviewer(saved).update(permission_mode=permission, review_gate=was_enabled, prompt='用户自定义审查提示词')
+                    with db:
+                        db.execute('DELETE FROM team_meta WHERE key=?', (marker,))
+                        db.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='daily-dev'",
+                                   (json.dumps(saved),))
+                    migrated = {preset['id']: preset for preset in teams.load_catalog(self.data)['presets']}
+                    reviewer(saved)['review_gate'] = should_enable
+                    self.assertEqual(migrated['daily-dev'], saved)
+                    self.assertEqual(migrated['custom-team'], custom)
+                    self.assertEqual(db.execute('SELECT value FROM team_meta WHERE key=?', (marker,)).fetchone(), ('1',))
+
+                    row_query = "SELECT spec_json, updated_at FROM team_presets WHERE preset_id='daily-dev'"
+                    migrated_row = db.execute(row_query).fetchone()
+                    self.assertEqual(migrated_row[1] > 1, was_enabled != should_enable)
+                    with db:
+                        db.execute('DELETE FROM team_meta WHERE key=?', (marker,))
+                    teams.ensure_seeded(self.data)
+                    self.assertEqual(db.execute(row_query).fetchone(), migrated_row)
+
+    def test_convergence_stall_migration_preserves_custom_presets_and_limits(self):
+        catalog = {p['id']: p for p in teams.reset_seed_catalog(self.data)['presets']}
+        factory_ids = ('daily-dev', 'tiered-dev')
+        for preset_id in factory_ids:
+            self.assertEqual(catalog[preset_id]['max_role_cycles'], 3)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            marker = db.execute(
+                "SELECT value FROM team_meta WHERE key='seed_convergence_stall_v1'"
+            ).fetchone()
+            self.assertEqual(marker, ('1',))
+            db.execute("DELETE FROM team_meta WHERE key='seed_convergence_stall_v1'")
+            for preset_id in factory_ids:
+                old = dict(catalog[preset_id], max_role_cycles=6, description='保留已定制的描述')
+                db.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?', (json.dumps(old), preset_id))
+            custom = dict(catalog['daily-dev'], id='custom-team', name='自建编队', max_role_cycles=6)
+            db.execute(
+                'INSERT INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,99,0)',
+                ('custom-team', json.dumps(custom)),
+            )
+        migrated = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        for preset_id in factory_ids:
+            self.assertEqual(migrated[preset_id], dict(catalog[preset_id], description='保留已定制的描述'))
+        self.assertEqual(migrated['custom-team'], custom)
+
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            db.execute("DELETE FROM team_meta WHERE key='seed_convergence_stall_v1'")
+            for preset_id, limit in zip(factory_ids, (0, 8)):
+                preset = dict(migrated[preset_id], max_role_cycles=limit)
+                db.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?', (json.dumps(preset), preset_id))
+        preserved = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
+        self.assertEqual([preserved[preset_id]['max_role_cycles'] for preset_id in factory_ids], [0, 8])
+        self.assertEqual(preserved['custom-team'], custom)
+
+    def test_tiered_entry_archive_migration_only_updates_old_entry_or_delegating_role(self):
+        marker = 'seed_tiered_dev_entry_archive_v1'
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+            teams.reset_seed_catalog(self.data)
+            self.assertEqual(db.execute('SELECT value FROM team_meta WHERE key=?', (marker,)).fetchone(), ('1',))
+            for entry_role, can_delegate in (('2-2', False), ('3-1', True), ('3-1', False)):
+                with self.subTest(entry_role=entry_role, can_delegate=can_delegate):
+                    old = teams.validate_team_config(teams._tiered_dev_v1_preset())
+                    old['entry_role'] = entry_role
+                    triage = next(role for role in old['roles'] if role['id'] == '2-2')
+                    triage.update(prompt='保留自定义提示词', model='gemini-4-neon-xhigh', can_delegate=can_delegate)
+                    qa = next(role for role in old['roles'] if role['id'] == 'qa')
+                    qa['archive_mode'] = 'read_only'
+                    custom = dict(old, id='custom-tiered', name='自建编队')
+                    custom_json = json.dumps(custom, ensure_ascii=False)
+                    with db:
+                        db.execute('DELETE FROM team_meta WHERE key=?', (marker,))
+                        db.execute("UPDATE team_presets SET spec_json=?, updated_at=0 WHERE preset_id='tiered-dev'",
+                                   (json.dumps(old, ensure_ascii=False),))
+                        db.execute('INSERT OR REPLACE INTO team_presets VALUES(?,?,99,0)', ('custom-tiered', custom_json))
+
+                    teams.ensure_seeded(self.data)
+                    row_query = "SELECT spec_json, updated_at FROM team_presets WHERE preset_id='tiered-dev'"
+                    migrated_row = db.execute(row_query).fetchone()
+                    if entry_role == '2-2' or can_delegate:
+                        triage['archive_mode'] = 'auto'
+                        self.assertGreater(migrated_row[1], 0)
+                    else:
+                        self.assertEqual(migrated_row[1], 0)
+                    self.assertEqual(json.loads(migrated_row[0]), old)
+                    self.assertEqual(db.execute(
+                        "SELECT spec_json, updated_at FROM team_presets WHERE preset_id='custom-tiered'"
+                    ).fetchone(), (custom_json, 0))
+                    self.assertEqual(db.execute('SELECT value FROM team_meta WHERE key=?', (marker,)).fetchone(), ('1',))
+                    with db:
+                        db.execute('DELETE FROM team_meta WHERE key=?', (marker,))
+                    teams.ensure_seeded(self.data)
+                    self.assertEqual(db.execute(row_query).fetchone(), migrated_row)
+
+    def test_tiered_dev_v6_wave_flattening_and_breakeven_prompts(self):
+        teams.reset_seed_catalog(self.data)
+        with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
+            marker = db.execute("SELECT value FROM team_meta WHERE key='seed_tiered_dev_v6'").fetchone()
+        self.assertEqual(marker, ('1',))
+
+        cfg = teams.tiered_dev_preset()
+        by_id = {r['id']: r for r in cfg['roles']}
+        sid = 'p-tiered-v6-001'
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+
+        p_first, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, by_id['2-2'], '查看当前端口配置', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertIn('1–2 条轻量只读命令即可核清的状态/配置核查', p_first)
+        self.assertIn('并发拆多张 @1-2 mode="research" 分片', p_first)
+
+        p_arch, _ = teams.build_worker_prompt_with_delta(
+            sid, cfg, by_id['3-1'], '接管多模块重构', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertIn('将串行波次压平在 2–3 波', p_arch)
+        self.assertIn('与 @1-2 mode="ops" 回归验证在同一波并发派出', p_arch)
+
+        # Custom entry/coordinator mentions resolve dynamically inside 架构总控协议.
+        custom_cfg = {
+            'id': 'custom-ladder',
+            'name': '自定义梯队',
+            'mode': 'dynamic',
+            'coordinator_role': 'lead-arch',
+            'entry_role': 'triage-lead',
+            'roles': [
+                dict(by_id['3-1'], id='lead-arch', mention='lead-arch'),
+                dict(by_id['2-2'], id='triage-lead', mention='triage-lead'),
+                dict(by_id['2-1'], id='senior-dev', mention='senior-dev'),
+                dict(by_id['1-2'], id='researcher', mention='scout'),
+            ],
+        }
+        p_custom, _ = teams.build_worker_prompt_with_delta(
+            sid, custom_cfg, custom_cfg['roles'][0], '统筹重构', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        self.assertIn('收到 @triage-lead 升级交棒后', p_custom)
+        self.assertIn('@senior-dev 编码分片', p_custom)
+        self.assertIn('@scout mode="research" 分片调研', p_custom)
+
+    def test_v8_upfront_evidence_and_compact_review_prompts(self):
+        tiered = teams.tiered_dev_preset()
+        tiered_by_id = {r['id']: r for r in tiered['roles']}
+        daily = teams.daily_dev_preset()
+        daily_by_id = {r['id']: r for r in daily['roles']}
+        sid = 'p-v8-rework-review-001'
+        teams.enable_team_session(sid, tiered, data_dir=self.data)
+
+        # 1) Universal coordinator delegation rule item 6 + @3-1 architect policy enforce upfront evidence & merged rework
+        for cfg_obj, coord_role in ((daily, daily_by_id['lead']), (tiered, tiered_by_id['3-1'])):
+            p_coord, _ = teams.build_worker_prompt_with_delta(
+                sid, cfg_obj, coord_role, '实现并部署', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+            )
+            self.assertIn('派发编码、部署或收口验证工单时，前置写明本单必交的测试命令与原始证据要求', p_coord)
+            self.assertIn('回答纯状态查询时如实区分历史已生效状态与本轮新执行动作', p_coord)
+
+        p_arch, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, tiered_by_id['3-1'], '统筹返修', allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        for text in (tiered_by_id['3-1']['prompt'], p_arch):
+            self.assertIn('必交验收命令与实测证据要求', text)
+            self.assertIn('合并为一张返修工单一次性闭环', text)
+
+        # 2) Compact git diff / scoped review discipline & PASS/REVISE verdict budget
+        p_triage_rev, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, tiered_by_id['2-2'], '独立审查', action_mode='review', data_dir=self.data,
+        )
+        self.assertIn('git diff / 工单 scope 改动文件与直接关联测试', p_triage_rev)
+        self.assertIn('PASS 仅用 3–5 行确认', p_triage_rev)
+        self.assertIn('REVISE 仅按严重程度列真实阻塞缺陷', p_triage_rev)
+
+        p_daily_rev, _ = teams.build_worker_prompt_with_delta(
+            sid, daily, daily_by_id['reviewer'], '审查改动', data_dir=self.data,
+        )
+        self.assertIn('严格锚定 git diff 改动块与直接关联用例', p_daily_rev)
+        self.assertIn('PASS 仅用 3–5 行确认核查范围与通过结论', p_daily_rev)
+        self.assertIn('REVISE 仅列真实阻塞缺陷', p_daily_rev)
 
 
 if __name__ == '__main__':

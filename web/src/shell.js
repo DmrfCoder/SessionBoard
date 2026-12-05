@@ -17,6 +17,7 @@ import { mountComputerSwitcher } from './computers/switcher.js';
 import {createQuotaUsage} from './quota-usage/index.js';
 import { createHealth } from './health/index.js';
 import { createI18n } from './i18n/index.js';
+import { createMermaidRenderer } from './mermaid/index.js';
 import { createNet } from './net/transport.js';
 import { createRelayTransport } from './net/relay.js';
 import { cryptoAvailable } from './relay/crypto.js';
@@ -171,6 +172,7 @@ win.Tatai = {
   },
   shareGuest: shareGuestState,
   i18n,
+  mermaid: createMermaidRenderer(),
   approvals,
   settings,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},

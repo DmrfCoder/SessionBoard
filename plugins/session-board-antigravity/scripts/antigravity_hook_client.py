@@ -26,6 +26,8 @@ LONG_EVENTS = {'PreToolUse'}
 DECISION_EVENTS = {'Stop', 'PreToolUse'}
 LONG_TIMEOUT = 62 * 60
 SHORT_TIMEOUT = 8
+ENTRY_POST_TIMEOUT = 6.5
+ENTRY_TIMEOUT_EVENTS = {'PreInvocation', 'UserPromptSubmit'}
 PARENT_CHECK_INTERVAL = 0.2
 
 
@@ -235,7 +237,10 @@ def _try_fast_path(raw, explicit, event_name, parent, data_dir):
     if payload is None:
         return False, None, None
     effective_event = payload.get('hookEventName') or event_name
-    timeout = 5.0 if _is_blocking_question_hook(effective_event, payload) else 3.0
+    if isinstance(effective_event, str) and effective_event in ENTRY_TIMEOUT_EVENTS:
+        timeout = ENTRY_POST_TIMEOUT
+    else:
+        timeout = 5.0 if _is_blocking_question_hook(effective_event, payload) else 3.0
     try:
         value = _post('/internal/antigravity-hooks', payload, token, timeout=timeout)
     except Exception as exc:

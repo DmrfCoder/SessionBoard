@@ -810,6 +810,21 @@ class WhitelistTest(unittest.TestCase):
         self.assertNoQuery('GET', '/api/sessions')
         self.assertEqual(decide('GET', '/api/sessions', body_length=1), 400)
 
+    def test_row_get_session_search(self):
+        path = '/api/sessions/search'
+        target = path + '?q=%E6%B6%88%E6%81%AF&limit=20&include_archived=1'
+        self.assertOnly('GET', target)
+        self.assertEqual(decide('GET', path + '?q=C%2B%2B+R%26D'), 200)
+        for query in ('q=', 'q=+%20', 'q=%bad%', 'q=%FF', 'q=x%00y', 'q=x%0Dy', 'q=x%0Ay',
+                      'q=' + 'x' * 201, 'q=' + '%61' * 334, 'q=x&q=y', 'q=x&limit=no',
+                      'q=x&include_archived=yes', 'q=x&unknown=1'):
+            with self.subTest(query=query):
+                self.assertEqual(decide('GET', path + '?' + query), 400)
+        for mode in ('view', 'chat'):
+            scope = mock.Mock(session_id=SID, mode=mode)
+            decision = routes.check_share_request('GET', target, [], 0, scope)
+            self.assertEqual((decision.allowed, decision.status), (False, 403))
+
     def test_row_get_events(self):
         self.assertOnly('GET', '/api/events')
         self.assertNoQuery('GET', '/api/events')
@@ -991,6 +1006,32 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024 + 1), 413)
         self.assertEqual(decide('PUT', '/api/ui-preferences', 'application/json', 64), 403)
 
+    def test_worktree_routes(self):
+        session_worktree = f'/api/sessions/{SID}/worktree'
+        for path in ('/api/worktrees', session_worktree + '/status'):
+            self.assertOnly('GET', path)
+            self.assertNoQuery('GET', path)
+
+        diff = session_worktree + '/diff'
+        self.assertOnly('GET', diff)
+        self.assertEqual(decide('GET', diff + '?file=src%2F%E8%AF%B4%E6%98%8E+file.txt'), 200)
+        for query in (
+            'file=', 'file=%2Fetc%2Fhosts', 'file=src%2F%2e%2e%2Ffile', 'file=src%5Cfile',
+            'file=bad%00name', 'file=bad%0Dname', 'file=bad%0Aname', 'file=%GG', 'file=%FF',
+            'file=a&file=b', 'path=a',
+        ):
+            self.assertEqual(decide('GET', diff + '?' + query), 400, query)
+
+        for path in (
+            '/api/worktrees/preflight', '/api/worktrees/preference',
+            *(session_worktree + '/' + operation for operation in
+              ('merge-preview', 'merge', 'remove', 'wait-promote', 'wait-cancel')),
+        ):
+            self.assertOnly('POST', path, 'application/json', 16 * 1024)
+            self.assertNoQuery('POST', path, 'application/json', 2)
+            self.assertEqual(decide('POST', path, 'application/json', 16 * 1024 + 1), 413)
+            self.assertEqual(decide('POST', path, 'text/plain', 2), 415)
+
     def test_row_get_images(self):
         self.assertOnly('GET', S + '/images/3/0')
         for bad in ('/images/a/0', '/images/1', '/images/1/2/3', '/images/-1/2'):
@@ -1113,7 +1154,9 @@ class WhitelistTest(unittest.TestCase):
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
             ('GET', '/api/summary', (), None, 0, None),
-            ('GET', '/api/sessions', (), None, 0, None), ('GET', '/api/events', (), None, 0, None),
+            ('GET', '/api/sessions', (), None, 0, None),
+            ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
+            ('GET', '/api/events', (), None, 0, None),
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
             ('GET', '/api/folders', ('path',), None, 0, routes.FOLDER_BROWSE),
             ('GET', '/api/usage-limits', (), None, 0, None),
@@ -1133,6 +1176,9 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/feishu/settings', (), None, 0, None),
             ('GET', '/api/teams/catalog', (), None, 0, None),
             ('GET', '/api/ui-preferences', (), None, 0, None),
+            ('GET', '/api/worktrees', (), None, 0, None),
+            ('GET', s + '/worktree/status', (), None, 0, None),
+            ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/messages', ('rev', 'since', 'stamp'), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
@@ -1142,6 +1188,13 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/confirmation', (), None, 0, None),
             ('POST', '/api/threads', (), j, 256 * k, None),
             ('POST', '/api/ui-preferences', (), j, 16 * k, None),
+            ('POST', '/api/worktrees/preflight', (), j, 16 * k, None),
+            ('POST', '/api/worktrees/preference', (), j, 16 * k, None),
+            ('POST', s + '/worktree/merge-preview', (), j, 16 * k, None),
+            ('POST', s + '/worktree/merge', (), j, 16 * k, None),
+            ('POST', s + '/worktree/remove', (), j, 16 * k, None),
+            ('POST', s + '/worktree/wait-promote', (), j, 16 * k, None),
+            ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),

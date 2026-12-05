@@ -30,6 +30,10 @@ BOARD_REQUEST_RE = re.compile(r'\n<session-board-request>([A-Za-z0-9_-]{8,100})<
 BOARD_INTERACTION_RE = re.compile(r'^\s*<session-board-interaction>.*?</session-board-interaction>\n?', re.DOTALL)
 AUTO_NUDGE_TAG = '<session-board-auto-nudge>'
 BOARD_QUESTION_ANSWER_MARKER = '用户在会话看板已回答你的提问'
+BOARD_QUESTION_ANSWER_PREFIX_RE = re.compile(
+    r'^(?:Encountered error in step execution:\s*)?tool call denied by pre-tool hook:\s*'
+    + re.escape(BOARD_QUESTION_ANSWER_MARKER)
+)
 STEP_META_LINE_RE = re.compile(r'^(?:Created|Completed) At:\s*')
 DESKTOP_ANSWER_LINE_RE = re.compile(r'^A(\d+):\s*(.*)$')
 PROMISED_QUESTION_CARD_RE = re.compile(
@@ -469,16 +473,20 @@ def _split_board_answer_bullet(entry, pending_questions=None):
     return None, None
 
 
-def _parse_board_question_answer(content, pending_questions=None):
+def _parse_board_question_answer(content, pending_questions=None, *, record=None):
+    if isinstance(record, dict) and record.get('status') != 'ERROR':
+        return None
     if not isinstance(content, str) or BOARD_QUESTION_ANSWER_MARKER not in content:
         return None
-    marker_idx = content.find(BOARD_QUESTION_ANSWER_MARKER)
-    nl_idx = content.find('\n', marker_idx)
-    if nl_idx < 0:
+    lines = content.splitlines()
+    start = 0
+    while start < len(lines) and (not lines[start].strip() or STEP_META_LINE_RE.match(lines[start])):
+        start += 1
+    body_lines = lines[start:]
+    if not body_lines or not BOARD_QUESTION_ANSWER_PREFIX_RE.match(body_lines[0]):
         return None
-    body = content[nl_idx + 1:]
     pairs = []
-    for line in body.splitlines():
+    for line in body_lines[1:]:
         if line.startswith('- '):
             q, a = _split_board_answer_bullet(line[2:], pending_questions=pending_questions)
             if q is not None:
@@ -614,7 +622,9 @@ def parse_line(record, pending_questions=None):
                     item['_usage_key'] = step_idx
             return item
     if step_type == 'GENERIC':
-        board_ans = _parse_board_question_answer(record.get('content'), pending_questions=pending_questions)
+        board_ans = _parse_board_question_answer(
+            record.get('content'), pending_questions=pending_questions, record=record,
+        )
         if board_ans:
             return {'role': 'user', 'text': board_ans, 'timestamp': timestamp, 'images': [],
                     'board': True, 'tool_only': False}
@@ -2268,7 +2278,7 @@ def turn_metrics_summary(path):
             or _record_board_followup(record)[0] is not None
         )
         if not is_user_boundary and record.get('type') == 'GENERIC':
-            if _parse_board_question_answer(record.get('content')) or _parse_desktop_question_answer(record, None):
+            if _parse_board_question_answer(record.get('content'), record=record) or _parse_desktop_question_answer(record, None):
                 is_user_boundary = True
         if is_user_boundary:
             by_step = {}

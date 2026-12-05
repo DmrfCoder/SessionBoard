@@ -713,6 +713,11 @@ class AcpTurnRunner:
             self.resume_error = '；'.join(errors) or 'agy acp 不支持恢复会话'
             if self.resume_fallback_prompt is None:
                 raise AcpError('无法通过 ACP 恢复这个 Antigravity 会话（%s）' % self.resume_error)
+            # Clear the stale resume target before calling `session/new` so early hooks
+            # from the freshly created conversation bind cleanly instead of looking like
+            # an unmapped subagent against the old native ID.
+            with self._lock:
+                self.native_session_id = None
             self.prompt = self.resume_fallback_prompt
             self.notes.append('恢复会话失败，已新建会话并带上交接内容')
         self._check_stop()

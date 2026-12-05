@@ -454,6 +454,21 @@ def finish(event):
     return row
 
 
+def close_open_turns(session_id):
+    """Close any lingering open TRAE turn for `session_id` (e.g. board stop or idle timeout)."""
+    if not session_id:
+        return 0
+    now = time.time()
+    with closing(database()) as db:
+        db.execute('BEGIN IMMEDIATE')
+        cur = db.execute(
+            'UPDATE trae_turns SET open=0,updated_at=? WHERE session_id=? AND open=1',
+            (now, session_id),
+        )
+        db.commit()
+        return cur.rowcount or 0
+
+
 def approve_command(event):
     command = (event.get('tool_input') or {}).get('command') or (event.get('tool_input') or {}).get('cmd')
     if not isinstance(command,str) or not event.get('turn_id'):

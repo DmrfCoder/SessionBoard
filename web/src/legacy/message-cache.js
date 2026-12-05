@@ -215,8 +215,23 @@ function slimTaskForCache(t){
     if(Array.isArray(team.hosts))out.team.hosts=team.hosts.slice(0,8);
     const gate=team.final_gate_state;
     if(gate&&typeof gate==='object'&&!Array.isArray(gate)){
-      const {status,round,max_rejections,model,effort,host}=gate;
-      out.team.final_gate_state={status,round,max_rejections,model,effort,host};
+      const {status,round,max_rejections,model,effort,host,accepted_at,stagnation_stop_loss}=gate;
+      const slimGate={status,round,max_rejections,model,effort,host};
+      if(accepted_at!=null)slimGate.accepted_at=accepted_at;
+      if(typeof stagnation_stop_loss==='boolean')slimGate.stagnation_stop_loss=stagnation_stop_loss;
+      if(status==='fuse_warning'){
+        if(typeof gate.summary==='string')slimGate.summary=gate.summary.slice(0,800);
+        if(Array.isArray(gate.hard_issues)){
+          slimGate.hard_issue_count=gate.hard_issues.length;
+          slimGate.hard_issues=gate.hard_issues.slice(0,6).map(issue=>({
+            item_text:typeof issue?.item_text==='string'?issue.item_text.slice(0,300):'',
+            reason:typeof issue==='string'?issue.slice(0,500):typeof issue?.reason==='string'?issue.reason.slice(0,500):'',
+            category:typeof issue?.category==='string'?issue.category.slice(0,64):'',
+            action_required:typeof issue?.action_required==='string'?issue.action_required.slice(0,64):'',
+          }));
+        }
+      }
+      out.team.final_gate_state=slimGate;
     }
     if(Array.isArray(team.acceptance_items)){
       out.team.acceptance_items=team.acceptance_items.slice(0,60).map(item=>{

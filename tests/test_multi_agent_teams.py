@@ -223,6 +223,182 @@ class WorkerReplyExtractionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '次数已达上限'):
                 team_orchestrator._await_worker_reply(self.board, 'root', self.worker_sid, 0, Event())
 
+    def test_supports_async_wait_capability_matrix(self):
+        self.assertTrue(teams.supports_async_wait('antigravity', 'app'))
+        self.assertTrue(teams.supports_async_wait('antigravity', 'auto'))
+        self.assertTrue(teams.supports_async_wait('antigravity', 'auto', antigravity_transport_mode='app'))
+        self.assertFalse(teams.supports_async_wait('antigravity', 'cli'))
+        self.assertFalse(teams.supports_async_wait('antigravity', 'auto', antigravity_transport_mode='cli'))
+        for host in ('codex', 'claude', 'trae', ''):
+            for harness in ('cli', 'app', 'auto'):
+                with self.subTest(host=host, harness=harness):
+                    self.assertFalse(teams.supports_async_wait(host, harness))
+
+    def test_wait_directive_ignored_when_channel_disallows_async_wait(self):
+        cases = (
+            (
+                '构建已运行 21 分钟，仍在下载依赖。\n\n<tower-wait>等待现有镜像构建及后续自动联调回执</tower-wait>',
+                '构建已运行 21 分钟，仍在下载依赖。',
+                '等待现有镜像构建及后续自动联调回执',
+            ),
+            (
+                '<tower-wait>仅等待远端构建</tower-wait>',
+                '',
+                '仅等待远端构建',
+            ),
+        )
+        for raw, expected_prose, expected_brief in cases:
+            with self.subTest(raw=raw):
+                self.board.sessions = {self.worker_sid: {'status': 'completed', 'worker_status': 'completed'}}
+                self.board.bump_event_seq = Mock()
+                self.read_transcript.return_value = {
+                    'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': raw}],
+                }
+                stop = Event()
+                with patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False), \
+                     patch.object(teams, 'update_team_state') as update_state, \
+                     patch.object(stop, 'wait') as waited:
+                    result = team_orchestrator._await_worker_reply(
+                        self.board, 'root', self.worker_sid, 0, stop, allow_wait=False,
+                    )
+                waited.assert_not_called()
+                update_state.assert_not_called()
+                self.board.bump_event_seq.assert_not_called()
+                self.assertNotIn('<tower-wait>', result)
+                self.assertIsNone(teams.parse_wait_directive(result))
+                if expected_prose:
+                    self.assertIn(expected_prose, result)
+                self.assertIn(expected_brief, result)
+                self.assertIn('不支持回合结束后自动异步唤醒', result)
+
+    def test_prompt_and_step_gate_async_wait_by_host_and_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / 'data'
+            workspace = Path(tmp) / 'ws'
+            data.mkdir()
+            workspace.mkdir()
+            cfg = teams.validate_team_config(teams.daily_dev_preset())
+            by_id = {r['id']: r for r in cfg['roles']}
+            sid = 'team-wait-gate-root'
+            with patch.object(paths, 'DATA_DIR', data):
+                teams._invalidate_cache()
+                teams.enable_team_session(sid, cfg, data_dir=data)
+
+                p_lead_app, _ = teams.build_worker_prompt_with_delta(
+                    sid, cfg, by_id['lead'], '推进任务', harness='app', is_coordinator=True, data_dir=data,
+                )
+                self.assertIn('后台等待协议', p_lead_app)
+                self.assertNotIn('长耗时任务纪律', p_lead_app)
+
+                p_lead_cli, _ = teams.build_worker_prompt_with_delta(
+                    sid, cfg, by_id['lead'], '推进任务', harness='cli', is_coordinator=True, data_dir=data,
+                )
+                self.assertNotIn('后台等待协议', p_lead_cli)
+                self.assertIn('长耗时任务纪律', p_lead_cli)
+
+                p_ops_codex, _ = teams.build_worker_prompt_with_delta(
+                    sid, cfg, by_id['ops'], '构建镜像', harness='cli', is_coordinator=False, data_dir=data,
+                )
+                self.assertNotIn('后台等待协议', p_ops_codex)
+                self.assertIn('长耗时任务纪律', p_ops_codex)
+
+                claude_role = dict(by_id['coder'], host='claude', harness='cli')
+                p_claude, _ = teams.build_worker_prompt_with_delta(
+                    sid, cfg, claude_role, '写代码', harness='cli', is_coordinator=False, data_dir=data,
+                )
+                self.assertNotIn('后台等待协议', p_claude)
+                self.assertIn('长耗时任务纪律', p_claude)
+
+                # End-to-end `_execute_role_step` for a Codex worker returning `<tower-wait>` must settle immediately.
+                worker_sid = 'codex-ops-worker'
+                self.board.sessions = {
+                    sid: {'cwd': str(workspace), 'provider': 'antigravity', 'status': 'running'},
+                    worker_sid: {'cwd': str(workspace), 'provider': 'codex', 'status': 'completed'},
+                }
+                self.board.followups = {}
+                self.board.bump_event_seq = Mock()
+                wait_reply = 'ipsw 编译完成，仍在下载依赖。\n<tower-wait>等待远端构建完成</tower-wait>'
+                self.read_transcript.return_value = {
+                    'messages': [{'role': 'assistant', 'phase': 'final_answer', 'text': wait_reply}],
+                }
+                captured_prompts = []
+
+                def fake_codex_launcher(_board, _root, _role, _cwd, full_prompt, *_args, **_kw):
+                    captured_prompts.append(full_prompt)
+                    return worker_sid, 0, 'cli'
+
+                with patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False), \
+                     patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False), \
+                     patch.object(team_orchestrator, '_launch_or_resume_codex_worker', side_effect=fake_codex_launcher):
+                    result = team_orchestrator._execute_role_step(
+                        self.board, sid, cfg, by_id['ops'], '核查构建', stop_event=Event(),
+                    )
+                teams._invalidate_cache()
+
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertNotIn('后台等待协议', captured_prompts[0])
+            self.assertIn('长耗时任务纪律', captured_prompts[0])
+            self.assertIn('ipsw 编译完成', result['clean_reply'])
+            self.assertIn('等待远端构建完成', result['clean_reply'])
+            self.assertIn('不支持回合结束后自动异步唤醒', result['clean_reply'])
+            self.assertNotIn('<tower-wait>', result['raw_reply'])
+
+    def test_reused_antigravity_cli_worker_disables_async_wait(self):
+        cfg = teams.validate_team_config(teams.daily_dev_preset())
+        lead = next(role for role in cfg['roles'] if role['id'] == 'lead')
+        sid = 'team-reused-cli-root'
+        worker_sid = self.worker_sid
+        final = {
+            'role': 'assistant', 'phase': 'final_answer',
+            'text': '构建仍在下载依赖。\n<tower-wait>等待构建完成</tower-wait>',
+        }
+        for harness in ('app', 'auto'):
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as tmp:
+                data = Path(tmp) / 'data'
+                workspace = Path(tmp) / 'ws'
+                workspace.mkdir()
+                self.board.sessions = {
+                    sid: {'cwd': str(workspace), 'provider': 'antigravity', 'status': 'running'},
+                    worker_sid: {'endpoint': 'antigravity_cli', 'status': 'completed'},
+                }
+                self.board.followups = {}
+                self.board.bump_event_seq = Mock()
+                self.read_transcript.side_effect = [{'messages': []}, {'messages': [final]}]
+
+                def complete_cli_followup(*args, **kwargs):
+                    self.board.sessions[worker_sid]['worker_status'] = 'completed'
+
+                stop = Event()
+                with (
+                    patch.object(paths, 'DATA_DIR', data),
+                    patch.object(team_orchestrator, 'get_antigravity_transport_mode', return_value='app'),
+                    patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
+                    patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value=None),
+                    patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
+                    patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
+                    patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False),
+                    patch.object(team_orchestrator, 'launch_antigravity_followup', side_effect=complete_cli_followup) as launch,
+                    patch.object(stop, 'wait', side_effect=AssertionError('CLI worker must not wait for a wakeup')) as waited,
+                ):
+                    teams.enable_team_session(sid, cfg, data_dir=data)
+                    teams.bind_worker_session(sid, lead['id'], worker_sid, 'antigravity', data_dir=data)
+                    result = team_orchestrator._execute_role_step(
+                        self.board, sid, cfg, dict(lead, harness=harness), '核查构建',
+                        allow_delegation=True, stop_event=stop,
+                    )
+
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[1], worker_sid)
+                prompt = launch.call_args.kwargs['prompt']
+                self.assertNotIn('后台等待协议', prompt)
+                self.assertIn('长耗时任务纪律', prompt)
+                self.assertEqual(result['actual_harness'], 'cli')
+                self.assertIn('构建仍在下载依赖。', result['raw_reply'])
+                self.assertIn('等待构建完成', result['raw_reply'])
+                self.assertIn('不支持回合结束后自动异步唤醒', result['raw_reply'])
+                self.assertNotIn('<tower-wait>', result['raw_reply'])
+                waited.assert_not_called()
+
 
 class MultiAgentTeamsTests(unittest.TestCase):
     def setUp(self):
@@ -1523,7 +1699,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 sid = f'gate-{index}'
                 cfg = teams.daily_dev_preset()
-                cfg['max_hops'] = 3 if limit == 2 else 1
+                cfg['max_hops'] = 4 if limit == 2 else 2
                 cfg['final_gate']['max_rejections'] = limit
                 self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
                                             'cwd': str(self.workspace), 'status': 'completed'}
@@ -1588,6 +1764,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 gates = [m['team_meta'] for m in messages if m.get('team_meta', {}).get('kind') == 'gate']
                 drafts = [m['text'] for m in messages if '结单草稿' in m['text']]
                 self.assertEqual([gate['gate_verdict'] for gate in gates], expected)
+                rejections = expected.count('REJECT')
+                self.assertEqual(pub['budget_hop_count'], rejections * (2 if do_repair else 1))
                 self.assertEqual([gate['round'] for gate in gates], list(range(1, len(expected) + 1)))
                 self.assertTrue(all(gate['max_rejections'] == limit for gate in gates))
                 self.assertEqual(drafts, issued[-1:])
@@ -1820,7 +1998,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         by_id = {r['id']: r for r in daily['roles']}
         self.assertEqual(by_id['lead']['model'], 'gemini-4-neon-xhigh')
         self.assertEqual(list(by_id), ['lead', 'researcher', 'coder', 'ops', 'qa', 'operator', 'reviewer'])
-        self.assertEqual(daily['max_role_cycles'], 6)
+        self.assertEqual(daily['max_role_cycles'], 3)
         self.assertEqual(daily['final_gate'], teams.DEFAULT_FINAL_GATE)
         self.assertEqual(by_id['coder']['model'], 'gpt-6.2-sol')
         self.assertEqual(by_id['reviewer']['model'], 'gemini-4-neon-high')
@@ -1830,7 +2008,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertTrue(by_id['reviewer']['enabled'])
         by_id['reviewer']['enabled'] = False
         self.assertEqual(by_id['ops']['archive_mode'], 'read_only')
-        self.assertEqual(by_id['qa']['archive_mode'], 'skip_context')
+        self.assertEqual(by_id['qa']['archive_mode'], 'read_only')
         self.assertEqual(by_id['operator']['model'], 'gpt-6.1-terra')
         self.assertEqual(by_id['operator']['effort'], 'medium')
         self.assertEqual(by_id['operator']['harness'], 'app')
@@ -1977,12 +2155,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertIsNone(ended['checkpoint'])
         self.assertIsNone(ended['turn_id'])
 
-    def test_delegation_only_hops_forces_coordinator_summary_and_convergence_breaker(self):
-        """1. Returning feedback to coordinator does not consume hops and ALWAYS runs a final
-        coordinator synthesis turn even when `max_hops` is reached.
-        2. Re-dispatching the same sub-role beyond CONVERGENCE_ROLE_CYCLE_LIMIT pauses with
-        `convergence_guard` and resumes cleanly back to the coordinator.
-        """
+    def test_delegation_only_hops_forces_coordinator_summary(self):
+        """Returning feedback still runs the coordinator after the last budgeted wave."""
         daily = dict(next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev'))
         self.assertEqual(daily['max_hops'], 20)
         daily['max_hops'] = 2
@@ -2010,7 +2184,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'idle'))
         # 2 real delegations (coder x2) -> lead MUST still get the final summary turn!
         self.assertEqual([c[0] for c in calls], ['lead', 'coder', 'lead', 'coder', 'lead'])
-        self.assertIn('最大流转跳数上限', calls[-1][1])
+        self.assertIn('非产出/返修波次预算已用尽', calls[-1][1])
+        finished = teams.public_session_info(sid, data_dir=self.data)
+        self.assertEqual((finished['hop_count'], finished['budget_hop_count']), (2, 2))
 
     def test_antigravity_team_worker_silent_hide_force_and_token_fallback(self):
         """1. `hide_background_conversation(..., force=True)` re-archives even when cached.

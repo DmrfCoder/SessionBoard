@@ -1,20 +1,66 @@
 import AppKit
+import CoreFoundation
+import os
 import TataiKit
 
-/// Modal NSAlert confirmation when pausing or quitting while board turns are active.
+// A caught disposition resets across exec, so the service still receives SIGTERM.
+private func ignoreDefaultSignalAction(_ signalNumber: Int32) {}
+
+/// Presents the alert window on the normal run loop while awaiting the response.
 @MainActor
-private final class AlertActivityConfirmationPolicy: ActivityConfirmationPolicy {
+private final class AlertActivityConfirmationPolicy: NSObject, ActivityConfirmationPolicy, NSWindowDelegate {
+    private let pending = PendingActivityConfirmation()
+    private var alert: NSAlert?
+
     func confirm(action: ServiceInterruptAction, activity: ServiceActivity) async -> ActivityConfirmationDecision {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.activityInterruptTitle(action: action, count: max(1, activity.busyCount))
-        alert.informativeText = L10n.activityInterruptDetail
-        // First button is the safe default ("等待结束").
-        alert.addButton(withTitle: L10n.activityWaitButton)
-        alert.addButton(withTitle: action == .quit ? L10n.activityStillQuitButton : L10n.activityStillPauseButton)
-        NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        return response == .alertSecondButtonReturn ? .proceed : .cancel
+        await pending.wait(present: {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.activityInterruptTitle(action: action, count: max(1, activity.busyCount))
+            alert.informativeText = L10n.activityInterruptDetail
+            let wait = alert.addButton(withTitle: L10n.activityWaitButton)
+            let interrupt = alert.addButton(withTitle: action == .quit
+                ? L10n.activityStillQuitButton : L10n.activityStillPauseButton)
+            alert.layout()
+            wait.target = self
+            wait.action = #selector(chooseWait(_:))
+            interrupt.target = self
+            interrupt.action = #selector(chooseInterrupt(_:))
+            interrupt.keyEquivalent = ""
+            let window = alert.window
+            window.delegate = self
+            window.styleMask.insert(.closable)
+            window.level = .floating
+            window.hidesOnDeactivate = false
+            window.center()
+            self.alert = alert
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }, dismiss: { [weak self] in
+            self?.alert?.window.orderOut(nil)
+            self?.alert = nil
+        })
+    }
+
+    func cancelPending() {
+        pending.cancelPending()
+        if NSApp.modalWindow != nil { NSApp.abortModal() }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === alert?.window else { return true }
+        pending.cancelPending()
+        return false
+    }
+
+    @objc private func chooseWait(_ sender: NSButton) {
+        guard sender === alert?.buttons.first else { return }
+        pending.cancelPending()
+    }
+
+    @objc private func chooseInterrupt(_ sender: NSButton) {
+        guard sender === alert?.buttons.last else { return }
+        pending.resolve(.proceed)
     }
 }
 
@@ -24,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let summaryPollInterval: TimeInterval = 10
     /// How long quitting waits for the service to stop before giving up on it.
     static let quitTimeout: TimeInterval = 8
+    private static let shutdownRunLoopModes: [RunLoop.Mode] = [.common, .modalPanel, .eventTracking]
 
     let configuration: RuntimeConfiguration
     let options: RuntimeConfiguration.Options
@@ -34,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var locationAssessment: AppLocationAssessment?
     private var ownerStore: FileServiceOwnerStore?
     private var confirmationPolicy: ActivityConfirmationPolicy = ImmediateProceedConfirmationPolicy()
+    private let emergencyStop = ServiceSupervisor.EmergencyStop()
     private var instanceLock: FileInstanceLock?
     private var supervisor: ServiceSupervisor?
     private var http: URLSessionBoardClient?
@@ -46,9 +94,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
     private var lastStatusLine = ""
     private var logFile: FileHandle?
-    private var confirmingQuit = false
+    private var quitConfirmationTask: Task<Void, Never>?
+    private var pauseConfirmationTask: Task<Void, Never>?
     private var quitConfirmed = false
     private var shuttingDown = false
+    private var exitingForSignal = false
+    private var shutdownTimer: Timer?
+    private var shutdownDeadline: TimeInterval = 0
     private var readyToTerminate = false
     private var shouldAutoOpenOnFirstHealthyStart = false
 
@@ -77,7 +129,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log("mode \(configuration.mode.rawValue), data \(configuration.dataDirectory.path), port \(configuration.port)")
 
         let lock = FileInstanceLock(url: configuration.instanceLockFile)
-        if SingleInstance.decide(lock) == .secondary {
+        let configuredWait = environment["TOWER_LOCK_WAIT_SECONDS"].flatMap { TimeInterval($0) }
+        let lockWait = configuredWait.flatMap { $0.isFinite ? min(30, max(0, $0)) : nil } ?? 6
+        var waitedForLock = false
+        let role = SingleInstance.decide(lock, waitTimeout: lockWait, sleep: { interval in
+            if !waitedForLock {
+                waitedForLock = true
+                log("instance lock held; waiting up to \(lockWait)s for it to be released")
+            }
+            Thread.sleep(forTimeInterval: interval)
+        }, now: { Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime) })
+        if role == .secondary {
             log("another copy already supervises \(configuration.dataDirectory.path); exiting")
             if configuration.mode == .bundled && !options.headless {
                 let fallbackURL = configuration.boardURL
@@ -92,6 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         instanceLock = lock
+        installSignalHandlers(instanceLock: lock)
+        if waitedForLock { log("instance lock acquired after waiting; taking over supervision") }
 
         let bundleURL = configuration.bundleURL ?? Bundle.main.bundleURL
         let assessment = AppLocation.assess(mode: configuration.mode, bundleURL: bundleURL, home: home)
@@ -175,6 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return nil
                 }
             },
+            emergencyStop: emergencyStop,
             log: { [weak self] in self?.log($0) })
         supervisor.onPhaseChange = { [weak self] phase in
             self?.log("phase \(phase)")
@@ -194,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self?.summary = nil
             }
-            self?.refreshMenu()
+            if self?.exitingForSignal == false { self?.refreshMenu() }
         }
         supervisor.onUpgradeRollback = { [weak self] _ in
             self?.refreshMenu()
@@ -216,7 +281,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Task { @MainActor [weak self] in await self?.pollSummary() }
                 })
         }
-        installSignalHandlers()
         pollTimer = Timer.scheduledTimer(withTimeInterval: Self.summaryPollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.pollSummary() }
         }
@@ -250,16 +314,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let supervisor, !readyToTerminate else { return .terminateNow }
 
         if !quitConfirmed && !options.headless {
-            guard !confirmingQuit else { return .terminateCancel }
-            confirmingQuit = true
-            Task { @MainActor in
+            guard quitConfirmationTask == nil else { return .terminateCancel }
+            if let pauseConfirmationTask {
+                pauseConfirmationTask.cancel()
+                self.pauseConfirmationTask = nil
+                confirmationPolicy.cancelPending()
+            }
+            quitConfirmationTask = Task { @MainActor in
                 let proceed = await ActivityGuard.shouldProceed(
                     action: .quit,
                     phase: supervisor.phase,
                     http: self.http,
                     policy: self.confirmationPolicy
                 )
-                self.confirmingQuit = false
+                guard !Task.isCancelled else { return }
+                self.quitConfirmationTask = nil
                 if proceed {
                     self.quitConfirmed = true
                     NSApp.terminate(nil)
@@ -270,26 +339,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
 
-        supervisor.shutdown()
-        if supervisor.isQuiescent { return .terminateNow }
-        guard !shuttingDown else { return .terminateCancel }
+        beginShutdown()
+        return supervisor.isQuiescent ? .terminateNow : .terminateCancel
+    }
+
+    private func beginShutdown() {
+        guard !shuttingDown else { return }
         shuttingDown = true
-        tickGeneration += 1  // retire the regular tick loop; this one drives the stop
-        let deadline = Date().addingTimeInterval(Self.quitTimeout)
-        Task { @MainActor in
-            while !supervisor.isQuiescent && Date() < deadline {
-                await supervisor.tick()
-                self.refreshMenu()
-                if !supervisor.isQuiescent { try? await Task.sleep(nanoseconds: 100_000_000) }
+        tickGeneration += 1
+        pollTimer?.invalidate()
+        quitConfirmationTask?.cancel()
+        quitConfirmationTask = nil
+        pauseConfirmationTask?.cancel()
+        pauseConfirmationTask = nil
+        confirmationPolicy.cancelPending()
+        shutdownDeadline = ProcessInfo.processInfo.systemUptime + Self.quitTimeout
+        supervisor?.shutdown()
+        guard supervisor?.isQuiescent == false else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.advanceShutdown()
             }
-            if !supervisor.isQuiescent { self.log("service did not stop within \(Int(Self.quitTimeout))s") }
-            self.readyToTerminate = true
+        }
+        shutdownTimer = timer
+        for mode in Self.shutdownRunLoopModes { RunLoop.main.add(timer, forMode: mode) }
+    }
+
+    private func advanceShutdown() {
+        supervisor?.pollShutdown()
+        if supervisor?.isQuiescent == false {
+            guard ProcessInfo.processInfo.systemUptime >= shutdownDeadline else { return }
+            emergencyStop.killManagedProcess()
+            log("service did not stop within \(Int(Self.quitTimeout))s; forced stop")
+        }
+        shutdownTimer?.invalidate()
+        shutdownTimer = nil
+        readyToTerminate = true
+        if exitingForSignal {
+            log("quit")
+            instanceLock?.release()
+            exit(0)
+        } else {
             NSApp.terminate(nil)
         }
-        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shutdownTimer?.invalidate()
         statusItem?.remove()
         instanceLock?.release()
         log("quit")
@@ -345,7 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handle(_ action: MenuAction) {
-        guard let supervisor else { return }
+        guard !shuttingDown, let supervisor else { return }
         switch action {
         case .openBoard, .settings:
             // Request a one-time bootstrap URL (POST /internal/auth/bootstrap-ticket)
@@ -357,7 +453,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSWorkspace.shared.open(url)
             }
         case .pause:
-            Task { @MainActor [weak self] in
+            guard pauseConfirmationTask == nil, quitConfirmationTask == nil else { return }
+            pauseConfirmationTask = Task { @MainActor [weak self] in
                 guard let self, let supervisor = self.supervisor else { return }
                 let proceed = await ActivityGuard.shouldProceed(
                     action: .pause,
@@ -365,6 +462,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     http: self.http,
                     policy: self.confirmationPolicy
                 )
+                guard !Task.isCancelled else { return }
+                self.pauseConfirmationTask = nil
                 guard proceed else {
                     self.log("pause cancelled while active turns are running")
                     return
@@ -409,20 +508,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Plumbing
 
-    private func installSignalHandlers() {
+    private func installSignalHandlers(instanceLock: FileInstanceLock) {
+        let queue = DispatchQueue(label: "net.jofun.tower.signals", qos: .userInitiated)
+        let signalReceived = OSAllocatedUnfairLock(initialState: false)
+        let emergencyStop = self.emergencyStop
+        let watchdogLog = logFile?.fileDescriptor
+        let watchdogTimeout = Self.quitTimeout + 2
+        let modes = Self.shutdownRunLoopModes
         for signalNumber in [SIGTERM, SIGINT, SIGHUP] {
-            signal(signalNumber, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
-            source.setEventHandler {
-                MainActor.assumeIsolated {
-                    self.log("signal \(signalNumber); quitting")
-                    self.quitConfirmed = true
-                    NSApp.terminate(nil)
+            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: queue)
+            source.setEventHandler { @Sendable [weak self] in
+                let first = signalReceived.withLock { received in
+                    guard !received else { return false }
+                    received = true
+                    return true
                 }
+                guard first else { return }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + watchdogTimeout) {
+                    emergencyStop.killManagedProcess()
+                    instanceLock.release()
+                    // A full redirected stderr must not prevent the watchdog from exiting.
+                    var stderrPoll = pollfd(fd: STDERR_FILENO, events: Int16(POLLOUT), revents: 0)
+                    let message = "Tower shutdown watchdog expired; forced exit\n"
+                    message.withCString { line in
+                        let length = strlen(line)
+                        if let watchdogLog { _ = write(watchdogLog, line, length) }
+                        if poll(&stderrPoll, 1, 0) > 0, stderrPoll.revents & Int16(POLLOUT) != 0 {
+                            _ = write(STDERR_FILENO, line, length)
+                        }
+                    }
+                    _exit(0)
+                }
+                RunLoop.main.perform(inModes: modes) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.quitForSignal(signalNumber)
+                    }
+                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
             }
+            signal(signalNumber, ignoreDefaultSignalAction)
             source.resume()
             signalSources.append(source)
         }
+    }
+
+    private func quitForSignal(_ signalNumber: Int32) {
+        exitingForSignal = true
+        quitConfirmed = true
+        beginShutdown()
+        if NSApp.modalWindow != nil { NSApp.abortModal() }
+        log("signal \(signalNumber); quitting")
+        advanceShutdown()
     }
 
     private func log(_ message: String) {

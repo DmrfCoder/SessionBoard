@@ -103,11 +103,13 @@ def read_raw_host_transcript(board, session_id):
     return result
 
 
-def read_transcript(board, session_id):
+def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False):
     from tatai.core import teams
-    if teams.has_team_history(session_id):
+    if ledger_only or teams.has_team_history(session_id):
         from tatai.core import team_orchestrator
-        return team_orchestrator.read_team_transcript(board, session_id)
+        return team_orchestrator.read_team_transcript(
+            board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+        )
     return read_raw_host_transcript(board, session_id)
 
 

@@ -145,6 +145,7 @@ function tickLiveTurnMetrics(){
   }
   const nowMs=Date.now();
   if(typeof renderDetailUsage==='function')renderDetailUsage(current,nowMs);
+  if(current?.team?.enabled&&current.team.status==='running'&&typeof renderTeamFlowBar==='function')renderTeamFlowBar(current);
   if(typeof liveTurnMetricsInfo==='function'){
     const info=liveTurnMetricsInfo(current,nowMs);
     const txt=info?.text||'';

@@ -309,7 +309,8 @@ function attachRowSwipe(wrap,row,tray){
 }
 
 function isTaskPending(task){
-  return !!(task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
+  const needsRuling=typeof teamGateNeedsRuling==='function'?teamGateNeedsRuling(task):!!(task?.team?.enabled&&task.team.status!=='running'&&task.team.final_gate_state?.status==='fuse_warning');
+  return !!(needsRuling||task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
 }
 
 function matchesTaskSearch(task,query){
@@ -317,6 +318,69 @@ function matchesTaskSearch(task,query){
   if(!q)return true;
   const hay=[task?.custom_title,task?.auto_title,task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
   return q.split(/\s+/).every(term=>hay.includes(term))
+}
+
+const contentSearchHits=new Map();
+let contentSearchKey='',contentSearchSeq=0,contentSearchTimer=0,contentSearchAbort=null,contentSearchLoading=false;
+
+function resetContentSearch(){
+  contentSearchSeq++;
+  clearTimeout(contentSearchTimer);
+  contentSearchTimer=0;
+  contentSearchAbort?.abort();
+  contentSearchAbort=null;
+  contentSearchHits.clear();
+  contentSearchKey='';
+  contentSearchLoading=false
+}
+
+// Clear results before the computer switch handler restores the next computer's list and query.
+if(typeof Tatai!=='undefined')Tatai.computers?.subscribeSwitch?.(resetContentSearch);
+
+function taskContentSearchKey(){
+  const query=taskSearchQuery.trim();
+  if(!query||(typeof isShareGuest==='function'&&isShareGuest()))return '';
+  const computer=typeof currentComputerEpoch==='function'
+    ?currentComputerEpoch()
+    :(typeof Tatai!=='undefined'?Tatai.computers?.activeId?.():'');
+  return JSON.stringify([computer,query,statusFilter==='archived'||showArchived])
+}
+
+function syncContentSearch(){
+  const key=taskContentSearchKey();
+  if(key===contentSearchKey)return;
+  resetContentSearch();
+  if(!key)return;
+  contentSearchKey=key;
+  contentSearchLoading=true;
+  const query=taskSearchQuery.trim();
+  const includeArchived=statusFilter==='archived'||showArchived;
+  const seq=contentSearchSeq;
+  const isCurrent=()=>seq===contentSearchSeq&&key===taskContentSearchKey();
+  contentSearchTimer=setTimeout(async()=>{
+    if(!isCurrent())return;
+    contentSearchTimer=0;
+    const controller=contentSearchAbort=typeof AbortController==='function'?new AbortController():{signal:undefined,abort(){}};
+    try{
+      const data=await fetchBoardJson('/api/sessions/search?q='+encodeURIComponent(query)+'&limit=50&include_archived='+Number(includeArchived),{signal:controller.signal});
+      if(!isCurrent()||!Array.isArray(data?.matches))return;
+      for(const hit of data.matches){
+        if(typeof hit?.session_id==='string')contentSearchHits.set(hit.session_id,hit)
+      }
+    }catch(e){
+      // The metadata filter remains available if this computer cannot search messages.
+    }finally{
+      if(isCurrent()){
+        contentSearchAbort=null;
+        contentSearchLoading=false;
+        renderList()
+      }
+    }
+  },220)
+}
+
+function matchesTaskListSearch(task){
+  return matchesTaskSearch(task,taskSearchQuery)||contentSearchHits.has(task.session_id)
 }
 
 function setTaskSearch(query){
@@ -410,7 +474,7 @@ function listRow(task){
   trayCount++;
   wrap.dataset.trayCount=String(trayCount);
 
-  const row=taskRow(task);
+  const row=taskRow(task,contentSearchHits.get(task.session_id),taskSearchQuery);
   if(task.pinned){
     row.classList.add('pinned');
     const pinMark=document.createElement('span');
@@ -422,6 +486,12 @@ function listRow(task){
     if(top&&typeof top.prepend==='function')top.prepend(pinMark)
   }
   const bottom=row.querySelector('.task-bottom');
+  if(bottom&&typeof worktreeRowBadges==='function'){
+    const waiting=task.worktree_wait?.status==='waiting';
+    const status=waiting?bottom.querySelector('.state-tag'):null;
+    if(status)status.hidden=true;
+    bottom.append(...worktreeRowBadges(task))
+  }
   if(task.board_archived&&bottom){
     row.classList.add('archived');
     const tag=document.createElement('span');
@@ -497,6 +567,89 @@ function listRow(task){
   return wrap
 }
 
+const RECENT_FINISHED_ICON_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg>';
+const seenRunningInView=new Set();
+const runningRecentFinished=new Map();
+
+function syncRunningRecentFinished(){
+  const listTasks=Array.isArray(tasks)?tasks:[];
+  const byId=new Map();
+  for(const task of listTasks){
+    if(task&&task.session_id)byId.set(task.session_id,task);
+  }
+  const now=Date.now();
+  for(const task of listTasks){
+    const sid=task?.session_id;
+    if(!sid)continue;
+    const isActivelyRunning=!task.board_archived&&task.status==='running'&&!isTaskPending(task);
+    if(isActivelyRunning){
+      seenRunningInView.add(sid);
+      runningRecentFinished.delete(sid);
+    }else if(seenRunningInView.has(sid)){
+      seenRunningInView.delete(sid);
+      if(!task.board_archived)runningRecentFinished.set(sid,now);
+    }
+  }
+  for(const sid of [...seenRunningInView]){
+    if(!byId.has(sid))seenRunningInView.delete(sid);
+  }
+  const curSelected=typeof selected!=='undefined'?selected:null;
+  for(const [sid] of [...runningRecentFinished]){
+    const task=byId.get(sid);
+    if(!task||task.board_archived){
+      runningRecentFinished.delete(sid);
+      continue;
+    }
+    const stillNeedsEye=!!task.unread||isTaskPending(task)||(statusFilter==='running'&&sid===curSelected);
+    if(!stillNeedsEye)runningRecentFinished.delete(sid);
+  }
+}
+
+function clearRunningRecentFinished(){
+  runningRecentFinished.clear();
+  listSignature='';
+  renderList();
+}
+
+function visibleRunningRecentFinished(alreadyShown){
+  if(statusFilter!=='running'||!runningRecentFinished.size)return [];
+  const shownIds=new Set((alreadyShown||[]).map(t=>t.session_id));
+  let pool=unarchivedPool().filter(task=>runningRecentFinished.has(task.session_id)&&!shownIds.has(task.session_id));
+  if(hostFilter!=='all')pool=pool.filter(task=>(task.provider||'codex')===hostFilter);
+  if(taskSearchQuery.trim())pool=pool.filter(matchesTaskListSearch);
+  return pool.sort((a,b)=>(runningRecentFinished.get(b.session_id)||0)-(runningRecentFinished.get(a.session_id)||0)||promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
+}
+
+function recentFinishedSection(items){
+  const section=document.createElement('section');
+  section.className='recent-finished-group';
+  section.setAttribute('aria-label',uiText('sidebar.recentFinishedGroup','刚完成'));
+  const head=document.createElement('div');
+  head.className='recent-finished-head';
+  const left=document.createElement('div');
+  left.className='recent-finished-head-left';
+  const icon=document.createElement('span');
+  icon.className='recent-finished-icon';
+  icon.setAttribute('aria-hidden','true');
+  icon.innerHTML=RECENT_FINISHED_ICON_SVG;
+  const label=document.createElement('span');
+  label.textContent=uiText('sidebar.recentFinishedGroup','刚完成');
+  const count=document.createElement('span');
+  count.className='pinned-group-count';
+  count.textContent=String(items.length);
+  left.append(icon,label,count);
+  const clearBtn=document.createElement('button');
+  clearBtn.type='button';
+  clearBtn.className='recent-finished-clear';
+  clearBtn.textContent=uiText('sidebar.clearRecentFinished','清空');
+  clearBtn.title=uiText('sidebar.clearRecentFinishedTitle','清除当前「刚完成」滞留列表');
+  clearBtn.addEventListener('click',()=>clearRunningRecentFinished());
+  head.append(left,clearBtn);
+  section.append(head);
+  for(const task of items)section.append(listRow(task));
+  return section;
+}
+
 function pinnedSection(pinnedItems){
   const section=document.createElement('section');
   section.className='pinned-group';
@@ -531,6 +684,17 @@ function listRows(){
       ?uiText('sidebar.archivedView','已归档会话')
       :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目')}[listMode]
   }
+  const recentFinished=visibleRunningRecentFinished(shown);
+  if(!contentSearchHits.size)return groupedListRows(shown,recentFinished);
+  const messageOnly=task=>contentSearchHits.has(task.session_id)&&!matchesTaskSearch(task,taskSearchQuery);
+  const metadataMatch=task=>!messageOnly(task);
+  return [
+    ...groupedListRows(shown.filter(metadataMatch),recentFinished.filter(metadataMatch)),
+    ...groupedListRows(shown.filter(messageOnly),recentFinished.filter(messageOnly))
+  ]
+}
+
+function groupedListRows(shown,recentFinished){
   const pinned=sortPinnedTasks(shown.filter(task=>!!task.pinned));
   const regular=shown.filter(task=>!task.pinned);
   const nodes=[];
@@ -538,6 +702,7 @@ function listRows(){
   if(listMode!=='project'){
     const sorted=[...regular].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
     for(const task of sorted)nodes.push(listRow(task));
+    if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
     return nodes
   }
   const groups=new Map();
@@ -623,6 +788,7 @@ function listRows(){
     }
     nodes.push(group);
   }
+  if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   return nodes;
 }
 
@@ -650,7 +816,7 @@ function visibleTasks(){
   let pool=unarchivedPool();
   if(hostFilter!=='all')pool=pool.filter(task=>(task.provider||'codex')===hostFilter);
   pool=pool.filter(matchesStatusFilter);
-  if(taskSearchQuery.trim())pool=pool.filter(task=>matchesTaskSearch(task,taskSearchQuery));
+  if(taskSearchQuery.trim())pool=pool.filter(matchesTaskListSearch);
   return pool
 }
 
@@ -1013,8 +1179,9 @@ function saveListScroll(){
 }
 
 function emptyListText(){
-  if(!tasks.length)return uiText('sidebar.emptyAll','还没有新任务。在已接入的 Codex、TRAE、Claude 或 Antigravity 对话中发送指令后，这里会自动出现。');
+  if(contentSearchLoading)return uiText('sidebar.searchMessagesLoading','正在搜索消息内容…');
   if(taskSearchQuery.trim())return uiText('sidebar.emptySearch','没有找到匹配「{query}」的会话。',{query:taskSearchQuery.trim()});
+  if(!tasks.length)return uiText('sidebar.emptyAll','还没有新任务。在已接入的 Codex、TRAE、Claude 或 Antigravity 对话中发送指令后，这里会自动出现。');
   if(statusFilter==='archived')return uiText('sidebar.emptyArchived','还没有已归档的会话。');
   return uiText('sidebar.emptyFiltered','当前筛选下没有会话。')
 }
@@ -1022,8 +1189,9 @@ function emptyListText(){
 function emptyListNode(){
   const box=document.createElement('div');
   box.className='sidebar-empty';
+  if(contentSearchLoading)box.setAttribute('role','status');
   box.append(document.createTextNode(emptyListText()));
-  if(!tasks.length&&typeof openNewTask==='function'){
+  if(!tasks.length&&!taskSearchQuery.trim()&&typeof openNewTask==='function'){
     const btn=document.createElement('button');
     btn.type='button';
     btn.className='sidebar-empty-action';
@@ -1036,6 +1204,7 @@ function emptyListNode(){
 }
 
 function renderList(restoring=false,force=false){
+  syncContentSearch();
   if(typeof syncTabBadgeTotal==='function')syncTabBadgeTotal();
   else if(typeof Tatai!=='undefined'&&Tatai.tabBadge)Tatai.tabBadge.syncFromTasks(tasks);
   if(rowTitleEditSessionId&&!tasks.some(t=>t.session_id===rowTitleEditSessionId)){
@@ -1046,12 +1215,16 @@ function renderList(restoring=false,force=false){
     rowTitleEditError=''
   }
   if(!force&&isRowTitleEditMounted())return;
-  const tasksLoadingNow=typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!tasks.length;
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
-  if(!force&&signature===listSignature)return;
+  syncRunningRecentFinished();
+  const tasksLoadingNow=!contentSearchLoading&&typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!tasks.length;
+  const recentKey=statusFilter==='running'?[...runningRecentFinished.keys()].sort().join(','):'';
+  const contentSearchSignature=JSON.stringify([contentSearchLoading,[...contentSearchHits].map(([id,hit])=>[id,hit.snippet,hit.match_count])]);
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const nextSignature=signature+'#'+contentSearchSignature;
+  if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
-  listSignature=signature;
+  listSignature=nextSignature;
   activeSwipeWrap=null;
   const tools=tasksLoadingNow?[]:listTools();
   const rows=tasksLoadingNow?[]:listRows();

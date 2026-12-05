@@ -31,6 +31,18 @@ function responseProblem(status){
   return status>=200&&status<300?'看板返回了无法识别的内容，请刷新后重试':'请求失败（HTTP '+status+'），请稍后重试'
 }
 
+async function requestWorktreeJson(path,body,signal){
+  const options={cache:'no-store',signal};
+  if(body!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const response=await fetch(path,options);
+  const data=await readJson(response);
+  if(!response.ok||data.ok===false){
+    const message=typeof data.error==='string'?data.error:data.message;
+    throw Object.assign(Error(message||responseProblem(response.status)),{status:response.status,data})
+  }
+  return data
+}
+
 async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=4,targetCtx=null){
   const start=existingIds.length,total=(photos?.length||0)-start;
   if(total<=0)return existingIds;

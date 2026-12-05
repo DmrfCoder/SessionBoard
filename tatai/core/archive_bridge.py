@@ -15,6 +15,8 @@ DEFAULT_BACKEND_URL = 'http://127.0.0.1:50541'
 DEFAULT_TIMEOUT = 0.8
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 _LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+_RUNBOOK_NOTE_LIMIT = 768
+_RUNBOOK_TOTAL_LIMIT = 4096
 
 
 def _is_disabled():
@@ -139,6 +141,56 @@ def notify_worker_delegation(
     return _post_json('/api/sessions/delegation', payload, timeout=timeout)
 
 
+def _bounded_runbook_notes(notes):
+    if not isinstance(notes, (list, tuple)):
+        return []
+    kept = {}
+    remaining = _RUNBOOK_TOTAL_LIMIT
+    for note in notes:
+        if not isinstance(note, str):
+            continue
+        note = note.replace('\r\n', '\n').strip()
+        if not note:
+            continue
+        if len(note) > _RUNBOOK_NOTE_LIMIT:
+            note = note[:_RUNBOOK_NOTE_LIMIT - 1].rstrip() + '…'
+        if note in kept:
+            continue
+        if remaining < 2:
+            break
+        if len(note) > remaining:
+            note = note[:remaining - 1].rstrip() + '…'
+        if note not in kept:
+            kept[note] = None
+            remaining -= len(note)
+    return list(kept)
+
+
+def notify_turn_runbook_notes(
+    root_session_id,
+    *,
+    turn_id,
+    notes,
+    worker_session_id='',
+    workspace='',
+    timeout=DEFAULT_TIMEOUT,
+):
+    """Forward this turn's reusable operational notes to the local archive bridge."""
+    rsid = str(root_session_id or '').strip()
+    clean_notes = _bounded_runbook_notes(notes)
+    if not rsid or not clean_notes:
+        return None
+    payload = {
+        'v': 1,
+        'root_session_id': rsid,
+        'worker_session_id': str(worker_session_id or '').strip(),
+        'turn_id': str(turn_id or ''),
+        'notes': clean_notes,
+        'workspace': str(workspace or ''),
+    }
+    return _post_json('/api/sessions/runbook-notes', payload, timeout=timeout)
+
+
 def notify_pipeline_summary(
     root_session_id,
     *,
@@ -147,6 +199,7 @@ def notify_pipeline_summary(
     answer,
     workspace='',
     timeout=DEFAULT_TIMEOUT,
+    runbook_notes=None,
 ):
     """Submit a single consolidated pipeline turn summary for single-writer archive update."""
     rsid = str(root_session_id or '').strip()
@@ -161,4 +214,7 @@ def notify_pipeline_summary(
         'answer': clean_answer[:60000],
         'workspace': str(workspace or ''),
     }
+    notes = _bounded_runbook_notes(runbook_notes)
+    if notes:
+        payload['runbook_notes'] = notes
     return _post_json('/api/sessions/delegation-summary', payload, timeout=timeout)

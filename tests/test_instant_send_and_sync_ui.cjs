@@ -244,6 +244,7 @@ function createFullBoardFixture({
 
 test('composer renders follow-ups and follows the bottom synchronously, despite stale team worker status', () => {
   for (const teamStatus of [null, 'idle', 'paused_checkpoint', 'failed', 'stopped', 'running']) {
+    const shouldQueue = teamStatus === 'running';
     const task = {session_id: SID_A, provider: teamStatus ? 'team' : 'codex', status: teamStatus ? 'running' : 'completed'};
     if (teamStatus) task.team = {enabled: true, status: teamStatus};
     const h = createFullBoardFixture({initialTasks: [task]});
@@ -257,8 +258,10 @@ test('composer renders follow-ups and follows the bottom synchronously, despite 
       h.renderConversation();
     };
     h.scope.sendFollowup = (item) => {
-      assert.equal(item.willQueue, false, teamStatus);
-      assert.equal(h.scope.messages.children[0].children[1].children[0].textContent, '立即显示这条追问');
+      assert.equal(item.willQueue, shouldQueue, teamStatus);
+      if (!shouldQueue) {
+        assert.equal(h.scope.messages.children[0].children[1].children[0].textContent, '立即显示这条追问');
+      }
       order.push('send');
     };
     vm.runInContext(legacy('composer-bindings.js'), h.scope);

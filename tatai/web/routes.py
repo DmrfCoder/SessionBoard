@@ -23,6 +23,7 @@ import cli_continuations
 from confirmation_gate import pending_board_request, read_enabled
 import folder_picker
 import project_groups
+from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
@@ -35,6 +36,7 @@ from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
 from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
+from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
@@ -46,7 +48,7 @@ from tatai.hosts.origins import effective_session_transport, resolve_session_ori
 from tatai.hosts import registry as host_registry
 from tatai.remote.routes import UI_PREFERENCES_MAX_BODY
 from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_preview_frame_path, validate_next_path
-from tatai.web.handlers import workflow
+from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
@@ -61,6 +63,8 @@ UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}
 DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
+WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
+WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(merge-preview|merge|remove|wait-promote|wait-cancel)$')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
@@ -266,7 +270,6 @@ def get_sessions(self, path, match):
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
-    import observed_sessions
     from tatai.core import teams
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     pending_outbox_map = list_unlanded_by_session()
@@ -277,21 +280,11 @@ def get_sessions(self, path, match):
             (
                 single_model_task_view(self.server, item)[1]
                 for item in self.server.sessions.values()
-                if item['session_id'] not in child_ids
-                and item['session_id'] not in hidden_team_workers
-                and not item.get('is_team_worker')
-                and not observed_sessions.is_ignored_background_session(item)
-                and (
-                    item.get('observed_by_board')
-                    or item.get('created_by_board')
-                    or item.get('provider') == 'trae'
-                    or item['session_id'] in self.server.rollout_paths
-                )
+                if is_visible_session(self.server, item, child_ids, hidden_team_workers)
             ),
             key=lambda x: (x.get('last_activity_at', x['updated_at']), x['session_id']),
             reverse=True,
         )
-        project_groups.apply(sessions, codex_project_roots())
         agy_mode = get_antigravity_transport_mode()
         pinned_map = load_pinned_sessions(self.server)
         custom_titles = load_custom_titles(self.server)
@@ -461,9 +454,21 @@ def get_sessions(self, path, match):
                                 if wqs:
                                     task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
                                     break
+    worktree.annotate_sessions(self.server, sessions)
+    grouping = [
+        dict(task, cwd=task['worktree']['repo_root']) if task['worktree'] else task
+        for task in sessions
+    ]
+    project_groups.apply(grouping, codex_project_roots())
+    for task, grouped in zip(sessions, grouping):
+        task.update(project_root=grouped['project_root'], project_name=grouped['project_name'])
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
     ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
     self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts, 'ui_preferences': ui_prefs})
+
+
+def get_session_search(self, path, match):
+    self.handle_session_search()
 
 
 def _can_sync_known_computers(handler):
@@ -794,39 +799,120 @@ def get_quota_usage(self, path, match):
 
 
 def get_messages(self, path, match):
+    from tatai.core import teams
+
+    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+    is_guest = self.current_principal().kind == 'share_guest'
+    final_only = query.get('final_only') == ['1']
+    include_meta = not is_guest and query.get('include_meta') == ['1']
+    tail_param = query.get('tail', [])
+    tail = None
+    if tail_param:
+        try:
+            if len(tail_param) != 1 or not re.fullmatch(r'[0-9]+', tail_param[0]) or int(tail_param[0]) < 1:
+                raise ValueError
+            tail = int(tail_param[0])
+        except ValueError:
+            self.send_json(400, {'error': 'tail must be a positive integer'})
+            return
+
     session_id = match.group(1)
+    resolved_from = None
     with self.server.lock:
-        known = session_id in self.server.sessions
-    if not known:
+        task = self.server.sessions.get(session_id)
+        if task is not None:
+            task = dict(task)
+    has_history = teams.has_team_history(session_id)
+    # The authorization check is scoped to the requested path for share guests.
+    if task is None and not has_history and not is_guest and query.get('resolve_alias') == ['1']:
+        hidden = teams.all_hidden_worker_session_ids()
+        with self.server.lock:
+            matches = [
+                (sid, item) for sid, item in self.server.sessions.items()
+                if sid not in hidden and not item.get('is_team_worker') and item.get('native_session_id') == session_id
+            ]
+            if len(matches) == 1:
+                resolved_from = session_id
+                session_id, task = matches[0]
+                task = dict(task)
+        if resolved_from:
+            has_history = teams.has_team_history(session_id)
+    if task is None and (is_guest or not has_history):
         self.send_json(404, {'error': 'task not observed'})
         return
-    with self.server.lock:
-        # Taken before reading: if the transcript grows meanwhile, the list's newer stamp asks again.
-        stamp = content_stamp(self.server, dict(self.server.sessions[session_id]))
-    raw = read_transcript(self.server, session_id)
-    query = parse_qs(urlsplit(self.path).query)
+
+    # Taken before reading: if the transcript grows meanwhile, the list's newer stamp asks again.
+    stamp = teams.ledger_stamp(session_id) if task is None else content_stamp(self.server, task)
+    question_cards = not is_guest and (final_only or include_meta)
+    if task is None or question_cards:
+        raw = read_transcript(self.server, session_id, ledger_only=task is None, include_question_cards=question_cards)
+    else:
+        raw = read_transcript(self.server, session_id)
+    raw_messages = raw.get('messages') or []
+    followup, outbox, queued = None, [], []
+    if task is not None:
+        landed = raw_messages
+        if question_cards:
+            landed = [m for m in raw_messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
+        followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
+        queued = self._public_queued_messages(session_id)
+
+    info = teams.get_team_session(session_id, allow_migration=False) if has_history and (final_only or include_meta) else None
+    state = dict((info or {}).get('state') or {})
+    if info:
+        state.setdefault('enabled', True)
+    if final_only:
+        running = task is not None and (
+            state.get('status') == 'running' if state.get('enabled') is True else
+            task.get('status') == 'running' or (followup or {}).get('status') in {'starting', 'running'}
+        )
+        raw = dict(raw, messages=concise_messages(raw_messages, running=running))
+
     since_param = query.get('since', [''])[0]
     rev_param = query.get('rev', [''])[0]
     stamp_param = query.get('stamp', [''])[0]
-    raw_messages = raw.get('messages') or []
+    messages = raw.get('messages') or []
     unchanged = False
-    if since_param and rev_param and stamp_param:
+    if tail is None and since_param and rev_param and stamp_param:
         try:
             since_int = int(since_param)
         except (TypeError, ValueError):
             since_int = -1
-        if (since_int == len(raw_messages)
+        if (since_int == len(messages)
                 and rev_param == str(raw.get('revision', ''))
                 and stamp_param == str(stamp)):
             unchanged = True
-    if unchanged:
-        data = dict(raw, messages=[], start=len(raw_messages), total=len(raw_messages), unchanged=True)
+    if tail is not None:
+        start = max(0, len(messages) - tail)
+        data = dict(raw, messages=messages[start:], start=start, total=len(messages))
+    elif unchanged:
+        data = dict(raw, messages=[], start=len(messages), total=len(messages), unchanged=True)
     else:
         data = transcript_since(raw, since_param)
-    public_followup, outbox_items, _ = self._session_followup_payload(
-        session_id, messages=raw_messages
-    )
-    self.send_json(200, dict(data, stamp=stamp, followup=public_followup, queued_messages=self._public_queued_messages(session_id), outbox=outbox_items))
+        if final_only:
+            data = dict(data, start=data.get('start', 0), total=len(messages))
+    if include_meta:
+        meta_task = dict(task or {})
+        if task is not None and not task.get('is_team_root'):
+            meta_task['native_session_id'] = task.get('native_session_id') or session_id
+            meta_task['provider'] = task.get('provider') or 'codex'
+        if info and task is None:
+            original = next((worker for worker in info['workers'].values()
+                             if worker['worker_session_id'] == session_id), {})
+            meta_task = dict(original)
+        meta_task['title'] = load_custom_titles(self.server).get(session_id) or meta_task.get('title')
+        converted = bool(info and not (state.get('virtual_root') or meta_task.get('is_team_root'))) or any(
+            (m.get('team_meta') or {}).get('imported_baseline') is True for m in raw_messages
+        )
+        data['session_meta'] = session_metadata(
+            session_id, meta_task, state, has_history=has_history, converted=converted,
+            updated_at=(info or {}).get('updated_at'), resolved_from=resolved_from,
+        )
+    if question_cards and task is not None:
+        questions = _session_questions(self, session_id) or {}
+        if questions.get('pending'):
+            data['pending_questions'] = questions['pending']
+    self.send_json(200, dict(data, stamp=stamp, followup=followup, queued_messages=queued, outbox=outbox))
 
 
 def get_transcript_image(self, path, match):
@@ -905,9 +991,9 @@ def _can_continue_antigravity_desktop_question(server, task, tpath_hint=None):
         return False
 
 
-def get_questions(self, path, match):
+def _session_questions(self, session_id):
     from tatai.core import teams
-    sid = teams.question_session_id(match.group(1))
+    sid = teams.question_session_id(session_id)
     with self.server.lock:
         known = sid in self.server.sessions
         state = self.server.followups.get(sid) if known else None
@@ -915,8 +1001,7 @@ def get_questions(self, path, match):
     owner_provider = session_hosts.owner(sid)['provider'] if known else None
     if owner_provider == 'claude':
         groups = [claude_queue.question_group(t) for t in claude_waits(self.server).pending(sid, 'question')]
-        self.send_json(200, {'connected': True, 'pending': groups})
-        return
+        return {'connected': True, 'pending': groups}
     if owner_provider == 'antigravity':
         groups = [antigravity_queue.question_group(t) for t in antigravity_waits(self.server).pending(sid, 'question')]
         if not groups:
@@ -932,14 +1017,20 @@ def get_questions(self, path, match):
                     self.server, task_snap, tpath_hint
                 )
                 groups = [grp]
-        self.send_json(200, {'connected': True, 'pending': groups})
-        return
+        return {'connected': True, 'pending': groups}
     if known and _is_app_bridge(bridge):
         bridge_qs = bridge.pending_questions()
         if bridge_qs:
-            self.send_json(200, {'connected': True, 'pending': bridge_qs})
-            return
-    self.send_json(200 if known else 404, self.server.questions.get(sid) if known else {'error': 'task not observed'})
+            return {'connected': True, 'pending': bridge_qs}
+    return self.server.questions.get(sid) if known else None
+
+
+def get_questions(self, path, match):
+    data = _session_questions(self, match.group(1))
+    if data is None:
+        self.send_json(404, {'error': 'task not observed'})
+        return
+    self.send_json(200, data)
 
 
 def get_file_preview(self, path, match):
@@ -1369,6 +1460,8 @@ def route(handler, routes, path):
 
 
 GET_ROUTES = [
+    (lambda path: path == '/api/worktrees', worktree.get_worktrees),
+    (lambda path: WORKTREE_GET_PATH_RE.fullmatch(path), worktree.get_session_worktree),
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
     (lambda path: path == '/favicon.ico', get_favicon_ico),
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
@@ -1383,6 +1476,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/approvals', get_approvals),
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
+    (lambda path: path == '/api/sessions/search', get_session_search),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
     (lambda path: CLAUDE_LAUNCH_PATH_RE.fullmatch(path), get_claude_launch),
@@ -1425,6 +1519,9 @@ GET_ROUTES = [
 
 
 POST_ROUTES = [
+    (lambda path: path == '/api/worktrees/preflight', worktree.post_preflight),
+    (lambda path: path == '/api/worktrees/preference', worktree.post_preference),
+    (lambda path: WORKTREE_POST_PATH_RE.fullmatch(path), worktree.post_session_worktree),
     (lambda path: path == '/api/hook', post_hook),
     (lambda path: path == '/internal/board-hooks', post_board_hooks),
     (lambda path: path == '/internal/workflow/trigger', workflow.trigger),

@@ -231,31 +231,30 @@ class AntigravityHookFastPathTests(unittest.TestCase):
         self.assertEqual(seen, [('/internal/antigravity-hooks', 'cold-start-tok', 'PreToolUse')])
         thread.join(timeout=1)
 
-    def test_fast_post_ask_question_uses_5s_timeout_and_retries_fallback(self):
-        timeouts = []
-        attempts = {'count': 0}
-
-        def fake_post(path, payload, token, timeout=5):
-            timeouts.append(timeout)
-            attempts['count'] += 1
-            if attempts['count'] == 1:
-                raise ConnectionRefusedError('cold start')
-            return {'output': {'decision': 'deny', 'reason': 'ok'}, 'wait': None}
-
-        payload = {
-            'conversationId': '11111111-1111-4111-8111-111111111111',
-            'toolCall': {'name': 'ask_question', 'args': {'questions': []}},
-        }
-        with patch.object(antigravity_hook, 'post', side_effect=fake_post), \
-                patch.object(service_control, 'ensure_server', return_value=True) as ensure_mock:
-            rc, out, _ = self._run_hook(
-                json.dumps(payload).encode(),
-                argv=['antigravity_hook.py', '--event', 'PreToolUse'],
-            )
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(out), {'decision': 'deny', 'reason': 'ok'})
-        self.assertEqual(timeouts[0], 5.0)
-        ensure_mock.assert_called_once()
+    def test_fast_post_and_fallback_use_event_timeouts(self):
+        cases = (
+            ('PreInvocation', {}, 6.5, 6.5),
+            ('UserPromptSubmit', {}, 6.5, 6.5),
+            ('PostInvocation', {}, 3.0, 5.0),
+            ('PreToolUse', {'toolCall': {'name': 'ask_question'}}, 5.0, 5.0),
+        )
+        output = {'decision': 'deny', 'reason': 'ok'}
+        for event, fields, fast_timeout, fallback_timeout in cases:
+            with self.subTest(event=event), \
+                    patch.object(antigravity_hook, 'post', side_effect=[
+                        ConnectionRefusedError('cold start'), {'output': output},
+                    ]) as post, \
+                    patch.object(service_control, 'ensure_server', return_value=True) as ensure:
+                rc, out, _ = self._run_hook(
+                    json.dumps(fields).encode(),
+                    argv=['antigravity_hook.py', '--event', event],
+                )
+                self.assertEqual((rc, json.loads(out)), (0, output))
+                self.assertEqual(
+                    [call.kwargs['timeout'] for call in post.call_args_list],
+                    [fast_timeout, fallback_timeout],
+                )
+                ensure.assert_called_once()
 
     def test_fast_post_http_400_and_403_skip_ensure_server_and_spool(self):
         for status in (400, 403):
@@ -310,6 +309,22 @@ class AntigravityHookClientFastPathTests(unittest.TestCase):
             self.addCleanup(item.stop)
         rc = hook_client.main()
         return rc, stdout.buffer.getvalue(), stderr.buffer.getvalue()
+
+    def test_in_process_fast_path_uses_event_timeouts(self):
+        cases = (
+            ('PreInvocation', {}, 6.5),
+            ('UserPromptSubmit', {}, 6.5),
+            ('PostInvocation', {}, 3.0),
+            ('PreToolUse', {'toolCall': {'name': 'ask_question'}}, 5.0),
+        )
+        for event, fields, timeout in cases:
+            payload = {'hookEventName': event, **fields}
+            with self.subTest(event=event), patch.object(hook_client, '_post', return_value={}) as post:
+                handled, _, _ = hook_client._try_fast_path(
+                    json.dumps(payload).encode(), None, event, os.getppid(), self.data,
+                )
+                self.assertTrue(handled)
+                post.assert_called_once_with('/internal/antigravity-hooks', payload, 'client-token', timeout=timeout)
 
     def test_in_process_fast_path_emits_200_output_without_subprocess(self):
         seen = []

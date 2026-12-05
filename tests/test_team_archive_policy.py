@@ -208,7 +208,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         daily = teams.validate_team_config(teams.daily_dev_preset())
         daily_by_id = {r['id']: r for r in daily['roles']}
         for r in daily['roles']:
-            expected = {'researcher': 'read_only', 'ops': 'read_only', 'qa': 'skip_context'}
+            expected = {'researcher': 'read_only', 'ops': 'read_only', 'qa': 'read_only'}
             self.assertEqual(r['archive_mode'], expected.get(r['id'], 'auto'))
 
         self.assertEqual(
@@ -225,7 +225,11 @@ class TeamArchivePolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             teams.resolve_role_archive_mode(daily, daily_by_id['operator'], is_coordinator=False),
-            'skip_context',
+            'read_only',
+        )
+        self.assertEqual(
+            teams.resolve_role_archive_mode(daily, daily_by_id['qa'], is_coordinator=False),
+            'read_only',
         )
 
         # Smart-hub preset (dynamic mode, coordinator = coder)
@@ -260,21 +264,39 @@ class TeamArchivePolicyTests(unittest.TestCase):
                     'coordinator_write',
                 )
 
-        # Operator heuristics: all _OPERATOR_ROLE_IDS (id or mention) and Chinese names
+        # Single-writer, multi-reader: operator/runner/Chinese operator names default to read_only
         for op_id in ('operator', 'browser', 'computer', 'ui_operator', 'runner'):
             self.assertEqual(
                 teams.resolve_role_archive_mode(daily, {'id': op_id.upper(), 'mention': 'x', 'name': 'X'}),
-                'skip_context',
+                'read_only',
             )
             self.assertEqual(
                 teams.resolve_role_archive_mode(daily, {'id': 'custom', 'mention': op_id, 'name': 'X'}),
-                'skip_context',
+                'read_only',
             )
         for cname in ('桌面操作员', '电脑操作助手', '浏览器操作专家'):
             self.assertEqual(
                 teams.resolve_role_archive_mode(daily, {'id': 'c1', 'mention': 'c1', 'name': cname}),
-                'skip_context',
+                'read_only',
             )
+
+        # Explicit archive_mode='skip_context' override is still honored over default/coordinator/root_worker
+        skip_role = teams.validate_role_spec({
+            'id': 'operator',
+            'mention': 'operator',
+            'name': '电脑操作员',
+            'host': 'codex',
+            'archive_mode': 'skip_context',
+        })
+        self.assertEqual(skip_role['archive_mode'], 'skip_context')
+        self.assertEqual(
+            teams.resolve_role_archive_mode(daily, skip_role, is_coordinator=False),
+            'skip_context',
+        )
+        self.assertEqual(
+            teams.resolve_role_archive_mode(daily, skip_role, is_coordinator=True, is_root_worker=True),
+            'skip_context',
+        )
 
         # Explicit override wins over auto heuristics, coordinator, and root_worker
         slot_role = teams.validate_role_spec({
@@ -397,7 +419,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         self.assertNotIn('允许按工作流策略完成选型', coder_prompt)
         self.assertIn('自动只读继承', coder_prompt)
 
-        # (d) Operator skip_context role (`operator`)
+        # (d) Default operator role (`operator`) now inherits read_only; explicit skip_context override still works
         op_prompt, _ = teams.build_worker_prompt_with_delta(
             sid,
             daily,
@@ -408,12 +430,27 @@ class TeamArchivePolicyTests(unittest.TestCase):
             data_dir=self.data,
         )
         op_policy = _extract_archive_policy(op_prompt)
-        self.assertEqual(op_policy['archive_mode'], 'skip_context')
+        self.assertEqual(op_policy['archive_mode'], 'read_only')
         self.assertEqual(op_policy['host'], 'codex')
         self.assertEqual(op_policy['model'], 'gpt-6.1-terra')
         self.assertIn('request_user_input_async', op_prompt)
-        self.assertIn('skip_context', op_prompt)
-        self.assertIn('跳过问题档案注入', op_prompt)
+        self.assertIn('read_only', op_prompt)
+        self.assertIn('自动只读继承', op_prompt)
+
+        skip_op = dict(by_id['operator'], archive_mode='skip_context')
+        skip_prompt, _ = teams.build_worker_prompt_with_delta(
+            sid,
+            daily,
+            skip_op,
+            '跳过档案截图',
+            harness='app',
+            is_coordinator=False,
+            data_dir=self.data,
+        )
+        skip_policy = _extract_archive_policy(skip_prompt)
+        self.assertEqual(skip_policy['archive_mode'], 'skip_context')
+        self.assertIn('skip_context', skip_prompt)
+        self.assertIn('跳过问题档案注入', skip_prompt)
 
         # (e) Explicit slot_write role
         slot_role = dict(by_id['coder'], archive_mode='slot_write')
@@ -498,7 +535,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
             self.assertTrue(seen_policies['lead'][0]['is_coordinator'])
             self.assertEqual(seen_policies['coder'][0]['archive_mode'], 'read_only')
             self.assertEqual(seen_policies['reviewer'][0]['archive_mode'], 'read_only')
-            self.assertEqual(seen_policies['operator'][0]['archive_mode'], 'skip_context')
+            self.assertEqual(seen_policies['operator'][0]['archive_mode'], 'read_only')
 
             # Verify HTTP calls to /api/sessions/delegation and ZERO calls to /api/sessions/delegation-summary (dynamic mode!)
             delegation_reqs = [r for r in server.requests if r['path'] == '/api/sessions/delegation']
@@ -523,7 +560,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
             self.assertEqual(by_role['reviewer']['host'], 'codex')
             self.assertEqual(by_role['reviewer']['model'], 'gpt-6.2-sol')
             self.assertEqual(by_role['reviewer']['harness'], 'cli')
-            self.assertEqual(by_role['operator']['archive_mode'], 'skip_context')
+            self.assertEqual(by_role['operator']['archive_mode'], 'read_only')
             self.assertEqual(by_role['operator']['model'], 'gpt-6.1-terra')
 
             # Verify visible L4 security warning entry in team_ledger AND read_transcript!
@@ -729,6 +766,187 @@ class TeamArchivePolicyTests(unittest.TestCase):
                 ))
                 mock_post.assert_not_called()
 
+    def test_text_delegation_preflights_before_dispatch(self):
+        for index, (scenario, pre_dispatch) in enumerate((
+            ('late_context', ['check', 'probe', 'lead']),
+            ('settled', ['check']),
+            ('no_bridge', []),
+            ('empty_probe', ['check', 'probe']),
+            ('failed_probe', ['check', 'probe']),
+        ), start=1):
+            with self.subTest(scenario=scenario):
+                sid = f'70707070-8080-4090-80a0-{index:012x}'
+                lead_sid = f'70707070-8080-4090-80a1-{index:012x}'
+                child_sid = f'70707070-8080-4090-80a2-{index:012x}'
+                cfg = teams.daily_dev_preset()
+                cfg.update(max_hops=1, final_gate={'enabled': False})
+                cfg['roles'] = [r for r in cfg['roles'] if r['id'] in {'lead', 'researcher'}]
+                cfg['roles'][0].update(host='antigravity', harness='cli', model='gemini-4-neon-high')
+                cfg = teams.validate_team_config(cfg)
+                self._register_team_session(sid, cfg)
+                events = []
+
+                def executor(role, full_prompt, instruction):
+                    events.append(role['id'])
+                    if role['id'] == 'researcher':
+                        return '调研完成', child_sid
+                    if 'researcher' in events:
+                        return '已完成', lead_sid
+                    if 'probe' in events and scenario == 'late_context':
+                        self.assertEqual(_extract_archive_policy(full_prompt)['harness'], 'app')
+                        self.assertIn('需要确认绑定到现有档案', instruction)
+                        self.assertIn('结构化提问工具', instruction)
+                        self.assertIn('@researcher：检查日志', instruction)
+                        self.assertFalse(any(e['entry_kind'] == 'handoff' for e in teams.list_ledger_entries(sid)))
+                    return '<tower-delegate to="researcher">检查日志</tower-delegate>', lead_sid
+
+                def needs_preflight(*args, **kwargs):
+                    events.append('check')
+                    return scenario != 'settled'
+
+                def probe_policy(*args, **kwargs):
+                    events.append('probe')
+                    if scenario == 'failed_probe':
+                        raise TimeoutError('入口策略补查超时')
+                    return {'context': '需要确认绑定到现有档案'} if scenario == 'late_context' else {}
+
+                with patch.dict(os.environ, {'LARKAI_BACKEND_URL': '' if scenario == 'no_bridge' else 'http://127.0.0.1'}), \
+                     patch.object(archive_bridge, 'notify_worker_delegation'), \
+                     patch.object(team_orchestrator.hook_bridge, 'needs_entry_policy_preflight',
+                                  side_effect=needs_preflight, create=True) as needs, \
+                     patch.object(team_orchestrator.hook_bridge, 'probe_entry_policy',
+                                  side_effect=probe_policy, create=True) as probe:
+                    outcome = team_orchestrator._run_dynamic_flow(
+                        self.board, sid, cfg, cfg['roles'][0], '开始调研', user_goal='分析日志',
+                        turn_user_text='开始调研', harness_override='app', worker_executor=executor,
+                    )
+
+                self.assertEqual(outcome, 'completed')
+                self.assertEqual(events, ['lead', *pre_dispatch, 'researcher', 'lead'])
+                self.assertEqual(teams.get_team_session(sid)['state']['hop_count'], 1)
+                self.assertEqual(sum(
+                    e['entry_kind'] == 'handoff' and e['role_id'] == 'lead'
+                    for e in teams.list_ledger_entries(sid)
+                ), 1)
+                if 'check' in pre_dispatch:
+                    needs.assert_called_once_with(self.board, 'antigravity', lead_sid, root_session_id=sid)
+                else:
+                    needs.assert_not_called()
+                if 'probe' in pre_dispatch:
+                    probe.assert_called_once_with(
+                        self.board, provider='antigravity', session_id=lead_sid, root_session_id=sid,
+                        role_id='lead', cwd=str(self.workspace), prompt='开始调研', archive_mode='coordinator_write',
+                        is_coordinator=True, model='gemini-4-neon-high',
+                    )
+                else:
+                    probe.assert_not_called()
+
+    def test_new_antigravity_worker_uses_role_metadata_and_hook_delegation_response(self):
+        for index, receipt in enumerate(({'l4_blocked': True}, {})):
+            with self.subTest(receipt=receipt):
+                self._check_antigravity_hook_delegation_response(
+                    f'70707070-8080-4090-80a0-b0b0b0b0b0a{index}',
+                    f'70707070-8080-4090-80a0-b0b0b0b0b0b{index}', receipt,
+                )
+
+    def _check_antigravity_hook_delegation_response(self, sid, native_sid, receipt):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        role = next(r for r in cfg['roles'] if r['id'] == '2-2')
+        self._register_team_session(sid, cfg)
+
+        def launch(job, *, timeout):
+            info = team_orchestrator.antigravity_launches(self.board)[job['launch_id']]
+            self.assertTrue(info['team_is_coordinator'])
+            self.assertEqual(info['team_archive_mode'], 'coordinator_write')
+            self.assertEqual(info['team_mode'], 'dynamic')
+            self.assertEqual(info['team_role_spec'], {
+                'id': role['id'], 'mention': role['mention'], 'name': role['name'],
+                'host': role['host'], 'model': role['model'], 'harness': 'app',
+            })
+            bound_sid = team_orchestrator._bind_antigravity_app_launch(
+                self.board, job['launch_id'], native_sid, authoritative=True,
+            )
+            self.assertTrue(bound_sid)
+            info.update(delegation_notified_sid=bound_sid, delegation_response=receipt)
+            return {'ok': True, 'conversation_id': native_sid}
+
+        with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {'direct': True})), \
+             patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value=None), \
+             patch.object(team_orchestrator, 'run_direct_agentapi_job', side_effect=launch), \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
+             patch.object(team_orchestrator, '_await_worker_reply', return_value='已完成'), \
+             patch.object(archive_bridge, 'notify_worker_delegation') as notify:
+            result = team_orchestrator._execute_role_step(
+                self.board, sid, cfg, role, '开始新会话', dynamic_controller=True, harness_override='app',
+            )
+
+        notify.assert_not_called()
+        self.assertEqual(result['worker_sid'], session_hosts.canonical('antigravity', native_sid))
+        self.assertEqual(result['actual_harness'], 'app')
+        self.assertEqual(result['archive_mode'], 'coordinator_write')
+        warnings = [e for e in teams.list_ledger_entries(sid) if e['meta'].get('event') == 'l4_archive_blocked']
+        self.assertEqual(
+            [entry['meta']['worker_session_id'] for entry in warnings],
+            [result['worker_sid']] if receipt.get('l4_blocked') else [],
+        )
+
+    def test_reused_antigravity_worker_refreshes_role_and_reports_before_dispatch(self):
+        sid = '70707070-8080-4090-80a0-b0b0b0b0b0c0'
+        worker_sid = '70707070-8080-4090-80a0-b0b0b0b0b0c1'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        role = next(r for r in cfg['roles'] if r['id'] == '2-2')
+        role.update(archive_mode='read_only', session_policy='reuse')
+        self._register_team_session(sid, cfg)
+        teams.bind_worker_session(sid, role['id'], worker_sid, 'antigravity', worker_sid)
+        self.board.sessions[worker_sid] = {'native_session_id': worker_sid, 'endpoint': 'antigravity_app'}
+        stale = {
+            'team_root_session_id': sid, 'team_role_id': '3-1', 'team_is_coordinator': True,
+            'team_archive_mode': 'coordinator_write', 'team_role_spec': {'id': '3-1'},
+            'delegation_notified': True, 'delegation_notified_sid': worker_sid,
+            'delegation_response': {'l4_blocked': True},
+        }
+        self.board.antigravity_launches = {
+            'first-launch': dict(stale, session_id=worker_sid),
+            'second-launch': dict(stale, session_id=worker_sid),
+            'other-worker': dict(stale, session_id='other-worker'),
+        }
+
+        def dispatch(board, session_id, spec):
+            self.assertEqual(session_id, worker_sid)
+            notify.assert_called_once_with(
+                board, sid, cfg, role, worker_sid, archive_mode='read_only',
+                actual_harness='app', cwd=str(self.workspace),
+            )
+            self.assertEqual(_extract_archive_policy(spec['raw_prompt'])['archive_mode'], 'read_only')
+            for key in ('first-launch', 'second-launch'):
+                cached = board.antigravity_launches[key]
+                self.assertEqual(cached['team_role_id'], role['id'])
+                self.assertIs(cached['team_is_coordinator'], False)
+                self.assertEqual(cached['team_archive_mode'], 'read_only')
+                self.assertEqual(cached['team_role_spec'], {
+                    'id': role['id'], 'mention': role['mention'], 'name': role['name'],
+                    'host': role['host'], 'model': role['model'], 'harness': 'app',
+                })
+                self.assertIs(cached['delegation_notified'], True)
+                self.assertEqual(cached['delegation_notified_sid'], worker_sid)
+                self.assertNotIn('delegation_response', cached)
+            self.assertEqual(board.antigravity_launches['other-worker'], dict(stale, session_id='other-worker'))
+
+        with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {})), \
+             patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value=None), \
+             patch.object(team_orchestrator, '_notify_role_delegation') as notify, \
+             patch.object(team_orchestrator, 'dispatch_antigravity_sidecar_followup', side_effect=dispatch) as send, \
+             patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
+             patch.object(team_orchestrator, '_await_worker_reply', return_value='已完成'):
+            result = team_orchestrator._execute_role_step(
+                self.board, sid, cfg, role, '以只读角色续写', harness_override='app',
+            )
+
+        send.assert_called_once()
+        notify.assert_called_once()
+        self.assertEqual(result['worker_sid'], worker_sid)
+        self.assertEqual(result['archive_mode'], 'read_only')
+
     def test_real_launcher_path_notifies_delegation_with_actual_harness_and_root_worker(self):
         """Real orchestrator branch (`worker_executor=None`): upgraded root worker notifies with `coordinator_write` + `app`."""
         server = _MockLarkAIServer()
@@ -752,6 +970,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
                 return {'messages': list(raw_transcripts.get(session_id, []))}
 
             def fake_agy_dispatch(board, worker_sid, spec):
+                self.assertEqual([request['body']['worker_session_id'] for request in server.requests], [sid])
                 captured_prompts['coder'] = spec['raw_prompt']
                 with board.lock:
                     board.followups[worker_sid] = {
@@ -826,6 +1045,112 @@ class TeamArchivePolicyTests(unittest.TestCase):
             self.assertIn('审查通过', summaries[0]['answer'])
         finally:
             server.close()
+
+    def test_seed_archive_multi_reader_v1_migration_and_legacy_session_inheritance(self):
+        teams.reset_seed_catalog(self.data)
+        conn = teams._open_db(self.data, write=True)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT value FROM team_meta WHERE key='seed_archive_multi_reader_v1'").fetchone()['value'],
+                '1',
+            )
+            # 1) Unmodified factory `qa` with legacy `skip_context` upgrades idempotently in daily-dev, tiered-dev, and team_roles
+            for pid in ('daily-dev', 'tiered-dev'):
+                row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (pid,)).fetchone()
+                preset = json.loads(row['spec_json'])
+                qa = next(r for r in preset['roles'] if r['id'] == 'qa')
+                qa['archive_mode'] = 'skip_context'
+                conn.execute('UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id=?',
+                             (json.dumps(preset, ensure_ascii=False), pid))
+            qa_role_row = conn.execute("SELECT spec_json FROM team_roles WHERE role_id='qa'").fetchone()
+            qa_role = json.loads(qa_role_row['spec_json'])
+            qa_role['archive_mode'] = 'skip_context'
+            conn.execute("UPDATE team_roles SET spec_json=?, updated_at=1 WHERE role_id='qa'",
+                         (json.dumps(qa_role, ensure_ascii=False),))
+            with conn:
+                conn.execute("DELETE FROM team_meta WHERE key='seed_archive_multi_reader_v1'")
+        finally:
+            conn.close()
+
+        teams.ensure_seeded(self.data)
+        conn = teams._open_db(self.data, write=True)
+        try:
+            first_rows = {
+                pid: conn.execute('SELECT spec_json, updated_at FROM team_presets WHERE preset_id=?', (pid,)).fetchone()
+                for pid in ('daily-dev', 'tiered-dev')
+            }
+            first_qa_role = conn.execute("SELECT spec_json, updated_at FROM team_roles WHERE role_id='qa'").fetchone()
+        finally:
+            conn.close()
+
+        teams.ensure_seeded(self.data)
+        conn = teams._open_db(self.data, write=True)
+        try:
+            for pid in ('daily-dev', 'tiered-dev'):
+                second = conn.execute('SELECT spec_json, updated_at FROM team_presets WHERE preset_id=?', (pid,)).fetchone()
+                self.assertEqual(second, first_rows[pid])
+                qa = next(r for r in json.loads(second['spec_json'])['roles'] if r['id'] == 'qa')
+                self.assertEqual(qa['archive_mode'], 'read_only')
+            self.assertEqual(json.loads(first_qa_role['spec_json'])['archive_mode'], 'read_only')
+
+            # 2) Customized `qa` (e.g., customized prompt) with explicit `skip_context` is NOT overwritten
+            for pid in ('daily-dev', 'tiered-dev'):
+                preset = json.loads(first_rows[pid]['spec_json'])
+                qa = next(r for r in preset['roles'] if r['id'] == 'qa')
+                qa['archive_mode'] = 'skip_context'
+                qa['prompt'] += ' 用户自定义真机规则'
+                with conn:
+                    conn.execute('UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id=?',
+                                 (json.dumps(preset, ensure_ascii=False), pid))
+            with conn:
+                conn.execute("DELETE FROM team_meta WHERE key='seed_archive_multi_reader_v1'")
+        finally:
+            conn.close()
+
+        teams.ensure_seeded(self.data)
+        for pid in ('daily-dev', 'tiered-dev'):
+            cat_preset = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == pid)
+            qa = next(r for r in cat_preset['roles'] if r['id'] == 'qa')
+            self.assertEqual(qa['archive_mode'], 'skip_context')
+
+        # 3) Legacy sessions without `_session_overrides` inherit `qa.archive_mode == 'read_only'` cleanly,
+        #    while explicit `_session_overrides` or customized `qa` preserves `skip_context`.
+        teams.reset_seed_catalog(self.data)
+        for pid, sid, custom_qa in (
+            ('daily-dev', 'legacy-qa-daily-factory', False),
+            ('tiered-dev', 'legacy-qa-tiered-factory', False),
+            ('daily-dev', 'legacy-qa-daily-custom', True),
+        ):
+            legacy = teams.validate_team_config(
+                teams.tiered_dev_preset() if pid == 'tiered-dev' else teams.daily_dev_preset()
+            )
+            qa = next(r for r in legacy['roles'] if r['id'] == 'qa')
+            qa['archive_mode'] = 'skip_context'
+            if custom_qa:
+                qa['prompt'] += ' 会话定制QA'
+            teams.enable_team_session(sid, legacy, data_dir=self.data)
+            conn = teams._open_db(self.data, write=True)
+            try:
+                with conn:
+                    conn.execute('UPDATE team_sessions SET config_json=? WHERE root_session_id=?',
+                                 (json.dumps(legacy, ensure_ascii=False), sid))
+            finally:
+                conn.close()
+            resolved_qa = next(
+                r for r in teams.get_team_session(sid, data_dir=self.data)['config']['roles'] if r['id'] == 'qa'
+            )
+            self.assertEqual(resolved_qa['archive_mode'], 'skip_context' if custom_qa else 'read_only')
+
+        # Explicit user override on a new session stays skip_context
+        explicit_cfg = teams.validate_team_config(teams.daily_dev_preset())
+        next(r for r in explicit_cfg['roles'] if r['id'] == 'qa')['archive_mode'] = 'skip_context'
+        teams.enable_team_session('explicit-skip-session', teams.daily_dev_preset(), data_dir=self.data)
+        teams.update_team_session_config('explicit-skip-session', explicit_cfg, data_dir=self.data)
+        resolved_explicit_qa = next(
+            r for r in teams.get_team_session('explicit-skip-session', data_dir=self.data)['config']['roles']
+            if r['id'] == 'qa'
+        )
+        self.assertEqual(resolved_explicit_qa['archive_mode'], 'skip_context')
 
 
 if __name__ == '__main__':

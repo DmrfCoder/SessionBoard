@@ -13,9 +13,9 @@ from app_server_bridge import AppServerBridge, query_app_server
 import cli_continuations
 import folder_picker
 
-from tatai.core import hook_bridge
+from tatai.core import hook_bridge, worktree
 from tatai import paths
-from tatai.core.dispatch import dispatch_ready_cli_followups
+from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
@@ -27,6 +27,7 @@ from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
 from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.handlers.worktree import WorktreeLaunch, WorktreeRequestError
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
 
@@ -43,24 +44,48 @@ class CodexHandlers:
     def handle_create_thread(self):
         try:
             payload = self.read_browser_json(MAX_PROMPT_BODY)
-            if isinstance(payload, dict) and payload.get('host') == 'claude':
-                self.handle_create_claude_session(payload)
+            if not isinstance(payload, dict):
+                raise ValueError('payload')
+            mode = payload.get('worktree_mode', 'direct')
+            if mode not in ('direct', 'worktree', 'wait_main', 'auto'):
+                raise ValueError('worktree_mode')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, AttributeError):
+            self.send_json(400, {'error': '无效的项目或任务内容'})
+            return
+        if mode != 'direct' or payload.get('worktree_remember_pref') not in (None, False):
+            self.send_json(*WorktreeLaunch(self.server, payload).run(self))
+        else:
+            self.launch_thread(payload)
+
+    def launch_thread(self, payload, *, launch=None):
+        respond = launch.respond if launch else self.send_json
+        try:
+            host = payload.get('host')
+            launch_options = {'launch': launch} if launch else {}
+            if host == 'claude':
+                self.handle_create_claude_session(payload, **launch_options)
                 return
-            if isinstance(payload, dict) and payload.get('host') == 'antigravity':
-                self.handle_create_antigravity_session(payload)
+            if host == 'antigravity':
+                self.handle_create_antigravity_session(payload, **launch_options)
                 return
-            if isinstance(payload, dict) and payload.get('host') == 'team':
-                self.handle_create_team_session(payload)
+            if host == 'team':
+                self.handle_create_team_session(payload, **launch_options)
+                return
+            if launch and host == 'trae':
+                respond(400, {'ok': False, 'error': 'TRAE 仅支持观测在 IDE 中打开的 Worktree'})
                 return
             if isinstance(payload, dict) and payload.get('folderPath') is not None:
                 try:
                     folder = folder_picker.target_folder(payload.get('folderPath'), payload.get('newFolder'))
                     payload['projectId'] = codex_project_for(folder)
                 except (ValueError, OSError) as exc:
-                    self.send_json(400, {'error': str(exc)[:200]})
+                    respond(400, {'error': str(exc)[:200]})
                     return
                 except RuntimeError as exc:
-                    self.send_json(503, {'error': f'创建 Codex 项目失败：{str(exc)[:300]}'})
+                    respond(503, {'error': f'创建 Codex 项目失败：{str(exc)[:300]}'})
                     return
             if isinstance(payload, dict) and payload.get('chat') is True:
                 # A Codex thread without a project writes its rollout only at its first turn, which the
@@ -68,7 +93,7 @@ class CodexHandlers:
                 try:
                     payload['projectId'] = codex_project_for(chat_folder())
                 except RuntimeError as exc:
-                    self.send_json(503, {'error': f'创建 Codex 项目失败：{str(exc)[:300]}'})
+                    respond(503, {'error': f'创建 Codex 项目失败：{str(exc)[:300]}'})
                     return
             project_id = payload.get('projectId')
             prompt = payload.get('prompt') or ''
@@ -87,46 +112,54 @@ class CodexHandlers:
                 model = model.strip() or None
             if isinstance(effort, str):
                 effort = effort.strip() or None
-            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+            images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
+        except (WorktreeRequestError, worktree.WorktreeError):
+            raise
         except PermissionError:
-            self.send_json(403, {'error': 'origin'})
+            respond(403, {'error': 'origin'})
             return
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
-            self.send_json(400, {'error': '无效的项目或任务内容'})
+            respond(400, {'error': '无效的项目或任务内容'})
             return
         if model or effort:
             try:
                 catalog = {item['id']: item for item in self.server.available_models()}
             except Exception as exc:
-                self.send_json(503, {'error': f'暂时无法读取可用模型：{exc}'})
+                respond(503, {'error': f'暂时无法读取可用模型：{exc}'})
                 return
             if model:
                 selected = catalog.get(model)
                 if not selected:
-                    self.send_json(400, {'error': '所选模型当前不可用'})
+                    respond(400, {'error': '所选模型当前不可用'})
                     return
                 if not effort:
                     effort = selected.get('default_effort')
                 if effort and effort not in selected.get('efforts', []):
-                    self.send_json(400, {'error': '该模型不支持所选思考深度'})
+                    respond(400, {'error': '该模型不支持所选思考深度'})
                     return
             else:
                 supported_efforts = {e for item in catalog.values() for e in (item.get('efforts') or [])}
                 if not supported_efforts or effort not in supported_efforts:
-                    self.send_json(400, {'error': '所选思考深度当前不可用'})
+                    respond(400, {'error': '所选思考深度当前不可用'})
                     return
+        bridge = None
         try:
             project_result = query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
             if 'error' in project_result:
-                self.send_json(404, {'error': '项目不存在'})
+                respond(404, {'error': '项目不存在'})
                 return
             project = project_result.get('project') or project_result
             roots = project.get('roots') or []
             root = next((x.get('path') for x in roots if isinstance(x, dict) and isinstance(x.get('path'), str)), None)
             if not root or not os.path.isdir(root):
-                self.send_json(409, {'error': '项目目录当前不可用'})
+                respond(409, {'error': '项目目录当前不可用'})
                 return
-            bridge = None
+            project_name = project.get('name') or Path(root).name
+            if launch:
+                title = prompt[:120] or ('查看图片' if images else '未命名任务')
+                root = launch.prepare(root, 'codex', title)
+                if root is None:
+                    return
             start_params = {'projectId': project_id, 'cwd': root}
             if model:
                 start_params['model'] = model
@@ -161,6 +194,8 @@ class CodexHandlers:
                 session_id = (result.get('thread') or {}).get('id')
             if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(f'{session_id}.jsonl'):
                 raise RuntimeError('Codex 未返回有效任务 ID')
+            if launch:
+                launch.bind(session_id)
             now = time.time()
             paths = adopt_draft_images(images, session_id)
             question = image_prompt(prompt, paths)
@@ -172,7 +207,7 @@ class CodexHandlers:
                 'last_activity_at': now,
                 'status': 'running' if question else 'completed',
                 'prompt_at': now,
-                'project_name': project.get('name') or Path(root).name,
+                'project_name': project_name,
                 'cwd': root,
                 'last_event': 'board_created',
                 'created_by_board': True,
@@ -201,11 +236,15 @@ class CodexHandlers:
                 with self.server.lock:
                     self.server.followups[session_id] = followup_row
                 bridge.proceed.set()
-            self.send_json(201, {'threadId': session_id, 'hostId': 'local'})
+            respond(201, {'threadId': session_id, 'hostId': 'local'})
+        except (WorktreeRequestError, worktree.WorktreeError):
+            raise
         except Exception as exc:
+            if launch and bridge is not None:
+                bridge.interrupt()
             import traceback
             traceback.print_exc()  # lands in server.log for diagnosis
-            self.send_json(503, {'error': f'创建任务失败：{str(exc)[:300]}'})
+            respond(503, {'error': f'创建任务失败：{str(exc)[:300]}'})
 
     def handle_board_hook(self):
         try:
@@ -311,6 +350,8 @@ class CodexHandlers:
                 current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
                 dispatch_pending = sid in pending_cli_followups(self.server)
         persist_observed(self.server)
+        if name in {'Stop', 'StopFailure', 'SessionEnd'}:
+            wake_worktree_waiters(self.server)
         if dispatch_pending:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
 

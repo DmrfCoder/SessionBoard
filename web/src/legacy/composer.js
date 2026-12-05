@@ -675,10 +675,10 @@ function renderClaudeComposer(task,action){
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
   const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
-  const runningNow=cliActive||task?.status==='running';
+  const runningNow=cliActive||task?.status==='running'||task?.team?.status==='running';
   const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting||hasActiveQuestion);
   const showLegacyCancel=waiting&&!hasQueuedPanel&&!allowQueueSend;
-  const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(task?.status==='running'&&!typed));
+  const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(runningNow&&!typed));
   const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
   const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
   const blocked=busy||!task||confirmPending||(!allowQueueSend&&(cliActive||needsApproval));
@@ -687,10 +687,12 @@ function renderClaudeComposer(task,action){
   action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!showLegacyCancel));
   action.textContent=showBusyLabel?'发送中…':showLegacyCancel?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
   action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
-  if(agyApp){
-    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
+  if(task?.team?.enabled){
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
+  }else if(agyApp){
+    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
-    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':task?.status==='running'?'执行中，发送将自动排队…':'输入消息，继续追问…';
+    $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动执行，可先写下一条…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，继续追问…';
   }
 }
 
@@ -707,6 +709,7 @@ async function cancelQueued(){
 }
 
 function renderShareGuestComposer(task){
+  if(typeof renderTeamGateRulingBar==='function')renderTeamGateRulingBar(null);
   const info=typeof shareGuestInfo==='function'?shareGuestInfo():null;
   const viewOnly=!info||info.mode!=='chat';
   const card=$('composer-card'),ro=$('share-readonly-footer'),note=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
@@ -780,6 +783,7 @@ function renderComposer(task){
   if($('composer-card'))$('composer-card').hidden=false;
   const composeNoteEl=typeof document!=='undefined'&&typeof document.querySelector==='function'?document.querySelector('.compose-note'):null;
   if(composeNoteEl)composeNoteEl.hidden=false;
+  if(typeof renderTeamGateRulingBar==='function')renderTeamGateRulingBar(draft&&!selected?null:task);
   if(draft&&!selected){renderDraftComposer();return}
   const trae=task?.provider==='trae',claude=task?.provider==='claude',agy=task?.provider==='antigravity',isTeam=!!task?.team?.enabled;
   if(typeof renderTeamMentionBar==='function')renderTeamMentionBar(task);
@@ -797,7 +801,7 @@ function renderComposer(task){
   $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const cliRunning=['starting','running','needs_approval'].includes(followup?.status);
-  const running=task?.status==='running'||cliRunning;
+  const running=task?.status==='running'||task?.team?.status==='running'||cliRunning;
   const waiting=['waiting_relay','waiting_session'].includes(followup?.status);
   // Model/effort apply per turn, so they stay adjustable while a turn runs or is queued; the pick takes effect on the next message.
   const settingsLocked=busy||!task||!!followup?.confirmation_pending;
@@ -833,15 +837,16 @@ function renderComposer(task){
     $('channel-dot')?.classList?.toggle?.('disconnected',false);
     state.className='followup-state';
     state.classList.toggle('error',task.team.status==='failed'||!!task.team.last_error||isFollowupError);
-    state.textContent=stopNotice||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
+    state.textContent=stopNotice||(isFollowupError?(activeFollowup.error||activeFollowup.notice):'')||(typeof teamStateSummaryText==='function'?teamStateSummaryText(task):'');
     renderClaudeComposer(task,action);
   }else if(trae){
     const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
-    action.disabled=true;
-    action.textContent=running?'停止':'发送';
-    $('prompt').placeholder=running?'任务正在执行，请在 TRAE 原对话中操作…':'输入消息，继续追问…';
+    action.disabled=running?(busy||interruptBusy):true;
+    action.textContent=running?(interruptBusy?'正在停止…':'停止'):'发送';
+    action.title=running?'将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 内同步停止）':'';
+    $('prompt').placeholder=running?'任务正在执行，可点击右侧「停止」重置看板状态…':'输入消息，继续追问…';
     $('model-select').disabled=true;
     $('effort-select').disabled=true;
     $('model-select').title=$('effort-select').title='';

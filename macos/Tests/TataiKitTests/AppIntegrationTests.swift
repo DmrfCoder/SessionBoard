@@ -11,6 +11,172 @@ final class AppIntegrationTests: XCTestCase {
         return directory
     }
 
+    // MARK: Menu bar process shutdown and handoff
+
+    func testMenuBarSIGTERMStopsBackendAndReleasesLock() async throws {
+        let directory = try makeMenuBarFixture()
+        let port = try unusedLoopbackPort()
+        let (app, log) = try startMenuBar(in: directory, port: port, name: "first")
+        let backend = try await waitForHealthyBackend(in: directory, log: log)
+        let lock = FileInstanceLock(url: directory.appendingPathComponent("data/menubar.lock"))
+        XCTAssertFalse(lock.tryAcquire())
+
+        let start = ContinuousClock.now
+        XCTAssertEqual(kill(app.processIdentifier, SIGTERM), 0)
+        let exited = await waitUntil { !app.isRunning }
+        XCTAssertTrue(exited, readLog(log))
+        if exited { XCTAssertEqual(app.terminationStatus, 0, readLog(log)) }
+        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
+        XCTAssertEqual(kill(backend, 0), -1, "supervised backend must be gone")
+        XCTAssertTrue(lock.tryAcquire())
+        XCTAssertTrue(readLog(log).contains("signal \(SIGTERM); quitting"))
+    }
+
+    func testMenuBarWaitsForOldInstanceThenTakesOver() async throws {
+        let directory = try makeMenuBarFixture()
+        let port = try unusedLoopbackPort()
+        let (oldApp, oldLog) = try startMenuBar(in: directory, port: port, name: "old", stopDelay: 0.5)
+        let oldBackend = try await waitForHealthyBackend(in: directory, log: oldLog)
+        let (newApp, newLog) = try startMenuBar(in: directory, port: port, name: "new", lockWait: 6)
+        let waiting = await waitUntil { self.readLog(newLog).contains("instance lock held; waiting") }
+        XCTAssertTrue(waiting, readLog(newLog))
+        XCTAssertTrue(newApp.isRunning)
+
+        XCTAssertEqual(kill(oldApp.processIdentifier, SIGTERM), 0)
+        let newBackend = try await waitForHealthyBackend(in: directory, log: newLog)
+        let oldExited = await waitUntil { !oldApp.isRunning }
+        XCTAssertTrue(oldExited, readLog(oldLog))
+        if oldExited { XCTAssertEqual(oldApp.terminationStatus, 0) }
+        XCTAssertNotEqual(newBackend, oldBackend)
+        XCTAssertEqual(kill(oldBackend, 0), -1)
+        XCTAssertTrue(readLog(newLog).contains("instance lock acquired after waiting"))
+        let lockURL = directory.appendingPathComponent("data/menubar.lock")
+        XCTAssertEqual(try String(contentsOf: lockURL, encoding: .utf8), "\(newApp.processIdentifier)\n")
+        XCTAssertFalse(FileInstanceLock(url: lockURL).tryAcquire())
+
+        XCTAssertEqual(kill(newApp.processIdentifier, SIGTERM), 0)
+        let newExited = await waitUntil { !newApp.isRunning }
+        XCTAssertTrue(newExited, readLog(newLog))
+        if newExited { XCTAssertEqual(newApp.terminationStatus, 0) }
+        XCTAssertEqual(kill(newBackend, 0), -1)
+        XCTAssertTrue(FileInstanceLock(url: lockURL).tryAcquire())
+    }
+
+    private func makeMenuBarFixture() throws -> URL {
+        let directory = try temporaryDirectory("tatai-menubar")
+        let scripts = directory.appendingPathComponent("scripts", isDirectory: true)
+        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
+        let server = """
+        import http.server
+        import json
+        import os
+        import signal
+        import sys
+        import time
+
+        def stop(*_):
+            time.sleep(float(os.environ["TEST_STOP_DELAY"]))
+            sys.exit(0)
+
+        if float(os.environ["TEST_STOP_DELAY"]) > 0:
+            signal.signal(signal.SIGTERM, stop)
+        signal.alarm(30)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                response = json.dumps({
+                    "service": "\(AppIdentity.current.serviceName)",
+                    "pid": os.getpid(),
+                    "runtime": {
+                        "root": os.getcwd(),
+                        "data_dir": os.environ["\(AppIdentity.current.dataDirectoryEnvironmentVariable)"],
+                    },
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        port = int(os.environ["\(AppIdentity.current.portEnvironmentVariable)"])
+        with http.server.HTTPServer(("127.0.0.1", port), Handler) as server:
+            server.serve_forever()
+        """
+        try server.write(to: scripts.appendingPathComponent("server.py"), atomically: true, encoding: .utf8)
+        return directory
+    }
+
+    private func unusedLoopbackPort() throws -> Int {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = in_addr_t(INADDR_LOOPBACK).bigEndian
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) { pointer in
+            try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                guard Darwin.bind(fd, socketAddress, length) == 0,
+                      getsockname(fd, socketAddress, &length) == 0 else { throw POSIXError(.EIO) }
+            }
+        }
+        return Int(UInt16(bigEndian: address.sin_port))
+    }
+
+    private func startMenuBar(
+        in directory: URL, port: Int, name: String, lockWait: Int = 0, stopDelay: Double = 0
+    ) throws -> (Process, URL) {
+        let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("TataiMenuBar")
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = [
+            "--headless", "--dev", "--repo", directory.path, "--python", "/usr/bin/python3",
+            "--data-dir", directory.appendingPathComponent("data").path,
+            "--port", String(port), "--exit-after", "25",
+        ]
+        process.environment = [
+            "HOME": directory.path, "PATH": "/usr/bin:/bin",
+            "TOWER_LOCK_WAIT_SECONDS": String(lockWait), "TEST_STOP_DELAY": String(stopDelay),
+        ]
+        let logURL = directory.appendingPathComponent("\(name).log")
+        let log = try SystemProcessLauncher.appendHandle(logURL)
+        defer { try? log.close() }
+        process.standardOutput = log
+        process.standardError = log
+        try process.run()
+        addTeardownBlock {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
+        }
+        return (process, logURL)
+    }
+
+    private func readLog(_ url: URL) -> String {
+        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    }
+
+    private func waitUntil(_ predicate: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !predicate() {
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return true
+    }
+
+    private func waitForHealthyBackend(in directory: URL, log: URL) async throws -> Int32 {
+        let healthy = await waitUntil { self.readLog(log).contains("is healthy") }
+        let output = readLog(log)
+        let backendLog = readLog(directory.appendingPathComponent("data/server.log"))
+        XCTAssertTrue(healthy, output + backendLog)
+        let healthLine = output.split(separator: "\n").first { $0.hasSuffix("is healthy") }
+        let pid = healthLine?.split(separator: " ").dropLast(2).last.flatMap { Int32($0) }
+        return try XCTUnwrap(pid, output + backendLog)
+    }
+
     // MARK: /api/summary & StatusReducer
 
     func testSummaryParsingIncludesRemoteAndReducesMenu() throws {
@@ -493,7 +659,7 @@ final class AppIntegrationTests: XCTestCase {
             at: repo.appendingPathComponent("tatai/identity.py"),
             to: fakeProj2.appendingPathComponent("tatai/identity.py")
         )
-        for name in ["__init__.py", "app_installer.py", "migration.py", "cli.py"] {
+        for name in ["__init__.py", "app_installer.py", "guards.py", "migration.py", "cli.py"] {
             try FileManager.default.copyItem(
                 at: repo.appendingPathComponent("tatai/install/\(name)"),
                 to: fakeProj2.appendingPathComponent("tatai/install/\(name)")

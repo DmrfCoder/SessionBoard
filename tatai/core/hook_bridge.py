@@ -1,18 +1,31 @@
 """Normalize Tower's hook policy callbacks and translate decisions to each host."""
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from hashlib import sha256
 import os
 import re
+import sys
 
 import cli_continuations
 import followup_outbox
 
 from tatai.core import archive_bridge, teams
 
-_EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'PreInvocation', 'PreToolUse', 'Stop', 'Interrupt'})
+INITIAL_ENTRY_TIMEOUT = 5.0
+ENTRY_TIMEOUT = 1.2
+BLOCKING_TIMEOUT = 1.5
+
+_PROMPT_ENTRY_EVENTS = frozenset({'UserPromptSubmit', 'PreInvocation'})
+_ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
+_BLOCKING = frozenset({'PreToolUse', 'Stop'})
+_EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt'}
+_GUARD_LIMIT = 512
 _FIELDS = (
     'cwd', 'prompt', 'tool_name', 'tool_input', 'last_assistant_message',
     'model', 'transcript_path', 'source', 'tool_use_id', 'tool_call_id', 'step_idx',
 )
-_BLOCKING = {'PreToolUse', 'Stop'}
 _FILE_MUTATING_TOOLS = frozenset({
     'applypatch', 'edit', 'editfile', 'multiedit', 'notebookedit', 'write',
     'writefile', 'writetofile', 'createfile', 'savefile', 'deletefile', 'removefile', 'movefile',
@@ -28,7 +41,7 @@ _SHELL_TOOLS = frozenset({
 _READONLY_REASON = '当前为研发工作流只读阶段，禁止使用写入或命令执行工具。'
 
 
-def _payload(board, event):
+def _session_key(event):
     provider = event.get('provider') or 'codex'
     sid = event['session_id']
     host_root = event.get('root_board_sid') or sid
@@ -36,6 +49,12 @@ def _payload(board, event):
                  or cli_continuations.root_for_child(host_root, provider)
                  or (host_root if host_root != sid else event.get('root_session_id'))
                  or sid)
+    key = (provider, host_root)
+    return (*key, sid) if event.get('subagent') else key
+
+
+def _payload(board, event, provider, host_root):
+    sid = event['session_id']
     team_root = (
         teams.root_for_worker_session(sid) or teams.root_for_worker_session(host_root)
         or event.get('team_root_session_id') or host_root
@@ -45,17 +64,30 @@ def _payload(board, event):
     config = (team or {}).get('config') or {}
     workflow_turn = state.get('turn_id')
     workflow_turn = workflow_turn if isinstance(workflow_turn, str) and workflow_turn.startswith('workflow_') else None
+    entry_id = teams.entry_role_id(config) if team and config else None
+    active_slots = state.get('active_roles') or []
+    slot_for_worker = next(
+        (slot for slot in active_slots if isinstance(slot, dict) and slot.get('worker_sid') == host_root),
+        None,
+    )
+    matched_worker_key = None
     role_id = event.get('team_role_id')
     if workflow_turn and host_root == team_root and config.get('mode') == 'dynamic':
         role_id = state.get('active_role_id') or role_id
     if team and not role_id:
-        role_id = next(
-            (teams.base_role_id(key) for key, worker in team['workers'].items()
-             if worker['worker_session_id'] == host_root), None,
-        )
+        if team_root == host_root and state.get('active_worker_sid') == host_root and state.get('active_role_id'):
+            role_id = state.get('active_role_id')
+        if not role_id:
+            matched_worker_key = next(
+                (key for key, worker in team['workers'].items()
+                 if worker['worker_session_id'] == host_root), None,
+            )
+            role_id = teams.base_role_id(matched_worker_key) if matched_worker_key else None
+        if not role_id and slot_for_worker:
+            role_id = slot_for_worker.get('role_id')
         if team_root == host_root and not role_id:
-            role_id = state.get('active_role_id') if state.get('active_worker_sid') == host_root else None
-            role_id = role_id or config.get('coordinator_role')
+            role_id = (config.get('coordinator_role') if workflow_turn else entry_id) or config.get('coordinator_role')
+    role_key = matched_worker_key or role_id
     if role_id:
         role_id = teams.base_role_id(role_id)
     coord_key = config.get('coordinator_role')
@@ -64,16 +96,42 @@ def _payload(board, event):
         if coord_key and coord_key in {role['id'], role.get('mention')}
     }
     subagent = bool(event.get('subagent'))
+    active_is_coord = state.get('active_role_is_coordinator')
+    active_role_id = teams.base_role_id(state.get('active_role_id')) if state.get('active_role_id') else None
+    is_delegated_subslot = bool(
+        (isinstance(role_key, str) and '#' in role_key)
+        or (slot_for_worker and (
+            slot_for_worker.get('slot_id')
+            or teams.normalize_action_mode(slot_for_worker.get('action_mode')) in {'review', 'plan', 'research', 'code', 'ops'}
+        ))
+    )
+    entry_acting_as_coordinator = bool(
+        entry_id
+        and role_id == entry_id
+        and event.get('is_coordinator') is not False
+        and not is_delegated_subslot
+        and (
+            (active_role_id == entry_id and active_is_coord is not False)
+            or (active_role_id is None and state.get('status') != 'running')
+            or (active_is_coord is True and host_root == state.get('active_worker_sid'))
+        )
+    )
     coordinator = bool(
-        team and not subagent and (
+        team and (
             role_id in coordinator_ids
+            or entry_acting_as_coordinator
             or (host_root == team_root and config.get('mode') == 'pipeline')
         )
     )
+    explicit_coordinator = event.get('is_coordinator')
+    if subagent or is_delegated_subslot:
+        coordinator = False
+    elif isinstance(explicit_coordinator, bool) and team:
+        coordinator = explicit_coordinator
     with board.lock:
         task = board.sessions.get(host_root) or {}
         followup = getattr(board, 'followups', {}).get(host_root) or {}
-        native_id = event.get('native_session_id') or sid
+        native_id = event.get('native_session_id') or task.get('native_session_id') or sid
         turn_id = event.get('turn_id') or event.get('prompt_id') or event.get('invocation_num')
         turn_id = turn_id if turn_id is not None else task.get('turn_id')
         active = followup.get('status') in {'starting', 'running', 'waiting_relay', 'waiting_session', 'needs_approval'}
@@ -97,6 +155,24 @@ def _payload(board, event):
         turn_id=turn_id, is_team_session=bool(team), team_role_id=role_id,
         is_coordinator=coordinator, team_turn_read_only=bool(state.get('turn_read_only')),
     )
+    if team and subagent:
+        payload['archive_mode'] = 'read_only'
+    elif team:
+        archive_mode = event.get('archive_mode')
+        write_modes = ('coordinator_write', 'slot_write')
+        if is_delegated_subslot and archive_mode in write_modes:
+            archive_mode = 'auto'
+        if archive_mode not in teams.VALID_ARCHIVE_MODES or archive_mode == 'auto':
+            role_spec = next((role for role in config.get('roles', []) if role['id'] == role_id), None)
+            if is_delegated_subslot and role_spec:
+                configured_mode = str(role_spec.get('archive_mode') or '').strip().lower()
+                if configured_mode in write_modes:
+                    role_spec = {**role_spec, 'archive_mode': 'auto'}
+            archive_mode = teams.resolve_role_archive_mode(
+                config, role_spec, is_coordinator=coordinator,
+                is_root_worker=host_root == team_root and not is_delegated_subslot,
+            )
+        payload['archive_mode'] = archive_mode
     if (workflow_turn and coordinator and state.get('active_role_can_delegate') and
             event.get('hook_event_name') == 'Stop' and isinstance(payload['last_assistant_message'], str)):
         payload['team_handoff'] = bool(teams.parse_delegations(
@@ -110,7 +186,145 @@ def _payload(board, event):
             'snapshot_step': recovery['snapshot']['step_index'] if recovery['snapshot'] else None,
             'latest_goal_at': recovery['latest_goal_at'],
         }
-    return payload, bool(workflow_read_only), subagent
+    return payload
+
+
+def _fingerprint(text):
+    return sha256(text.encode('utf-8', errors='surrogatepass')).hexdigest()[:16]
+
+
+@dataclass
+class _PolicyGuard:
+    entry_degraded: bool = False
+    initial_prompt_entry_settled: bool = False
+    awaiting_new_turn_after_stop: bool = False
+    entry_turn: tuple | None = None
+    entry_prompt: str | None = None
+    consecutive_stop_blocks: int = 0
+    same_reason_stop_blocks: int = 0
+    last_stop_reason: str | None = None
+    consecutive_pretool_denies: int = 0
+    stop_blocked_after_tool_deny: bool = False
+    had_tool_progress: bool = False
+    context_injected_since_block: bool = False
+
+    def reset_blocks(self):
+        self.consecutive_stop_blocks = 0
+        self.same_reason_stop_blocks = 0
+        self.last_stop_reason = None
+        self.consecutive_pretool_denies = 0
+        self.stop_blocked_after_tool_deny = False
+
+    def tool_progress(self):
+        self.reset_blocks()
+        self.had_tool_progress = True
+
+    def tool_denied(self):
+        self.consecutive_pretool_denies += 1
+        self.had_tool_progress = False
+        self.context_injected_since_block = False
+
+    def finish_turn(self):
+        self.reset_blocks()
+        self.had_tool_progress = False
+        self.context_injected_since_block = False
+        self.awaiting_new_turn_after_stop = True
+
+    def update_entry(self, event, available, disabled, require_response, context):
+        name = event['hook_event_name']
+        if not available:
+            if disabled or require_response:
+                return
+            self.entry_degraded = True
+            self.awaiting_new_turn_after_stop = False
+        if name == 'SessionStart':
+            if available:
+                self.entry_degraded = False
+            return
+        if available and name in _PROMPT_ENTRY_EVENTS:
+            self.initial_prompt_entry_settled = True
+
+        # Antigravity can emit several invocations for one user turn.
+        turn = next(((field, event[field]) for field in ('turn_id', 'prompt_id', 'execution_num', 'invocation_num')
+                     if event.get(field) is not None), None)
+        prompt = event.get('prompt')
+        prompt = _fingerprint(prompt.strip()) if isinstance(prompt, str) and prompt.strip() else None
+        new_input = ((turn is not None and turn != self.entry_turn)
+                     or (prompt is not None and prompt != self.entry_prompt))
+        if turn is not None:
+            self.entry_turn = turn
+        if prompt is not None:
+            self.entry_prompt = prompt
+        new_turn = (new_input or self.awaiting_new_turn_after_stop) if name == 'UserPromptSubmit' else (
+            new_input and self.awaiting_new_turn_after_stop
+        )
+        if available and (context or new_turn):
+            self.entry_degraded = False
+            self.awaiting_new_turn_after_stop = False
+            self.context_injected_since_block = bool(context)
+            self.had_tool_progress = False
+            self.reset_blocks()
+
+    def stop_block_warning(self, reason):
+        fingerprint = _fingerprint(' '.join(reason.split()))
+        self.consecutive_stop_blocks += 1
+        if fingerprint == self.last_stop_reason:
+            self.same_reason_stop_blocks += 1
+        else:
+            self.last_stop_reason = fingerprint
+            self.same_reason_stop_blocks = 1
+        if self.consecutive_pretool_denies and not self.had_tool_progress and not self.context_injected_since_block:
+            if self.stop_blocked_after_tool_deny:
+                return 'released Stop after repeated tool/Stop denial'
+            self.stop_blocked_after_tool_deny = True
+        if self.same_reason_stop_blocks > 2 or self.consecutive_stop_blocks > 3:
+            return 'released Stop after repeated external blocks without progress'
+        return None
+
+
+def _policy_guard(board, key):
+    # The caller holds board.lock. Keep the HTTP round trip outside that lock.
+    guards = getattr(board, '_hook_policy_guard', None)
+    if guards is None:
+        guards = board._hook_policy_guard = OrderedDict()
+    guard = guards.get(key)
+    if guard is None:
+        guard = guards[key] = _PolicyGuard()
+        if len(guards) > _GUARD_LIMIT:
+            guards.popitem(last=False)
+    else:
+        guards.move_to_end(key)
+    return guard
+
+
+def _hook_bridge_disabled():
+    return os.environ.get('LARKAI_HOOK_BRIDGE_DISABLED', '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def needs_entry_policy_preflight(board, provider, session_id, *, root_session_id=None) -> bool:
+    """Check whether the worker's prompt-entry policy needs a retry before dispatch."""
+    if _hook_bridge_disabled() or archive_bridge._is_disabled() or not archive_bridge._read_token():
+        return False
+    key = _session_key({
+        'provider': provider, 'session_id': session_id, 'root_board_sid': session_id,
+        'team_root_session_id': root_session_id,
+    })
+    with board.lock:
+        guards = getattr(board, '_hook_policy_guard', None)
+        guard = guards.get(key) if guards is not None else None
+        return guard is None or guard.entry_degraded or not guard.initial_prompt_entry_settled
+
+
+def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id, cwd='', prompt='',
+                       archive_mode='coordinator_write', is_coordinator=True, model='') -> dict:
+    """Retry policy lookup through the worker's normal prompt-entry path."""
+    return request_policy(board, {
+        'hook_event_name': 'PreInvocation' if provider == 'antigravity' else 'UserPromptSubmit',
+        'provider': provider, 'session_id': session_id, 'root_board_sid': session_id,
+        'team_root_session_id': root_session_id, 'team_role_id': role_id,
+        'is_coordinator': bool(is_coordinator), 'archive_mode': archive_mode,
+        'cwd': cwd, 'prompt': prompt, 'model': model,
+    })
 
 
 def _dictionary(value):
@@ -178,11 +392,25 @@ def request_policy(board, event, *, require_response=False):
         if event.get('user_canceled') or event.get('board_stopped'):
             event = dict(event, hook_event_name='Interrupt')
             name = 'Interrupt'
-    payload, workflow_read_only, subagent = _payload(board, event)
+    key = _session_key(event)
+    if name == 'PostToolUse':
+        with board.lock:
+            _policy_guard(board, key).tool_progress()
+        return {}
+    payload = _payload(board, event, *key[:2])
+    read_only = payload['workflow_read_only'] or payload['team_turn_read_only']
+    enforce_policy = require_response or read_only
     tool_name = re.split(r'__|\.', str(payload['tool_name'] or ''))[-1].lower()
     tool = re.sub(r'[^a-z0-9]', '', tool_name)
-    timeout = 1.5 if name in _BLOCKING else 1.2
-    disabled = os.environ.get('LARKAI_HOOK_BRIDGE_DISABLED', '').strip().lower() in {'1', 'true', 'yes', 'on'}
+    timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
+    disabled = _hook_bridge_disabled()
+    with board.lock:
+        guard = _policy_guard(board, key)
+        if name in _PROMPT_ENTRY_EVENTS and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
+            timeout = INITIAL_ENTRY_TIMEOUT
+        if not enforce_policy and (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded:
+            payload['entry_policy_degraded'] = True
+    payload['client_timeout_ms'] = int(round(timeout * 1000))
     response = {}
     if not disabled:
         response = archive_bridge._post_json('/api/hooks/policy', payload, timeout=timeout, disabled=False) or {}
@@ -205,20 +433,43 @@ def request_policy(board, event, *, require_response=False):
         if response.get('ok') is not False and recovery and type(step) is int and step == recovery['checkpoint_step']:
             result['goal_archive_step'] = step
     if policy.get('continue') is False and (
-        name in {'SessionStart', 'UserPromptSubmit', 'PreInvocation'}
+        name in _ENTRY_EVENTS
         or (name == 'PreToolUse' and payload['provider'] == 'antigravity')
     ):
         result['stop_reason'] = policy.get('stopReason') or '工作流上下文恢复失败'
-    if require_response and not policy_available:
-        result['block'] = _READONLY_REASON
-    elif name == 'PreToolUse' and (payload['team_turn_read_only'] or workflow_read_only) and (
-        tool in _FILE_MUTATING_TOOLS or (tool in _SHELL_TOOLS and not policy_available)
-    ):
-        result['block'] = _READONLY_REASON
-    elif _blocked(policy, name) and not (
-        name == 'Stop' and (subagent or (payload['is_team_session'] and not payload['is_coordinator']))
-    ):
-        result['block'] = _reason(policy)
+    warning = None
+    with board.lock:
+        guard = _policy_guard(board, key)
+        if name in _ENTRY_EVENTS:
+            guard.update_entry(event, policy_available, disabled, require_response, result.get('context'))
+        if require_response and not policy_available:
+            result['block'] = _READONLY_REASON
+        elif name == 'PreToolUse' and read_only and (
+            tool in _FILE_MUTATING_TOOLS or (tool in _SHELL_TOOLS and not policy_available)
+        ):
+            result['block'] = _READONLY_REASON
+        elif _blocked(policy, name) and not (
+            name == 'Stop' and (payload['subagent'] or (payload['is_team_session'] and not payload['is_coordinator']))
+        ):
+            if guard.entry_degraded and not enforce_policy:
+                result.pop('stop_reason', None)
+                warning = 'suppressed external block after entry policy failure'
+            else:
+                result['block'] = _reason(policy)
+                if name == 'Stop' and not enforce_policy:
+                    warning = guard.stop_block_warning(result['block'])
+                    if warning:
+                        result.pop('block')
+
+        if name == 'PreToolUse':
+            if not (result.get('block') or result.get('stop_reason')):
+                guard.tool_progress()
+            elif not enforce_policy:
+                guard.tool_denied()
+        elif name in {'Stop', 'Interrupt'} and not result.get('block'):
+            guard.finish_turn()
+    if warning:
+        print(f'[hook-policy] WARNING: {warning} ({payload["provider"]} {name})', file=sys.stderr)
     return result
 
 

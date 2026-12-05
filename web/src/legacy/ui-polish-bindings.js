@@ -40,7 +40,7 @@
     });
   }
   if(taskSearchInput){
-    taskSearchInput.placeholder=uiText('sidebar.searchPlaceholder','搜索标题、项目、目录或 ID（/）');
+    taskSearchInput.placeholder=uiText('sidebar.searchPlaceholder','搜索标题、消息内容、项目或 ID（/）');
     taskSearchInput.addEventListener('input',()=>{
       if(taskSearchInput.value)syncTaskSearchVisibility(true);
       setTaskSearch(taskSearchInput.value);

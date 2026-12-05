@@ -56,7 +56,7 @@ function cleanTaskTitle(task){
 
 function compactRowUsage(task){
   if(!task||task.status!=='completed')return '';
-  if(task.last_error)return '出错结束';
+  if(taskRowError(task))return '出错结束';
   const bits=[];
   const m=task.provider==='claude'&&typeof claudeModelName==='function'?claudeModelName(task.model):task.provider==='antigravity'&&typeof antigravityModelName==='function'?antigravityModelName(task.model):'';
   if(m&&!m.includes('默认'))bits.push(m.replace(/^Gemini\s+/,''));
@@ -76,12 +76,17 @@ function staleWaitDuration(elapsedSec,compact=false){
 }
 
 function parseMessageTimeMs(ts){
-  if(typeof ts==='number'&&Number.isFinite(ts)&&ts>0)return ts<1e12?ts*1000:ts;
-  if(typeof ts==='string'&&ts.trim()){
-    const ms=Date.parse(ts);
-    if(Number.isFinite(ms)&&ms>0)return ms
+  if(typeof ts==='string'){
+    const value=ts.trim();
+    if(!/^[+-]?\d+(\.\d+)?$/.test(value)){
+      const ms=Date.parse(value);
+      return Number.isFinite(ms)&&ms>0?ms:0
+    }
+    ts=Number(value)
   }
-  return 0
+  if(typeof ts!=='number'||!Number.isFinite(ts)||ts<=0)return 0;
+  const ms=ts<1e12?ts*1000:ts;
+  return ms<=8.64e15?ms:0
 }
 
 function latestServerMessageMs(task){
@@ -138,7 +143,10 @@ function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
 function taskStatusLabel(task,detail=false){
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
-  if(task?.team?.status==='paused_checkpoint')return '待确认阶段';
+  if(task?.team?.status==='paused_checkpoint'){
+    if(task.team.checkpoint?.kind==='service_restart')return '重启恢复中';
+    return '待确认阶段';
+  }
   if(task?.team?.status==='running'&&task.team.final_gate_state?.status==='reject')return '终验打回返修';
   if(task?.team?.status==='running'&&task.team.phase_label)return task.team.phase_label;
   if(task?.status_pending)return uiText('status.pendingCheck','状态待核对');
@@ -147,15 +155,24 @@ function taskStatusLabel(task,detail=false){
     if(task?.team?.enabled&&task.team.active_role_name)return '正在执行 · '+task.team.active_role_name;
     return uiText('status.running','正在执行')
   }
-  if(task?.team?.final_gate_state?.status==='fuse_warning')return '终验待裁决';
+  if(teamGateNeedsRuling(task))return '终验待裁决';
   if(task?.team?.final_gate_state?.status==='error')return '终验暂不可用';
   if(typeof Tatai!=='undefined'&&Tatai.i18n&&Tatai.i18n.locale!=='zh-CN'&&Tatai.i18n.has?.('status.completed'))return Tatai.i18n.t('status.completed');
   return '已完成'
 }
 
+function teamGateNeedsRuling(task){
+  return task?.team?.enabled&&task.team.status!=='running'&&task.team.final_gate_state?.status==='fuse_warning';
+}
+
+function taskRowError(task){
+  if(task.team?.final_gate_state?.status==='accepted'&&String(task.last_error||'').startsWith('终验门禁熔断，待人工裁决。'))return '';
+  return task.last_error;
+}
+
 function statusIcon(task){
   const icon=document.createElement('i');
-  const needsAction=!!(task.team?.final_gate_state?.status==='fuse_warning'||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
@@ -163,11 +180,39 @@ function statusIcon(task){
   return icon
 }
 
-function taskRow(task){
+function taskSearchSnippet(searchHit,searchQuery){
+  const box=document.createElement('div');
+  box.className='task-search-snippet';
+  const tag=document.createElement('span');
+  tag.className='task-search-hit-tag';
+  tag.textContent=searchHit.match_count>1
+    ?uiText('sidebar.searchMessageHits','消息 · {count} 处',{count:searchHit.match_count})
+    :uiText('sidebar.searchMessageHit','消息');
+  box.append(tag,document.createTextNode(' '));
+
+  const snippet=searchHit.snippet;
+  const terms=String(searchQuery||'').trim().split(/\s+/).filter(Boolean).sort((a,b)=>b.length-a.length);
+  let offset=0;
+  if(terms.length){
+    const pattern=new RegExp(terms.map(term=>term.replace(/[.*+?^{}$()|[\]\\]/g,'\\$&')).join('|'),'giu');
+    for(const match of snippet.matchAll(pattern)){
+      box.append(document.createTextNode(snippet.slice(offset,match.index)));
+      const mark=document.createElement('mark');
+      mark.className='task-search-mark';
+      mark.append(document.createTextNode(match[0]));
+      box.append(mark);
+      offset=match.index+match[0].length
+    }
+  }
+  box.append(document.createTextNode(snippet.slice(offset)));
+  return box
+}
+
+function taskRow(task,searchHit,searchQuery){
   const staleSec=runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const pendingApprovals=Number(task.pending_approvals||0);
-  const needsAction=!!(task.team?.final_gate_state?.status==='fuse_warning'||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
   a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
   a.href=boardPath('/?task='+encodeURIComponent(task.session_id));
@@ -239,12 +284,14 @@ function taskRow(task){
   bottom.append(hostProj,sep);
   if(!isActionState&&compactMeta){
     const meta=document.createElement('span');
-    meta.className='task-meta-info'+(task.last_error?' has-error':'');
+    const error=taskRowError(task);
+    meta.className='task-meta-info'+(error?' has-error':'');
     meta.textContent=compactMeta;
-    if(task.last_error)meta.title=String(task.last_error);
+    if(error)meta.title=String(error);
     bottom.append(meta)
   }
   a.append(top,bottom);
+  if(typeof searchHit?.snippet==='string'&&searchHit.snippet)a.append(taskSearchSnippet(searchHit,searchQuery));
   a.addEventListener('click',event=>{
     if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
     if(Number(a.dataset.swipeSuppressUntil||0)>Date.now()){event.preventDefault();return}

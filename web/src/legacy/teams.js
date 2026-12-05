@@ -84,7 +84,8 @@ function defaultFallbackTeamConfig() {
     coordinator_role: 'coder',
     max_hops: 6,
     max_revisions: 2,
-    max_role_cycles: 4,
+    max_role_cycles: 3,
+    auto_resume_on_restart: true,
     roles: [
       {
         id: 'coder',
@@ -271,18 +272,18 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   limitsRow.className = 'draft-team-limits-row';
   const cycleWrap = document.createElement('label');
   cycleWrap.className = 'draft-team-limit-item';
-  cycleWrap.title = '同一角色单轮最多连续执行次数，超过后自动暂停熔断；填 0 表示不限制（仅受总接力上限约束）';
+  cycleWrap.title = '同一角色或返修闭环连续无实质进展达到上限后自动暂停；产生新改动、审查通过或切入新阶段自动清零；填 0 表示不限';
   const cycleLbl = document.createElement('span');
-  cycleLbl.textContent = '单角色熔断上限';
+  cycleLbl.textContent = '连续无进展熔断';
   const cycleIn = document.createElement('input');
   cycleIn.type = 'number';
   cycleIn.className = 'draft-team-limit-input';
   cycleIn.min = '0';
   cycleIn.max = '20';
-  cycleIn.value = String(teamCfg.max_role_cycles ?? 4);
+  cycleIn.value = String(teamCfg.max_role_cycles ?? 3);
   cycleIn.addEventListener('input', () => {
-    const v = Number(cycleIn.value);
-    teamCfg.max_role_cycles = Number.isFinite(v) ? Math.max(0, Math.min(20, Math.round(v))) : 4;
+    const v = Number(cycleIn.value.trim() || NaN);
+    teamCfg.max_role_cycles = Number.isFinite(v) ? Math.max(0, Math.min(20, Math.round(v))) : 3;
   });
   const cycleHint = document.createElement('span');
   cycleHint.className = 'draft-team-limit-hint';
@@ -291,9 +292,9 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
 
   const hopsWrap = document.createElement('label');
   hopsWrap.className = 'draft-team-limit-item';
-  hopsWrap.title = '单次用户指令下全部角色合计最多接力棒数（1–40）';
+  hopsWrap.title = '有实际产出的推进波次不扣减该预算；仅失败、空写或返修波次计入（1–40 波），触顶后可一键追加';
   const hopsLbl = document.createElement('span');
-  hopsLbl.textContent = '单轮最大接力';
+  hopsLbl.textContent = '非产出波次预算';
   const hopsIn = document.createElement('input');
   hopsIn.type = 'number';
   hopsIn.className = 'draft-team-limit-input';
@@ -301,15 +302,28 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   hopsIn.max = '40';
   hopsIn.value = String(teamCfg.max_hops ?? 20);
   hopsIn.addEventListener('input', () => {
-    const v = Number(hopsIn.value);
+    const v = Number(hopsIn.value.trim() || NaN);
     teamCfg.max_hops = Number.isFinite(v) ? Math.max(1, Math.min(40, Math.round(v))) : 20;
   });
   const hopsHint = document.createElement('span');
   hopsHint.className = 'draft-team-limit-hint';
-  hopsHint.textContent = '棒';
+  hopsHint.textContent = '波';
   hopsWrap.append(hopsLbl, hopsIn, hopsHint);
 
-  limitsRow.append(cycleWrap, hopsWrap);
+  const autoResumeWrap = document.createElement('label');
+  autoResumeWrap.className = 'draft-team-limit-item tm-check';
+  autoResumeWrap.title = 'Tower 服务重启时自动从中断断点续跑，并优先接回在途桌面端子会话结果（防死循环熔断上限 2 次）';
+  const autoResumeCb = document.createElement('input');
+  autoResumeCb.type = 'checkbox';
+  autoResumeCb.checked = teamCfg.auto_resume_on_restart !== false;
+  autoResumeCb.addEventListener('change', () => {
+    teamCfg.auto_resume_on_restart = autoResumeCb.checked;
+  });
+  const autoResumeLbl = document.createElement('span');
+  autoResumeLbl.textContent = '重启自动恢复';
+  autoResumeWrap.append(autoResumeCb, autoResumeLbl);
+
+  limitsRow.append(cycleWrap, hopsWrap, autoResumeWrap);
   wrap.append(limitsRow);
   if (showGate && teamCfg.mode === 'dynamic' && typeof Tatai !== 'undefined' && Tatai.teamGate) {
     wrap.append(Tatai.teamGate.renderEditor(document, teamCfg));
@@ -573,9 +587,11 @@ async function openSessionTeamModal(sessionId) {
       name: task.team.name || '当前协同编队',
       mode: task.team.mode || 'pipeline',
       coordinator_role: task.team.coordinator_role || '',
+      entry_role: task.team.entry_role || '',
       max_hops: task.team.max_hops || 6,
       max_revisions: task.team.max_revisions ?? 2,
-      max_role_cycles: task.team.max_role_cycles ?? 4,
+      max_role_cycles: task.team.max_role_cycles ?? 3,
+      auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
       roles: task.team.roles || [],
     })
@@ -1000,6 +1016,7 @@ const GATE_VERDICT_VARIANTS = {
   PASS: ['pass', '终验通过'],
   REJECT: ['reject', '自动复核未通过 · 已退回补充'],
   FUSE_WARNING: ['fuse', '自动复核未通过 · 请你确认'],
+  ACCEPTED: ['accepted', '已人工采纳当前结果'],
   ERROR: ['error', '自动复核暂不可用'],
 };
 
@@ -1012,9 +1029,16 @@ const GATE_ISSUE_TAGS = {
   scope_shrinkage: ['缺少实测', 'is-exec'],
 };
 
+const GATE_ADVISORY_TAGS = {
+  needs_report_fix: ['口径提示', 'is-report'],
+  hidden_failure: ['口径提示', 'is-report'],
+  needs_user_waiver: ['待你确认', 'is-waiver'],
+};
+
 const GATE_NEXT_DEFAULTS = {
   reject: '系统已自动退回主控按上述缺口补充，无需你手动操作。',
   fuse: '已达自动打回上限，下方/上方将直接展示当前回复；你可继续追问，或在顶部验收清单中豁免或删除不适用项。',
+  advisory: '本次回复已直接放行交付，以上为非阻塞透明提醒，供你参考或按需确认。',
 };
 
 /** Strip mechanical internal receipt boilerplate and jargon tokens for display without mutating stored data. */
@@ -1030,14 +1054,16 @@ function formatGateSummaryForUser(text) {
     .replace(/草稿/g, '本次回复');
 }
 
-function renderGateIssueRow(issue) {
+function renderGateIssueRow(issue, {advisory = false} = {}) {
   const item = issue && typeof issue === 'object' ? issue : {reason: issue};
   const actionKey = String(item.action_required || '').trim();
   const categoryKey = String(item.category || '').trim();
-  const tagSpec = GATE_ISSUE_TAGS[actionKey] || GATE_ISSUE_TAGS[categoryKey];
+  const tagSpec = advisory
+    ? (GATE_ADVISORY_TAGS[actionKey] || GATE_ADVISORY_TAGS[categoryKey] || ['补充提醒', 'is-report'])
+    : (GATE_ISSUE_TAGS[actionKey] || GATE_ISSUE_TAGS[categoryKey]);
   const itemText = String(item.item_text || '').trim();
   const reasonText = formatGateSummaryForUser(item.reason);
-  if (!tagSpec && !itemText && !reasonText) return null;
+  if ((!advisory ? !tagSpec : (!actionKey && !categoryKey)) && !itemText && !reasonText) return null;
 
   const row = document.createElement('li');
   row.className = 'team-gate-issue';
@@ -1067,15 +1093,18 @@ function renderGateIssueRow(issue) {
 
 function renderGateCard(tm) {
   const [status, label] = GATE_VERDICT_VARIANTS[tm.gate_verdict] || GATE_VERDICT_VARIANTS.ERROR;
+  const advisoryNotes = Array.isArray(tm.advisory_notes) ? tm.advisory_notes : [];
+  const hasAdvisoryNotes = status === 'pass' && advisoryNotes.length > 0;
   const card = document.createElement('section');
-  card.className = 'team-gate-card is-' + status;
+  card.className = 'team-gate-card is-' + status + (hasAdvisoryNotes ? ' has-notes' : '');
 
   const head = document.createElement('strong');
   head.className = 'team-gate-title';
-  head.textContent = label;
+  head.textContent = hasAdvisoryNotes ? '复核通过 · 附透明提醒' : label;
   card.append(head);
 
-  const round = status === 'reject' ? `第 ${tm.round || 1}/${tm.max_rejections ?? 2} 次` : '';
+  const round = status === 'reject' ? `第 ${tm.round || 1}/${tm.max_rejections ?? 2} 次`
+    : status === 'accepted' && tm.round ? `第 ${tm.round} 轮` : '';
   const isLightGate = String(tm.gate_tier || '').trim().toLowerCase() === 'light';
   const info = [
     round,
@@ -1127,10 +1156,25 @@ function renderGateCard(tm) {
     card.append(nextEl);
   }
 
+  if (hasAdvisoryNotes) {
+    const list = document.createElement('ul');
+    list.className = 'team-gate-issues is-advisory';
+    for (const note of advisoryNotes) {
+      const row = renderGateIssueRow(note, {advisory: true});
+      if (row) list.append(row);
+    }
+    if (list.children.length) card.append(list);
+    const nextEl = document.createElement('div');
+    nextEl.className = 'team-gate-next';
+    nextEl.textContent = GATE_NEXT_DEFAULTS.advisory;
+    card.append(nextEl);
+  }
+
   return card;
 }
 
 const TEAM_ROLE_LEVELS = new Set(['1-2', '2-1', '2-2', '3-1']);
+const TEAM_ESCALATE_LABEL = '升级总控';
 const TEAM_ACTION_LABELS = {
   plan: '方案规划',
   review: '代码审查',
@@ -1143,7 +1187,12 @@ function teamRoleLevel(meta) {
   return meta?.effective_level || meta?.role_level || meta?.level || '';
 }
 
+function isTeamEscalation(meta) {
+  return !!meta?.escalated || meta?.action_mode === 'escalate' || meta?.phase_label === TEAM_ESCALATE_LABEL;
+}
+
 function teamActionLabel(meta, level = teamRoleLevel(meta)) {
+  if (isTeamEscalation(meta)) return TEAM_ESCALATE_LABEL;
   const phase = String(meta?.phase_label || '').trim();
   if (phase) return phase;
   const action = meta?.action_mode;
@@ -1163,9 +1212,26 @@ function appendTeamLevelBadge(container, level) {
 function appendTeamActionBadge(container, label) {
   if (!label) return;
   const badge = document.createElement('span');
-  badge.className = 'team-action-badge';
+  badge.className = 'team-action-badge' + (label === TEAM_ESCALATE_LABEL ? ' team-escalate-badge' : '');
   badge.textContent = label;
   container.append(badge);
+}
+
+function formatTeamHopLimitRatio(cp) {
+  const limit = Number(cp?.hop_limit);
+  if (!Number.isFinite(limit) || limit <= 0) return '';
+  const rawCount = cp?.hop_count;
+  const count = rawCount !== null && rawCount !== undefined && rawCount !== '' && Number.isFinite(Number(rawCount))
+    ? Number(rawCount)
+    : limit;
+  return `${count}/${limit} 波`;
+}
+
+function teamHopTotalWithExemptProgress(cp) {
+  const total = Number(cp.total_hop_count);
+  const count = Number(cp.hop_count);
+  if (cp.hop_limit_kind === 'safety_cap' || cp.hop_count == null || cp.hop_count === '') return 0;
+  return Number.isFinite(total) && Number.isFinite(count) && total > count ? total : 0;
 }
 
 function renderTeamEventCard(item, sessionId) {
@@ -1231,12 +1297,21 @@ function renderTeamEventCard(item, sessionId) {
   if (tm.kind === 'checkpoint') {
     const cpKind = tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
     const isHarnessPause = cpKind === 'harness_unavailable';
+    const isServiceRestart = cpKind === 'service_restart';
     const isConvergencePause = cpKind === 'convergence_guard';
+    const isHopLimitPause = cpKind === 'hop_limit_guard';
     const card = document.createElement('section');
-    card.className = 'team-checkpoint-card' + ((isHarnessPause || isConvergencePause) ? ' is-warning' : '');
+    card.className = 'team-checkpoint-card' + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isHarnessPause) {
+    if (isServiceRestart) {
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = `服务重启自动恢复中${tm.next_role_mention ? ` · @${tm.next_role_mention}` : ''}`;
+      const detail = document.createElement('div');
+      detail.textContent = item.text || tm.reason || 'Tower 服务已重启，正在等待宿主通道就绪并自动从断点续跑…';
+      textWrap.append(title, detail);
+    } else if (isHarnessPause) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = `桌面原生通道未连接 · @${tm.blocked_role_mention || '成员'}`;
@@ -1246,9 +1321,33 @@ function renderTeamEventCard(item, sessionId) {
     } else if (isConvergencePause) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
-      title.textContent = `多轮未收敛 · 自动熔断保护（@${tm.next_role_mention || '成员'}）`;
+      const stallCount = Number(tm.stall_count);
+      const isReworkLoop = tm.stall_kind === 'rework_loop';
+      const stallLabel = isReworkLoop ? '返修未收敛' : '无进展';
+      const pauseTitle = stallCount > 0
+        ? `连续 ${stallCount} 轮${stallLabel} · 已暂停`
+        : `${isReworkLoop ? '返修闭环未收敛' : '连续无进展'} · 自动止损暂停`;
+      title.textContent = `${pauseTitle}（@${tm.next_role_mention || '成员'}）`;
       const detail = document.createElement('div');
-      detail.textContent = item.text || tm.reason || '同一角色连续多轮仍未收敛，已自动暂停等待你的决策。';
+      detail.textContent = item.text || tm.reason || (isReworkLoop
+        ? '返修闭环连续多轮未收敛，已自动暂停。'
+        : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
+      textWrap.append(title, detail);
+    } else if (isHopLimitPause) {
+      const ratio = formatTeamHopLimitRatio(tm);
+      const isSafetyCap = tm.hop_limit_kind === 'safety_cap';
+      const totalHops = teamHopTotalWithExemptProgress(tm);
+      const counts = [ratio, totalHops ? `累计 ${totalHops} 波` : ''].filter(Boolean).join('，');
+      const mention = tm.next_role_mention || '成员';
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = isSafetyCap
+        ? `累计执行已达安全上限${ratio ? `（${ratio}）· ` : ' · '}确认是否继续（@${mention}）`
+        : `非产出波次预算已达上限${counts ? `（${counts}）· ` : ' · '}确认是否追加（@${mention}）`;
+      const detail = document.createElement('div');
+      detail.textContent = item.text || tm.reason || (isSafetyCap
+        ? '本轮累计执行已达安全上限，已保留待派发任务等待你确认追加执行窗口。'
+        : '本轮非产出波次预算已达上限，已保留待派发任务等待你确认追加。');
       textWrap.append(title, detail);
     } else {
       textWrap.textContent = item.text || `阶段「${tm.completed_role_name || ''}」已完成，等待确认进入下一阶段`;
@@ -1260,7 +1359,22 @@ function renderTeamEventCard(item, sessionId) {
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     if (isCurrentPause) {
-      if (isHarnessPause) {
+      if (isServiceRestart) {
+        const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
+        if (remaining > 0) {
+          const hint = document.createElement('div');
+          hint.className = 'team-checkpoint-auto-resume';
+          hint.textContent = '宿主通道就绪后将自动从断点续跑并优先接回在途子会话，也可手动立即恢复。';
+          textWrap.append(hint);
+          setTimeout(() => { hint.hidden = true; }, remaining);
+        }
+        const resumeBtn = document.createElement('button');
+        resumeBtn.type = 'button';
+        resumeBtn.className = 'send';
+        resumeBtn.textContent = '立即恢复继续';
+        resumeBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: resumeBtn, card}));
+        act.append(resumeBtn);
+      } else if (isHarnessPause) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
         if (remaining > 0) {
           const hint = document.createElement('div');
@@ -1290,6 +1404,13 @@ function renderTeamEventCard(item, sessionId) {
         btn.textContent = `继续执行下一轮（@${tm.next_role_mention || '成员'}）`;
         btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
         act.append(btn);
+      } else if (isHopLimitPause) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = `放行继续执行（@${tm.next_role_mention || '成员'}）`;
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        act.append(btn);
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1309,6 +1430,7 @@ function renderTeamEventCard(item, sessionId) {
   const expandable = !!(handoffText || fbar);
   const card = document.createElement(expandable ? 'details' : 'section');
   card.className = 'team-handoff-card' + (tm.verdict === 'REVISE' ? ' is-revise' : '') + (expandable ? '' : ' is-compact');
+  if (isTeamEscalation(tm)) card.className += ' is-escalate';
   if (expandable) {
     const hKey = sessionId ? `${sessionId}:thandoff:${item.timestamp || ''}:${tm.from_mention || ''}:${tm.to_mention || ''}:${handoffText.slice(0, 24)}` : '';
     if (hKey && typeof readFoldExpanded === 'function') {
@@ -1519,11 +1641,11 @@ function decorateTeamStepSummary(summary, item) {
   }
 
   if (item.timestamp && typeof dateTime !== 'undefined' && typeof dateTime?.format === 'function') {
-    const d = new Date(item.timestamp);
-    if (!Number.isNaN(d.getTime())) {
+    const time = formatMessageTime(item.timestamp);
+    if (time) {
       const when = document.createElement('span');
       when.className = 'team-step-time';
-      when.textContent = dateTime.format(d);
+      when.textContent = time;
       summary.append(when);
     }
   }
@@ -1597,6 +1719,7 @@ function activeParallelTeamRoles(team) {
       level,
       phase_label: teamActionLabel(slot, level),
       host: slot.host || fallback?.host || 'codex',
+      model: String(slot.model || fallback?.model || '').trim(),
       harness: slot.harness || fallback?.harness || '',
       worker_sid: slot.worker_sid || '',
       brief: String(slot.brief || '').trim(),
@@ -1847,11 +1970,40 @@ function teamStateSummaryText(task) {
   const tm = task?.team;
   if (!tm?.enabled) return '';
   if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
-    if (tm.checkpoint.kind === 'harness_unavailable' || tm.checkpoint.blocked_role_mention) {
-      const who = tm.checkpoint.blocked_role_name || tm.checkpoint.blocked_role_mention || '当前角色';
+    const cp = tm.checkpoint;
+    if (cp.kind === 'hop_limit_guard') {
+      const ratio = formatTeamHopLimitRatio(cp);
+      const nextTarget = cp.next_role_mention
+        ? `可继续派发 @${cp.next_role_mention}`
+        : (cp.next_role_name ? `可继续派发「${cp.next_role_name}」` : '可继续执行待派发任务');
+      const resumeHint = `点击上方「放行继续执行」${nextTarget}，或在下方输入指令收口。`;
+      if (cp.hop_limit_kind === 'safety_cap') {
+        return `本轮累计已执行${ratio ? ` ${ratio}` : '至安全上限'}并已暂停，${resumeHint}`;
+      }
+      const totalHops = teamHopTotalWithExemptProgress(cp);
+      const progress = totalHops ? `有效产出波次已免扣预算（累计 ${totalHops} 波），` : '';
+      return `${progress}本轮非产出波次已消耗${ratio ? ` ${ratio}` : '完当前'}预算并已暂停，${resumeHint}`;
+    }
+    if (cp.kind === 'convergence_guard') {
+      const whoLabel = cp.next_role_mention
+        ? `角色 @${cp.next_role_mention} `
+        : (cp.next_role_name ? `角色「${cp.next_role_name}」` : '当前角色');
+      const stallCount = Number(cp.stall_count);
+      const stallRounds = stallCount > 0 ? ` ${stallCount} ` : '多';
+      const stallSummary = cp.stall_kind === 'rework_loop'
+        ? `返修闭环连续${stallRounds}轮未收敛`
+        : `${whoLabel}连续${stallRounds}轮未见新进展`;
+      return `${stallSummary}已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。`;
+    }
+    if (cp.kind === 'service_restart') {
+      const who = cp.next_role_name || (cp.next_role_mention ? `@${cp.next_role_mention}` : '断点环节');
+      return `Tower 服务已重启，正在等待宿主通道就绪并自动从「${who}」续跑，也可点击上方「立即恢复继续」。`;
+    }
+    if (cp.kind === 'harness_unavailable' || cp.blocked_role_mention) {
+      const who = cp.blocked_role_name || cp.blocked_role_mention || '当前角色';
       return `协同已暂停：「${who}」所需的桌面原生通道未连接，请在上方选择重试桌面原生或本轮改用命令行通道继续。`;
     }
-    return `阶段「${tm.checkpoint.completed_role_name || ''}」已完成，可点击上方「确认并继续」交由 @${tm.checkpoint.next_role_mention || '下一角色'}，或在下方补充说明。`;
+    return `阶段「${cp.completed_role_name || ''}」已完成，可点击上方「确认并继续」交由 @${cp.next_role_mention || '下一角色'}，或在下方补充说明。`;
   }
   if (tm.status === 'failed') {
     const errText = tm.last_error || '协同编排发生异常';
@@ -1899,6 +2051,7 @@ function teamStateSummaryText(task) {
     return `上次协同执行异常：${tm.last_error}`;
   }
   if (tm.final_gate_state?.status === 'pass') return '本轮协同已完成 · 终验已通过';
+  if (tm.final_gate_state?.status === 'accepted') return '本轮协同已完成 · 已人工采纳结果';
   if (tm.final_gate_state?.status === 'fuse_warning') return '终验门禁熔断 · 待人工裁决';
   if (tm.final_gate_state?.status === 'error') return '本轮报告已送达 · 终验门禁暂不可用';
   const label = [tm.name || '协同编队', tm.mode === 'pipeline' ? '顺序流水线' : tm.mode === 'dynamic' ? '智能主控' : ''].filter(Boolean).join(' · ');
@@ -1957,14 +2110,29 @@ function scrollToTeamServerMessage(msgIndex, highlight = false) {
   const key = `server-${msgIndex}`;
   const target = container.querySelector?.(`[data-scroll-key="${key}"]`)
     || [...(container.children || [])].find((el) => el?.dataset?.scrollKey === key || el?.dataset?.key === key);
-  if (target && typeof target.scrollIntoView === 'function') {
+  return scrollToTeamMessageElement(container, target, highlight);
+}
+
+function scrollToTeamMessageElement(container, target, highlight) {
+  if (typeof target?.scrollIntoView === 'function') {
+    const ancestors = [];
+    for (let node = target.parentNode; node && node !== container; node = node.parentNode) {
+      if (node.tagName === 'DETAILS') ancestors.push(node);
+    }
+    if (ancestors.some((node) => node.classList.contains('team-orchestration-group')) &&
+        container.classList?.contains('final-only-mode') && typeof setFinalOnly === 'function') {
+      setFinalOnly(false);
+    }
     const collapsible = target.tagName === 'DETAILS'
       ? target
       : target.querySelector?.('details.team-step-details, details.process-details');
-    if (collapsible && !collapsible.open) {
-      collapsible.open = true;
-      const fKey = collapsible.dataset?.foldKey;
-      if (fKey && typeof writeFoldExpanded === 'function') writeFoldExpanded(fKey, true);
+    if (collapsible) ancestors.unshift(collapsible);
+    for (const details of ancestors.reverse()) {
+      if (details.open) continue;
+      details.open = true;
+      const fKey = details.dataset?.foldKey;
+      if (fKey && !details.classList.contains('team-orchestration-group') &&
+          typeof writeFoldExpanded === 'function') writeFoldExpanded(fKey, true);
     }
     if (highlight && target.classList) {
       container._highlightedTeamGate?.classList.remove('team-gate-highlight');
@@ -1976,8 +2144,148 @@ function scrollToTeamServerMessage(msgIndex, highlight = false) {
         container._highlightedTeamGate = null;
       }, 1800);
     }
-    target.scrollIntoView({behavior: 'smooth', block: 'center'});
+    const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({behavior: reducedMotion ? 'instant' : 'smooth', block: 'center'});
+    return true;
   }
+  return false;
+}
+
+const pendingTeamGateRulings = new Set();
+
+function renderTeamGateRulingBar(task) {
+  let bar = $('team-gate-ruling-bar');
+  const gate = task?.team?.final_gate_state;
+  if ((typeof isShareGuest === 'function' && isShareGuest()) || !task?.team?.enabled ||
+      task.team.status === 'running' || gate?.status !== 'fuse_warning') {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  if (!bar) {
+    const card = $('composer-card');
+    if (!card) return;
+    const inner = card.closest?.('.composer-inner') || document.querySelector?.('.composer-inner');
+    bar = document.createElement('section');
+    bar.id = 'team-gate-ruling-bar';
+    bar.className = 'team-gate-ruling-bar';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', '终验门禁人工裁决');
+    bar.hidden = true;
+    if (inner?.insertBefore) inner.insertBefore(bar, card);
+    else if (card.insertBefore) card.insertBefore(bar, $('form') || null);
+    else card.prepend(bar);
+  }
+
+  const sid = task.session_id;
+  const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
+  const requestKey = JSON.stringify([epoch, sid, gate.round]);
+  const issues = Array.isArray(gate.hard_issues) ? gate.hard_issues : [];
+  const issueCount = Math.max(issues.length, Number(gate.hard_issue_count) || 0);
+  const signature = JSON.stringify([requestKey, gate.summary, issues.slice(0, 3), issueCount, gate.stagnation_stop_loss]);
+  if (!bar.hidden && bar._rulingSignature === signature) return;
+  bar._rulingSignature = signature;
+  bar.hidden = false;
+
+  const element = (tag, part, text = '') => {
+    const el = document.createElement(tag);
+    el.className = 'team-gate-ruling-' + part;
+    el.textContent = text;
+    return el;
+  };
+  const head = element('div', 'head');
+  const title = element('div', 'title');
+  const badge = gate.stagnation_stop_loss ? '止损熔断' : gate.round ? `第 ${gate.round} 轮` : '';
+  title.append(element('strong', 'label', '终验门禁熔断 · 待人工裁决'));
+  if (badge) title.append(element('span', 'badge', badge));
+  const locate = element('button', 'locate', '定位完整熔断卡 ↑');
+  locate.type = 'button';
+  head.append(title, locate);
+
+  const details = element('div', 'details');
+  const summary = formatGateSummaryForUser(gate.summary);
+  if (summary) details.append(element('p', 'summary', summary));
+  const list = element('ul', 'issues');
+  for (const issue of issues.slice(0, 3)) {
+    const item = formatGateSummaryForUser(issue?.item_text);
+    const reason = formatGateSummaryForUser(typeof issue === 'string' ? issue : issue?.reason);
+    const line = [...new Set([item, reason].filter(Boolean))].join('：');
+    if (line) list.append(element('li', 'issue', line));
+  }
+  if (list.children.length) details.append(list);
+  if (issueCount > 3) details.append(element('p', 'count', `等共 ${issueCount} 项`));
+
+  const actions = element('div', 'actions');
+  const accept = element('button', 'button is-primary', '采纳当前结果');
+  const rework = element('button', 'button', '按缺口继续返修');
+  accept.type = rework.type = 'button';
+  accept.dataset.gateAction = 'accept';
+  rework.dataset.gateAction = 'rework';
+  actions.append(accept, rework);
+  const error = element('div', 'error');
+  error.setAttribute('role', 'alert');
+  const setError = (message = '') => { error.textContent = message; error.hidden = !message; };
+  setError();
+  const setPending = () => {
+    accept.disabled = rework.disabled = pendingTeamGateRulings.has(requestKey);
+    actions.setAttribute('aria-busy', String(accept.disabled));
+  };
+  setPending();
+  bar._syncRulingPending = setPending;
+  bar.replaceChildren(head, details, actions, error);
+
+  locate.addEventListener('click', () => {
+    const messages = $('messages');
+    const cards = messages?.querySelectorAll?.('.team-gate-card.is-fuse');
+    if (cards?.length && scrollToTeamMessageElement(messages, cards[cards.length - 1], true)) {
+      setError();
+      return;
+    }
+    let index = serverMessages.length - 1;
+    for (; index >= 0; index--) {
+      const meta = serverMessages[index]?.team_meta;
+      if (meta?.gate_verdict === 'FUSE_WARNING' && (!gate.round || meta.round === gate.round)) break;
+    }
+    setError(index >= 0 && scrollToTeamServerMessage(index, true) ? '' : '熔断记录尚未显示，可在消息加载后重试。');
+  });
+
+  const submit = async (action) => {
+    if (pendingTeamGateRulings.has(requestKey)) return;
+    pendingTeamGateRulings.add(requestKey);
+    setPending();
+    setError();
+    const stillHere = () => selected === sid && !bar.hidden && bar._rulingSignature === signature;
+    const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch);
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/team`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({action: `gate_${action}`, gate_round: gate.round}),
+      });
+      const data = await readJson(response);
+      if (!response.ok || !data?.team) throw Error(data?.error || '提交裁决失败，请重试');
+      if (!sameComputer()) return;
+      const current = tasks.find(item => item.session_id === sid);
+      if (current) {
+        current.team = data.team;
+        if (String(current.last_error || '').startsWith('终验门禁熔断，待人工裁决。')) delete current.last_error;
+        if (data.team.status === 'running') current.status = 'running';
+        current.content_stamp = null;
+      }
+      if (stillHere()) bar.hidden = true;
+      if (typeof renderList === 'function') renderList(false, true);
+      if (selected === sid) {
+        showTask();
+        if (typeof refreshMessages === 'function') refreshMessages();
+      }
+      if (action === 'rework') refresh();
+    } catch (err) {
+      if (sameComputer() && stillHere()) setError(err.message || '提交裁决失败，请重试');
+    } finally {
+      pendingTeamGateRulings.delete(requestKey);
+      bar._syncRulingPending?.();
+    }
+  };
+  accept.addEventListener('click', () => submit('accept'));
+  rework.addEventListener('click', () => submit('rework'));
 }
 
 function teamGateFlowStatus(team, latestGate) {
@@ -1985,15 +2293,16 @@ function teamGateFlowStatus(team, latestGate) {
   const recorded = latestGate?.meta;
   const recordedStatus = String(recorded?.gate_verdict || '').toLowerCase();
   const status = live?.status || (team.status === 'running' && team.active_role_id === '__final_gate__'
-    ? 'running' : recordedStatus);
+    ? 'running' : team.status === 'running' ? '' : recordedStatus);
   const matchesEvent = status === recordedStatus && (!live?.round || live.round === recorded?.round);
   const gate = {...(matchesEvent ? recorded : {}), ...live};
   const round = `${gate.round || 1}/${gate.max_rejections ?? 2}`;
   const labels = {
     running: '终验核对中',
-    pass: '终验已通过',
+    pass: Array.isArray(gate.advisory_notes) && gate.advisory_notes.length > 0 ? '终验已通过（附提醒）' : '终验已通过',
     reject: `终验打回 ${round}${team.status === 'running' ? ' 返修中' : ''}`,
     fuse_warning: '终验熔断 · 待裁决',
+    accepted: '已人工采纳',
     error: '终验暂不可用',
   };
   if (!Object.hasOwn(labels, status)) return null;
@@ -2004,6 +2313,16 @@ function teamGateFlowStatus(team, latestGate) {
     subtext: [status === 'running' ? team.phase_label || '终验门禁核对中' : labels[status], model].filter(Boolean).join(' · '),
     host: gate.host || team.active_role_host || '',
     msgIndex: matchesEvent ? latestGate?.index : undefined,
+  };
+}
+
+function teamFlowHandoffArrow(handoff, fallbackTitle) {
+  const escalate = !!handoff?.escalate;
+  return {
+    type: 'arrow',
+    revise: handoff?.verdict === 'REVISE',
+    escalate,
+    title: escalate ? [TEAM_ESCALATE_LABEL, handoff.text].filter(Boolean).join(' · ') : (handoff?.text || fallbackTitle),
   };
 }
 
@@ -2039,6 +2358,7 @@ function buildTeamFlowModel(task, msgs) {
     } else if (meta.kind === 'handoff') {
       pendingHandoff = {
         verdict: meta.verdict || '',
+        escalate: isTeamEscalation(meta),
         text: String(m.text || '').trim(),
       };
     } else if (meta.kind === 'role_reply' && !meta.imported_baseline) {
@@ -2047,13 +2367,15 @@ function buildTeamFlowModel(task, msgs) {
       const rawDuration = Number(m.turn_metrics?.duration_ms || meta.turn_metrics?.duration_ms);
       const stepDurationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
       const rawIdx = Number(meta.instance_index);
-      const level = teamRoleLevel(meta) || roleById.get(meta.role_id)?.level || '';
+      const roleMeta = roleById.get(meta.role_id);
+      const level = teamRoleLevel(meta) || roleMeta?.level || '';
       executed.push({
         msgIndex: i,
         role_id: meta.role_id || '',
         role_name: meta.role_name || meta.mention || '成员',
         mention: meta.mention || meta.role_id || '',
-        host: meta.host || 'codex',
+        host: meta.host || roleMeta?.host || 'codex',
+        model: String(meta.model || roleMeta?.model || '').trim(),
         color: meta.color || '',
         harness: meta.actual_harness || meta.harness || '',
         level,
@@ -2081,20 +2403,24 @@ function buildTeamFlowModel(task, msgs) {
     }
   }
 
-  const totalTokens = executed.reduce((sum, step) => sum + (step.tokens > 0 ? step.tokens : 0), 0);
-  const totalDurationMs = executed.reduce((sum, step) => sum + step.duration_ms, 0);
+  let totalTokens = executed.reduce((sum, step) => sum + (step.tokens > 0 ? step.tokens : 0), 0);
+  const executedDurationMs = executed.reduce((sum, step) => sum + step.duration_ms, 0);
+  let totalDurationMs = executedDurationMs;
   const roleAggMap = new Map();
-  for (const step of executed) {
-    const key = step.role_id || step.mention || step.role_name;
+  function addRoleMetrics(step, active = false) {
+    const roleId = step.role_id || step.mention || step.role_name;
+    const key = JSON.stringify([roleId, step.host, step.model]);
     let agg = roleAggMap.get(key);
     if (!agg) {
       const roleMeta = roleById.get(step.role_id);
       agg = {
-        role_id: step.role_id || key,
+        agg_key: key,
+        role_id: roleId,
         role_name: step.role_name || roleMeta?.name || step.mention || '成员',
         mention: step.mention || roleMeta?.mention || '',
         color: String(step.color || roleMeta?.color || '').toLowerCase(),
-        host: step.host || roleMeta?.host || 'codex',
+        host: step.host,
+        model: step.model,
         level: step.level,
         phase_label: step.phase_label,
         tokens: 0,
@@ -2102,15 +2428,70 @@ function buildTeamFlowModel(task, msgs) {
         duration_ms: 0,
       };
       roleAggMap.set(key, agg);
-    } else if (agg.level !== step.level || agg.phase_label !== step.phase_label) {
-      // Keep the roster level once the role has mixed levels or actions in this turn.
+    } else if (!active && (agg.level !== step.level || agg.phase_label !== step.phase_label)) {
+      // Keep the roster level once the model has mixed levels or actions for this role.
       agg.level = roleById.get(agg.role_id)?.level || '';
       agg.phase_label = '';
     }
-    agg.tokens += step.tokens > 0 ? step.tokens : 0;
-    agg.hops += 1;
+    if (active) agg.active = true;
+    else agg.hops += 1;
+    agg.tokens += step.tokens;
     agg.duration_ms += step.duration_ms;
   }
+  for (const step of executed) addRoleMetrics(step);
+
+  const activeLiveMetricsBySlot = new Map();
+  if (tm.status === 'running') {
+    const nowMs = Date.now();
+    const liveMetrics = (
+      typeof currentTurnMetrics !== 'undefined' && currentTurnMetrics && typeof currentTurnMetrics === 'object'
+      && (typeof selected === 'undefined' || !selected || selected === task.session_id)
+    ) ? currentTurnMetrics : null;
+    const liveRoleList = Array.isArray(liveMetrics?.active_roles) ? liveMetrics.active_roles : [];
+    const parallelSlotsLive = activeParallelTeamRoles(tm);
+    const activeEntries = parallelSlotsLive.length > 0
+      ? parallelSlotsLive
+      : (tm.active_role_id && tm.active_role_id !== '__final_gate__'
+        ? [{
+          role_id: tm.active_role_id,
+          role_name: tm.active_role_name || roleById.get(tm.active_role_id)?.name || tm.active_role_id,
+          mention: roleById.get(tm.active_role_id)?.mention || tm.active_role_id,
+          color: roleById.get(tm.active_role_id)?.color || '',
+          host: tm.active_role_host || roleById.get(tm.active_role_id)?.host || 'codex',
+          model: String(tm.active_role_model || roleById.get(tm.active_role_id)?.model || '').trim(),
+          level: tm.active_role_level || teamRoleLevel(tm) || roleById.get(tm.active_role_id)?.level || '',
+          phase_label: tm.phase_label || '',
+          started_at: 0,
+        }]
+        : []);
+    const isSingleActive = activeEntries.length === 1;
+    for (const slot of activeEntries) {
+      if (!slot?.role_id || slot.role_id === '__final_gate__') continue;
+      const uniqueRole = !activeEntries.some((other) => other !== slot && other.role_id === slot.role_id);
+      const match = liveRoleList.find((item) => slot.slot_id && item.slot_id === slot.slot_id)
+        || (uniqueRole ? liveRoleList.find((item) => item.role_id === slot.role_id && (!slot.slot_id || !item.slot_id)) : null);
+      const startedSec = Number(match?.started_at || slot.started_at || 0);
+      let rawDurMs = 0;
+      if (Number.isFinite(startedSec) && startedSec > 0) {
+        rawDurMs = Math.max(0, nowMs - startedSec * 1000);
+      } else if (Number.isFinite(Number(match?.duration_ms)) && Number(match.duration_ms) > 0) {
+        rawDurMs = Number(match.duration_ms);
+      } else if (isSingleActive && Number.isFinite(Number(liveMetrics?.duration_ms)) && Number(liveMetrics.duration_ms) > executedDurationMs) {
+        rawDurMs = Math.max(0, Number(liveMetrics.duration_ms) - executedDurationMs);
+      }
+      const liveDurMs = rawDurMs >= 1000 ? Math.floor(rawDurMs / 1000) * 1000 : 0;
+      const rawTok = Number(match?.tokens ?? (isSingleActive ? liveMetrics?.total_tokens : 0));
+      const liveTok = Number.isFinite(rawTok) && rawTok > 0 ? Math.round(rawTok) : 0;
+      const slotKey = slot.slot_id || slot.role_id;
+      activeLiveMetricsBySlot.set(slotKey, {duration_ms: liveDurMs, tokens: liveTok});
+      if (liveDurMs > 0 || liveTok > 0) {
+        totalTokens += liveTok;
+        totalDurationMs += liveDurMs;
+        addRoleMetrics({...slot, tokens: liveTok, duration_ms: liveDurMs}, true);
+      }
+    }
+  }
+
   const roleTokenStats = totalTokens > 0
     ? [...roleAggMap.values()]
       .filter((item) => item.tokens > 0)
@@ -2123,19 +2504,31 @@ function buildTeamFlowModel(task, msgs) {
       .map((item) => ({...item, share: (item.duration_ms / totalDurationMs) * 100}))
       .sort((a, b) => (b.duration_ms - a.duration_ms) || (b.hops - a.hops) || String(a.role_name).localeCompare(String(b.role_name)))
     : [];
+  const modelAggMap = new Map();
+  for (const stat of roleAggMap.values()) {
+    const key = JSON.stringify([stat.host, stat.model]);
+    let agg = modelAggMap.get(key);
+    if (!agg) {
+      agg = {host: stat.host, model: stat.model, tokens: 0, duration_ms: 0};
+      modelAggMap.set(key, agg);
+    }
+    agg.tokens += stat.tokens;
+    agg.duration_ms += stat.duration_ms;
+  }
+  const modelStats = [...modelAggMap.values()];
+  const modelTokenStats = modelStats.filter((item) => item.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+    .map((item) => ({...item, share: (item.tokens / totalTokens) * 100}));
+  const modelDurationStats = modelStats.filter((item) => item.duration_ms > 0)
+    .sort((a, b) => b.duration_ms - a.duration_ms)
+    .map((item) => ({...item, share: (item.duration_ms / totalDurationMs) * 100}));
 
   const nodes = [];
   const visitedIds = new Set();
 
   for (const step of executed) {
     if (step.role_id) visitedIds.add(step.role_id);
-    if (nodes.length > 0) {
-      nodes.push({
-        type: 'arrow',
-        revise: step.incomingHandoff?.verdict === 'REVISE',
-        title: step.incomingHandoff?.text || '流转至下一角色',
-      });
-    }
+    if (nodes.length > 0) nodes.push(teamFlowHandoffArrow(step.incomingHandoff, '流转至下一角色'));
     const dur = formatFlowDuration(step.duration_ms);
     const tokText = step.tokens > 0 ? formatFlowTokens(step.tokens) : '';
     const stepShare = totalTokens > 0 && step.tokens > 0 ? (step.tokens / totalTokens) * 100 : 0;
@@ -2172,7 +2565,7 @@ function buildTeamFlowModel(task, msgs) {
       color: step.color,
       harness: step.harness,
       level: step.level,
-      phase_label: step.phase_label,
+      phase_label: step.incomingHandoff?.escalate ? TEAM_ESCALATE_LABEL : step.phase_label,
       verdict: step.verdict,
       tokens: step.tokens,
       share: stepShare,
@@ -2190,11 +2583,7 @@ function buildTeamFlowModel(task, msgs) {
     if (parallelSlots.length > 1) {
       activeParallelRoles = parallelSlots;
       if (nodes.length > 0) {
-        nodes.push({
-          type: 'arrow',
-          revise: pendingHandoff?.verdict === 'REVISE',
-          title: pendingHandoff?.text || '正在交接并行执行',
-        });
+        nodes.push(teamFlowHandoffArrow(pendingHandoff, '正在交接并行执行'));
       }
       parallelSlots.forEach((slot, idx) => {
         if (slot.role_id) visitedIds.add(slot.role_id);
@@ -2204,6 +2593,11 @@ function buildTeamFlowModel(task, msgs) {
         const chan = slot.harness === 'app' ? '桌面原生' : slot.harness === 'cli' ? 'CLI' : '';
         const slotLabel = formatParallelSlotLabel(slot);
         const scopeHint = formatScopePathsHint(slot.scope_paths);
+        const liveSlotMetric = activeLiveMetricsBySlot.get(slot.slot_id || slot.role_id);
+        const liveMetricParts = [];
+        if (liveSlotMetric?.duration_ms > 0) liveMetricParts.push(formatFlowDuration(liveSlotMetric.duration_ms));
+        if (liveSlotMetric?.tokens > 0) liveMetricParts.push(formatFlowTokens(liveSlotMetric.tokens));
+        const liveMetricText = liveMetricParts.join(' · ');
         nodes.push({
           type: 'node',
           state: 'active',
@@ -2221,8 +2615,8 @@ function buildTeamFlowModel(task, msgs) {
           harness: slot.harness,
           level: slot.level,
           phase_label: slot.phase_label,
-          subtext: slot.brief || (chan ? `${chan} · 并行中…` : '并行执行中…'),
-          title: [slotLabel, scopeHint, slot.brief || '并行执行中'].filter(Boolean).join(' · '),
+          subtext: [liveMetricText, slot.brief || (chan ? `${chan} · 并行中…` : '并行执行中…')].filter(Boolean).join(' · '),
+          title: [slotLabel, liveMetricText, scopeHint, slot.brief || '并行执行中'].filter(Boolean).join(' · '),
         });
       });
     } else {
@@ -2236,19 +2630,21 @@ function buildTeamFlowModel(task, msgs) {
       if (activeRoleObj && activeRoleObj.id !== '__final_gate__') {
         if (activeRoleObj.id) visitedIds.add(activeRoleObj.id);
         if (nodes.length > 0) {
-          nodes.push({
-            type: 'arrow',
-            revise: pendingHandoff?.verdict === 'REVISE',
-            title: pendingHandoff?.text || '正在交接执行',
-          });
+          nodes.push(teamFlowHandoffArrow(pendingHandoff, '正在交接执行'));
         }
         const chan = tm.active_harness === 'app' ? '桌面原生' : tm.active_harness === 'cli' ? 'CLI' : '';
         const slot = parallelSlots.find((entry) => entry.role_id === activeRoleObj.id);
         const level = slot?.level || tm.active_role_level || teamRoleLevel(tm) || activeRoleObj.level || '';
-        const phaseLabel = slot?.phase_label || teamActionLabel(tm, level);
+        const phaseLabel = pendingHandoff?.escalate ? TEAM_ESCALATE_LABEL : (slot?.phase_label || teamActionLabel(tm, level));
         const brief = slot?.brief || activeBrief;
         const phasePrefix = `${phaseLabel}：`;
         const detail = phaseLabel && brief.startsWith(phasePrefix) ? brief.slice(phasePrefix.length) : brief;
+        const liveSlotMetric = activeLiveMetricsBySlot.get(slot?.slot_id || activeRoleObj.id);
+        const liveMetricParts = [];
+        if (liveSlotMetric?.duration_ms > 0) liveMetricParts.push(formatFlowDuration(liveSlotMetric.duration_ms));
+        if (liveSlotMetric?.tokens > 0) liveMetricParts.push(formatFlowTokens(liveSlotMetric.tokens));
+        const liveMetricText = liveMetricParts.join(' · ');
+        const fallbackSub = detail && detail !== phaseLabel ? detail : (chan ? `${chan} · 执行中…` : '执行中…');
         nodes.push({
           type: 'node',
           state: 'active',
@@ -2260,20 +2656,25 @@ function buildTeamFlowModel(task, msgs) {
           harness: tm.active_harness || activeRoleObj.harness || '',
           level,
           phase_label: phaseLabel,
-          subtext: detail && detail !== phaseLabel ? detail : (chan ? `${chan} · 执行中…` : '执行中…'),
-          title: activeBrief || '当前正在执行',
+          subtext: liveMetricText ? `${liveMetricText} · ${fallbackSub}` : fallbackSub,
+          title: [liveMetricText, activeBrief || '当前正在执行'].filter(Boolean).join(' · '),
         });
       }
     }
   } else if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
-    const isHarnessPause = cp.kind === 'harness_unavailable' || !!cp.blocked_role_mention;
-    const pausedRoleId = cp.blocked_role_id || '';
+    const isHopLimitPause = cp.kind === 'hop_limit_guard';
+    const isConvergencePause = cp.kind === 'convergence_guard';
+    const isServiceRestart = cp.kind === 'service_restart';
+    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
+    const convergenceSubtext = cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
+    const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap' ? '安全上限触顶 · 待追加' : '预算触顶 · 待追加';
+    const pausedRoleId = cp.blocked_role_id || cp.next_role_id || '';
     const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === (cp.blocked_role_mention || cp.next_role_mention));
     const pausedLevel = teamRoleLevel(cp.routing_meta) || teamRoleLevel(cp) || teamRoleLevel(pausedRole);
     if (pausedRole?.id) visitedIds.add(pausedRole.id);
     if (nodes.length > 0) {
-      nodes.push({type: 'arrow', revise: false, title: '暂停等待处理'});
+      nodes.push(teamFlowHandoffArrow(pendingHandoff?.escalate ? pendingHandoff : null, '暂停等待处理'));
     }
     nodes.push({
       type: 'node',
@@ -2284,8 +2685,9 @@ function buildTeamFlowModel(task, msgs) {
       host: cp.blocked_host || pausedRole?.host || 'codex',
       color: pausedRole?.color || '',
       level: pausedLevel,
-      phase_label: teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel),
-      subtext: isHarnessPause ? '等待桌面端/切换 CLI' : '等待确认继续',
+      phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
+        : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
+      subtext: isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
       title: cp.reason || '当前阶段已暂停等待确认',
     });
   }
@@ -2335,9 +2737,10 @@ function buildTeamFlowModel(task, msgs) {
     if (nodes.length) nodes.push({type: 'arrow', title: '结单前复核'});
     nodes.push({
       type: 'node',
-      state: gate.status === 'running' ? 'active' : gate.status === 'pass' ? 'done' : 'paused',
+      state: gate.status === 'running' ? 'active' : ['pass', 'accepted'].includes(gate.status) ? 'done' : 'paused',
       role_id: '__final_gate__',
       role_name: '终验门禁',
+      display_label: gate.status === 'accepted' ? gate.label : undefined,
       gateStatus: gate.status,
       host: gate.host,
       msgIndex: gate.msgIndex,
@@ -2349,10 +2752,14 @@ function buildTeamFlowModel(task, msgs) {
   if (!effectivePlan?.length) {
     const standby = enabledRoles.filter((r) => !visitedIds.has(r.id));
     if (standby.length) {
+      const findRole = (key) => enabledRoles.find((r) => r.mention === key) || enabledRoles.find((r) => r.id === key);
+      const coordinator = tm.coordinator_role ? findRole(tm.coordinator_role) : null;
+      const entry = tm.entry_role ? findRole(tm.entry_role) : null;
       nodes.push({type: 'divider', label: '待命'});
       for (const r of standby) {
         const mention = teamRoleMention(r);
         const name = r.name || mention || '成员';
+        const routingLabel = r === coordinator ? '最高总控' : r === entry ? '一线入口' : '';
         nodes.push({
           type: 'node',
           state: 'standby',
@@ -2363,8 +2770,9 @@ function buildTeamFlowModel(task, msgs) {
           color: r.color,
           level: r.level || '',
           phase_label: teamActionLabel(r),
-          subtext: r.can_delegate ? '主控' : '按需委派',
-          title: `${name}${mention ? ` (@${mention})` : ''} · 待命`,
+          subtext: routingLabel ? [mention ? `@${mention}` : '', routingLabel].filter(Boolean).join(' · ')
+            : (r.can_delegate ? '主控' : '按需委派'),
+          title: `${name}${mention ? ` (@${mention})` : ''} · ${routingLabel ? `${routingLabel} · ` : ''}待命`,
         });
       }
     }
@@ -2395,7 +2803,19 @@ function buildTeamFlowModel(task, msgs) {
   } else if (tm.status === 'paused_checkpoint') {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
-    headline = `已暂停：等待「${who}」确认或连接桌面端`;
+    const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
+    if (cpKind === 'service_restart') {
+      headline = `重启恢复中：等待宿主就绪后自动从「${who}」续跑`;
+    } else if (cpKind === 'hop_limit_guard') {
+      headline = tm.checkpoint.hop_limit_kind === 'safety_cap'
+        ? `已暂停：本轮累计执行已达安全上限，待确认追加放行「${who}」`
+        : `已暂停：本轮非产出波次预算已达上限，待确认追加放行「${who}」`;
+    } else if (cpKind === 'convergence_guard') {
+      const stallLabel = tm.checkpoint.stall_kind === 'rework_loop' ? '返修未收敛' : '连续无进展';
+      headline = `已暂停：「${who}」${stallLabel}已止损，等待介入或放行`;
+    } else {
+      headline = `已暂停：等待「${who}」确认或连接桌面端`;
+    }
   } else if (tm.status === 'failed') {
     tone = 'failed';
     headline = `协同异常：${tm.last_error || '执行中断'}`;
@@ -2408,6 +2828,9 @@ function buildTeamFlowModel(task, msgs) {
   } else if (gate?.status === 'error') {
     tone = 'paused';
     headline = '本轮报告已送达 · 终验门禁暂不可用';
+  } else if (gate?.status === 'accepted') {
+    tone = 'done';
+    headline = '本轮协同已完成 · 已人工采纳结果';
   } else if (gate?.status === 'pass' || executed.length > 0) {
     tone = 'done';
     headline = gate?.status === 'pass' ? '本轮协同已完成 · 终验已通过' : `本轮协同已完成 · 共流转 ${executed.length} 棒`;
@@ -2434,8 +2857,10 @@ function buildTeamFlowModel(task, msgs) {
     revisionCount: Number(tm.revision_count || 0),
     totalTokens,
     roleTokenStats,
+    modelTokenStats,
     totalDurationMs,
     roleDurationStats,
+    modelDurationStats,
     activeRoles: activeParallelRoles,
     gate,
     nodes,
@@ -2521,6 +2946,7 @@ function buildTeamFlowNodesKey(nodes) {
     n.title || '',
     Array.isArray(n.scope_paths) ? n.scope_paths.join(',') : '',
     !!n.revise,
+    !!n.escalate,
     !!n.parallel,
     !!n.pending,
     n.label || '',
@@ -2528,7 +2954,13 @@ function buildTeamFlowNodesKey(nodes) {
   ]));
 }
 
-function renderTeamFlowMetricGroup(stats, metric, tones) {
+function teamFlowMetricHostIcon(host) {
+  const icon = hostIcon(host);
+  icon.classList.add('team-flow-token-host-icon');
+  return icon;
+}
+
+function renderTeamFlowMetricGroup(stats, metric, tones, modelStats = []) {
   const isDuration = metric === 'duration';
   const kind = `team-flow-${metric}`;
   const label = isDuration ? '耗时' : 'Token';
@@ -2544,7 +2976,8 @@ function renderTeamFlowMetricGroup(stats, metric, tones) {
   statList.className = `${kind}-list`;
 
   for (const stat of stats) {
-    const tone = tones.get(stat.role_id);
+    const tone = tones.get(stat.agg_key || stat.role_id);
+    const modelName = stat.model || providerName(stat.host);
     const shareText = formatFlowShare(stat.share);
     const compactText = isDuration ? formatFlowMinutes(stat.duration_ms) : formatFlowTokens(stat.tokens);
     const durText = formatFlowDuration(stat.duration_ms);
@@ -2553,7 +2986,7 @@ function renderTeamFlowMetricGroup(stats, metric, tones) {
       const exactTokens = typeof exactTokensText === 'function' ? exactTokensText(stat.tokens) : String(stat.tokens);
       detail = [durText, `${exactTokens} tok`].filter(Boolean).join(' · ');
     }
-    const tip = `${stat.role_name}${stat.mention ? ` (@${stat.mention})` : ''} · ${stat.hops} 棒 · ${detail} (${shareText})`;
+    const tip = `${stat.role_name}${stat.mention ? ` (@${stat.mention})` : ''} · ${stat.hops} 棒 · ${detail} (${shareText}) · ${modelName}`;
 
     const seg = document.createElement('span');
     seg.className = `${kind}-seg`;
@@ -2571,10 +3004,13 @@ function renderTeamFlowMetricGroup(stats, metric, tones) {
     const itemName = document.createElement('span');
     itemName.className = 'team-flow-token-name';
     itemName.textContent = stat.role_name;
+    const itemModel = document.createElement('span');
+    itemModel.className = 'team-flow-token-model';
+    itemModel.textContent = modelName;
     const itemVal = document.createElement('span');
     itemVal.className = 'team-flow-token-val';
     itemVal.textContent = `${compactText} (${shareText})`;
-    item.append(itemDot, itemName);
+    item.append(itemDot, teamFlowMetricHostIcon(stat.host), itemName, itemModel);
     appendTeamLevelBadge(item, stat.level);
     appendTeamActionBadge(item, stat.phase_label);
     item.append(itemVal);
@@ -2588,6 +3024,28 @@ function renderTeamFlowMetricGroup(stats, metric, tones) {
   }
 
   group.append(heading, segBar, statList);
+  if (modelStats.some((stat) => stat.model)) {
+    const rollup = document.createElement('div');
+    rollup.className = 'team-flow-model-rollup';
+    const caption = document.createElement('span');
+    caption.className = 'team-flow-model-caption';
+    caption.textContent = '按模型汇总';
+    rollup.append(caption);
+    for (const stat of modelStats) {
+      const pill = document.createElement('span');
+      pill.className = 'team-flow-model-pill';
+      const name = document.createElement('span');
+      name.className = 'team-flow-token-model';
+      name.textContent = stat.model || providerName(stat.host);
+      const value = document.createElement('span');
+      value.className = 'team-flow-token-val';
+      const compactText = isDuration ? formatFlowMinutes(stat.duration_ms) : formatFlowTokens(stat.tokens);
+      value.textContent = `${compactText} (${formatFlowShare(stat.share)})`;
+      pill.append(teamFlowMetricHostIcon(stat.host), name, value);
+      rollup.append(pill);
+    }
+    group.append(rollup);
+  }
   return group;
 }
 
@@ -2874,6 +3332,7 @@ function renderTeamAcceptanceBar(task) {
 }
 
 function renderTeamFlowBar(task) {
+  if (!task) renderTeamGateRulingBar(null);
   renderTeamAcceptanceBar(task);
   const conv = $('conversation');
   let bar = $('team-flow-bar');
@@ -2929,7 +3388,7 @@ function renderTeamFlowBar(task) {
   const showTrack = !collapsed && model.nodes.length > 0;
   const nodesKey = showTrack ? buildTeamFlowNodesKey(model.nodes) : '';
   const summaryKey = !collapsed && (model.roleTokenStats.length || model.roleDurationStats.length)
-    ? JSON.stringify([model.totalDurationMs, model.roleTokenStats, model.roleDurationStats])
+    ? JSON.stringify([model.roleTokenStats, model.roleDurationStats, model.modelTokenStats, model.modelDurationStats])
     : '';
   const activeRolesKey = Array.isArray(model.activeRoles) && model.activeRoles.length > 1
     ? JSON.stringify(model.activeRoles.map((r) => [
@@ -3092,8 +3551,8 @@ function renderTeamFlowBar(task) {
       for (const item of model.nodes) {
         if (item.type === 'arrow') {
           const arr = document.createElement('span');
-          arr.className = 'team-flow-arrow' + (item.revise ? ' is-revise' : item.parallel ? ' is-parallel' : item.pending ? ' is-pending' : '');
-          arr.textContent = item.revise ? '↺ 返修 →' : item.parallel ? '∥' : '→';
+          arr.className = 'team-flow-arrow' + (item.escalate ? ' is-escalate' : item.revise ? ' is-revise' : item.parallel ? ' is-parallel' : item.pending ? ' is-pending' : '');
+          arr.textContent = item.escalate ? `${TEAM_ESCALATE_LABEL} →` : item.revise ? '↺ 返修 →' : item.parallel ? '∥' : '→';
           arr.title = item.title || '';
           trackChildren.push(arr);
           continue;
@@ -3109,11 +3568,12 @@ function renderTeamFlowBar(task) {
         const nodeEl = document.createElement(isClickable ? 'button' : 'div');
         if (isClickable) nodeEl.type = 'button';
         nodeEl.className = `team-flow-node is-${item.state}`;
+        if (item.phase_label === TEAM_ESCALATE_LABEL) nodeEl.className += ' is-escalate';
         if (item.gateStatus) nodeEl.className += ` team-flow-gate-node gate-${item.gateStatus}`;
         if (item.color) nodeEl.dataset.tone = item.color;
         nodeEl.title = item.title || '';
         if (isClickable) {
-          nodeEl.addEventListener('click', () => scrollToTeamServerMessage(item.msgIndex, !!item.gateStatus));
+          nodeEl.addEventListener('click', () => scrollToTeamServerMessage(item.msgIndex, true));
         }
         const topLine = document.createElement('div');
         topLine.className = 'team-flow-node-top';
@@ -3164,11 +3624,12 @@ function renderTeamFlowBar(task) {
     const fallbackTones = ['#2563eb', '#059669', '#7c3aed', '#d97757', '#0f766e', '#db2777', '#d97706', '#dc2626', '#ea580c'];
     const tones = new Map();
     for (const stat of [...model.roleTokenStats, ...model.roleDurationStats]) {
-      if (!tones.has(stat.role_id)) tones.set(stat.role_id, stat.color || fallbackTones[tones.size % fallbackTones.length]);
+      const key = stat.agg_key || stat.role_id;
+      if (!tones.has(key)) tones.set(key, stat.color || fallbackTones[tones.size % fallbackTones.length]);
     }
     const groups = [];
-    if (model.roleTokenStats.length) groups.push(renderTeamFlowMetricGroup(model.roleTokenStats, 'token', tones));
-    if (model.roleDurationStats.length) groups.push(renderTeamFlowMetricGroup(model.roleDurationStats, 'duration', tones));
+    if (model.roleTokenStats.length) groups.push(renderTeamFlowMetricGroup(model.roleTokenStats, 'token', tones, model.modelTokenStats));
+    if (model.roleDurationStats.length) groups.push(renderTeamFlowMetricGroup(model.roleDurationStats, 'duration', tones, model.modelDurationStats));
     summary.hidden = false;
     summary._flowKey = summaryKey;
     summary.replaceChildren(...groups);

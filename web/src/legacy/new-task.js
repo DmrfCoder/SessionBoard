@@ -6,17 +6,22 @@ function renderHostChoice(){
     if(!button.querySelector('.host-icon'))button.prepend(hostIcon(button.dataset.host))
   }
   $('new-task-note').textContent=newTaskHost==='team'?'多 Agent 跨宿主协同模式：可自由组合 Antigravity（Carbon/Neon）、ChatGPT（GPT + Computer Use）与 Claude 角色，共享同一份工作区与上下文账本。':newTaskHost==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续；结构化提问与审批均会在看板展示。':newTaskHost==='antigravity'?(antigravityUsesCli()?'Antigravity 会话通过本机 agy CLI 直接启动并流式同步到看板，结构化提问也会在看板展示。':'Antigravity 会话通过官方 Sidecar (agentapi) 直接在桌面端创建原会话，沿用桌面端账号与订阅额度（可在设置中切换本机 Turbo CLI）。'):'Codex 会话通过本机 App Server 直接启动并同步到看板，可在对话草稿中自选初始模型与思考深度。'
+  if(newTaskHost==='trae')$('new-task-note').textContent='请在 TRAE IDE 中打开工作区并新建会话。看板可查看已有的 TRAE Worktree。'
 }
 
+let newTaskProjectsRequest=0;
 async function loadNewTaskProjects(){
   const projectSelect=$('project-select'),host=newTaskHost;
+  const request=++newTaskProjectsRequest,epoch=worktreeEpoch();
+  const stale=()=>request!==newTaskProjectsRequest||host!==newTaskHost||epoch!==worktreeEpoch()||$('new-task-modal').hidden;
   projectSelect.replaceChildren(new Option('正在读取项目…',''));
+  renderNewTaskWorktree();
   $('create-new-task').disabled=true;
   $('new-task-error').textContent='';
   try{
     const response=await fetch('/api/projects'+(hookQueuedProvider(host)?'?host='+encodeURIComponent(host):''),{cache:'no-store'});
     const data=await readJson(response);
-    if(host!==newTaskHost)return;
+    if(stale())return;
     if(!response.ok)throw Error(data.error||'读取项目失败');
     const projects=data.projects||[];
     newTaskProjects=projects;
@@ -26,7 +31,7 @@ async function loadNewTaskProjects(){
     if(newTaskRoot&&!preferred){
       folderView=null;
       $('folder-picker').hidden=false;
-      openFolder(newTaskRoot).then(ok=>{if(!ok)openFolder()});
+      openFolder(newTaskRoot).then(ok=>{if(ok===false&&!stale())openFolder()});
       renderFolderTrust()
     }else projectSelect.dispatchEvent(new Event('change'));
     if(host==='claude'){
@@ -34,9 +39,9 @@ async function loadNewTaskProjects(){
       const pending=(data.needsTrust||[]);
       if(pending.length)$('new-task-note').textContent+='\n未列出（需先在 Claude 里信任一次该文件夹）：'+pending.join('、');
     }
-    $('create-new-task').disabled=false
+    $('create-new-task').disabled=host==='trae'
   }catch(e){
-    if(host!==newTaskHost)return;
+    if(stale())return;
     projectSelect.replaceChildren(new Option('无法读取项目',''));
     $('create-new-task').disabled=true;
     $('new-task-error').textContent=e.message
@@ -50,15 +55,35 @@ function chosenFolder(){
 function renderFolderTrust(){
   const folder=chosenFolder();
   const needs=newTaskHost==='claude'&&!!folder&&(!!folder.newFolder||!folderView.claudeTrusted);
+  const trust=$('folder-trust');
+  const trustPath=folder?JSON.stringify([newTaskHost,folder.path,folder.newFolder]):'';
+  if(trust.dataset.path!==trustPath){
+    trust.checked=false;
+    trust.dataset.path=trustPath
+  }
   $('folder-trust-wrap').hidden=!needs;
-  $('folder-hint').textContent=!folder?'':'将在：'+folder.path+(folder.newFolder?'/'+folder.newFolder:'')
+  $('folder-hint').textContent=!folder?'':'将在：'+folder.path+(folder.newFolder?'/'+folder.newFolder:'');
+  renderNewTaskWorktree()
+}
+
+function renderNewTaskWorktree(){
+  const id=$('project-select').value;
+  const folder=chosenFolder();
+  const cwd=folder?.path||newTaskProjects.find(project=>project.projectId===id)?.rootPath;
+  newTaskWorktree=updateWorktreeChoice($('new-task-worktree'),newTaskWorktree,{
+    cwd,host:newTaskHost,newFolder:!!folder?.newFolder
+  })
 }
 
 async function openFolder(path){
+  const request=++folderRequest,epoch=worktreeEpoch();
+  folderView=null;
+  renderFolderTrust();
   $('folder-list').replaceChildren(Object.assign(document.createElement('div'),{className:'folder-empty',textContent:'正在读取…'}));
   try{
     const response=await fetch('/api/folders'+(path?'?path='+encodeURIComponent(path):''),{cache:'no-store'});
     const data=await readJson(response);
+    if(request!==folderRequest||epoch!==worktreeEpoch())return;
     if(!response.ok)throw Error(data.error||'读取文件夹失败');
     folderView=data;
     $('folder-current').textContent=data.path.replace(data.home,'~')||'~';
@@ -75,6 +100,7 @@ async function openFolder(path){
     renderFolderTrust();
     return true
   }catch(e){
+    if(request!==folderRequest||epoch!==worktreeEpoch())return;
     $('folder-list').replaceChildren(Object.assign(document.createElement('div'),{className:'folder-empty',textContent:e.message}));
     return false
   }
@@ -99,6 +125,8 @@ async function awaitNewSession(data){
 }
 
 function openNewTask(preset={}){
+  disposeWorktreeChoice(newTaskWorktree);
+  newTaskWorktree=null;
   if(preset.host)newTaskHost=preset.host;
   newTaskRoot=preset.root||'';
   $('folder-new-name').value='';

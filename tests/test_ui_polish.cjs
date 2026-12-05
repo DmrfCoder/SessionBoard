@@ -477,7 +477,7 @@ function createHarness({tasks = [], selected = null, withBindings = false} = {})
   return {scope, getEl, requests, copiedTexts, i18n};
 }
 
-test('Tatai.i18n exposes zh-CN dictionary, interpolation, and covers all legacy uiText keys', () => {
+test('Tatai.i18n exposes zh-CN dictionary, interpolation, and covers all legacy uiText keys', async () => {
   const i18n = loadBuiltI18n();
   assert.equal(i18n.locale, 'zh-CN');
   assert.equal(i18n.t('sidebar.pinnedGroup'), '已置顶');
@@ -491,13 +491,15 @@ test('Tatai.i18n exposes zh-CN dictionary, interpolation, and covers all legacy 
     assert.equal(i18n.has(`tools.kinds.${kind}`), true, `missing tools.kinds.${kind}`);
   }
 
-  // Every static uiText('key', ...) key in web/src/legacy/ must exist in zh-CN.js
+  // Check new source keys before the bundled dashboard is rebuilt.
+  const {createI18n} = await import('../web/src/i18n/index.js');
+  const sourceI18n = createI18n();
   const legacyDir = path.join(ROOT, 'web/src/legacy');
   const missing = [];
   for (const file of fs.readdirSync(legacyDir).filter(f => f.endsWith('.js'))) {
     const src = fs.readFileSync(path.join(legacyDir, file), 'utf8');
     for (const m of src.matchAll(/\buiText\(\s*'([a-zA-Z0-9_.]+)'\s*,/g)) {
-      if (!i18n.has(m[1])) missing.push(`${file}: ${m[1]}`);
+      if (!sourceI18n.has(m[1])) missing.push(`${file}: ${m[1]}`);
     }
   }
   assert.deepEqual(missing, [], `missing i18n keys: ${missing.join(', ')}`);
@@ -715,6 +717,125 @@ test('code blocks render language + copy button, collapse > 28 lines, and keep u
   procFoldBtn.dispatch('click');
   assert.equal(procText.classList.contains('is-collapsed'), false);
   assert.equal(procFoldBtn.textContent, '收起');
+});
+
+const MERMAID_DATA_URL = 'data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E';
+
+test('Mermaid flowchart previews by default, toggles source and folding, zooms, copies, and remembers the view', async () => {
+  const sessionId = 'cccc0003-0000-4000-8000-000000000003';
+  const h = createHarness({selected: sessionId, tasks: [{session_id: sessionId, provider: 'codex'}]});
+  const rawCode = 'flowchart TD\n' + Array.from({length: 30}, (_, i) => `  A${i} --> A${i + 1}`).join('\n') + '\n';
+  const renderCalls = [];
+  const lightboxCalls = [];
+  h.scope.Tatai.mermaid = {
+    render(source) {
+      renderCalls.push(source);
+      return {ok: true, dataUrl: MERMAID_DATA_URL, width: 640.4, height: 480.6};
+    },
+  };
+  h.scope.openLightbox = (...args) => lightboxCalls.push(args);
+  h.scope.serverMessages = [{role: 'assistant', phase: 'final_answer', text: '```mermaid\n' + rawCode + '```'}];
+  h.scope.renderConversation();
+
+  const messages = h.getEl('messages');
+  const wrap = messages.querySelector('.code-block-wrap');
+  const bar = wrap.querySelector('.code-block-bar');
+  const actions = bar.querySelector('.code-block-actions');
+  const viewSwitch = actions.querySelector('.mermaid-view-switch');
+  const [previewBtn, sourceBtn] = viewSwitch.querySelectorAll('.mermaid-view-btn');
+  const zoomBtn = actions.querySelector('.mermaid-zoom-btn');
+  const copyBtn = actions.querySelector('.code-copy-btn');
+  const stage = wrap.querySelector('.mermaid-preview-stage');
+  const trigger = stage.querySelector('.mermaid-preview-trigger');
+  const img = trigger.querySelector('img.mermaid-preview-img');
+  const pre = wrap.querySelector('pre');
+  const foldBtn = wrap.querySelector('.code-fold-toggle');
+
+  assert.deepEqual(renderCalls, [rawCode]);
+  assert.equal(wrap.classList.contains('has-mermaid-preview'), true);
+  assert.equal(bar.querySelector('.code-block-lang').textContent, 'mermaid · 流程图');
+  assert.deepEqual(actions.children, [viewSwitch, zoomBtn, copyBtn]);
+  assert.equal(viewSwitch.getAttribute('role'), 'group');
+  assert.equal(viewSwitch.getAttribute('aria-label'), '切换流程图预览与源码');
+  assert.equal(previewBtn.textContent, '预览');
+  assert.equal(sourceBtn.textContent, '源码');
+  assert.equal(img.src, MERMAID_DATA_URL);
+  assert.equal(img.alt, 'Mermaid 流程图预览');
+  assert.equal(img.decoding, 'async');
+  assert.equal(img.getAttribute('width'), '640');
+  assert.equal(img.getAttribute('height'), '481');
+
+  const assertView = (view) => {
+    const isPreview = view === 'preview';
+    assert.equal(wrap.dataset.mermaidView, view);
+    assert.equal(wrap.classList.contains('is-mermaid-preview'), isPreview);
+    assert.equal(stage.hidden, !isPreview);
+    assert.equal(pre.hidden, isPreview);
+    assert.equal(zoomBtn.hidden, !isPreview);
+    assert.equal(foldBtn.hidden, isPreview);
+    assert.equal(previewBtn.classList.contains('is-active'), isPreview);
+    assert.equal(sourceBtn.classList.contains('is-active'), !isPreview);
+    assert.equal(previewBtn.getAttribute('aria-pressed'), String(isPreview));
+    assert.equal(sourceBtn.getAttribute('aria-pressed'), String(!isPreview));
+  };
+  assertView('preview');
+  sourceBtn.dispatch('click');
+  assertView('source');
+  assert.equal(wrap.classList.contains('is-collapsed'), true);
+  foldBtn.dispatch('click');
+  assert.equal(wrap.classList.contains('is-collapsed'), false);
+  previewBtn.dispatch('click');
+  assertView('preview');
+
+  trigger.dispatch('click');
+  zoomBtn.dispatch('click');
+  assert.deepEqual(lightboxCalls, [[MERMAID_DATA_URL, img.alt], [MERMAID_DATA_URL, img.alt]]);
+  copyBtn.dispatch('click');
+  await new Promise(setImmediate);
+  assert.deepEqual(h.copiedTexts, [rawCode]);
+  assert.equal(copyBtn.textContent, '已复制');
+  clearTimeout(copyBtn.resetTimer);
+
+  sourceBtn.dispatch('click');
+  h.scope.messageNodes.clear();
+  h.scope.renderConversation();
+  const restoredWrap = messages.querySelector('.code-block-wrap');
+  assert.notEqual(restoredWrap, wrap);
+  assert.equal(restoredWrap.dataset.mermaidView, 'source');
+  assert.equal(restoredWrap.querySelector('pre').hidden, false);
+  assert.equal(restoredWrap.querySelector('.mermaid-preview-stage').hidden, true);
+  assert.equal(restoredWrap.querySelector('.code-fold-toggle').hidden, false);
+  assert.deepEqual(renderCalls, [rawCode, rawCode]);
+});
+
+test('Markdown file preview supports uppercase MMD fences', () => {
+  const {scope} = createHarness();
+  scope.Tatai.mermaid = {render: () => ({ok: true, dataUrl: MERMAID_DATA_URL, width: 320, height: 180})};
+  const drawer = makeEl('div');
+  drawer.className = 'preview-markdown';
+  scope.renderMarkdown(drawer, '```MMD\nflowchart LR\nA --> B\n```', [], {inPreview: true});
+  assert.equal(drawer.querySelector('.code-block-wrap').dataset.mermaidView, 'preview');
+  assert.equal(drawer.querySelector('img.mermaid-preview-img').src, MERMAID_DATA_URL);
+});
+
+test('Mermaid fences retain ordinary code blocks when rendering is unsupported, throws, or is unavailable', () => {
+  const {scope} = createHarness();
+  const container = makeEl('div');
+  const renderers = [
+    {render: () => ({ok: false, reason: 'unsupported'})},
+    {render: () => { throw new Error('render failed'); }},
+    undefined,
+  ];
+  for (const mermaid of renderers) {
+    scope.Tatai.mermaid = mermaid;
+    scope.renderMarkdown(container, '```mermaid\nsequenceDiagram\n```');
+    const wrap = container.querySelector('.code-block-wrap');
+    assert.equal(wrap.classList.contains('has-mermaid-preview'), false);
+    assert.equal(wrap.querySelector('.mermaid-preview-stage'), null);
+    assert.equal(wrap.querySelector('.code-block-lang').textContent, 'mermaid');
+    assert.equal(wrap.querySelector('pre').hidden, false);
+    assert.ok(wrap.querySelector('.code-copy-btn'));
+  }
 });
 
 test('formal final_answer and user messages render in full without 48-line truncation while commentary and code blocks still fold', () => {
@@ -951,4 +1072,48 @@ test('running session with needs_input renders amber pending badge in list and i
   assert.equal(listEl.querySelectorAll('a.task').length, 0, '运行中 filter must not list paused needs_input task');
   h.scope.setStatusFilter('pending');
   assert.equal(listEl.querySelectorAll('a.task').length, 1, '待处理 filter must list needs_input task');
+});
+
+test('running view retains recently finished sessions in 刚完成 until read and navigated away or cleared', () => {
+  const tasks = [
+    {session_id: 'cccc0001-0000-4000-8000-000000000001', provider: 'antigravity', project_name: 'proj', title: '任务A', status: 'running', unread: false, updated_at: 300, last_activity_at: 300},
+    {session_id: 'cccc0002-0000-4000-8000-000000000002', provider: 'codex', project_name: 'proj', title: '任务B', status: 'running', unread: false, updated_at: 290, last_activity_at: 290},
+  ];
+  const h = createHarness({tasks});
+  h.scope.setStatusFilter('running');
+  const listEl = h.getEl('list');
+  assert.equal(listEl.querySelectorAll('a.task').length, 2);
+  assert.equal(listEl.querySelector('.recent-finished-group'), null);
+
+  // Task A finishes and becomes unread -> stays visible in 刚完成 section while 运行中 badge drops to 1
+  h.scope.tasks[0].status = 'completed';
+  h.scope.tasks[0].unread = true;
+  h.scope.tasks[0].updated_at = 310;
+  h.scope.renderList();
+  const runningBtn = listEl.querySelectorAll('.status-filter').find((b) => b.dataset.status === 'running');
+  assert.equal(runningBtn.querySelector('.filter-count')?.textContent, '1', 'badge counts only actively running tasks');
+  const recentGroup = listEl.querySelector('.recent-finished-group');
+  assert.ok(recentGroup, 'finished task must move into 刚完成 section');
+  assert.equal(recentGroup.querySelectorAll('a.task').length, 1);
+
+  // Selecting Task A and marking it read keeps it visible while selected
+  h.scope.selected = h.scope.tasks[0].session_id;
+  h.scope.tasks[0].unread = false;
+  h.scope.renderList();
+  assert.ok(listEl.querySelector('.recent-finished-group'), 'currently selected read task must not vanish under user cursor');
+
+  // Navigating away to Task B removes read Task A from 刚完成
+  h.scope.selected = h.scope.tasks[1].session_id;
+  h.scope.renderList();
+  assert.equal(listEl.querySelector('.recent-finished-group'), null, 'read task exits 刚完成 after user navigates away');
+
+  // Task B finishes unread -> appears in 刚完成, clicking 清空 clears it immediately
+  h.scope.tasks[1].status = 'completed';
+  h.scope.tasks[1].unread = true;
+  h.scope.selected = null;
+  h.scope.renderList();
+  const clearBtn = listEl.querySelector('.recent-finished-clear');
+  assert.ok(clearBtn, '清空 button must be rendered in 刚完成 header');
+  clearBtn.dispatch('click');
+  assert.equal(listEl.querySelector('.recent-finished-group'), null, '清空 button must clear 刚完成 section');
 });

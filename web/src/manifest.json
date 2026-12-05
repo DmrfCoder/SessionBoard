@@ -18,7 +18,8 @@
     "quota-usage.css",
     "teams.css",
     "shares.css",
-    "computers.css"
+    "computers.css",
+    "worktree.css"
   ],
   "legacy": [
     "base-path.js",
@@ -63,6 +64,7 @@
     "confirmation.js",
     "detail-bindings.js",
     "new-task.js",
+    "worktree.js",
     "new-task-bindings.js",
     "draft.js",
     "draft-composer.js",

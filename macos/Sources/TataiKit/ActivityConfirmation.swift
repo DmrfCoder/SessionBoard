@@ -14,6 +14,57 @@ public enum ActivityConfirmationDecision: Equatable, Sendable {
 @MainActor
 public protocol ActivityConfirmationPolicy: AnyObject {
     func confirm(action: ServiceInterruptAction, activity: ServiceActivity) async -> ActivityConfirmationDecision
+    func cancelPending()
+}
+
+public extension ActivityConfirmationPolicy {
+    func cancelPending() {}
+}
+
+/// Owns the lifetime of one asynchronous confirmation and its presentation.
+@MainActor
+public final class PendingActivityConfirmation {
+    private struct Request {
+        let continuation: CheckedContinuation<ActivityConfirmationDecision, Never>
+        let timer: Timer
+        let dismiss: () -> Void
+    }
+
+    private let timeout: TimeInterval
+    private var request: Request?
+
+    public init(timeout: TimeInterval = 60) {
+        self.timeout = timeout
+    }
+
+    public func wait(present: () -> Void, dismiss: @escaping () -> Void) async -> ActivityConfirmationDecision {
+        guard request == nil, !Task.isCancelled else { return .cancel }
+        return await withCheckedContinuation { continuation in
+            let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] timer in
+                let timerID = ObjectIdentifier(timer)
+                MainActor.assumeIsolated {
+                    guard let self, let request = self.request,
+                          ObjectIdentifier(request.timer) == timerID else { return }
+                    self.cancelPending()
+                }
+            }
+            request = Request(continuation: continuation, timer: timer, dismiss: dismiss)
+            RunLoop.main.add(timer, forMode: .common)
+            present()
+        }
+    }
+
+    public func resolve(_ decision: ActivityConfirmationDecision) {
+        guard let request else { return }
+        self.request = nil
+        request.timer.invalidate()
+        request.dismiss()
+        request.continuation.resume(returning: decision)
+    }
+
+    public func cancelPending() {
+        resolve(.cancel)
+    }
 }
 
 /// Always proceeds without prompting (used for `--headless`, signals, and automated runs).
@@ -57,6 +108,7 @@ public enum ActivityGuard {
         http: BoardHTTPClient?,
         policy: ActivityConfirmationPolicy
     ) async -> Bool {
+        guard !Task.isCancelled else { return false }
         switch phase {
         case .running, .starting:
             break
@@ -66,6 +118,7 @@ public enum ActivityGuard {
         guard let http else { return true }
         do {
             let response = try await http.get("/internal/service/activity")
+            guard !Task.isCancelled else { return false }
             guard response.status == 200, let activity = ServiceActivity.decode(response.body) else {
                 return true
             }
@@ -73,7 +126,7 @@ public enum ActivityGuard {
             return await policy.confirm(action: action, activity: activity) == .proceed
         } catch {
             // Unreachable service should never block the user from pausing or quitting.
-            return true
+            return !Task.isCancelled
         }
     }
 }

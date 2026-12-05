@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+from scripts import hook as codex_hook
 
 PATH=Path(__file__).resolve().parents[1]/'plugins/session-board/scripts/hook_client.py'
 spec=importlib.util.spec_from_file_location('session_board_hook_client',PATH)
@@ -73,6 +76,28 @@ class HookClientTest(unittest.TestCase):
         self.assertEqual(kwargs['env']['BOARD_DATA_DIR'],str(self.data))
         self.assertEqual(kwargs['env']['PLUGIN_DATA'],str(self.data))
         self.assertNotIn('CONTEXT_DATA_DIR',kwargs['env'])
+
+
+class CodexHookPostTests(unittest.TestCase):
+    def test_main_uses_event_post_timeout(self):
+        cases = (('UserPromptSubmit', 6.5), ('PreInvocation', 6.5), ('SessionStart', 3), ('Stop', 3))
+        service = SimpleNamespace(ensure_server=lambda **kwargs: True)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(codex_hook, 'DATA_DIR', Path(directory)), \
+                patch.dict(os.environ, {'TOWER_IGNORE_SESSION': '0', 'SESSION_BOARD_IGNORE': '0'}), \
+                patch.dict(sys.modules, {'service_control': service}):
+            (Path(directory) / 'token').write_text('test-token')
+            for event, timeout in cases:
+                payload = {'hook_event_name': event}
+                with self.subTest(event=event), \
+                        patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))), \
+                        patch.object(codex_hook.request, 'urlopen', return_value=io.BytesIO(b'{}')) as urlopen:
+                    codex_hook.main()
+                    urlopen.assert_called_once()
+                    request = urlopen.call_args.args[0]
+                    self.assertEqual(request.get_method(), 'POST')
+                    self.assertTrue(request.full_url.endswith('/internal/board-hooks'))
+                    self.assertEqual(urlopen.call_args.kwargs['timeout'], timeout)
 
 
 if __name__=='__main__':unittest.main()

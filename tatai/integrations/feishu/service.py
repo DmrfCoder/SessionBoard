@@ -1901,6 +1901,19 @@ class FeishuService:
                         _clear_settled_followup(self.board, sid)
                 except (BridgeError, ValueError):
                     resolved = False
+        if resolved:
+            try:
+                from tatai.core import teams as _teams
+                _teams.record_user_question_confirmation(
+                    sid,
+                    answers_map,
+                    questions=record.get('q_specs') or (record.get('card_data') or {}).get('questions'),
+                    source='feishu',
+                    provider=source,
+                    ticket_id=ticket_id,
+                )
+            except Exception:
+                pass
         return resolved
 
     def _handle_question_action(self, action):

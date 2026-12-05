@@ -1,10 +1,13 @@
 """Run the standalone HTTP surface without opening a real host or sending messages."""
 import base64
+from contextlib import closing
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +34,8 @@ from tatai import paths, storage
 import cli_turn_runner
 
 SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
+NATIVE_SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ad'
+WORKER_SID='01a13323-1f19-7ec2-af68-1fe2ce0cd6ac'
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7n8AAAAASUVORK5CYII=')
 
 
@@ -81,6 +86,177 @@ class BoardHTTPTest(unittest.TestCase):
         conn.request(method,path,body=data,headers=headers)
         response=conn.getresponse();raw=response.read();conn.close()
         return response.status,raw
+
+    def messages(self, sid=SID, query=''):
+        status, payload = self.call(f'/api/sessions/{sid}/messages{query}')
+        return status, json.loads(payload)
+
+    def test_messages_single_session_keeps_default_and_browser_cursor(self):
+        rollout = [
+            {'role': 'user', 'text': '原问题'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '工具过程'},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '单 Agent 结论'},
+        ]
+        with patch.object(web_routes, 'read_transcript', return_value={'messages': rollout, 'revision': 123}):
+            status, default = self.messages()
+            self.assertEqual(status, 200)
+            self.assertEqual(default['messages'], rollout)
+            self.assertNotIn('session_meta', default)
+            self.assertNotIn('start', default)
+            self.assertNotIn('pending_questions', default)
+            _, unchanged = self.messages(query=f"?since=3&rev=123&stamp={default['stamp']}")
+            self.assertTrue(unchanged['unchanged'])
+            _, tail = self.messages(query='?final_only=1&tail=1&include_meta=1')
+            self.assertEqual(tail['messages'], rollout[-1:])
+            self.assertEqual((tail['start'], tail['total']), (1, 2))
+            self.assertEqual(tail['session_meta'], {
+                'session_id': SID, 'native_session_id': SID, 'title': '测试会话',
+                'provider': 'codex', 'cwd': None, 'status': 'completed',
+                'team_enabled': False, 'team_has_history': False, 'team_mode': 'single',
+                'updated_at': 1, 'resolved_from': None,
+            })
+
+    def test_messages_final_only_retains_questions_and_current_process(self):
+        rollout = [
+            {'role': 'user', 'text': '第一轮'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '纯工具过程'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '请选择', 'tool_steps': [{'kind': 'question'}]},
+            {'role': 'assistant', 'phase': 'final_answer', 'text': '已确认'},
+            {'role': 'user', 'text': '第二轮'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '在处理'},
+            {'role': 'assistant', 'phase': 'commentary', 'text': '当前工具调用'},
+        ]
+        self.board.sessions[SID]['status'] = 'running'
+        pending = [{'id': 'q', 'questions': [{'question': '当前问题卡'}]}]
+        self.board.questions.get.return_value = {'pending': pending}
+        with patch.object(web_routes, 'read_transcript', return_value={'messages': rollout}):
+            status, data = self.messages(query='?final_only=1')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['messages'], rollout[:1] + rollout[2:])
+        self.assertEqual(data['pending_questions'], pending)
+        self.assertEqual((data['start'], data['total']), (0, 6))
+
+    def test_messages_final_only_keeps_unphased_answers_and_hides_unphased_tool_noise(self):
+        replies = [
+            {'role': 'assistant', 'text': '旧记录的回答'},
+            {'role': 'assistant', 'phase': None, 'text': '没有阶段的回答'},
+            {'role': 'assistant', 'phase': '', 'images': [{'url': '/answer.png'}]},
+        ]
+        noise = {'role': 'assistant', 'phase': None, 'text': ' ', 'tool_steps': [{'kind': 'read'}]}
+        with patch.object(web_routes, 'read_transcript', return_value={'messages': replies + [noise]}):
+            status, data = self.messages(query='?final_only=1')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['messages'], replies)
+
+    def test_messages_team_and_single_to_team_return_baseline_and_conclusions(self):
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        for sid, converted in [(SID, True), (WORKER_SID, False)]:
+            if converted:
+                teams.enable_team_session(
+                    sid, preset, data_dir=self.folder, bind_worker_sid=sid, bind_provider='codex',
+                    baseline_messages=[{'role': 'user', 'text': '单 Agent 原问题'},
+                                       {'role': 'assistant', 'text': '单 Agent 原回复'}],
+                )
+            else:
+                self.board.sessions[sid] = {**self.board.sessions[SID], 'session_id': sid, 'is_team_root': True}
+                teams.enable_team_session(sid, preset, data_dir=self.folder, virtual_root=True)
+            for kind, body in [('user', '追问'), ('role_reply', '子角色结论'), ('handoff', '交接'),
+                               ('checkpoint', '检查点'), ('user_confirmation', '用户作答'), ('gate', '终验')]:
+                teams.append_ledger_entry(sid, kind, body, role_id='coder', data_dir=self.folder)
+            status, data = self.messages(sid, '?final_only=1&include_meta=1')
+            self.assertEqual(status, 200)
+            baseline = ['单 Agent 原问题', '单 Agent 原回复'] if converted else []
+            self.assertEqual([m['text'] for m in data['messages']],
+                             baseline + ['追问', '子角色结论', '交接', '检查点', '用户作答', '终验'])
+            self.assertEqual(data['session_meta']['team_mode'], 'single_to_multi' if converted else 'multi')
+            self.assertTrue(data['session_meta']['team_enabled'])
+            self.assertTrue(data['session_meta']['team_has_history'])
+
+    def test_messages_unobserved_team_history_uses_readonly_ledger(self):
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        teams.enable_team_session(SID, preset, data_dir=self.folder, virtual_root=True)
+        teams.append_ledger_entry(SID, 'gate', '已归档的终验', data_dir=self.folder)
+        self.board.sessions.pop(SID)
+        with patch('tatai.core.team_orchestrator.read_raw_host_transcript') as native, \
+                patch('tatai.core.team_orchestrator.followup_outbox.reconcile') as reconcile:
+            status, data = self.messages(query='?include_meta=1&tail=5')
+        self.assertEqual(status, 200)
+        self.assertEqual([m['text'] for m in data['messages']], ['已归档的终验'])
+        self.assertEqual((data['start'], data['total']), (0, 1))
+        self.assertTrue(data['stamp'].startswith('team:'))
+        self.assertEqual((data['followup'], data['queued_messages'], data['outbox']), (None, [], []))
+        native.assert_not_called()
+        reconcile.assert_not_called()
+        self.assertNotIn(SID, self.board.sessions)
+
+        # Older releases could delete the team state and keep the ledger.
+        with closing(teams._open_db(self.folder, write=True)) as conn, conn:
+            conn.execute('DELETE FROM team_sessions WHERE root_session_id=?', (SID,))
+        status, legacy = self.messages()
+        self.assertEqual(status, 200)
+        self.assertEqual(legacy['messages'][0]['text'], '已归档的终验')
+
+    def test_messages_explicit_alias_is_unique_and_ignores_hidden_worker(self):
+        self.board.sessions[SID]['native_session_id'] = NATIVE_SID
+        self.board.sessions[WORKER_SID] = {**self.board.sessions[SID], 'session_id': WORKER_SID}
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        teams.enable_team_session(SID, preset, data_dir=self.folder)
+        teams.bind_worker_session(SID, 'coder', WORKER_SID, 'codex', NATIVE_SID, data_dir=self.folder)
+        self.assertEqual(self.messages(NATIVE_SID), (404, {'error': 'task not observed'}))
+        status, data = self.messages(NATIVE_SID, '?resolve_alias=1&include_meta=1')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['session_meta']['session_id'], SID)
+        self.assertEqual(data['session_meta']['resolved_from'], NATIVE_SID)
+        duplicate = '01a13323-1f19-7ec2-af68-1fe2ce0cd6ab'
+        self.board.sessions[duplicate] = {**self.board.sessions[SID], 'session_id': duplicate}
+        self.assertEqual(self.messages(NATIVE_SID, '?resolve_alias=1')[0], 404)
+        self.assertEqual(self.messages(SID, '?resolve_alias=1&include_meta=1')[1]['session_meta']['resolved_from'], None)
+
+    def test_messages_rejects_invalid_tail_and_reports_unknown_ids(self):
+        self.assertEqual(self.messages(NATIVE_SID, '?resolve_alias=1')[0], 404)
+        for value in ('', '0', '-1', 'abc', '1&tail=2'):
+            with self.subTest(value=value):
+                self.assertEqual(self.messages(query=f'?tail={value}')[0], 400)
+
+    def test_messages_guest_cannot_resolve_alias_or_read_private_metadata(self):
+        guest = web_auth.Principal(kind='share_guest', is_local=False, via='remote', device_id=None,
+                                   authenticated=True, share_session_id=SID, share_mode='view')
+        self.board.sessions[SID]['cwd'] = '/fixture/private'
+        other = {**self.board.sessions[SID], 'session_id': WORKER_SID, 'native_session_id': SID}
+        self.board.sessions[WORKER_SID] = other
+        with patch.object(web_handler.Handler, '_resolve_current_principal', return_value=(guest, None)):
+            status, data = self.messages(query='?include_meta=1&resolve_alias=1')
+            self.assertEqual(status, 200)
+            self.assertNotIn('session_meta', data)
+            self.board.sessions.pop(SID)
+            self.assertEqual(self.messages(query='?resolve_alias=1')[0], 404)
+
+    def test_messages_plugin_readers_use_the_board_api_and_canonical_id(self):
+        (self.folder / 'token').write_text(self.board.token, encoding='utf-8')
+        interpreter = self.folder / 'runtime' / 'interpreter'
+        interpreter.parent.mkdir(exist_ok=True)
+        interpreter.write_text(sys.executable + '\n', encoding='utf-8')
+        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        self.board.sessions[SID]['native_session_id'] = NATIVE_SID
+        teams.enable_team_session(SID, preset, data_dir=self.folder,
+                                  baseline_messages=[{'role': 'user', 'text': '切换前的问题'}])
+        teams.append_ledger_entry(SID, 'gate', '切换后的终验', data_dir=self.folder)
+        plugins = Path(__file__).resolve().parents[1] / 'plugins'
+        for name in ('session-board', 'session-board-antigravity', 'session-board-claude'):
+            with self.subTest(plugin=name):
+                scripts = plugins / name / 'scripts'
+                result = subprocess.run(
+                    ['/bin/sh', str(scripts / 'run-python.sh'), '-B', str(scripts / 'read_session.py'),
+                     SID, '--no-alias', '--format', 'json', '--all'],
+                    env={**os.environ, 'BOARD_DATA_DIR': str(self.folder), 'BOARD_PORT': str(self.port)},
+                    text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('ResourceWarning', result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(data['source'], 'http')
+                self.assertEqual(data['session_meta']['session_id'], SID)
+                self.assertEqual([m['text'] for m in data['messages']], ['切换前的问题', '切换后的终验'])
 
     def test_known_computers_merge_filter_and_persist_without_replacing_order(self):
         cookie = self.board.auth.session_cookie_header().split(';', 1)[0]

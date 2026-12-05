@@ -27,7 +27,9 @@ _DEFAULT_DATA_DIR = (
 
 DATA_DIR = Path(os.environ.get(_ENV_DATA_DIR) or _DEFAULT_DATA_DIR)
 BASE = 'http://127.0.0.1:' + os.environ.get(_ENV_PORT, _DEFAULT_PORT)
-EVENTS = {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop', 'Interrupt'}
+ENTRY_POST_TIMEOUT = 6.5
+ENTRY_TIMEOUT_EVENTS = {'UserPromptSubmit', 'PreInvocation'}
+EVENTS = ENTRY_TIMEOUT_EVENTS | {'SessionStart', 'PreToolUse', 'Stop', 'Interrupt'}
 
 
 def _spool_observation(event):
@@ -67,7 +69,8 @@ def main():
         req = request.Request(BASE + '/internal/board-hooks',
             data=json.dumps(event, ensure_ascii=False).encode(),
             headers={'Content-Type': 'application/json', 'X-Board-Token': token}, method='POST')
-        with request.urlopen(req, timeout=3) as response:
+        timeout = ENTRY_POST_TIMEOUT if event.get('hook_event_name') in ENTRY_TIMEOUT_EVENTS else 3
+        with request.urlopen(req, timeout=timeout) as response:
             result = json.load(response)
             posted = True
         if result.get('output'):

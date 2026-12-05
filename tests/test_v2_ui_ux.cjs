@@ -603,7 +603,7 @@ test('3. Detail ⋯ overflow menu exposes terminal command, open-app, session ID
   getEl('copy-session-id').dispatch('click');
   await Promise.resolve();
   await Promise.resolve();
-  assert.deepEqual(copied, ['native-abc-1234']);
+  assert.deepEqual(copied, [task.session_id]);
 
   if (getEl('detail-more-menu').hidden) getEl('detail-more-btn').dispatch('click');
   getEl('detail-archive-btn').dispatch('click');
@@ -618,6 +618,18 @@ test('3. Detail ⋯ overflow menu exposes terminal command, open-app, session ID
   const outsideTarget = makeEl('div');
   for (const fn of docListeners.get('pointerdown') || []) fn({target: outsideTarget});
   assert.equal(getEl('detail-more-menu').hidden, true);
+
+  const upgraded = {
+    session_id: '22222222-2222-4222-8222-222222222222',
+    native_session_id: '33333333-3333-4333-8333-333333333333',
+    provider: 'antigravity',
+    team: {enabled: true},
+  };
+  scope.tasks.push(upgraded);
+  scope.selected = upgraded.session_id;
+  getEl('copy-session-id').dispatch('click');
+  await Promise.resolve();
+  assert.deepEqual(copied, [task.session_id, upgraded.session_id]);
 });
 
 test('4. Mobile left-swipe on .task reveals swipe action tray while ignoring vertical scroll', async () => {

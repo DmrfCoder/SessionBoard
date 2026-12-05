@@ -20,9 +20,11 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai.core import goal_anchor, hook_bridge
+from tatai.core import archive_bridge, goal_anchor, hook_bridge, teams as _teams
 from tatai import identity, paths
-from tatai.core.dispatch import dispatch_ready_cli_followups, mark_awaiting_confirmation, resolve_board_session
+from tatai.core.dispatch import (
+    dispatch_ready_cli_followups, mark_awaiting_confirmation, resolve_board_session, wake_worktree_waiters,
+)
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
@@ -30,6 +32,7 @@ from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import image_prompt, with_reply_language
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
+from tatai.core.worktree_guard import evaluate_antigravity_tool_call
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.app import (
     _bind_antigravity_app_launch,
@@ -37,6 +40,8 @@ from tatai.hosts.antigravity.app import (
     cancel_antigravity_invocation,
     direct_bridge_available,
     dispatch_antigravity_sidecar_followup,
+    excluded_launch_conv_ids,
+    resolve_project_id_for_cwd,
     run_direct_agentapi_job,
     wake_antigravity_app,
 )
@@ -47,6 +52,10 @@ from tatai.hosts.antigravity.watch import COMPLETION_GRACE_SECONDS
 from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, mark_claude_stopped
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.handlers.worktree import (
+    WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, finish_antigravity_launch,
+    recover_antigravity_launch,
+)
 from tatai.web.limits import MAX_PROMPT_CHARS
 
 
@@ -160,6 +169,17 @@ class AntigravityHandlers:
         if not waits.resolve(session_id, 'question', ticket['id'], result):
             self.send_json(409, {'error': '此问题已回答或已过期，请刷新看板'})
             return
+        try:
+            from tatai.core import teams as _teams
+            _teams.record_user_question_confirmation(
+                session_id,
+                result,
+                source='board',
+                provider='antigravity',
+                ticket_id=ticket['id'],
+            )
+        except Exception:
+            pass
         with self.server.lock:
             _clear_settled_followup(self.server, session_id)
         svc = getattr(self.server, '_feishu_service', None)
@@ -240,6 +260,21 @@ class AntigravityHandlers:
                     live_task['needs_input'] = True
             self.send_json(503, {'error': f'提交答案并继续执行失败：{str(exc)[:300]}'})
             return
+        try:
+            from tatai.core import teams as _teams
+            desktop_answers = {
+                (item.get('question') or f'问题 {idx + 1}'): answers[f'q{idx}'].strip()
+                for idx, item in enumerate(pending_q['questions'])
+            }
+            _teams.record_user_question_confirmation(
+                session_id,
+                desktop_answers,
+                source='board_desktop',
+                provider='antigravity',
+                ticket_id=expected_qid,
+            )
+        except Exception:
+            pass
         svc = getattr(self.server, '_feishu_service', None)
         if svc is not None:
             svc.notify_question_answered(session_id)
@@ -308,6 +343,13 @@ class AntigravityHandlers:
             wait_seconds=wait_seconds,
             on_connect=_notify_connected,
         )
+        if job:
+            record = bound_worktree(
+                self.server, job.get('session_id'), launch_id=job.get('launch_id'),
+                native_id=job.get('native_session_id'),
+            )
+            if record and (project_id := resolve_project_id_for_cwd(record['repo_root'])):
+                job['project_id'] = project_id
         self.send_json(200, {'job': job})
 
     def handle_antigravity_sidecar_complete(self):
@@ -342,20 +384,29 @@ class AntigravityHandlers:
 
         try:
             apply_antigravity_job_result(self.server, job, result)
+            launch_id = job.get('launch_id')
+            if job['kind'] == 'new_conversation' and launch_id:
+                with self.server.lock:
+                    launch_info = dict(antigravity_launches(self.server).get(launch_id) or {})
+                if launch_info.get('session_id'):
+                    finish_antigravity_launch(self.server, launch_id, sid=launch_info['session_id'])
+                elif not result['ok'] and result.get('returncode') != 124:
+                    finish_antigravity_launch(self.server, launch_id, error=stderr or '启动 Antigravity 会话失败')
         finally:
             sidecar.notify_done(job_id)
         self.send_json(200, {'ok': True})
 
-    def handle_create_antigravity_session(self, payload):
+    def handle_create_antigravity_session(self, payload, *, launch=None):
         """Start a brand-new Antigravity session via App Sidecar (`agentapi`) or Turbo CLI (`agy -p`)."""
+        respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
-            images = draft_images(payload.get('draftId'), payload.get('image_ids'))
+            images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
         except ValueError:
-            self.send_json(400, {'error': '图片已失效，请重新添加后再发送'})
+            respond(400, {'error': '图片已失效，请重新添加后再发送'})
             return
         if not isinstance(prompt, str) or (not prompt.strip() and not images) or len(prompt) > MAX_PROMPT_CHARS:
-            self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
+            respond(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的任务内容'})
             return
         prompt = prompt.strip()
         transport_mode = get_antigravity_transport_mode()
@@ -367,42 +418,54 @@ class AntigravityHandlers:
             try:
                 cli_turn_runner.validate_model_effort('antigravity', model, None)
             except ValueError:
-                self.send_json(400, {'error': '不支持的模型名称'})
+                respond(400, {'error': '不支持的模型名称'})
                 return
         else:
             effort = payload.get('effort') or None
             try:
                 cli_turn_runner.validate_model_effort('antigravity', model, effort)
             except ValueError:
-                self.send_json(400, {'error': '不支持的模型或思考深度'})
+                respond(400, {'error': '不支持的模型或思考深度'})
                 return
         if payload.get('chat') is True:
             root = chat_folder()
         elif payload.get('folderPath') is not None:
             folder, new_name = payload.get('folderPath'), payload.get('newFolder')
             if folder_picker.inside_home(folder) is None:
-                self.send_json(400, {'error': '请选择个人目录下的文件夹'})
+                respond(400, {'error': '请选择个人目录下的文件夹'})
                 return
             try:
                 root = folder_picker.target_folder(folder, new_name)
             except (ValueError, OSError) as exc:
-                self.send_json(400, {'error': str(exc)[:200]})
+                respond(400, {'error': str(exc)[:200]})
                 return
         else:
             root = payload.get('projectId')
             if not isinstance(root, str) or folder_picker.inside_home(root) is None or not os.path.isdir(root):
-                self.send_json(400, {'error': '请选择有效的项目文件夹'})
+                respond(400, {'error': '请选择有效的项目文件夹'})
                 return
             root = os.path.realpath(root)
-        launch_id = str(uuid.uuid4())
+        launch_id = launch.reservation_id if launch else str(uuid.uuid4())
         title = (prompt or '查看图片').splitlines()[0][:120]
+        record = None
+        if launch:
+            root = launch.prepare(root, 'antigravity', title, channel=transport_mode)
+            if root is None:
+                return
+            record = launch.record
+        launch_binding = {'worktree_reservation_id': launch_id} if launch and (record or launch.waiter) else {}
         if transport_mode == 'app':
+            project_id = resolve_project_id_for_cwd(record['repo_root']) if record else None
+            if record and not project_id:
+                raise WorktreeRequestError('Antigravity 桌面端未找到主仓的已注册项目', 409)
             try:
                 paths = adopt_draft_images(images, launch_id)
                 prefix = f'请在工作目录 {root} 下处理以下任务：\n\n' if root and root != chat_folder() else ''
                 raw_prompt = prefix + image_prompt(prompt, paths, tool='read_file')
+                raw_prompt = antigravity_worktree_prompt(raw_prompt, record)
                 launch_req_id = 'launch_' + launch_id.replace('-', '')
                 envelope = antigravity_queue.delivery_text(raw_prompt, request_id=launch_req_id)
+                excluded_conv_ids = excluded_launch_conv_ids(launch_id=launch_id, texts=(envelope, prompt))
                 sidecar = antigravity_sidecar(self.server)
                 direct = direct_bridge_available()
                 connected = True if direct else sidecar.is_connected()
@@ -416,6 +479,8 @@ class AntigravityHandlers:
                         'prompt': prompt,
                         'launch_req_id': launch_req_id,
                         'transport': 'app_sidecar',
+                        'excluded_conv_ids': excluded_conv_ids,
+                        **launch_binding,
                     }
                     if model:
                         launch_entry['model'] = model
@@ -428,9 +493,11 @@ class AntigravityHandlers:
                             'kind': 'new_conversation',
                             'prompt': envelope,
                             'model': model,
-                            'cwd': root,
+                            'cwd': record['repo_root'] if record else root,
+                            **({'project_id': project_id} if project_id else {}),
                             'launch_id': launch_id,
                             'launch_req_id': launch_req_id,
+                            'exclude_ids': sorted(excluded_conv_ids),
                         },
                         timeout=SIDECAR_NEW_TIMEOUT,
                     )
@@ -442,6 +509,7 @@ class AntigravityHandlers:
                         model=model,
                         launch_id=launch_id,
                         launch_req_id=launch_req_id,
+                        exclude_ids=sorted(excluded_conv_ids),
                     )
                     if not connected:
                         wake_antigravity_app()
@@ -451,7 +519,7 @@ class AntigravityHandlers:
                         sidecar.remove_launch_request(launch_req_id)
                         with self.server.lock:
                             antigravity_launches(self.server).pop(launch_id, None)
-                        self.send_json(503, {
+                        respond(503, {
                             'error': (
                                 'Antigravity 桌面桥接未连接：请打开 Antigravity 桌面端，在左侧 Automations 面板启用「'
                                 + identity.ANTIGRAVITY_SIDECAR_TITLE + '」后再新建会话。'
@@ -459,20 +527,52 @@ class AntigravityHandlers:
                         })
                         return
                 elif not result.get('ok'):
+                    # Even if agentapi timed out (rc=124), Antigravity may have already started
+                    # the conversation and bound it via hook; avoid returning 503 and prompting a duplicate retry.
+                    with self.server.lock:
+                        bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
+                    if not bound_sid and result.get('returncode') == 124:
+                        for _ in range(16):
+                            time.sleep(0.05)
+                            with self.server.lock:
+                                bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
+                            if bound_sid:
+                                break
+                    if bound_sid:
+                        respond(201, {
+                            'threadId': bound_sid,
+                            'hostId': 'antigravity',
+                            'pending': False,
+                            'launchId': launch_id,
+                        })
+                        return
+                    if launch_binding and result.get('returncode') == 124:
+                        respond(201, {'threadId': None, 'hostId': 'antigravity', 'pending': True,
+                                      'launchId': launch_id})
+                        return
                     sidecar.remove_launch_request(launch_req_id)
                     with self.server.lock:
                         antigravity_launches(self.server).pop(launch_id, None)
                     err = (result.get('stderr') or result.get('stdout') or 'agentapi error').strip()[:240]
-                    self.send_json(503, {'error': 'Antigravity 创建会话失败：' + err})
+                    respond(503, {'error': 'Antigravity 创建会话失败：' + err})
                     return
                 else:
                     with self.server.lock:
                         bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
                     conv_id = result.get('conversation_id')
                     if not bound_sid and isinstance(conv_id, str) and UUID_TEXT.fullmatch(conv_id.lower()):
-                        bound_sid = _bind_antigravity_app_launch(self.server, launch_id, conv_id.lower())
+                        bound_sid = _bind_antigravity_app_launch(
+                            self.server, launch_id, conv_id.lower(), authoritative=False,
+                        )
+                    if not bound_sid:
+                        for _ in range(12):
+                            time.sleep(0.05)
+                            with self.server.lock:
+                                bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
+                            if bound_sid:
+                                break
                     if bound_sid:
-                        self.send_json(201, {
+                        respond(201, {
                             'threadId': bound_sid,
                             'hostId': 'antigravity',
                             'pending': False,
@@ -480,11 +580,11 @@ class AntigravityHandlers:
                         })
                         return
             except (RuntimeError, ValueError, OSError) as exc:
-                self.send_json(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
+                respond(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
                 return
             with self.server.lock:
                 bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
-            self.send_json(201, {
+            respond(201, {
                 'threadId': bound_sid,
                 'hostId': 'antigravity',
                 'pending': bound_sid is None,
@@ -499,15 +599,21 @@ class AntigravityHandlers:
             turn_id = f'agy-new-{launch_id[:8]}'
 
             def _bind_new_agy(native_id, active_runner):
+                if not isinstance(native_id, str) or native_id.lower() == launch_id.lower():
+                    return
+                native_id = native_id.lower()
                 sid = session_hosts.register('antigravity', native_id, root)
                 now = time.time()
                 with self.server.lock:
                     active_runner.root_session_id = sid
+                    prev_launch = antigravity_launches(self.server).get(launch_id) or {}
                     antigravity_launches(self.server)[launch_id] = {
+                        **prev_launch,
                         'session_id': sid,
+                        'bound_authoritative': True,
                         'cwd': root,
                         'images': [str(p) for p in paths],
-                        'created_at': now,
+                        'created_at': prev_launch.get('created_at') or now,
                     }
                     existing = self.server.sessions.get(sid) or {}
                     self.server.sessions[sid] = {
@@ -546,6 +652,7 @@ class AntigravityHandlers:
                         'bridge': active_runner,
                     }
                     persist_observed(self.server)
+                finish_antigravity_launch(self.server, launch_id, sid=sid)
 
             env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
             if _use_legacy_agy_cli():
@@ -599,15 +706,20 @@ class AntigravityHandlers:
                     'images': [str(p) for p in paths],
                     'created_at': time.time(),
                     'runner': runner,
+                    **launch_binding,
                 }
             runner.start()
             runner.session_ready.wait(timeout=2.5)
+            if launch_binding and not runner.native_session_id and runner.session_ready.is_set():
+                raise RuntimeError(getattr(runner, 'stream_error', None) or 'Antigravity 未返回会话 ID')
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            self.send_json(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
+            with self.server.lock:
+                antigravity_launches(self.server).pop(launch_id, None)
+            respond(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
             return
         with self.server.lock:
             bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
-        self.send_json(201, {
+        respond(201, {
             'threadId': bound_sid,
             'hostId': 'antigravity',
             'pending': bound_sid is None,
@@ -817,6 +929,22 @@ class AntigravityHandlers:
         audit('ok', tool)
         self.send_json(200, {'ok': True})
 
+    def _worktree_tool_denial(self, event, *session_ids):
+        if event['hook_event_name'] != 'PreToolUse' or event.get('cli_runner'):
+            return None
+        record = event.get('worktree_record') if 'worktree_record' in event else bound_worktree(
+            self.server, *session_ids, event.get('session_id'), event.get('root_session_id'),
+            launch_id=event.get('launch_id'), native_id=event.get('native_session_id'), include_inactive=True,
+        )
+        if record and record['worktree_path'] != record['repo_root']:
+            verdict = evaluate_antigravity_tool_call(
+                event.get('tool_name'), event.get('tool_input'),
+                repo_root=record['repo_root'], worktree_path=record['worktree_path'],
+            )
+            if not verdict['allow']:
+                return antigravity_queue.deny_tool_output(verdict['reason'])
+        return None
+
     def handle_antigravity_hook(self):
         try:
             import antigravity_hook_dispatch
@@ -854,8 +982,12 @@ class AntigravityHandlers:
                 if parent_changed:
                     _notify_antigravity_events(self.server)
                 event['subagent'] = True
+                mapped_root = None
                 if root_native_id:
-                    event['root_board_sid'] = session_hosts.canonical('antigravity', root_native_id)
+                    parent_sid = session_hosts.canonical('antigravity', root_native_id)
+                    event['root_board_sid'] = parent_sid
+                    mapped_root = cli_continuations.root_for_child(parent_sid, 'antigravity') or parent_sid
+                default_out = self._worktree_tool_denial(event, mapped_root) or default_out
                 policy = hook_bridge.request_policy(self.server, event)
                 output = hook_bridge.merge_output(event, default_out, policy)
                 self.send_json(200, {'output': output, 'wait': None, 'session_id': sid})
@@ -868,12 +1000,18 @@ class AntigravityHandlers:
                     _, found_req_id = antigravity_sessions.extract_board_followup(event['raw_last_user_input'])
                 if not found_req_id and event.get('transcript_path'):
                     found_req_id = antigravity_sessions.first_board_request_id(event['transcript_path'])
-                matched_launch = sidecar.lookup_launch_request(found_req_id) if found_req_id else None
+                matched_launch = (
+                    sidecar.lookup_launch_request(found_req_id)
+                    or recover_antigravity_launch(self.server, found_req_id)
+                ) if found_req_id else None
                 if matched_launch:
                     launch_id = matched_launch
                     event['launch_id'] = launch_id
                     if event.get('native_session_id'):
-                        _bind_antigravity_app_launch(self.server, launch_id, event['native_session_id'])
+                        bound_sid = _bind_antigravity_app_launch(
+                            self.server, launch_id, event['native_session_id'], authoritative=True,
+                        )
+                        finish_antigravity_launch(self.server, launch_id, sid=bound_sid)
             if launch_id:
                 with self.server.lock:
                     launch_info = antigravity_launches(self.server).get(launch_id)
@@ -890,16 +1028,67 @@ class AntigravityHandlers:
             )
             event['root_board_sid'] = root_sid
             event['is_child_continuation'] = is_child
-            with self.server.lock:
-                launches = antigravity_launches(self.server)
-                launch_info = launches.get(launch_id) if launch_id else next(
-                    (item for item in launches.values()
-                     if item.get('session_id') == sid and item.get('team_root_session_id')), None,
+            if not event.get('cli_runner'):
+                record = bound_worktree(
+                    self.server, sid, root_sid, event.get('root_session_id'),
+                    launch_id=launch_id, native_id=native_id, include_inactive=True,
                 )
+                event['worktree_record'] = record
+                if record:
+                    event['worktree_cwd'] = record['worktree_path']
+            # Worker history can precede the binding during cold start.
+            bound_team_root = _teams.root_for_worker_session(sid) or _teams.root_for_worker_session(root_sid)
+            bound_in_team_workers = False
+            if bound_team_root:
+                bound_team = _teams.get_team_session(bound_team_root) or {}
+                worker_sids = {
+                    worker.get('worker_session_id')
+                    for worker in (bound_team.get('workers') or {}).values()
+                    if isinstance(worker, dict)
+                }
+                bound_in_team_workers = sid in worker_sids or root_sid in worker_sids
+            delegation = None
+            with self.server.lock:
+                launch_info = None
+                if not bound_in_team_workers:
+                    launches = antigravity_launches(self.server)
+                    launch_info = launches.get(launch_id) if launch_id else next(
+                        (item for item in launches.values()
+                         if item.get('session_id') == sid and item.get('team_root_session_id')), None,
+                    )
                 if launch_info and launch_info.get('team_root_session_id'):
                     event.update(team_root_session_id=launch_info['team_root_session_id'],
                                  team_role_id=launch_info['team_role_id'])
+                    if 'team_is_coordinator' in launch_info:
+                        event['is_coordinator'] = launch_info['team_is_coordinator']
+                    archive_mode = launch_info.get('team_archive_mode')
+                    if archive_mode:
+                        event['archive_mode'] = archive_mode
+                        if root_sid and not launch_info.get('delegation_notified'):
+                            launch_info['delegation_notified'] = True
+                            launch_info['delegation_notified_sid'] = None
+                            delegation = {
+                                'root_session_id': launch_info['team_root_session_id'],
+                                'role_spec': launch_info.get('team_role_spec'),
+                                'archive_mode': archive_mode,
+                                'team_mode': launch_info.get('team_mode') or 'dynamic',
+                                'model': launch_info.get('model') or event.get('model') or '',
+                                'workspace': launch_info.get('cwd') or event.get('cwd') or '',
+                            }
                 hook_bridge.mark_board_stop(self.server, event, antigravity_stops(self.server))
+            if delegation is not None:
+                try:
+                    response = archive_bridge.notify_worker_delegation(
+                        root_sid, host='antigravity', harness='app', timeout=0.5, **delegation,
+                    )
+                except Exception:
+                    response = None
+                if isinstance(response, dict):
+                    with self.server.lock:
+                        # A resumed turn may already have superseded this cold-start receipt.
+                        if launch_info.get('delegation_notified_sid') is None:
+                            launch_info['delegation_response'] = response
+                            launch_info['delegation_notified_sid'] = root_sid
             if event['hook_event_name'] in {'PreInvocation', 'PostInvocation', 'Stop'}:
                 path = antigravity_sessions.find_transcript(event['native_session_id'], event.get('transcript_path'))
                 if path is not None:
@@ -948,6 +1137,8 @@ class AntigravityHandlers:
                 svc = getattr(self.server, '_feishu_service', None)
                 if svc is not None:
                     svc.trigger_scan()
+            if event['hook_event_name'] == 'Stop' and event.get('fully_idle') and not continuing:
+                wake_worktree_waiters(self.server)
             if dispatch_pending:
                 threading.Thread(target=dispatch_ready_cli_followups, args=(self.server,), daemon=True).start()
             self.send_json(200, {'output': output, 'wait': wait, 'session_id': root_sid})
@@ -966,6 +1157,9 @@ class AntigravityHandlers:
         cli_runner = bool(event.get('cli_runner')) or is_child
         default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
             antigravity_queue.allow_stop_output() if name == 'Stop' else {})
+        denial = self._worktree_tool_denial(event, root_sid)
+        if denial:
+            return (denial, None, False, None)
         if sid in self.server.excluded_sessions or root_sid in self.server.excluded_sessions:
             return (default_out, None, False, None)
         if event.get('transcript_path') and antigravity_sessions.is_subagent_transcript(event['transcript_path']):
@@ -1343,7 +1537,7 @@ class AntigravityHandlers:
                             current['title'] = title
                 launch_info = (antigravity_launches(self.server).get(event.get('launch_id')) or {}) if event.get('launch_id') else {}
                 launch_cwd = launch_info.get('cwd')
-                cwd = launch_cwd or event.get('cwd') or current.get('cwd')
+                cwd = event.get('worktree_cwd') or launch_cwd or event.get('cwd') or current.get('cwd')
                 current.update(provider='antigravity', native_session_id=event['native_session_id'], observed_by_board=True)
                 if event.get('launch_id'):
                     current['launch_id'] = event['launch_id']

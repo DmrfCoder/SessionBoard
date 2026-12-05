@@ -1,0 +1,869 @@
+"""Git worktrees owned by Tower and read-only inspection of external checkouts."""
+from collections import OrderedDict
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+
+from scripts import project_groups
+from tatai.storage.db import resolve_data_dir
+from tatai.storage.stores import get_worktree_store
+
+DEFAULT_THRESHOLDS = {
+    'max_checkout_bytes': 500 * 1024 * 1024,
+    'max_tracked_files': 20_000,
+    'max_disk_free_ratio': 0.10,
+    'min_remaining_disk_bytes': 10 * 1024 * 1024 * 1024,
+    'max_total_quota_bytes': 10 * 1024 * 1024 * 1024,
+}
+_ESTIMATE_CACHE = OrderedDict()
+_ESTIMATE_LOCK = threading.Lock()
+_TERMINAL_SESSIONS = {'completed', 'stopped', 'failed', 'cancelled', 'canceled', 'idle', 'archived'}
+_MERGE_MODES = {'auto', 'ff-only', 'merge', 'squash'}
+_GIT_CONTEXT = {
+    'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_NAMESPACE',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX',
+    'GIT_QUARANTINE_PATH', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE',
+    'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS',
+}
+
+
+class WorktreeError(RuntimeError):
+    """A Git operation could not complete safely."""
+
+
+def _git_env():
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_CONTEXT}
+    env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+    return env
+
+
+def _git(cwd, *args, check=True, timeout=30):
+    try:
+        result = subprocess.run(
+            ['git', '-C', os.fspath(cwd), *args], capture_output=True,
+            env=_git_env(), timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorktreeError(f'Git {args[0]} 执行失败：{exc}') from exc
+    if check and result.returncode:
+        message = result.stderr.decode('utf-8', 'replace').strip()
+        raise WorktreeError(message or f'Git {args[0]} 执行失败（{result.returncode}）')
+    return result
+
+
+@contextmanager
+def _git_stdout(cwd, *args, timeout=60):
+    """Stream large Git output and reap the process even when a reader stops early."""
+    try:
+        process = subprocess.Popen(
+            ['git', '-C', os.fspath(cwd), *args], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=_git_env(),
+        )
+    except OSError as exc:
+        raise WorktreeError(f'Git {args[0]} 执行失败：{exc}') from exc
+    timer = threading.Timer(timeout, process.kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield process
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+        process.stdout.close()
+        process.wait()
+
+
+def _output(cwd, *args, check=True):
+    return os.fsdecode(_git(cwd, *args, check=check).stdout).removesuffix('\n')
+
+
+def _commit(cwd, revision, *, check=True):
+    return _output(cwd, 'rev-parse', '--verify', '--end-of-options', revision + '^{commit}', check=check)
+
+
+def _branch(cwd):
+    return _output(cwd, 'symbolic-ref', '--quiet', 'HEAD', check=False).removeprefix('refs/heads/') or None
+
+
+def _checkouts(cwd):
+    result = _git(cwd, 'worktree', 'list', '--porcelain', '-z', check=False)
+    if result.returncode == 0:
+        blocks = (block.split(b'\0') for block in result.stdout.split(b'\0\0'))
+    else:
+        legacy = _git(cwd, 'worktree', 'list', '--porcelain')
+        blocks = (block.splitlines() for block in legacy.stdout.split(b'\n\n'))
+    for block in blocks:
+        if not block[0].startswith(b'worktree '):
+            continue
+        root = str(Path(os.fsdecode(block[0][9:])).resolve())
+        ref = next((os.fsdecode(line[7:]) for line in block if line.startswith(b'branch ')), None)
+        yield root, ref
+
+
+def _checkout_roots(cwd):
+    if not cwd:
+        return None, None
+    path = Path(cwd).expanduser().resolve()
+    if not path.is_dir():
+        return None, None
+    checkout = _output(path, 'rev-parse', '--show-toplevel', check=False)
+    if not checkout:
+        return None, None
+    checkout = str(Path(checkout).resolve())
+    common = _output(checkout, 'rev-parse', '--git-common-dir')
+    if common == '.git':
+        return checkout, checkout
+    main, _ = next(_checkouts(checkout), (checkout, None))
+    return main, checkout
+
+
+def resolve_repo_root(cwd):
+    """Return the primary checkout of a Git repository or None."""
+    return _checkout_roots(cwd)[0]
+
+
+def _worktrees_root(data_dir=None, store=None):
+    base = resolve_data_dir(data_dir if data_dir is not None else getattr(store, 'data_dir', None))
+    return base.expanduser().resolve() / 'worktrees'
+
+
+def _git_paths(output):
+    return [os.fsdecode(path) for path in output.split(b'\0') if path]
+
+
+def dirty_files(cwd):
+    """Read tracked and untracked changes without refreshing the on-disk index."""
+    status = _git(cwd, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all')
+    return [entry[3:] for entry in _git_paths(status.stdout)]
+
+
+def _operation_in_progress(cwd):
+    git_dir = Path(_output(cwd, 'rev-parse', '--absolute-git-dir'))
+    markers = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')
+    return any((git_dir / marker).exists() for marker in markers)
+
+
+def clear_worktree_estimate_cache():
+    with _ESTIMATE_LOCK:
+        _ESTIMATE_CACHE.clear()
+
+
+def _estimate_checkout(repo_root, commit):
+    key = repo_root, commit
+    now = time.monotonic()
+    with _ESTIMATE_LOCK:
+        cached = _ESTIMATE_CACHE.get(key)
+        if cached and now - cached[0] < 60:
+            _ESTIMATE_CACHE.move_to_end(key)
+            return cached[1]
+
+    file_count = size_bytes = 0
+    # Without -z, Git quotes newline and tab characters in file names. Only the
+    # fixed-width metadata before the first tab is needed here.
+    with _git_stdout(repo_root, 'ls-tree', '-r', '-l', commit) as process:
+        for line in process.stdout:
+            fields = line.partition(b'\t')[0].split()
+            if len(fields) == 4 and fields[1] == b'blob':
+                file_count += 1
+                size_bytes += int(fields[3])
+        if process.wait():
+            raise WorktreeError('无法估算 Git 检出体积')
+
+    result = file_count, size_bytes
+    with _ESTIMATE_LOCK:
+        _ESTIMATE_CACHE[key] = (time.monotonic(), result)
+        _ESTIMATE_CACHE.move_to_end(key)
+        if len(_ESTIMATE_CACHE) > 128:
+            _ESTIMATE_CACHE.popitem(last=False)
+    return result
+
+
+def _disk_free(root):
+    for candidate in (root, *root.parents):
+        try:
+            return shutil.disk_usage(candidate).free
+        except FileNotFoundError:
+            continue
+    raise WorktreeError('无法获取托管目录所在磁盘的可用空间')
+
+
+def _active_checkouts(repo_root, active_sessions, store):
+    main, isolated = [], []
+    registered = None
+    locations = {}
+    sessions = active_sessions.values() if isinstance(active_sessions, dict) else active_sessions or ()
+    for session in sessions:
+        if session.get('status') in _TERMINAL_SESSIONS:
+            continue
+        cwd = session.get('cwd') or session.get('worktree_path') or session.get('repo_root')
+        if not cwd:
+            continue
+        # Some App bridges keep the host session attached to the main project
+        # while executing in the Worktree bound to its board session ID.
+        if registered is None:
+            registered = {
+                row['session_id']: row for row in store.list_worktrees(
+                    repo_root=repo_root, status=('creating', 'active', 'ready_to_merge'),
+                ) if row['managed_by_tower']
+            }
+        sid = session.get('session_id') or session.get('id')
+        if sid in registered:
+            isolated.append(session)
+            continue
+        if cwd not in locations:
+            locations[cwd] = _checkout_roots(cwd)
+        main_root, checkout = locations[cwd]
+        if main_root == repo_root:
+            (main if checkout == repo_root else isolated).append(session)
+    return main, isolated
+
+
+def preflight_worktree(repo_root, *, base_ref=None, active_sessions=None, store=None,
+                       data_dir=None, thresholds=None):
+    """Estimate checkout size and classify same-repo sessions before any checkout."""
+    root = resolve_repo_root(repo_root)
+    if root is None:
+        return {'is_git_repo': False, 'default_enable_worktree': False, 'main_concurrency_warning': False}
+    store = store if store is not None else get_worktree_store(data_dir)
+    ref = base_ref or 'HEAD'
+    commit = _commit(root, ref)
+    file_count, size_bytes = _estimate_checkout(root, commit)
+    disk_free = _disk_free(_worktrees_root(data_dir, store))
+    managed_total = store.managed_total_bytes()
+    preference = store.get_repo_preference(root)
+    main, isolated = _active_checkouts(root, active_sessions, store)
+    dirt = dirty_files(root)
+    limits = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
+    reasons = []
+    if size_bytes >= limits['max_checkout_bytes']:
+        reasons.append('预计检出体积达到大仓阈值')
+    if file_count >= limits['max_tracked_files']:
+        reasons.append('预计检出文件数量达到大仓阈值')
+    ratio_exceeded = size_bytes > disk_free * limits['max_disk_free_ratio']
+    remaining_low = disk_free - size_bytes < limits['min_remaining_disk_bytes']
+    if ratio_exceeded:
+        reasons.append('预计检出体积超过可用磁盘空间的占比上限')
+    if remaining_low:
+        reasons.append('检出后可用磁盘空间低于最低余量')
+    if managed_total + size_bytes > limits['max_total_quota_bytes']:
+        reasons.append('创建后预计超过托管 Worktree 总配额')
+    force_confirm = ratio_exceeded or remaining_low
+    return {
+        'is_git_repo': True, 'repo_root': root, 'current_branch': _branch(root),
+        'base_ref': ref, 'base_commit': commit, 'tracked_file_count': file_count,
+        'estimated_checkout_bytes': size_bytes, 'disk_free_bytes': disk_free,
+        'managed_total_bytes': managed_total, 'main_dirty': bool(dirt), 'main_dirty_files': dirt,
+        'repo_preference': preference, 'active_main_sessions': main,
+        'active_worktree_sessions': isolated, 'default_enable_worktree': bool(main or isolated),
+        'main_concurrency_warning': bool(main), 'force_confirm_low_disk': force_confirm,
+        'needs_disk_confirm': force_confirm or bool(reasons and not preference),
+        'confirm_reasons': reasons, 'git_history_shared': True,
+    }
+
+
+def _repo_key(root):
+    return hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+
+
+def _mkdir_owned(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or path.stat().st_uid != os.getuid():
+        raise WorktreeError('托管 Worktree 目录的路径或所有者无效')
+
+
+@contextmanager
+def _repo_lock(repo_root, worktrees_root):
+    """Serialize Tower's mutations in one repository across board processes."""
+    _mkdir_owned(worktrees_root)
+    locks = worktrees_root / '.locks'
+    _mkdir_owned(locks)
+    fd = os.open(locks / _repo_key(repo_root), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _local_ref(branch):
+    return branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch
+
+
+def _local_branch(root, branch):
+    if not branch or branch.startswith('-'):
+        return None
+    ref = _local_ref(branch)
+    if _git(root, 'check-ref-format', ref, check=False).returncode == 0 and _commit(root, ref, check=False):
+        return ref.removeprefix('refs/heads/')
+    return None
+
+
+def _unique_branch(root, session_id, title):
+    short_id = re.sub(r'[^a-zA-Z0-9]', '', session_id)[:10] or uuid.uuid4().hex[:10]
+    slug = re.sub(r'[^a-z0-9]+', '-', (title or '').lower()).strip('-')[:40].rstrip('-') or 'session'
+    stem = f'tower/{short_id}-{slug}'
+    candidate = stem
+    used = set(_output(root, 'for-each-ref', '--format=%(refname)', 'refs/heads/tower').splitlines())
+    while any(ref == _local_ref(candidate) or ref.startswith(_local_ref(candidate) + '/') for ref in used):
+        candidate = f'{stem}-{uuid.uuid4().hex[:8]}'
+    return candidate
+
+
+def create_worktree(repo_root, *, session_id, title='', host='codex', channel=None,
+                    base_ref=None, store=None, data_dir=None, meta=None):
+    """Create a clean checkout pinned to the resolved base commit and persist its identity.
+
+    A successful result contains the store record plus `ok`. A failed Git
+    operation returns `ok=False` with an error and keeps a broken store record
+    if the session had already been reserved.
+    """
+    root = resolve_repo_root(repo_root)
+    if root is None:
+        return {'ok': False, 'error': '所选目录不属于 Git 仓库'}
+    store = store if store is not None else get_worktree_store(data_dir)
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError('session_id is required')
+    worktrees_root = _worktrees_root(data_dir, store)
+    with _repo_lock(root, worktrees_root):
+        existing = store.get_worktree(session_id)
+        if existing:
+            if (existing['repo_root'] == root and existing['status'] in ('active', 'ready_to_merge')
+                    and _valid_managed_checkout(existing, worktrees_root)):
+                return {**existing, 'ok': True}
+            return {'ok': False, 'error': '该会话已有 Worktree 记录', 'record': existing}
+
+        ref = base_ref or 'HEAD'
+        try:
+            commit = _commit(root, ref)
+            file_count, size_bytes = _estimate_checkout(root, commit)
+            branch = _unique_branch(root, session_id, title)
+        except WorktreeError as exc:
+            return {'ok': False, 'error': str(exc)}
+        bucket = worktrees_root / _repo_key(root)
+        _mkdir_owned(bucket)
+        path = bucket / uuid.uuid4().hex
+        metadata = {**(meta or {}), 'default_target_branch': _local_branch(root, ref) or _branch(root)}
+        row = store.create_worktree(
+            session_id, repo_root=root, worktree_path=str(path), branch_name=branch,
+            base_ref=ref, base_commit=commit, host=host, channel=channel, status='creating',
+            managed_by_tower=True, size_bytes=size_bytes, file_count=file_count, meta=metadata,
+        )
+        if row is None:
+            return {'ok': False, 'error': '该会话已有 Worktree 记录'}
+
+        result = None
+        try:
+            result = _git(root, 'worktree', 'add', '-b', branch, '--', str(path), commit,
+                          check=False, timeout=600)
+            if result.returncode:
+                raise WorktreeError(result.stderr.decode('utf-8', 'replace').strip() or 'Git Worktree 创建失败')
+            row = store.update_worktree(session_id, expected_status='creating', status='active')
+            if row is None:
+                raise WorktreeError('无法保存已创建的 Worktree')
+            return {**row, 'ok': True}
+        except Exception as exc:
+            cleanup_error = None
+            try:
+                registered = any(checkout == str(path) for checkout, _ in _checkouts(root))
+                if registered:
+                    _git(root, 'worktree', 'remove', '--force', '--', str(path))
+                elif path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                # Git can leave the new branch behind after checkout or hook failure.
+                if registered or (result is not None and
+                                  b'Preparing worktree (new branch ' in result.stderr and
+                                  b'already exists' not in result.stderr):
+                    _git(root, 'update-ref', '-d', '--', _local_ref(branch), commit)
+            except (WorktreeError, OSError) as rollback_exc:
+                cleanup_error = str(rollback_exc)
+            broken = store.update_worktree(
+                session_id, expected_status='creating', status='broken',
+                size_bytes=size_bytes if path.exists() else 0,
+                meta={**metadata, 'error': str(exc), 'cleanup_error': cleanup_error},
+            )
+            return {'ok': False, 'error': str(exc), 'record': broken}
+        finally:
+            project_groups.invalidate_git_root_cache()
+
+
+def inspect_external_worktree(cwd, *, data_dir=None):
+    """Describe a user-owned linked worktree without registering or modifying it."""
+    repo_root, checkout = _checkout_roots(cwd)
+    if not checkout or checkout == repo_root or Path(checkout).is_relative_to(_worktrees_root(data_dir)):
+        return None
+    return {
+        'repo_root': repo_root, 'worktree_path': checkout, 'branch_name': _branch(checkout),
+        'head_commit': _commit(checkout, 'HEAD'), 'managed_by_tower': False,
+    }
+
+
+def _checkout_from_record(record):
+    path = record['worktree_path']
+    root, checkout = _checkout_roots(path)
+    if not checkout or checkout != path or root != record['repo_root'] or root == checkout:
+        raise WorktreeError('Worktree 目录已丢失或与记录不符')
+    return path
+
+
+def _valid_managed_checkout(record, worktrees_root):
+    path = Path(record['worktree_path'])
+    if (not record.get('managed_by_tower') or not path.is_relative_to(worktrees_root)
+            or path.resolve() != path or path.parent != worktrees_root / _repo_key(record['repo_root'])):
+        return False
+    try:
+        return _branch(_checkout_from_record(record)) == record['branch_name']
+    except WorktreeError:
+        return False
+
+
+def _ancestor(cwd, ancestor, descendant):
+    result = _git(cwd, 'merge-base', '--is-ancestor', '--', ancestor, descendant, check=False)
+    if result.returncode > 1:
+        raise WorktreeError(result.stderr.decode('utf-8', 'replace').strip() or '无法判断 Git 提交关系')
+    return result.returncode == 0
+
+
+def _commit_list(cwd, *revisions):
+    result = _git(cwd, 'log', '-z', '--max-count=200', '--format=%H%x00%s', *revisions, '--')
+    fields = result.stdout.removesuffix(b'\0').split(b'\0') if result.stdout else []
+    return [{'commit': os.fsdecode(sha), 'subject': subject.decode('utf-8', 'replace')}
+            for sha, subject in zip(fields[::2], fields[1::2])]
+
+
+def _unprotected_commits(record, path, head, base):
+    meta = record.get('meta') or {}
+    root = record['repo_root']
+    protected = [base]
+    branches = {meta.get('default_target_branch'), meta.get('merged_target'), _branch(root)}
+    for branch in branches - {None, record.get('branch_name'), _branch(path)}:
+        ref_commit = _commit(root, _local_ref(branch), check=False)
+        if ref_commit:
+            protected.append(ref_commit)
+    merged_head, merged_commit, merged_target = (
+        meta.get('merged_head'), meta.get('merged_commit'), meta.get('merged_target'),
+    )
+    if merged_head and merged_commit and merged_target:
+        target = _commit(root, _local_ref(merged_target), check=False)
+        if target and _ancestor(root, merged_commit, target):
+            protected.append(merged_head)
+    return _commit_list(path, head, '--not', *protected, '--remotes')
+
+
+def get_worktree_status(record):
+    path = _checkout_from_record(record)
+    branch, head = _branch(path), _commit(path, 'HEAD')
+    base = record.get('base_commit') or head
+    behind, ahead = map(int, _output(path, 'rev-list', '--left-right', '--count', f'{base}...{head}').split())
+    dirt = dirty_files(path)
+    unmerged = _unprotected_commits(record, path, head, base)
+    file_count, disk_bytes = _estimate_checkout(record['repo_root'], head)
+    in_progress = _operation_in_progress(path)
+    return {
+        'branch_name': branch, 'head_commit': head, 'ahead_count': ahead, 'behind_count': behind,
+        'has_uncommitted': bool(dirt or in_progress), 'uncommitted_files': dirt,
+        'has_unmerged_unpushed': bool(unmerged), 'unmerged_commits': unmerged,
+        'operation_in_progress': in_progress, 'disk_bytes': disk_bytes,
+        'disk_bytes_estimated': True, 'file_count': file_count, 'status': record.get('status'),
+        'status_summary': 'dirty' if dirt or in_progress else 'unmerged_unpushed' if unmerged else 'clean',
+    }
+
+
+def _literal_path(file_path):
+    path = PurePosixPath(file_path)
+    if path.is_absolute() or '..' in path.parts or not path.parts or '\0' in file_path:
+        raise ValueError('file_path must be relative to the Worktree')
+    return path.as_posix()
+
+
+def _bounded_diff(path, commands, max_chars):
+    parts = []
+    remaining = max_chars
+    for args in commands:
+        with _git_stdout(path, *args) as process:
+            # Four bytes per Unicode character plus one to detect a longer stream.
+            limit = remaining * 4 + 1
+            data = process.stdout.read(limit)
+            value = data.decode('utf-8', 'replace')
+            parts.append(value[:remaining])
+            if len(value) > remaining or len(data) == limit:
+                return ''.join(parts), True
+            if process.wait() not in ((0, 1) if '--no-index' in args else (0,)):
+                raise WorktreeError('无法读取 Worktree Diff')
+            remaining -= len(value)
+    return ''.join(parts), False
+
+
+def get_worktree_diff(record, *, file_path=None, max_chars=120000):
+    path = _checkout_from_record(record)
+    base = record.get('base_commit') or _commit(path, 'HEAD')
+    target = _literal_path(os.fspath(file_path)) if file_path is not None else None
+    literal = [f':(top,literal){target}'] if target is not None else []
+    files, commands = [], []
+    common = ('-c', 'core.bigFileThreshold=8m', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames')
+    revisions_by_kind = (
+        ('committed', (base, 'HEAD')),
+        ('staged', ('--cached', 'HEAD')),
+        ('unstaged', ()),
+    )
+    for kind, revisions in revisions_by_kind:
+        names = _git_paths(_git(path, *common, '--name-only', '-z', *revisions, '--', *literal).stdout)
+        files.extend({'path': name, 'kind': kind} for name in names)
+        if names:
+            commands.append((*common, '--no-color', *revisions, '--', *literal))
+    untracked = _git(path, 'ls-files', '--others', '--exclude-standard', '-z', '--', *literal)
+    for name in _git_paths(untracked.stdout):
+        files.append({'path': name, 'kind': 'untracked'})
+        candidate = Path(path) / name
+        if (candidate.parent.resolve().is_relative_to(path)
+                and (candidate.is_symlink() or candidate.is_file())):
+            commands.append((*common, '--no-index', '--no-color', '--', '/dev/null', name))
+    diff, truncated = _bounded_diff(path, commands, max(0, min(int(max_chars), 1_000_000)))
+    return {
+        'base_commit': base, 'commits': _commit_list(path, f'{base}..HEAD'),
+        'files': files, 'diff': diff, 'truncated': truncated,
+    }
+
+
+def _legacy_merge_conflicts(root, base, target, head):
+    """Older Git can only prove trivial tree merges. Treat overlapping edits conservatively."""
+    conflicts, seen = [], set()
+    section = b''
+    overlap = {b'changed in both', b'added in both', b'removed in local', b'removed in remote'}
+    with _git_stdout(root, 'merge-tree', base, target, head) as process:
+        for line in process.stdout:
+            if not line.startswith(b' '):
+                section = line.rstrip(b'\n')
+            if section not in overlap:
+                continue
+            match = re.match(rb'^  (?:base|our|their)\s+[0-7]{6}\s+[0-9a-f]+\s+(.*)$', line)
+            if match and match[1] not in seen:
+                conflicts.append(os.fsdecode(match[1]))
+                seen.add(match[1])
+        if process.wait():
+            raise WorktreeError('旧版 Git 合并预检失败')
+    # The legacy command does not detect renames or all file/directory collisions.
+    # If either is present, require a modern preview before changing the target.
+    changed = []
+    for tip in (target, head):
+        renames = _git(root, 'diff', '--find-renames', '--diff-filter=R', '--name-only', '-z', base, tip, '--')
+        conflicts.extend(_git_paths(renames.stdout))
+        paths = _git(root, 'diff', '--no-renames', '--diff-filter=AMT', '--name-only', '-z', base, tip, '--')
+        changed.append(set(_git_paths(paths.stdout)))
+    target_paths, worktree_paths = changed
+    for paths, opposite in ((target_paths, worktree_paths), (worktree_paths, target_paths)):
+        for name in paths:
+            for parent in PurePosixPath(name).parents:
+                if parent.as_posix() in opposite:
+                    conflicts.append(name)
+                    conflicts.append(parent.as_posix())
+    return sorted(set(conflicts))
+
+
+def _merge_conflicts(root, base, target, head):
+    result = _git(root, 'merge-tree', '--write-tree', '--name-only', '-z', target, head, check=False)
+    if result.returncode == 0:
+        return [], False
+    if result.returncode == 1 and result.stdout:
+        # Tree object, NUL-separated conflict names, then a blank field and messages.
+        fields = result.stdout.split(b'\0')
+        files = []
+        for field in fields[1:]:
+            if not field:
+                break
+            files.append(os.fsdecode(field))
+        return list(dict.fromkeys(files)), True
+    if b'unknown option' in result.stderr or b'usage: git merge-tree' in result.stderr:
+        files = _legacy_merge_conflicts(root, base, target, head)
+        return files, bool(files)
+    raise WorktreeError(result.stderr.decode('utf-8', 'replace').strip() or 'Git 合并预检失败')
+
+
+def preview_merge(record, *, target_branch=None, mode='auto'):
+    """Check mergeability without writing any checkout or index."""
+    if mode not in _MERGE_MODES:
+        raise ValueError(f'Unsupported merge mode: {mode}')
+    root = record['repo_root']
+    blockers = []
+    result = {
+        'can_merge': False, 'can_fast_forward': False, 'blockers': blockers, 'conflict_files': [],
+        'target_branch': target_branch, 'target_checked_out_in_main': False, 'mode': mode,
+    }
+    try:
+        checkout = _checkout_from_record(record)
+        worktree_branch = _branch(checkout)
+        if not worktree_branch or worktree_branch != record.get('branch_name'):
+            blockers.append('worktree_branch_changed')
+        if dirty_files(checkout) or _operation_in_progress(checkout):
+            blockers.append('worktree_dirty')
+
+        meta = record.get('meta') or {}
+        requested = target_branch or meta.get('default_target_branch') or _branch(root)
+        branch = _local_branch(root, requested)
+        result['target_branch'] = branch or requested
+        if not branch or branch == worktree_branch or branch == record.get('branch_name'):
+            blockers.append('invalid_target_branch')
+            return result
+
+        target_ref = _local_ref(branch)
+        in_main = _output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) == target_ref
+        result['target_checked_out_in_main'] = in_main
+        if in_main and (dirty_files(root) or _operation_in_progress(root)):
+            blockers.append('main_repo_dirty')
+
+        target, head = _commit(root, target_ref), _commit(checkout, 'HEAD')
+        ff = _ancestor(root, target, head)
+        already_merged = _ancestor(root, head, target)
+        if (not already_merged and meta.get('merged_target') == branch
+                and meta.get('merged_head') == head and meta.get('merged_commit')):
+            already_merged = _ancestor(root, meta['merged_commit'], target)
+        effective_mode = ('ff-only' if ff else 'merge') if mode == 'auto' else mode
+        result.update(
+            can_fast_forward=ff, target_commit=target, head_commit=head,
+            effective_mode=effective_mode, already_merged=already_merged,
+        )
+        if not already_merged:
+            if mode == 'ff-only' and not ff:
+                blockers.append('not_fast_forward')
+            if any(path != root and ref == target_ref for path, ref in _checkouts(root)):
+                blockers.append('target_checked_out_in_other_worktree')
+            if not in_main and effective_mode != 'ff-only':
+                blockers.append('target_requires_checkout')
+
+            if not ff:
+                base = _output(root, 'merge-base', target, head, check=False)
+                if not base:
+                    blockers.append('unrelated_histories')
+                else:
+                    files, conflicted = _merge_conflicts(root, base, target, head)
+                    result['conflict_files'] = files
+                    if conflicted:
+                        blockers.append('merge_conflict')
+    except WorktreeError as exc:
+        blockers.append('git_error')
+        result['error'] = str(exc)
+    result['can_merge'] = not blockers
+    return result
+
+
+_BLOCKER_MESSAGES = {
+    'worktree_dirty': '隔离工作区存在未提交改动或未完成的 Git 操作',
+    'worktree_branch_changed': '隔离工作区已切换离开原分支',
+    'main_repo_dirty': '主仓目标分支存在未提交改动或未完成的 Git 操作',
+    'invalid_target_branch': '请选择有效的本地目标分支',
+    'not_fast_forward': '分支已分叉，无法快进合并',
+    'target_checked_out_in_other_worktree': '目标分支已在其他 Worktree 检出',
+    'target_requires_checkout': '此合并需要提交，请先在主仓检出目标分支',
+    'unrelated_histories': '目标分支与隔离分支没有共同提交',
+    'merge_conflict': '合并预检发现冲突',
+}
+
+
+def _merge_in_main(root, mode, head, commit_message, branch):
+    common = ('-c', 'merge.autoStash=false', 'merge', '--no-overwrite-ignore')
+    if mode == 'ff-only':
+        _git(root, *common, '--ff-only', '--', head, timeout=120)
+        return
+
+    git_dir = Path(_output(root, 'rev-parse', '--absolute-git-dir'))
+    try:
+        if mode == 'merge':
+            message = ('-m', commit_message) if commit_message else ('--no-edit',)
+            _git(root, *common, '--no-ff', *message, '--', head, timeout=120)
+        else:
+            _git(root, *common, '--squash', '--', head, timeout=120)
+            staged = _git(root, 'diff', '--cached', '--quiet', check=False)
+            if staged.returncode > 1:
+                raise WorktreeError('无法读取 squash 合并的暂存结果')
+            if staged.returncode == 1:
+                _git(root, 'commit', '-m', commit_message or f'Squash {branch}', timeout=120)
+    except WorktreeError as exc:
+        try:
+            if (git_dir / 'MERGE_HEAD').exists():
+                _git(root, 'merge', '--abort', timeout=120)
+            else:
+                # Squash and some failed merge hooks leave an updated index without MERGE_HEAD.
+                _git(root, 'reset', '--merge', 'HEAD', timeout=120)
+            if mode == 'squash':
+                (git_dir / 'SQUASH_MSG').unlink(missing_ok=True)
+        except (WorktreeError, OSError) as rollback_exc:
+            raise WorktreeError(f'{exc}\n主仓合并回滚失败：{rollback_exc}') from rollback_exc
+        raise
+
+
+def _execute_merge(record, preview, commit_message):
+    if preview['already_merged']:
+        return preview['target_commit']
+    root = record['repo_root']
+    checkout = record['worktree_path']
+    mode = preview['effective_mode']
+    target_ref = _local_ref(preview['target_branch'])
+    target, head = preview['target_commit'], preview['head_commit']
+    if _commit(checkout, 'HEAD') != head or _commit(root, target_ref) != target:
+        raise WorktreeError('分支在合并预检后已变化，请重新预检')
+    if dirty_files(checkout) or _operation_in_progress(checkout):
+        raise WorktreeError('隔离工作区在合并预检后发生改动')
+    if not preview['target_checked_out_in_main']:
+        _git(
+            root, 'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-gc',
+            '--', '.', f'{head}:{target_ref}', timeout=120,
+        )
+    else:
+        if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref
+                or dirty_files(root) or _operation_in_progress(root)):
+            raise WorktreeError('主仓在合并预检后已切换分支或产生改动')
+        _merge_in_main(root, mode, head, commit_message, record['branch_name'])
+    return _commit(root, target_ref)
+
+
+def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=False,
+                   commit_message=None, cleanup_after=True, store=None, data_dir=None):
+    """Confirm repository and branch state, merge, and optionally clean the managed checkout."""
+    if mode not in _MERGE_MODES:
+        raise ValueError(f'Unsupported merge mode: {mode}')
+    if not record.get('managed_by_tower'):
+        return {'ok': False, 'error': '该 Worktree 由用户管理'}
+    store = store if store is not None else get_worktree_store(data_dir)
+    worktrees_root = _worktrees_root(data_dir, store)
+    root = record['repo_root']
+    with _repo_lock(root, worktrees_root):
+        current = store.get_worktree(record['session_id'])
+        if not current or current['repo_root'] != root:
+            return {'ok': False, 'error': '未找到该仓库的托管 Worktree 记录'}
+        record = current
+        if not _valid_managed_checkout(record, worktrees_root):
+            return {'ok': False, 'error': '托管 Worktree 路径或分支与记录不符'}
+        try:
+            checkout = record['worktree_path']
+            if commit_dirty and dirty_files(checkout) and not _operation_in_progress(checkout):
+                _git(checkout, 'add', '-A', '--', '.')
+                _git(checkout, 'commit', '-m', commit_message or 'Save Worktree changes', timeout=120)
+            preview = preview_merge(record, target_branch=target_branch, mode=mode)
+            if not preview['can_merge']:
+                error = preview.get('error') or _BLOCKER_MESSAGES.get(preview['blockers'][0])
+                return {**preview, 'ok': False, 'error': error}
+            merged_commit = _execute_merge(record, preview, commit_message)
+        except WorktreeError as exc:
+            return {'ok': False, 'error': str(exc)}
+
+        merged = {**record, 'status': 'merged', 'meta': {
+            **(record.get('meta') or {}), 'merged_target': preview['target_branch'],
+            'merged_head': preview['head_commit'], 'merged_commit': merged_commit,
+        }}
+        merged = store.update_worktree(record['session_id'], status='merged', meta=merged['meta']) or merged
+        result = {**preview, 'ok': True, 'status': 'merged', 'merged_commit': merged_commit, 'record': merged}
+        if cleanup_after:
+            cleanup = _remove_worktree(merged, worktrees_root, force=False, delete_branch=True, store=store)
+            result['cleanup'] = cleanup
+            if cleanup['ok']:
+                result.update(status='cleaned', record=cleanup['record'])
+        return result
+
+
+def _remove_worktree(record, worktrees_root, *, force, delete_branch, store):
+    if not record.get('managed_by_tower'):
+        return {'ok': False, 'error': '只能删除看板托管的 Worktree'}
+    if record.get('status') == 'cleaned' and not Path(record['worktree_path']).exists():
+        return {'ok': True, 'status': 'cleaned', 'record': record}
+    if not _valid_managed_checkout(record, worktrees_root):
+        return {'ok': False, 'error': '托管 Worktree 路径或分支与记录不符'}
+
+    warnings = []
+    path, root, branch = record['worktree_path'], record['repo_root'], record['branch_name']
+    try:
+        status = get_worktree_status(record)
+        if not force and (status['has_uncommitted'] or status['has_unmerged_unpushed']):
+            return {**status, 'ok': False, 'requires_force': True, 'error': '仍有未提交或未保存的改动'}
+        force_arg = ('--force',) if force else ()
+        _git(root, 'worktree', 'remove', *force_arg, '--', path, timeout=120)
+    except WorktreeError as exc:
+        return {'ok': False, 'error': str(exc)}
+    finally:
+        project_groups.invalidate_git_root_cache()
+
+    try:
+        _git(root, 'worktree', 'prune', '--expire', 'never')
+    except WorktreeError as exc:
+        warnings.append(str(exc))
+    if delete_branch:
+        try:
+            # Delete only the head inspected before removal. Git must also agree
+            # the branch is no longer checked out in any other working tree.
+            if any(ref == _local_ref(branch) for _, ref in _checkouts(root)):
+                raise WorktreeError('该分支仍在其他工作区检出，已保留分支')
+            _git(root, 'update-ref', '-d', '--', _local_ref(branch), status['head_commit'])
+        except WorktreeError as exc:
+            warnings.append(str(exc))
+    try:
+        from scripts.claude_launch import revoke_trusted_folder
+        revoke_trusted_folder(path)
+    except Exception as exc:
+        warnings.append(f'Claude 目录信任清理失败：{exc}')
+    cleaned = {'status': 'cleaned', 'cleaned_at': time.time(), 'size_bytes': 0, 'file_count': 0}
+    saved = store.update_worktree(record['session_id'], **cleaned) or {**record, **cleaned}
+    return {'ok': True, 'status': 'cleaned', 'record': saved, 'warnings': warnings}
+
+
+def remove_worktree(record, *, force=False, delete_branch=True, store=None, data_dir=None):
+    """Remove only a Tower-managed checkout, with explicit override for unsaved work."""
+    if not record.get('managed_by_tower'):
+        return {'ok': False, 'error': '只能删除看板托管的 Worktree'}
+    store = store if store is not None else get_worktree_store(data_dir)
+    root = record['repo_root']
+    worktrees_root = _worktrees_root(data_dir, store)
+    with _repo_lock(root, worktrees_root):
+        current = store.get_worktree(record['session_id'])
+        if not current or current['repo_root'] != root:
+            return {'ok': False, 'error': '未找到该仓库的托管 Worktree 记录'}
+        return _remove_worktree(
+            current, worktrees_root, force=force, delete_branch=delete_branch, store=store,
+        )
+
+
+def reconcile_worktrees(store, data_dir=None):
+    """Recover interrupted launches and missing managed checkouts at board startup."""
+    from tatai.core.worktree_queue import reconcile_wait_queue
+
+    reconcile_wait_queue(store)
+    worktrees_root = _worktrees_root(data_dir, store)
+    orphaned, errors = [], {}
+    records = store.list_worktrees()
+    for root in dict.fromkeys(row['repo_root'] for row in records if row['managed_by_tower']):
+        with _repo_lock(root, worktrees_root):
+            missing = []
+            for row in store.list_worktrees(repo_root=root):
+                if not row['managed_by_tower'] or row['status'] == 'cleaned':
+                    continue
+                path = Path(row['worktree_path'])
+                if path.parent != worktrees_root / _repo_key(root) or path.resolve() != path:
+                    continue
+                if not path.exists():
+                    missing.append(row)
+                    if row['status'] != 'orphaned':
+                        store.update_worktree(row['session_id'], status='orphaned', size_bytes=0, file_count=0)
+                        orphaned.append(row['session_id'])
+                elif row['status'] == 'creating' and _valid_managed_checkout(row, worktrees_root):
+                    store.update_worktree(row['session_id'], status='active', expected_status='creating')
+            if missing:
+                try:
+                    registered = dict(_checkouts(root))
+                    for row in missing:
+                        path = row['worktree_path']
+                        # Remove the missing managed registration specifically so recently
+                        # removed or temporarily offline user worktrees remain registered.
+                        if not Path(path).exists() and registered.get(path) == _local_ref(row['branch_name']):
+                            _git(root, 'worktree', 'remove', '--force', '--', path)
+                    _git(root, 'worktree', 'prune', '--expire', 'never')
+                except WorktreeError as exc:
+                    errors[root] = str(exc)
+    if orphaned:
+        project_groups.invalidate_git_root_cache()
+    return {'orphaned': orphaned, 'errors': errors}
