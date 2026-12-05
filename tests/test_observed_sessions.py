@@ -311,6 +311,49 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
             self.assertGreater(board.event_seq, seq_before_arch)
             self.assertNotEqual(sig_after_read, board_signature(board))
 
+    def test_read_claims_the_reply_so_later_non_reply_activity_stays_read(self):
+        from tatai.core import board as core_board
+        from tatai.web import handler as web_handler
+        import confirmation_gate
+
+        with patch.object(paths, 'DATA_DIR', self.data), \
+                patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'), \
+                patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'), \
+                patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'), \
+                patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'), \
+                patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'), \
+                patch.object(confirmation_gate, 'DATA_DIR', self.data), \
+                patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'), \
+                patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'), \
+                patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'):
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(board.server_close)
+
+            def unread(sid):
+                task = board.sessions[sid]
+                return bool(task.get('status') == 'completed' and task.get('app_unread')
+                            and task.get('last_activity_at', 0) > board.read_markers.get(sid, 0))
+
+            claude_sid = '88888888-8888-4888-8888-888888888888'
+            codex_sid = '99999999-9999-4999-8999-999999999999'
+            for sid, provider in ((claude_sid, 'claude'), (codex_sid, 'codex')):
+                board.sessions[sid] = {
+                    'session_id': sid, 'provider': provider, 'status': 'completed',
+                    'app_unread': True, 'last_activity_at': 500.0, 'updated_at': 500.0,
+                }
+            self.assertTrue(unread(claude_sid))
+            self.assertTrue(board.mark_read(claude_sid))
+            self.assertFalse(board.sessions[claude_sid]['app_unread'])
+            # Activity that is not a reply (e.g. the CLI process exiting) must not resurrect unread.
+            board.sessions[claude_sid]['last_activity_at'] = 900.0
+            self.assertFalse(unread(claude_sid))
+            # The next real turn end flags it again.
+            board.sessions[claude_sid].update(app_unread=True, last_activity_at=1000.0)
+            self.assertTrue(unread(claude_sid))
+            # Codex keeps mirroring its desktop app's unread flag.
+            self.assertTrue(board.mark_read(codex_sid))
+            self.assertTrue(board.sessions[codex_sid]['app_unread'])
+
     def test_codex_app_unread_sync_handles_switched_identity_and_clears_board_unread(self):
         from tatai import paths
         from tatai.core import board as core_board

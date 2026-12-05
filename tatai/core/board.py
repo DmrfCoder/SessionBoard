@@ -345,6 +345,15 @@ class Board(ThreadingHTTPServer):
             self.read_markers[session_id] = new_seen
             rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
             storage.save_read_marker(rm_dir, session_id, new_seen, extra_sources=rm_extra)
+            # The reply has been seen: clear the "finished with a new reply" flag so later activity that is not
+            # a reply (a CLI process exiting after its turn, child/worker hook events, metadata refreshes) cannot
+            # turn the session unread again. Only the next real turn end sets it back. Codex mirrors its desktop
+            # app's own unread state, so it keeps that sync.
+            cleared = bool(task.get('app_unread')) and task.get('provider') != 'codex'
+            if cleared:
+                task['app_unread'] = False
+        if cleared:
+            persist_observed(self)
         self.bump_event_seq()
         return True
 
