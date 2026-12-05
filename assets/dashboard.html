@@ -21053,7 +21053,7 @@ function buildTeamFlowModel(task, msgs) {
   const roleAggMap = new Map();
   function addRoleMetrics(step, active = false) {
     const roleId = step.role_id || step.mention || step.role_name;
-    const key = JSON.stringify([roleId, step.host, step.model]);
+    const key = JSON.stringify([roleId, step.host]);
     let agg = roleAggMap.get(key);
     if (!agg) {
       const roleMeta = roleById.get(step.role_id);
@@ -21064,7 +21064,7 @@ function buildTeamFlowModel(task, msgs) {
         mention: step.mention || roleMeta?.mention || '',
         color: String(step.color || roleMeta?.color || '').toLowerCase(),
         host: step.host,
-        model: step.model,
+        models: [],
         level: step.level,
         phase_label: step.phase_label,
         tokens: 0,
@@ -21073,10 +21073,11 @@ function buildTeamFlowModel(task, msgs) {
       };
       roleAggMap.set(key, agg);
     } else if (!active && (agg.level !== step.level || agg.phase_label !== step.phase_label)) {
-      // Keep the roster level once the model has mixed levels or actions for this role.
+      // Keep the roster level when this role has mixed levels or actions on the host.
       agg.level = roleById.get(agg.role_id)?.level || '';
       agg.phase_label = '';
     }
+    if (step.model && !agg.models.includes(step.model)) agg.models.push(step.model);
     if (active) agg.active = true;
     else agg.hops += 1;
     agg.tokens += step.tokens;
@@ -21150,11 +21151,13 @@ function buildTeamFlowModel(task, msgs) {
     : [];
   const modelAggMap = new Map();
   for (const stat of roleAggMap.values()) {
-    const key = JSON.stringify([stat.host, stat.model]);
-    let agg = modelAggMap.get(key);
+    let agg = modelAggMap.get(stat.host);
     if (!agg) {
-      agg = {host: stat.host, model: stat.model, tokens: 0, duration_ms: 0};
-      modelAggMap.set(key, agg);
+      agg = {host: stat.host, models: [], tokens: 0, duration_ms: 0};
+      modelAggMap.set(stat.host, agg);
+    }
+    for (const model of stat.models) {
+      if (!agg.models.includes(model)) agg.models.push(model);
     }
     agg.tokens += stat.tokens;
     agg.duration_ms += stat.duration_ms;
@@ -21598,9 +21601,10 @@ function buildTeamFlowNodesKey(nodes) {
   ]));
 }
 
-function teamFlowMetricHostIcon(host) {
+function teamFlowMetricHostIcon(host, title) {
   const icon = hostIcon(host);
   icon.classList.add('team-flow-token-host-icon');
+  icon.title = title;
   return icon;
 }
 
@@ -21621,7 +21625,7 @@ function renderTeamFlowMetricGroup(stats, metric, tones, modelStats = []) {
 
   for (const stat of stats) {
     const tone = tones.get(stat.agg_key || stat.role_id);
-    const modelName = stat.model || providerName(stat.host);
+    const modelName = stat.models.join(', ') || providerName(stat.host);
     const shareText = formatFlowShare(stat.share);
     const compactText = isDuration ? formatFlowMinutes(stat.duration_ms) : formatFlowTokens(stat.tokens);
     const durText = formatFlowDuration(stat.duration_ms);
@@ -21648,13 +21652,10 @@ function renderTeamFlowMetricGroup(stats, metric, tones, modelStats = []) {
     const itemName = document.createElement('span');
     itemName.className = 'team-flow-token-name';
     itemName.textContent = stat.role_name;
-    const itemModel = document.createElement('span');
-    itemModel.className = 'team-flow-token-model';
-    itemModel.textContent = modelName;
     const itemVal = document.createElement('span');
     itemVal.className = 'team-flow-token-val';
     itemVal.textContent = `${compactText} (${shareText})`;
-    item.append(itemDot, teamFlowMetricHostIcon(stat.host), itemName, itemModel);
+    item.append(itemDot, teamFlowMetricHostIcon(stat.host, tip), itemName);
     appendTeamLevelBadge(item, stat.level);
     appendTeamActionBadge(item, stat.phase_label);
     item.append(itemVal);
@@ -21668,7 +21669,7 @@ function renderTeamFlowMetricGroup(stats, metric, tones, modelStats = []) {
   }
 
   group.append(heading, segBar, statList);
-  if (modelStats.some((stat) => stat.model)) {
+  if (modelStats.length > 0) {
     const rollup = document.createElement('div');
     rollup.className = 'team-flow-model-rollup';
     const caption = document.createElement('span');
@@ -21678,14 +21679,12 @@ function renderTeamFlowMetricGroup(stats, metric, tones, modelStats = []) {
     for (const stat of modelStats) {
       const pill = document.createElement('span');
       pill.className = 'team-flow-model-pill';
-      const name = document.createElement('span');
-      name.className = 'team-flow-token-model';
-      name.textContent = stat.model || providerName(stat.host);
       const value = document.createElement('span');
       value.className = 'team-flow-token-val';
       const compactText = isDuration ? formatFlowMinutes(stat.duration_ms) : formatFlowTokens(stat.tokens);
       value.textContent = `${compactText} (${formatFlowShare(stat.share)})`;
-      pill.append(teamFlowMetricHostIcon(stat.host), name, value);
+      pill.title = [providerName(stat.host), stat.models.join(', '), value.textContent].filter(Boolean).join(' · ');
+      pill.append(teamFlowMetricHostIcon(stat.host, pill.title), value);
       rollup.append(pill);
     }
     group.append(rollup);

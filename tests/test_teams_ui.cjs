@@ -754,39 +754,54 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     const modelMsgs = [...tokenMsgs, switched];
     const metrics = sandbox.buildTeamFlowModel(modelTask, modelMsgs);
     assert.deepEqual(Array.from(metrics.roleTokenStats, (stat) =>
-      [stat.role_id, stat.host, stat.model, stat.tokens, stat.hops]), [
-      ['coder', 'antigravity', gemini, 1200000, 1],
-      ['lead', 'antigravity', gemini, 600000, 2],
-      ['lead', 'codex', codex, 400000, 1],
+      [stat.role_id, stat.host, Array.from(stat.models), stat.tokens, stat.hops]), [
+      ['coder', 'antigravity', [gemini], 1200000, 1],
+      ['lead', 'antigravity', [gemini], 600000, 2],
+      ['lead', 'codex', [codex], 400000, 1],
     ]);
     assert.equal(new Set(metrics.roleTokenStats.map((stat) => stat.agg_key)).size, 3);
-    assert.deepEqual(Array.from(metrics.modelTokenStats, (stat) => [stat.host, stat.model, stat.tokens, stat.share]), [
-      ['antigravity', gemini, 1800000, (1800000 / 2200000) * 100],
-      ['codex', codex, 400000, (400000 / 2200000) * 100],
+    assert.deepEqual(Array.from(metrics.modelTokenStats, (stat) => [stat.host, stat.tokens, stat.share]), [
+      ['antigravity', 1800000, (1800000 / 2200000) * 100],
+      ['codex', 400000, (400000 / 2200000) * 100],
     ]);
-    assert.deepEqual(Array.from(metrics.modelDurationStats, (stat) => [stat.host, stat.model, stat.duration_ms, stat.share]), [
-      ['antigravity', gemini, 66000, (66000 / 81000) * 100],
-      ['codex', codex, 15000, (15000 / 81000) * 100],
+    assert.deepEqual(Array.from(metrics.modelDurationStats, (stat) => [stat.host, stat.duration_ms, stat.share]), [
+      ['antigravity', 66000, (66000 / 81000) * 100],
+      ['codex', 15000, (15000 / 81000) * 100],
     ]);
-    const sameHost = {...switched, team_meta: {...switched.team_meta, host: 'antigravity'}};
-    const sameHostStats = sandbox.buildTeamFlowModel(modelTask, [...tokenMsgs, sameHost]);
-    assert.deepEqual(Array.from(sameHostStats.roleTokenStats.filter((stat) => stat.role_id === 'lead'), (stat) => stat.model), [gemini, codex]);
+    const geminiHigh = 'gemini-4-neon-high';
+    const sameHost = {...switched, team_meta: {...switched.team_meta, host: 'antigravity', model: geminiHigh}};
+    const merged = sandbox.buildTeamFlowModel(modelTask, [...modelMsgs, sameHost]);
     const originalIcon = sandbox.hostIcon;
-    sandbox.hostIcon = (host) => Object.assign(makeEl('span'), {className: 'host-icon', title: host});
-    const tones = new Map(metrics.roleTokenStats.map((stat) => [stat.agg_key, stat.color]));
-    const tokenGroup = sandbox.renderTeamFlowMetricGroup(metrics.roleTokenStats, 'token', tones, metrics.modelTokenStats);
-    const [coderRow, , switchedRow] = collectByClass(tokenGroup, 'team-flow-token-item');
-    assert.equal(coderRow.children[1].title, 'antigravity');
-    assert.ok(coderRow.children[1].classList.contains('team-flow-token-host-icon'));
-    assert.equal(switchedRow.children[1].title, 'codex');
-    assert.match(switchedRow.title, /gpt-6\.2-sol/);
-    assert.deepEqual(collectByClass(tokenGroup, 'team-flow-model-pill').map((pill) => collectText(pill).trim()), [
-      'gemini-4-neon 1.8M tok (81.8%)', 'gpt-6.2-sol 400K tok (18.2%)',
-    ]);
-    const durationGroup = sandbox.renderTeamFlowMetricGroup(metrics.roleDurationStats, 'duration', tones, metrics.modelDurationStats);
-    assert.deepEqual(collectByClass(durationGroup, 'team-flow-model-pill').map((pill) => collectText(pill).trim()), [
-      'gemini-4-neon 1.1 分钟 (81.5%)', 'gpt-6.2-sol 0.3 分钟 (18.5%)',
-    ]);
+    sandbox.hostIcon = (host) => Object.assign(makeEl('span'), {className: 'host-icon', host});
+    const tones = new Map(merged.roleTokenStats.map((stat) => [stat.agg_key, stat.color]));
+    for (const [metric, rows, rollup, values] of [
+      ['token', merged.roleTokenStats, merged.modelTokenStats, ['2.2M tok (84.6%)', '400K tok (15.4%)']],
+      ['duration', merged.roleDurationStats, merged.modelDurationStats, ['1.4 分钟 (84.4%)', '0.3 分钟 (15.6%)']],
+    ]) {
+      const group = sandbox.renderTeamFlowMetricGroup(rows, metric, tones, rollup);
+      assert.equal(collectByClass(group, 'team-flow-token-model').length, 0);
+      assert.doesNotMatch(collectText(group), /gemini-4-neon|gpt-6\.2-sol/);
+      const items = collectByClass(group, 'team-flow-' + metric + '-item');
+      assert.equal(items.length, 3);
+      assert.deepEqual(items.map((item) => item.children[1].host), ['antigravity', 'antigravity', 'codex']);
+      assert.ok(items.every((item) => item.children[1].classList.contains('team-flow-token-host-icon')));
+      assert.ok(items.every((item) => item.children[1].title === item.title));
+      assert.ok(items[1].title.includes(`${gemini}, ${geminiHigh}`));
+      assert.ok(items[2].title.includes(codex));
+      assert.equal(collectByClass(items[1], 'team-flow-token-hops')[0].textContent, '×3');
+      const pills = collectByClass(group, 'team-flow-model-pill');
+      assert.deepEqual(pills.map((pill) => pill.children[0].host), ['antigravity', 'codex']);
+      assert.ok(pills.every((pill) => pill.children[0].classList.contains('team-flow-token-host-icon')));
+      assert.ok(pills.every((pill) => pill.children[0].title === pill.title));
+      assert.deepEqual(pills.map((pill) => collectText(pill).trim()), values);
+      assert.ok(pills[0].title.endsWith(` · ${gemini}, ${geminiHigh} · ${values[0]}`));
+      assert.ok(pills[1].title.endsWith(` · ${codex} · ${values[1]}`));
+    }
+    const noModelGroup = sandbox.renderTeamFlowMetricGroup([], 'token', tones, singleModel.modelTokenStats);
+    const [noModelPill] = collectByClass(noModelGroup, 'team-flow-model-pill');
+    assert.equal(singleModel.modelTokenStats[0].models.length, 0);
+    assert.equal(noModelPill.children[0].host, 'antigravity');
+    assert.equal(noModelPill.title, 'Antigravity · 50K tok (100%)');
     sandbox.hostIcon = originalIcon;
 
     const liveTask = {...modelTask, team: {...modelTask.team, status: 'running',
@@ -799,8 +814,8 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     sandbox.selected = liveTask.session_id;
     sandbox.currentTurnMetrics = {active_roles: [{role_id: 'lead', slot_id: 'lead#1', tokens: 100000, duration_ms: 4000}]};
     const liveStats = sandbox.buildTeamFlowModel(liveTask, modelMsgs);
-    assert.deepEqual(Array.from(liveStats.roleTokenStats, (stat) => [stat.model, stat.tokens, !!stat.active]), [
-      [gemini, 1200000, false], [gemini, 600000, false], [codex, 500000, true],
+    assert.deepEqual(Array.from(liveStats.roleTokenStats, (stat) => [Array.from(stat.models), stat.tokens, !!stat.active]), [
+      [[gemini], 1200000, false], [[gemini], 600000, false], [[codex], 500000, true],
     ]);
     assert.equal(liveStats.modelDurationStats[1].duration_ms, 19000);
     sandbox.currentTurnMetrics = originalMetrics;
