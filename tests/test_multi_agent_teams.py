@@ -453,7 +453,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_per_delegation_cli_authorization_and_notice(self):
         sid = '54d5a92f-a07d-48b0-8c61-73c79f4519ec'
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        cfg = teams.daily_dev_preset()
         teams.enable_team_session(sid, cfg)
         roles = teams.active_roles(cfg)
         operator = next(r for r in roles if r['mention'] == 'operator')
@@ -748,7 +748,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_native_resume_requires_consecutive_ready_polls_and_current_checkpoint(self):
         sid = 'af59ac3d-31c0-45ee-9da4-9f5d38a1c5a6'
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         teams.enable_team_session(sid, cfg)
         cp = {'kind': 'harness_unavailable', 'blocked_host': 'codex', 'checkpoint_id': 'cp-test',
               'auto_resume_until': time.time() + 1800}
@@ -796,7 +796,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     self.assertFalse(team_orchestrator.is_team_run_active(sid))
 
     def test_startup_native_pause_watch_preserves_original_deadline(self):
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        cfg = teams.daily_dev_preset()
         recent = 'af59ac3d-31c0-45ee-9da4-9f5d38a1c5a7'
         expired = 'af59ac3d-31c0-45ee-9da4-9f5d38a1c5a8'
         now = time.time()
@@ -834,8 +834,11 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_catalog_seeds_and_supports_arbitrary_custom_roles_and_reset(self):
         cat = teams.load_catalog(self.data)
-        self.assertGreaterEqual(len(cat['presets']), 4)
-        self.assertGreaterEqual(len(cat['roles']), 6)
+        self.assertEqual([preset['id'] for preset in cat['presets']], ['tiered-dev'])
+        self.assertEqual(cat['presets'][0]['name'], '研发职级梯队')
+        self.assertEqual(len(cat['roles']), 9)
+        self.assertEqual(cat['presets'], teams.default_seed_presets())
+        self.assertEqual(cat['roles'], teams.default_seed_roles())
         self.assertIn('codex', cat['host_hints'])
         self.assertIn('Computer Use', cat['host_hints']['codex']['harness_strengths'])
 
@@ -885,7 +888,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(saved['presets'][0]['roles'][1]['model'], 'gpt-custom-future')
 
         restored = teams.save_catalog({'action': 'reset_defaults'}, self.data)
-        self.assertGreaterEqual(len(restored['presets']), 4)
+        self.assertEqual(restored['presets'], cat['presets'])
+        self.assertEqual(restored['roles'], cat['roles'])
 
     def test_pipeline_revise_bounceback_checkpoint_pause_and_resume(self):
         sid = '11111111-2222-4333-8444-555555555555'
@@ -904,7 +908,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             'created_by_board': True,
             'observed_by_board': True,
         }
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'arch-full')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'arch-full')
         teams.enable_team_session(sid, cfg, data_dir=self.data)
 
         calls = []
@@ -987,7 +991,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             {'role': 'user', 'text': '帮我写一个登录弹窗组件'},
             {'role': 'assistant', 'phase': 'final_answer', 'text': '已编写 LoginModal.jsx 初版代码'},
         ]
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         teams.enable_team_session(
             sid,
             cfg,
@@ -1263,7 +1267,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             'created_by_board': True,
             'observed_by_board': True,
         }
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'ui-cua-loop')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'ui-cua-loop')
         teams.enable_team_session(sid, cfg, data_dir=self.data)
 
         user_prompt = (
@@ -1346,7 +1350,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             ],
             codex_wsid: [],
         }
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'ui-cua-loop')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'ui-cua-loop')
         teams.enable_team_session(
             sid,
             cfg,
@@ -1476,7 +1480,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         for i in range(125):
             baseline.append({'role': 'user', 'text': f'历史问题 #{i} ' + ('x' * 300)})
             baseline.append({'role': 'assistant', 'phase': 'final_answer', 'text': f'历史回复 #{i} ' + ('y' * 400)})
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'ui-cua-loop')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'ui-cua-loop')
         teams.enable_team_session(
             sid, cfg, baseline_messages=baseline,
             bind_role_id='coder', bind_worker_sid=sid, bind_provider='antigravity', bind_native_id=sid,
@@ -1532,7 +1536,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             'created_at': now, 'updated_at': now, 'last_activity_at': now, 'status': 'completed',
             'observed_by_board': True,
         }
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'fast-dev')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'fast-dev')
         teams.enable_team_session(sid, cfg, data_dir=self.data)
         team_orchestrator.start_team_turn(
             self.board, sid, prompt='执行测试', worker_executor=lambda role, fp, ins: ('   ', 'bbbbbbbb-1111-4222-8333-444444444444')
@@ -1561,8 +1565,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(self.board.sessions[sid]['status'], 'completed')
 
     def test_daily_dev_v3_adds_roles_without_overwriting_customizations_or_live_sessions(self):
-        catalog = teams.load_catalog(self.data)
-        previous = next(p for p in catalog['presets'] if p['id'] == 'daily-dev')
+        previous = teams.validate_team_config(teams.daily_dev_preset())
         previous.pop('final_gate')
         previous['roles'] = [r for r in previous['roles'] if r['id'] not in ('researcher', 'ops')]
         existing = {r['id']: r for r in previous['roles']}
@@ -1575,7 +1578,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             db.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v3'")
             db.execute("DELETE FROM team_roles WHERE role_id IN ('ops', 'researcher')")
-            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(previous),))
+            db.execute("INSERT INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(previous),))
             db.execute("UPDATE team_sessions SET config_json=? WHERE root_session_id=?", (json.dumps(previous), root_sid))
         after = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == 'daily-dev')
         by_role = {r['id']: r for r in after['roles']}
@@ -1590,8 +1593,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertTrue({'researcher', 'ops', 'qa'} <= {r['id'] for r in teams.load_catalog(self.data)['roles']})
 
     def test_daily_dev_v3_upgrades_only_factory_prompts_and_preserves_mention_conflicts(self):
-        catalog = teams.load_catalog(self.data)
-        preset = next(p for p in catalog['presets'] if p['id'] == 'daily-dev')
+        teams.ensure_seeded(self.data)
+        preset = teams.validate_team_config(teams.daily_dev_preset())
         preset['roles'] = [role for role in preset['roles'] if role['id'] not in {'ops', 'researcher'}]
         preset['roles'].append(dict(preset['roles'][1], id='custom-ops', mention='OPS'))
         v1, v2 = teams._DAILY_DEV_LEGACY_LEAD_PROMPTS
@@ -1601,7 +1604,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 preset['roles'][0]['prompt'] = prompt
                 with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
                     db.execute("DELETE FROM team_meta WHERE key IN ('seed_daily_dev_v2', 'seed_daily_dev_v3')")
-                    db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(preset),))
+                    db.execute("INSERT OR REPLACE INTO team_presets VALUES('daily-dev', ?, -1, 1)",
+                               (json.dumps(preset),))
                 migrated = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == 'daily-dev')
                 expected = teams.daily_dev_preset()['roles'][0]['prompt'] if upgraded else prompt
                 self.assertEqual(migrated['roles'][0]['prompt'], expected)
@@ -1991,10 +1995,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(action('acceptance_delete', item_key=key), [])
 
     def test_daily_dev_preset_and_optional_reviewer_toggle(self):
-        cat = teams.load_catalog(self.data)
-        self.assertEqual(cat['presets'][0]['id'], 'daily-dev')
-        self.assertEqual(cat['presets'][0]['name'], '日常开发')
-        daily = cat['presets'][0]
+        daily = teams.validate_team_config(teams.daily_dev_preset())
+        self.assertEqual(daily['id'], 'daily-dev')
+        self.assertEqual(daily['name'], '日常开发')
         by_id = {r['id']: r for r in daily['roles']}
         self.assertEqual(by_id['lead']['model'], 'gemini-4-neon-xhigh')
         self.assertEqual(list(by_id), ['lead', 'researcher', 'coder', 'ops', 'qa', 'operator', 'reviewer'])
@@ -2069,7 +2072,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         2. Run the resumed sub-worker AND any remaining sibling delegations.
         3. Automatically return all collected feedback back to the parent coordinator (`@lead`).
         """
-        daily = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        daily = teams.daily_dev_preset()
         sid = 'ffffffff-1111-4222-8333-444444444444'
         now = time.time()
         self.board.sessions[sid] = {
@@ -2157,7 +2160,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_delegation_only_hops_forces_coordinator_summary(self):
         """Returning feedback still runs the coordinator after the last budgeted wave."""
-        daily = dict(next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev'))
+        daily = dict(teams.daily_dev_preset())
         self.assertEqual(daily['max_hops'], 20)
         daily['max_hops'] = 2
         sid = '11112222-3333-4444-8555-666677778888'
@@ -2223,7 +2226,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             hubs_mock.assert_called_once()
 
         # 2) sync_antigravity_sessions archives unarchived team worker & keeps it out of board.sessions, never hides root
-        daily = dict(next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev'))
+        daily = dict(teams.daily_dev_preset())
         coder = next(r for r in daily['roles'] if r['id'] == 'coder')
         coder.update(host='antigravity', model='gemini-4-neon-medium', harness='auto')
         teams.enable_team_session(root_sid, daily, data_dir=self.data)

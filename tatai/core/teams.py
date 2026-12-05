@@ -28,6 +28,7 @@ VALID_TEAM_MODES = ('dynamic', 'pipeline')
 VALID_ARCHIVE_MODES = ('auto', 'coordinator_write', 'read_only', 'skip_context', 'slot_write')
 VALID_SESSION_POLICIES = ('auto', 'reuse', 'fresh')
 VALID_ROLE_LEVELS = ('', '1-2', '2-1', '2-2', '3-1')
+DEFAULT_TEAM_CATALOG_PATH = Path(__file__).resolve().with_name('default_team_catalog.json')
 _OPERATOR_ROLE_IDS = {'operator', 'browser', 'computer', 'ui_operator', 'runner'}
 _FRESH_ROLE_IDS = frozenset({'reviewer', 'researcher'})
 
@@ -103,6 +104,16 @@ HOST_HARNESS_HINTS = {
 
 def default_seed_roles():
     """Editable starter role templates written once on first initialization (or reset)."""
+    return load_default_team_catalog()['roles']
+
+
+def default_seed_presets():
+    """Editable starter presets written once on first initialization (or reset)."""
+    return load_default_team_catalog()['presets']
+
+
+def _legacy_seed_roles():
+    """Historical role templates used to construct the old presets."""
     return [
         {
             'id': 'planner',
@@ -671,9 +682,9 @@ def tiered_dev_preset():
     return preset
 
 
-def default_seed_presets():
-    """Editable starter team presets built from starter roles."""
-    by_id = {r['id']: copy.deepcopy(r) for r in default_seed_roles()}
+def legacy_seed_presets():
+    """Historical starter presets for compatibility and migration tests."""
+    by_id = {r['id']: copy.deepcopy(r) for r in _legacy_seed_roles()}
     arch_plan_rev = dict(by_id['plan-reviewer'], pause_after=True)
     return [
         daily_dev_preset(),
@@ -808,6 +819,7 @@ CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(roo
 '''
 
 _lock = threading.RLock()
+_default_catalog_cache = None
 _runtime_cache = {
     'db_path': None,
     'fingerprint': None,
@@ -971,10 +983,29 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_convergence_stall_v1',
     'seed_daily_dev_reviewer_gate_v1',
 })
+_SEED_CATALOG_MARKERS = _REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}
 
 
 def _applied_seed_markers(conn):
     return {row['key'] for row in conn.execute('SELECT key FROM team_meta')}
+
+
+def _write_seed_catalog(conn, now):
+    catalog = load_default_team_catalog()
+    conn.executemany(
+        'INSERT OR REPLACE INTO team_roles(role_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
+        [(role['id'], json.dumps(role, ensure_ascii=False), idx, now)
+         for idx, role in enumerate(catalog['roles'])],
+    )
+    conn.executemany(
+        'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
+        [(preset['id'], json.dumps(preset, ensure_ascii=False), idx, now)
+         for idx, preset in enumerate(catalog['presets'])],
+    )
+    conn.executemany(
+        "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS)],
+    )
 
 
 def ensure_seeded(data_dir=None):
@@ -988,23 +1019,10 @@ def ensure_seeded(data_dir=None):
             with conn:
                 applied = _applied_seed_markers(conn)
                 if 'seed_v1' not in applied:
-                    for idx, role in enumerate(default_seed_roles()):
-                        clean = validate_role_spec(role)
-                        conn.execute(
-                            'INSERT OR REPLACE INTO team_roles(role_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
-                            (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
-                        )
-                    for idx, preset in enumerate(default_seed_presets()):
-                        if preset['id'] == 'tiered-dev':
-                            continue  # Seed through the same additive migration for new and existing catalogs.
-                        clean = validate_team_config(preset)
-                        conn.execute(
-                            'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
-                            (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
-                        )
-                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_v1', '1')")
-                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v1', '1')")
-                    conn.execute("INSERT OR REPLACE INTO team_meta(key, value) VALUES('seed_daily_dev_v2', '1')")
+                    _write_seed_catalog(conn, now)
+                    # The catalog already contains the intended defaults. Legacy
+                    # migrations must not rewrite them, even on this first call.
+                    applied |= _SEED_CATALOG_MARKERS
                 elif 'seed_daily_dev_v2' not in applied:
                     existing_daily = conn.execute(
                         "SELECT spec_json FROM team_presets WHERE preset_id='daily-dev'"
@@ -1516,22 +1534,7 @@ def reset_seed_catalog(data_dir=None):
                 _record_legacy_session_overrides(conn)
                 conn.execute('DELETE FROM team_roles')
                 conn.execute('DELETE FROM team_presets')
-                for idx, role in enumerate(default_seed_roles()):
-                    clean = validate_role_spec(role)
-                    conn.execute(
-                        'INSERT INTO team_roles(role_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
-                        (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
-                    )
-                for idx, preset in enumerate(default_seed_presets()):
-                    clean = validate_team_config(preset)
-                    conn.execute(
-                        'INSERT INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
-                        (clean['id'], json.dumps(clean, ensure_ascii=False), idx, now),
-                    )
-                conn.executemany(
-                    "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-                    [(version,) for version in sorted(_REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'})],
-                )
+                _write_seed_catalog(conn, now)
         finally:
             conn.close()
         _invalidate_cache()
@@ -1725,6 +1728,39 @@ def validate_team_config(raw):
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         'roles': roles,
     }
+
+
+def load_default_team_catalog(path=None):
+    """Read and normalize the bundled catalog; give callers their own copy."""
+    global _default_catalog_cache
+    source = Path(DEFAULT_TEAM_CATALOG_PATH if path is None else path)
+    with _lock:
+        try:
+            source = source.resolve()
+            info = source.stat()
+            cache_key = (str(source), info.st_mtime_ns, info.st_size)
+            if _default_catalog_cache is not None and _default_catalog_cache[0] == cache_key:
+                return copy.deepcopy(_default_catalog_cache[1])
+
+            raw = json.loads(source.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict) or type(raw.get('schema_version')) is not int or raw['schema_version'] != 1:
+                raise ValueError('schema_version 必须为 1')
+
+            catalog = {'schema_version': 1}
+            for key, validate in (('roles', validate_role_spec), ('presets', validate_team_config)):
+                items = raw.get(key)
+                if not isinstance(items, list) or not items:
+                    raise ValueError(f'{key} 必须是非空列表')
+                catalog[key] = [validate(item) for item in items]
+                if len({item['id'] for item in catalog[key]}) != len(items):
+                    raise ValueError(f'{key} 含重复 ID')
+        except OSError as exc:
+            raise RuntimeError(f'无法读取默认多 Agent 编排目录 {source}：{exc}') from exc
+        except ValueError as exc:
+            raise ValueError(f'默认多 Agent 编排目录格式错误 {source}：{exc}') from exc
+
+        _default_catalog_cache = (cache_key, catalog)
+        return copy.deepcopy(catalog)
 
 
 def _session_preset(conn, preset_id):

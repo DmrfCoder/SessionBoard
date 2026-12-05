@@ -91,6 +91,16 @@ class BoardHTTPTest(unittest.TestCase):
         status, payload = self.call(f'/api/sessions/{sid}/messages{query}')
         return status, json.loads(payload)
 
+    def test_teams_catalog_returns_only_the_current_default_preset_and_role_templates(self):
+        status, body = self.call('/api/teams/catalog')
+        self.assertEqual(status, 200, body)
+        catalog = json.loads(body)
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev'])
+        self.assertCountEqual([role['id'] for role in catalog['roles']], [
+            'planner', 'plan-reviewer', 'coder', 'code-reviewer', 'verifier',
+            'designer', 'qa', 'researcher', 'ops',
+        ])
+
     def test_messages_single_session_keeps_default_and_browser_cursor(self):
         rollout = [
             {'role': 'user', 'text': '原问题'},
@@ -149,7 +159,7 @@ class BoardHTTPTest(unittest.TestCase):
         self.assertEqual(data['messages'], replies)
 
     def test_messages_team_and_single_to_team_return_baseline_and_conclusions(self):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         for sid, converted in [(SID, True), (WORKER_SID, False)]:
             if converted:
                 teams.enable_team_session(
@@ -173,7 +183,7 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertTrue(data['session_meta']['team_has_history'])
 
     def test_messages_unobserved_team_history_uses_readonly_ledger(self):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset, data_dir=self.folder, virtual_root=True)
         teams.append_ledger_entry(SID, 'gate', '已归档的终验', data_dir=self.folder)
         self.board.sessions.pop(SID)
@@ -199,7 +209,7 @@ class BoardHTTPTest(unittest.TestCase):
     def test_messages_explicit_alias_is_unique_and_ignores_hidden_worker(self):
         self.board.sessions[SID]['native_session_id'] = NATIVE_SID
         self.board.sessions[WORKER_SID] = {**self.board.sessions[SID], 'session_id': WORKER_SID}
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset, data_dir=self.folder)
         teams.bind_worker_session(SID, 'coder', WORKER_SID, 'codex', NATIVE_SID, data_dir=self.folder)
         self.assertEqual(self.messages(NATIVE_SID), (404, {'error': 'task not observed'}))
@@ -236,7 +246,7 @@ class BoardHTTPTest(unittest.TestCase):
         interpreter = self.folder / 'runtime' / 'interpreter'
         interpreter.parent.mkdir(exist_ok=True)
         interpreter.write_text(sys.executable + '\n', encoding='utf-8')
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         self.board.sessions[SID]['native_session_id'] = NATIVE_SID
         teams.enable_team_session(SID, preset, data_dir=self.folder,
                                   baseline_messages=[{'role': 'user', 'text': '切换前的问题'}])
@@ -328,7 +338,7 @@ class BoardHTTPTest(unittest.TestCase):
     def test_sessions_project_worker_activity_only_while_team_is_running(self):
         worker_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6af'
         other_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6b0'
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset, data_dir=self.folder)
         teams.bind_worker_session(SID, 'coder', worker_sid, 'codex', worker_sid, data_dir=self.folder)
         teams.update_team_state(SID, status='running', active_worker_sid=worker_sid, data_dir=self.folder)

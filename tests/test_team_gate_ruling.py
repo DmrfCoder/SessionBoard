@@ -34,7 +34,7 @@ class TeamGateRulingTests(unittest.TestCase):
         tmp = stack.enter_context(TemporaryDirectory())
         stack.enter_context(patch.object(paths, 'DATA_DIR', Path(tmp)))
         stack.enter_context(patch.object(team_orchestrator, '_active_stop_events', {}))
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        cfg = teams.daily_dev_preset()
         teams.enable_team_session(SID, cfg)
         teams.update_team_state(SID, status='idle', final_gate_state=FUSED_GATE)
         self.task = {'status': 'completed', 'updated_at': 1, 'cwd': tmp,
@@ -132,7 +132,9 @@ class TeamGateRulingTests(unittest.TestCase):
         outbox.assert_called_once()
         entry, = teams.list_ledger_entries(SID)
         self.assertEqual(entry['entry_kind'], 'user')
-        self.assertEqual(entry['meta'], {'gate_rework': True, 'from_gate_round': 3})
+        self.assertEqual(entry['meta'], {
+            'gate_rework': True, 'from_gate_round': 3, 'request_id': result['client_request_id'],
+        })
         self.assertIn('移动端实测：仍未通过，缺少截图', entry['text'])
         self.assertNotIn('原始回执共', entry['text'])
         self.assertNotIn('failed', entry['text'])

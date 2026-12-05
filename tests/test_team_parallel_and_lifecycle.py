@@ -882,9 +882,9 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(payload['acceptance_items'][0]['requires_human'], False)
 
     def test_daily_dev_v4_upgrades_only_factory_v3_prompt_and_docs_fresh(self):
-        # Fresh catalog contains v4 lead prompt + delegation protocol documents fresh="true" without naming @reviewer
-        catalog = teams.load_catalog(self.data)
-        daily = next(p for p in catalog['presets'] if p['id'] == 'daily-dev')
+        # The legacy factory preset contains the v4 lead prompt and documents fresh="true"
+        teams.ensure_seeded(self.data)
+        daily = teams.validate_team_config(teams.daily_dev_preset())
         lead = next(r for r in daily['roles'] if r['id'] == 'lead')
         self.assertIn('compaction', lead['prompt'])
         self.assertIn('fresh="true"', lead['prompt'])
@@ -895,7 +895,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         daily_v3_preset['roles'][0]['prompt'] = teams._DAILY_DEV_V3_FACTORY_LEAD_PROMPT
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             db.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v4'")
-            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(daily_v3_preset),))
+            db.execute("INSERT INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(daily_v3_preset),))
         upgraded = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == 'daily-dev')
         self.assertEqual(upgraded['roles'][0]['prompt'], lead['prompt'])
 

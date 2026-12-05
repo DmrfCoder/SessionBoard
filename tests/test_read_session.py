@@ -142,7 +142,7 @@ class ReadSessionCLITests(unittest.TestCase):
         return server.server_port, requests
 
     def fixture_ledger(self, directory):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(
             SID, preset, data_dir=directory,
             baseline_messages=[{'role': 'user', 'text': '单 Agent 问题'}, {'role': 'assistant', 'text': '单 Agent 回复'}],

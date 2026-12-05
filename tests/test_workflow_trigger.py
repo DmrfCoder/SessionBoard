@@ -152,7 +152,7 @@ class WorkflowHTTPTests(TestCase):
         self.assertEqual(self.call(path)[1]['request']['status'], 'canceled')
 
     def test_team_trigger_metadata_and_scope(self):
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         cfg['workspace_root'] = str(self.folder)
         teams.enable_team_session(SID, cfg)
         actual_start = team_orchestrator.start_team_turn
@@ -192,7 +192,7 @@ class WorkflowHTTPTests(TestCase):
 
     def test_workflow_bound_to_separate_coordinator_keeps_its_host_and_team_ledger(self):
         actor = '41fe01f8-6f3b-435a-9ed1-eabb06e9ab8b'
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         coord = cfg['coordinator_role']
         coord_id = next(r['id'] for r in cfg['roles'] if coord in (r['id'], r['mention']))
         self.board.sessions[SID].update(provider='antigravity', native_session_id='root-native')
@@ -221,7 +221,7 @@ class WorkflowHTTPTests(TestCase):
         self.assertEqual(len([x for x in teams.list_ledger_entries(SID) if x['entry_kind'] == 'user']), 1)
 
     def test_team_read_only_state_clears_after_failure_and_interrupt(self):
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         teams.enable_team_session(SID, cfg)
 
         def failing_worker(*args):
@@ -263,7 +263,7 @@ class WorkflowHTTPTests(TestCase):
 
     def test_external_antigravity_workflow_is_visible_in_team_timeline(self):
         self.board.sessions[SID]['provider'] = 'antigravity'
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         teams.enable_team_session(SID, cfg)
         teams.append_ledger_entry(SID, 'user', '已在编队账本中记录', meta={'request_id': 'duplicate'})
         raw = {'messages': [
@@ -280,7 +280,7 @@ class WorkflowHTTPTests(TestCase):
 
     def test_external_antigravity_workflow_sorts_mixed_timestamps_after_baseline(self):
         self.board.sessions[SID]['provider'] = 'antigravity'
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         teams.enable_team_session(SID, cfg)
         baseline = datetime(2026, 12, 1, 8, 44, tzinfo=timezone.utc).timestamp()
         with patch.object(teams.time, 'time', return_value=baseline):
@@ -301,7 +301,8 @@ class WorkflowHTTPTests(TestCase):
         self.assertEqual([msg['text'] for msg in result],
                          ['已导入会话', '外部节点触发', '外部节点进度', '外部节点答复', '看板后续消息'])
         self.assertEqual([msg['timestamp'] for msg in result], [
-            baseline, '2026-12-01T08:44:10Z', str(baseline + 12), '2026-12-01T16:44:15+08:00', baseline + 20,
+            '2026-12-01T08:44:00Z', '2026-12-01T08:44:10Z', str(baseline + 12),
+            '2026-12-01T16:44:15+08:00', '2026-12-01T08:44:20Z',
         ])
 
     def test_workflow_hook_policy_reaches_all_four_http_entrypoints(self):

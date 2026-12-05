@@ -155,6 +155,8 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertNotIn('_session_overrides', self._stored_config())
 
     def test_legacy_daily_session_recognizes_factory_ops_and_preserves_custom_ops(self):
+        catalog = teams.load_catalog()
+        teams.save_catalog({'presets': [teams.daily_dev_preset(), *catalog['presets']]})
         for customized in (False, True):
             with self.subTest(customized=customized):
                 legacy = teams.validate_team_config(teams.daily_dev_preset())
@@ -170,6 +172,8 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(current, expected)
 
     def test_legacy_daily_session_inherits_read_only_reviewer_gate(self):
+        catalog = teams.load_catalog()
+        teams.save_catalog({'presets': [teams.daily_dev_preset(), *catalog['presets']]})
         legacy = teams.validate_team_config(teams.daily_dev_preset())
         reviewer = next(r for r in legacy['roles'] if r['id'] == 'reviewer')
         reviewer.update(review_gate=False, prompt='我的只读审查规范')
@@ -314,7 +318,8 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_tiered_migration_preserves_existing_and_custom_presets(self):
         catalog = teams.load_catalog()
-        self.assertIn('tiered-dev', {preset['id'] for preset in catalog['presets']})
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev'])
+        self.assertEqual(len(catalog['roles']), 9)
         daily = dict(teams.daily_dev_preset(), name='用户自定义日常开发')
         custom = dict(daily, id='custom')
         saved = teams.save_catalog({'presets': [daily, custom]})
@@ -327,7 +332,7 @@ class TeamLevelTests(unittest.TestCase):
                         conn.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_v1'")
                         if existing_tier:
                             tier = dict(self.cfg, name='用户自定义职级梯队')
-                            conn.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'",
+                            conn.execute("INSERT OR REPLACE INTO team_presets VALUES('tiered-dev', ?, 2, 1)",
                                          (json.dumps(tier),))
                 finally:
                     conn.close()
@@ -336,7 +341,9 @@ class TeamLevelTests(unittest.TestCase):
                 self.assertEqual(migrated[:2], saved['presets'])
                 self.assertEqual(migrated[2]['id'], 'tiered-dev')
                 self.assertEqual(migrated[2]['name'], '用户自定义职级梯队' if existing_tier else self.cfg['name'])
-        self.assertIn(self.cfg, teams.reset_seed_catalog()['presets'])
+        restored = teams.reset_seed_catalog()
+        self.assertEqual(restored['presets'], catalog['presets'])
+        self.assertEqual(restored['roles'], catalog['roles'])
 
     def test_entry_role_normalizes_enabled_id_or_mention_and_falls_back(self):
         raw = dict(self.cfg, roles=[

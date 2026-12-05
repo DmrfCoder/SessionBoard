@@ -45,7 +45,7 @@ class HookBridgeTests(unittest.TestCase):
         return hook_bridge.request_policy(self.board, self.event(name, **fields))
 
     def enable_team(self):
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'smart-hub')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
         team = teams.enable_team_session(ROOT, cfg)
         coord = team['coordinator_role']
         teams.bind_worker_session(ROOT, coord, ROOT, 'codex')

@@ -447,7 +447,7 @@ class TeamContextInheritanceHTTPTests(unittest.TestCase):
             conn.close()
 
     def test_team_top_level_inherits_active_worker_across_hosts_and_falls_back_when_idle(self):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(TEAM_SID, preset, data_dir=self.folder)
         coord_id = preset.get('coordinator_role') or 'planner'
         # Bind coordinator (Claude), coder (Antigravity), code-reviewer (Codex)
@@ -509,7 +509,7 @@ class TeamContextInheritanceHTTPTests(unittest.TestCase):
         self.assertEqual(row['context_source_role'], coord_id)
 
     def test_upgraded_in_place_session_keeps_own_watermark_when_idle(self):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(TEAM_SID, preset, data_dir=self.folder)
         coord_id = preset.get('coordinator_role') or 'planner'
         # Coordinator bound in-place to TEAM_SID itself.
@@ -527,7 +527,7 @@ class TeamContextInheritanceHTTPTests(unittest.TestCase):
         self.assertEqual(row['compaction_count'], 1)
 
     def test_parallel_active_roles_selects_nonzero_context_and_aggregates_activity(self):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(TEAM_SID, preset, data_dir=self.folder)
         coord_id = preset.get('coordinator_role') or 'lead'
         teams.bind_worker_session(TEAM_SID, coord_id, CLAUDE_WORKER_SID, 'claude', CLAUDE_WORKER_SID, data_dir=self.folder)

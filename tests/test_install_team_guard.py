@@ -149,7 +149,7 @@ class GuardsUnitTests(unittest.TestCase):
 
     def test_filters_running_fresh_runs_and_ignores_stale_idle_paused(self):
         now = time.time()
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
 
         sid_running = '11111111-0000-4000-8000-000000000001'
         sid_gate = '11111111-0000-4000-8000-000000000002'
@@ -211,7 +211,7 @@ class GuardsUnitTests(unittest.TestCase):
 
     def test_parallel_active_roles_collects_names_and_formats_warning(self):
         now = time.time()
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         sid_parallel = '11111111-0000-4000-8000-000000000011'
         sid_single = '11111111-0000-4000-8000-000000000012'
         for sid in (sid_parallel, sid_single):
@@ -276,7 +276,7 @@ class AppInstallerTeamGuardTests(unittest.TestCase):
         self.assertNotIn('active_team_warning', res1)
 
         # Seed an active running team session.
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         sid = 'aaaaaaaa-0000-4000-8000-000000000001'
         teams.enable_team_session(sid, preset, data_dir=self.data)
         teams.update_team_state(
@@ -369,7 +369,7 @@ class AdminActiveTeamGuardHTTPTests(unittest.TestCase):
         self.assertIsNone(h0['active_team_warning'])
         self.assertEqual(h0['overall_status'], 'ok')
 
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         sid = 'bbbbbbbb-0000-4000-8000-000000000001'
         teams.enable_team_session(sid, preset, data_dir=self.data_dir)
         teams.update_team_state(

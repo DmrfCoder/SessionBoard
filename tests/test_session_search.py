@@ -125,7 +125,7 @@ class SessionSearchTest(unittest.TestCase):
         self.assertIn('Straße', self.search('STRASSE')['matches'][0]['snippet'])
 
     def test_ledger_messages_merge_with_native_and_drop_protocol_and_events(self):
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset)
         self.codex(SID, codex_message('共享正文'),
                    codex_message('<tower-team-context><tower-archive-policy>{"user_input": false}'
@@ -158,7 +158,7 @@ class SessionSearchTest(unittest.TestCase):
         self.codex(CHILD, codex_message('child term'), updated_at=60)
         flagged = str(UUID(int=6))
         self.codex(flagged, codex_message('共同词'), updated_at=70, is_team_worker=True)
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset)
         teams.bind_worker_session(SID, 'coder', WORKER, 'codex', WORKER)
         cli_continuations.bind_child(OTHER, 'codex', CHILD)
@@ -188,7 +188,7 @@ class SessionSearchTest(unittest.TestCase):
 
     def test_ledger_append_invalidates_cached_messages(self):
         self.add_session(is_team_root=True)
-        preset = next(p for p in teams.default_seed_presets() if p['id'] == 'daily-dev')
+        preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset, virtual_root=True)
         teams.append_ledger_entry(SID, 'user', '起始消息')
         with patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as read:

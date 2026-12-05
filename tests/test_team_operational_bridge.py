@@ -178,7 +178,7 @@ class RunbookCompletionTests(unittest.TestCase):
         self.assertTrue(all('verify --running' not in reply for reply in role_replies))
 
     def test_pipeline_completion_attaches_notes_and_keeps_summary_when_push_raises(self):
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'fast-dev')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'fast-dev')
         coder_sid = '22222222-0000-4000-8000-000000000003'
 
         def executor(role, full_prompt, instruction_text):

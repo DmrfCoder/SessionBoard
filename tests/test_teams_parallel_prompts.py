@@ -202,8 +202,8 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             self.assertFalse(payload['is_coordinator'])
 
     def test_daily_dev_v5_prompts_and_non_destructive_migration(self):
-        catalog = teams.load_catalog(self.data)
-        daily = next(p for p in catalog['presets'] if p['id'] == 'daily-dev')
+        teams.ensure_seeded(self.data)
+        daily = teams.validate_team_config(teams.daily_dev_preset())
         by_id = {r['id']: r for r in daily['roles']}
 
         lead_prompt = by_id['lead']['prompt']
@@ -225,7 +225,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         )
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             db.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v5'")
-            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(v4_preset),))
+            db.execute("INSERT INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(v4_preset),))
         migrated_v4 = next(p for p in teams.load_catalog(self.data)['presets'] if p['id'] == 'daily-dev')
         m_by_id = {r['id']: r for r in migrated_v4['roles']}
         self.assertEqual(m_by_id['lead']['prompt'], lead_prompt)
@@ -381,23 +381,20 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertIn('独立审阅本轮变更差异，按严重程度精简列出真实缺陷与证据坐标，严禁无目的全仓扫描或冗长复述', p_review)
 
     def test_ops_default_medium_effort_v6_migration_and_coordinator_hint(self):
-        # 1) Fresh factory defaults in both daily_dev_preset() and default_seed_roles()
+        # 1) The legacy daily-dev preset and the current ops role use medium effort
         daily_ops = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'ops')
         seed_ops = next(r for r in teams.default_seed_roles() if r['id'] == 'ops')
         self.assertEqual(daily_ops['effort'], 'medium')
         self.assertEqual(seed_ops['effort'], 'medium')
 
-        # Catalog & reset_seed_catalog preserve ops medium and record seed_daily_dev_v5/v6
+        # Catalog and reset preserve the standalone ops role and record the v5/v6 markers
         catalog = teams.load_catalog(self.data)
-        cat_daily_ops = next(
-            r for r in next(p for p in catalog['presets'] if p['id'] == 'daily-dev')['roles']
-            if r['id'] == 'ops'
-        )
         cat_role_ops = next(r for r in catalog['roles'] if r['id'] == 'ops')
-        self.assertEqual(cat_daily_ops['effort'], 'medium')
         self.assertEqual(cat_role_ops['effort'], 'medium')
 
-        teams.reset_seed_catalog(self.data)
+        restored = teams.reset_seed_catalog(self.data)
+        restored_ops = next(r for r in restored['roles'] if r['id'] == 'ops')
+        self.assertEqual(restored_ops['effort'], 'medium')
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
             meta_keys = {
                 row[0] for row in db.execute(
@@ -407,7 +404,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertEqual(meta_keys, {'seed_daily_dev_v5', 'seed_daily_dev_v6'})
 
         # 2) Unmodified v5 `ops` (codex + high + factory prompt) upgrades cleanly in BOTH preset and team_roles
-        v5_preset = json.loads(json.dumps(next(p for p in catalog['presets'] if p['id'] == 'daily-dev')))
+        v5_preset = teams.validate_team_config(teams.daily_dev_preset())
         preset_ops = next(r for r in v5_preset['roles'] if r['id'] == 'ops')
         preset_ops['effort'] = 'high'
         preset_ops['prompt'] = '\n ' + teams._DAILY_DEV_V5_FACTORY_OPS_PROMPT + ' '
@@ -416,7 +413,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         v5_role_ops['prompt'] = teams._DAILY_DEV_V5_FACTORY_OPS_PROMPT
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             db.execute("DELETE FROM team_meta WHERE key='seed_daily_dev_v6'")
-            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(v5_preset),))
+            db.execute("INSERT INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(v5_preset),))
             db.execute("UPDATE team_roles SET spec_json=? WHERE role_id='ops'", (json.dumps(v5_role_ops),))
 
         upgraded_cat = teams.load_catalog(self.data)
@@ -548,17 +545,16 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertEqual(markers, {'seed_daily_dev_v7', 'seed_tiered_dev_v3'})
 
         # 3) Unmodified v6 daily-dev (lead + operator) and v2 tiered-dev (operator) upgrade cleanly
-        catalog = teams.load_catalog(self.data)
-        v6_daily = json.loads(json.dumps(next(p for p in catalog['presets'] if p['id'] == 'daily-dev')))
+        v6_daily = teams.validate_team_config(teams.daily_dev_preset())
         next(r for r in v6_daily['roles'] if r['id'] == 'lead')['prompt'] = '\n' + teams._DAILY_DEV_V6_FACTORY_LEAD_PROMPT + ' '
         next(r for r in v6_daily['roles'] if r['id'] == 'operator')['prompt'] = ' ' + teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT
 
-        v2_tiered = json.loads(json.dumps(next(p for p in catalog['presets'] if p['id'] == 'tiered-dev')))
+        v2_tiered = teams.validate_team_config(teams.tiered_dev_preset())
         next(r for r in v2_tiered['roles'] if r['id'] == 'operator')['prompt'] = '\n' + teams._DAILY_DEV_V6_FACTORY_OPERATOR_PROMPT
 
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             db.execute("DELETE FROM team_meta WHERE key IN ('seed_daily_dev_v7', 'seed_tiered_dev_v3')")
-            db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='daily-dev'", (json.dumps(v6_daily),))
+            db.execute("INSERT INTO team_presets VALUES('daily-dev', ?, -1, 1)", (json.dumps(v6_daily),))
             db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(v2_tiered),))
 
         upgraded = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
@@ -592,12 +588,18 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertEqual(k_tiered['operator']['prompt'], custom_t_op_p)
 
     def test_final_gate_medium_v1_migration_preserves_customizations(self):
-        # 1) Fresh catalog and reset_seed_catalog default to medium and record marker
-        catalog = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
-        self.assertEqual(catalog['daily-dev']['final_gate']['effort'], 'medium')
-        self.assertEqual(catalog['tiered-dev']['final_gate']['effort'], 'medium')
+        # 1) The new default and legacy daily-dev both use medium effort
+        fresh = teams.load_catalog(self.data)
+        self.assertEqual([p['id'] for p in fresh['presets']], ['tiered-dev'])
+        self.assertEqual(len(fresh['roles']), 9)
+        self.assertEqual(fresh['presets'][0]['final_gate']['effort'], 'medium')
+        daily = teams.validate_team_config(teams.daily_dev_preset())
+        self.assertEqual(daily['final_gate']['effort'], 'medium')
 
-        teams.reset_seed_catalog(self.data)
+        restored = teams.reset_seed_catalog(self.data)
+        self.assertEqual(restored['presets'], fresh['presets'])
+        self.assertEqual(restored['roles'], fresh['roles'])
+        catalog = {'daily-dev': daily, 'tiered-dev': teams.validate_team_config(teams.tiered_dev_preset())}
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
             marker = db.execute(
                 "SELECT value FROM team_meta WHERE key='seed_final_gate_medium_v1'"
@@ -605,15 +607,14 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertEqual(marker, ('1',))
 
         # 2) Unmodified factory daily-dev and tiered-dev with old effort='xhigh' migrate to 'medium'
-        for pid in ('daily-dev', 'tiered-dev'):
-            old_preset = json.loads(json.dumps(catalog[pid]))
-            old_preset['final_gate'] = {
-                'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
-                'effort': 'xhigh', 'max_rejections': 2,
-            }
-            with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
-                db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id=?", (json.dumps(old_preset), pid))
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
+            for order, (pid, preset) in enumerate(catalog.items(), start=-1):
+                old_preset = dict(preset, final_gate={
+                    'enabled': True, 'host': 'auto', 'harness': 'cli', 'model': '',
+                    'effort': 'xhigh', 'max_rejections': 2,
+                })
+                db.execute("INSERT OR REPLACE INTO team_presets VALUES(?,?,?,1)",
+                           (pid, json.dumps(old_preset), order))
             db.execute("DELETE FROM team_meta WHERE key='seed_final_gate_medium_v1'")
 
         migrated = {p['id']: p for p in teams.load_catalog(self.data)['presets']}
@@ -658,9 +659,10 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         def reviewer(preset):
             return next(role for role in preset['roles'] if role['id'] == 'reviewer')
 
-        catalog = {preset['id']: preset for preset in teams.reset_seed_catalog(self.data)['presets']}
-        self.assertIs(reviewer(catalog['daily-dev'])['review_gate'], True)
-        custom = dict(json.loads(json.dumps(catalog['daily-dev'])), id='custom-team')
+        teams.reset_seed_catalog(self.data)
+        daily = teams.validate_team_config(teams.daily_dev_preset())
+        self.assertIs(reviewer(daily)['review_gate'], True)
+        custom = dict(json.loads(json.dumps(daily)), id='custom-team')
         reviewer(custom)['review_gate'] = False
         marker = 'seed_daily_dev_reviewer_gate_v1'
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db:
@@ -671,11 +673,11 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
                 ('read_only', False, True), ('write', False, False), ('read_only', True, True),
             ):
                 with self.subTest(permission=permission, was_enabled=was_enabled):
-                    saved = json.loads(json.dumps(catalog['daily-dev']))
+                    saved = json.loads(json.dumps(daily))
                     reviewer(saved).update(permission_mode=permission, review_gate=was_enabled, prompt='用户自定义审查提示词')
                     with db:
                         db.execute('DELETE FROM team_meta WHERE key=?', (marker,))
-                        db.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='daily-dev'",
+                        db.execute("INSERT OR REPLACE INTO team_presets VALUES('daily-dev', ?, -1, 1)",
                                    (json.dumps(saved),))
                     migrated = {preset['id']: preset for preset in teams.load_catalog(self.data)['presets']}
                     reviewer(saved)['review_gate'] = should_enable
@@ -692,19 +694,24 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
                     self.assertEqual(db.execute(row_query).fetchone(), migrated_row)
 
     def test_convergence_stall_migration_preserves_custom_presets_and_limits(self):
-        catalog = {p['id']: p for p in teams.reset_seed_catalog(self.data)['presets']}
-        factory_ids = ('daily-dev', 'tiered-dev')
-        for preset_id in factory_ids:
-            self.assertEqual(catalog[preset_id]['max_role_cycles'], 3)
+        restored = teams.reset_seed_catalog(self.data)
+        self.assertEqual([p['id'] for p in restored['presets']], ['tiered-dev'])
+        self.assertEqual(len(restored['roles']), 9)
+        self.assertEqual(restored['presets'][0]['max_role_cycles'], 3)
+        daily = teams.validate_team_config(teams.daily_dev_preset())
+        self.assertEqual(daily['max_role_cycles'], 3)
+        catalog = {'daily-dev': daily, 'tiered-dev': teams.validate_team_config(teams.tiered_dev_preset())}
+        factory_ids = tuple(catalog)
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as db, db:
             marker = db.execute(
                 "SELECT value FROM team_meta WHERE key='seed_convergence_stall_v1'"
             ).fetchone()
             self.assertEqual(marker, ('1',))
             db.execute("DELETE FROM team_meta WHERE key='seed_convergence_stall_v1'")
-            for preset_id in factory_ids:
-                old = dict(catalog[preset_id], max_role_cycles=6, description='保留已定制的描述')
-                db.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?', (json.dumps(old), preset_id))
+            for order, (preset_id, preset) in enumerate(catalog.items(), start=-1):
+                old = dict(preset, max_role_cycles=6, description='保留已定制的描述')
+                db.execute('INSERT OR REPLACE INTO team_presets VALUES(?,?,?,1)',
+                           (preset_id, json.dumps(old), order))
             custom = dict(catalog['daily-dev'], id='custom-team', name='自建编队', max_role_cycles=6)
             db.execute(
                 'INSERT INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,99,0)',

@@ -725,7 +725,7 @@ class FinalGateTests(unittest.TestCase):
                 teams._invalidate_cache()
                 root_sid = 'team-waiver-root'
                 worker_sid = 'worker-coord-2-2'
-                cfg = teams.default_seed_presets()[0]
+                cfg = teams.daily_dev_preset()
                 teams.enable_team_session(root_sid, cfg, data_dir=data_dir)
                 coord_role = teams.coordinator_role_id(cfg)
                 teams.bind_worker_session(root_sid, coord_role, worker_sid, 'antigravity', native_session_id='native-2-2', data_dir=data_dir)
@@ -837,7 +837,8 @@ class FinalGateTests(unittest.TestCase):
             '帮我修复登录超时问题并跑回归验证',
             '发现的所有的问题都优化下',
         )
-        cfg = teams.default_seed_presets()[0]
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev')
+        self.assertTrue(teams.normalize_final_gate(cfg.get('final_gate'))['enabled'])
         stale_items = [{'item_key': 'old1', 'text': '历史验收项', 'required': True, 'status': 'failed'}]
         for prompt in pure_prompts:
             self.assertTrue(teams.is_acceptance_query(prompt), prompt)

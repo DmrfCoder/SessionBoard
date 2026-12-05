@@ -8,6 +8,10 @@
 #   make test-changed-list [FILES="a"]  list affected tests without running them
 #   make venv                           .venv from requirements-dev.txt, when it exists
 #
+# Multi-Agent defaults:
+#   make sync-team-catalog              export local roles and presets to the repository
+#   make check-team-catalog             validate the repository catalog without a local database
+#
 # Frontend (web/README.md): the page assets/dashboard.html is built from web/src and committed.
 #
 #   make web-deps                       node_modules from package-lock.json (npm ci)
@@ -43,7 +47,7 @@ ISOLATE = $(TEST_PYTHON) tests/harness/isolate.py
 
 SHELL_OUT = build/shell
 
-.PHONY: test test-py test-js test-changed test-changed-list venv web-deps build build-check build-shell verify-split macos-build macos-install macos-test
+.PHONY: test test-py test-js test-changed test-changed-list venv sync-team-catalog check-team-catalog web-deps build build-check build-shell verify-split macos-build macos-install macos-test
 
 test:
 	@$(ISOLATE) all
@@ -66,6 +70,12 @@ venv:
 	else \
 		echo "requirements-dev.txt not found; nothing to install"; \
 	fi
+
+sync-team-catalog:
+	@$(PYTHON3) -B scripts/sync_team_catalog.py
+
+check-team-catalog:
+	@$(PYTHON3) -B scripts/sync_team_catalog.py --check-catalog
 
 web-deps:
 	npm ci --no-audit --no-fund

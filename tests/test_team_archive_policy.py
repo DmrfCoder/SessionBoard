@@ -233,7 +233,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         )
 
         # Smart-hub preset (dynamic mode, coordinator = coder)
-        presets = {p['id']: teams.validate_team_config(p) for p in teams.default_seed_presets()}
+        presets = {p['id']: teams.validate_team_config(p) for p in teams.legacy_seed_presets()}
         smart = presets['smart-hub']
         smart_by_id = {r['id']: r for r in smart['roles']}
         self.assertEqual(
@@ -589,7 +589,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
     def test_pipeline_completion_posts_single_consolidated_summary(self):
         server = _MockLarkAIServer()
         try:
-            cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'arch-full')
+            cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'arch-full')
             sid = '40404040-5050-4060-8070-808080808080'
             self._register_team_session(sid, cfg, provider='claude')
 
@@ -654,7 +654,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
     def test_fail_open_when_backend_unreachable_missing_token_disabled_or_error(self):
         # (a) Unreachable loopback port -> orchestration finishes cleanly & fast with zero errors
         dead_port = _unused_loopback_port()
-        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'fast-dev')
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'fast-dev')
         sid = '50505050-6060-4070-8080-909090909090'
         self._register_team_session(sid, cfg, provider='antigravity')
 
@@ -953,7 +953,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         try:
             sid = '70707070-8080-4090-80a0-b0b0b0b0b0b0'
             codex_wsid = '70707070-8080-4090-80a0-000000000002'
-            cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'fast-dev')
+            cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'fast-dev')
             self._register_team_session(sid, cfg, provider='antigravity', bind_role_id='coder')
             self.board.sessions[sid]['endpoint'] = 'antigravity_app'
 
@@ -1048,6 +1048,8 @@ class TeamArchivePolicyTests(unittest.TestCase):
 
     def test_seed_archive_multi_reader_v1_migration_and_legacy_session_inheritance(self):
         teams.reset_seed_catalog(self.data)
+        daily = teams.validate_team_config(teams.daily_dev_preset())
+        tiered = teams.validate_team_config(teams.tiered_dev_preset())
         conn = teams._open_db(self.data, write=True)
         try:
             self.assertEqual(
@@ -1055,19 +1057,16 @@ class TeamArchivePolicyTests(unittest.TestCase):
                 '1',
             )
             # 1) Unmodified factory `qa` with legacy `skip_context` upgrades idempotently in daily-dev, tiered-dev, and team_roles
-            for pid in ('daily-dev', 'tiered-dev'):
-                row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (pid,)).fetchone()
-                preset = json.loads(row['spec_json'])
-                qa = next(r for r in preset['roles'] if r['id'] == 'qa')
-                qa['archive_mode'] = 'skip_context'
-                conn.execute('UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id=?',
-                             (json.dumps(preset, ensure_ascii=False), pid))
-            qa_role_row = conn.execute("SELECT spec_json FROM team_roles WHERE role_id='qa'").fetchone()
-            qa_role = json.loads(qa_role_row['spec_json'])
-            qa_role['archive_mode'] = 'skip_context'
-            conn.execute("UPDATE team_roles SET spec_json=?, updated_at=1 WHERE role_id='qa'",
-                         (json.dumps(qa_role, ensure_ascii=False),))
+            qa_role = teams.validate_role_spec(next(r for r in teams._legacy_seed_roles() if r['id'] == 'qa'))
             with conn:
+                for order, preset in enumerate((daily, tiered), start=-1):
+                    qa = next(r for r in preset['roles'] if r['id'] == 'qa')
+                    qa['archive_mode'] = 'skip_context'
+                    conn.execute('INSERT OR REPLACE INTO team_presets VALUES(?,?,?,1)',
+                                 (preset['id'], json.dumps(preset, ensure_ascii=False), order))
+                qa_role['archive_mode'] = 'skip_context'
+                conn.execute("UPDATE team_roles SET spec_json=?, updated_at=1 WHERE role_id='qa'",
+                             (json.dumps(qa_role, ensure_ascii=False),))
                 conn.execute("DELETE FROM team_meta WHERE key='seed_archive_multi_reader_v1'")
         finally:
             conn.close()
@@ -1116,6 +1115,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         # 3) Legacy sessions without `_session_overrides` inherit `qa.archive_mode == 'read_only'` cleanly,
         #    while explicit `_session_overrides` or customized `qa` preserves `skip_context`.
         teams.reset_seed_catalog(self.data)
+        teams.save_catalog({'presets': [teams.daily_dev_preset(), teams.tiered_dev_preset()]}, self.data)
         for pid, sid, custom_qa in (
             ('daily-dev', 'legacy-qa-daily-factory', False),
             ('tiered-dev', 'legacy-qa-tiered-factory', False),
