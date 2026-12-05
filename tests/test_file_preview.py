@@ -909,6 +909,139 @@ class FilePreviewHttpTests(unittest.TestCase):
         )
         self.assertEqual(st_chat_esc, 403, chat_esc_body)
 
+    def test_pptx_preview_slides_tables_images_notes_and_corrupt_fallback(self):
+        import base64
+        import zipfile
+
+        # 1x1 transparent PNG
+        png_bytes = base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+        )
+        deck_path = self.workspace / 'demo-deck.pptx'
+        with zipfile.ZipFile(deck_path, 'w') as zf:
+            zf.writestr(
+                'ppt/presentation.xml',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+                ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<p:sldIdLst>'
+                '<p:sldId id="256" r:id="rId1"/>'
+                '<p:sldId id="257" r:id="rId2"/>'
+                '</p:sldIdLst>'
+                '<p:sldSz cx="12192000" cy="6858000"/>'
+                '</p:presentation>',
+            )
+            zf.writestr(
+                'ppt/_rels/presentation.xml.rels',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>'
+                '</Relationships>',
+            )
+            zf.writestr(
+                'ppt/slides/slide1.xml',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+                ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+                ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<p:cSld>'
+                '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="11131A"/></a:solidFill></p:bgPr></p:bg>'
+                '<p:spTree>'
+                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+                '<p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="9144000" cy="914400"/></a:xfrm>'
+                '<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom>'
+                '<a:solidFill><a:srgbClr val="FD438E"/></a:solidFill></p:spPr>'
+                '<p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/>'
+                '<a:p><a:pPr algn="ctr"/>'
+                '<a:r><a:rPr sz="2800" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>'
+                '<a:highlight><a:srgbClr val="FFFF00"/></a:highlight></a:rPr><a:t>2027 全域经营共创</a:t></a:r>'
+                '</a:p></p:txBody></p:sp>'
+                '<p:pic><p:nvPicPr><p:cNvPr id="3" name="Logo"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
+                '<p:blipFill><a:blip r:embed="rIdImg"/></p:blipFill>'
+                '<p:spPr><a:xfrm><a:off x="914400" y="1828800"/><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr></p:pic>'
+                '</p:spTree></p:cSld></p:sld>',
+            )
+            zf.writestr(
+                'ppt/slides/_rels/slide1.xml.rels',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/pixel.png"/>'
+                '<Relationship Id="rIdNote" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>'
+                '</Relationships>',
+            )
+            zf.writestr('ppt/media/pixel.png', png_bytes)
+            zf.writestr(
+                'ppt/notesSlides/notesSlide1.xml',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+                ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                '<p:cSld><p:spTree>'
+                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>'
+                '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>开场口播：聚焦品牌双极增长。</a:t></a:r></a:p></p:txBody></p:sp>'
+                '</p:spTree></p:cSld></p:notes>',
+            )
+            zf.writestr(
+                'ppt/slides/slide2.xml',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+                ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                '<p:cSld><p:spTree>'
+                '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="Tbl"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+                '<p:xfrm><a:off x="457200" y="457200"/><a:ext cx="9144000" cy="1828800"/></p:xfrm>'
+                '<a:graphic><a:graphicData><a:tbl>'
+                '<a:tblGrid><a:gridCol w="4572000"/><a:gridCol w="4572000"/></a:tblGrid>'
+                '<a:tr h="914400">'
+                '<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>品牌</a:t></a:r></a:p></a:txBody>'
+                '<a:tcPr><a:solidFill><a:srgbClr val="152CA7"/></a:solidFill></a:tcPr></a:tc>'
+                '<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>目标</a:t></a:r></a:p></a:txBody></a:tc>'
+                '</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+                '</p:spTree></p:cSld></p:sld>',
+            )
+
+        st, _, data = self.get(f'/api/sessions/{self.sid}/file?path=demo-deck.pptx')
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data['kind'], 'pptx')
+        self.assertEqual(data['total_slides'], 2)
+        self.assertEqual(len(data['slides']), 2)
+        self.assertAlmostEqual(data['width'], 1280.0, places=1)
+        self.assertAlmostEqual(data['height'], 720.0, places=1)
+
+        s1 = data['slides'][0]
+        self.assertEqual(s1['bg'], {'type': 'solid', 'color': '#11131A'})
+        self.assertIn('2027 全域经营共创', s1['title'])
+        self.assertIn('开场口播', s1['notes'])
+        shapes = [it for it in s1['items'] if it['k'] == 'shape']
+        images = [it for it in s1['items'] if it['k'] == 'image']
+        self.assertEqual(len(shapes), 1)
+        self.assertEqual(shapes[0]['g'], 'roundRect')
+        self.assertEqual(shapes[0]['tx']['p'][0]['r'][0]['hl'], '#FFFF00')
+        self.assertEqual(len(images), 1)
+        self.assertTrue(data['media'][images[0]['media']].startswith('data:image/png;base64,'))
+
+        s2 = data['slides'][1]
+        tables = [it for it in s2['items'] if it['k'] == 'table']
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0]['rows'][0]['c'][0]['bg'], '#152CA7')
+        self.assertIn('品牌 | 目标', data['content'])
+
+        # Download endpoint serves proper PPTX MIME + attachment header
+        st_dl, hdrs_dl, raw_dl = self.get(
+            f'/api/sessions/{self.sid}/file-raw?path=demo-deck.pptx&download=1',
+        )
+        self.assertEqual(st_dl, 200)
+        self.assertEqual(raw_dl, deck_path.read_bytes())
+        self.assertIn('presentationml.presentation', hdrs_dl.get('content-type', ''))
+        self.assertIn('attachment;', hdrs_dl.get('content-disposition', ''))
+
+        # Corrupted PPTX falls back gracefully to binary with preview_error instead of 500
+        bad_path = self.workspace / 'broken.pptx'
+        bad_path.write_bytes(b'not a valid zip archive')
+        st_bad, _, bad_data = self.get(f'/api/sessions/{self.sid}/file?path=broken.pptx')
+        self.assertEqual(st_bad, 200, bad_data)
+        self.assertEqual(bad_data['kind'], 'binary')
+        self.assertTrue(bad_data.get('preview_error'))
+
 
 if __name__ == '__main__':
     unittest.main()

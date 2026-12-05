@@ -146,6 +146,8 @@ IMAGE_MIME = {
 }
 IMAGE_EXTS = frozenset(IMAGE_MIME)
 PDF_EXTS = frozenset({'.pdf'})
+PPTX_EXTS = frozenset({'.pptx', '.ppsx', '.potx'})
+PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 LANGUAGE_BY_EXT = {
     '.py': 'python', '.pyi': 'python',
     '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
@@ -181,6 +183,7 @@ MAX_MARKDOWN_BYTES = 1024 * 1024          # 1 MB
 MAX_TEXT_BYTES = 512 * 1024               # 512 KB
 MAX_IMAGE_BYTES = 20 * 1024 * 1024        # 20 MB
 MAX_PDF_BYTES = 25 * 1024 * 1024          # 25 MB
+MAX_PPTX_BYTES = 50 * 1024 * 1024         # 50 MB
 MAX_RAW_BYTES = 25 * 1024 * 1024          # 25 MB
 MAX_DIR_ENTRIES = 200
 WALK_MAX_DEPTH = 6
@@ -1058,13 +1061,44 @@ def build_preview_payload(
             'download_url': download_url,
         }
 
+    if ext in PPTX_EXTS and size <= MAX_PPTX_BYTES:
+        import pptx_preview
+        try:
+            parsed = pptx_preview.parse_pptx(resolved)
+        except ValueError as exc:
+            return {
+                'kind': 'binary',
+                'name': resolved.name,
+                'path': str(resolved),
+                'dir': parent_dir,
+                'size': size,
+                'download_url': download_url,
+                'preview_error': str(exc),
+            }
+        return {
+            'kind': 'pptx',
+            'name': resolved.name,
+            'path': str(resolved),
+            'dir': parent_dir,
+            'size': size,
+            'width': parsed['width'],
+            'height': parsed['height'],
+            'total_slides': parsed['total_slides'],
+            'truncated': parsed['truncated'],
+            'slides': parsed['slides'],
+            'media': parsed['media'],
+            'content': parsed['content'],
+            'raw_url': raw_url,
+            'download_url': download_url,
+        }
+
     # Text/code detection: known text extension/name OR no NUL byte in first 8 KB
     is_known_text = ext in LANGUAGE_BY_EXT or resolved.name in TEXT_NAMES
     st, chunk = _read_regular_bounded(resolved, MAX_TEXT_BYTES)
     size = st.st_size
     head = chunk[:8192]
     has_nul = b'\x00' in head
-    if not has_nul and (is_known_text or (ext not in IMAGE_EXTS and ext not in PDF_EXTS)):
+    if not has_nul and (is_known_text or (ext not in IMAGE_EXTS and ext not in PDF_EXTS and ext not in PPTX_EXTS)):
         truncated = len(chunk) > MAX_TEXT_BYTES
         text = chunk[:MAX_TEXT_BYTES].decode('utf-8', errors='replace')
         total_lines = len(text.splitlines()) if text else 0
@@ -1112,16 +1146,22 @@ def read_raw_file(resolved_path, *, download=False):
         raise IsADirectoryError('不能直接读取目录原始字节')
     if not stat.S_ISREG(st.st_mode):
         raise PermissionError('仅支持预览常规文件')
-    if st.st_size > MAX_RAW_BYTES:
-        raise OverflowError('文件过大，超过 25 MB 预览限制')
-    _, data = _read_regular_bounded(resolved, MAX_RAW_BYTES)
-    if len(data) > MAX_RAW_BYTES:
-        raise OverflowError('文件过大，超过 25 MB 预览限制')
     ext = resolved.suffix.lower()
+    raw_limit = MAX_PPTX_BYTES if (download and ext in PPTX_EXTS) else MAX_RAW_BYTES
+    limit_mb = raw_limit // (1024 * 1024)
+    if st.st_size > raw_limit:
+        raise OverflowError(f'文件过大，超过 {limit_mb} MB 预览限制')
+    _, data = _read_regular_bounded(resolved, raw_limit)
+    if len(data) > raw_limit:
+        raise OverflowError(f'文件过大，超过 {limit_mb} MB 预览限制')
     extra_headers = {}
 
     if download:
-        content_type = IMAGE_MIME.get(ext) or ('application/pdf' if ext in PDF_EXTS else 'application/octet-stream')
+        content_type = (
+            IMAGE_MIME.get(ext)
+            or ('application/pdf' if ext in PDF_EXTS else None)
+            or (PPTX_MIME if ext in PPTX_EXTS else 'application/octet-stream')
+        )
         extra_headers['Content-Disposition'] = _attachment_header(resolved.name)
         if ext == '.svg':
             extra_headers['Content-Security-Policy'] = SVG_CSP
