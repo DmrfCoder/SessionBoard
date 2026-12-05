@@ -14,22 +14,61 @@ def _real(path):
 
 
 _DENIED_HOME_PARTS = frozenset({'.ssh', '.gnupg', '.aws', '.kube', 'Keychains', 'Cookies'})
+# Mount points of external drives. A visible home folder may be a symlink into one of these (projects
+# moved off a full internal disk); any other symlink target outside home stays refused.
+EXTERNAL_VOLUME_ROOTS = ('/Volumes',)
+
+
+def _visible_parts(parts):
+    return not any(part.startswith('.') or part in _DENIED_HOME_PARTS for part in parts)
+
+
+def _under(path, root):
+    root = root.rstrip('/') or '/'
+    return path == root or path.startswith(root + '/')
+
+
+def _linked_into_external_volume(path, real, home):
+    """The home-side path when `path` sits visibly under home and resolves into a mounted external volume."""
+    lexical = os.path.abspath(path)
+    for home_form in {str(HOME).rstrip('/'), home.rstrip('/')}:
+        if not _under(lexical, home_form) or lexical == home_form:
+            continue
+        rel_parts = Path(lexical).relative_to(home_form).parts
+        if not _visible_parts(rel_parts):
+            return None
+        for root in EXTERNAL_VOLUME_ROOTS:
+            volumes = _real(root) or root
+            if _under(real, volumes) and real != volumes:
+                inside = Path(real).relative_to(volumes).parts
+                # Skip the volume name itself; reject hidden or sensitive folders on the drive.
+                if len(inside) >= 1 and _visible_parts(inside[1:]):
+                    return str(Path(home, *rel_parts))
+        return None
+    return None
 
 
 def inside_home(path):
-    """The folder's real path when it is the home folder or a safe visible subfolder below it, otherwise None."""
+    """The folder's path when it is the home folder or a safe visible subfolder below it, otherwise None.
+
+    Usually the real path. A visible home folder that is a symlink into an external volume (for example
+    `~/cdProjects/app -> /Volumes/Drive/app`) is accepted too and returned as its home-side path, so
+    sessions keep the project path the user sees and existing sessions were recorded with.
+    """
     if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isdir(path):
         return None
     real = _real(path)
     home = _real(str(HOME))
-    if not real or not home or not (real == home or real.startswith(home.rstrip('/') + '/')):
+    if not real or not home:
         return None
+    if not _under(real, home):
+        return _linked_into_external_volume(path, real, home)
     if real != home:
         try:
             rel_parts = Path(real).relative_to(Path(home)).parts
         except ValueError:
             return None
-        if any(part.startswith('.') or part in _DENIED_HOME_PARTS for part in rel_parts):
+        if not _visible_parts(rel_parts):
             return None
     return real
 
@@ -42,8 +81,12 @@ def list_folders(path=None):
     try:
         with os.scandir(folder) as items:
             for item in items:
-                if item.name.startswith('.') or not item.is_dir(follow_symlinks=False):
+                if item.name.startswith('.'):
                     continue
+                if not item.is_dir(follow_symlinks=False):
+                    # Show linked project folders (e.g. moved to an external drive) that pass the same check.
+                    if not (item.is_symlink() and item.is_dir() and inside_home(os.path.join(folder, item.name))):
+                        continue
                 entries.append({'name': item.name, 'path': os.path.join(folder, item.name)})
     except PermissionError:
         raise ValueError('没有权限读取这个文件夹')

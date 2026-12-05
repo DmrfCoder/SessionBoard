@@ -29,9 +29,9 @@ def _resolve_team_workspace_root(payload):
         return folder, Path(folder).name or '本地任务'
     project_id = payload.get('projectId')
     if isinstance(project_id, str) and project_id:
-        if os.path.isdir(project_id) and folder_picker.inside_home(project_id) is not None:
-            real = os.path.realpath(project_id)
-            return real, Path(real).name or '本地任务'
+        folder = folder_picker.inside_home(project_id) if os.path.isdir(project_id) else None
+        if folder is not None:
+            return folder, Path(folder).name or '本地任务'
         res = query_app_server([('project/read', {'projectId': project_id})], experimental=True)[0]
         if 'error' not in res:
             proj = res.get('project') or res

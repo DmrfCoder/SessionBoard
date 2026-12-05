@@ -40,6 +40,38 @@ class FolderPickerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 folder_picker.list_folders(outside)
 
+    def test_home_symlink_into_external_volume_is_accepted_as_home_path(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        volumes = Path(claude_launch.real_path(outside.name))
+        (volumes / 'Drive' / 'Projects' / 'eat' / 'apps').mkdir(parents=True)
+        (volumes / 'Drive' / '.secret').mkdir()
+        elsewhere = volumes.parent / (volumes.name + '-not-a-volume')
+        elsewhere.mkdir()
+        self.addCleanup(elsewhere.rmdir)
+        (self.home / 'work' / 'eat').symlink_to(volumes / 'Drive' / 'Projects' / 'eat')
+        (self.home / 'work' / 'hidden-link').symlink_to(volumes / 'Drive' / '.secret')
+        (self.home / 'work' / 'etc-link').symlink_to(elsewhere)
+        (self.home / 'work' / 'ssh-link').symlink_to(self.home / '.hidden')
+        with patch.object(folder_picker, 'EXTERNAL_VOLUME_ROOTS', (str(volumes),)):
+            linked = str(self.home / 'work' / 'eat')
+            self.assertEqual(folder_picker.inside_home(linked), linked)
+            self.assertEqual(folder_picker.inside_home(linked + '/apps'), linked + '/apps')
+            self.assertEqual(folder_picker.target_folder(linked), linked)
+            self.assertEqual(folder_picker.target_folder(linked, 'new-app'), linked + '/new-app')
+            self.assertTrue((volumes / 'Drive' / 'Projects' / 'eat' / 'new-app').is_dir())
+            for refused in ('hidden-link', 'etc-link', 'ssh-link'):
+                with self.subTest(refused=refused):
+                    self.assertIsNone(folder_picker.inside_home(str(self.home / 'work' / refused)))
+            # The volume path itself is still outside home.
+            self.assertIsNone(folder_picker.inside_home(str(volumes / 'Drive' / 'Projects' / 'eat')))
+            listing = folder_picker.list_folders(str(self.home / 'work'))
+            self.assertEqual([f['name'] for f in listing['folders']], ['app', 'eat'])
+            inner = folder_picker.list_folders(linked)
+            self.assertEqual((inner['path'], inner['parent']), (linked, str(self.home / 'work')))
+        # Without the external-volume allowance the same link is refused as before.
+        self.assertIsNone(folder_picker.inside_home(str(self.home / 'work' / 'eat')))
+
     def test_target_folder_creates_one_safe_subfolder(self):
         made = folder_picker.target_folder(str(self.home / 'work'), ' 新项目 ')
         self.assertEqual(made, str(self.home / 'work' / '新项目'))
