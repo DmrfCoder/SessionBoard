@@ -180,6 +180,92 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         self.assertIsNone(final_st.get('inflight_checkpoint'))
         self.assertEqual(final_st.get('restart_recovery_attempts'), [])
 
+    def test_workspace_probe_reports_blocked_missing_and_reuses_stuck_probe(self):
+        ok_dir = self.workspace / 'ok'
+        ok_dir.mkdir()
+        self.assertEqual(team_orchestrator.probe_workspace_access(str(ok_dir)), (True, ''))
+        self.assertEqual(team_orchestrator.probe_workspace_access(str(self.workspace / 'gone')), (False, 'missing'))
+        self.assertEqual(team_orchestrator.probe_workspace_access(''), (True, ''))
+
+        release = threading.Event()
+        calls = []
+        real_scandir = team_orchestrator.os.scandir
+
+        def stuck_scandir(path):
+            calls.append(path)
+            release.wait(5)
+            return real_scandir(path)
+
+        blocked_dir = str(self.workspace / 'blocked')
+        os_path = Path(blocked_dir)
+        os_path.mkdir()
+        with patch.object(team_orchestrator.os, 'scandir', side_effect=stuck_scandir):
+            self.assertEqual(team_orchestrator.probe_workspace_access(blocked_dir, timeout=0.1), (False, 'blocked'))
+            # A stuck probe is reused rather than stacking another blocked thread.
+            self.assertEqual(team_orchestrator.probe_workspace_access(blocked_dir, timeout=0.1), (False, 'blocked'))
+            self.assertEqual(len(calls), 1)
+            release.set()
+            self.assertEqual(team_orchestrator.probe_workspace_access(blocked_dir, timeout=2), (True, ''))
+
+    def test_restart_resume_waits_with_hint_while_workspace_is_blocked(self):
+        sid = 'restart-workspace-blocked'
+        cfg = self._make_dynamic_cfg(auto_resume=True, coder_harness='cli')
+        self._seed_session(sid, cfg)
+        teams.update_team_state(
+            sid, status='running', turn_id='team_req_blocked', last_user_prompt='恢复测试',
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'coder', 'dynamic_coordinator_role_id': 'lead',
+                'pending_instruction': '继续开发', 'user_goal': '恢复测试', 'worker_attaches': {},
+                'updated_at': time.time() - 2,
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        cp = dict(teams.get_team_session(sid)['state']['checkpoint'], auto_resume_at=time.time() - 1)
+        teams.update_team_state(sid, checkpoint=cp)
+        with patch.object(team_orchestrator, 'probe_workspace_access', return_value=(False, 'blocked')), \
+                patch.object(team_orchestrator, 'start_team_turn') as start_mock:
+            team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+        start_mock.assert_not_called()
+        st = teams.get_team_session(sid)['state']
+        self.assertEqual(st['status'], 'paused_checkpoint')
+        self.assertIn('可移除宗卷', st['checkpoint']['reason'])
+        self.assertTrue(st['checkpoint']['workspace_blocked'])
+        # Once readable, the same watcher resumes normally.
+        with patch.object(team_orchestrator, 'probe_workspace_access', return_value=(True, '')), \
+                patch.object(team_orchestrator, 'start_team_turn') as start_mock:
+            team_orchestrator._poll_native_resume(self.board, {sid: st['checkpoint']}, set())
+        start_mock.assert_called_once()
+
+    def test_step_waits_for_blocked_workspace_and_surfaces_why(self):
+        sid = 'step-workspace-wait'
+        cfg = self._make_dynamic_cfg(auto_resume=True)
+        self._seed_session(sid, cfg)
+        results = iter([(False, 'blocked'), (False, 'blocked'), (True, '')])
+        stop = threading.Event()
+        seen = {}
+
+        def fake_probe(path, timeout=None):
+            outcome = next(results)
+            if outcome[0]:
+                seen['phase_while_blocked'] = teams.get_team_session(sid)['state'].get('phase_label')
+                seen['brief_while_blocked'] = teams.get_team_session(sid)['state'].get('active_task_brief')
+            return outcome
+
+        with patch.object(team_orchestrator, 'probe_workspace_access', side_effect=fake_probe), \
+                patch.object(team_orchestrator, 'WORKSPACE_WAIT_INTERVAL', 0.01):
+            team_orchestrator._wait_workspace_accessible(self.board, sid, str(self.workspace), stop)
+        self.assertEqual(seen['phase_while_blocked'], '等待访问工作目录')
+        self.assertIn('可移除宗卷', seen['brief_while_blocked'])
+        self.assertIsNone(teams.get_team_session(sid)['state'].get('phase_label'))
+        # Missing / denied folders do not wait; stop interrupts a blocked wait.
+        with patch.object(team_orchestrator, 'probe_workspace_access', return_value=(False, 'missing')):
+            team_orchestrator._wait_workspace_accessible(self.board, sid, '/nope', stop)
+        stop.set()
+        with patch.object(team_orchestrator, 'probe_workspace_access', return_value=(False, 'blocked')):
+            with self.assertRaises(InterruptedError):
+                team_orchestrator._wait_workspace_accessible(self.board, sid, str(self.workspace), stop)
+
     def test_native_host_restart_waits_for_host_readiness(self):
         sid = 'restart-native-wait'
         cfg = self._make_dynamic_cfg(auto_resume=True, coder_harness='app')

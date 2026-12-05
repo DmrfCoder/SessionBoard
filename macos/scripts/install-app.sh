@@ -21,7 +21,9 @@ import stat
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError
+import sqlite3
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 SCRIPT = Path(sys.argv[1]).resolve()
@@ -70,7 +72,7 @@ def parse_args():
     parser.add_argument('--source', type=Path, help='源 App，默认 dist/Tower.app')
     parser.add_argument('--target', type=Path, help='目标 App，默认 /Applications/Tower.app')
     parser.add_argument('--profile', choices=PROFILES, default='tower')
-    parser.add_argument('--build', action='store_true', help='先构建并保留 ad-hoc 签名的 App')
+    parser.add_argument('--build', action='store_true', help='先构建并保留签名的 App（自动选用本机开发者证书，无证书时 ad-hoc）')
     parser.add_argument('--data-dir', type=Path, help='客户端数据目录')
     parser.add_argument('--extra-data-dir', type=Path, action='append', default=[], help='额外守卫目录，可重复')
     parser.add_argument('--data-dir-only', action='store_true', help='隔离测试仅检查显式指定的数据目录')
@@ -505,6 +507,70 @@ class Installer:
             raise InstallError('目标 App 的 .pyc 清单与源包不一致')
         print(f'VERIFIED_PYC count={len(baseline)}')
 
+    def external_volume_projects(self):
+        """One recorded project folder per external volume, found without touching the volumes.
+
+        Detected lexically: a home folder whose path goes through a symlink into `/Volumes/<name>`, or a
+        folder recorded directly under `/Volumes/<name>`. Only home-side `lstat`/`readlink` are used, since
+        file access on a removable volume can block while a macOS privacy prompt is pending.
+        """
+        db = self.data / 'board-state.sqlite3'
+        if not db.is_file():
+            return {}
+        try:
+            with sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3) as conn:
+                rows = conn.execute(
+                    "SELECT cwd, MAX(last_activity_at) AS seen FROM observed_sessions "
+                    "WHERE cwd IS NOT NULL AND cwd != '' GROUP BY cwd ORDER BY seen DESC"
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
+        home = str(Path.home())
+        found = {}
+        for (cwd,) in ((row[0],) for row in rows):
+            volume = None
+            if cwd.startswith('/Volumes/'):
+                volume = cwd.split('/')[2]
+            elif cwd.startswith(home + '/'):
+                current = home
+                for part in Path(cwd).relative_to(home).parts:
+                    current = os.path.join(current, part)
+                    try:
+                        if not stat.S_ISLNK(os.lstat(current).st_mode):
+                            continue
+                        target = os.readlink(current)
+                    except OSError:
+                        break
+                    if target.startswith('/Volumes/'):
+                        volume = target.split('/')[2]
+                    break
+            if volume and volume not in found and cwd.startswith(home + '/'):
+                found[volume] = cwd
+        return found
+
+    def prime_volume_access(self):
+        """Have the new Tower touch projects on external drives now, so any macOS privacy prompt appears at
+        install time (and is reported here) instead of silently stalling a later team step."""
+        projects = self.external_volume_projects()
+        if not projects:
+            return
+        try:
+            token = (self.data / 'token').read_text(encoding='utf-8').strip()
+        except OSError:
+            return
+        for volume, folder in projects.items():
+            request = Request(f'{self.url}/api/folders?path={quote(folder)}', headers={'X-Board-Token': token})
+            try:
+                with LOOPBACK.open(request, timeout=10) as response:
+                    response.read()
+                print(f'VOLUME_ACCESS_OK volume={volume} path={folder}')
+            except HTTPError as exc:
+                print(f'VOLUME_ACCESS_SKIPPED volume={volume} status={exc.code}')
+            except (URLError, TimeoutError, OSError):
+                print(f'VOLUME_ACCESS_PENDING volume={volume} path={folder}')
+                print(f'请在系统弹窗中允许 Tower 访问可移除宗卷「{volume}」，或到「系统设置 → 隐私与安全性 → '
+                      '文件和文件夹 → Tower」打开「可移除宗卷」；否则使用该盘上项目的任务会一直等待。')
+
     def rollback(self, old_executable, new_executable, *, swapped, stopped_pids):
         if swapped:
             stopped_pids = self.stop(new_executable)
@@ -563,7 +629,7 @@ class Installer:
             if not self.args.dry_run:
                 subprocess.run([
                     str(SCRIPT.with_name('build-release-dmg.sh')), '--output-dir', str(self.source.parent),
-                    '--profile', self.args.profile, '--ad-hoc', '--keep-app',
+                    '--profile', self.args.profile, '--keep-app',
                 ], check=True)
             else:
                 print(f'INSTALL_PLAN_BUILD profile={self.args.profile} output={self.source.parent}')
@@ -605,6 +671,8 @@ class Installer:
             finally:
                 clear_tree(self.staging)
         print('INSTALL_STATUS=OK')
+        if not (self.args.skip_relaunch or self.args.skip_http_verify):
+            self.prime_volume_access()
 
 
 def interrupted(signum, frame):

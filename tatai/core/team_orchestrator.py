@@ -93,6 +93,52 @@ RESTART_AUTO_RESUME_MAX_AGE = 1800.0
 RESTART_AUTO_RESUME_MAX_RETRIES = 2
 RESTART_RECOVERY_WINDOW = 600.0
 CLI_FALLBACK_NOTICE = '桌面原生未连接，已按主控授权改用命令行'
+WORKSPACE_PROBE_TIMEOUT = 3.0
+WORKSPACE_WAIT_INTERVAL = 3.0
+_workspace_probes = {}  # path -> {'done': Event, 'ok': bool, 'reason': str}
+_workspace_probe_lock = threading.Lock()
+
+
+def workspace_access_hint(path):
+    return (
+        f'Tower 暂时无法访问工作目录 {path}。如果项目在外接硬盘上，macOS 可能正在等待「可移除宗卷」授权：'
+        '请在系统弹窗中点「允许」，或到「系统设置 → 隐私与安全性 → 文件和文件夹 → Tower」打开「可移除宗卷」，'
+        '授权后会自动继续。'
+    )
+
+
+def probe_workspace_access(path, timeout=WORKSPACE_PROBE_TIMEOUT):
+    """Whether `path` can be listed within `timeout`, as `(ok, reason)`.
+
+    File access by Tower can block indefinitely (e.g. macOS holds `open()` while a privacy prompt for a
+    removable volume is pending), so the probe runs on a daemon thread and only one probe per path is ever
+    in flight; a stuck probe is reused instead of piling up threads. `reason` is `blocked`, `denied` or
+    `missing` when not ok.
+    """
+    if not path:
+        return True, ''
+    with _workspace_probe_lock:
+        probe = _workspace_probes.get(path)
+        if probe is None or probe['done'].is_set():
+            probe = {'done': threading.Event(), 'ok': False, 'reason': 'blocked'}
+            _workspace_probes[path] = probe
+
+            def run(entry=probe):
+                try:
+                    with os.scandir(path) as items:
+                        next(items, None)
+                    entry.update(ok=True, reason='')
+                except FileNotFoundError:
+                    entry.update(ok=False, reason='missing')
+                except OSError:
+                    entry.update(ok=False, reason='denied')
+                finally:
+                    entry['done'].set()
+
+            threading.Thread(target=run, daemon=True, name='workspace-access-probe').start()
+    if not probe['done'].wait(timeout):
+        return False, 'blocked'
+    return probe['ok'], probe['reason']
 MAX_WORKER_WAITS = 12
 CONVERGENCE_ROLE_CYCLE_LIMIT = 3  # Consecutive stalled waves before pausing a delegation.
 MAX_PARALLEL_NONWRITE_BATCH = 4
@@ -301,6 +347,16 @@ def _poll_native_resume(board, candidates, previously_ready):
                     hosts_ready = False
                     break
             if not hosts_ready:
+                continue
+            with board.lock:
+                resume_cwd = (board.sessions.get(sid) or {}).get('cwd') or ''
+            accessible, access_reason = probe_workspace_access(resume_cwd)
+            if not accessible and access_reason == 'blocked':
+                # Do not start a turn that would hang on the workspace; say why and keep waiting.
+                hint = workspace_access_hint(resume_cwd)
+                if cp.get('reason') != hint:
+                    teams.update_team_state(sid, checkpoint=dict(cp, reason=hint, workspace_blocked=True))
+                    board.bump_event_seq()
                 continue
             key = sid, cp['checkpoint_id'], cp['auto_resume_until']
             if req_hosts and key not in previously_ready:
@@ -2800,6 +2856,29 @@ def _extract_step_turn_metrics(
     return metrics
 
 
+def _wait_workspace_accessible(board, root_sid, cwd, stop_event):
+    """Hold a step until its workspace is readable, showing why instead of hanging silently."""
+    accessible, reason = probe_workspace_access(cwd)
+    if accessible or reason != 'blocked':
+        # Missing or explicitly denied folders keep failing the step the usual way; only wait on a hang.
+        return
+    hint = workspace_access_hint(cwd)
+    teams.update_team_state(root_sid, phase_label='等待访问工作目录', active_task_brief=hint[:240])
+    board.bump_event_seq()
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError('已停止')
+        accessible, reason = probe_workspace_access(cwd)
+        if accessible or reason != 'blocked':
+            teams.update_team_state(root_sid, phase_label=None)
+            board.bump_event_seq()
+            return
+        if stop_event is not None:
+            stop_event.wait(WORKSPACE_WAIT_INTERVAL)
+        else:
+            time.sleep(WORKSPACE_WAIT_INTERVAL)
+
+
 def _try_attach_inflight_worker(
     board,
     root_sid,
@@ -3173,6 +3252,7 @@ def _execute_role_step(
         allow_async_wait=planned_async_wait,
     )
 
+    _wait_workspace_accessible(board, root_sid, cwd, stop_event)
     norm_scope_paths = teams.normalize_delegate_scope(scope_paths)
     step_is_read_only = bool(turn_read_only or str(role.get('permission_mode') or '').strip().lower() == 'read_only')
     if not step_is_read_only:

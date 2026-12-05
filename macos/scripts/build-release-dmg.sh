@@ -50,8 +50,11 @@ usage() {
   --shim-python <path>           配合 --use-local-python-shim 指定解释器路径
   --archs <"arm64 x86_64">       Swift 构建架构列表（默认: "arm64 x86_64"）
   --configuration <release|debug> Swift 构建配置（默认: release）
-  --identity <name>              Developer ID 正式签名证书（默认读取 CODESIGN_IDENTITY；未设置时走 --ad-hoc）
-  --ad-hoc                       强制使用临时签名（-s - -o runtime）
+  --identity <name>              正式签名证书（默认读取 CODESIGN_IDENTITY；均未设置时自动选用本机
+                                 钥匙串中的 Developer ID Application，其次 Apple Development 证书；
+                                 都没有时才退回 ad-hoc）
+  --ad-hoc                       强制使用临时签名（-s - -o runtime）。注意：ad-hoc 签名每次构建身份都不同，
+                                 macOS 会把每个新版本当成新应用，「可移除宗卷」等隐私授权需重新允许
   --allow-unsigned-exec-memory   透传给 sign-app.sh（供 ctypes/cffi 验证）
   --keep-app                     同时将签名后的 .app 拷贝至输出目录
   -h, --help                     显示本帮助信息
@@ -108,6 +111,24 @@ while [ "$#" -gt 0 ]; do
             exit 2 ;;
     esac
 done
+
+# A stable signing identity keeps macOS privacy grants (TCC, e.g. Removable Volumes for projects on an
+# external drive) across reinstalls: ad-hoc builds get a new code identity every time, so every upgrade
+# re-prompts and Tower blocks on the pending prompt. Prefer a local developer certificate when present.
+if [ "$force_adhoc" = "0" ] && [ -z "$sign_identity" ]; then
+    detected_identity=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/^ *[0-9][0-9]*) [0-9A-F]\{40\} "\(Developer ID Application: .*\)"$/\1/p' | head -n 1)
+    if [ -z "$detected_identity" ]; then
+        detected_identity=$(security find-identity -v -p codesigning 2>/dev/null \
+            | sed -n 's/^ *[0-9][0-9]*) [0-9A-F]\{40\} "\(Apple Development: .*\)"$/\1/p' | head -n 1)
+    fi
+    if [ -n "$detected_identity" ]; then
+        sign_identity="$detected_identity"
+        echo "build-release-dmg: 自动选用本机签名证书：${sign_identity}（固定签名身份，升级后保留 macOS 隐私授权）"
+    else
+        echo "build-release-dmg: 本机未找到开发者签名证书，退回 ad-hoc 签名（每次升级需重新允许 macOS 隐私授权）" >&2
+    fi
+fi
 
 case "$profile" in
     tower|tatai|legacy) ;;
