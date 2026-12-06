@@ -11,9 +11,15 @@ from inline_images import capture_images
 from tatai import paths
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import (
+    _session_transcript_lock,
     _transcript_lock,
     get_formatted_transcript,
+    publish_transcript_images,
     put_formatted_transcript,
+    transcript_file_cache,
+    transcript_file_replaced,
+    transcript_file_stamp,
+    transcript_metrics_version,
 )
 from tatai.core.turn_metrics import attach_turn_metrics, subtract_usage
 from tatai.hosts.origins import apply_session_origin
@@ -304,10 +310,9 @@ def _sync_codex_file_entry(board, cache_key, path):
     """Incrementally parse raw Codex rollout items into the file cache entry."""
     if path is None:
         return None
-    file_caches = getattr(board, '_codex_file_caches', None)
-    if file_caches is None:
-        file_caches = board._codex_file_caches = {}
-    entry = file_caches.get(cache_key)
+    file_caches = transcript_file_cache(board, '_codex_file_caches')
+    with _transcript_lock(board):
+        entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
         entry = {
             'path': path, 'offset': 0, 'items': [], 'file_source': None,
@@ -317,10 +322,11 @@ def _sync_codex_file_entry(board, cache_key, path):
             'model': None, 'context_tokens': None, 'context_limit': None,
             'compaction_count': 0, 'last_compaction_at': None, '_context_limit_from_info': False,
         }
-        file_caches[cache_key] = entry
+        with _transcript_lock(board):
+            file_caches[cache_key] = entry
     try:
-        size = path.stat().st_size
-        if size < entry['offset']:
+        stamp = transcript_file_stamp(path)
+        if transcript_file_replaced(entry.get('file_stamp'), stamp, entry['offset']):
             entry.update(
                 offset=0, items=[], file_source=None, turn_source=None,
                 originator=None, source=None, total_usage=None,
@@ -330,7 +336,8 @@ def _sync_codex_file_entry(board, cache_key, path):
                 compaction_count=0, last_compaction_at=None, _context_limit_from_info=False,
             )
             entry['gen'] = entry.get('gen', 0) + 1
-        if size > entry['offset']:
+        entry['file_stamp'] = stamp
+        if stamp[2] > entry['offset']:
             with path.open('rb') as stream:
                 stream.seek(entry['offset'])
                 data = stream.read()
@@ -622,15 +629,15 @@ def _resolve_codex_phases(messages, open_turn=False):
 
 
 def _read_codex_transcript(board, session_id):
-    with board.lock:
-        task = dict((getattr(board, 'sessions', None) or {}).get(session_id) or {})
-    root_path = _find_codex_rollout(board, session_id)
-    cont = cli_continuations.get(session_id)
-    chain = (cont or {}).get('cli_chain') or []
-    if root_path is None and not chain:
-        return {'messages': [], 'revision': 0}
-    with _transcript_lock(board):
-        root_entry = _sync_codex_file_entry(board, f'codex:{session_id}:root', root_path) if root_path else None
+    with _session_transcript_lock(board, session_id):
+        with board.lock:
+            task = dict((getattr(board, 'sessions', None) or {}).get(session_id) or {})
+        root_path = _find_codex_rollout(board, session_id)
+        cont = cli_continuations.get(session_id)
+        chain = (cont or {}).get('cli_chain') or []
+        if root_path is None and not chain:
+            return {'messages': [], 'revision': 0}
+        root_entry = _sync_codex_file_entry(board, (session_id, None), root_path) if root_path else None
         if root_entry and (root_entry.get('originator') is not None or root_entry.get('source') is not None):
             with board.lock:
                 live_task = (getattr(board, 'sessions', None) or {}).get(session_id)
@@ -645,7 +652,7 @@ def _read_codex_transcript(board, session_id):
             child_path = _find_codex_rollout(board, cli_id)
             if child_path is None:
                 continue
-            child_entry = _sync_codex_file_entry(board, f'codex:{cli_id}', child_path)
+            child_entry = _sync_codex_file_entry(board, (session_id, cli_id), child_path)
             start = _fork_splice_start(child_entry['items'], seg)
             end = seg.get('child_end_msg')
             anchor = int(seg.get('app_anchor_count') or 0)
@@ -694,13 +701,11 @@ def _read_codex_transcript(board, session_id):
             str(Path.home()),
             bool(task.get('created_by_board')),
             open_turn,
+            transcript_metrics_version(task) if not open_turn else None,
         )
         cached = get_formatted_transcript(board, session_id, cache_key)
         if cached is not None:
-            if session_id not in board.transcripts or board.transcripts[session_id].get('images') is not cached['images_map']:
-                board.transcripts[session_id] = {
-                    'path': root_path, 'offset': 0, 'messages': cached['formatted'], 'images': cached['images_map'],
-                }
+            publish_transcript_images(board, session_id, root_path, cached['formatted'], cached['images_map'])
             res = {'messages': list(cached['formatted']), 'revision': cached['revision']}
             if cached.get('current_turn_metrics'):
                 res['current_turn_metrics'] = dict(cached['current_turn_metrics'])
@@ -779,7 +784,7 @@ def _read_codex_transcript(board, session_id):
             fallback_last_tokens=task.get('current_turn_tokens') if open_turn else task.get('last_turn_tokens'),
             fallback_last_usage=task.get('current_turn_usage') if open_turn else task.get('last_turn_usage'),
         )
-        board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
+        publish_transcript_images(board, session_id, root_path, formatted, images_map)
         tool_total = sum(int(step.get('count') or 1) for m in formatted for step in (m.get('tool_steps') or ()))
         finals = sum(1 for m in formatted if m.get('phase') == 'final_answer')
         revision = len(formatted) + tool_total + finals + mrev

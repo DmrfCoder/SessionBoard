@@ -7,6 +7,7 @@ worker sessions, cursor-based delta context sync, sequential pipelines with
 `<tower-delegate>` fan-out/handoffs, and direct `@role` user routing.
 """
 import concurrent.futures
+from copy import deepcopy
 from datetime import datetime, timezone
 import inspect
 import logging
@@ -34,11 +35,16 @@ import session_hosts
 from tatai import identity, paths
 from tatai.core import archive_bridge, final_gate, goal_anchor, hook_bridge, teams
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
+from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import image_prompt, with_reply_language
+from tatai.core.transcript_cache import (
+    _session_transcript_lock, get_formatted_transcript, get_transcript_snapshot,
+    put_formatted_transcript, put_transcript_snapshot,
+)
 from tatai.core.transcripts import read_raw_host_transcript
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.core.write_attribution import (
@@ -6807,12 +6813,7 @@ def read_single_model_delta(board, root_session_id, *, info=None, entries=None):
     return dict(raw, messages=_sanitize_delta_messages(delta), native_session_id=target)
 
 
-def read_team_transcript(board, root_session_id, *, native_images=None, ledger_only=False,
-                         include_question_cards=False):
-    """Build the unified timeline from `team_ledger` + live streaming steps of any active worker."""
-    info = teams.get_team_session(root_session_id, allow_migration=not ledger_only)
-    team_cfg = (info or {}).get('config') or {}
-    entries = teams.list_ledger_entries(root_session_id)
+def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards):
     messages = []
     image_sources = {}
     for entry_idx, e in enumerate(entries):
@@ -6830,7 +6831,7 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
             if 'timestamp' in imported:
                 imported = dict(imported, timestamp=_iso_utc_timestamp(imported['timestamp']))
             messages.append(imported)
-            image_sources[id(imported)] = meta.get('native_session_id')
+            image_sources[len(messages) - 1] = meta.get('native_session_id')
         elif kind == 'user':
             cleaned_user = teams.sanitize_team_user_message(e['text'])
             if cleaned_user is None:
@@ -6923,24 +6924,106 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
                 },
             })
 
-    # External system messages bypass orchestration. Project these turns from
-    # the native log into the same timeline, after the imported baseline.
+    return messages, image_sources
+
+
+def _team_ledger_content_stamp(stamp):
+    # The ledger prefix only depends on entry sequence/count. Team state
+    # changes separately while live workers stream into the conversation.
+    return stamp.rsplit(':', 1)[0] if stamp.count(':') == 3 else stamp
+
+
+def _team_transcript_context(board, root_session_id, ledger_only, include_question_cards, *,
+                             allow_migration=False):
+    ledger_stamp = teams.ledger_stamp(root_session_id)
+    info = teams.get_team_session(root_session_id, allow_migration=allow_migration)
+    config = (info or {}).get('config') or {}
+    state = (info or {}).get('state') or {}
+    enabled = bool(info and state.get('enabled', True) is True)
+    target = teams.coordinator_worker_sid(info) or root_session_id
     with board.lock:
         root_task = dict(board.sessions.get(root_session_id) or {})
+        target_task = root_task if target == root_session_id else dict(board.sessions.get(target) or {})
+    virtual = root_task.get('is_team_root') or state.get('virtual_root')
+    project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
+    has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
+    formatting = (config.get('mode'), config.get('coordinator_role'), teams.coordinator_role_id(config))
+    prefix_key = (_team_ledger_content_stamp(ledger_stamp), include_question_cards, formatting)
+    key = None
+    if ledger_only or (state.get('status') != 'running' and root_task.get('status') != 'running'):
+        projection_stamp = raw_transcript_cache_stamp(board, root_task) if project_root else None
+        delta_stamp = raw_transcript_cache_stamp(board, target_task) if has_delta else None
+        if (not project_root or projection_stamp is not None) and (not has_delta or delta_stamp is not None):
+            key = (root_session_id, ledger_stamp, enabled, state.get('status'), state.get('active_worker_sid'),
+                   projection_stamp, target, delta_stamp, state.get('disabled_at'),
+                   state.get('single_model_baseline_count'), ledger_only, prefix_key)
+    return info, root_task, enabled, project_root, target, prefix_key, key
+
+
+def cached_team_transcript(board, root_session_id, *, ledger_only=False):
+    *_, key = _team_transcript_context(board, root_session_id, ledger_only, False)
+    return get_transcript_snapshot(board, 'team', (root_session_id, ledger_only, False), key)
+
+
+def _reconcile_team_transcript(root_session_id, messages, enabled):
+    if followup_outbox.has_unlanded(root_session_id):
+        landed = [m for m in messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
+        if enabled:
+            # Identical text from an earlier turn does not land a queued follow-up.
+            landed = [{'role': 'user', 'request_id': m['request_id']}
+                      for m in landed if m.get('role') == 'user' and m.get('request_id')]
+        followup_outbox.reconcile(root_session_id, landed)
+
+
+def read_team_transcript(board, root_session_id, *, native_images=None, ledger_only=False,
+                         include_question_cards=False):
+    """Build the unified timeline, preserving a stable ledger and a fresh live tail."""
+    with _session_transcript_lock(board, root_session_id, team=True):
+        return _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards)
+
+
+def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards):
+    info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
+        board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
+    )
     st = (info or {}).get('state') or {}
-    enabled = bool(info and st.get('enabled', True) is True)
-    if (not ledger_only and root_task.get('provider') == 'antigravity'
-            and not (root_task.get('is_team_root') or st.get('virtual_root'))):
+    team_cfg = (info or {}).get('config') or {}
+    cache_id = (root_session_id, ledger_only, include_question_cards)
+    cached = get_transcript_snapshot(board, 'team', cache_id, key)
+    if cached is not None and not (
+        not (ledger_only or enabled) and target != root_session_id and followup_outbox.has_unlanded(target)
+    ):
+        if native_images is not None:
+            native_images.update(cached['native_images'])
+        if not ledger_only:
+            _reconcile_team_transcript(root_session_id, cached['result']['messages'], enabled)
+        return deepcopy(cached['result'])
+
+    prefix_id = ('team_ledger', root_session_id, include_question_cards)
+    prefix = get_formatted_transcript(board, prefix_id, prefix_key)
+    if prefix is None:
+        entries = teams.list_ledger_entries(root_session_id)
+        formatted, indexed_sources = _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards)
         baseline_at = max(
             (_timestamp_epoch(e['created_at']) for e in entries if (e.get('meta') or {}).get('imported_baseline')),
             default=0,
         )
+        prefix = {'entries': entries, 'messages': formatted, 'image_sources': indexed_sources,
+                  'baseline_at': baseline_at}
+        if prefix_key[0] == _team_ledger_content_stamp(teams.ledger_stamp(root_session_id)):
+            put_formatted_transcript(board, prefix_id, prefix_key, prefix)
+    entries = prefix['entries']
+    messages = list(prefix['messages'])
+    image_sources = {id(messages[index]): sid for index, sid in prefix['image_sources'].items()}
+
+    # External system messages bypass orchestration. Project these turns from
+    # the native log into the same timeline, after the imported baseline.
+    if project_root:
         known_requests = {m['request_id'] for m in messages if m.get('request_id')}
         projected = []
         external_turn = False
         native_root = read_raw_host_transcript(board, root_session_id).get('messages') or []
-        native_target = teams.coordinator_worker_sid(info) or root_session_id
-        disabled_baseline = st.get('single_model_baseline_count') if not enabled and native_target == root_session_id else None
+        disabled_baseline = st.get('single_model_baseline_count') if not enabled and target == root_session_id else None
         for index, msg in enumerate(native_root):
             if isinstance(disabled_baseline, int) and index >= disabled_baseline:
                 break
@@ -6950,7 +7033,7 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
             if msg.get('role') == 'user':
                 external_turn = bool(
                     msg.get('workflow_trigger') and msg.get('request_id') not in known_requests
-                    and _timestamp_epoch(msg.get('timestamp')) >= baseline_at
+                    and _timestamp_epoch(msg.get('timestamp')) >= prefix['baseline_at']
                 )
                 if external_turn and msg.get('request_id'):
                     known_requests.add(msg['request_id'])
@@ -7033,6 +7116,7 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
         image_sources[id(msg)] = delta['native_session_id']
     # Keep image requests scoped to the visible session, including after the
     # native tail is persisted in the ledger on re-entry.
+    resolved_images = {}
     for index, message in enumerate(messages):
         if not message.get('images'):
             continue
@@ -7041,18 +7125,14 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
             url = image.get('url', '')
             match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', url)
             if match and match[1] == image_sources.get(id(message)):
-                if native_images is not None:
-                    native_images[index, image_index] = (match[1], int(match[2]), int(match[3]))
+                resolved_images[index, image_index] = (match[1], int(match[2]), int(match[3]))
                 image = dict(image, url=f'/api/sessions/{root_session_id}/images/{index}/{image_index}')
             images.append(image)
         messages[index] = dict(message, images=images)
+    if native_images is not None:
+        native_images.update(resolved_images)
     if not ledger_only:
-        landed = [m for m in messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
-        if enabled:
-            # A previous turn may have identical text to a follow-up that is still queued.
-            landed = [{'role': 'user', 'request_id': m['request_id']}
-                      for m in landed if m.get('role') == 'user' and m.get('request_id')]
-        followup_outbox.reconcile(root_session_id, landed)
+        _reconcile_team_transcript(root_session_id, messages, enabled)
     revision = len(entries) * 100 + len(messages) + int(delta.get('revision') or 0)
     res = {'messages': messages, 'revision': revision}
     if not enabled:
@@ -7060,8 +7140,8 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
             res['current_turn_metrics'] = delta['current_turn_metrics']
     elif not ledger_only and (st.get('status') == 'running' or root_task.get('status') == 'running'):
         now_ts = time.time()
-        started_at = root_task.get('turn_started_at') or root_task.get('prompt_at')
         cur_m = dict(active_worker_metrics or {})
+        started_at = root_task.get('turn_started_at') or root_task.get('prompt_at') or cur_m.get('started_at')
         if isinstance(started_at, (int, float)) and started_at > 0:
             cur_m['started_at'] = float(started_at)
             cur_m['duration_ms'] = max(0, int(round((now_ts - float(started_at)) * 1000)))
@@ -7106,4 +7186,11 @@ def read_team_transcript(board, root_session_id, *, native_images=None, ledger_o
         cur_m['active'] = True
         if cur_m:
             res['current_turn_metrics'] = cur_m
-    return res
+    if key is not None:
+        wire_stamp = key[1] if ledger_only else content_stamp(board, root_task, include_outbox=False)
+        if key == _team_transcript_context(board, root_session_id, ledger_only, include_question_cards)[-1]:
+            # Native worker messages may belong to their own cache, so keep a
+            # separate copy of the complete team snapshot.
+            put_transcript_snapshot(board, 'team', cache_id, key, deepcopy(res),
+                                    native_images=resolved_images, content_stamp=wire_stamp)
+    return deepcopy(res)

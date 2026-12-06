@@ -11,9 +11,15 @@ from tatai import paths
 from tatai.core.goal_anchor import strip_goal_snapshots
 from tatai.core.prompts import BOARD_IMAGES_MARKER, REPLY_LANGUAGE_NOTE, presented_prompt
 from tatai.core.transcript_cache import (
+    _session_transcript_lock,
     _transcript_lock,
     get_formatted_transcript,
+    publish_transcript_images,
     put_formatted_transcript,
+    transcript_file_cache,
+    transcript_file_replaced,
+    transcript_file_stamp,
+    transcript_metrics_version,
     transcript_revision,
 )
 from tatai.core.turn_metrics import attach_turn_metrics
@@ -141,15 +147,16 @@ def _sync_antigravity_file_entry(board, cache_key, path):
     """Incrementally parse raw Antigravity message items (with structured tool_steps) into the file cache entry."""
     if path is None:
         return None
-    file_caches = getattr(board, '_agy_file_caches', None)
-    if file_caches is None:
-        file_caches = board._agy_file_caches = {}
-    entry = file_caches.get(cache_key)
+    file_caches = transcript_file_cache(board, '_agy_file_caches')
+    with _transcript_lock(board):
+        entry = file_caches.get(cache_key)
     if entry is None or entry['path'] != path:
         entry = {'path': path, 'offset': 0, 'items': [], 'pending_questions': None, 'gen': 1}
-        file_caches[cache_key] = entry
+        with _transcript_lock(board):
+            file_caches[cache_key] = entry
     try:
-        if path.stat().st_size < entry['offset']:
+        stamp = transcript_file_stamp(path)
+        if transcript_file_replaced(entry.get('file_stamp'), stamp, entry['offset']):
             entry.update(
                 offset=0, items=[], pending_questions=None,
                 daemon_task_ids=set(), last_step_ts=0.0, last_reply_tool_less=False,
@@ -158,6 +165,7 @@ def _sync_antigravity_file_entry(board, cache_key, path):
             entry['gen'] = entry.get('gen', 0) + 1
     except OSError:
         return entry
+    entry['file_stamp'] = stamp
     prev_offset = entry['offset']
     new_items, new_offset = antigravity_sessions.read_messages(
         path, prev_offset, state=entry, include_compactions=True,
@@ -207,18 +215,18 @@ def _dialogue_offsets(items):
 
 def read_antigravity_transcript(board, session_id):
     """Read and splice the root Antigravity transcript with any bound CLI continuations."""
-    with board.lock:
-        task = dict(board.sessions.get(session_id) or {})
-        hints = dict(getattr(board, 'antigravity_transcripts', {}))
-    native = task.get('native_session_id')
-    open_turn = bool(task.get('status') == 'running')
-    root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
-    cont = cli_continuations.get(session_id)
-    chain = (cont or {}).get('cli_chain') or []
-    if root_path is None and not chain:
-        return {'messages': [], 'revision': 0, 'source': 'antigravity_transcript'}
-    with _transcript_lock(board):
-        root_entry = _sync_antigravity_file_entry(board, f'agy:{session_id}:root', root_path) if root_path else None
+    with _session_transcript_lock(board, session_id):
+        with board.lock:
+            task = dict(board.sessions.get(session_id) or {})
+            hints = dict(getattr(board, 'antigravity_transcripts', {}))
+        native = task.get('native_session_id')
+        open_turn = bool(task.get('status') == 'running')
+        root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
+        cont = cli_continuations.get(session_id)
+        chain = (cont or {}).get('cli_chain') or []
+        if root_path is None and not chain:
+            return {'messages': [], 'revision': 0, 'source': 'antigravity_transcript'}
+        root_entry = _sync_antigravity_file_entry(board, (session_id, None), root_path) if root_path else None
         resolved_segs = []
         seg_sigs = []
         for seg in chain:
@@ -229,7 +237,7 @@ def read_antigravity_transcript(board, session_id):
             child_path = antigravity_sessions.find_transcript(cli_id, hints.get(child_sid))
             if child_path is None:
                 continue
-            child_entry = _sync_antigravity_file_entry(board, f'agy:{cli_id}', child_path)
+            child_entry = _sync_antigravity_file_entry(board, (session_id, cli_id), child_path)
             start = max(0, int(seg.get('fork_msg_count') or 0))
             end = seg.get('child_end_msg')
             anchor = int(seg.get('app_anchor_count') or 0)
@@ -261,14 +269,12 @@ def read_antigravity_transcript(board, session_id):
             str(task.get('desktop_local_id') or ''),
             str(task.get('endpoint') or ''),
         )
+        metrics_version = transcript_metrics_version(task) if not open_turn else None
         cached = get_formatted_transcript(board, session_id, cache_key)
         if cached is not None:
-            if session_id not in board.transcripts or board.transcripts[session_id].get('images') is not cached['images_map']:
-                board.transcripts[session_id] = {
-                    'path': root_path, 'offset': 0, 'messages': cached['formatted'], 'images': cached['images_map'],
-                }
-            phased = cached['phased_by_open'].get(open_turn)
-            if phased is None:
+            publish_transcript_images(board, session_id, root_path, cached['formatted'], cached['images_map'])
+            phased_version, phased = cached['phased_by_open'].get(open_turn, (None, None))
+            if phased is None or phased_version != metrics_version:
                 msgs = antigravity_sessions.with_phases(cached['formatted'], open_turn)
                 cur_metrics, mrev = attach_turn_metrics(
                     msgs,
@@ -279,7 +285,7 @@ def read_antigravity_transcript(board, session_id):
                     fallback_last_usage=task.get('current_turn_usage') if open_turn else task.get('last_turn_usage'),
                 )
                 phased = (msgs, transcript_revision(msgs, open_turn) + mrev, cur_metrics)
-                cached['phased_by_open'][open_turn] = phased
+                cached['phased_by_open'][open_turn] = (metrics_version, phased)
             messages, revision, cur_metrics = phased
             res = {'messages': list(messages), 'revision': revision, 'source': 'antigravity_transcript'}
             if cur_metrics:
@@ -370,7 +376,7 @@ def read_antigravity_transcript(board, session_id):
             if item.get('request_id'):
                 msg['request_id'] = item['request_id']
             formatted.append(msg)
-        board.transcripts[session_id] = {'path': root_path, 'offset': 0, 'messages': formatted, 'images': images_map}
+        publish_transcript_images(board, session_id, root_path, formatted, images_map)
         messages = antigravity_sessions.with_phases(formatted, open_turn)
         cur_metrics, mrev = attach_turn_metrics(
             messages,
@@ -384,7 +390,7 @@ def read_antigravity_transcript(board, session_id):
         put_formatted_transcript(board, session_id, cache_key, {
             'formatted': formatted,
             'images_map': images_map,
-            'phased_by_open': {open_turn: (messages, revision, cur_metrics)},
+            'phased_by_open': {open_turn: (metrics_version, (messages, revision, cur_metrics))},
         })
         res = {'messages': list(messages), 'revision': revision, 'source': 'antigravity_transcript'}
         if cur_metrics:

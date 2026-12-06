@@ -22,6 +22,7 @@ import claude_statusline
 import cli_continuations
 from confirmation_gate import pending_board_request, read_enabled
 import folder_picker
+import followup_outbox
 import project_groups
 from read_session import concise_messages, session_metadata
 import session_hosts
@@ -37,7 +38,7 @@ from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
 from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
 from tatai.core.session_search import is_visible_session
-from tatai.core.transcripts import read_transcript, read_transcript_image, transcript_since
+from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.app import direct_bridge_available
@@ -844,9 +845,24 @@ def get_messages(self, path, match):
     # Taken before reading: if the transcript grows meanwhile, the list's newer stamp asks again.
     stamp = teams.ledger_stamp(session_id) if task is None else content_stamp(self.server, task)
     question_cards = not is_guest and (final_only or include_meta)
-    if task is None or question_cards:
+    since_param = query.get('since', [''])[0]
+    rev_param = query.get('rev', [''])[0]
+    stamp_param = query.get('stamp', [''])[0]
+    try:
+        since_int = int(since_param)
+    except ValueError:
+        since_int = -1
+    raw = None
+    if tail is None and not (final_only or include_meta) and since_param and rev_param and stamp_param == str(stamp):
+        cached = cached_transcript_snapshot(self.server, session_id, has_history=has_history, ledger_only=task is None)
+        if (cached is not None and stamp == cached['content_stamp']
+                and since_int == cached['message_count'] and rev_param == str(cached['revision'])):
+            target = teams.resolve_single_model_target(session_id)
+            if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
+                raw = cached['result']
+    if raw is None and (task is None or question_cards):
         raw = read_transcript(self.server, session_id, ledger_only=task is None, include_question_cards=question_cards)
-    else:
+    elif raw is None:
         raw = read_transcript(self.server, session_id)
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
@@ -868,20 +884,9 @@ def get_messages(self, path, match):
         )
         raw = dict(raw, messages=concise_messages(raw_messages, running=running))
 
-    since_param = query.get('since', [''])[0]
-    rev_param = query.get('rev', [''])[0]
-    stamp_param = query.get('stamp', [''])[0]
     messages = raw.get('messages') or []
-    unchanged = False
-    if tail is None and since_param and rev_param and stamp_param:
-        try:
-            since_int = int(since_param)
-        except (TypeError, ValueError):
-            since_int = -1
-        if (since_int == len(messages)
-                and rev_param == str(raw.get('revision', ''))
-                and stamp_param == str(stamp)):
-            unchanged = True
+    unchanged = (tail is None and since_int == len(messages) and rev_param == str(raw.get('revision', ''))
+                 and bool(rev_param) and stamp_param == str(stamp))
     if tail is not None:
         start = max(0, len(messages) - tail)
         data = dict(raw, messages=messages[start:], start=start, total=len(messages))

@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import antigravity_sessions
 import claude_sessions
@@ -17,63 +18,79 @@ import followup_outbox
 from tatai.core.approvals.store import ApprovalStore
 from tatai.core.hook_spool import replay_pending_spool
 from tatai.core.permissions import PermissionSettings
+from tatai.core.transcript_cache import transcript_file_stamp, transcript_metrics_version
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.claude.state import claude_waits
 
 
-def _raw_host_stamp(board, task):
+def _raw_host_sources(board, task, *, discover_children=False):
     session_id = task.get('session_id')
     provider = task.get('provider', 'codex')
-    paths = []
-    if provider == 'claude':
-        p = claude_sessions.known_transcript(task.get('native_session_id'),
-                                             getattr(board, 'claude_transcripts', {}).get(session_id))
-        if p is not None:
-            paths.append(p)
-    elif provider == 'antigravity':
-        p = antigravity_sessions.known_transcript(task.get('native_session_id'),
-                                                  getattr(board, 'antigravity_transcripts', {}).get(session_id))
-        if p is not None:
-            paths.append(p)
-    elif provider == 'codex':
-        p = getattr(board, 'rollout_paths', {}).get(session_id)
-        if p is not None:
-            paths.append(p)
-    cont = cli_continuations.get(session_id) if session_id else None
-    if cont:
-        seen_cli = set()
-        for seg in cont.get('cli_chain') or []:
-            cid = seg.get('cli_id')
-            if not cid or cid in seen_cli:
-                continue
-            seen_cli.add(cid)
-            csid = seg.get('child_session_id')
-            cp = None
-            if provider == 'claude':
-                cp = claude_sessions.find_transcript(cid, getattr(board, 'claude_transcripts', {}).get(csid))
-            elif provider == 'antigravity':
-                cp = antigravity_sessions.find_transcript(cid, getattr(board, 'antigravity_transcripts', {}).get(csid))
-            elif provider == 'codex':
-                cp = getattr(board, 'rollout_paths', {}).get(cid)
-            if cp is not None:
-                paths.append(cp)
-    sizes = []
-    for path in paths:
+
+    def file_version(sid, native_id, *, root=False):
+        path = None
+        if provider == 'claude':
+            hint = getattr(board, 'claude_transcripts', {}).get(sid)
+            path = claude_sessions.known_transcript(native_id, hint)
+            if path is None and discover_children and not root:
+                path = claude_sessions.find_transcript(native_id, hint)
+        elif provider == 'antigravity':
+            hint = getattr(board, 'antigravity_transcripts', {}).get(sid)
+            path = antigravity_sessions.known_transcript(native_id, hint)
+            if path is None and discover_children and not root:
+                path = antigravity_sessions.find_transcript(native_id, hint)
+        elif provider == 'codex':
+            path = getattr(board, 'rollout_paths', {}).get(sid if root else native_id)
+        if path is None:
+            return None
         try:
-            sizes.append(str(Path(path).stat().st_size))
+            return (str(Path(path)), transcript_file_stamp(path))
         except OSError:
-            continue
-    return '+'.join(sizes) if sizes else 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
+            return None
+
+    continuation = cli_continuations.get(session_id) if session_id else None
+    chain = (continuation or {}).get('cli_chain') or []
+    root = file_version(session_id, task.get('native_session_id'), root=True)
+    segments = [
+        (seg, file_version(seg.get('child_session_id'), seg['cli_id']))
+        for seg in chain if seg.get('cli_id')
+    ]
+    return root, segments
 
 
-def content_stamp(board, task):
+def _stamp_digest(value):
+    return hashlib.sha1(repr(value).encode('utf-8')).hexdigest()[:16]
+
+
+def _raw_host_stamp(board, task):
+    root, segments = _raw_host_sources(board, task, discover_children=True)
+    if root is not None or segments:
+        return _stamp_digest((root, segments))
+    return 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
+
+
+def raw_transcript_cache_stamp(board, task):
+    """Return a cache key only when every native source has an observable version."""
+    if task.get('status') not in {'completed', 'idle', 'paused', 'failed', 'stopped'}:
+        return None
+    root, segments = _raw_host_sources(board, task)
+    if root is None or any(version is None for _, version in segments):
+        return None
+    task_fields = tuple(task.get(field) for field in (
+        'provider', 'status', 'native_session_id', 'cwd', 'created_by_board', 'desktop_local_id', 'endpoint',
+    ))
+    return _stamp_digest((root, segments, task_fields, transcript_metrics_version(task)))
+
+
+def content_stamp(board, task, *, include_outbox=True):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
     from tatai.core import teams
     if session_id and teams.is_team_session(session_id):
         tstamp = teams.ledger_stamp(session_id)
-        tinfo = teams.get_team_session(session_id)
-        wsid = (tinfo['state'] if tinfo else {}).get('active_worker_sid')
+        tinfo = teams.get_team_session(session_id, allow_migration=False)
+        state = (tinfo or {}).get('state') or {}
+        wsid = state.get('active_worker_sid')
         wpart = ''
         if task.get('provider') == 'antigravity' and wsid != session_id:
             wpart = ':' + _raw_host_stamp(board, task)
@@ -81,25 +98,34 @@ def content_stamp(board, task):
             wtask = task if wsid == session_id else getattr(board, 'sessions', {}).get(wsid)
             if isinstance(wtask, dict):
                 wpart += ':' + _raw_host_stamp(board, wtask)
-        outbox_part = followup_outbox.session_stamp(session_id)
-        return f"{tstamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
+        outbox_part = followup_outbox.session_stamp(session_id) if include_outbox else ''
+        config = (tinfo or {}).get('config') or {}
+        format_stamp = _stamp_digest((state.get('enabled', True), state.get('status'), wsid,
+                                      config.get('mode'), config.get('coordinator_role'),
+                                      teams.coordinator_role_id(config)))
+        return f"{tstamp}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     target = teams.resolve_single_model_target(session_id) if session_id else None
     native_task = (getattr(board, 'sessions', {}).get(target) or {}) if target and target != session_id else task
     marker = _raw_host_stamp(board, native_task) if native_task else ''
     if session_id and teams.has_team_history(session_id):
         marker = f'{teams.ledger_stamp(session_id)}:{marker}'
+        if target and target != session_id:
+            root_task = getattr(board, 'sessions', {}).get(session_id) or task
+            if root_task.get('provider') == 'antigravity' and not root_task.get('is_team_root'):
+                marker += ':' + _raw_host_stamp(board, root_task)
     base = '%s:%s' % (marker, native_task.get('status', ''))
-    outbox_part = followup_outbox.session_stamp(target or session_id) if session_id else ''
+    outbox_part = followup_outbox.session_stamp(target or session_id) if session_id and include_outbox else ''
     return f'{base}:o{outbox_part}' if outbox_part else base
 
 
-def board_signature(board):
+def board_signature(board, *, transcript_snapshot=None):
     """Everything a watching browser should react to at once: conversations, states, waits."""
     with board.lock:
         custom_titles = getattr(board, 'custom_titles', None) or {}
         read_markers = getattr(board, 'read_markers', None) or {}
         archived_sessions = getattr(board, 'archived_sessions', None) or {}
-        rows = sorted([
+        tasks = {sid: dict(task) for sid, task in board.sessions.items()}
+        rows = [[
             sid,
             task.get('status'),
             task.get('endpoint'),
@@ -110,13 +136,32 @@ def board_signature(board):
             read_markers.get(sid, 0),
             archived_sessions.get(sid),
             custom_titles.get(sid),
-            content_stamp(board, task),
             (getattr(board, 'followups', {}).get(sid) or {}).get('status'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('stopped'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('error'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('client_request_id'),
             (getattr(board, 'followups', {}).get(sid) or {}).get('dismissed'),
-        ] for (sid, task) in board.sessions.items())
+        ] for sid, task in sorted(tasks.items())]
+    if transcript_snapshot is not None:
+        from tatai.core.board import board_archived
+        from tatai.core.followup_state import single_model_task_view
+        from tatai.core.session_search import is_visible_session
+        from tatai.core import teams
+        session_view = SimpleNamespace(sessions=tasks)
+        continuation_ids = cli_continuations.all_child_ids()
+        hidden_workers = teams.all_hidden_worker_session_ids()
+    for row in rows:
+        sid = row[0]
+        task = tasks[sid]
+        stamp = content_stamp(board, task)
+        row.append(stamp)
+        if (transcript_snapshot is not None and task.get('session_id')
+                and is_visible_session(board, task, continuation_ids, hidden_workers)):
+            _, view = single_model_task_view(session_view, task)
+            transcript_snapshot[sid] = (
+                view.get('status'), stamp, view.get('last_activity_at') or view.get('updated_at') or 0,
+                board_archived(view, row[8]),
+            )
     waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
     outbox_sig = followup_outbox.global_stamp()
     agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected()]
@@ -133,10 +178,24 @@ EVENT_INTERVAL = 0.5
 SPOOL_REPLAY_INTERVAL = 2.0
 
 
+def detect_prewarm_candidates(previous, current, initial_limit=6):
+    """Choose newly completed or changed visible conversations, most recent first."""
+    candidates = sorted(
+        (sid for sid, state in current.items() if state[0] == 'completed' and not state[3]
+         and (previous is None or previous.get(sid, ())[:2] != state[:2])),
+        key=lambda sid: current[sid][2], reverse=True,
+    )
+    return candidates[:initial_limit] if previous is None else candidates
+
+
 def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
     """One shared poller bumps board.event_seq when anything visible changes; streams only wait on it."""
     last = None
     last_spool = 0.0
+    previous = None
+    prewarm = rounds is None or getattr(board, 'enable_transcript_prewarm', False)
+    if prewarm:
+        from tatai.core.transcripts import queue_transcript_prewarm
     while rounds is None or rounds > 0:
         now_mono = time.monotonic()
         if last_spool == 0.0 or (now_mono - last_spool) >= SPOOL_REPLAY_INTERVAL:
@@ -146,7 +205,12 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
             except Exception:
                 pass
         try:
-            signature = board_signature(board)
+            snapshot = {} if prewarm else None
+            signature = board_signature(board, transcript_snapshot=snapshot)
+            if prewarm:
+                for sid in detect_prewarm_candidates(previous, snapshot):
+                    queue_transcript_prewarm(board, sid)
+                previous = snapshot
         except Exception:
             signature = last
         if signature != last:

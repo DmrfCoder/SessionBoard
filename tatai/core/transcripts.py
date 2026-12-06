@@ -7,7 +7,9 @@ import base64
 import binascii
 import json
 from pathlib import Path
+from queue import Full, Queue
 import re
+import threading
 
 import antigravity_sessions
 import claude_sessions
@@ -15,7 +17,10 @@ import followup_outbox
 from inline_images import read_saved_image
 import session_hosts
 
-from tatai.core.transcript_cache import _transcript_lock
+from tatai.core.events import content_stamp, raw_transcript_cache_stamp
+from tatai.core.transcript_cache import (
+    _session_transcript_lock, _transcript_lock, get_transcript_snapshot, put_transcript_snapshot,
+)
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
@@ -69,13 +74,7 @@ def transcript_since(data, since):
     )
 
 
-def read_raw_host_transcript(board, session_id):
-    """Read the underlying host transcript directly, bypassing multi-agent team ledger wrapping.
-
-    Essential when an existing single-agent session is upgraded in-place into a team session
-    and bound as a worker (`worker_session_id == root_session_id`).
-    """
-    provider = session_hosts.owner(session_id)['provider']
+def _read_host_transcript(board, session_id, provider):
     if provider == 'trae':
         from tatai.core.turn_metrics import attach_turn_metrics
         result = session_hosts.transcript(session_id)
@@ -98,8 +97,43 @@ def read_raw_host_transcript(board, session_id):
         result = read_antigravity_transcript(board, session_id)
     else:
         result = _read_codex_transcript(board, session_id)
+    return result
+
+
+def _session_task(board, session_id):
+    with board.lock:
+        return dict(board.sessions.get(session_id) or {})
+
+
+def _host_snapshot_stamp(board, session_id):
+    return raw_transcript_cache_stamp(board, _session_task(board, session_id))
+
+
+def read_raw_host_transcript(board, session_id):
+    """Read a native transcript, including a worker whose team root is the same session."""
+    with _session_transcript_lock(board, session_id):
+        stamp = _host_snapshot_stamp(board, session_id)
+        cached = get_transcript_snapshot(board, 'host', session_id, stamp)
+        if cached is not None:
+            result = cached['result']
+            with _transcript_lock(board):
+                if cached['image_entry'] is not None:
+                    board.transcripts[session_id] = cached['image_entry']
+        else:
+            provider = session_hosts.owner(session_id)['provider']
+            result = _read_host_transcript(board, session_id, provider)
+            if stamp is not None:
+                wire_stamp = content_stamp(board, _session_task(board, session_id), include_outbox=False)
+                if stamp == _host_snapshot_stamp(board, session_id):
+                    with _transcript_lock(board):
+                        image_entry = board.transcripts.get(session_id)
+                    put_transcript_snapshot(board, 'host', session_id, stamp, result,
+                                            image_entry=image_entry, content_stamp=wire_stamp)
     if followup_outbox.has_unlanded(session_id):
         followup_outbox.reconcile(session_id, result.get('messages') or [])
+    result = dict(result, messages=list(result['messages']))
+    if 'current_turn_metrics' in result:
+        result['current_turn_metrics'] = dict(result['current_turn_metrics'])
     return result
 
 
@@ -113,6 +147,67 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     return read_raw_host_transcript(board, session_id)
 
 
+def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False):
+    """Look up response metadata without reading native logs or the team ledger."""
+    if has_history or ledger_only:
+        from tatai.core.team_orchestrator import cached_team_transcript
+        return cached_team_transcript(board, session_id, ledger_only=ledger_only)
+    return get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
+
+
+def warm_transcript_cache(board, session_id):
+    from tatai.core.followup_state import single_model_task_view
+
+    with board.lock:
+        task = board.sessions.get(session_id)
+        view = single_model_task_view(board, task)[1] if task else {}
+    if view.get('status') != 'completed':
+        return None
+    stamp = content_stamp(board, view)
+    native_stamp = _host_snapshot_stamp(board, session_id)
+    result = read_transcript(board, session_id)
+    # The first read can discover a transcript path, or race the final log append.
+    with board.lock:
+        task = board.sessions.get(session_id)
+        view = single_model_task_view(board, task)[1] if task else {}
+    if view.get('status') == 'completed' and (
+        content_stamp(board, view) != stamp or _host_snapshot_stamp(board, session_id) != native_stamp
+    ):
+        result = read_transcript(board, session_id)
+    return result
+
+
+def queue_transcript_prewarm(board, session_id):
+    with _transcript_lock(board):
+        state = getattr(board, '_transcript_prewarm', None)
+        if state is None:
+            state = board._transcript_prewarm = (Queue(maxsize=16), set())
+            threading.Thread(target=_run_transcript_prewarm, args=(board, *state),
+                             name='transcript-prewarm', daemon=True).start()
+        jobs, pending = state
+        if session_id not in pending:
+            try:
+                jobs.put_nowait(session_id)
+            except Full:
+                return
+            pending.add(session_id)
+
+
+def _run_transcript_prewarm(board, jobs, pending):
+    while True:
+        session_id = jobs.get()
+        # Allow one new job for this session if its stamp changes during the read.
+        with _transcript_lock(board):
+            pending.discard(session_id)
+        try:
+            warm_transcript_cache(board, session_id)
+        except Exception:
+            # Native logs and workers can disappear between queueing and reading.
+            pass
+        finally:
+            jobs.task_done()
+
+
 def read_transcript_image(board, session_id, message_index, image_index):
     from tatai.core import teams
     if teams.has_team_history(session_id):
@@ -123,13 +218,12 @@ def read_transcript_image(board, session_id, message_index, image_index):
         if entry is None:
             return None
         session_id, message_index, image_index = entry
+    with _session_transcript_lock(board, session_id):
         read_raw_host_transcript(board, session_id)
-    else:
-        read_raw_host_transcript(board, session_id)
-    with _transcript_lock(board):
-        cache = board.transcripts.get(session_id)
-        location = cache['images'].get((message_index, image_index)) if cache else None
-        fallback_path = cache['path'] if cache else None
+        with _transcript_lock(board):
+            cache = board.transcripts.get(session_id)
+            location = cache['images'].get((message_index, image_index)) if cache else None
+            fallback_path = cache['path'] if cache else None
     if location is None:
         return None
     if isinstance(location, dict) and location.get('kind') == 'file':

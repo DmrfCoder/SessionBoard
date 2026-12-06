@@ -1,0 +1,304 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import followup_outbox
+import session_hosts
+from tatai import paths
+from tatai.core import events, team_orchestrator, teams, transcripts
+from tatai.hosts.codex import transcript as codex
+from tatai.web import routes
+
+
+ROOT = '11111111-1111-4111-8111-111111111111'
+WORKER = '22222222-2222-4222-8222-222222222222'
+PNG = base64.b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS1sAAAAASUVORK5CYII='
+)
+
+
+def log_message(role, text, *, image=False):
+    parts = [{'type': 'input_text' if role == 'user' else 'output_text', 'text': text}]
+    if image:
+        parts.append({'type': 'input_image', 'image_url': 'data:image/png;base64,' + base64.b64encode(PNG).decode()})
+    return json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': role, 'content': parts}}) + '\n'
+
+
+class TranscriptInstantCacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for change in (
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(session_hosts, 'DB', self.data / 'session-hosts.sqlite3'),
+        ):
+            change.start()
+            self.addCleanup(change.stop)
+        self.addCleanup(teams._invalidate_cache)
+        self.addCleanup(followup_outbox._bump_cache)
+        self.board = SimpleNamespace(
+            lock=threading.RLock(), events=threading.Condition(), event_seq=0,
+            sessions={}, rollout_paths={}, antigravity_transcripts={}, transcripts={},
+        )
+
+    def add_task(self, sid, **overrides):
+        self.board.sessions[sid] = dict({
+            'session_id': sid, 'native_session_id': sid, 'provider': 'codex',
+            'status': 'completed', 'cwd': str(self.data),
+        }, **overrides)
+        return self.board.sessions[sid]
+
+    def add_codex_log(self, sid, content):
+        self.add_task(sid)
+        path = self.data / (sid + '.jsonl')
+        path.write_text(content, encoding='utf-8')
+        self.board.rollout_paths[sid] = path
+        return path
+
+    def get_messages(self, sid, previous=None, **query):
+        if previous is not None:
+            query.update(since=len(previous['messages']), rev=previous['revision'], stamp=previous['stamp'])
+        url = f'/api/sessions/{sid}/messages'
+        handler = SimpleNamespace(
+            server=self.board, path=url + '?' + urlencode(query),
+            current_principal=lambda: SimpleNamespace(kind='owner'), send_json=Mock(),
+            _session_followup_payload=Mock(return_value=({'status': 'completed'}, [{'requestId': 'out'}], True)),
+            _public_queued_messages=lambda _sid: [{'request_id': 'queued'}],
+        )
+        routes.get_messages(handler, url, routes.MESSAGE_PATH_RE.fullmatch(url))
+        code, payload = handler.send_json.call_args.args
+        self.assertEqual(code, 200)
+        return payload
+
+    def test_completed_team_cache_preserves_native_images_and_invalidates_sources(self):
+        team_task = self.add_task(ROOT, provider='antigravity')
+        root_log = self.data / 'transcript.jsonl'
+        root_log.write_text('native', encoding='utf-8')
+        self.board.antigravity_transcripts[ROOT] = root_log
+        self.add_codex_log(WORKER, log_message('user', 'image question', image=True))
+        teams.enable_team_session(ROOT, teams.daily_dev_preset())
+        teams.update_team_state(ROOT, status='completed')
+        teams.append_ledger_entry(ROOT, 'user', 'image question', meta={
+            'native_session_id': WORKER,
+            'single_model_message': {
+                'role': 'user', 'text': 'image question', 'request_id': 'team_req_test',
+                'images': [{'url': f'/api/sessions/{WORKER}/images/0/0'}],
+            },
+        })
+        with (
+            patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as ledger,
+            patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}) as native,
+        ):
+            first = team_orchestrator.read_team_transcript(self.board, ROOT)
+            first['messages'][0]['images'][0]['url'] = 'changed by caller'
+            mapped = {}
+            hit = team_orchestrator.read_team_transcript(self.board, ROOT, native_images=mapped)
+            self.assertEqual(hit['messages'][0]['images'][0]['url'], f'/api/sessions/{ROOT}/images/0/0')
+            self.assertEqual(mapped, {(0, 0): (WORKER, 0, 0)})
+            self.assertEqual(transcripts.read_transcript_image(self.board, ROOT, 0, 0), ('image/png', PNG))
+            ledger.assert_called_once_with(ROOT)
+            native.assert_called_once_with(self.board, ROOT)
+            first_response = self.get_messages(ROOT)
+            with patch.object(routes, 'read_transcript', side_effect=AssertionError('unchanged request read the team')):
+                self.assertTrue(self.get_messages(ROOT, first_response)['unchanged'])
+
+            with (
+                patch.object(followup_outbox, 'has_unlanded', side_effect=lambda sid: sid == ROOT),
+                patch.object(followup_outbox, 'reconcile') as reconcile,
+            ):
+                team_orchestrator.read_team_transcript(self.board, ROOT)
+                reconcile.assert_called_once_with(ROOT, [{'role': 'user', 'request_id': 'team_req_test'}])
+            native.assert_called_once()
+
+            old_stamp = events.content_stamp(self.board, team_task)
+            root_log.write_text('native updated', encoding='utf-8')
+            self.assertNotEqual(events.content_stamp(self.board, team_task), old_stamp)
+            team_orchestrator.read_team_transcript(self.board, ROOT)
+            ledger.assert_called_once()
+            self.assertEqual(native.call_count, 2)
+
+            teams.append_ledger_entry(ROOT, 'system', 'new ledger entry')
+            refreshed = team_orchestrator.read_team_transcript(self.board, ROOT)
+            self.assertEqual(refreshed['messages'][-1]['text'], 'new ledger entry')
+            self.assertEqual(ledger.call_count, 2)
+            self.assertEqual(native.call_count, 3)
+            self.assertNotEqual(refreshed['revision'], hit['revision'])
+
+    def test_disabled_team_prewarm_uses_coordinator_status_and_invalidates_native_delta(self):
+        self.add_task(ROOT, provider='antigravity', is_team_root=True, status='idle')
+        log = self.add_codex_log(WORKER, log_message('user', 'original prompt') + log_message('assistant', 'first delta'))
+        config = teams.daily_dev_preset()
+        teams.enable_team_session(ROOT, config, virtual_root=True, bind_role_id='lead',
+                                  bind_worker_sid=WORKER, bind_provider='codex', bind_native_id=WORKER)
+        teams.append_ledger_entry(ROOT, 'user', 'original prompt')
+        teams.disable_team_session(ROOT, baseline_count=1)
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', wraps=transcripts.read_raw_host_transcript) as native:
+            warmed = transcripts.warm_transcript_cache(self.board, ROOT)
+            self.assertEqual(warmed['messages'][-1]['text'], 'first delta')
+            first = self.get_messages(ROOT)
+            native.assert_called_once_with(self.board, WORKER)
+            with log.open('a', encoding='utf-8') as out:
+                out.write(log_message('assistant', 'later delta'))
+            updated = self.get_messages(ROOT, first)
+            self.assertNotEqual(first['stamp'], updated['stamp'])
+            self.assertEqual(updated['messages'][-1]['text'], 'later delta')
+            self.assertEqual(native.call_count, 2)
+
+    def test_team_snapshots_keep_question_cards_out_of_default_and_allow_ledger_only(self):
+        self.add_task(ROOT, is_team_root=True)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.append_ledger_entry(ROOT, 'user', 'visible')
+        teams.append_ledger_entry(ROOT, 'user_confirmation', 'answered')
+        with patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as ledger:
+            default = team_orchestrator.read_team_transcript(self.board, ROOT)
+            with_cards = team_orchestrator.read_team_transcript(self.board, ROOT, include_question_cards=True)
+            ledger_only = team_orchestrator.read_team_transcript(self.board, ROOT, ledger_only=True)
+            self.assertEqual(default['messages'], ledger_only['messages'])
+            self.assertEqual([item['text'] for item in with_cards['messages']], ['visible', 'answered'])
+            self.assertEqual(team_orchestrator.read_team_transcript(self.board, ROOT), default)
+            self.assertEqual(ledger.call_count, 2)
+
+    def test_running_team_reuses_ledger_across_state_updates_but_refreshes_live_tail(self):
+        self.add_task(ROOT, status='running', is_team_root=True, turn_started_at=10.0)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.append_ledger_entry(ROOT, 'user', 'historical')
+        teams.update_team_state(ROOT, status='running', active_worker_sid=WORKER, active_role_id='lead')
+        with (
+            patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as ledger,
+            patch.object(team_orchestrator, '_format_team_ledger', wraps=team_orchestrator._format_team_ledger) as format_entries,
+            patch.object(team_orchestrator, 'time', SimpleNamespace(time=Mock(side_effect=[11.0, 13.5]))),
+            patch.object(team_orchestrator, 'read_raw_host_transcript', side_effect=[
+                {'messages': [{'role': 'assistant', 'text': 'partial'}]},
+                {'messages': [{'role': 'assistant', 'text': 'expanded'}]},
+            ]) as native,
+        ):
+            first = team_orchestrator.read_team_transcript(self.board, ROOT)
+            teams.update_team_state(ROOT, active_harness='cli')
+            second = team_orchestrator.read_team_transcript(self.board, ROOT)
+        self.assertEqual([m['text'] for m in first['messages']], ['historical', 'partial'])
+        self.assertEqual([m['text'] for m in second['messages']], ['historical', 'expanded'])
+        self.assertEqual(first['current_turn_metrics']['duration_ms'], 1000)
+        self.assertEqual(second['current_turn_metrics']['duration_ms'], 3500)
+        self.assertEqual(second['current_turn_metrics']['active_roles'][0]['duration_ms'], 3500)
+        self.assertEqual(native.call_count, 2)
+        ledger.assert_called_once_with(ROOT)
+        format_entries.assert_called_once()
+
+    def test_candidates_prioritize_recent_completions_and_changed_stamps(self):
+        current = {str(i): ('completed', 'a', i, False) for i in range(1, 9)}
+        current['archived'] = ('completed', 'a', 20, True)
+        current['active'] = ('running', 'a', 24, False)
+        self.assertEqual(events.detect_prewarm_candidates(None, current), ['8', '7', '6', '5', '4', '3'])
+        previous = dict(current)
+        current.update({
+            'active': ('completed', 'a', 24, False),
+            'archived': ('completed', 'b', 20, True),
+            'new': ('completed', 'a', 19, False),
+            '8': ('completed', 'b', 8, False),
+            '7': ('running', 'b', 7, False),
+        })
+        self.assertEqual(events.detect_prewarm_candidates(previous, current), ['active', 'new', '8'])
+
+    def test_bounded_watch_only_enqueues_when_explicitly_enabled(self):
+        def signature(_board, *, transcript_snapshot):
+            if transcript_snapshot is not None:
+                transcript_snapshot[ROOT] = ('completed', 'a', 1, False)
+            return 'signature'
+
+        with (
+            patch.object(events, 'replay_pending_spool'),
+            patch.object(events, 'board_signature', side_effect=signature),
+            patch.object(transcripts, 'queue_transcript_prewarm') as enqueue,
+        ):
+            events.watch_board_events(self.board, rounds=1)
+            enqueue.assert_not_called()
+            self.board.enable_transcript_prewarm = True
+            events.watch_board_events(self.board, rounds=1)
+            enqueue.assert_called_once_with(self.board, ROOT)
+
+    def test_prewarm_and_http_unchanged_then_accurate_incremental_update(self):
+        log = self.add_codex_log(ROOT, log_message('user', 'first prompt') + log_message('assistant', 'first answer'))
+        warmed = transcripts.warm_transcript_cache(self.board, ROOT)
+        with patch.object(codex, '_sync_codex_file_entry', side_effect=AssertionError('warm read parsed the log')):
+            first = self.get_messages(ROOT)
+        self.assertEqual(first['messages'], warmed['messages'])
+        with patch.object(routes, 'read_transcript', side_effect=AssertionError('unchanged request read the transcript')):
+            unchanged = self.get_messages(ROOT, first)
+        self.assertTrue(unchanged['unchanged'])
+        self.assertEqual(unchanged['messages'], [])
+        self.assertEqual(unchanged['start'], 2)
+        self.assertEqual(unchanged['total'], 2)
+        self.assertEqual(unchanged['followup'], {'status': 'completed'})
+        self.assertEqual(unchanged['queued_messages'], [{'request_id': 'queued'}])
+        self.assertEqual(unchanged['outbox'], [{'requestId': 'out'}])
+
+        with (
+            patch.object(followup_outbox, 'has_unlanded', return_value=True),
+            patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read,
+        ):
+            self.get_messages(ROOT, first)
+            read.assert_called_once_with(self.board, ROOT)
+
+        with log.open('a', encoding='utf-8') as out:
+            out.write(log_message('user', 'second prompt') + log_message('assistant', 'second answer'))
+        second = self.get_messages(ROOT)
+        with log.open('a', encoding='utf-8') as out:
+            out.write(log_message('user', 'third prompt') + log_message('assistant', 'third answer'))
+        updated = self.get_messages(ROOT, second)
+        self.assertNotEqual(updated['stamp'], second['stamp'])
+        self.assertFalse(updated.get('unchanged'))
+        self.assertEqual(updated['start'], 2)
+        self.assertEqual(updated['total'], 6)
+        self.assertEqual([m['text'] for m in updated['messages']],
+                         ['second prompt', 'second answer', 'third prompt', 'third answer'])
+
+    def test_same_size_rewrite_never_reuses_stale_response(self):
+        log = self.add_codex_log(ROOT, log_message('assistant', 'before'))
+        first = self.get_messages(ROOT)
+        old_size = log.stat().st_size
+        log.write_text(log_message('assistant', 'update'), encoding='utf-8')
+        self.assertEqual(log.stat().st_size, old_size)
+        second = self.get_messages(ROOT, first)
+        self.assertNotEqual(second['stamp'], first['stamp'])
+        self.assertFalse(second.get('unchanged'))
+        self.assertEqual(second['messages'][0]['text'], 'update')
+
+    def test_cold_parse_of_one_session_does_not_block_another(self):
+        self.add_codex_log(ROOT, log_message('assistant', 'first'))
+        self.add_codex_log(WORKER, log_message('assistant', 'second'))
+        parsing_first = threading.Event()
+        release_first = threading.Event()
+        sync = codex._sync_codex_file_entry
+
+        def slow_first(board, key, path):
+            if path == self.board.rollout_paths[ROOT]:
+                parsing_first.set()
+                if not release_first.wait(5):
+                    raise AssertionError('first parser was not released')
+            return sync(board, key, path)
+
+        with patch.object(codex, '_sync_codex_file_entry', side_effect=slow_first), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(transcripts.read_transcript, self.board, ROOT)
+            try:
+                self.assertTrue(parsing_first.wait(2))
+                second = pool.submit(transcripts.read_transcript, self.board, WORKER)
+                self.assertEqual(second.result(timeout=2)['messages'][0]['text'], 'second')
+                self.assertFalse(first.done())
+            finally:
+                release_first.set()
+            self.assertEqual(first.result(timeout=2)['messages'][0]['text'], 'first')
+
+
+if __name__ == '__main__':
+    unittest.main()
