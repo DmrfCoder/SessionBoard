@@ -13,6 +13,7 @@
 
 - **升级前守卫**：覆盖安装或重启本机 `/Applications/Tower.app` 前，必须先确认无运行中的多 Agent 协同会话，避免中断在途任务。
 - **本机客户端打包**：必须使用 `tower` 标识集构建与由内向外签名（`macos/scripts/build-release-dmg.sh --output-dir dist --version <递增版本号> --profile tower --keep-app`），严禁使用默认旧标识集覆盖安装；不要加 `--ad-hoc`：脚本会自动选用本机钥匙串里的开发者证书（优先 Developer ID Application，其次 Apple Development），签名身份固定，覆盖安装后 macOS 隐私授权（如外接盘项目所需的「可移除宗卷」）得以保留。ad-hoc 签名每次构建身份都不同，macOS 会把新版本当成新应用重新弹窗授权，授权前 Tower 对该盘的访问会一直阻塞，仅在本机没有任何开发者证书时才使用；覆盖 `/Applications/Tower.app` 后须通过 `codesign --verify --deep --strict`、重启并核对工作区 / 安装包 / 运行态三方哈希一致。调用应用内置 Python 做安装后验证时必须加 `-B` 并设置 `PYTHONDONTWRITEBYTECODE=1`，防止 `.pyc` 污染运行时校验缓存。
+- **只装本机时用 `--local`**：仅为本机安装打包时，加 `--local`（`macos/scripts/build-release-dmg.sh --output-dir dist --version <递增版本号> --profile tower --local`）：只构建本机架构，签名前把内置 Python 等全部二进制瘦身为本机架构，不生成 DMG，产物为 `dist/Tower.app`（约 64 MB，通用版约 92 MB）。需要分发给其他电脑时仍按上一条生成 universal DMG。
 - **本机标准安装**：推荐使用 `make macos-install` 或 `macos/scripts/install-app.sh` 执行守卫、同卷暂存验签、替换、重启及失败回滚。需要等会话收尾时使用 `macos/scripts/install-app.sh --wait-idle --detach --log /tmp/tower-install.log`。
 - **云端网页构建与发布（`https://jofun.net/tower/`）**：构建云端静态壳时**必须显式传入 `--base-path /tower`**（`node web/build.mjs --shell --base-path /tower --out build/shell-tower`），严禁直接使用不带前缀的 `make build-shell` 产物同步到 `/srv/tower/root/tower/`，否则会导致静态资源路径全量 404。
 - **云端发布验收红线**：同步至 `root@47.113.223.247:/srv/tower/root/tower/` 后，除校验文件哈希一致外，必须在独立无头浏览器中完整加载 `https://jofun.net/tower/`，确认 `meta[name="board-base-path"]` 为 `/tower`、全部页面及 CSS/JS/图标子资源返回 HTTP 200（零 404 与 SRI 失败）、零控制台与页面异常，并实际打开截图确认界面正常渲染。

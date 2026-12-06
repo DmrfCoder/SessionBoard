@@ -32,6 +32,7 @@ sign_identity="${CODESIGN_IDENTITY:-}"
 force_adhoc=0
 allow_unsigned_exec_memory="${TATAI_ALLOW_UNSIGNED_EXEC_MEMORY:-0}"
 keep_app=0
+local_only=0
 build_python="${BUILD_PYTHON:-/usr/bin/python3}"
 
 usage() {
@@ -57,6 +58,8 @@ usage() {
                                  macOS 会把每个新版本当成新应用，「可移除宗卷」等隐私授权需重新允许
   --allow-unsigned-exec-memory   透传给 sign-app.sh（供 ctypes/cffi 验证）
   --keep-app                     同时将签名后的 .app 拷贝至输出目录
+  --local                        只产出本机安装用的应用包：仅构建本机架构，签名前把内置 Python 等
+                                 全部二进制瘦身为本机架构，不生成 DMG（隐含 --keep-app）
   -h, --help                     显示本帮助信息
 EOF
 }
@@ -103,6 +106,8 @@ while [ "$#" -gt 0 ]; do
             allow_unsigned_exec_memory=1; shift ;;
         --keep-app)
             keep_app=1; shift ;;
+        --local)
+            local_only=1; keep_app=1; shift ;;
         -h|--help)
             usage; exit 0 ;;
         *)
@@ -111,6 +116,10 @@ while [ "$#" -gt 0 ]; do
             exit 2 ;;
     esac
 done
+
+if [ "$local_only" = "1" ]; then
+    archs="$(uname -m)"
+fi
 
 # A stable signing identity keeps macOS privacy grants (TCC, e.g. Removable Volumes for projects on an
 # external drive) across reinstalls: ad-hoc builds get a new code identity every time, so every upgrade
@@ -265,6 +274,16 @@ if [ -z "$app_bundle" ]; then
     exit 1
 fi
 
+if [ "$local_only" = "1" ]; then
+    # Universal binaries (the bundled CPython above all) carry a slice this Mac never runs.
+    echo "build-release-dmg: [4/6] 瘦身为本机架构 ${archs}"
+    thin_app="$work/thin/$(basename "$app_bundle")"
+    mkdir -p "$work/thin"
+    ditto --arch "$archs" "$app_bundle" "$thin_app"
+    rm -rf "$app_bundle"
+    mv "$thin_app" "$app_bundle"
+fi
+
 use_formal_sign=0
 if [ "$force_adhoc" = "0" ] && [ -n "$sign_identity" ] && [ "$sign_identity" != "-" ]; then
     use_formal_sign=1
@@ -282,14 +301,17 @@ if [ "$allow_unsigned_exec_memory" = "1" ]; then
 fi
 SIGN_PYTHON="$build_python" "$@"
 
-echo "build-release-dmg: [6/6] 生成压缩 DMG 与 SHA-256 -> $output_dir"
-if [ "$use_formal_sign" = "1" ]; then
+if [ "$local_only" = "1" ]; then
+    echo "build-release-dmg: [6/6] 本机安装模式，跳过 DMG"
+elif [ "$use_formal_sign" = "1" ]; then
+    echo "build-release-dmg: [6/6] 生成压缩 DMG 与 SHA-256 -> $output_dir"
     /bin/sh "$stage_repo/macos/scripts/build-dmg.sh" \
         --app "$app_bundle" \
         --output-dir "$output_dir" \
         --version "$version" \
         --sign-identity "$sign_identity"
 else
+    echo "build-release-dmg: [6/6] 生成压缩 DMG 与 SHA-256 -> $output_dir"
     /bin/sh "$stage_repo/macos/scripts/build-dmg.sh" \
         --app "$app_bundle" \
         --output-dir "$output_dir" \
@@ -304,6 +326,10 @@ if [ "$keep_app" = "1" ]; then
     echo "build-release-dmg: 已保留签名应用包 -> $dest_app"
 fi
 
+if [ "$local_only" = "1" ]; then
+    echo "build-release-dmg: 完成 -> $output_dir/$(basename "$app_bundle")"
+    exit 0
+fi
 bundle_name=$(plutil -extract CFBundleName raw -o - "$app_bundle/Contents/Info.plist")
 dmg_path="$output_dir/${bundle_name}-${version}-universal.dmg"
 echo "build-release-dmg: 完成 -> $dmg_path"
