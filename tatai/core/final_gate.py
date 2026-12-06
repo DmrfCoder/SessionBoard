@@ -6,7 +6,9 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
 
 import app_server_bridge
 import claude_launch
@@ -209,7 +211,8 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
     }[host]
     return {
         'host': host,
-        'harness': 'cli',
+        # Antigravity gates run in the Gemini desktop App (hidden conversation), never its CLI.
+        'harness': 'app' if host == 'antigravity' else 'cli',
         'model': config['model'] or default_model,
         'effort': effort,
         'gate_tier': tier,
@@ -801,7 +804,93 @@ def _gate_command(target, cwd, temp, prompt):
             '--model', model, '--effort', effort, '--output-format', 'json',
             '--json-schema', json.dumps(OUTPUT_SCHEMA),
         ], prompt, None
-    raise RuntimeError('Antigravity CLI 的无状态隔离尚未验证，请选择自动、Codex 或 Claude 门禁')
+    raise RuntimeError('Antigravity 门禁只通过 Gemini 桌面端执行，不使用其命令行')
+
+
+APP_GATE_TITLE = 'tower-final-gate-probe'
+APP_GATE_MIN_TIMEOUT = 600
+APP_GATE_POLL_INTERVAL = 2.0
+_active_app_gates = set()
+_active_app_gates_lock = threading.Lock()
+
+
+def is_app_gate_conversation(native_id):
+    """Whether a Gemini App conversation is a running final gate (hooks keep it read-only)."""
+    if not isinstance(native_id, str) or not native_id:
+        return False
+    with _active_app_gates_lock:
+        return native_id.strip().lower() in _active_app_gates
+
+
+def _extract_json_object(text):
+    if not isinstance(text, str):
+        raise ValueError('Gemini 未返回裁决')
+    cleaned = re.sub(r'^\s*```(?:json)?\s*|\s*```\s*$', '', text.strip())
+    start, end = cleaned.find('{'), cleaned.rfind('}')
+    if start < 0 or end <= start:
+        raise ValueError('Gemini 未按要求输出 JSON 裁决')
+    return json.loads(cleaned[start:end + 1])
+
+
+def _app_gate_prompt(prompt):
+    return (
+        f'<{APP_GATE_TITLE}>\n'
+        '你是独立终验门禁，只读核对，严禁修改、创建或删除任何文件，严禁执行任何会改变工作区或外部状态的命令；'
+        '如需取证只可读取文件或运行只读命令（如 git diff / git status / ls / cat / rg）。\n\n'
+        f'{prompt}\n\n'
+        '最终只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何其他文字或代码块标记：\n'
+        f'{json.dumps(OUTPUT_SCHEMA, ensure_ascii=False)}'
+    )
+
+
+def _evaluate_via_antigravity_app(target, workspace, prompt, *, timeout, stop_event):
+    """Run the gate as a hidden Gemini App conversation and return its parsed JSON verdict.
+
+    The conversation is titled and tagged as a Tower background probe so the board never lists it, hidden
+    in the desktop App, and registered so the PreToolUse hook keeps it read-only.
+    """
+    from tatai.hosts.antigravity.app import run_direct_agentapi_job, schedule_hide_background_conversation
+    import antigravity_sessions
+
+    result = run_direct_agentapi_job({
+        'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
+        'kind': 'new_conversation',
+        'prompt': _app_gate_prompt(prompt),
+        'model': target.get('model') or None,
+        'title': APP_GATE_TITLE,
+        'cwd': workspace,
+    })
+    conv = str(result.get('conversation_id') or '').strip().lower()
+    if not result.get('ok') or not conv:
+        detail = (result.get('stderr') or result.get('stdout') or '').strip()
+        raise RuntimeError(('Gemini 桌面端未能创建终验对话：' + detail)[:300] if detail else 'Gemini 桌面端未能创建终验对话')
+    with _active_app_gates_lock:
+        _active_app_gates.add(conv)
+    try:
+        try:
+            schedule_hide_background_conversation(conv, force=True)
+        except Exception:
+            pass
+        deadline = time.monotonic() + max(timeout, APP_GATE_MIN_TIMEOUT)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError('协同任务已停止')
+            summaries, _ = antigravity_sessions.desktop_summaries()
+            summary = summaries.get(conv) or {}
+            path = antigravity_sessions.find_transcript(conv)
+            if summary.get('idle') and path:
+                final = antigravity_sessions.latest_final_answer_step(path)
+                if final:
+                    return _extract_json_object(final[1])
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired('gemini-app-final-gate', max(timeout, APP_GATE_MIN_TIMEOUT))
+            if stop_event is not None:
+                stop_event.wait(APP_GATE_POLL_INTERVAL)
+            else:
+                time.sleep(APP_GATE_POLL_INTERVAL)
+    finally:
+        with _active_app_gates_lock:
+            _active_app_gates.discard(conv)
 
 
 def evaluate(
@@ -836,6 +925,11 @@ def evaluate(
                 user_confirmations=user_confirmations,
                 prior_gate_anchors=prior_gate_anchors,
             )
+            if target['host'] == 'antigravity':
+                value = _evaluate_via_antigravity_app(
+                    target, workspace, prompt, timeout=timeout, stop_event=stop_event,
+                )
+                return _normalize_result(value, items)
             env = isolated_environment()
             command, stdin, output = _gate_command(target, workspace, temp, prompt)
             process_cwd = workspace if target['host'] == 'claude' else tmp

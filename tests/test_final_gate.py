@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -353,14 +354,89 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(stdin, large_prompt)
         self.assertIsNone(output)
 
-    def test_explicit_antigravity_returns_controlled_error_without_launch(self):
-        target = dict(final_gate.resolve_gate_target(self.cfg, '/unused'), host='antigravity', model='gemini-4-neon-xhigh')
-        with patch.object(final_gate, '_run_process') as launch:
-            result = final_gate.evaluate(target, '', user_goal='', items=[], receipts=[],
+    def test_antigravity_gate_runs_in_hidden_gemini_app_conversation(self):
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        self.cfg['final_gate'].update(host='antigravity', effort='medium')
+        target = final_gate.resolve_gate_target(self.cfg, '/unused')
+        self.assertEqual((target['host'], target['harness'], target['model']),
+                         ('antigravity', 'app', 'gemini-4-neon-medium'))
+        verdict = {'verdict': 'PASS', 'summary': '核对通过', 'hard_issues': [], 'item_updates': []}
+        jobs, polls, seen_registered = [], {'n': 0}, []
+
+        def run_job(job, **kwargs):
+            jobs.append(job)
+            return {'ok': True, 'conversation_id': 'ABC-123', 'stdout': '', 'stderr': ''}
+
+        def summaries():
+            polls['n'] += 1
+            seen_registered.append(final_gate.is_app_gate_conversation('abc-123'))
+            return ({'abc-123': {'idle': polls['n'] >= 2}}, set())
+
+        with patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job), \
+                patch.object(agy_app, 'schedule_hide_background_conversation') as hide, \
+                patch.object(antigravity_sessions, 'desktop_summaries', side_effect=summaries), \
+                patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl'), \
+                patch.object(antigravity_sessions, 'latest_final_answer_step',
+                             return_value=(7, '```json\n' + json.dumps(verdict, ensure_ascii=False) + '\n```')), \
+                patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0.01), \
+                patch.object(final_gate, '_run_process') as cli_launch:
+            result = final_gate.evaluate(target, '', user_goal='目标', items=[], receipts=[],
                                          workspace_status=[], draft='报告')
-        launch.assert_not_called()
+        cli_launch.assert_not_called()
+        self.assertEqual(result['verdict'], 'PASS')
+        job, = jobs
+        self.assertEqual((job['kind'], job['model'], job['title']),
+                         ('new_conversation', 'gemini-4-neon-medium', final_gate.APP_GATE_TITLE))
+        self.assertTrue(job['prompt'].startswith('<tower-final-gate-probe>'))
+        self.assertIn('严禁修改', job['prompt'])
+        hide.assert_called_once_with('abc-123', force=True)
+        self.assertEqual(polls['n'], 2)
+        self.assertTrue(all(seen_registered))
+        self.assertFalse(final_gate.is_app_gate_conversation('abc-123'))
+        # The board treats the probe as a hidden background job.
+        import observed_sessions
+        self.assertTrue(observed_sessions.is_ignored_background_session(title=final_gate.APP_GATE_TITLE))
+
+    def test_antigravity_app_gate_failures_are_controlled_errors(self):
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        target = dict(final_gate.resolve_gate_target(self.cfg, '/unused'),
+                      host='antigravity', harness='app', model='gemini-4-neon-medium')
+        call = dict(user_goal='', items=[], receipts=[], workspace_status=[], draft='报告')
+        with patch.object(agy_app, 'run_direct_agentapi_job',
+                          return_value={'ok': False, 'stderr': '未检测到正在运行的 Antigravity 桌面端服务'}):
+            result = final_gate.evaluate(target, '', **call)
         self.assertEqual(result['verdict'], 'ERROR')
-        self.assertIn('无状态隔离尚未验证', result['error'])
+        self.assertIn('Antigravity 桌面端服务', result['error'])
+
+        common = [
+            patch.object(agy_app, 'run_direct_agentapi_job', return_value={'ok': True, 'conversation_id': 'c1'}),
+            patch.object(agy_app, 'schedule_hide_background_conversation'),
+            patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl'),
+            patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0.01),
+        ]
+        for p in common:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in common])
+        with patch.object(antigravity_sessions, 'desktop_summaries', return_value=({'c1': {'idle': True}}, set())), \
+                patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=(3, '我认为通过')):
+            result = final_gate.evaluate(target, '', **call)
+        self.assertEqual(result['verdict'], 'ERROR')
+        with patch.object(antigravity_sessions, 'desktop_summaries', return_value=({'c1': {'idle': False}}, set())), \
+                patch.object(final_gate, 'APP_GATE_MIN_TIMEOUT', 0), \
+                patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=None):
+            result = final_gate.evaluate(target, '', timeout=0, **call)
+        self.assertEqual(result['verdict'], 'ERROR')
+        self.assertIn('超过', result['error'])
+        stop = threading.Event()
+        stop.set()
+        with patch.object(antigravity_sessions, 'desktop_summaries', return_value=({}, set())):
+            with self.assertRaises(InterruptedError):
+                final_gate._evaluate_via_antigravity_app(target, '/tmp', 'p', timeout=5, stop_event=stop)
+        self.assertFalse(final_gate.is_app_gate_conversation('c1'))
 
     def test_large_input_preserves_head_tail_within_budget(self):
         receipts = [

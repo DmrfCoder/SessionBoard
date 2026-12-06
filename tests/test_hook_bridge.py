@@ -209,6 +209,24 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(decision(research_sid, 'exec_command', provider='codex',
                                       tool_input={'command': 'python3 build.py'}), 'allow')
 
+    def test_gemini_app_final_gate_conversation_is_read_only(self):
+        from tatai.core import final_gate
+
+        def decision(tool, **extra):
+            out = self.apply(self.event('PreToolUse', session_id='gate-conv', provider='antigravity',
+                                        native_session_id='gate-conv', tool_name=tool, **extra))
+            if not out:
+                return 'allow'
+            return out.get('decision') or out['hookSpecificOutput']['permissionDecision']
+
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None):
+            self.assertEqual(decision('write_to_file'), 'allow')
+            with patch.object(final_gate, '_active_app_gates', {'gate-conv'}):
+                self.assertEqual(decision('write_to_file'), 'deny')
+                self.assertEqual(decision('run_command', tool_input={'CommandLine': 'rm -rf .'}), 'deny')
+                self.assertEqual(decision('run_command', tool_input={'CommandLine': 'git diff --stat'}), 'allow')
+                self.assertEqual(decision('view_file'), 'allow')
+
     def test_antigravity_tool_hooks_filter_invocation_only_fields(self):
         illegal = {'injectSteps': [{'systemMessage': {'systemMessage': 'internal'}}],
                    'terminationBehavior': 'terminate'}

@@ -4554,7 +4554,7 @@ def _audit_closing_reply(
     }
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
-        active_harness='cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
+        active_harness=target.get('harness') or 'cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
         phase_label='终验门禁核对中', active_task_brief='正在以独立冷上下文核对验收清单与原始实测回执…',
         final_gate_state={'status': 'running', **audit_meta},
     )

@@ -60,6 +60,12 @@ def _team_role_read_only(event, config, role_id, role_key, slot):
     return bool(spec and spec.get('permission_mode') == 'read_only')
 
 
+def _is_app_final_gate(event, sid, host_root):
+    from tatai.core import final_gate
+    return any(final_gate.is_app_gate_conversation(value)
+               for value in (event.get('native_session_id'), sid, host_root))
+
+
 def _read_only_shell_input(tool_input):
     if not isinstance(tool_input, dict):
         return False
@@ -184,8 +190,9 @@ def _payload(board, event, provider, host_root):
         workflow_request_id=workflow_id if isinstance(workflow_id, str) and workflow_id.startswith('workflow_') else None,
         turn_id=turn_id, is_team_session=bool(team), team_role_id=role_id,
         is_coordinator=coordinator, team_turn_read_only=bool(state.get('turn_read_only')),
-        team_role_read_only=bool(team) and provider == 'antigravity' and _team_role_read_only(
-            event, config, role_id, role_key, slot_for_worker,
+        team_role_read_only=provider == 'antigravity' and (
+            _is_app_final_gate(event, sid, host_root)
+            or (bool(team) and _team_role_read_only(event, config, role_id, role_key, slot_for_worker))
         ),
     )
     if team and subagent:
