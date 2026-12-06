@@ -175,6 +175,11 @@ export const ZH_CN = {
     mermaidAlt: 'Mermaid 图表预览',
     mermaidViewSwitchAria: '切换图表预览与源码',
     mermaidScrollHint: '左右滑动查看 · 点图放大',
+    mermaidLoading: '图表加载中…',
+    mermaidTimeout: '图表加载超时',
+    mermaidSyntax: '图表语法异常',
+    mermaidFailed: '图表渲染失败',
+    mermaidRetry: '重试',
   },
   filePreview: {
     copyContent: '复制全文',

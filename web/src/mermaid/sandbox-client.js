@@ -23,12 +23,14 @@ export function validateMermaidResult(result, diagram) {
 export function createMermaidSandboxClient({
   window: win = globalThis,
   document: doc = win.document,
+  initTimeoutMs = 45000,
   timeoutMs = 12000,
 } = {}) {
   const queue = [];
   let frame = null;
   let ready = false;
   let active = null;
+  let timer;
   let sequence = 0;
   let disposed = false;
 
@@ -41,13 +43,11 @@ export function createMermaidSandboxClient({
   }
 
   function finish(result, reset = false) {
+    win.clearTimeout(timer);
     const job = active;
     active = null;
     if (reset) removeFrame();
-    if (job) {
-      win.clearTimeout(job.timer);
-      job.resolve(result);
-    }
+    job?.resolve(result);
     next();
   }
 
@@ -58,6 +58,7 @@ export function createMermaidSandboxClient({
   function send() {
     if (!ready || !active || active.sent) return;
     active.sent = true;
+    timer = win.setTimeout(failFrame, timeoutMs);
     try {
       // The sandbox has an opaque origin. Incoming messages are bound to its WindowProxy.
       frame.contentWindow.postMessage({
@@ -72,6 +73,8 @@ export function createMermaidSandboxClient({
     if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
     const message = event.data;
     if (message?.type === 'tower-mermaid-ready') {
+      if (ready) return;
+      win.clearTimeout(timer);
       ready = true;
       send();
     } else if (message?.type === 'tower-mermaid-result' && active?.sent && message.reqId === active.reqId) {
@@ -95,22 +98,26 @@ export function createMermaidSandboxClient({
     doc.body.append(element);
   }
 
-  function next() {
-    if (disposed || active || queue.length === 0) return;
-    active = queue.shift();
-    active.timer = win.setTimeout(failFrame, timeoutMs);
+  function warmup() {
+    if (disposed || frame) return;
+    timer = win.setTimeout(failFrame, initTimeoutMs);
     try {
-      if (!frame) {
-        const base = pageBase(doc).trim().replace(/^\/+|\/+$/g, '');
-        mountFrame(`${base ? `/${base}` : ''}/mermaid-frame.html`);
-      }
-      send();
+      const base = pageBase(doc).trim().replace(/^\/+|\/+$/g, '');
+      mountFrame(`${base ? `/${base}` : ''}/mermaid-frame.html`);
     } catch {
       failFrame();
     }
   }
 
+  function next() {
+    if (disposed || active || queue.length === 0) return;
+    active = queue.shift();
+    warmup();
+    send();
+  }
+
   return {
+    warmup,
     render(source, diagram = detectMermaidDiagram(source)) {
       if (disposed) return Promise.resolve({ ok: false, reason: 'disposed' });
       return new Promise(resolve => {

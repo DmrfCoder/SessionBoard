@@ -1191,8 +1191,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .process-content .code-block-wrap{margin:.35em 0 .45em}
 .code-block-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:#181B22;border-bottom:1px solid #262A34;color:#9CA3AF;font-size:11px}
 .code-block-lang{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:620;text-transform:lowercase;letter-spacing:.02em;color:#A1A1AA}
-.code-copy-btn{border:1px solid #303542;background:#222630;color:#E4E4E7;border-radius:6px;padding:2.5px 9px;font-size:11px;font-weight:600;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
-.code-copy-btn:hover{background:#2D3240;border-color:#42495B;color:#fff}
+.code-copy-btn,.mermaid-retry-btn{border:1px solid #303542;background:#222630;color:#E4E4E7;border-radius:6px;padding:2.5px 9px;font-size:11px;font-weight:600;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.code-copy-btn:hover,.mermaid-retry-btn:hover{background:#2D3240;border-color:#42495B;color:#fff}
 .code-copy-btn.copied{border-color:#15803D;background:#166534;color:#fff}
 .code-block-wrap pre{max-width:100%;overflow-x:auto;margin:0;border-radius:0;border:0;background:#111318}
 .code-block-wrap.is-collapsed pre{max-height:22em;overflow:hidden;position:relative}
@@ -1203,6 +1203,12 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .code-fold-toggle:hover{background:#222630;color:#fff}
 
 .code-block-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
+.code-block-bar.has-mermaid-feedback{flex-wrap:wrap}
+.has-mermaid-feedback .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
+.mermaid-feedback{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
+.mermaid-status{min-width:0;overflow-wrap:anywhere}
+.mermaid-retry-btn{flex:none;min-height:26px;white-space:nowrap}
+.mermaid-retry-btn:focus-visible{outline:2px solid #93C5FD;outline-offset:2px}
 .code-block-wrap.has-mermaid-preview{--mermaid-control-bg:#222630;--mermaid-control-border:#42495B;--mermaid-control-hover:#2D3240;--mermaid-control-text:#E4E4E7;--mermaid-active-bg:#42495B;--mermaid-active-text:#fff;--mermaid-focus:#93C5FD}
 .has-mermaid-preview .code-block-bar{flex-wrap:wrap}
 .has-mermaid-preview .code-block-lang{text-transform:none}
@@ -1274,7 +1280,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .pin-toggle.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:#1D4ED8}
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
-  .has-mermaid-preview .code-block-bar{padding:5px 8px;gap:4px}
+  .has-mermaid-preview .code-block-bar,.code-block-bar.has-mermaid-feedback{padding:5px 8px;gap:4px}
+  .mermaid-retry-btn{min-height:32px}
   .has-mermaid-preview .code-block-actions{gap:4px}
   .mermaid-view-btn,.mermaid-zoom-btn,.has-mermaid-preview .code-block-actions .code-copy-btn{padding-inline:6px}
   .mermaid-preview-stage{padding:8px}
@@ -8202,7 +8209,12 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       mermaidZoomAria: "放大查看图表",
       mermaidAlt: "Mermaid 图表预览",
       mermaidViewSwitchAria: "切换图表预览与源码",
-      mermaidScrollHint: "左右滑动查看 · 点图放大"
+      mermaidScrollHint: "左右滑动查看 · 点图放大",
+      mermaidLoading: "图表加载中…",
+      mermaidTimeout: "图表加载超时",
+      mermaidSyntax: "图表语法异常",
+      mermaidFailed: "图表渲染失败",
+      mermaidRetry: "重试"
     },
     filePreview: {
       copyContent: "复制全文",
@@ -8522,12 +8534,14 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   function createMermaidSandboxClient({
     window: win = globalThis,
     document: doc2 = win.document,
+    initTimeoutMs = 45e3,
     timeoutMs = 12e3
   } = {}) {
     const queue = [];
     let frame = null;
     let ready = false;
     let active = null;
+    let timer;
     let sequence = 0;
     let disposed = false;
     function removeFrame() {
@@ -8538,13 +8552,11 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       previous?.remove();
     }
     function finish(result, reset = false) {
+      win.clearTimeout(timer);
       const job = active;
       active = null;
       if (reset) removeFrame();
-      if (job) {
-        win.clearTimeout(job.timer);
-        job.resolve(result);
-      }
+      job?.resolve(result);
       next();
     }
     function failFrame() {
@@ -8553,6 +8565,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     function send() {
       if (!ready || !active || active.sent) return;
       active.sent = true;
+      timer = win.setTimeout(failFrame, timeoutMs);
       try {
         frame.contentWindow.postMessage({
           type: "tower-mermaid-render",
@@ -8568,6 +8581,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
       const message = event.data;
       if (message?.type === "tower-mermaid-ready") {
+        if (ready) return;
+        win.clearTimeout(timer);
         ready = true;
         send();
       } else if (message?.type === "tower-mermaid-result" && active?.sent && message.reqId === active.reqId) {
@@ -8589,21 +8604,24 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       element.src = src;
       doc2.body.append(element);
     }
-    function next() {
-      if (disposed || active || queue.length === 0) return;
-      active = queue.shift();
-      active.timer = win.setTimeout(failFrame, timeoutMs);
+    function warmup() {
+      if (disposed || frame) return;
+      timer = win.setTimeout(failFrame, initTimeoutMs);
       try {
-        if (!frame) {
-          const base2 = pageBase(doc2).trim().replace(/^\/+|\/+$/g, "");
-          mountFrame(`${base2 ? `/${base2}` : ""}/mermaid-frame.html`);
-        }
-        send();
+        const base2 = pageBase(doc2).trim().replace(/^\/+|\/+$/g, "");
+        mountFrame(`${base2 ? `/${base2}` : ""}/mermaid-frame.html`);
       } catch {
         failFrame();
       }
     }
+    function next() {
+      if (disposed || active || queue.length === 0) return;
+      active = queue.shift();
+      warmup();
+      send();
+    }
     return {
+      warmup,
       render(source, diagram = detectMermaidDiagram(source)) {
         if (disposed) return Promise.resolve({ ok: false, reason: "disposed" });
         return new Promise((resolve) => {
@@ -8668,6 +8686,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     }
     return {
       render,
+      warmup: () => sandbox?.warmup(),
       isSupported: (source) => Boolean(supportedDiagram(source)),
       detectDiagramType: detectMermaidDiagram,
       getCached,
@@ -26556,6 +26575,72 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   syncView(mermaidViewCache.get(viewKey)||'preview');
 }
 
+function renderMermaidCodeBlock(mermaid,rawCode,preview){
+  const {wrap,bar,copyBtn,viewKey}=preview;
+  let feedback,status,retryBtn;
+
+  function showStatus(message,canRetry=false){
+    if(!feedback){
+      feedback=document.createElement('div');
+      feedback.className='mermaid-feedback';
+      status=document.createElement('span');
+      status.className='mermaid-status';
+      status.setAttribute('role','status');
+      retryBtn=document.createElement('button');
+      retryBtn.type='button';
+      retryBtn.className='mermaid-retry-btn';
+      retryBtn.textContent=uiText('codeBlock.mermaidRetry','重试');
+      retryBtn.addEventListener('click',event=>{
+        event.preventDefault();
+        event.stopPropagation();
+        if(!retryBtn.hidden)render(true);
+      });
+      feedback.append(status,retryBtn);
+      bar.insertBefore(feedback,copyBtn);
+      bar.classList.add('has-mermaid-feedback');
+    }
+    status.textContent=message;
+    retryBtn.hidden=!canRetry;
+  }
+
+  function complete(rendered,retrying){
+    if(rendered?.ok&&rendered.dataUrl){
+      if(retrying)mermaidViewCache.delete(viewKey);
+      mountMermaidCodePreview({...preview,rendered});
+    }else if(rendered?.reason!=='unsupported'){
+      let message;
+      switch(rendered?.reason){
+        case 'timeout': message=uiText('codeBlock.mermaidTimeout','图表加载超时'); break;
+        case 'syntax': message=uiText('codeBlock.mermaidSyntax','图表语法异常'); break;
+        default: message=uiText('codeBlock.mermaidFailed','图表渲染失败');
+      }
+      showStatus(message,true);
+      return;
+    }
+    feedback?.remove();
+    bar.classList.remove('has-mermaid-feedback');
+  }
+
+  function render(retrying=false){
+    try{
+      const rendered=mermaid.render(rawCode);
+      if(typeof rendered?.then!=='function'){
+        complete(rendered,retrying);
+        return;
+      }
+      showStatus(uiText('codeBlock.mermaidLoading','图表加载中…'));
+      const settle=result=>{
+        if(wrap.isConnected)complete(result,retrying);
+      };
+      Promise.resolve(rendered).then(settle,()=>settle({ok:false,reason:'render'}));
+    }catch{
+      complete({ok:false,reason:'render'},retrying);
+    }
+  }
+
+  render();
+}
+
 function enhanceMarkdownCodeBlocks(element,options={}){
   if(typeof document==='undefined'||typeof element?.querySelectorAll!=='function')return;
   const foldLimit=typeof CODE_FOLD_LINES==='number'?CODE_FOLD_LINES:28;
@@ -26632,26 +26717,17 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const mermaid=typeof Tatai!=='undefined'?Tatai?.mermaid:null;
     if(typeof mermaid?.render!=='function')continue;
     const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-    const mount=rendered=>{
-      if(rendered?.ok&&rendered.dataUrl&&!wrap.classList.contains('has-mermaid-preview')){
-        mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey});
-      }
-    };
-    const render=()=>{
-      try{
-        const rendered=mermaid.render(rawCode);
-        if(typeof rendered?.then==='function'){
-          Promise.resolve(rendered).then(result=>{
-            if(wrap.isConnected)mount(result);
-          }).catch(()=>{});
-        }else mount(rendered);
-      }catch{/* Keep the code visible if the diagram cannot be rendered. */}
-    };
+    const preview={wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey};
     const cached=mermaid.getCached?.(rawCode);
-    if(cached){mount(cached);continue}
+    if(cached){mountMermaidCodePreview({...preview,rendered:cached});continue}
+    const render=()=>renderMermaidCodeBlock(mermaid,rawCode,preview);
     streaming??=isStreamingMermaidMarkdown(options);
-    if(streaming)delayedMermaidRenders.push(()=>{if(wrap.isConnected)render()});
-    else render();
+    if(streaming){
+      const supported=mermaid.isSupported?.(rawCode);
+      if(supported===false)continue;
+      if(supported)mermaid.warmup?.();
+      delayedMermaidRenders.push(()=>{if(wrap.isConnected)render()});
+    }else render();
   }
   if(delayedMermaidRenders.length){
     const messageKey=options.foldPrefix?.match(/:(?:msg|proc):server-\d+(?:-\d+)?:/)?.[0]||'';

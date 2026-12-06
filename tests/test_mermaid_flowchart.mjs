@@ -151,9 +151,17 @@ test('mounts a single /tower iframe lazily and serializes requests after verifie
   assert.equal(frame.tabIndex, -1);
   assert.deepEqual(frame.attrs, { sandbox: 'allow-scripts', 'aria-hidden': 'true' });
   assert.equal(env.frames.length, 1);
+  const [initTimer] = env.timers.keys();
+  assert.equal(env.timers.get(initTimer).ms, 45000);
   env.ready({ contentWindow: {} });
+  assert.ok(env.timers.has(initTimer));
   assert.equal(env.messages.length, 0);
   env.ready(frame);
+  assert.equal(env.timers.has(initTimer), false);
+  const [renderTimer] = env.timers.keys();
+  assert.equal(env.timers.get(renderTimer).ms, 12000);
+  env.ready(frame);
+  assert.deepEqual([...env.timers.keys()], [renderTimer], 'duplicate readiness leaves the render deadline intact');
   const [{ data: firstReq, origin }] = env.messages;
   assert.deepEqual(firstReq, { type: 'tower-mermaid-render', reqId: firstReq.reqId, source: FLOW, theme: 'light' });
   assert.equal(origin, '*');
@@ -173,6 +181,39 @@ test('mounts a single /tower iframe lazily and serializes requests after verifie
   client.dispose();
   assert.equal(env.mounted.size, 0);
   assert.equal(env.listeners.size, 0);
+});
+
+test('renderer warmup is explicit, idempotent and recovers from an idle initialization timeout', async () => {
+  const env = fakeBrowser();
+  const renderer = createMermaidRenderer({ ...env, initTimeoutMs: 40, timeoutMs: 20 });
+  assert.deepEqual(renderer.render('plain text'), { ok: false, reason: 'unsupported' });
+  assert.equal(env.frames.length, 0);
+  renderer.warmup();
+  renderer.warmup();
+  assert.equal(env.frames.length, 1);
+  assert.deepEqual([...env.timers.values()].map(timer => timer.ms), [40]);
+  assert.equal(env.messages.length, 0);
+  env.expire();
+  assert.equal(env.mounted.size, 0);
+  assert.equal(env.listeners.size, 0);
+
+  renderer.warmup();
+  const warmed = env.frames[1];
+  const [initTimer] = env.timers.keys();
+  const rendering = renderer.render(FLOW);
+  assert.deepEqual([...env.timers.keys()], [initTimer], 'rendering joins an in-progress warmup');
+  assert.equal(env.messages.length, 0);
+  env.ready(warmed);
+  renderer.warmup();
+  assert.equal(env.frames.length, 2);
+  assert.deepEqual([...env.timers.values()].map(timer => timer.ms), [20]);
+  env.result(warmed, env.messages[0].data);
+  assert.equal((await rendering).ok, true);
+  assert.equal(env.timers.size, 0);
+  renderer.dispose();
+  renderer.warmup();
+  assert.equal(env.frames.length, 2);
+  assert.equal(env.timers.size, 0);
 });
 
 test('rejects unsafe or invalid SVG, resets the iframe and leaves the result uncached', async () => {
@@ -208,11 +249,11 @@ test('rejects unsafe or invalid SVG, resets the iframe and leaves the result unc
 
 test('timeout recovers with a fresh frame and a subsequent frame error or dispose settles pending work', async () => {
   const env = fakeBrowser({ base: '/tower' });
-  const renderer = createMermaidRenderer({ ...env, timeoutMs: 20 });
+  const renderer = createMermaidRenderer({ ...env, initTimeoutMs: 40, timeoutMs: 20 });
   const first = renderer.render(FLOW);
   const second = renderer.render(SEQUENCE);
   const [frame] = env.frames;
-  assert.equal([...env.timers.values()][0].ms, 20);
+  assert.equal([...env.timers.values()][0].ms, 40);
   env.expire();
   assert.deepEqual(await first, { ok: false, reason: 'timeout' });
   assert.equal(renderer.getCached(FLOW), null);
@@ -225,8 +266,13 @@ test('timeout recovers with a fresh frame and a subsequent frame error or dispos
   env.ready(recovered);
   env.result(recovered, env.messages[0].data);
   assert.equal((await second).ok, true);
+  const timedOut = renderer.render(FLOW);
+  assert.deepEqual([...env.timers.values()].map(timer => timer.ms), [20]);
+  env.expire();
+  assert.deepEqual(await timedOut, { ok: false, reason: 'timeout' });
+  assert.equal(env.mounted.size, 0);
   const errored = renderer.render(FLOW);
-  recovered.emitError();
+  env.frames.at(-1).emitError();
   assert.deepEqual(await errored, { ok: false, reason: 'timeout' });
   const rendering = renderer.render(FLOW);
   const queued = renderer.render('gantt');
