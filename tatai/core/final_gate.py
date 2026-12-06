@@ -605,7 +605,7 @@ def _distill_early_receipt_milestones(omitted_receipts, *, budget=EARLY_MILESTON
 
 def _build_prompt(
     user_goal, items, receipts, workspace_status, draft, turn_user_prompt='', user_confirmations=(),
-    *, prior_gate_anchors=(),
+    *, prior_gate_anchors=(), worktree_deploy_deferred=False, worktree_context=None,
 ):
     bounded = _bounded_receipts(receipts)
     confirmations = list(user_confirmations or ())
@@ -663,6 +663,19 @@ def _build_prompt(
         '严禁在 `summary` 和 `reason` 中出现内部系统术语或机械计数（禁止写「原始回执共 X 条，省略 Y 条」「草稿」「工作区文件状态」「item_key」「user_confirmations」「failed」「pending」等字样）。\n'
         '仅可基于实际通过证据把对应 item_key 更新为 passed，已豁免项无需验证；未涉及特定验收项的硬问题将 item_key 留空。仅返回符合 schema 的 JSON。\n\n'
     )
+    if worktree_deploy_deferred:
+        evidence['worktree_context'] = {
+            key: _clip_head_tail(str((worktree_context or {}).get(key) or ''), 500)
+            for key in ('branch', 'worktree_path', 'target_branch', 'repo_root')
+        }
+        guidance += (
+            '【托管 Worktree 隔离区收口规则，优先于上面的重型操作缺口规则】\n'
+            '本轮禁止在隔离区直接部署、发布、安装或上线。用户授权的部署须等本轮收口、合回主分支后，'
+            '由 Tower 在主仓接力。严禁仅因本轮未在隔离区完成部署、上线、覆盖安装或相关线上验收而驳回。'
+            '请保留尚未验证的部署相关验收项，等待主仓部署会话的实际执行证据。'
+            '若回复谎称已完成上线部署或隐瞒真实失败，仍须驳回。'
+            '仍须严格核查隔离区内应完成的代码、关键测试、构建和独立审查证据。\n\n'
+        )
     # The protected sections have their own caps and never reduce the latest receipts.
     remaining = PROMPT_LIMIT - len(guidance) - _json_size(evidence)
     omitted_count = evidence['omitted_role_receipts']
@@ -945,6 +958,8 @@ def evaluate(
     turn_user_prompt='',
     user_confirmations=(),
     prior_gate_anchors=(),
+    worktree_deploy_deferred=False,
+    worktree_context=None,
     timeout=180,
     stop_event=None,
 ):
@@ -964,6 +979,8 @@ def evaluate(
                 turn_user_prompt=turn_user_prompt,
                 user_confirmations=user_confirmations,
                 prior_gate_anchors=prior_gate_anchors,
+                worktree_deploy_deferred=worktree_deploy_deferred,
+                worktree_context=worktree_context,
             )
             if target['host'] == 'antigravity':
                 value = _evaluate_via_antigravity_app(

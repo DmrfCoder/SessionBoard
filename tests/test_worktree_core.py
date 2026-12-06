@@ -302,7 +302,10 @@ class WorktreeCoreTests(GitWorktreeFixture):
                     row, store=self.store, active_main_fn=lambda root: blocker == 'main_checkout_busy',
                 )
                 self.assertEqual(result['blocker'], blocker)
-                self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['auto_merge']['state'], 'blocked')
+                meta = self.store.get_worktree(row['session_id'])['meta']
+                self.assertEqual(meta['auto_merge']['state'], 'queued')
+                self.assertEqual(meta['auto_merge']['retry_count'], 0)
+                self.assertTrue(meta['auto_merge_armed'])
                 self.assertEqual(self.snapshot(), before)
                 self.assertEqual(worktree._commit(path, 'HEAD'), row['base_commit'])
                 self.assertEqual(self.git(path, 'status', '--porcelain').stdout, '?? pending.txt\n')

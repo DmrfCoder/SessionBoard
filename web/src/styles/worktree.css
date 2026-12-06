@@ -22,6 +22,11 @@
 .worktree-check input { flex: none; margin: 2px 0 0; accent-color: var(--accent-ink); }
 .worktree-create .worktree-check { margin-block: 0 6px; }
 .worktree-create .worktree-check:last-child { margin-bottom: 0; }
+.worktree-dialog .worktree-deploy-option {
+  align-items: center;
+  min-height: 44px;
+}
+.worktree-deploy-option input { margin-block: 0; }
 .worktree-auto-merge-choice {
   display: grid;
   gap: 4px;

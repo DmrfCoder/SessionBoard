@@ -473,7 +473,8 @@ function renderWorktreeDetail(task){
   state.task=task;
   const wt=task.worktree;
   const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,
-    wt?.auto_merge?.state,wt?.auto_merge?.at,task.status,task.team?.status]);
+    wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.deferred_deploy?.at,
+    wt?.deploy_handoff?.state,wt?.deploy_handoff?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
     state.statusKey=statusKey;
     state.detail=null;
@@ -543,7 +544,10 @@ function worktreeAutoMergeProgress(autoMerge,targetBranch){
   if(autoMerge.state==='queued'){
     const retries=autoMerge.retry_count>0&&autoMerge.max_retries>0
       ?'（已重试 '+autoMerge.retry_count+'/'+autoMerge.max_retries+' 次）':'';
-    const line=worktreeNode('div','主干忙碌，已排队等待自动合回 '+targetBranch+retries,
+    const message=autoMerge.blocker==='main_repo_dirty'
+      ?'主干目录有未提交改动，待主干干净后将自动合回 '+targetBranch
+      :'主干忙碌，已排队等待自动合回 '+targetBranch+retries;
+    const line=worktreeNode('div',message,
       'worktree-alert worktree-lifecycle-neutral');
     line.setAttribute('role','status');
     return line
@@ -649,10 +653,10 @@ function drawWorktreeDetail(state){
   const bar=$('worktree-detail');
   const running=task.status==='running'||task.team?.status==='running';
   const autoMerge=wt?.managed_by_tower?wt.auto_merge:null;
-  const handoff=wt?.managed_by_tower?(autoMerge?.deploy_handoff||wt.deploy_handoff):null;
+  const handoff=wt?.managed_by_tower?(wt.deploy_handoff||autoMerge?.deploy_handoff):null;
   const postCommit=latestPostDeployCommit(
     wt?.deploy_handoff?.post_deploy_commit,
-    handoff?.post_deploy_commit,
+    autoMerge?.deploy_handoff?.post_deploy_commit,
     task.post_deploy_commit,
   );
   const deployId=['started','blocked'].includes(handoff?.state)&&handoff.deploy_session_id;
@@ -704,6 +708,7 @@ function drawWorktreeDetail(state){
     const targetBranch=autoMerge?.target_branch||wt.meta?.default_target_branch||'原分支';
     const merging=autoMerge?.state==='merging';
     const merged=autoMerge?.state==='merged';
+    const alreadyMerged=merged||wt.status==='merged';
     const blocked=autoMerge?.state==='blocked';
     const inProgress=autoMerge?.state==='queued'||autoMerge?.state==='resolving_conflict';
     if(merging||merged){
@@ -728,6 +733,19 @@ function drawWorktreeDetail(state){
       controls.append(diff);
       if(wt.managed_by_tower){
         if(!blocked&&(merged||['active','ready_to_merge'].includes(status)))controls.append(manualMerge());
+        if(alreadyMerged||['active','ready_to_merge'].includes(status)){
+          const deploy=worktreeButton(alreadyMerged?'基于主分支部署':'合回并部署',
+            ()=>runWorktreeAction(state,async()=>{
+              state.progress=alreadyMerged?'正在请求主分支部署…':'正在合回并请求主分支部署…';
+              drawWorktreeDetail(state);
+              const data=await requestWorktreeAction(state,'merge',{
+                commit_dirty:true,cleanup_after:false,deploy_after_merge:true
+              });
+              await finishWorktreeMerge(state,data,true,alreadyMerged)
+            }));
+          deploy.disabled=busy||running||merging||inProgress;
+          controls.append(deploy)
+        }
         const cleanup=worktreeButton('清理隔离目录',()=>runWorktreeAction(state,()=>removeSessionWorktree(state)));
         cleanup.disabled=busy||running||merging||inProgress;
         if(running)cleanup.title='请等待会话结束';
@@ -761,7 +779,10 @@ function drawWorktreeDetail(state){
     const deployNotice=!newerRequest&&handoff&&worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId);
     if(deployNotice)bar.append(deployNotice);
     else if(newerRequest||(deferred?.requested&&!merged&&wt.status!=='merged')){
-      const line=worktreeNode('div','已拦截隔离区直发，完成后将合回主干再触发部署',
+      const intercepted=deferred.source==='guard_blocked'||(!deferred.source&&deferred.blocked_command);
+      const message=intercepted?'已拦截隔离区直发，完成后将合回主干再触发部署'
+        :'已登记主分支部署，本轮合回 '+targetBranch+' 后将基于主干自动部署';
+      const line=worktreeNode('div',message,
         'worktree-alert worktree-lifecycle-neutral');
       line.setAttribute('role','status');
       bar.append(line)
@@ -963,6 +984,17 @@ function openWorktreeDiff(state){
   load('')
 }
 
+function finishWorktreeMerge(state,data,deployRequested,alreadyMerged=false){
+  const record=data.record||data.worktree||state.task.worktree;
+  if(record&&data.deploy_handoff)data={...data,record:{...record,deploy_handoff:data.deploy_handoff}};
+  const handoff=data.deploy_handoff||record?.deploy_handoff||record?.auto_merge?.deploy_handoff;
+  const warnings=[data.cleanup?.ok===false?data.cleanup.error||'隔离目录清理失败':'',
+    ...worktreeList(data.cleanup?.warnings)].filter(Boolean);
+  let notice=data.status==='cleaned'?'已合入并清理隔离目录。':alreadyMerged?'主分支已包含此次改动。':'已合入主仓。';
+  if(deployRequested&&!handoff)notice+='暂未收到主分支部署交接状态。';
+  return refreshAfterWorktreeAction(state,data,notice+(warnings.length?' '+warnings.join('；'):''))
+}
+
 function openWorktreeMerge(state){
   const dialog=$('worktree-merge-modal'),body=$('worktree-merge-body');
   const wt=state.task.worktree;
@@ -983,11 +1015,13 @@ function openWorktreeMerge(state){
   message.placeholder='留空使用默认提交信息';
   const messageField=worktreeField('提交信息',message);
   const cleanup=worktreeCheck('合并后自动清理隔离目录与临时分支',true);
+  const deploy=worktreeCheck('合回后立即基于主分支部署',Boolean(wt.deferred_deploy?.requested));
+  deploy.wrapper.classList.add('worktree-deploy-option');
   const apply=worktreeButton('执行合并',merge,'send');
   const actions=worktreeNode('div','','modal-actions');
   actions.append(apply);
   body.replaceChildren(worktreeField('目标分支',target),worktreeField('合并模式',mode),
-    result,commit.wrapper,messageField,cleanup.wrapper,actions);
+    result,commit.wrapper,messageField,cleanup.wrapper,deploy.wrapper,actions);
   const closeButton=dialog.querySelector('button[type="submit"]');
   let preview=null,controller=null,timer=null,merging=false;
   function updateApply(){
@@ -1040,18 +1074,16 @@ function openWorktreeMerge(state){
     const payload={
       target_branch:target.value.trim()||preview.target_branch||null,mode:mode.value,
       commit_dirty:commit.input.checked,commit_message:messageField.hidden?null:message.value.trim()||null,
-      cleanup_after:cleanup.input.checked
+      cleanup_after:cleanup.input.checked,deploy_after_merge:deploy.input.checked
     };
     merging=true;
-    for(const control of [target,mode,commit.input,message,cleanup.input,closeButton])control.disabled=true;
-    apply.textContent='正在合并…';
+    for(const control of [target,mode,commit.input,message,cleanup.input,deploy.input,closeButton])control.disabled=true;
+    apply.textContent=payload.deploy_after_merge?'正在合回并请求主分支部署…':'正在合并…';
     updateApply();
     try{
       const data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/merge`,payload);
-      const warnings=[data.cleanup?.ok===false?data.cleanup.error||'隔离目录清理失败':'',
-        ...worktreeList(data.cleanup?.warnings)].filter(Boolean);
       if(worktreeStateCurrent(state))dialog.close();
-      await refreshAfterWorktreeAction(state,data,(data.status==='cleaned'?'已合入并清理隔离目录。':'已合入主仓。')+(warnings.length?' '+warnings.join('；'):''))
+      await finishWorktreeMerge(state,data,payload.deploy_after_merge)
     }catch(error){
       if(!dialog.open||!worktreeStateCurrent(state))return;
       preview=null;
@@ -1059,7 +1091,7 @@ function openWorktreeMerge(state){
       actions.append(recheck)
     }finally{
       merging=false;
-      for(const control of [target,mode,commit.input,message,cleanup.input,closeButton])control.disabled=false;
+      for(const control of [target,mode,commit.input,message,cleanup.input,deploy.input,closeButton])control.disabled=false;
       apply.textContent='执行合并';
       updateApply()
     }

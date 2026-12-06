@@ -20,6 +20,17 @@ class FinalGateTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
 
+    def test_managed_worktree_defers_deployment_but_still_requires_evidence(self):
+        context = {'branch': 'tower/feature', 'worktree_path': '/tmp/feature', 'target_branch': 'main',
+                   'repo_root': '/tmp/repo'}
+        kwargs = dict(user_goal='修复后部署', items=[], receipts=[], workspace_status=[], draft='已验证，等待合回')
+        prompt = final_gate._build_prompt(**kwargs, worktree_deploy_deferred=True, worktree_context=context)
+        self.assertIn('严禁仅因本轮未在隔离区完成部署', prompt)
+        self.assertIn('若回复谎称已完成上线部署或隐瞒真实失败，仍须驳回', prompt)
+        self.assertIn('关键测试、构建和独立审查证据', prompt)
+        self.assertEqual(json.loads(prompt.split('\n\n')[-1])['worktree_context'], context)
+        self.assertNotIn('托管 Worktree 隔离区收口规则', final_gate._build_prompt(**kwargs))
+
     def test_gate_trigger(self):
         run = final_gate.should_run_final_gate
         pending = [{'required': True, 'status': 'pending'}]

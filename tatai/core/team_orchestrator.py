@@ -5409,9 +5409,22 @@ def _audit_closing_reply(
     board.bump_event_seq()
     evaluate = final_gate.evaluate
     params = inspect.signature(evaluate).parameters
-    supports_anchors = (
-        'prior_gate_anchors' in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
-    )
+    accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    gate_options = {}
+    if 'prior_gate_anchors' in params or accepts_kwargs:
+        gate_options['prior_gate_anchors'] = prior_gate_anchors
+    if 'worktree_deploy_deferred' in params or accepts_kwargs:
+        from tatai.web.handlers.worktree import bound_worktree
+
+        checkout = bound_worktree(board, root_sid)
+        if checkout and checkout['managed_by_tower'] and cwd and (
+            Path(cwd).resolve().is_relative_to(Path(checkout['worktree_path']).resolve())
+            and checkout['worktree_path'] != checkout['repo_root']
+        ):
+            gate_options.update(worktree_deploy_deferred=True, worktree_context={
+                'branch': checkout['branch_name'], 'worktree_path': checkout['worktree_path'],
+                'target_branch': checkout['meta'].get('default_target_branch'), 'repo_root': checkout['repo_root'],
+            })
     audit = evaluate(
         target, cwd, user_goal=user_goal, items=active_items, receipts=receipts,
         workspace_status=[
@@ -5420,7 +5433,7 @@ def _audit_closing_reply(
         ],
         draft=draft, turn_user_prompt=gate_turn_prompt, user_confirmations=user_confirmations,
         stop_event=stop_event,
-        **({'prior_gate_anchors': prior_gate_anchors} if supports_anchors else {}),
+        **gate_options,
     )
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
@@ -7329,7 +7342,11 @@ def start_team_turn(
             board.record_followup_request(root_session_id, req_id)
         try:
             from tatai.web.handlers.worktree import arm_worktree_auto_merge
-            arm_worktree_auto_merge(board, root_session_id)
+            internal_worktree_turn = (turn_read_only or resume_checkpoint or not record_user_entry
+                                      or (user_meta or {}).get('internal_worktree_task')
+                                      or req_id.startswith('worktree_conflict_'))
+            arm_worktree_auto_merge(board, root_session_id, prompt=user_text, internal=bool(internal_worktree_turn),
+                                    request_id=req_id)
         except Exception:
             logging.getLogger(__name__).exception('Unable to arm automatic Worktree merge for %s', root_session_id)
         if user_entry_seq is not None:

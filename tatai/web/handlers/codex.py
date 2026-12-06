@@ -200,7 +200,7 @@ class CodexHandlers:
             if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(f'{session_id}.jsonl'):
                 raise RuntimeError('Codex 未返回有效任务 ID')
             if launch:
-                launch.bind(session_id)
+                launch.bind(session_id, prompt=prompt)
             now = time.time()
             paths = adopt_draft_images(images, session_id)
             question = image_prompt(prompt, paths)

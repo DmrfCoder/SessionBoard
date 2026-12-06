@@ -20,10 +20,10 @@ import session_hosts
 from scripts import antigravity_app_sidecar
 from scripts import claude_launch as core_claude_launch
 from tatai import paths
-from tatai.core import team_orchestrator, teams, worktree
+from tatai.core import final_gate, team_orchestrator, teams, worktree
 from tatai.core.board import Board
 from tatai.core.dispatch import dispatch_ready_worktree_waiters, launch_cli_followup_spec
-from tatai.core.worktree_guard import WORKTREE_CONTEXT_MARKER
+from tatai.core.worktree_guard import DEPLOY_HANDOFF_TAG, WORKTREE_CONTEXT_MARKER
 from tatai.web import auth
 from tatai.web.handler import Handler
 from tatai.web.handlers import antigravity, claude, codex, followups
@@ -583,6 +583,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             with self.subTest(turn=turn), patch.object(codex, 'codex_project_for', return_value=self.project_id):
                 (checkout / 'deployable.txt').write_text(f'turn {turn}\n')
                 commit = self.commit(checkout, f'change for turn {turn}')
+                worktree_handlers.arm_worktree_auto_merge(board, sid)
                 worktree_handlers.check_worktree_deploy_guard(
                     board, sid, 'Bash', {'command': 'make macos-install'},
                 )
@@ -1024,9 +1025,12 @@ class WorktreeAPITests(GitWorktreeFixture):
         sid = created['threadId']
         record = self.sessions()[sid]['worktree']
         (Path(record['worktree_path']) / 'pending.txt').write_text('older edits\n')
-        self.board.sessions[sid]['status'] = 'completed'
+        old_completion = time.time()
+        self.board.sessions[sid].update(status='completed', completed_at=old_completion, updated_at=old_completion)
         self.board.save_observed_sessions()
         self.board.save_created_threads()
+        # The next launch was armed, but startup lost it before the host received the turn.
+        worktree_handlers.arm_worktree_auto_merge(self.board, sid)
         restored = Board(('127.0.0.1', 0), Handler)
         self.addCleanup(restored.server_close)
         self.assertEqual(restored.sessions[sid]['status'], 'completed')
@@ -1034,6 +1038,257 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.dispatch_auto_merges(restored)
             merge.assert_not_called()
         self.assertFalse((self.repo / 'pending.txt').exists())
+        self.assertFalse(self.store.get_worktree(record['session_id'])['meta']['auto_merge_armed'])
+
+    def test_restart_resumes_the_armed_turn_and_clears_it_after_merging(self):
+        self.mock_codex()
+        _, created = self.start_codex(worktree_mode='worktree')
+        sid = created['threadId']
+        record = worktree_handlers.bound_worktree(self.board, sid)
+        checkout = Path(record['worktree_path'])
+        (checkout / 'pending.txt').write_text('armed edits\n')
+        self.assertTrue(record['meta']['auto_merge_armed'])
+        completed_at = time.time()
+        self.board.sessions[sid].update(status='completed', completed_at=completed_at, updated_at=completed_at)
+        self.board.save_observed_sessions()
+        self.board.save_created_threads()
+        restored = Board(('127.0.0.1', 0), Handler)
+        self.addCleanup(restored.server_close)
+        self.dispatch_auto_merges(restored)
+        self.dispatch_auto_merges(restored)
+        meta = self.store.get_worktree(record['session_id'])['meta']
+        self.assertEqual(meta['auto_merge']['state'], 'merged')
+        self.assertFalse(meta['auto_merge_armed'])
+        self.assertEqual((self.repo / 'pending.txt').read_text(), 'armed edits\n')
+
+    def test_restart_does_not_merge_a_failed_followup_marked_completed_by_host(self):
+        sid = self.session(status='completed')
+        row, path = self.create(sid)
+        self.board.sessions[sid]['cwd'] = str(path)
+        (path / 'failed-edit.txt').write_text('unverified change\n')
+        worktree_handlers.arm_worktree_auto_merge(
+            self.board, sid, record=row, prompt='部署到线上', request_id='failed-worktree-turn',
+        )
+        self.board.sessions[sid]['updated_at'] = time.time()
+        self.board.save_created_threads()
+        with patch('followup_outbox.request_status', return_value={'status': 'failed'}) as receipt:
+            restored = Board(('127.0.0.1', 0), Handler)
+        self.addCleanup(restored.server_close)
+        receipt.assert_called_with(sid, 'failed-worktree-turn')
+        self.dispatch_auto_merges(restored)
+        meta = self.store.get_worktree(row['session_id'])['meta']
+        self.assertFalse(meta['auto_merge_armed'])
+        self.assertFalse(meta['deferred_deploy']['requested'])
+        self.assertFalse((self.repo / 'failed-edit.txt').exists())
+
+    def test_busy_and_dirty_main_wait_without_spending_retries_then_resume(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid)
+        self.board.sessions[sid]['cwd'] = str(checkout)
+        (checkout / 'queued-edit.txt').write_text('will be merged\n')
+        main_sid = self.session(cwd=str(self.repo))
+        record_id = row['session_id']
+        worktree_handlers.arm_worktree_auto_merge(self.board, sid, record=row)
+        self.dispatch_auto_merges()
+        busy = self.store.get_worktree(record_id)['meta']['auto_merge']
+        self.assertEqual((busy['state'], busy['blocker'], busy['retry_count']), ('queued', 'main_checkout_busy', 0))
+        for _ in range(6):
+            self.dispatch_auto_merges()
+        self.assertEqual(self.store.get_worktree(record_id)['meta']['auto_merge'], busy)
+
+        self.board.sessions[main_sid]['status'] = 'completed'
+        dirt = self.repo / 'uncommitted.txt'
+        dirt.write_text('preserve me\n')
+        self.dispatch_auto_merges()
+        dirty = self.store.get_worktree(record_id)['meta']['auto_merge']
+        self.assertEqual((dirty['state'], dirty['blocker'], dirty['retry_count']), ('queued', 'main_repo_dirty', 0))
+        with patch.object(worktree, 'dirty_files', wraps=worktree.dirty_files) as probe:
+            for _ in range(6):
+                self.dispatch_auto_merges()
+            self.assertEqual(probe.call_count, 1)
+        self.assertEqual(self.store.get_worktree(record_id)['meta']['auto_merge'], dirty)
+        self.assertFalse((self.repo / 'queued-edit.txt').exists())
+        dirt.unlink()
+        _, _, probes = worktree_handlers._auto_merge_turns(self.board)
+        probes.clear()
+        self.dispatch_auto_merges()
+        meta = self.store.get_worktree(record_id)['meta']
+        self.assertEqual(meta['auto_merge']['state'], 'merged')
+        self.assertFalse(meta['auto_merge_armed'])
+        self.assertEqual((self.repo / 'queued-edit.txt').read_text(), 'will be merged\n')
+
+    def test_first_prompt_deploys_after_merge_and_fresh_followup_redeploys_same_head(self):
+        launched, _ = self.mock_codex()
+        self.store.set_settings({'auto_commit_main_after_deploy': False})
+        with patch.object(codex, 'codex_project_for', return_value=self.project_id):
+            code, body = self.start_codex(worktree_mode='worktree', prompt='修复登录并部署到生产环境')
+            self.assertEqual(code, 201, body)
+            sid = body['threadId']
+            record = worktree_handlers.bound_worktree(self.board, sid)
+            checkout = Path(record['worktree_path'])
+            self.assertEqual(record['meta']['deferred_deploy']['source'], 'user_prompt')
+            (checkout / 'deploy.txt').write_text('feature\n')
+            self.board.sessions[sid]['status'] = 'completed'
+            self.board.followups[sid]['status'] = 'completed'
+            self.dispatch_auto_merges()
+            initial = self.store.get_worktree(record['session_id'])['meta']['deploy_handoff']
+            self.assertEqual(initial['state'], 'started')
+            self.assertEqual(launched, [str(checkout), str(self.repo)])
+            self.board.sessions[initial['deploy_session_id']]['status'] = 'completed'
+            self.board.followups[initial['deploy_session_id']]['status'] = 'completed'
+            self.dispatch_auto_merges()
+            with patch('tatai.core.dispatch.launch_codex_followup'):
+                launch_cli_followup_spec(self.board, sid, {
+                    'provider': 'codex', 'request_id': 'redeploy', 'prompt': '请再次部署到生产',
+                })
+            self.dispatch_auto_merges()
+            self.dispatch_auto_merges()
+            meta = self.store.get_worktree(record['session_id'])['meta']
+            self.assertEqual(meta['auto_merge']['reason'], 'no_changes')
+            second = meta['deploy_handoff']
+            self.assertEqual((second['state'], second['merged_commit']), ('started', initial['merged_commit']))
+            self.assertGreater(second['request_at'], initial['request_at'])
+            self.assertNotEqual(second['deploy_session_id'], initial['deploy_session_id'])
+            self.assertEqual(launched, [str(checkout), str(self.repo), str(self.repo)])
+
+    def test_only_the_current_assistant_final_reply_can_declare_handoff(self):
+        tag = f'<{DEPLOY_HANDOFF_TAG}>发布当前版本到生产</{DEPLOY_HANDOFF_TAG}>'
+        main_head = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
+        for mode in ('old', 'user', 'commentary', 'template', 'declined', 'guest', 'current'):
+            with self.subTest(mode=mode):
+                sid = self.session(status='completed')
+                row, checkout = self.create(sid)
+                self.board.sessions[sid]['cwd'] = str(checkout)
+                if mode == 'guest':
+                    with patch('tatai.core.dispatch.launch_codex_followup'):
+                        launch_cli_followup_spec(self.board, sid, {
+                            'provider': 'codex', 'request_id': 'guest-deployment', 'prompt': '请发布到生产环境',
+                            'guest_tool_policy': 'owner_approval',
+                        })
+                    armed = self.store.get_worktree(row['session_id'])
+                    self.assertIsNotNone(worktree_handlers.check_worktree_deploy_guard(
+                        self.board, sid, 'Bash', {'command': 'npm publish'},
+                    ))
+                else:
+                    armed = worktree_handlers.arm_worktree_auto_merge(
+                        self.board, sid, record=row, prompt='本轮不要发布' if mode == 'declined' else None,
+                    )
+                at = armed['meta']['auto_merge_armed_at']
+                reply = {'role': 'user' if mode == 'user' else 'assistant',
+                         'phase': 'commentary' if mode == 'commentary' else 'final_answer',
+                         'timestamp': at - 1 if mode == 'old' else at + 1,
+                         'text': worktree_handlers._DEPLOY_CONSTRAINT if mode == 'template' else tag}
+                with patch('tatai.core.transcripts.read_raw_host_transcript', return_value={'messages': [reply]}), \
+                        patch.object(worktree_handlers.WorktreeLaunch, 'run',
+                                     return_value=(201, {'threadId': self.session(status='completed')})) as launch:
+                    self.dispatch_auto_merges()
+                meta = self.store.get_worktree(row['session_id'])['meta']
+                if mode == 'current':
+                    self.assertEqual(meta['deferred_deploy']['source'], 'agent_handoff')
+                    self.assertEqual(meta['deploy_handoff']['merged_commit'], main_head)
+                    launch.assert_called_once()
+                else:
+                    self.assertNotIn('deferred_deploy', meta)
+                    launch.assert_not_called()
+
+    def test_manual_merge_can_decline_a_registered_deployment(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid, auto_merge_on_complete=False)
+        self.board.sessions[sid]['cwd'] = str(checkout)
+        worktree_handlers.arm_worktree_auto_merge(self.board, sid, record=row, prompt='请发布到生产')
+        code, body = self.call(self.worktree_url(sid, 'merge'), {'deploy_after_merge': False})
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body['already_merged'])
+        self.assertFalse(body['worktree']['deferred_deploy']['requested'])
+        self.dispatch_auto_merges()
+        self.assertNotIn('deploy_handoff', self.store.get_worktree(row['session_id'])['meta'])
+
+    def test_manual_merge_deploy_launches_from_main_and_can_redeploy_after_cleanup(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid, auto_merge_on_complete=False)
+        self.board.sessions[sid]['cwd'] = str(checkout)
+        self.store.set_settings({'auto_commit_main_after_deploy': False})
+        url = self.worktree_url(sid, 'merge')
+        for bad in (None, 'true', 1):
+            self.assertEqual(self.call(url, {'deploy_after_merge': bad})[0], 400)
+        self.assertEqual(self.call(url, {'deploy_after_merge': True, 'deploy_prompt': False})[0], 400)
+        (checkout / 'manual.txt').write_text('merged before deployment\n')
+        first_head = self.commit(checkout, 'manual merge and deploy')
+        calls = []
+
+        def start_deploy(launch, _handler):
+            calls.append(launch.payload)
+            deploy_sid = self.session(cwd=str(self.repo))
+            return 201, {'threadId': deploy_sid}
+
+        with patch.object(self.board.questions, 'get', return_value={'pending': []}), \
+                patch.object(worktree_handlers.WorktreeLaunch, 'run', autospec=True, side_effect=start_deploy):
+            payload = {'deploy_after_merge': True, 'deploy_prompt': '仅发布生产网页'}
+            code, body = self.call(url, payload)
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body['record'], body['worktree'])
+            self.assertEqual(body['worktree']['deferred_deploy']['source'], 'manual_merge_deploy')
+            self.assertEqual(body['status'], 'cleaned')
+            self.dispatch_auto_merges()
+            record = self.store.get_worktree(row['session_id'])
+            handoff = record['meta']['deploy_handoff']
+            self.assertEqual((handoff['state'], handoff['merged_commit']), ('started', first_head))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual((calls[0]['folderPath'], calls[0]['worktree_mode']), (str(self.repo), 'direct'))
+            self.assertIn(payload['deploy_prompt'], calls[0]['prompt'])
+            self.assertFalse(checkout.exists())
+            self.assertEqual(self.call(url, payload)[0], 409)
+
+            self.board.sessions[handoff['deploy_session_id']]['status'] = 'completed'
+            self.dispatch_auto_merges()
+            (self.repo / 'later.txt').write_text('current main head\n')
+            later_head = self.commit(self.repo, 'another main change')
+            code, body = self.call(url, {'deploy_after_merge': True})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body['worktree']['deploy_handoff']['merged_commit'], later_head)
+            self.dispatch_auto_merges()
+            self.assertEqual(len(calls), 2)
+            self.assertIn(later_head, calls[1]['prompt'])
+
+    def test_team_ledger_handoff_is_from_current_reply(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid)
+        self.board.sessions[sid].update(cwd=str(checkout), is_team_root=True)
+        teams.enable_team_session(sid, {'id': 'handoff-team', 'roles': [{'id': 'lead', 'host': 'codex'}]})
+        tag = f'<{DEPLOY_HANDOFF_TAG}>合回后部署站点</{DEPLOY_HANDOFF_TAG}>'
+        teams.append_ledger_entry(sid, 'role_reply', tag, role_id='lead')
+        armed = worktree_handlers.arm_worktree_auto_merge(self.board, sid, record=row)
+        at = armed['meta']['auto_merge_armed_at']
+        teams.append_ledger_entry(sid, 'user', tag)
+        self.assertEqual(worktree_handlers._latest_deploy_handoff(self.board, sid, at), '')
+        teams.append_ledger_entry(sid, 'role_reply', tag, role_id='lead')
+        self.assertEqual(worktree_handlers._latest_deploy_handoff(self.board, sid, at), '合回后部署站点')
+
+    def test_team_gate_deferral_is_only_enabled_in_the_managed_checkout(self):
+        sid = self.session(status='completed')
+        row, checkout = self.create(sid, host='team')
+        self.board.sessions[sid].update(cwd=str(checkout), is_team_root=True)
+        config = teams.daily_dev_preset()
+        teams.enable_team_session(sid, config)
+        role = teams.active_roles(config)[0]
+        text = '修复登录后部署到生产环境'
+        draft = {'clean_reply': '登录已修复，等待合回后部署。', 'reply_meta': {'host': role['host']}}
+        for cwd in (checkout, self.repo):
+            with self.subTest(cwd=cwd), patch.object(final_gate, 'classify_gate_mode', return_value='full'), \
+                    patch.object(final_gate, 'evaluate', return_value={'verdict': 'PASS'}) as evaluate:
+                result = team_orchestrator._audit_closing_reply(
+                    self.board, sid, config, role, draft, teams.normalize_final_gate(config.get('final_gate')), str(cwd),
+                    user_goal=text, turn_user_text=text, turn_start_seq=0, initial_workspace={},
+                    round_number=1, stop_event=None,
+                )
+                self.assertEqual(result['gate_verdict'], 'PASS')
+                kwargs = evaluate.call_args.kwargs
+                if cwd == checkout:
+                    self.assertTrue(kwargs['worktree_deploy_deferred'])
+                    self.assertEqual(kwargs['worktree_context']['branch'], row['branch_name'])
+                    self.assertEqual(kwargs['worktree_context']['worktree_path'], str(checkout))
+                else:
+                    self.assertNotIn('worktree_deploy_deferred', kwargs)
 
     def test_auto_merge_observes_short_sidecar_followup_without_rearming_stale_running_row(self):
         sid = self.session(status='running', provider='antigravity')

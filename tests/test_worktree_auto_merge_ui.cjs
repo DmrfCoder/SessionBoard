@@ -11,7 +11,14 @@ class Element {
     this.tagName = tag;
     this.id = '';
     this.className = '';
-    this.classList = {add: name => { this.className += ' ' + name; }};
+    this.classList = {
+      add: name => { this.className += ' ' + name; },
+      remove: name => { this.className = this.className.split(' ').filter(item => item !== name).join(' '); },
+      toggle: (name, enabled) => {
+        this.classList.remove(name);
+        if (enabled) this.classList.add(name);
+      },
+    };
     this.children = [];
     this.dataset = {};
     this.attributes = {};
@@ -256,6 +263,8 @@ test('auto-merge queue and automatic conflict resolution show progress without d
   };
   const queue = render('queued', {retry_count: 2, max_retries: 8});
   assert.equal(queue.textContent, '主干忙碌，已排队等待自动合回 release/current（已重试 2/8 次）');
+  const dirty = render('queued', {blocker: 'main_repo_dirty'});
+  assert.equal(dirty.textContent, '主干目录有未提交改动，待主干干净后将自动合回 release/current');
 
   const filename = '<img src=x onerror=alert(1)>.js';
   const resolving = render('resolving_conflict', {
@@ -475,7 +484,7 @@ test('a newer deferred deployment takes precedence over an old handoff until a h
     session_id: 'repeat-deploy',
     worktree: {managed_by_tower: true, status: 'merged', auto_merge: {
       state: 'merged', target_branch: 'main', deploy_handoff: handoff,
-    }, deferred_deploy: {requested: true, at: 100}},
+    }, deferred_deploy: {requested: true, source: 'guard_blocked', at: 100}},
   };
   const {context, detail} = setup(() => reply({ok: true}), task);
   context.tasks.push({session_id: handoff.deploy_session_id});
@@ -496,6 +505,113 @@ test('a newer deferred deployment takes precedence over an old handoff until a h
   render();
   assert.doesNotMatch(detail.textContent, intercepted);
   assert.match(detail.textContent, /等待主干空闲后在主干目录自动部署/);
+});
+
+test('registered deployment sources and changes to the handoff refresh the status immediately', () => {
+  const worktree = {
+    managed_by_tower: true, status: 'active', meta: {default_target_branch: 'release/current'},
+  };
+  const task = {session_id: 'deploy-sources', worktree};
+  const {context, detail, requests} = setup(() => reply({ok: true}), task);
+  for (const [index, source] of ['user_prompt', 'agent_handoff', 'manual_merge_deploy'].entries()) {
+    worktree.deferred_deploy = {source, requested: true, at: index + 1};
+    context.renderWorktreeDetail(task);
+    assert.match(detail.textContent, /已登记主分支部署，本轮合回 release\/current 后将基于主干自动部署/);
+    assert.doesNotMatch(detail.textContent, /已拦截隔离区直发/);
+  }
+  worktree.deploy_handoff = {state: 'queued', at: 4};
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /等待主干空闲后在主干目录自动部署/);
+  worktree.deploy_handoff.state = 'started';
+  context.renderWorktreeDetail(task);
+  assert.match(detail.textContent, /并在主干目录发起部署/);
+  worktree.deploy_handoff.at = 5;
+  context.renderWorktreeDetail(task);
+  assert.equal(requests.filter(request => request.url.endsWith('/status')).length, 6);
+});
+
+test('manual merge dialog sends an explicit deployment choice, including cancellation of a registered intent', async () => {
+  for (const [requested, checked] of [[true, true], [false, true], [true, false], [false, false]]) {
+    const task = {
+      session_id: 'merge-dialog',
+      worktree: {managed_by_tower: true, status: 'active', deferred_deploy: {requested}},
+    };
+    const handoff = {state: 'queued', at: 1, target_branch: 'main'};
+    const {context, detail, requests} = setup(({url}) => {
+      if (url.endsWith('/merge-preview')) return reply({ok: true, can_merge: true, target_branch: 'main'});
+      if (url.endsWith('/merge')) return reply({
+        ok: true, status: 'merged', record: {...task.worktree, status: 'merged'},
+        ...(checked ? {deploy_handoff: handoff} : {}),
+      });
+      return reply({ok: true});
+    }, task);
+    const dialog = new Element('dialog');
+    const body = new Element('div');
+    dialog.querySelector = () => new Element('button');
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; dialog.fire('close'); };
+    context.$ = id => ({
+      'worktree-detail': detail, 'worktree-merge-modal': dialog, 'worktree-merge-body': body,
+    })[id];
+    context.renderWorktreeDetail(task);
+    const done = detail.findAll(withText('button', '合并回主仓'))[0].fire('click');
+    const checkbox = body.findAll(withText('label', '合回后立即基于主分支部署'))[0].children[0];
+    assert.equal(checkbox.checked, requested);
+    checkbox.checked = checked;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const apply = body.findAll(withText('button', '执行合并'))[0];
+    assert.equal(apply.disabled, false);
+    await apply.fire('click');
+    await done;
+    const merge = requests.find(request => request.url.endsWith('/worktree/merge'));
+    assert.equal(merge.method, 'POST');
+    assert.equal(merge.body.deploy_after_merge, checked);
+    if (checked) assert.match(detail.textContent, /等待主干空闲后在主干目录自动部署/);
+  }
+});
+
+test('toolbar deploys through merge with immediate progress and prevents duplicate submissions', async () => {
+  const task = {session_id: 'direct-merge', worktree: {managed_by_tower: true, status: 'active'}};
+  let respond;
+  const {context, detail, requests} = setup(({method}) => method === 'POST' ?
+    new Promise(resolve => { respond = resolve; }) : reply({ok: true}), task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  const render = () => context.renderWorktreeDetail(task);
+  for (const state of ['queued', 'merging', 'resolving_conflict']) {
+    task.worktree.auto_merge = {state};
+    render();
+    assert.equal(button('合回并部署').disabled, true);
+  }
+  task.worktree.auto_merge = null;
+  task.status = 'running';
+  render();
+  assert.equal(button('合回并部署').disabled, true);
+  task.status = 'completed';
+  for (const [status, autoMerge, label] of [
+    ['active', null, '合回并部署'],
+    ['merged', null, '基于主分支部署'],
+    ['active', {state: 'merged'}, '基于主分支部署'],
+  ]) {
+    Object.assign(task.worktree, {status, auto_merge: autoMerge});
+    render();
+    const deploy = button(label);
+    assert.equal(deploy.disabled, false);
+    const previousPosts = requests.filter(request => request.method === 'POST').length;
+    const pending = deploy.fire('click');
+    assert.match(detail.textContent, /正在.*请求主分支部署…/);
+    assert.equal(button(label).disabled, true);
+    await deploy.fire('click');
+    assert.equal(requests.filter(request => request.method === 'POST').length, previousPosts + 1);
+    assert.deepEqual(requests.at(-1), {
+      url: '/api/sessions/direct-merge/worktree/merge', method: 'POST',
+      body: {commit_dirty: true, cleanup_after: false, deploy_after_merge: true},
+    });
+    respond(reply({ok: true, record: {...task.worktree, status: 'merged',
+      deploy_handoff: {state: 'started', at: 4, target_branch: 'main'}}}));
+    await pending;
+    assert.match(detail.textContent, /并在主干目录发起部署/);
+    assert.doesNotMatch(detail.textContent, /正在.*请求主分支部署…/);
+  }
 });
 
 test('only automatically collected Worktrees show the quiet cleanup reason', () => {

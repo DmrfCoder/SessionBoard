@@ -7,6 +7,129 @@ import shlex
 import sys
 
 WORKTREE_CONTEXT_MARKER = '<tower-worktree-context>'
+DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
+DEPLOY_HANDOFF_GUIDANCE = (
+    '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
+    f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+    '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
+)
+
+_HANDOFF_BLOCK = re.compile(
+    rf'<{DEPLOY_HANDOFF_TAG}>\s*([^<>]+?)\s*</{DEPLOY_HANDOFF_TAG}>', re.DOTALL,
+)
+_FENCED_OR_INLINE_CODE = re.compile(r'```[^\n]*\n.*?(?:```|\Z)|~~~[^\n]*\n.*?(?:~~~|\Z)|`[^`\n]*`', re.DOTALL)
+_DEPLOY_ACTION = r'(?:部署|发布|上线|(?:覆盖|重新)?安装|\b(?:re-?deploy|deploy|publish|release|reinstall|install|go live)\b)'
+_DEPLOY_NEGATION = re.compile(
+    rf'(?:不要|暂不|先不|不必|无需|不需要|禁止|别|仅讨论|只讨论)\s*'
+    rf'(?:(?:实际|直接|自动|立即|先|执行|帮我|做|进行|本轮|这次)\s*)*(?:在(?:生产|线上|本机)\s*)?{_DEPLOY_ACTION}'
+    rf'|\b(?:do not|don[’\']t|never|no need to|hold off on|avoid|without|skip|no|not)\s+'
+    rf'(?:actually\s+|automatically\s+|yet\s+)?(?:{_DEPLOY_ACTION}|deploying|deployments?|publishing|installation)\b'
+    rf'|{_DEPLOY_ACTION}[\s，,]*(?:先不|先别|暂缓|暂停|暂不|等我确认|需要我确认)'
+    r'|(?:不部署|不发布|不上线)(?:[，。！？\s;；]|$)',
+    re.IGNORECASE,
+)
+_DEPLOY_DISCUSSION = re.compile(
+    r'怎么|如何|为何|为什么|能否|能不能|可否|是否|假如|假设|如果|比如|例如|讨论|设计|[吗嘛](?:\s|$)|'
+    r'部署时|发布时|上线时|安装时|部署会|部署要|部署的|发布的'
+    r'|\b(?:how|why|whether|what if|should (?:we|i)|if|when deploying|design|discuss|simulate|automate)\b',
+    re.IGNORECASE,
+)
+_NON_DEPLOY_TARGET = re.compile(
+    r'^(?:(?:部署|发布|上线|安装)\s*)?(?:脚本|流程|功能|方案|机制|策略|配置|能力|问题|并发|失败|故障|'
+    r'按钮|权限|逻辑|命令|守卫|状态|窗口|文档|步骤|规范|说明|计划|包|记录|日志|测试|效果|验证|'
+    r'后|前|成功|完成|是否|结果|由|需要|应由|将在|报告|通知|公告|文章|纪要)'
+    r'|^(?:(?:the|an?|our|this)\s+)?(?:(?:deployment|release)\s+)?(?:scripts?|workflows?|pipelines?|failures?|issues?|errors?|'
+    r'config(?:uration)?|docs?|documentation|instructions?|plans?|process(?:es)?|strategy|mechanism|'
+    r'buttons?|permissions?|commands?|guards?|packages?|status|guides?|notes?|logs?|tests?|results?|'
+    r'reports?|messages?|articles?|announcements?|documents?|nothing)\b',
+    re.IGNORECASE,
+)
+_ZH_DEPLOY_REQUEST = re.compile(
+    r'^(?:(?:请|麻烦|帮我|给我|希望你|我希望你|直接|立即|现在|正式|顺便|继续|再次|再|也|先|执行|可以|开始|'
+    r'(?:把|将)(?:它|(?:这个|当前|最新)(?:版本|应用|客户端|改动|代码))|'
+    r'(?:改完|修好|验证通过|测试通过|合并|合回(?:主干|主分支)?|完成)(?:以后|之后|后)|'
+    r'(?:在|基于)主(?:干|分支)|(?:在)?本机)\s*)*'
+    r'(?P<action>重新部署|部署|发布|上线|覆盖安装|重新安装|安装)(?P<tail>.*)$',
+)
+_EN_DEPLOY_REQUEST = re.compile(
+    r'^(?:(?:please|kindly|help me|can you|could you|go ahead(?: and)?|now|then|also|actually|'
+    r'after (?:merging|tests pass|tests are green|the merge))\s+)*'
+    r'(?P<action>re-?deploy|deploy|publish|release|reinstall|install|go live)\b(?P<tail>.*)$',
+    re.IGNORECASE,
+)
+_APP_INSTALL_TARGET = re.compile(
+    r'应用|客户端|桌面端|到(?:本机|手机)|\btower\b|\b(?:app|application|client|build)\b'
+    r'|\.(?:app|dmg|pkg|apk)\b', re.IGNORECASE,
+)
+_DEPLOY_DISCUSSION_INTRO = re.compile(
+    r'^\s*(?:(?:请|帮我|麻烦|先)\s*)*(?:设计|规划|讨论|排查|分析|解释|调研|梳理|修复|优化)'
+    r'[^。！？!?\n]{0,48}(?:部署|发布|上线|安装)'
+    r'|^\s*(?:(?:please|help me|can you)\s+)*(?:design|plan|discuss|investigate|troubleshoot|debug|'
+    r'explain|analyze|review|fix)\b[^.!?\n]{0,100}\b(?:deploy\w*|release\w*|publish\w*|install\w*)\b',
+    re.IGNORECASE,
+)
+
+
+def _request_prose(prompt):
+    return _FENCED_OR_INLINE_CODE.sub(' ', re.sub(r'(?m)^\s*>[^\n]*', '', prompt))
+
+
+def worktree_deploy_declined(prompt):
+    return isinstance(prompt, str) and bool(_DEPLOY_NEGATION.search(_request_prose(prompt)))
+
+
+def detect_worktree_deploy_intent(prompt):
+    """Recognize explicit requests to execute deployment, publication, or app installation."""
+    if not isinstance(prompt, str) or worktree_deploy_declined(prompt):
+        return {'requested': False}
+    prose = _request_prose(prompt).replace('**', '').strip()
+    if _DEPLOY_DISCUSSION_INTRO.match(prose) and re.search(r'[:：]\s*\n|\n\s*(?:\d+[.)、]|[-*]\s)', prose):
+        return {'requested': False}
+    for sentence in re.split(r'[。！？!?\n;；]|(?<=\S)\.(?=\s|$)', prose):
+        if _DEPLOY_DISCUSSION.search(sentence):
+            continue
+        clauses = re.split(
+            r'[,，]|然后|并且|(?:并|后再|再)(?=部署|发布|上线|安装)|\b(?:and then|then|and)\b',
+            sentence,
+        )
+        for clause in [sentence, *clauses]:
+            clause = re.sub(r'^\s*(?:[-*]\s+|\d+[.)、]\s*)?', '', clause).strip()
+            match = _ZH_DEPLOY_REQUEST.match(clause) or _EN_DEPLOY_REQUEST.match(clause)
+            if not match:
+                continue
+            action, tail = match['action'].lower(), match['tail'].strip()
+            if _NON_DEPLOY_TARGET.match(tail):
+                continue
+            if action in {'安装', 'install', 'reinstall'} and not _APP_INSTALL_TARGET.search(tail):
+                continue
+            return {'requested': True, 'deploy_summary': sentence.strip()[:1200]}
+    return {'requested': False}
+
+
+def extract_worktree_deploy_handoff(text):
+    """Accept a single standalone, trailing declaration in an assistant reply."""
+    if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
+        return ''
+    prose = _request_prose(text).rstrip()
+    matches = list(_HANDOFF_BLOCK.finditer(prose))
+    if len(matches) != 1:
+        return ''
+    match = matches[0]
+    prefix = prose[:match.start()]
+    if match.end() != len(prose) or prefix.rsplit('\n', 1)[-1].strip():
+        return ''
+    if re.search(r'(?:示例|例如|样例|模板|格式|example|sample|template|placeholder)[^\n:：]*[:：]?\s*$',
+                 prefix, re.IGNORECASE):
+        return ''
+    summary = match.group(1).strip()
+    if summary.lower() in {'', '...', '…', '部署要求摘要', '部署摘要', 'summary', 'deployment summary'}:
+        return ''
+    return summary[:1200]
+
+
+def strip_worktree_deploy_handoff_tag(text):
+    return _HANDOFF_BLOCK.sub('', text).rstrip() if isinstance(text, str) else text
+
 
 _DIRECTORY_KEYS = {'cwd', 'workingdirectory', 'workdir'}
 _PATH_KEYS = _DIRECTORY_KEYS | {
@@ -99,6 +222,7 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name=''):
         f'执行终端命令时，将工作目录设为 {worktree_path}，或先切换到该目录。\n'
         '严禁在隔离区内直接覆盖安装本机应用或同步发布线上生产环境。'
         '如需部署，请先完成开发、单测与提交收口，待系统合回主干后再基于主干目录执行部署。\n'
+        f'{DEPLOY_HANDOFF_GUIDANCE}\n'
         '</tower-worktree-context>'
     )
 
@@ -597,6 +721,74 @@ def _transfer_operands(program, args):
     return operands
 
 
+_PRODUCTION_CLI_ACTIONS = {
+    'twine': {'upload'},
+    'cargo': {'publish'},
+    'gem': {'push', 'publish'},
+    'poetry': {'publish'},
+    'uv': {'publish'},
+    'wrangler': {'deploy'},
+    'fly': {'deploy'},
+    'flyctl': {'deploy'},
+    'firebase': {'deploy'},
+    'serverless': {'deploy'},
+    'sls': {'deploy'},
+    'cdk': {'deploy'},
+    'terraform': {'apply'},
+    'pulumi': {'up'},
+    'helm': {'install', 'upgrade'},
+    'kubectl': {'apply', 'rollout', 'set'},
+    'docker': {'push'},
+    'fastlane': {'deploy', 'release', 'beta'},
+}
+_CLI_GLOBAL_OPTIONS_WITH_VALUE = {
+    '--prefix', '--dir', '--cwd', '-C', '--config', '--project', '-P', '--workspace', '-w', '--filter', '-F',
+    '--context', '--kube-context', '--kubeconfig', '--namespace', '-n', '--host', '-H',
+    '--profile', '--stack', '--app', '-a', '--package', '-p',
+}
+
+
+def _production_cli_deployment(program, args):
+    if program not in _PRODUCTION_CLI_ACTIONS and program not in {
+        'npm', 'pnpm', 'yarn', 'bun', 'vercel', 'netlify', 'gh', 'npx', 'bunx',
+    }:
+        return False
+    if {'--help', '-h', '--version'}.intersection(args):
+        return False
+    operands = iter(enumerate(args))
+    command = []
+    positions = []
+    for index, arg in operands:
+        if arg in _CLI_GLOBAL_OPTIONS_WITH_VALUE or (program == 'pulumi' and arg == '-s'):
+            next(operands, None)
+        elif not arg.startswith('-'):
+            command.append(arg)
+            positions.append(index)
+            if len(command) == 3:
+                break
+    if not command:
+        return False
+    action = command[0]
+    if program in {'npm', 'pnpm', 'yarn', 'bun'}:
+        if action in {'exec', 'dlx'} and len(command) > 1:
+            return _production_cli_deployment(command[1], args[positions[1] + 1:])
+        return action == 'publish' or (action in {'run', 'run-script'} and
+                                       command[1:2] in (['deploy'], ['publish'], ['release']))
+    if program in {'npx', 'bunx'}:
+        return _production_cli_deployment(action, args[positions[0] + 1:])
+    if program in {'vercel', 'netlify'}:
+        return action == 'deploy' and '--prod' in args
+    if program == 'gh':
+        return command[:2] == ['release', 'create']
+    if program == 'docker' and action in {'image', 'buildx'}:
+        return command[1:2] == ['push'] or (
+            action == 'buildx' and command[1:2] == ['build'] and '--push' in args
+        )
+    if program == 'kubectl' and command[:2] in (['rollout', 'status'], ['rollout', 'history']):
+        return False
+    return action in _PRODUCTION_CLI_ACTIONS[program]
+
+
 def _is_deployment(program, args, cwd):
     if _deployment_script(program, args, cwd):
         return True
@@ -608,6 +800,8 @@ def _is_deployment(program, args, cwd):
         return bool(operands and _deployment_script(operands[0], operands[1:], cwd))
     if program in {'make', 'gmake'}:
         return _make_deployment(args)
+    if _production_cli_deployment(program, args):
+        return True
     if program == 'launchctl':
         return bool(args and args[0] in {'kickstart', 'stop', 'start', 'bootout', 'bootstrap',
                                         'unload', 'load', 'remove', 'kill', 'disable'}

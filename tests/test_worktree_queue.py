@@ -91,6 +91,8 @@ class WorktreeQueueTests(GitWorktreeFixture):
             self.dispatch(board)
         state = self.store.get_worktree(sid)['meta']['auto_merge']
         self.assertEqual((state['state'], state['retry_count']), ('blocked', orchestration.MAX_AUTO_MERGE_BUSY_RETRIES))
+        self.assertEqual(state['max_retries'], orchestration.MAX_AUTO_MERGE_BUSY_RETRIES)
+        self.assertFalse(self.store.get_worktree(sid)['meta']['auto_merge_armed'])
         self.assertFalse((self.repo / 'busy-race.txt').exists())
 
     def test_restart_restores_merge_queue_and_blocks_interrupted_conflict_resolution(self):
@@ -107,6 +109,7 @@ class WorktreeQueueTests(GitWorktreeFixture):
         orchestration.reconcile_worktree_dispatch(restored, {sid: merging})
         queued = self.store.get_worktree(sid)['meta']['auto_merge']
         self.assertEqual((queued['state'], queued['queued_at'], queued['retry_count']), ('queued', queued_at, 2))
+        self.assertEqual(queued['max_retries'], orchestration.MAX_AUTO_MERGE_BUSY_RETRIES)
         self.assertEqual(self.store.get_worktree(repair)['meta']['auto_merge']['state'], 'blocked')
         self.dispatch(restored)
         self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'merged')
@@ -143,6 +146,9 @@ class WorktreeQueueTests(GitWorktreeFixture):
         }})
         merged = worktree.auto_merge_worktree(row, store=self.store)
         self.assertEqual(merged['state'], 'merged')
+        meta = self.store.get_worktree(sid)['meta']
+        self.assertEqual(meta['auto_merge']['merged_commit'], merged['merged_commit'])
+        self.assertFalse(meta['auto_merge_armed'])
         restored = self.board()
         orchestration.reconcile_worktree_dispatch(restored, {})
         handoff = self.store.get_worktree(sid)['meta']['deploy_handoff']

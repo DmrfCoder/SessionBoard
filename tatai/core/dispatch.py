@@ -271,10 +271,15 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
         return dispatch_app_followup(board, session_id, spec)
     request_id = spec['request_id']
     raw = spec.get('raw_prompt') or editable_prompt(spec['prompt']) or ''
+    clean_prompt = spec.get('clean_prompt') or editable_prompt(raw) or ''
+    internal = bool(spec.get('internal_worktree_task') or spec.get('internal_team_step')
+                    or request_id.startswith('worktree_conflict_') or spec.get('stage') == 'restating'
+                    or spec.get('guest_tool_policy') in {'readonly', 'owner_approval'} or spec.get('workflow_read_only'))
     prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(raw, record), request_id)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
         result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
-        arm_worktree_auto_merge(board, session_id, record=record)
+        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                request_id=request_id)
         return result
 
     # The App sender resolves the project ID from cwd. Keep the real session
@@ -293,13 +298,14 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'status': 'starting', 'notice': None, 'error': None, 'approval': None,
             'updated_at': now, 'submitted_at': now, 'client_request_id': request_id,
             'confirmation_stage': spec.get('stage'), 'confirmation_pending': False,
-            'original_prompt': spec.get('clean_prompt') or editable_prompt(raw) or '',
+            'original_prompt': clean_prompt,
             'image_paths': [str(p) for p in spec.get('image_paths') or ()],
             **{key: spec[key] for key in (
                 'guest_tool_policy', 'workflow_read_only', 'guest_name', 'internal_team_step',
             ) if spec.get(key)},
         })
-        arm_worktree_auto_merge(board, session_id, record=record)
+        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                request_id=request_id)
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     return start_direct_antigravity_send(
         board, job_id=job_id, session_id=session_id, native_session_id=native,
@@ -326,6 +332,9 @@ def _launch_cli_followup_spec(board, session_id, spec):
     stage = spec.get('stage')
     guest_tool_policy = spec.get('guest_tool_policy')
     read_only = (stage == 'restating') or (guest_tool_policy == 'readonly') or bool(spec.get('workflow_read_only'))
+    internal = bool(read_only or guest_tool_policy == 'owner_approval'
+                    or spec.get('internal_worktree_task') or spec.get('internal_team_step')
+                    or request_id.startswith('worktree_conflict_'))
     image_paths = spec.get('image_paths') or []
 
     with board.lock:
@@ -343,8 +352,9 @@ def _launch_cli_followup_spec(board, session_id, spec):
     if record:
         with board.lock:
             followup = board.followups.get(session_id) or {}
-            if followup.get('client_request_id') == request_id and followup.get('status') == 'starting':
-                arm_worktree_auto_merge(board, session_id, record=record)
+            if internal or (followup.get('client_request_id') == request_id and followup.get('status') == 'starting'):
+                arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                        request_id=request_id)
                 armed_at_admission = True
 
     if provider == 'codex':
@@ -368,7 +378,8 @@ def _launch_cli_followup_spec(board, session_id, spec):
     else:
         raise ValueError(f'unsupported CLI continuation provider: {provider}')
     if record and not armed_at_admission:
-        arm_worktree_auto_merge(board, session_id, record=record)
+        arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+                                request_id=request_id)
     return runner
 
 
@@ -380,7 +391,8 @@ def dispatch_worktree_conflict_followup(board, sid, prompt, request_id):
     if not task:
         raise RuntimeError('任务未被看板收录')
     provider = task.get('provider') or 'codex'
-    spec = {'provider': provider, 'request_id': request_id, 'prompt': prompt, 'clean_prompt': prompt}
+    spec = {'provider': provider, 'request_id': request_id, 'prompt': prompt, 'clean_prompt': prompt,
+            'internal_worktree_task': 'resolve_conflict'}
     if provider == 'antigravity' and effective_antigravity_transport(task, transcript_hint=hint) == 'app':
         return dispatch_antigravity_sidecar_followup(board, sid, spec)
     return launch_cli_followup_spec(board, sid, spec)

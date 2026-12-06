@@ -190,7 +190,7 @@ class ClaudeHandlers:
         native = str(uuid.uuid4())
         session_id = session_hosts.register('claude', native, root)
         if launch:
-            launch.bind(session_id)
+            launch.bind(session_id, prompt=prompt)
         try:
             if trust_now:
                 claude_launch.ensure_trusted_folder(root)

@@ -1,6 +1,6 @@
 """Git worktrees owned by Tower and read-only inspection of external checkouts."""
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import os
@@ -32,6 +32,10 @@ _ESTIMATE_LOCK = threading.Lock()
 _TERMINAL_SESSIONS = {'completed', 'stopped', 'failed', 'cancelled', 'canceled', 'idle', 'archived'}
 _MERGE_MODES = {'auto', 'ff-only', 'merge', 'squash'}
 AUTO_MERGE_STATUSES = frozenset({'active', 'ready_to_merge', 'merged'})
+AUTO_MERGE_WAIT_MESSAGES = {
+    'main_checkout_busy': '主目录当前忙碌，已排队等待主干空闲后自动合回',
+    'main_repo_dirty': '主仓有未提交改动或未完成的 Git 操作，已排队等待主仓干净后自动合回',
+}
 _GIT_CONTEXT = {
     'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_NAMESPACE',
     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX',
@@ -42,6 +46,10 @@ _GIT_CONTEXT = {
 
 class WorktreeError(RuntimeError):
     """A Git operation could not complete safely."""
+
+
+class _MainCheckoutDirty(WorktreeError):
+    """The main checkout changed after a successful merge preview."""
 
 
 def _git_env():
@@ -853,15 +861,17 @@ def _execute_merge(record, preview, commit_message):
             '--', '.', f'{head}:{target_ref}', timeout=120,
         )
     else:
-        if (_output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref
-                or dirty_files(root) or _operation_in_progress(root)):
-            raise WorktreeError('主仓在合并预检后已切换分支或产生改动')
+        if _output(root, 'symbolic-ref', '--quiet', 'HEAD', check=False) != target_ref:
+            raise WorktreeError('主仓在合并预检后已切换分支，请重新预检')
+        if dirty_files(root) or _operation_in_progress(root):
+            raise _MainCheckoutDirty(_BLOCKER_MESSAGES['main_repo_dirty'])
         _merge_in_main(root, mode, head, commit_message, record['branch_name'])
     return _commit(root, target_ref)
 
 
 def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=False,
-                   commit_message=None, cleanup_after=True, store=None, data_dir=None):
+                   commit_message=None, cleanup_after=True, store=None, data_dir=None,
+                   deferred_deploy=None, skip_deploy=False, active_main_fn=None, ready_fn=None):
     """Confirm repository and branch state, merge, and optionally clean the managed checkout."""
     if mode not in _MERGE_MODES:
         raise ValueError(f'Unsupported merge mode: {mode}')
@@ -875,30 +885,81 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
         if not current or current['repo_root'] != root:
             return {'ok': False, 'error': '未找到该仓库的托管 Worktree 记录'}
         record = current
-        if not _valid_managed_checkout(record, worktrees_root):
+        cleaned = record['status'] == 'cleaned' and deferred_deploy is not None
+        if not cleaned and not _valid_managed_checkout(record, worktrees_root):
             return {'ok': False, 'error': '托管 Worktree 路径或分支与记录不符'}
         try:
-            checkout = record['worktree_path']
-            if commit_dirty and dirty_files(checkout) and not _operation_in_progress(checkout):
-                _git(checkout, 'add', '-A', '--', '.')
-                _git(checkout, 'commit', '-m', commit_message or 'Save Worktree changes', timeout=120)
-            preview = preview_merge(record, target_branch=target_branch, mode=mode)
-            if not preview['can_merge']:
-                error = preview.get('error') or _BLOCKER_MESSAGES.get(preview['blockers'][0])
-                return {**preview, 'ok': False, 'error': error}
-            merged_commit = _execute_merge(record, preview, commit_message)
+            if ready_fn and not ready_fn():
+                return {'ok': False, 'error': '请等待会话结束后再操作 Worktree',
+                        'blockers': ['worktree_session_running']}
+            meta = record['meta']
+            if deferred_deploy is not None:
+                requested = target_branch or (meta.get('merged_target') if cleaned else None)
+                branch = _local_branch(root, requested or meta.get('default_target_branch') or _branch(root))
+                blocker = ''
+                if not branch or branch == record['branch_name']:
+                    blocker = 'invalid_target_branch'
+                elif _branch(root) != branch:
+                    blocker = 'target_requires_checkout'
+                elif active_main_fn and active_main_fn(root):
+                    blocker = 'main_checkout_busy'
+                elif dirty_files(root) or _operation_in_progress(root):
+                    blocker = 'main_repo_dirty'
+                if blocker:
+                    return {'ok': False, 'blockers': [blocker], 'error': _BLOCKER_MESSAGES[blocker]}
+                target_branch = branch
+            if cleaned:
+                target = _commit(root, 'HEAD')
+                if (target_branch != meta.get('merged_target') or not meta.get('merged_commit')
+                        or not _ancestor(root, meta['merged_commit'], target)):
+                    return {'ok': False, 'error': '目标分支已缺少原合回提交，请核对后再部署',
+                            'blockers': ['invalid_target_branch']}
+                preview = {'target_branch': target_branch, 'head_commit': meta.get('merged_head'),
+                           'already_merged': True, 'target_checked_out_in_main': True}
+                merged_commit = target
+            else:
+                checkout = record['worktree_path']
+                if commit_dirty and dirty_files(checkout) and not _operation_in_progress(checkout):
+                    _git(checkout, 'add', '-A', '--', '.')
+                    _git(checkout, 'commit', '-m', commit_message or 'Save Worktree changes', timeout=120)
+                preview = preview_merge(record, target_branch=target_branch, mode=mode)
+                if not preview['can_merge']:
+                    error = preview.get('error') or _BLOCKER_MESSAGES.get(preview['blockers'][0])
+                    return {**preview, 'ok': False, 'error': error}
+                if preview['target_checked_out_in_main'] and active_main_fn and active_main_fn(root):
+                    return {'ok': False, 'error': _BLOCKER_MESSAGES['main_checkout_busy'],
+                            'blockers': ['main_checkout_busy']}
+                if ready_fn and not ready_fn():
+                    return {'ok': False, 'error': '请等待会话结束后再操作 Worktree',
+                            'blockers': ['worktree_session_running']}
+                merged_commit = _execute_merge(record, preview, commit_message)
+        except _MainCheckoutDirty as exc:
+            return {'ok': False, 'blockers': ['main_repo_dirty'], 'error': str(exc)}
         except WorktreeError as exc:
             return {'ok': False, 'error': str(exc)}
 
         merge_meta = {
             'merged_target': preview['target_branch'],
-            'merged_head': preview['head_commit'], 'merged_commit': merged_commit,
+            'merged_head': preview['head_commit'], 'merged_commit': merged_commit, 'auto_merge_armed': False,
         }
-        merged = store.update_worktree_meta(record['session_id'], merge_meta, status='merged') or {
-            **record, 'status': 'merged', 'meta': {**record['meta'], **merge_meta},
+        if (meta.get('auto_merge') or {}).get('state') == 'queued':
+            merge_meta['auto_merge'] = {**meta['auto_merge'], 'state': 'merged', 'blocker': '', 'blockers': [],
+                                        'merged_commit': merged_commit, 'target_branch': preview['target_branch'],
+                                        'at': time.time(), 'message': f'已合回 {preview["target_branch"]}'}
+        if deferred_deploy is not None:
+            merge_meta['deferred_deploy'] = {**deferred_deploy, 'target_branch': preview['target_branch'],
+                                            'merged_commit': merged_commit}
+            merge_meta['deferred_deploy_context'] = None
+        elif skip_deploy and (deferred := meta.get('deferred_deploy')) and deferred.get('requested'):
+            handoff = meta.get('deploy_handoff') or {}
+            if handoff.get('state') not in {'queued', 'started'} or handoff.get('request_at') != deferred.get('at'):
+                merge_meta['deferred_deploy'] = {**deferred, 'requested': False}
+        status = 'cleaned' if cleaned else 'merged'
+        merged = store.update_worktree_meta(record['session_id'], merge_meta, status=status) or {
+            **record, 'status': status, 'meta': {**record['meta'], **merge_meta},
         }
-        result = {**preview, 'ok': True, 'status': 'merged', 'merged_commit': merged_commit, 'record': merged}
-        if cleanup_after:
+        result = {**preview, 'ok': True, 'status': status, 'merged_commit': merged_commit, 'record': merged}
+        if cleanup_after and not cleaned:
             cleanup = _remove_worktree(merged, worktrees_root, force=False, delete_branch=True, store=store)
             result['cleanup'] = cleanup
             if cleanup['ok']:
@@ -907,7 +968,7 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
 
 
 def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, store=None,
-                        data_dir=None, ready_fn=None) -> dict:
+                        data_dir=None, ready_fn=None, finish_lock=None, busy_retry_limit=None) -> dict:
     """Save and merge a completed turn, retaining its branch and checkout for follow-ups."""
     result_fields = {
         'target_branch': target_branch or (record.get('meta') or {}).get('default_target_branch'),
@@ -922,6 +983,7 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
     root, sid = record['repo_root'], record['session_id']
     worktrees_root = _worktrees_root(data_dir, store)
     with _repo_lock(root, worktrees_root):
+        arm_at = (record.get('meta') or {}).get('auto_merge_armed_at')
         record = store.get_worktree(sid)
         if (not record or record['repo_root'] != root or not record['managed_by_tower']
                 or record['status'] not in AUTO_MERGE_STATUSES):
@@ -929,18 +991,47 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
                     'blocker': 'invalid_worktree', 'blockers': ['invalid_worktree'],
                     'error': '未找到该仓库可使用的托管 Worktree'}
         meta = record['meta']
+        if ready_fn is None:
+            # A direct merge uses the current record. A dispatched worker stays bound to its scheduled turn.
+            arm_at = meta.get('auto_merge_armed_at')
         branch = target_branch or meta.get('default_target_branch')
 
         def finish(state, fields=None, **details):
             result = {**result_fields, 'state': state, 'target_branch': branch, 'at': time.time(), **details}
-            updates = {'auto_merge': result, **(fields or {})}
-            saved = store.update_worktree_meta(
-                sid, updates, allowed_statuses=AUTO_MERGE_STATUSES,
-                **({'status': 'active'} if state == 'merged' else {}),
-            )
-            return {'ok': state != 'blocked', 'status': state, **result, 'record': saved}
+            with finish_lock or nullcontext():
+                current = store.get_worktree(sid)
+                updates = dict(fields or {})
+                same_turn = current and current['meta'].get('auto_merge_armed_at') == arm_at
+                if same_turn:
+                    updates.update(auto_merge=result, auto_merge_armed=state == 'queued')
+                saved = (store.update_worktree_meta(
+                    sid, updates, allowed_statuses=AUTO_MERGE_STATUSES,
+                    **({'status': 'active'} if state == 'merged' else {}),
+                ) if updates else current)
+            return {'ok': state in {'merged', 'skipped'}, 'status': state, **result, 'record': saved}
 
         def blocked(blocker, *, blockers=None, conflict_files=None, message=None):
+            if blocker in AUTO_MERGE_WAIT_MESSAGES:
+                previous = meta.get('auto_merge') or {}
+                queued_fields = {key: previous[key] for key in ('resolution_attempt',) if key in previous}
+                queued_at = previous.get('queued_at')
+                retry_count = previous.get('retry_count', 0)
+                if blocker == 'main_checkout_busy' and busy_retry_limit is not None:
+                    # The first busy result queues the merge. Only a retry dispatched while main
+                    # appeared idle can spend that queue's retry budget.
+                    retry_count += queued_at is not None
+                    queued_fields['max_retries'] = busy_retry_limit
+                    if retry_count >= busy_retry_limit:
+                        return finish(
+                            'blocked', blocker=blocker, blockers=blockers or [blocker],
+                            queued_at=queued_at, retry_count=retry_count, **queued_fields,
+                            message='主目录多次重新占用，自动合回已达重试上限，请手动合回',
+                        )
+                return finish(
+                    'queued', blocker=blocker, blockers=blockers or [blocker],
+                    queued_at=queued_at or time.time(), retry_count=retry_count,
+                    message=f'{AUTO_MERGE_WAIT_MESSAGES[blocker]} {branch}', **queued_fields,
+                )
             return finish('blocked', blocker=blocker, blockers=blockers or [blocker],
                           conflict_files=conflict_files or [],
                           message=message or _BLOCKER_MESSAGES.get(blocker) or 'Git 自动合回失败')
@@ -972,7 +1063,8 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             head, target = _commit(checkout, 'HEAD'), _commit(root, target_ref)
             result_fields['head_commit'] = head
             if not dirt and _already_merged(root, branch, head, target, meta):
-                return finish('skipped', reason='no_changes', merged_commit=target)
+                return finish('skipped', {'merged_target': branch, 'merged_head': head, 'merged_commit': target},
+                              reason='no_changes', merged_commit=target)
             if _branch(root) == branch:
                 if active_main_fn is not None and active_main_fn(root):
                     return blocked('main_checkout_busy')
@@ -1003,6 +1095,8 @@ def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, stor
             if reason := skip_reason():
                 return finish('skipped', reason=reason)
             merged_commit = _execute_merge(record, preview, commit_message=None)
+        except _MainCheckoutDirty:
+            return blocked('main_repo_dirty')
         except (WorktreeError, OSError) as exc:
             return blocked('git_error', message=str(exc))
 
