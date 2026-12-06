@@ -298,8 +298,24 @@ class Installer:
 
     def guard(self, deadline):
         first = True
+        read_failures = 0
+        max_read_retries = 5
         while True:
-            runs = guards.list_active_team_runs_multi(self.guard_dirs, max_age_seconds=None)
+            try:
+                runs = guards.list_active_team_runs_multi(self.guard_dirs, max_age_seconds=None)
+            except (RuntimeError, sqlite3.Error) as exc:
+                if deadline is None or self.args.dry_run:
+                    raise
+                read_failures += 1
+                remaining = deadline - time.monotonic()
+                if read_failures > max_read_retries or remaining <= 0:
+                    raise
+                print(f'TEAM_GUARD=READ_RETRY attempt={read_failures}/{max_read_retries} error={exc}')
+                time.sleep(min(2, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+            read_failures = 0
             if not runs:
                 print('TEAM_GUARD=IDLE')
                 return
@@ -707,7 +723,7 @@ try:
 except GuardBlocked as exc:
     print(f'INSTALL_STATUS=BLOCKED {exc}', file=sys.stderr)
     sys.exit(exc.status)
-except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+except (RuntimeError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
     print(f'INSTALL_STATUS=FAILED {exc}', file=sys.stderr)
     sys.exit(1)
 PY

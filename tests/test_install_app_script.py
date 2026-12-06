@@ -1,5 +1,5 @@
 """Exercise the macOS installer with temporary bundles and real process locks."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -16,9 +16,12 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import urlopen
+
+from tatai.install import guards
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'macos/scripts/install-app.sh'
@@ -360,6 +363,60 @@ class InstallAppScriptTests(unittest.TestCase):
             stdout, stderr = installer.communicate(timeout=15)
             result = subprocess.CompletedProcess(installer.args, installer.returncode, ''.join(initial) + stdout, stderr)
         self.assert_installed(result)
+
+    def run_with_guard_reads(self, reads, *args):
+        script = SCRIPT.read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY\n', 1)[0]
+        source, entry = script.rsplit('\ntry:\n', 1)
+        namespace = {'__name__': __name__}
+        argv = ['-', *self.args('--skip-relaunch', *args)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        clock = SimpleNamespace(monotonic=time.monotonic, sleep=Mock())
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True), patch.object(signal, 'signal'), \
+             patch.object(guards, 'list_active_team_runs_multi', side_effect=reads) as read, \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            namespace['time'] = clock
+            status = 0
+            try:
+                exec(compile('try:\n' + entry, str(SCRIPT), 'exec'), namespace)
+            except SystemExit as exc:
+                status = exc.code
+        result = subprocess.CompletedProcess(argv, status, stdout.getvalue(), stderr.getvalue())
+        return result, read.call_count, [call.args[0] for call in clock.sleep.call_args_list]
+
+    def test_wait_idle_retries_transient_team_database_errors_and_resumes_install(self):
+        result, reads, sleeps = self.run_with_guard_reads([
+            RuntimeError('cannot read team database'), sqlite3.OperationalError('database is locked'), [], [],
+        ], '--wait-idle', '30')
+        self.assert_installed(result)
+        self.assertEqual(reads, 4)
+        self.assertEqual(sleeps, [2, 2])
+        self.assertIn('TEAM_GUARD=READ_RETRY attempt=1/5 error=cannot read team database', result.stdout)
+        self.assertIn('TEAM_GUARD=READ_RETRY attempt=2/5 error=database is locked', result.stdout)
+        self.assertEqual(result.stdout.count('TEAM_GUARD=IDLE'), 2)
+
+    def test_wait_idle_exits_after_consecutive_team_database_errors(self):
+        failure = sqlite3.OperationalError('database is locked')
+        result, reads, sleeps = self.run_with_guard_reads(failure, '--wait-idle', '30')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(reads, 6)
+        self.assertEqual(sleeps, [2] * 5)
+        self.assertIn('TEAM_GUARD=READ_RETRY attempt=5/5 error=database is locked', result.stdout)
+        self.assertIn('INSTALL_STATUS=FAILED database is locked', result.stderr)
+        self.assertNotIn('INSTALL_PHASE=staging', result.stdout)
+        self.assertEqual((self.target / 'marker').read_text(), 'old')
+
+    def test_team_database_error_exits_without_retry_when_waiting_is_unavailable(self):
+        for args in ((), ('--wait-idle', '0'), ('--wait-idle', '30', '--dry-run')):
+            with self.subTest(args=args):
+                failure = RuntimeError('cannot read team database')
+                result, reads, sleeps = self.run_with_guard_reads(failure, *args)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(reads, 1)
+                self.assertEqual(sleeps, [])
+                self.assertIn('INSTALL_STATUS=FAILED cannot read team database', result.stderr)
+                self.assertNotIn('INSTALL_PHASE=staging', result.stdout)
 
     def test_dry_run_checks_sig_and_guard_without_staging(self):
         result = self.run_install('--dry-run', offline=False)

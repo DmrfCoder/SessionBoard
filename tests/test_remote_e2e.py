@@ -313,10 +313,11 @@ def _extract_web_api_calls():
     """Statically scan ``web/src/`` JS files for ``/api/...`` requests and normalize them to sample targets."""
     calls = []
     call_re = re.compile(
-        r"""(?:fetchBoardJson|requestWorktreeJson|Tatai\.net\.(?:request|upload|events|image)|\bfetch)\s*\(([^;\n]{1,360})"""
+        r"""(?:fetchBoardJson|requestWorktreeJson|requestShareChange|Tatai\.net\.(?:request|upload|events|image)|\bfetch)\s*\(([^;\n]{1,360})"""
     )
     js_files = sorted((ROOT / 'web' / 'src').rglob('*.js'))
     method_re = re.compile(r"""(?:method\s*:\s*|\(\s*)['"](GET|POST|PUT|DELETE|HEAD)['"]""", re.I)
+    worktree_action_re = re.compile(r"""\brequestWorktreeAction\(\s*[^,\n]+,\s*['"]([a-z0-9-]+)['"]""")
     for js_file in js_files:
         rel = js_file.relative_to(ROOT).as_posix()
         # Skip low-level transport/relay helper files where `/api/` appears only in comments/error strings.
@@ -338,6 +339,9 @@ def _extract_web_api_calls():
                 if 'Tatai.net.upload(' in match.group(0):
                     method = 'POST'
                     kind = 'image'
+                elif match.group(0).startswith('requestShareChange'):
+                    method = 'POST'
+                    kind = 'json'
                 elif match.group(0).startswith('requestWorktreeJson'):
                     # The helper posts exactly when its body argument is defined.
                     body = stmt.split(',', 1)[1].lstrip() if ',' in expr else ''
@@ -346,10 +350,15 @@ def _extract_web_api_calls():
                 else:
                     method = method_m.group(1).upper() if method_m else 'GET'
                     kind = 'json' if method in ('POST', 'PUT') else None
-                target = _reconstruct_js_api_target(expr)
-                if target is not None:
-                    calls.append((rel, lineno, method, target, kind))
-                    matched_line = True
+                target_exprs = [expr]
+                if '/worktree/${action}`' in expr:
+                    actions = worktree_action_re.findall('\n'.join(lines))
+                    target_exprs = [expr.replace('${action}', action) for action in actions]
+                for target_expr in target_exprs:
+                    target = _reconstruct_js_api_target(target_expr)
+                    if target is not None:
+                        calls.append((rel, lineno, method, target, kind))
+                        matched_line = True
             if not matched_line:
                 # Also catch URLs constructed into variables before calling Tatai.net.request/image
                 # (e.g. file-preview.js /file, markdown.js /file-raw, or multiline ES module helpers).
@@ -470,6 +479,8 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
         self.assertIn(('GET', '/api/events'), seen_paths)
         self.assertIn(('GET', '/api/sessions'), seen_paths)
         self.assertIn(('GET', '/api/sessions/search'), seen_paths)
+        self.assertIn(('POST', f'/api/sessions/{SID}/shares'), seen_paths)
+        self.assertIn(('POST', f'/api/shares/{SHARE_ID_SAMPLE}/revoke'), seen_paths)
         self.assertIn(('POST', '/api/worktrees/preflight'), seen_paths)
         for operation in ('status', 'diff'):
             self.assertIn(('GET', f'/api/sessions/{SID}/worktree/{operation}'), seen_paths)
