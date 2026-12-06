@@ -328,6 +328,13 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   if (showGate && teamCfg.mode === 'dynamic' && typeof Tatai !== 'undefined' && Tatai.teamGate) {
     wrap.append(Tatai.teamGate.renderEditor(document, teamCfg));
   }
+  const editingDraft = typeof draft !== 'undefined' && draft?.team === teamCfg;
+  if ((showGate || editingDraft) && teamCfg.mode === 'dynamic' && typeof Tatai !== 'undefined' && Tatai.teamResearchRoute) {
+    wrap.append(Tatai.teamResearchRoute.renderEditor(document, teamCfg, () => {
+      // Keep in-progress input in place and prevent catalog refresh from replacing the edited draft.
+      if (editingDraft && draft?.team === teamCfg) draft.teamCustomized = true;
+    }));
+  }
 
   // Quick toggle strip for optional roles (e.g., toggleable Code Review role in 日常开发)
   const optionalRoles = teamCfg.roles.filter((r) => r.optional);
@@ -593,6 +600,7 @@ async function openSessionTeamModal(sessionId) {
       max_role_cycles: task.team.max_role_cycles ?? 3,
       auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
+      research_route: task.team.research_route || (typeof Tatai !== 'undefined' ? Tatai.teamResearchRoute?.defaults() : undefined),
       roles: task.team.roles || [],
     })
     : cloneTeamData(task.team_resume_config || teamCatalog.presets[0] || defaultFallbackTeamConfig());
@@ -1300,6 +1308,10 @@ function renderTeamEventCard(item, sessionId) {
     const isServiceRestart = cpKind === 'service_restart';
     const isConvergencePause = cpKind === 'convergence_guard';
     const isHopLimitPause = cpKind === 'hop_limit_guard';
+    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+    const activeCp = task?.team?.checkpoint;
+    const isCurrentPause = task?.team?.status === 'paused_checkpoint'
+      && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     const card = document.createElement('section');
     card.className = 'team-checkpoint-card' + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
@@ -1333,6 +1345,39 @@ function renderTeamEventCard(item, sessionId) {
         ? '返修闭环连续多轮未收敛，已自动暂停。'
         : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
       textWrap.append(title, detail);
+      const activeTrace = isCurrentPause && activeCp?.kind === cpKind && Boolean(tm.checkpoint_id) && tm.checkpoint_id === activeCp.checkpoint_id
+        ? activeCp.stall_trace : null;
+      const trace = Array.isArray(tm.stall_trace) ? tm.stall_trace : activeTrace;
+      if (Array.isArray(trace)) {
+        const outcomes = new Map([['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转']]);
+        const list = document.createElement('ul');
+        list.className = 'team-checkpoint-trace-list';
+        for (const entry of trace.slice(-5)) {
+          if (!Number.isInteger(entry?.round) || entry.round < 1 || !outcomes.has(entry.outcome)
+            || typeof entry.summary !== 'string' || !entry.summary.trim()) continue;
+          const row = document.createElement('li');
+          row.className = 'team-checkpoint-trace-row';
+          const round = document.createElement('span');
+          round.textContent = `第 ${entry.round} 轮`;
+          const status = document.createElement('span');
+          status.className = `team-checkpoint-trace-status is-${entry.outcome}`;
+          status.textContent = outcomes.get(entry.outcome);
+          const summary = document.createElement('span');
+          summary.className = 'team-checkpoint-trace-summary';
+          summary.textContent = entry.summary;
+          row.append(round, status, summary);
+          list.append(row);
+        }
+        if (list.children.length) {
+          const section = document.createElement('div');
+          section.className = 'team-checkpoint-trace';
+          const label = document.createElement('div');
+          label.className = 'team-checkpoint-trace-title';
+          label.textContent = '最近执行轨迹';
+          section.append(label, list);
+          textWrap.append(section);
+        }
+      }
     } else if (isHopLimitPause) {
       const ratio = formatTeamHopLimitRatio(tm);
       const isSafetyCap = tm.hop_limit_kind === 'safety_cap';
@@ -1354,10 +1399,6 @@ function renderTeamEventCard(item, sessionId) {
     }
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
-    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-    const activeCp = task?.team?.checkpoint;
-    const isCurrentPause = task?.team?.status === 'paused_checkpoint'
-      && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     if (isCurrentPause) {
       if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
@@ -2151,13 +2192,113 @@ function scrollToTeamMessageElement(container, target, highlight) {
   return false;
 }
 
-const pendingTeamGateRulings = new Set();
+const pendingTeamGateRulings = new Map();
+const TEAM_GATE_RULING_SETTLE_MS = 15000;
+const TEAM_GATE_FUSE_ERROR = '终验门禁熔断，待人工裁决。';
+
+function teamGateRulingKey(sid, epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '') {
+  return JSON.stringify([epoch, sid]);
+}
+
+function applyTeamGateRuling(task, ruling) {
+  task.team = ruling.team;
+  if (String(task.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete task.last_error;
+  if (ruling.team.status === 'running') task.status = 'running';
+}
+
+function applyPendingTeamGateRulings(list, epoch) {
+  if (!pendingTeamGateRulings.size) return list;
+  const now = Date.now();
+  for (const [key, ruling] of pendingTeamGateRulings) {
+    if (ruling.settled && now - ruling.at >= TEAM_GATE_RULING_SETTLE_MS) pendingTeamGateRulings.delete(key);
+  }
+  return list.map(task => {
+    if (!task) return task;
+    const key = teamGateRulingKey(task.session_id, epoch);
+    const ruling = pendingTeamGateRulings.get(key);
+    if (!ruling) return task;
+    const gate = task.team?.final_gate_state;
+    if (!task.team?.enabled || gate?.status !== 'fuse_warning' || gate.round !== ruling.round ||
+        (ruling.promptAt && Number(task.prompt_at) > ruling.promptAt)) {
+      pendingTeamGateRulings.delete(key);
+      return task;
+    }
+    // Keep the latest server fields for rollback and cache writes while the POST is pending.
+    if (!ruling.settled) ruling.previous = task;
+    const effective = {...task};
+    applyTeamGateRuling(effective, ruling);
+    return effective;
+  });
+}
+
+function teamGateSnapshotTasks(list) {
+  if (!pendingTeamGateRulings.size) return list;
+  return list.map(task => {
+    const ruling = task && pendingTeamGateRulings.get(teamGateRulingKey(task.session_id));
+    return ruling && !ruling.settled
+      ? {...task, team: ruling.previous.team, status: ruling.previous.status, last_error: ruling.previous.last_error}
+      : task;
+  });
+}
+
+function resolvedTeamGateFromMessages(task) {
+  const gate = task?.team?.final_gate_state;
+  if (!task?.team?.enabled || task.session_id !== selected || gate?.status !== 'fuse_warning' ||
+      typeof serverMessages === 'undefined') return null;
+  let resolved = null;
+  for (let i = serverMessages.length - 1; i >= 0; i--) {
+    const message = serverMessages[i];
+    const meta = message.team_meta;
+    const kind = meta?.kind || message.kind;
+    if (kind === 'mode_divider' || (message.role === 'user' && kind !== 'user_confirmation')) break;
+    if (kind !== 'gate') continue;
+    const verdict = meta?.gate_verdict ?? message.gate_verdict;
+    const round = meta?.round ?? message.round;
+    if (!resolved) {
+      if (verdict !== 'ACCEPTED' && verdict !== 'PASS') return null;
+      const at = typeof parseMessageTimeMs === 'function'
+        ? parseMessageTimeMs(message.timestamp || meta?.accepted_at) : 0;
+      // Round numbers can repeat after a new user turn.
+      if (at && task.prompt_at && at < Number(task.prompt_at) * 1000) return null;
+      resolved = {verdict, round, acceptedAt: meta?.accepted_at};
+      if (round != null && gate.round != null) return round >= gate.round ? resolved : null;
+    } else if (verdict === 'FUSE_WARNING' &&
+        (gate.round == null || round === gate.round) &&
+        (resolved.round == null || round == null || resolved.round >= round)) {
+      return resolved;
+    } else {
+      // A round-less resolution needs a preceding warning from this turn.
+      return null;
+    }
+  }
+  return null;
+}
+
+function reconcileTeamGateFromMessages(task) {
+  if (typeof isShareGuest === 'function' && isShareGuest()) return false;
+  const resolved = resolvedTeamGateFromMessages(task);
+  if (!resolved) return false;
+  const gate = task.team.final_gate_state;
+  const team = {...task.team, final_gate_state: {...gate,
+    round: resolved.round ?? gate.round, status: resolved.verdict.toLowerCase(), gate_verdict: resolved.verdict,
+    ...(resolved.acceptedAt != null && {accepted_at: resolved.acceptedAt}),
+  }};
+  const ruling = {round: gate.round, promptAt: Number(task.prompt_at), action: 'accept', team, at: Date.now(), settled: true};
+  pendingTeamGateRulings.set(teamGateRulingKey(task.session_id), ruling);
+  applyTeamGateRuling(task, ruling);
+  return true;
+}
+
+function renderTeamGateRulingState(sid) {
+  if (typeof renderList === 'function') renderList(false, true);
+  if (selected === sid) showTask();
+}
 
 function renderTeamGateRulingBar(task) {
   let bar = $('team-gate-ruling-bar');
   const gate = task?.team?.final_gate_state;
   if ((typeof isShareGuest === 'function' && isShareGuest()) || !task?.team?.enabled ||
-      task.team.status === 'running' || gate?.status !== 'fuse_warning') {
+      task.team.status === 'running' || gate?.status !== 'fuse_warning' || resolvedTeamGateFromMessages(task)) {
     if (bar) bar.hidden = true;
     return;
   }
@@ -2178,10 +2319,10 @@ function renderTeamGateRulingBar(task) {
 
   const sid = task.session_id;
   const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  const requestKey = JSON.stringify([epoch, sid, gate.round]);
+  const requestKey = teamGateRulingKey(sid, epoch);
   const issues = Array.isArray(gate.hard_issues) ? gate.hard_issues : [];
   const issueCount = Math.max(issues.length, Number(gate.hard_issue_count) || 0);
-  const signature = JSON.stringify([requestKey, gate.summary, issues.slice(0, 3), issueCount, gate.stagnation_stop_loss]);
+  const signature = JSON.stringify([requestKey, gate.round, task.prompt_at, gate.summary, issues.slice(0, 3), issueCount, gate.stagnation_stop_loss]);
   if (!bar.hidden && bar._rulingSignature === signature) return;
   bar._rulingSignature = signature;
   bar.hidden = false;
@@ -2225,12 +2366,7 @@ function renderTeamGateRulingBar(task) {
   error.setAttribute('role', 'alert');
   const setError = (message = '') => { error.textContent = message; error.hidden = !message; };
   setError();
-  const setPending = () => {
-    accept.disabled = rework.disabled = pendingTeamGateRulings.has(requestKey);
-    actions.setAttribute('aria-busy', String(accept.disabled));
-  };
-  setPending();
-  bar._syncRulingPending = setPending;
+  bar._setRulingError = setError;
   bar.replaceChildren(head, details, actions, error);
 
   locate.addEventListener('click', () => {
@@ -2249,40 +2385,66 @@ function renderTeamGateRulingBar(task) {
   });
 
   const submit = async (action) => {
-    if (pendingTeamGateRulings.has(requestKey)) return;
-    pendingTeamGateRulings.add(requestKey);
-    setPending();
-    setError();
-    const stillHere = () => selected === sid && !bar.hidden && bar._rulingSignature === signature;
     const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch);
+    const findTask = () => tasks.find(item => item.session_id === sid);
+    const current = findTask();
+    if (!sameComputer() || selected !== sid || bar.hidden || bar._rulingSignature !== signature ||
+        pendingTeamGateRulings.has(requestKey) || !current) return;
+    const optimisticTeam = {...current.team, final_gate_state: action === 'accept'
+      ? {...current.team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
+    if (String(optimisticTeam.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimisticTeam.last_error;
+    if (action === 'rework') optimisticTeam.status = 'running';
+    const ruling = {round: gate.round, promptAt: Number(current.prompt_at), action, team: optimisticTeam,
+      at: Date.now(), settled: false, previous: {...current}};
+    pendingTeamGateRulings.set(requestKey, ruling);
+    applyTeamGateRuling(current, ruling);
+    accept.disabled = rework.disabled = true;
+    bar.hidden = true;
+    renderTeamGateRulingState(sid);
+
+    let data;
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/team`, {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({action: `gate_${action}`, gate_round: gate.round}),
       });
-      const data = await readJson(response);
+      data = await readJson(response);
       if (!response.ok || !data?.team) throw Error(data?.error || '提交裁决失败，请重试');
-      if (!sameComputer()) return;
-      const current = tasks.find(item => item.session_id === sid);
-      if (current) {
-        current.team = data.team;
-        if (String(current.last_error || '').startsWith('终验门禁熔断，待人工裁决。')) delete current.last_error;
-        if (data.team.status === 'running') current.status = 'running';
-        current.content_stamp = null;
-      }
-      if (stillHere()) bar.hidden = true;
-      if (typeof renderList === 'function') renderList(false, true);
-      if (selected === sid) {
-        showTask();
-        if (typeof refreshMessages === 'function') refreshMessages();
-      }
-      if (action === 'rework') refresh();
     } catch (err) {
-      if (sameComputer() && stillHere()) setError(err.message || '提交裁决失败，请重试');
-    } finally {
+      if (pendingTeamGateRulings.get(requestKey) !== ruling) return;
       pendingTeamGateRulings.delete(requestKey);
-      bar._syncRulingPending?.();
+      if (!sameComputer()) return;
+      const latest = findTask();
+      if (latest) {
+        const previous = ruling.previous;
+        latest.team = previous.team;
+        latest.status = previous.status;
+        if (Object.hasOwn(previous, 'last_error')) latest.last_error = previous.last_error;
+        else delete latest.last_error;
+        // A different tab may have resolved the gate while our request was in flight.
+        if (reconcileTeamGateFromMessages(latest) && typeof saveSessionListSnapshot === 'function') saveSessionListSnapshot();
+        renderTeamGateRulingState(sid);
+        if (selected === sid && !bar.hidden) bar._setRulingError(err.message || '提交裁决失败，请重试');
+      }
+      return;
     }
+    if (!sameComputer()) {
+      if (pendingTeamGateRulings.get(requestKey) === ruling) pendingTeamGateRulings.delete(requestKey);
+      return;
+    }
+    if (pendingTeamGateRulings.get(requestKey) === ruling) {
+      Object.assign(ruling, {settled: true, at: Date.now(), team: data.team});
+      delete ruling.previous;
+      const latest = findTask();
+      if (latest) {
+        applyTeamGateRuling(latest, ruling);
+        latest.content_stamp = null;
+      }
+      if (typeof saveSessionListSnapshot === 'function') saveSessionListSnapshot();
+      renderTeamGateRulingState(sid);
+    }
+    if (selected === sid && typeof refreshMessages === 'function') refreshMessages();
+    if (action === 'rework') refresh();
   };
   accept.addEventListener('click', () => submit('accept'));
   rework.addEventListener('click', () => submit('rework'));

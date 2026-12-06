@@ -25,6 +25,7 @@ import {createHash} from 'node:crypto';
 const require = createRequire(import.meta.url);
 const {assemble, readManifest, SRC, PLACEHOLDERS} = require('./tools/assemble.cjs');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ASSETS = path.join(ROOT, 'assets');
 
 // Syntax the bundle may use: no newer than the legacy scripts already need (optional chaining).
 export const MODULE_TARGET = 'es2020';
@@ -74,8 +75,8 @@ export async function build({src = SRC} = {}) {
 // the pairing page) and the legacy scripts, each a file under /assets/ named after its content hash and
 // linked with an integrity="sha256-..." attribute, so the hash of index.html pins all of them. The
 // output is a directory (not committed; never under assets/, which the installer ships) with:
-//   index.html, assets/*, licenses/*   the files to serve
-//   csp.txt                            the Content-Security-Policy header to send with every response
+//   index.html, *-frame.html, assets/*, licenses/*   the files to serve
+//   csp.txt                                        the shell's Content-Security-Policy header
 //   SHA256SUMS                         `sha256sum -c` format: every served file and its SHA-256
 //   files.json                         the same list with sizes, plus the CSP, for publishing hashes
 // Building twice gives identical bytes.
@@ -87,10 +88,11 @@ export const SHELL_CSP = [
 ].join('; ');
 
 const VENDOR = [['marked.umd.js', 'marked'], ['purify.min.js', 'purify']];
-const VENDOR_LICENSES = ['marked.LICENSE', 'dompurify.LICENSE', 'dompurify.LICENSE-MPL'];
+const VENDOR_LICENSES = ['marked.LICENSE', 'dompurify.LICENSE', 'dompurify.LICENSE-MPL', 'mermaid.LICENSE'];
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const hashedName = (stem, ext, data) => `${stem}-${sha256(data).slice(0, 16)}${ext}`;
+const escapeHtmlAttribute = (value) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 function replaceOnce(text, find, replacement, what) {
   const at = text.indexOf(find);
@@ -98,19 +100,20 @@ function replaceOnce(text, find, replacement, what) {
   return text.slice(0, at) + replacement + text.slice(at + find.length);
 }
 
-// The shell's files as {path: Buffer}, plus the CSP. Pure: reads web/src and assets/vendor, writes nothing.
-export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets/vendor'), basePath = ''} = {}) {
+// The shell's files as {path: Buffer}, plus the CSP. Pure: reads web/src and assets, writes nothing.
+export async function buildShell({src = SRC, vendorDir = path.join(ASSETS, 'vendor'), basePath = ''} = {}) {
   const manifest = readManifest(src);
   const shell = manifest.shell;
   if (!shell?.modules || !Array.isArray(shell.styles)) throw new Error('manifest.json: "shell" must name modules and styles');
-  const cleanBase = basePath ? '/' + String(basePath).replace(/^\/+|\/+$/g, '') : '';
+  const base = String(basePath || '').replace(/^\/+|\/+$/g, '');
+  const cleanBase = base ? `/${base}` : '';
   const page = assemble({src, modules: null});
   const files = new Map();
-  // The address plus a Subresource Integrity attribute: index.html then pins every file by its full SHA-256.
   const add = (name, data) => {
     const bytes = Buffer.from(data);
     files.set(name, bytes);
-    return `${cleanBase}/${name}" integrity="sha256-${createHash('sha256').update(bytes).digest('base64')}`;
+    const integrity = createHash('sha256').update(bytes).digest('base64');
+    return `${escapeHtmlAttribute(`${cleanBase}/${name}`)}" integrity="sha256-${integrity}`;
   };
 
   const css = [page.styles, ...shell.styles.map((file) => fs.readFileSync(path.join(src, file), 'utf8').replace(/\n$/, ''))].join('\n') + '\n';
@@ -121,10 +124,30 @@ export async function buildShell({src = SRC, vendorDir = path.join(ROOT, 'assets
     html = replaceOnce(
       html,
       '  <title>Tower</title>\n',
-      `  <meta name="board-base-path" content="${cleanBase}">\n  <title>Tower</title>\n`,
+      `  <meta name="board-base-path" content="${escapeHtmlAttribute(cleanBase)}">\n  <title>Tower</title>\n`,
       'the <title> tag',
     );
   }
+  const mermaid = fs.readFileSync(path.join(vendorDir, 'mermaid.min.js'));
+  const mermaidFrameJs = fs.readFileSync(path.join(ASSETS, 'mermaid-frame.js'));
+  const mermaidFrameCss = fs.readFileSync(path.join(ASSETS, 'mermaid-frame.css'));
+  const mermaidUrl = add(hashedName('assets/vendor/mermaid', '.js', mermaid), mermaid);
+  const frameJsUrl = add(hashedName('assets/mermaid-frame', '.js', mermaidFrameJs), mermaidFrameJs);
+  const frameCssUrl = add(hashedName('assets/mermaid-frame', '.css', mermaidFrameCss), mermaidFrameCss);
+  // The opaque sandbox uses anonymous CORS to verify and use the same response bytes.
+  files.set('mermaid-frame.html', Buffer.from(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tower Mermaid</title>
+<link rel="stylesheet" href="${frameCssUrl}" crossorigin="anonymous">
+<script src="${mermaidUrl}" crossorigin="anonymous"></script>
+<script src="${frameJsUrl}" crossorigin="anonymous"></script>
+</head>
+<body></body>
+</html>
+`));
   // The local page carries static favicon links; strip them in index.html for the strict-CSP relay shell, which
   // mounts its Tower SVG + static /favicon.ico + /apple-touch-icon.png immediately on boot (web/src/shell.js).
   html = replaceOnce(

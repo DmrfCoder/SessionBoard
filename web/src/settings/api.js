@@ -81,6 +81,14 @@ export function updateAntigravityTransport(net, mode) {
   return requestJson(net, '/api/antigravity-transport', {method: 'POST', body: {mode}});
 }
 
+export function getWorktrees(net) {
+  return requestJson(net, '/api/worktrees', {method: 'GET'});
+}
+
+export function setWorktreeSettings(net, payload) {
+  return requestJson(net, '/api/worktrees/settings', {method: 'POST', body: payload});
+}
+
 // ----- Remote Relay & Devices (/api/remote/*) ------------------------------------------------------------
 
 export function fetchRemoteStatus(net) {

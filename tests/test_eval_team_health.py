@@ -1,0 +1,536 @@
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+import eval_team_health
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS team_sessions ('
+        'root_session_id TEXT PRIMARY KEY, '
+        'config_json TEXT NOT NULL, '
+        'state_json TEXT NOT NULL, '
+        'updated_at REAL NOT NULL)'
+    )
+    conn.execute(
+        'CREATE TABLE IF NOT EXISTS team_ledger ('
+        'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'root_session_id TEXT NOT NULL, '
+        'entry_kind TEXT NOT NULL, '
+        'role_id TEXT, '
+        'text TEXT NOT NULL, '
+        'meta_json TEXT, '
+        'created_at REAL NOT NULL)'
+    )
+
+
+class _LedgerBuilder:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def add_session(self, rsid: str, preset_id: str = 'tiered-dev', updated_at: float = 1000.0) -> None:
+        self.conn.execute(
+            'INSERT OR REPLACE INTO team_sessions(root_session_id, config_json, state_json, updated_at) '
+            'VALUES(?, ?, ?, ?)',
+            (rsid, json.dumps({'id': preset_id}), json.dumps({'status': 'idle'}), updated_at),
+        )
+
+    def add_entry(
+        self,
+        rsid: str,
+        entry_kind: str,
+        *,
+        role_id: str | None = None,
+        text: str = '',
+        meta: dict | None = None,
+        created_at: float = 1000.0,
+    ) -> None:
+        self.conn.execute(
+            'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) '
+            'VALUES(?, ?, ?, ?, ?, ?)',
+            (rsid, entry_kind, role_id, text, json.dumps(meta) if meta is not None else None, created_at),
+        )
+
+
+def _tm(
+    *,
+    duration_ms: int = 60000,
+    input_tokens: int = 1000,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    output_tokens: int = 500,
+) -> dict:
+    return {
+        'duration_ms': duration_ms,
+        'input_tokens': input_tokens,
+        'cache_read_tokens': cache_read_tokens,
+        'cache_write_tokens': cache_write_tokens,
+        'output_tokens': output_tokens,
+        'tokens': input_tokens + cache_read_tokens + cache_write_tokens + output_tokens,
+    }
+
+
+class TestEvalTeamHealth(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, 'teams.sqlite3')
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_empty_db_resilience_and_readonly_enforcement(self) -> None:
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        conn.commit()
+        conn.close()
+
+        with open(self.db_path, 'rb') as fh:
+            before_sha = hashlib.sha256(fh.read()).hexdigest()
+        os.chmod(self.db_path, 0o444)
+        try:
+            ro_conn = eval_team_health.open_readonly_db(self.db_path)
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_conn.execute('DELETE FROM team_sessions')
+            ro_conn.close()
+
+            report = eval_team_health.run_evaluation(
+                db_path=self.db_path,
+                preset='tiered-dev',
+                window_hours=24.0,
+                baseline_hours=0.0,
+                now_str='2026-12-06 12:00:00',
+            )
+            self.assertEqual(report['current']['counts']['turns'], 0)
+            self.assertFalse(report['current']['layer3_guardrails']['sample_sufficient'])
+            self.assertEqual(report['verdict']['code'], 'insufficient_sample')
+            self.assertIn('样本不足', report['verdict']['label'])
+            self.assertIsNone(report['baseline'])
+            md = eval_team_health.render_markdown(report)
+            self.assertIn('样本不足', md)
+        finally:
+            os.chmod(self.db_path, 0o644)
+
+        with open(self.db_path, 'rb') as fh:
+            after_sha = hashlib.sha256(fh.read()).hexdigest()
+        self.assertEqual(before_sha, after_sha)
+
+    def test_pyramid_efficiency_warm_reuse_and_unit_normalization(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_tiered', 'tiered-dev', base_ts)
+        b.add_session('s_other', 'daily-dev', base_ts)
+
+        # Turn 1 (escalated): 2-2 -> 3-1 -> 1-2(code) -> 2-2(review REVISE, first_review) ->
+        #   rework: 2-1(code) -> 2-2(review PASS, warm_rereview) -> 1-2(ops) -> gate(light PASS)
+        t1 = base_ts
+        b.add_entry('s_tiered', 'user', text='实现功能A', created_at=t1)
+        b.add_entry(
+            's_tiered', 'handoff', role_id='2-2',
+            meta={'escalated': True, 'to_mention': '3-1'}, created_at=t1 + 30,
+        )
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='3-1',
+            meta={
+                'host': 'antigravity', 'action_mode': 'escalate', 'effective_effort': 'xhigh',
+                'turn_metrics': _tm(duration_ms=120_000, input_tokens=40_000, cache_read_tokens=960_000, output_tokens=10_000),
+            },
+            created_at=t1 + 120,
+        )
+        b.add_entry('s_tiered', 'handoff', role_id='3-1', meta={'to_mention': '1-2'}, created_at=t1 + 125)
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='1-2',
+            meta={
+                'host': 'codex', 'action_mode': 'code', 'effective_effort': 'medium',
+                'changed_files': ['a.py', 'b.py'],
+                'turn_metrics': _tm(duration_ms=300_000, input_tokens=25_000, cache_read_tokens=100_000, output_tokens=5_000),
+            },
+            created_at=t1 + 420,
+        )
+        b.add_entry('s_tiered', 'handoff', role_id='3-1', meta={'to_mention': '2-2'}, created_at=t1 + 425)
+        # First review: REVISE, review_warm_reuse=False, uncached = 60,000
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='2-2',
+            meta={
+                'host': 'antigravity', 'action_mode': 'review', 'verdict': 'REVISE',
+                'review_warm_reuse': False,
+                'turn_metrics': _tm(duration_ms=60_000, input_tokens=55_000, cache_read_tokens=945_000, output_tokens=5_000),
+            },
+            created_at=t1 + 480,
+        )
+        # Rework reply 1: 2-1 code (uncached = 20,000, dur = 180s), repeats 'b.py' and adds 'c.py' -> 3 unique files
+        b.add_entry('s_tiered', 'handoff', role_id='3-1', meta={'to_mention': '2-1'}, created_at=t1 + 485)
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='2-1',
+            meta={
+                'host': 'codex', 'action_mode': 'code', 'effective_effort': 'high',
+                'changed_files': ['b.py', 'c.py'],
+                'turn_metrics': _tm(duration_ms=180_000, input_tokens=15_000, cache_read_tokens=50_000, output_tokens=5_000),
+            },
+            created_at=t1 + 660,
+        )
+        # Rework reply 2: Warm re-review PASS, review_warm_reuse=True, uncached = 20,000, dur = 60s
+        b.add_entry('s_tiered', 'handoff', role_id='3-1', meta={'to_mention': '2-2'}, created_at=t1 + 665)
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='2-2',
+            meta={
+                'host': 'antigravity', 'action_mode': 'review', 'verdict': 'PASS',
+                'review_warm_reuse': True,
+                'turn_metrics': _tm(duration_ms=60_000, input_tokens=18_000, cache_read_tokens=982_000, output_tokens=2_000),
+            },
+            created_at=t1 + 720,
+        )
+        # Rework reply 3: 1-2 ops (ops_demoted_from='2-1'), uncached = 10,000, dur = 240s
+        b.add_entry('s_tiered', 'handoff', role_id='3-1', meta={'to_mention': '1-2'}, created_at=t1 + 725)
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='1-2',
+            meta={
+                'host': 'codex', 'action_mode': 'ops', 'ops_demoted_from': '2-1',
+                'turn_metrics': _tm(duration_ms=240_000, input_tokens=8_000, cache_read_tokens=20_000, output_tokens=2_000),
+            },
+            created_at=t1 + 960,
+        )
+        b.add_entry(
+            's_tiered', 'gate',
+            meta={'gate_tier': 'light', 'gate_verdict': 'PASS'},
+            created_at=t1 + 1200,  # wall time = 20.0m
+        )
+
+        # Turn 2 (direct 2-2 pure query that misfired gate)
+        t2 = base_ts + 2000
+        b.add_entry('s_tiered', 'user', text='这个问题原因是什么？', created_at=t2)
+        b.add_entry(
+            's_tiered', 'role_reply', role_id='2-2',
+            meta={
+                'host': 'antigravity', 'changed_files': [],
+                'turn_metrics': _tm(duration_ms=60_000, input_tokens=9_000, cache_read_tokens=191_000, output_tokens=1_000),
+            },
+            created_at=t2 + 60,
+        )
+        b.add_entry('s_tiered', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'PASS'}, created_at=t2 + 90)
+
+        # Turn 3 in excluded daily-dev preset (must be ignored when preset=tiered-dev)
+        b.add_entry('s_other', 'user', text='other preset', created_at=t2 + 100)
+        b.add_entry(
+            's_other', 'role_reply', role_id='2-1',
+            meta={'action_mode': 'ops', 'turn_metrics': _tm(duration_ms=999_000, input_tokens=999_000)},
+            created_at=t2 + 200,
+        )
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 11:00:00',
+            baseline_hours=0.0,
+        )
+        c = report['current']
+        l1 = c['layer1_pyramid']
+        l2 = c['layer2_efficiency']
+        un = c['unit_normalized']
+
+        # High dur = 3-1(120s) + 2-2(60s) + 2-1(180s) + 2-2(60s) + 2-2(60s) = 480s
+        # Low dur = 1-2(300s) + 1-2(240s) = 540s -> high_tier_duration_share = 480 / 1020
+        self.assertAlmostEqual(l1['high_tier_duration_share'], 480.0 / 1020.0, places=6)
+        # High uncached = 50k + 60k + 20k + 20k + 10k = 160k; Low = 30k + 10k = 40k -> 160 / 200 = 0.8
+        self.assertAlmostEqual(l1['high_tier_uncached_share'], 0.8, places=6)
+        self.assertAlmostEqual(l1['low_tier_code_share'], 0.5, places=6)
+        self.assertAlmostEqual(l1['high_tier_ops_share'], 0.0, places=6)
+        self.assertEqual(l1['ops_demoted_count'], 1)
+
+        # Reviews: 1 REVISE (60k), 1 PASS (20k) -> revise_rate = 0.5, avg = 40k
+        self.assertAlmostEqual(l2['review_revise_rate'], 0.5, places=6)
+        self.assertAlmostEqual(l2['review_avg_uncached_tokens'], 40000.0, places=2)
+        self.assertAlmostEqual(l2['first_review_avg_uncached_tokens'], 60000.0, places=2)
+        self.assertAlmostEqual(l2['warm_rereview_avg_uncached_tokens'], 20000.0, places=2)
+
+        # Rework (replies after REVISE in Turn 1): 2-1(20k, 180s) + 2-2(20k, 60s) + 1-2(10k, 240s) = 50k, 480s
+        # Total across turns: 200k uncached, 1020s dur (Turn1=960s + Turn2=60s)
+        self.assertAlmostEqual(l2['rework_token_share'], 50000.0 / 200000.0, places=6)
+        self.assertAlmostEqual(l2['rework_duration_share'], 480.0 / 1020.0, places=6)
+
+        # AG cache hit: cr = 960k+945k+982k+191k = 3,078,000; in = 40k+55k+18k+9k = 122,000; denom = 3,200,000
+        self.assertAlmostEqual(l2['antigravity_cache_hit_rate'], 3078000.0 / 3200000.0, places=6)
+
+        # Escalated turn 1: wall = 20.0m, uncached = 50k+30k+60k+20k+20k+10k = 190k, handoffs = 6
+        self.assertAlmostEqual(l2['escalated_median_wall_min'], 20.0, places=4)
+        self.assertAlmostEqual(l2['escalated_p90_wall_min'], 20.0, places=4)
+        self.assertAlmostEqual(l2['escalated_mean_uncached_tokens'], 190000.0, places=2)
+        self.assertAlmostEqual(l2['escalated_p90_handoffs'], 6.0, places=4)
+
+        # Gate metrics: 1 light out of 2 gates; 1 pure_query_gate_misfire (Turn 2)
+        self.assertAlmostEqual(l2['light_gate_hit_rate'], 0.5, places=6)
+        self.assertEqual(l2['pure_query_gate_misfires'], 1)
+
+        # Unit normalized: Turn 1 has 3 unique files (a.py, b.py, c.py), wall 20m, uncached 190k
+        self.assertEqual(un['turns_with_changed_files'], 1)
+        self.assertEqual(un['total_unique_changed_files'], 3)
+        self.assertAlmostEqual(un['wall_min_per_changed_file_median'], 20.0 / 3.0, places=4)
+        self.assertAlmostEqual(un['uncached_tokens_per_changed_file_mean'], 190000.0 / 3.0, places=2)
+
+        # With preset='all', Turn 3 is included
+        all_report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='all',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 11:00:00',
+            baseline_hours=0.0,
+        )
+        self.assertEqual(all_report['current']['counts']['turns'], 3)
+        self.assertAlmostEqual(all_report['current']['layer1_pyramid']['high_tier_ops_share'], 0.5, places=6)
+
+    def test_quality_guardrails_baseline_regression_and_cli_formats(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-05 10:00:00')
+        cur_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None and cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s1', 'tiered-dev', cur_ts)
+
+        # Baseline window: 2 closed delivery turns, 0 defects (next turn is a pure '是否' question!),
+        # and 1 review PASS -> gate PASS (0% post_review_gate_reject_rate)
+        b.add_entry('s1', 'user', text='基线任务1', created_at=base_ts)
+        b.add_entry('s1', 'handoff', role_id='2-2', meta={'to_mention': '1-2'}, created_at=base_ts + 10)
+        b.add_entry(
+            's1', 'role_reply', role_id='1-2',
+            meta={'action_mode': 'code', 'changed_files': ['x.py'], 'turn_metrics': _tm()},
+            created_at=base_ts + 60,
+        )
+        b.add_entry(
+            's1', 'role_reply', role_id='2-2',
+            meta={'action_mode': 'review', 'verdict': 'PASS', 'turn_metrics': _tm()},
+            created_at=base_ts + 120,
+        )
+        b.add_entry('s1', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'PASS'}, created_at=base_ts + 150)
+
+        # Pure question in baseline follow-up (must NOT trigger defect signal)
+        b.add_entry(
+            's1', 'user',
+            text='<tower-team-context>回退测试</tower-team-context>看下这个能力是否还有bug，有没有短板？',
+            created_at=base_ts + 600,
+        )
+        b.add_entry('s1', 'handoff', role_id='2-2', meta={'to_mention': '1-2'}, created_at=base_ts + 610)
+        b.add_entry(
+            's1', 'role_reply', role_id='1-2',
+            meta={'action_mode': 'ops', 'turn_metrics': _tm()},
+            created_at=base_ts + 660,
+        )
+        b.add_entry('s1', 'user', text='好的，继续下一个', created_at=base_ts + 900)
+        b.add_entry('s1', 'role_reply', role_id='2-2', meta={'turn_metrics': _tm()}, created_at=base_ts + 930)
+
+        # Current window: 15 escalated turns (sample_sufficient=True), with post-review gate reject
+        # and user followup defect regression!
+        for idx in range(15):
+            ut = cur_ts + idx * 1800
+            b.add_entry('s1', 'user', text=f'当前任务{idx}', created_at=ut)
+            b.add_entry('s1', 'handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, created_at=ut + 10)
+            b.add_entry(
+                's1', 'role_reply', role_id='3-1',
+                meta={'action_mode': 'escalate', 'turn_metrics': _tm(duration_ms=60_000, input_tokens=10_000)},
+                created_at=ut + 60,
+            )
+            b.add_entry(
+                's1', 'role_reply', role_id='1-2',
+                meta={'action_mode': 'code', 'changed_files': [f'f{idx}.py'], 'turn_metrics': _tm(duration_ms=60_000, input_tokens=10_000)},
+                created_at=ut + 120,
+            )
+            b.add_entry(
+                's1', 'role_reply', role_id='2-2',
+                meta={'action_mode': 'review', 'verdict': 'PASS', 'turn_metrics': _tm(duration_ms=30_000, input_tokens=10_000)},
+                created_at=ut + 180,
+            )
+            # First 4 turns get GATE REJECT / FUSE_WARNING despite @2-2 PASS -> 4/15 = 26.7% > 15%
+            g_verdict = 'FUSE_WARNING' if idx == 0 else ('REJECT' if idx < 4 else 'PASS')
+            b.add_entry('s1', 'gate', meta={'gate_tier': 'full', 'gate_verdict': g_verdict}, created_at=ut + 240)
+            # Followup user message has defect signal for first 3 turns (3/15 = 20% vs 0% baseline)
+            if idx < 3:
+                b.add_entry('s1', 'user', text='刚才这个改动不生效，还是不行，报错了', created_at=ut + 400)
+                b.add_entry('s1', 'role_reply', role_id='2-2', meta={'turn_metrics': _tm()}, created_at=ut + 460)
+
+        conn.commit()
+        conn.close()
+
+        # Verify CLI --format json and --format markdown
+        out_json = io.StringIO()
+        with contextlib.redirect_stdout(out_json):
+            rc = eval_team_health.main([
+                '--db', self.db_path,
+                '--preset', 'tiered-dev',
+                '--current-start', '2026-12-06 09:50:00',
+                '--current-end', '2026-12-06 20:00:00',
+                '--baseline-start', '2026-12-05 09:50:00',
+                '--baseline-end', '2026-12-05 20:00:00',
+                '--format', 'json',
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_json.getvalue())
+        self.assertTrue(parsed['current']['layer3_guardrails']['sample_sufficient'])
+        self.assertAlmostEqual(parsed['baseline']['layer3_guardrails']['user_followup_defect_rate'], 0.0)
+        self.assertAlmostEqual(parsed['current']['layer3_guardrails']['post_review_gate_reject_rate'], 4.0 / 15.0, places=6)
+        self.assertAlmostEqual(parsed['current']['layer3_guardrails']['user_followup_defect_rate'], 3.0 / 15.0, places=6)
+        self.assertEqual(parsed['grades']['post_review_gate_reject_rate'], '🔴')
+        self.assertEqual(parsed['grades']['user_followup_defect_rate'], '🔴')
+        self.assertEqual(parsed['verdict']['code'], 'guardrail_alert')
+        self.assertIn('质量红线告警', parsed['verdict']['label'])
+
+        out_md = io.StringIO()
+        with contextlib.redirect_stdout(out_md):
+            rc_md = eval_team_health.main([
+                '--db', self.db_path,
+                '--preset', 'tiered-dev',
+                '--current-start', '2026-12-06 09:50:00',
+                '--current-end', '2026-12-06 20:00:00',
+                '--baseline-start', '2026-12-05 09:50:00',
+                '--baseline-end', '2026-12-05 20:00:00',
+                '--format', 'markdown',
+            ])
+        self.assertEqual(rc_md, 0)
+        md = out_md.getvalue()
+        self.assertIn('质量红线告警', md)
+        self.assertIn('Layer 1 — 正金字塔结构健康度', md)
+        self.assertIn('Layer 2 — 效率与四支柱指标', md)
+        self.assertIn('Layer 3 — 质量防放水红线', md)
+        self.assertIn('单位产出归一化', md)
+
+    def test_passed_and_convergence_verdicts_and_effort_fallback(self) -> None:
+        cur_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_ok', 'tiered-dev', cur_ts)
+
+        # Build 15 healthy escalated turns meeting all targets:
+        # Custom role 'custom-lead' with effective_effort='high' -> high tier
+        # '1-2' with code (60% duration share, low uncached) -> meets all Layer 1/2/3 targets!
+        for idx in range(15):
+            ut = cur_ts + idx * 1200
+            b.add_entry('s_ok', 'user', text=f'正常任务{idx}', created_at=ut)
+            b.add_entry('s_ok', 'handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, created_at=ut + 5)
+            b.add_entry(
+                's_ok', 'role_reply', role_id='custom-lead',
+                meta={
+                    'host': 'antigravity', 'effective_effort': 'high',
+                    'turn_metrics': _tm(duration_ms=100_000, input_tokens=20_000, cache_read_tokens=980_000, output_tokens=5_000),
+                },
+                created_at=ut + 100,
+            )
+            b.add_entry('s_ok', 'handoff', role_id='3-1', meta={'to_mention': '1-2'}, created_at=ut + 105)
+            b.add_entry(
+                's_ok', 'role_reply', role_id='1-2',
+                meta={
+                    'host': 'antigravity', 'action_mode': 'code', 'changed_files': [f'ok_{idx}.py'],
+                    'turn_metrics': _tm(duration_ms=200_000, input_tokens=30_000, cache_read_tokens=970_000, output_tokens=5_000),
+                },
+                created_at=ut + 300,
+            )
+            b.add_entry(
+                's_ok', 'role_reply', role_id='1-2',
+                meta={
+                    'host': 'antigravity', 'action_mode': 'ops',
+                    'turn_metrics': _tm(duration_ms=100_000, input_tokens=10_000, cache_read_tokens=490_000, output_tokens=2_000),
+                },
+                created_at=ut + 400,
+            )
+            b.add_entry(
+                's_ok', 'role_reply', role_id='2-2',
+                meta={
+                    'host': 'antigravity', 'action_mode': 'review', 'verdict': 'PASS', 'review_warm_reuse': False,
+                    'turn_metrics': _tm(duration_ms=30_000, input_tokens=15_000, cache_read_tokens=985_000, output_tokens=5_000),
+                },
+                created_at=ut + 430,
+            )
+            b.add_entry('s_ok', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'PASS'}, created_at=ut + 480)
+
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 18:00:00',
+            baseline_hours=0.0,
+        )
+        self.assertEqual(report['verdict']['code'], 'passed')
+        self.assertEqual(report['verdict']['label'], '🟢 达标通过')
+
+    def test_gate_reject_rework_and_convergence_verdict(self) -> None:
+        cur_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert cur_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_conv', 'tiered-dev', cur_ts)
+
+        for idx in range(15):
+            ut = cur_ts + idx * 1200
+            b.add_entry('s_conv', 'user', text=f'收敛任务{idx}', created_at=ut)
+            b.add_entry('s_conv', 'handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, created_at=ut + 5)
+            # High-tier 3-1 + 2-1 dominate duration/tokens -> Layer 1 triggers red, Layer 3 stays green
+            b.add_entry(
+                's_conv', 'role_reply', role_id='3-1',
+                meta={
+                    'host': 'antigravity', 'action_mode': 'escalate',
+                    'turn_metrics': _tm(duration_ms=100_000, input_tokens=40_000, cache_read_tokens=960_000, output_tokens=10_000),
+                },
+                created_at=ut + 100,
+            )
+            b.add_entry(
+                's_conv', 'role_reply', role_id='2-1',
+                meta={
+                    'host': 'codex', 'action_mode': 'code', 'changed_files': [f'c_{idx}.py'],
+                    'turn_metrics': _tm(duration_ms=100_000, input_tokens=40_000, output_tokens=10_000),
+                },
+                created_at=ut + 200,
+            )
+            if idx == 0:
+                # Gate REJECT triggers rework on subsequent reply
+                b.add_entry('s_conv', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'REJECT'}, created_at=ut + 250)
+                b.add_entry(
+                    's_conv', 'role_reply', role_id='2-1',
+                    meta={
+                        'host': 'codex', 'action_mode': 'code',
+                        'turn_metrics': _tm(duration_ms=200_000, input_tokens=80_000, output_tokens=20_000),
+                    },
+                    created_at=ut + 450,
+                )
+            b.add_entry('s_conv', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'PASS'}, created_at=ut + 500)
+
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 18:00:00',
+            baseline_hours=0.0,
+        )
+        self.assertGreater(report['current']['layer2_efficiency']['rework_token_share'], 0.0)
+        self.assertGreater(report['current']['layer2_efficiency']['rework_duration_share'], 0.0)
+        self.assertEqual(report['verdict']['code'], 'needs_convergence')
+        self.assertIn('结构/效率待收敛', report['verdict']['label'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -95,10 +95,29 @@
 .message.user:not(.optimistic):not(.has-preview-stage) .message-head strong,.message.user.optimistic:not(.has-send-status) .message-head strong{display:none}
 .message.user:not(.optimistic):not(.has-preview-stage) .message-head,.message.user.optimistic:not(.has-send-status) .message-head{min-height:0;margin-bottom:2px}
 
+.message.is-question-prompt .question-prompt-badge,.user-confirmation-source,.user-confirmation-label{width:max-content;padding:1px 6px;border-radius:5px;background:var(--bg-muted);color:var(--text-secondary);font-size:11px;line-height:1.5}
+.message.is-question-prompt .tool-steps-fold{margin:8px 0 0}
+.message.user-confirmation-card{align-self:flex-end;width:fit-content;max-width:min(88%,620px);padding:9px 12px 10px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--bg-canvas);color:var(--text-primary)}
+.user-confirmation-head{margin-bottom:6px;gap:4px 8px}
+.user-confirmation-time{font-variant-numeric:tabular-nums}
+.user-confirmation-head .copy-button{margin-inline-start:auto;opacity:1}
+.user-confirmation-head .copy-button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+.user-confirmation-body{min-width:0;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.user-confirmation-row{display:grid;gap:3px}
+.user-confirmation-row+.user-confirmation-row{margin-top:7px;padding-top:7px;border-top:1px solid var(--border-subtle)}
+.user-confirmation-q,.user-confirmation-a{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:7px;white-space:pre-wrap;overflow-wrap:anywhere}
+.user-confirmation-q{color:var(--text-secondary)}
+.user-confirmation-label{line-height:1.6}
+.user-confirmation-fallback{white-space:pre-wrap}
+
 /* User pill bubble vs borderless assistant editorial prose */
 .bubble{color:#1F2937;font-size:14.25px;line-height:1.74;white-space:pre-wrap;overflow-wrap:anywhere}
 .message.user .bubble{max-width:100%;min-width:0;background:#F3F4F6;border:1px solid rgba(15,23,42,.04);border-radius:18px 18px 4px 18px;padding:10px 15px;color:var(--text-primary);line-height:1.64}
 .message.assistant:not(.process) .bubble{max-width:100%;min-width:0;border:0;background:transparent;padding:0 0 0 21px}
+@media(max-width:720px){
+  .message.user-confirmation-card{max-width:100%;padding-inline:10px}
+  .message.assistant.is-question-prompt .bubble{padding-inline-start:0}
+}
 .message.process .bubble{border:0;background:transparent;padding:0;max-width:100%}
 .message.optimistic .bubble{opacity:1}
 .message.optimistic.is-muted .bubble{opacity:.8}

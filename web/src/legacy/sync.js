@@ -329,26 +329,50 @@ async function prefetchConversations(completedIds=[]){
   }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 
-async function refreshQuestions(){
+var questionLoading=false;
+let questionRequestSeq=0,questionInFlightCount=0;
+// Only the newest read can update the panel. Older reads still count until they settle.
+let questionLoadingSessionId=null,questionLoadingEpoch=null,questionLoadingPromise=null;
+
+function refreshQuestions(opts={}){
   const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  if(!id||questionLoading)return;
+  if(!id)return;
+  if(opts?.force!==true&&questionLoadingPromise&&questionLoadingSessionId===id&&questionLoadingEpoch===myEpoch)return questionLoadingPromise;
+  const reqSeq=++questionRequestSeq;
+  const isCurrent=()=>reqSeq===questionRequestSeq&&selected===id&&
+    (typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(myEpoch));
+  questionLoadingSessionId=id;
+  questionLoadingEpoch=myEpoch;
+  questionInFlightCount++;
   questionLoading=true;
-  try{
-    const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
-    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
-    questionConnected=!!data.connected;
-    if(data.connected){
-      const rawPending=Array.isArray(data.pending)?data.pending:[];
-      questionGroups=rawPending.filter(g=>!(g&&typeof isDesktopQuestionAnswered==='function'&&isDesktopQuestionAnswered(id,g.id)));
-      $('question-notice').textContent=''
-    }
-    renderQuestions();
-    if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
-  }catch(e){
-    if(selected===id&&!(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))&&questionGroups.length){
-      questionConnected=false;
+  const load=(async()=>{
+    try{
+      const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
+      if(!isCurrent())return;
+      questionConnected=!!data.connected;
+      if(data.connected){
+        const pending=Array.isArray(data.pending)?data.pending:[];
+        questionGroups=pending.filter(g=>g&&!(typeof isQuestionAnsweredLocally==='function'&&isQuestionAnsweredLocally(id,g.id)));
+        $('question-notice').textContent=''
+      }
       renderQuestions();
-      $('question-notice').textContent='问题连接暂不可用，已保留填写内容'
+      if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
+    }catch(e){
+      if(isCurrent()&&questionGroups.length){
+        questionConnected=false;
+        renderQuestions();
+        $('question-notice').textContent='问题连接暂不可用，已保留填写内容'
+      }
     }
-  }finally{questionLoading=false}
+  })();
+  questionLoadingPromise=load.finally(()=>{
+    questionInFlightCount--;
+    questionLoading=questionInFlightCount>0;
+    if(reqSeq===questionRequestSeq){
+      questionLoadingSessionId=null;
+      questionLoadingEpoch=null;
+      questionLoadingPromise=null
+    }
+  });
+  return questionLoadingPromise
 }

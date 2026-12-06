@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -17,7 +18,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import dispatch, final_gate, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -37,6 +38,24 @@ def _git(cwd, *args):
         text=True,
         check=True,
     )
+
+
+def _track_team_turn_threads(patches):
+    threads = []
+
+    def make_thread(**kwargs):
+        thread = threading.Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    # These tests drive turns and checkpoint resumes directly. Keep unrelated
+    # background dispatchers from starting while the runner is winding down.
+    patches.extend([
+        patch.object(team_orchestrator, 'threading', Mock(wraps=threading, Thread=make_thread)),
+        patch.object(team_orchestrator, '_ensure_native_resume_watcher'),
+        patch.object(dispatch, 'wake_worktree_waiters'),
+    ])
+    return threads
 
 
 class LayeredVerifyUnitTests(unittest.TestCase):
@@ -302,7 +321,7 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         # Trivial fix (<=2 files, <=40 lines, <=1 role, passing verification, 0 unmet, no failure) -> 'skip'
         trivial_ctx = {
             'executed_roles': ['coder'],
-            'changed_files': ['auth.py', 'test_auth.py'],
+            'changed_files': ['formatters.py', 'test_formatters.py'],
             'changed_file_count': 2,
             'changed_lines': 28,
             'acceptance_items': [],
@@ -313,6 +332,8 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         }
         self.assertEqual(final_gate.classify_gate_mode(cfg, trivial_ctx), 'skip')
         self.assertFalse(final_gate.should_run_final_gate(cfg, trivial_ctx))
+        high_risk_ctx = dict(trivial_ctx, changed_files=['auth.py', 'test_auth.py'])
+        self.assertEqual(final_gate.classify_gate_mode(cfg, high_risk_ctx), 'full')
 
         # Pure doc edit -> 'skip'
         doc_ctx = {
@@ -726,6 +747,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
         ]
+        self.runner_threads = _track_team_turn_threads(self.patches)
         for p in self.patches:
             p.start()
         followup_outbox._bump_cache()
@@ -734,6 +756,8 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         self.board.available_models = Mock(return_value=[])
 
     def tearDown(self):
+        for thread in self.runner_threads:
+            thread.join()
         self.board.server_close()
         for p in reversed(self.patches):
             p.stop()
@@ -1030,6 +1054,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
         ]
+        self.runner_threads = _track_team_turn_threads(self.patches)
         for p in self.patches:
             p.start()
         followup_outbox._bump_cache()
@@ -1038,6 +1063,8 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.board.available_models = Mock(return_value=[])
 
     def tearDown(self):
+        for thread in self.runner_threads:
+            thread.join()
         self.board.server_close()
         for p in reversed(self.patches):
             p.stop()
@@ -1694,7 +1721,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             self.assertEqual(role['id'], '2-2')
             if '终验门禁驳回单' in instruction:
                 rework_instructions.append(instruction)
-                return '<tower-delegate to="2-1" mode="ops">执行覆盖安装和重启，回传命令及结果</tower-delegate>', None
+                return '<tower-delegate to="2-1" mode="ops" effort="high">执行覆盖安装和重启，回传命令及结果</tower-delegate>', None
             if '执行反馈' in instruction:
                 if rework_instructions:
                     return '已核对专职执行者的安装、重启回执及健康检查。', None
@@ -1763,7 +1790,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                         return install_receipt, None
                     if '终验门禁驳回单' in instruction:
                         rework_instructions.append(instruction)
-                        return '<tower-delegate to="2-1" mode="ops">补做覆盖安装与重启并回传原始回执</tower-delegate>', None
+                        return '<tower-delegate to="2-1" mode="ops" effort="high">补做覆盖安装与重启并回传原始回执</tower-delegate>', None
                     if '执行反馈' in instruction:
                         return (final_draft if rework_instructions else draft), None
                     if check_health:
@@ -2312,6 +2339,286 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertIsNotNone(meta_cont)
         self.assertEqual(meta_cont['gate_tier'], 'full')
         self.assertEqual(len(cont_seen[0]), 3)
+
+    def test_tower_spec_extracted_persisted_stripped_and_injected_into_workers(self):
+        sid = '89d58c1d-0000-4000-8000-000000000401'
+        cfg = teams.tiered_dev_preset()
+        self._init_session(sid, cfg)
+        seen_prompts = []
+
+        def worker(role, full_prompt, instruction):
+            seen_prompts.append((role['id'], role.get('action_mode'), full_prompt))
+            if role['id'] == '3-1':
+                if '执行反馈' in instruction:
+                    return '全部按施工契约完成交付。', None
+                return (
+                    '<tower-spec>\n接口契约：foo(x) -> int\n边界：禁止修改 bar.py\n</tower-spec>\n'
+                    '收到，已拆解施工契约并派单。\n'
+                    '<tower-delegate to="2-1" mode="code">实现 foo</tower-delegate>'
+                    '<tower-delegate to="2-2" mode="review">按契约审查</tower-delegate>',
+                    None,
+                )
+            if role['id'] == '2-1':
+                (self.repo / 'app.py').write_text('VAL = 1\n\ndef foo(x):\n    return int(x)\n', encoding='utf-8')
+                return '已完成 foo 实现。', None
+            return '审查通过。<tower-verdict status="PASS">PASS</tower-verdict>', None
+
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+        }):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='@3-1 设计并实现 foo 接口', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        spec_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'spec']
+        self.assertEqual(len(spec_entries), 1)
+        self.assertIn('接口契约：foo(x) -> int', spec_entries[0]['text'])
+        self.assertGreater(spec_entries[0]['meta']['turn_start_seq'], 0)
+
+        code_prompts = [p for rid, mode, p in seen_prompts if rid == '2-1' and mode == 'code']
+        review_prompts = [p for rid, mode, p in seen_prompts if rid == '2-2' and mode == 'review']
+        self.assertEqual(len(code_prompts), 1)
+        self.assertEqual(len(review_prompts), 1)
+        self.assertIn('本轮架构施工契约', code_prompts[0])
+        self.assertIn('接口契约：foo(x) -> int', code_prompts[0])
+        self.assertIn('本轮架构施工契约', review_prompts[0])
+        self.assertIn('边界：禁止修改 bar.py', review_prompts[0])
+
+        transcript = team_orchestrator.read_team_transcript(self.board, sid)
+        msgs = transcript.get('messages', []) if isinstance(transcript, dict) else transcript[0]
+        for msg in msgs:
+            self.assertNotIn('<tower-spec>', msg.get('text') or '')
+            self.assertNotIn('接口契约：foo(x) -> int', msg.get('text') or '')
+
+    def test_routine_ops_demotes_2_1_to_1_2_unless_explicit_high_tier(self):
+        cfg = teams.tiered_dev_preset()
+        roles = {r['id']: r for r in teams.active_roles(cfg)}
+
+        # Unit checks on _route_dynamic_delegation
+        routine_item = (roles['2-1'], '运行部署脚本', False, None, False, None, {}, {'action_mode': 'ops'})
+        routed_routine = team_orchestrator._route_dynamic_delegation(routine_item, '3-1', '2-2', team_cfg=cfg)
+        self.assertEqual(routed_routine['id'], '1-2')
+        self.assertEqual(routed_routine['action_mode'], 'ops')
+        self.assertEqual(routed_routine['effort'], 'medium')
+        self.assertEqual(routed_routine.get('ops_demoted_from'), '2-1')
+
+        high_effort_item = (roles['2-1'], '深层排障', False, 'high', False, None, {}, {'action_mode': 'ops'})
+        routed_high = team_orchestrator._route_dynamic_delegation(high_effort_item, '3-1', '2-2', team_cfg=cfg)
+        self.assertEqual(routed_high['id'], '2-1')
+        self.assertNotIn('ops_demoted_from', routed_high)
+
+        high_level_item = (roles['2-1'], '深层排障', False, None, False, None, {}, {'action_mode': 'ops', 'level': '2-1'})
+        routed_level = team_orchestrator._route_dynamic_delegation(high_level_item, '3-1', '2-2', team_cfg=cfg)
+        self.assertEqual(routed_level['id'], '2-1')
+        self.assertNotIn('ops_demoted_from', routed_level)
+
+        # End-to-end single-step & parallel-batch execution respect demoted 1-2
+        sid = '89d58c1d-0000-4000-8000-000000000402'
+        self._init_session(sid, cfg)
+        executed = []
+
+        def worker(role, full_prompt, instruction):
+            executed.append((role['id'], role['mention'], role.get('effort'), role.get('ops_demoted_from'), role.get('action_mode')))
+            if role['id'] == '3-1':
+                if '执行反馈' in instruction:
+                    return '全部操作执行完毕。', None
+                return (
+                    '<tower-delegate to="2-1" mode="ops">执行标准部署校验</tower-delegate>'
+                    '<tower-delegate to="1-2" mode="research">同时核查配置</tower-delegate>',
+                    None,
+                )
+            return '执行完成', None
+
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+        }):
+            team_orchestrator.start_team_turn(
+                self.board, sid, prompt='@3-1 执行常规部署校验并核查配置', worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        ops_calls = [item for item in executed if item[4] == 'ops']
+        self.assertEqual(ops_calls, [('1-2', '1-2', 'medium', '2-1', 'ops')])
+        handoffs = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'handoff' and e['meta'].get('action_mode') == 'ops']
+        self.assertEqual(len(handoffs), 1)
+        self.assertEqual(handoffs[0]['meta']['to_mention'], '1-2')
+        self.assertEqual(handoffs[0]['meta'].get('ops_demoted_from'), '2-1')
+
+    def test_review_auto_diff_warm_reuse_and_micro_rework_effort_downgrade(self):
+        sid = '89d58c1d-0000-4000-8000-000000000403'
+        cfg = teams.tiered_dev_preset()
+        # Use codex for 2-2 in this test so model/effort downgrade reuses the exact
+        # same worker session without Antigravity direct-bridge model-switch rotation.
+        for r in cfg['roles']:
+            if r['id'] == '2-2':
+                r.update(host='codex', harness='cli', model='gpt-6.2-sol', effort='high')
+        self._init_session(sid, cfg)
+        turn_seq = teams.append_ledger_entry(sid, 'user', '实现功能并严格审查')
+        review_calls = []
+        round_state = {'code_n': 0}
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == '3-1':
+                n = round_state['code_n']
+                if n == 0:
+                    return '<tower-delegate to="2-1" mode="code">初始实现</tower-delegate>', None
+                if '评审结论：REVISE' in instruction and n == 1:
+                    return '<tower-delegate to="2-1" mode="code">微调边界 2 行</tower-delegate>', None
+                if '评审结论：REVISE' in instruction and n == 2:
+                    return '<tower-delegate to="2-1" mode="code">大面积重构 90 行</tower-delegate>', None
+                if '已完成微调' in instruction or '已完成大面积重构' in instruction or '已完成初始实现' in instruction:
+                    return '<tower-delegate to="2-2" mode="review">审查最新改动</tower-delegate>', None
+                return '全部实现与复审均通过。', None
+
+            if role['id'] == '2-1':
+                round_state['code_n'] += 1
+                n = round_state['code_n']
+                if n == 1:
+                    (self.repo / 'app.py').write_text('VAL = 2\n\ndef compute(x):\n    return x + 1\n', encoding='utf-8')
+                    return '已完成初始实现。', 'w-coder-1'
+                if n == 2:
+                    (self.repo / 'app.py').write_text('VAL = 2\n\ndef compute(x):\n    return max(0, x + 1)\n', encoding='utf-8')
+                    return '已完成微调。', 'w-coder-1'
+                big_body = '\n'.join(f'LINE_{i} = {i}' for i in range(95))
+                (self.repo / 'app.py').write_text(f'VAL = 2\n{big_body}\n', encoding='utf-8')
+                return '已完成大面积重构。', 'w-coder-1'
+
+            self.assertEqual(role['id'], '2-2')
+            review_calls.append({
+                'effort': role.get('effort'),
+                'session_policy': role.get('session_policy'),
+                'binding_id': role.get('worker_binding_role_id'),
+                'prompt': full_prompt,
+            })
+            if len(review_calls) < 3:
+                return '发现边界缺陷 <tower-verdict status="REVISE">REVISE</tower-verdict>', 'w-reviewer-pinned'
+            return '复核通过 <tower-verdict status="PASS">PASS</tower-verdict>', 'w-reviewer-pinned'
+
+        lead_role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+        }):
+            outcome = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, lead_role, '实现功能并严格审查',
+                user_goal='实现功能并严格审查', turn_start_seq=turn_seq, worker_executor=worker,
+            )
+        self.assertEqual(outcome, 'completed')
+        self.assertEqual(len(review_calls), 3)
+
+        # 1st review: cold fresh @ high with full turn diff
+        r1, r2, r3 = review_calls
+        self.assertEqual(r1['effort'], 'high')
+        self.assertEqual(r1['session_policy'], 'fresh')
+        self.assertIn('本单精准代码差异包', r1['prompt'])
+        self.assertIn('def compute(x):', r1['prompt'])
+        self.assertNotIn('同轮热复审纪律', r1['prompt'])
+
+        # 2nd review (micro rework <=3 files, <=80 lines): warm reuse + same binding + medium effort
+        self.assertEqual(r2['session_policy'], 'reuse_within_turn')
+        self.assertEqual(r2['binding_id'], r1['binding_id'])
+        self.assertEqual(r2['effort'], 'medium')
+        self.assertIn('同轮热复审纪律', r2['prompt'])
+        self.assertIn('本单精准代码差异包', r2['prompt'])
+        self.assertIn('max(0, x + 1)', r2['prompt'])
+        self.assertNotIn('已完成初始实现', r2['prompt'])
+
+        # 3rd review (large rework >80 lines): still warm reuse + same binding, stays high effort
+        self.assertEqual(r3['session_policy'], 'reuse_within_turn')
+        self.assertEqual(r3['binding_id'], r1['binding_id'])
+        self.assertEqual(r3['effort'], 'high')
+        self.assertIn('同轮热复审纪律', r3['prompt'])
+        self.assertIn('LINE_90 = 90', r3['prompt'])
+
+    def test_stage_soft_gate_pauses_at_wave_closure_and_resets_on_resume(self):
+        cfg = teams.tiered_dev_preset()
+        lead_role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+
+        # A) Uncached tokens >= STAGE_SOFT_GATE_UNCACHED_TOKENS pauses with stage_budget
+        sid_tok = '89d58c1d-0000-4000-8000-000000000404'
+        self._init_session(sid_tok, cfg)
+        turn_seq = teams.append_ledger_entry(sid_tok, 'user', '执行多阶段研发任务')
+        call_n = {'n': 0}
+
+        def tok_worker(role, full_prompt, instruction):
+            call_n['n'] += 1
+            if role['id'] == '3-1':
+                if call_n['n'] == 1:
+                    return '<tower-delegate to="2-1" mode="code">第一波编码</tower-delegate>', 'w-lead'
+                return '<tower-delegate to="1-2" mode="ops">第二波验证</tower-delegate>', 'w-lead'
+            return '第一波编码完成', 'w-coder'
+
+        def fake_metrics(board, worker_sid, **kwargs):
+            if worker_sid == 'w-coder':
+                return {'duration_ms': 1000, 'input_tokens': 3_600_000, 'cache_write_tokens': 0}
+            return {'duration_ms': 500, 'input_tokens': 10_000, 'cache_write_tokens': 0}
+
+        with patch.object(team_orchestrator, '_extract_step_turn_metrics', side_effect=fake_metrics):
+            outcome = team_orchestrator._run_dynamic_flow(
+                self.board, sid_tok, cfg, lead_role, '执行多阶段研发任务',
+                user_goal='执行多阶段研发任务', turn_start_seq=turn_seq, worker_executor=tok_worker,
+            )
+        self.assertEqual(outcome, 'paused_checkpoint')
+        cp = teams.public_session_info(sid_tok)['checkpoint']
+        self.assertEqual(cp['kind'], 'hop_limit_guard')
+        self.assertEqual(cp['hop_limit_kind'], 'stage_budget')
+        self.assertGreaterEqual(cp['stage_uncached_tokens'], team_orchestrator.STAGE_SOFT_GATE_UNCACHED_TOKENS)
+        self.assertIn('累计非缓存输入', cp['reason'])
+        self.assertIn('@1-2', cp['reason'])
+
+        # B) Duration >= STAGE_SOFT_GATE_DURATION_SECS pauses and resets cleanly on resume
+        sid_dur = '89d58c1d-0000-4000-8000-000000000405'
+        self._init_session(sid_dur, cfg)
+        dur_seq = teams.append_ledger_entry(sid_dur, 'user', '@3-1 长耗时任务')
+        mono_clock = {'t': 1000.0}
+
+        def fake_monotonic():
+            mono_clock['t'] += 1.0
+            return mono_clock['t']
+
+        dur_step = {'n': 0}
+
+        def dur_worker(role, full_prompt, instruction):
+            dur_step['n'] += 1
+            if role['id'] == '3-1':
+                if dur_step['n'] == 1:
+                    return '<tower-delegate to="2-1" mode="code">第一阶段实现</tower-delegate>', None
+                if dur_step['n'] == 3:
+                    return '<tower-delegate to="1-2" mode="ops">第二阶段验证</tower-delegate>', None
+                return '全部阶段执行完毕。', None
+            if role['id'] == '2-1':
+                mono_clock['t'] += team_orchestrator.STAGE_SOFT_GATE_DURATION_SECS + 60.0
+                return '第一阶段完成', None
+            return '第二阶段完成', None
+
+        with patch.object(team_orchestrator.time, 'monotonic', side_effect=fake_monotonic):
+            dur_outcome = team_orchestrator._run_dynamic_flow(
+                self.board, sid_dur, cfg, lead_role, '长耗时任务',
+                user_goal='长耗时任务', turn_start_seq=dur_seq, worker_executor=dur_worker,
+            )
+        self.assertEqual(dur_outcome, 'paused_checkpoint')
+        paused_info = teams.public_session_info(sid_dur)
+        paused_cp = paused_info['checkpoint']
+        self.assertEqual(paused_cp['hop_limit_kind'], 'stage_budget')
+        self.assertGreaterEqual(paused_cp['stage_exec_secs'], team_orchestrator.STAGE_SOFT_GATE_DURATION_SECS)
+
+        # Resume from stage_budget checkpoint: resets stage accumulators and finishes cleanly
+        teams.update_team_state(sid_dur, status='paused_checkpoint')
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+        }):
+            team_orchestrator.start_team_turn(
+                self.board, sid_dur, resume_checkpoint=True, worker_executor=dur_worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid_dur)))
+        done_info = teams.public_session_info(sid_dur)
+        self.assertEqual(done_info['status'], 'idle')
+        self.assertIsNone(done_info['checkpoint'])
+        self.assertIsNone(done_info['last_error'])
+        self.assertTrue(any(
+            e['entry_kind'] == 'role_reply' and '全部阶段执行完毕。' in e['text']
+            for e in teams.list_ledger_entries(sid_dur)
+        ))
 
 
 if __name__ == '__main__':

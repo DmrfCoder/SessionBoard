@@ -1,0 +1,20 @@
+.mermaid-scratch {
+  position: absolute;
+  top: 0;
+  left: -100000px;
+  visibility: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-size: 14px;
+}
+
+.mermaid-scratch svg,
+.mermaid-scratch .label,
+.mermaid-scratch .messageText {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+/* Cytoscape uses this rule for diagrams such as mind maps. */
+.__________cytoscape_container {
+  position: relative;
+}

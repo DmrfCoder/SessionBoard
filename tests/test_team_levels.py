@@ -1,4 +1,5 @@
 """Focused regressions for the role ladder and its delegation protocol."""
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import sqlite3
@@ -135,6 +136,7 @@ class TeamLevelTests(unittest.TestCase):
         for customized in (False, True):
             with self.subTest(customized=customized):
                 legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
+                legacy.pop('research_route')
                 legacy['entry_role'] = '2-2'
                 legacy['roles'][1] = dict(self.roles['2-2'], prompt=teams._TIERED_DEV_V3_FACTORY_TRIAGE_PROMPT_NORMALIZED)
                 if customized:
@@ -248,7 +250,7 @@ class TeamLevelTests(unittest.TestCase):
         teams.enable_team_session(self.sid, snapshot)
         teams.save_catalog({'presets': [dict(self.cfg, description='新模板描述', max_hops=30)]})
         for overrides in (
-            None, [], {'roles': None}, {'roles': {'2-2': []}}, {'final_gate': []},
+            None, [], {'roles': None}, {'roles': {'2-2': []}}, {'final_gate': []}, {'research_route': []},
             {'role_order': '2-2'}, {'role_order': [{}]}, {'roles': {'missing': {'enabled': True}}},
             {'roles': {'2-2': {'mention': None}}},
         ):
@@ -299,6 +301,8 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual((preset['max_hops'], preset['max_revisions'], preset['max_role_cycles']), (20, 2, 3))
         self.assertEqual(preset['final_gate'], teams.DEFAULT_FINAL_GATE)
         self.assertIsNot(preset['final_gate'], teams.DEFAULT_FINAL_GATE)
+        self.assertEqual(preset['research_route'], teams.TIERED_DEV_DEFAULT_RESEARCH_ROUTE)
+        self.assertEqual(teams.daily_dev_preset()['research_route'], teams.DEFAULT_RESEARCH_ROUTE)
         expected = {
             '3-1': ('antigravity', 'auto', 'gemini-4-neon-xhigh', 'xhigh', 'write', '#1e3a8a'),
             '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'write', '#7c3aed'),
@@ -315,6 +319,55 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(self.roles['2-2']['archive_mode'], 'auto')
         self.assertEqual(self.roles['qa']['archive_mode'], 'read_only')
         self.assertTrue(self.roles['qa']['optional'])
+
+    def test_shipped_tiered_qa_delegates_to_its_own_members(self):
+        shipped = teams.load_default_team_catalog()
+        self.assertEqual(shipped['presets'][0], self.cfg)
+        qa_prompt = self.roles['qa']['prompt']
+        self.assertIn('常规脚本回测交给 @1-2，复杂部署与深层排障交给 @2-1', qa_prompt)
+        self.assertNotIn('@ops', qa_prompt)
+        for requirement in ('.ui-audit/', '严禁修改业务源码', '用完云真机必须核验归还'):
+            self.assertIn(requirement, qa_prompt)
+        daily_qa = next(role for role in teams.daily_dev_preset()['roles'] if role['id'] == 'qa')
+        self.assertIn('服务端与开发机全链路脚本回测交给 @ops', daily_qa['prompt'])
+
+    def test_research_route_preserves_session_overrides_during_preset_edits(self):
+        route = dict(self.cfg['research_route'], host='codex', harness='cli', model='  custom-model  ')
+        expected = dict(route, model='custom-model')
+        self.assertEqual(teams.validate_team_config(dict(self.cfg, research_route=route))['research_route'], expected)
+        public = teams.enable_team_session(self.sid, dict(self.cfg, research_route=route))
+        self.assertEqual(public['research_route'], expected)
+        self.assertEqual(self._stored_config()['_session_overrides'], {
+            'research_route': {'host': 'codex', 'harness': 'cli', 'model': 'custom-model'},
+        })
+
+        baseline = self._replace_tiered_baseline(research_route=dict(self.cfg['research_route'], effort='max'))
+        expected['effort'] = 'max'
+        self.assertEqual(teams.public_session_info(self.sid)['research_route'], expected)
+        draft = dict(baseline, max_hops=24)
+        draft.pop('research_route')
+        self.assertEqual(teams.update_team_session_config(self.sid, draft)['research_route'], expected)
+
+    def test_normalize_research_route(self):
+        for raw in (None, [], {'mode': 'invalid', 'host': [], 'harness': 3, 'model': 99, 'effort': 'ultra'}):
+            with self.subTest(raw=raw):
+                self.assertEqual(teams.normalize_research_route(raw), teams.DEFAULT_RESEARCH_ROUTE)
+        for effort in ('', 'low', 'medium', 'high', 'xhigh', 'max'):
+            with self.subTest(effort=effort):
+                route = {'mode': 'custom', 'host': 'codex', 'harness': 'cli', 'model': 'x' * 130, 'effort': effort}
+                self.assertEqual(teams.normalize_research_route(route), dict(route, model='x' * 120))
+
+    def test_legacy_session_inherits_research_route_only_when_absent(self):
+        for explicit_route in (None, dict(teams.DEFAULT_RESEARCH_ROUTE)):
+            with self.subTest(explicit_route=explicit_route):
+                legacy = dict(self.cfg)
+                if explicit_route is None:
+                    legacy.pop('research_route')
+                else:
+                    legacy['research_route'] = explicit_route
+                self._store_legacy_config(legacy)
+                expected = explicit_route if explicit_route is not None else self.cfg['research_route']
+                self.assertEqual(teams.public_session_info(self.sid)['research_route'], expected)
 
     def test_tiered_migration_preserves_existing_and_custom_presets(self):
         catalog = teams.load_catalog()
@@ -364,10 +417,11 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_tiered_v2_only_migrates_the_unchanged_v1_factory_preset(self):
         teams.load_catalog()
-        for customization in ('none', 'entry', 'prompt', 'coordinator', 'other-role', 'deleted'):
+        for customization in ('none', 'entry', 'prompt', 'coordinator', 'other-role', 'research-route', 'deleted'):
             with self.subTest(customization=customization):
                 legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
                 legacy.pop('entry_role')
+                legacy.pop('research_route')
                 if customization == 'entry':
                     legacy['entry_role'] = '3-1'
                 elif customization == 'prompt':
@@ -376,6 +430,8 @@ class TeamLevelTests(unittest.TestCase):
                     legacy['coordinator_role'] = '2-1'
                 elif customization == 'other-role':
                     legacy['roles'][2]['effort'] = 'medium'
+                elif customization == 'research-route':
+                    legacy['research_route'] = dict(teams.DEFAULT_RESEARCH_ROUTE)
                 conn = teams._open_db(write=True)
                 try:
                     with conn:
@@ -389,16 +445,20 @@ class TeamLevelTests(unittest.TestCase):
                 preset = next((p for p in teams.load_catalog()['presets'] if p['id'] == 'tiered-dev'), None)
                 if customization == 'none':
                     self.assertEqual(preset, self.cfg)
+                elif customization == 'research-route':
+                    self.assertEqual(preset, dict(self.cfg, research_route=legacy['research_route']))
                 elif customization == 'deleted':
                     self.assertIsNone(preset)
                 else:
                     legacy.setdefault('entry_role', legacy['coordinator_role'])
+                    legacy.setdefault('research_route', teams.DEFAULT_RESEARCH_ROUTE)
                     self.assertEqual(preset, legacy)
 
     def test_tiered_v1_factory_limit_and_entry_migrate_together(self):
         teams.reset_seed_catalog()
         legacy = teams.validate_team_config(teams._tiered_dev_v1_preset())
         legacy.pop('entry_role')
+        legacy.pop('research_route')
         legacy['max_role_cycles'] = 6
         legacy['final_gate']['effort'] = 'xhigh'
         operator = next(role for role in legacy['roles'] if role['id'] == 'operator')
@@ -609,22 +669,36 @@ class TeamLevelTests(unittest.TestCase):
             self.sid, self.cfg, triage, '按任务结构评估分流', allow_delegation=True, is_coordinator=True,
         )
         first_line = p_first.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
-        for content in (triage['prompt'], first_line):
-            for phrase in (
-                '任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）',
-                '① 强串行 + 轻执行 + 低风险',
-                '② 强串行 + 重体力/高噪音/专职通道',
-                '③ 可并行 + 局部只读/验证',
-                '④ 可并行写码或高风险跨模块契约',
-                '压平 2–3 波并行闭环',
-            ):
-                self.assertIn(phrase, content)
+        for phrase in (
+            '任务结构三维四象限（可并行度 × 执行杠杆 × 风险独立性）',
+            '① 强串行 + 轻执行 + 低风险',
+            '② 强串行 + 重体力/高噪音/专职通道',
+            '③ 可并行 + 局部只读/验证',
+            '④ 可并行写码或高风险跨模块契约',
+            '压平 2–3 波并行闭环',
+        ):
+            self.assertIn(phrase, first_line)
+            self.assertEqual(p_first.count(phrase), 1)
 
         p_arch, _ = teams.build_worker_prompt_with_delta(
             self.sid, self.cfg, self.roles['3-1'], '接管并行重构', allow_delegation=True, is_coordinator=True,
         )
-        for content in (self.roles['3-1']['prompt'], p_arch):
-            self.assertIn('铁证即止停止条件与已知锚点，要求精简回传', content)
+        self.assertEqual(p_arch.count('铁证即止停止条件与已知锚点，要求精简回传'), 1)
+
+    def test_tiered_coordinator_prompts_remove_long_duplicate_protocols(self):
+        for rid, title, minimum_reduction in (
+            ('2-2', '一线首接协议', 900), ('3-1', '架构总控协议', 550),
+        ):
+            with self.subTest(role=rid):
+                role = self.roles[rid]
+                previous = dict(role, prompt=teams._TIERED_DEV_PRE_V9_FACTORY_PROMPTS[rid][-1])
+                options = {'allow_delegation': True, 'is_coordinator': True}
+                before, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, previous, '统筹任务', **options)
+                after, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, role, '统筹任务', **options)
+                self.assertGreaterEqual(len(before) - len(after), minimum_reduction)
+                block = after.split(f'{title}：', 1)[1].split('\n\n', 1)[0]
+                overlap = SequenceMatcher(None, role['prompt'], block, autojunk=False).find_longest_match()
+                self.assertLess(overlap.size, 50)
 
     def test_role_ladder_prompt_delegates_research_heavy_operations_and_slice_review(self):
         triage = self.roles['2-2']
@@ -632,16 +706,15 @@ class TeamLevelTests(unittest.TestCase):
             self.sid, self.cfg, triage, '审查外部会话的部署日志', allow_delegation=True, is_coordinator=True,
         )
         first_line = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
-        for content in (triage['prompt'], first_line):
-            for rule in (
-                '已知事实且无需跨会话翻长日志',
-                '1–2 条轻量只读命令即可核清的状态/配置核查',
-                '跨多模块或全仓定位',
-                '<tower-delegate to="1-2" mode="research">',
-                '并发拆多张 @1-2 mode="research" 分片',
-                '严禁一线主控长时间自行翻查原始日志或扫全仓',
-            ):
-                self.assertIn(rule, content)
+        for rule in (
+            '已知事实且无需跨会话翻长日志',
+            '1–2 条轻量只读命令即可核清的状态/配置核查',
+            '跨多模块或全仓定位',
+            '<tower-delegate to="1-2" mode="research">',
+            '并发拆多张 @1-2 mode="research" 分片',
+            '严禁一线主控长时间自行翻查原始日志或扫全仓',
+        ):
+            self.assertIn(rule, first_line)
         daily_lead = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'lead')
         for content in (prompt, daily_lead['prompt']):
             for rule in ('本机安装、服务重启、打包构建部署与并发合龙构建', '独立原始回执',
@@ -653,6 +726,9 @@ class TeamLevelTests(unittest.TestCase):
         )
         self.assertIn('切片审查只检查工单所列 scope 的差异与关联测试', reviewer_prompt)
         self.assertIn('同波全绿回归的原始回执', reviewer_prompt)
+        self.assertIn('只读 git diff 与 scope 改动文件及直接关联测试', reviewer_prompt)
+        self.assertIn('PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点', reviewer_prompt)
+        self.assertNotIn('一线首接协议', reviewer_prompt)
 
     def test_first_line_prompt_requires_escalation_for_multi_stage_work(self):
         triage = self.roles['2-2']
@@ -660,14 +736,13 @@ class TeamLevelTests(unittest.TestCase):
             self.sid, self.cfg, triage, '规划配置校验模块', allow_delegation=True, is_coordinator=True,
         )
         protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
-        for text in (triage['prompt'], protocol):
-            for rule in ('零派单', '1–2 文件小', '既有单一模块', '单路编码', '新增独立模块', '跨模块接口契约',
-                         '核心实现与入口接入等多路编码并分别审查验收', '多方向并行拆分', '高风险不确定需求',
-                         '首棒已能判断时立即交棒', '最多做 1 步简短只读摸底，最迟下一棒交棒',
-                         '禁止自行派发编码或同身份审查工单', '<tower-delegate to="3-1" escalate="true">',
-                         '已验证事实、关键文件路径、模块边界'):
-                self.assertIn(rule, text)
-        self.assertIn('由 @3-1 以 mode="review" 委派你独立只读审查', triage['prompt'])
+        for rule in ('零派单', '1–2 文件小', '既有单一模块', '单路编码', '新增独立模块', '跨模块接口契约',
+                     '核心实现与入口接入等多路编码并分别审查验收', '多方向并行拆分', '高风险不确定需求',
+                     '首棒已能判断时立即交棒', '最多做 1 步简短只读摸底，最迟下一棒交棒',
+                     '禁止自行派发编码或同身份审查工单', '<tower-delegate to="3-1" escalate="true">',
+                     '已验证事实、关键文件路径、模块边界',
+                     '由 @3-1 以 mode="review" 委派你独立只读审查'):
+            self.assertIn(rule, protocol)
 
     def test_architect_prompt_flattens_waves_and_differentiates_tiers(self):
         architect = self.roles['3-1']
@@ -675,17 +750,16 @@ class TeamLevelTests(unittest.TestCase):
             self.sid, self.cfg, architect, '接管跨模块重构', allow_delegation=True, is_coordinator=True,
         )
         protocol = prompt.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
-        for content in (architect['prompt'], protocol):
-            for rule in (
-                '严禁自己重做长耗时串行全仓扫读',
-                '直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波',
-                '并发派出多张 @1-2 mode="research" 分片调研',
-                '常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium）',
-                '将 @2-1（high）保留给核心实现、复杂重构与深层排障',
-                '独立只读 @2-2 mode="review"（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）',
-                '与 @1-2 mode="ops" 回归验证在同一波并发派出',
-            ):
-                self.assertIn(rule, content)
+        for rule in (
+            '严禁自己重做长耗时串行全仓扫读',
+            '直接并发派发多路互不重叠的 @2-1 编码分片（标注 slice 与 scope），将串行波次压平在 2–3 波',
+            '并发派出多张 @1-2 mode="research" 分片调研',
+            '常规回归运行、构建/脚本检查与边界清晰的 1–2 文件小改交 @1-2（medium）',
+            '将 @2-1（high）保留给核心实现、复杂重构与深层排障',
+            '独立只读 @2-2 mode="review"（跨 3+ 模块或 2+ 并行编码分片时按边界拆为并发审查分片）',
+            '与 @1-2 mode="ops" 回归验证在同一波并发派出',
+        ):
+            self.assertIn(rule, protocol)
 
     def test_level_mention_matches_only_full_token(self):
         light = self.roles['1-2']
@@ -725,11 +799,16 @@ class TeamLevelTests(unittest.TestCase):
     def test_route_modes_and_effort(self):
         route = orchestrator._apply_level_and_mode_routing
         light, dev, reviewer = (self.roles[key] for key in ('1-2', '2-1', '2-2'))
-        research = route(light, action_mode='research')
+        research = route(light, action_mode='research', team_cfg=self.cfg)
         self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research', host='antigravity',
                                         harness='auto', model='gemini-4-neon-medium', effort='medium',
                                         permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
-                                        phase_label='只读调研', worker_binding_role_id='1-2#research'))
+                                        phase_label='只读调研', worker_binding_role_id='1-2#research',
+                                        research_route_applied=self.cfg['research_route']))
+        default_research = route(light, action_mode='research')
+        self.assertEqual(default_research, dict(light, effective_level='1-2', action_mode='research',
+                                                permission_mode='read_only', archive_mode='read_only',
+                                                session_policy='fresh', phase_label='只读调研'))
         self.assertNotIn('worker_binding_role_id', route(reviewer, action_mode='research'))
         down = route(dev, level_override='1-2', action_mode='code')
         self.assertEqual((down['effort'], down['effective_level'], down['phase_label']), ('medium', '1-2', '轻量修改'))
@@ -1279,7 +1358,7 @@ class TeamLevelTests(unittest.TestCase):
             if role['id'] == '3-1':
                 if instruction == '排障并审查':
                     return (
-                        '<tower-delegate to="2-1" mode="ops">排障</tower-delegate>'
+                        '<tower-delegate to="2-1" mode="ops" effort="high">排障</tower-delegate>'
                         '<tower-delegate to="2-1" mode="review">自审</tower-delegate>'
                         '<tower-delegate to="2-2" mode="review">独立审查</tower-delegate>', None,
                     )
@@ -1338,7 +1417,7 @@ class TeamLevelTests(unittest.TestCase):
         def worker(role, prompt, instruction):
             if role['id'] == '3-1':
                 return (
-                    '<tower-delegate to="2-1" mode="ops" parallel="false">排障</tower-delegate>'
+                    '<tower-delegate to="2-1" mode="ops" effort="high" parallel="false">排障</tower-delegate>'
                     '<tower-delegate to="1-2" mode="research" level="2-1">调研</tower-delegate>'
                     '<tower-delegate to="2-1" mode="review">自审</tower-delegate>', None,
                 )
@@ -1549,6 +1628,92 @@ class TeamLevelTests(unittest.TestCase):
                 resolved = {r['id']: r['prompt'] for r in teams.get_team_session(self.sid)['config']['roles']}
                 self.assertEqual(resolved['2-2'], triage['prompt'] if custom_triage else self.roles['2-2']['prompt'])
                 self.assertEqual(resolved['3-1'], arch['prompt'] if custom_arch else self.roles['3-1']['prompt'])
+
+    def test_tiered_v9_migrates_factory_prompts_and_only_fills_missing_route(self):
+        teams.reset_seed_catalog()
+        marker = 'seed_tiered_dev_v9'
+        custom_route = {'mode': 'custom', 'host': 'codex', 'harness': 'cli', 'model': 'custom-model', 'effort': ''}
+        for version, custom in ((6, False), (7, False), (8, False), (8, True)):
+            with self.subTest(version=version, custom=custom):
+                legacy = teams.validate_team_config(self.cfg)
+                legacy.pop('research_route')
+                if custom:
+                    legacy['research_route'] = custom_route
+                expected_prompts = {}
+                for role in legacy['roles']:
+                    rid = role['id']
+                    previous = teams._TIERED_DEV_PRE_V9_FACTORY_PROMPTS.get(rid)
+                    if not previous:
+                        continue
+                    role['prompt'] = previous[0 if rid == 'qa' else version - 6]
+                    if custom:
+                        role['prompt'] += ' 用户自定义'
+                    expected_prompts[rid] = role['prompt'] if custom else self.roles[rid]['prompt']
+                self._store_preset_before_migration(legacy, (marker,))
+                self._store_legacy_config(legacy)
+                stored = teams.load_catalog()['presets'][0]
+                resolved = teams.get_team_session(self.sid)['config']
+                for config in (stored, resolved):
+                    self.assertEqual(config['research_route'], custom_route if custom else self.cfg['research_route'])
+                    self.assertEqual(
+                        {role['id']: role['prompt'] for role in config['roles'] if role['id'] in expected_prompts},
+                        expected_prompts,
+                    )
+                self.assertEqual(teams.load_catalog()['presets'][0], stored)
+        self.assertNotIn('<tower-spec>', teams._TIERED_DEV_V8_FACTORY_ARCHITECT_PROMPT)
+
+    def test_extract_and_strip_spec_and_control_tag_stripping(self):
+        self.assertEqual(teams.extract_and_strip_spec(None), ('', ''))
+        self.assertEqual(teams.extract_and_strip_spec(''), ('', ''))
+        self.assertEqual(teams.extract_and_strip_spec('普通正文\n\n\n保留原文'), ('', '普通正文\n\n\n保留原文'))
+
+        raw = (
+            '开场分析\n\n'
+            '<TOWER-SPEC scope="a">\n旧契约\n</tower-spec>\n\n\n'
+            '<tower-spec>\n最终边界：tatai/core/teams.py\n红线：保持幂等\n</tower-spec>\n\n'
+            '<tower-spec>   </tower-spec>\n\n\n'
+            '收口结论'
+        )
+        spec, cleaned = teams.extract_and_strip_spec(raw)
+        self.assertEqual(spec, '最终边界：tatai/core/teams.py\n红线：保持幂等')
+        self.assertEqual(cleaned, '开场分析\n\n收口结论')
+
+        long_body = 'x' * (teams._SPEC_LIMIT + 50)
+        long_spec, long_cleaned = teams.extract_and_strip_spec(f'前文\n<tower-spec>{long_body}</tower-spec>\n后文')
+        self.assertEqual(len(long_spec), teams._SPEC_LIMIT)
+        self.assertTrue(long_spec.endswith('…'))
+        self.assertEqual(long_cleaned, '前文\n\n后文')
+
+        mixed = (
+            '正文<tower-acceptance><item key="k1">验收</item></tower-acceptance>'
+            '<tower-spec>契约块</tower-spec>尾部'
+        )
+        self.assertEqual(teams.strip_acceptance_tags(mixed), '正文尾部')
+        self.assertEqual(teams.clean_display_reply(mixed), '正文尾部')
+
+    def test_latest_turn_spec_scoping_and_delta_skips_spec(self):
+        self.assertEqual(teams.latest_turn_spec('missing-session'), '')
+        teams.enable_team_session(self.sid, self.cfg)
+        self.assertEqual(teams.latest_turn_spec(self.sid), '')
+
+        s1 = teams.append_ledger_entry(self.sid, 'spec', '  契约一  ')
+        u1 = teams.append_ledger_entry(self.sid, 'user', '用户需求一')
+        s2 = teams.append_ledger_entry(self.sid, 'spec', '\n契约二\n')
+        r1 = teams.append_ledger_entry(self.sid, 'role_reply', '编码回执', role_id='2-1')
+
+        self.assertEqual(teams.latest_turn_spec(self.sid), '契约二')
+        self.assertEqual(teams.latest_turn_spec(self.sid, after_seq=0), '契约二')
+        self.assertEqual(teams.latest_turn_spec(self.sid, after_seq=s1), '契约二')
+        self.assertEqual(teams.latest_turn_spec(self.sid, after_seq=s2), '契约二')
+        self.assertEqual(teams.latest_turn_spec(self.sid, after_seq=r1), '')
+        self.assertGreater(u1, s1)
+
+        entries = teams.list_ledger_entries(self.sid)
+        delta = teams._summarize_delta_entries(entries)
+        self.assertIn('用户需求一', delta)
+        self.assertIn('编码回执', delta)
+        self.assertNotIn('契约一', delta)
+        self.assertNotIn('契约二', delta)
 
 
 if __name__ == '__main__':

@@ -52,7 +52,9 @@ from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_stops
 from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_followup
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
-from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree, worktree_store
+from tatai.web.handlers.worktree import (
+    antigravity_worktree_prompt, bound_worktree, restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
+)
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
 CODEX_CLI_NATIVE_STOP_HINT = '该会话正在终端命令行中运行，无法通过桌面端通道中断，请在对应终端按 Ctrl+C 停止'
@@ -1070,6 +1072,10 @@ class FollowupHandlers:
         })
 
     def handle_followup(self, session_id, *, workflow=None):
+        with worktree_gc_admission(self.server, session_id):
+            return self._handle_followup(session_id, workflow=workflow)
+
+    def _handle_followup(self, session_id, *, workflow=None):
         from tatai.core import team_orchestrator
         with self.server.lock:
             task = self.server.sessions.get(session_id) or {}
@@ -1084,7 +1090,8 @@ class FollowupHandlers:
             self.send_json(403, {'error': '该分享链接为仅查看模式，无法发送追问'})
             return
         record = bound_worktree(self.server, session_id, include_inactive=True)
-        if record and not Path(record['worktree_path']).is_dir():
+        if (record and not Path(record['worktree_path']).is_dir()
+                and not restore_cleaned_worktree_cwd(self.server, session_id, record=record)):
             self.send_json(409, {'error': '此会话的 Worktree 目录已不可用'})
             return
         if workflow is None and teams.is_team_session(session_id):

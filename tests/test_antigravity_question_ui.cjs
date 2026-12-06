@@ -435,6 +435,7 @@ test('question panel markup and CSS provide sticky header, close button, scrolli
 
 test('renderQuestions renders desktop_only question cards interactively when can_continue_from_board is true', async () => {
   const posted = [];
+  const reconciliations = [];
   const groups = [{
     kind: 'antigravity',
     id: 'desktop-699',
@@ -446,8 +447,9 @@ test('renderQuestions renders desktop_only question cards interactively when can
   const f = createInteractiveQuestionFixture({
     provider: 'antigravity',
     groups,
-    taskValues: {desktop_awaiting_question: true},
+    taskValues: {desktop_awaiting_question: true, pending_questions: groups, awaiting: 'question', awaiting_ticket: groups[0].id, needs_input: true},
   });
+  f.scope.refreshQuestions = async opts => { reconciliations.push(opts.force); };
   f.scope.fetch = async (url, opts) => {
     posted.push({url, body: JSON.parse(opts.body)});
     return {ok: true, text: async () => JSON.stringify({ok: true, resolved: true, notice: '答案已提交，已自动继承上下文继续执行'})};
@@ -468,6 +470,11 @@ test('renderQuestions renders desktop_only question cards interactively when can
   assert.equal(posted[0].url, `/api/sessions/${f.task.session_id}/questions`);
   assert.equal(posted[0].body.question_id, 'desktop-699');
   assert.deepEqual(posted[0].body.answers, {q0: '方案 A'});
+  assert.deepEqual(reconciliations, [true]);
+  assert.equal(f.scope.isDesktopQuestionAnswered(f.task.session_id, 'desktop-699'), true);
+  assert.equal(f.scope.isQuestionAnsweredLocally(f.task.session_id, 'desktop-699'), true);
+  assert.equal(f.task.pending_questions, undefined);
+  assert.equal(f.task.needs_input, undefined);
 });
 
 test('missingQuestionCardTurn reveals 补发问题卡片 on already-completed promised-card turns (Antigravity & Claude) and hides on normal turns', () => {

@@ -1032,6 +1032,26 @@ class WhitelistTest(unittest.TestCase):
             self.assertEqual(decide('POST', path, 'application/json', 16 * 1024 + 1), 413)
             self.assertEqual(decide('POST', path, 'text/plain', 2), 415)
 
+    def test_worktree_settings_require_paired_device_and_global_capability(self):
+        global_path = '/api/worktrees/settings'
+        session_path = S + '/worktree/settings'
+        payload_size = len(b'{"auto_commit_main_after_deploy":false}')
+        self.assertEqual(decide('POST', global_path, 'application/json', payload_size), 403)
+        self.assertEqual(decide('POST', global_path, 'application/json', payload_size, settings=True), 200)
+        self.assertEqual(decide('POST', global_path, 'application/json', 1024, settings=True), 200)
+        self.assertOnly('POST', session_path, 'application/json', 1024)
+        for path in (global_path, session_path):
+            self.assertEqual(decide('POST', path, 'application/json', 1025, settings=True), 413)
+            self.assertEqual(decide('POST', path, 'text/plain', 32, settings=True), 415)
+            self.assertEqual(decide('POST', path + '?extra=1', 'application/json', 32, settings=True), 400)
+            self.assertEqual(decide('DELETE', path, 'application/json', 32, settings=True), 403)
+            for mode in ('view', 'chat'):
+                decision = routes.check_share_request(
+                    'POST', path, [('content-type', 'application/json')], payload_size,
+                    mock.Mock(session_id=SID, mode=mode),
+                )
+                self.assertEqual((decision.allowed, decision.status), (False, 403), (path, mode))
+
     def test_row_get_images(self):
         self.assertOnly('GET', S + '/images/3/0')
         for bad in ('/images/a/0', '/images/1', '/images/1/2/3', '/images/-1/2'):
@@ -1190,11 +1210,13 @@ class WhitelistTest(unittest.TestCase):
             ('POST', '/api/ui-preferences', (), j, 16 * k, None),
             ('POST', '/api/worktrees/preflight', (), j, 16 * k, None),
             ('POST', '/api/worktrees/preference', (), j, 16 * k, None),
+            ('POST', '/api/worktrees/settings', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', s + '/worktree/merge-preview', (), j, 16 * k, None),
             ('POST', s + '/worktree/merge', (), j, 16 * k, None),
             ('POST', s + '/worktree/remove', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-promote', (), j, 16 * k, None),
             ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),
+            ('POST', s + '/worktree/settings', (), j, k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),

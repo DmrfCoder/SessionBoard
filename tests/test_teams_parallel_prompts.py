@@ -833,9 +833,8 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         p_arch, _ = teams.build_worker_prompt_with_delta(
             sid, tiered, tiered_by_id['3-1'], '统筹返修', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        for text in (tiered_by_id['3-1']['prompt'], p_arch):
-            self.assertIn('必交验收命令与实测证据要求', text)
-            self.assertIn('合并为一张返修工单一次性闭环', text)
+        for rule in ('必交验收命令与实测证据要求', '合并为一张返修工单一次性闭环'):
+            self.assertEqual(p_arch.count(rule), 1)
 
         # 2) Compact git diff / scoped review discipline & PASS/REVISE verdict budget
         p_triage_rev, _ = teams.build_worker_prompt_with_delta(
@@ -851,6 +850,90 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertIn('严格锚定 git diff 改动块与直接关联用例', p_daily_rev)
         self.assertIn('PASS 仅用 3–5 行确认核查范围与通过结论', p_daily_rev)
         self.assertIn('REVISE 仅列真实阻塞缺陷', p_daily_rev)
+
+    def test_worker_prompt_injects_turn_spec_review_diff_context_and_warm_reuse(self):
+        tiered = teams.tiered_dev_preset()
+        by_id = {r['id']: r for r in tiered['roles']}
+        sid = 'p-pillar1-spec-001'
+        teams.enable_team_session(sid, tiered, data_dir=self.data)
+
+        # 1) Non-coordinator receives turn_spec right after user_goal; coordinator does not
+        p_coder, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['2-1'], '实现切片 A',
+            user_goal='完成架构重构',
+            turn_spec='  文件边界：tatai/core/teams.py\n红线：幂等迁移  ',
+            is_coordinator=False,
+            data_dir=self.data,
+        )
+        self.assertIn('本轮架构施工契约（编码须严格遵循，审查须逐条对照核验）：\n文件边界：tatai/core/teams.py\n红线：幂等迁移', p_coder)
+        self.assertLess(p_coder.index('本轮用户原始总目标（最高优先级）'), p_coder.index('本轮架构施工契约'))
+        self.assertLess(p_coder.index('本轮架构施工契约'), p_coder.index('你的默认角色职责'))
+
+        p_coord, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['3-1'], '统筹',
+            user_goal='完成架构重构',
+            turn_spec='不应注入给总控',
+            review_diff_context='不应注入给非审查总控',
+            review_warm_reuse=False,
+            allow_delegation=True,
+            is_coordinator=True,
+            data_dir=self.data,
+        )
+        self.assertNotIn('本轮架构施工契约', p_coord)
+        self.assertNotIn('本单精准代码差异包', p_coord)
+        self.assertNotIn('同轮热复审纪律', p_coord)
+
+        # 2) Review worker receives review_warm_reuse + review_diff_context right after review discipline
+        p_rev, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['2-2'], '复审返修',
+            action_mode='review',
+            turn_spec='契约内容',
+            review_diff_context='diff --git a/tatai/core/teams.py b/tatai/core/teams.py\n+SPEC_TAG_RE',
+            review_warm_reuse=True,
+            is_coordinator=False,
+            data_dir=self.data,
+        )
+        self.assertIn('审查聚焦与去重纪律', p_rev)
+        self.assertIn('同轮热复审纪律：当前沿用上轮审查热会话', p_rev)
+        self.assertIn('本单精准代码差异包（系统已按归因变更自动提取，请直接从此切入审查，无需满仓盲读）：', p_rev)
+        self.assertIn('+SPEC_TAG_RE', p_rev)
+        self.assertLess(p_rev.index('审查聚焦与去重纪律'), p_rev.index('同轮热复审纪律'))
+        self.assertLess(p_rev.index('同轮热复审纪律'), p_rev.index('本单精准代码差异包'))
+
+        # 3) Coordinator with review_gate=True also receives review_diff_context when provided
+        gate_coord = dict(by_id['2-2'], review_gate=True)
+        p_gate, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, gate_coord, '终验把关',
+            review_diff_context='diff --git a/x.py b/x.py',
+            is_coordinator=True,
+            data_dir=self.data,
+        )
+        self.assertIn('本单精准代码差异包', p_gate)
+
+    def test_architect_and_coordinator_prompts_cover_spec_downshift_and_milestones(self):
+        tiered = teams.tiered_dev_preset()
+        by_id = {r['id']: r for r in tiered['roles']}
+        sid = 'p-pillars-124-001'
+        teams.enable_team_session(sid, tiered, data_dir=self.data)
+
+        p_arch, _ = teams.build_worker_prompt_with_delta(
+            sid, tiered, by_id['3-1'], '统筹多阶段交付',
+            allow_delegation=True, is_coordinator=True, data_dir=self.data,
+        )
+        arch_proto = p_arch.split('架构总控协议：', 1)[1].split('\n\n', 1)[0]
+        for rule in (
+            '<tower-spec>...</tower-spec>',
+            '文件/分片边界、核心接口与数据契约、3–5 条关键红线（并发/安全/兜底）及必交定向测试命令',
+            '测试适配、UI/CSS 微调、配置脚本、标准单模块实现、局部返修、常规部署/回归/回流（ops）',
+            '交 @1-2（medium）并发执行',
+            '严禁将常规 ops 派给 @2-1',
+            '按里程碑逐阶段推进，每阶段通过定向验证后再开启下一阶段',
+        ):
+            self.assertIn(rule, arch_proto)
+
+        delegate_proto = p_arch.split('主控拆解与委派协议', 1)[1].split('\n\n', 1)[0]
+        self.assertIn('7. 涉及多文件编码波次前，先输出精简 <tower-spec>...</tower-spec> 契约', delegate_proto)
+        self.assertIn('按里程碑逐阶段验收推进', delegate_proto)
 
 
 if __name__ == '__main__':

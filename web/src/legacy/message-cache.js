@@ -134,6 +134,7 @@ const BOARD_SNAPSHOT_MAX_TASKS=120;
 
 function slimTaskForCache(t){
   if(!t||typeof t!=='object'||!t.session_id)return null;
+  // The list badge can be cached, while pending questions require fresh data.
   const out={
     session_id:t.session_id,
     provider:t.provider||'codex',
@@ -266,8 +267,13 @@ function createBoardSnapshotCache(storage){
       if(!raw)return null;
       const parsed=JSON.parse(raw);
       if(!parsed||!Array.isArray(parsed.tasks))return null;
+      const tasks=parsed.tasks.filter(x=>x&&x.session_id);
+      for(const task of tasks){
+        delete task.pending_questions;
+        delete task.questions_connected
+      }
       return {
-        tasks:parsed.tasks.filter(x=>x&&x.session_id),
+        tasks,
         selected:typeof parsed.selected==='string'?parsed.selected:null,
         installedHosts:parsed.installedHosts&&typeof parsed.installedHosts==='object'?parsed.installedHosts:null,
         savedAt:Number(parsed.savedAt)||0,

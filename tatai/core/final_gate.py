@@ -55,6 +55,18 @@ OUTPUT_SCHEMA = _object({
 
 
 _DOC_FILE_EXTENSIONS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
+_TEST_FILE_NAME = re.compile(r'^test_.*\.py$|(?:_test|\.test|\.spec)\.')
+_HIGH_RISK_PATH = re.compile(
+    r'(?<![a-z0-9])(?:'
+    r'auth(?:entication|orization)?|oauth2?|sso|login|tokens?|jwt|permissions?|rbac|acl|polic(?:y|ies)|'
+    r'security|crypto|secrets?|credentials?|sandbox|hook[-_]bridge|'
+    r'pay|payments?|billing|checkout|wallets?|refunds?|invoices?|pricing|subscriptions?|orders?|'
+    r'team[-_]orchestrator|final[-_]gate|guards?|state[-_]machine|migrations?|schemas?|'
+    r'install[-_]app|build[-_]release|deploy(?:ment)?s?|releases?|rollbacks?|dockerfile|'
+    r'docker[-_]compose|k8s|helm|terraform'
+    r')(?![a-z0-9])'
+)
+_HIGH_RISK_DIRECTORY = re.compile(r'(?:^|/)\.github/workflows(?:/|$)')
 _DELIVERY_CLAUSE_RE = re.compile(
     r'[，,。；;！？?!\n]|(?<=\.)\s+|但是?|不过|却|并(?:且)?(?=(?:仍|尚|暂)?未|没有|还没|无法)|\bbut\b',
     re.IGNORECASE,
@@ -156,6 +168,22 @@ def _is_pure_doc_changes(changed_files):
     return bool(paths) and all(path.endswith(_DOC_FILE_EXTENSIONS) for path in paths)
 
 
+def is_high_risk_path(path):
+    """Identify production paths that require a final gate even for a small edit."""
+    path = str(path).strip().removesuffix(' (已删除/还原)').replace('\\', '/')
+    parts = path.lower().split('/')
+    name = parts[-1]
+    if name.endswith(_DOC_FILE_EXTENSIONS) or 'tests' in parts[:-1] or _TEST_FILE_NAME.search(name):
+        return False
+    # Match whole words, including camel case, so payload.py does not match pay.
+    words = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', path).lower()
+    return bool(_HIGH_RISK_PATH.search(words) or _HIGH_RISK_DIRECTORY.search('/'.join(parts)))
+
+
+def has_high_risk_changed_files(changed_files):
+    return any(is_high_risk_path(path) for path in changed_files or ())
+
+
 def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full'):
     config = teams.normalize_final_gate(team_cfg.get('final_gate'))
     coordinator = team_cfg.get('coordinator_role')
@@ -245,6 +273,8 @@ def classify_gate_mode(team_cfg, turn_ctx):
     )
 
     if changed_file_count is None or changed_lines is None:
+        return 'light' if reviewed_light_eligible else 'full'
+    if changed_file_count > 0 and has_high_risk_changed_files(turn_ctx.get('changed_files')):
         return 'light' if reviewed_light_eligible else 'full'
 
     executed_roles = turn_ctx.get('executed_roles') or ()
@@ -583,6 +613,7 @@ def _build_prompt(
         '- needs_user_waiver（非阻塞人工前置提醒）：可自动化验证与当前环境可达成实测均已通过，唯一验证缺口纯属物理设备、人工确认、独占宿主环境，或经子角色原始回执证实受限于非 debuggable 灰包/无 root 云真机/外部云控或埋点通道未响应/缺少查表权限等不可控客观条件（系统会自动直接放行回复并提醒用户确认或豁免，避免迫使主控陷入无效重复返工循环）。\n'
         '重型操作缺口优先按本规则判定：结单宣称已完成却缺少对应专职执行回执，或本轮应交付且可自动化执行的操作尚未落地，必须返回 REJECT。该缺口的 category 必须为 unmet_criterion，action_required 必须为 needs_execution；即使条目标记 requires_human=true，也严禁降级为 needs_report_fix 或 needs_user_waiver。用户明确豁免时按豁免范围核验，结单仍须如实说明执行情况。\n'
         '重型操作仅在结单如实披露未完成、对应条目 requires_human=true、可自动化执行部分均已有通过证据且唯一缺口是人工或物理设备前置条件（如解锁真机、人工扫码）时，才将 action_required 设为 needs_user_waiver。其他验证缺口可按原始回执证实的不可控环境或权限前置条件适用人工提醒，前提是结单如实披露且其余可达成验证均已通过。\n'
+        '本机客户端排队安装例外：当代码改动、单测回归、云端验证（若涉及）以及本机客户端原子打包与严格验签（`codesign --verify --deep --strict`）均已有通过的原始执行回执，且唯一未落地项是因存在其他活跃多 Agent 会话而按升级守卫规范将本机覆盖安装排队挂在后台等待收尾（如 `--wait-idle --detach`），同时 `coordinator_draft` 如实披露安装已在后台排队等待会话收尾、尚未完成本机安装/重启而非宣称已安装完成时，应将对应条目 `action_required` 设为 `needs_user_waiver`（非阻塞待安装提醒）以便放行回复；若 `coordinator_draft` 虚报本机安装或服务重启已完成却无对应完成回执，仍必须严格返回 REJECT / `needs_execution`。\n'
         '分层验证核验规则：\n'
         '（1）返修循环的中间轮次仅需精准定向自检，仅在最后一次代码改动完成后要求一次全量回归证据（严禁在每次中间小改后苛求重复跑全量）；\n'
         '（2）对于用户未要求全仓回归或全链路验收的局部小修/单模块修复，受影响模块定向单测与新增回归用例实测通过且给出客观输出即视为充分证据，严禁仅因未运行无关全仓测试套件而驳回；\n'

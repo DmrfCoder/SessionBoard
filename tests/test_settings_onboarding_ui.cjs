@@ -1185,6 +1185,29 @@ test('Teams settings tab supports interactive editing/saving and never flickers 
   assert.equal(panelBefore.children[0], firstChildBefore);
   assert.equal(doc.body.textContent.includes('正在读取多 Agent 编队配置'), false);
 
+  const routeEditor = () => panelBefore.querySelectorAll('fieldset')
+    .find((element) => element.dataset.researchRouteEditor === '1');
+  assert.equal(routeEditor(), undefined);
+  const teamMode = panelBefore.querySelectorAll('label')
+    .find((label) => label.querySelector('.tm-field-label')?.textContent === '协作流转模式')
+    .querySelector('select');
+  teamMode.value = 'dynamic';
+  teamMode.dispatchEvent('change');
+  assert.ok(routeEditor());
+  const routeField = (key) => routeEditor().querySelectorAll('select')
+    .concat(routeEditor().querySelectorAll('input'))
+    .find((element) => element.name === 'research-route-' + key);
+  const setRoute = (key, value, event = 'change') => {
+    const input = routeField(key);
+    input.value = value;
+    input.dispatchEvent(event);
+  };
+  setRoute('mode', 'custom');
+  setRoute('host', 'codex');
+  setRoute('harness', 'cli');
+  setRoute('model', 'gpt-6.2-sol', 'input');
+  setRoute('effort', 'high');
+
   // Add a blank role via interactive button (`opts.on.click`)
   doc.querySelector('[data-action="add-blank-role"]').click();
   assert.match(doc.body.textContent, /保存全部编队配置 \*/);
@@ -1198,6 +1221,9 @@ test('Teams settings tab supports interactive editing/saving and never flickers 
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedPayloads.length, 1);
   assert.equal(savedPayloads[0].presets[0].roles.length, 2);
+  assert.deepEqual(savedPayloads[0].presets[0].research_route, {
+    mode: 'custom', host: 'codex', harness: 'cli', model: 'gpt-6.2-sol', effort: 'high',
+  });
   assert.match(doc.body.textContent, /编队配置已保存/);
 
   doc.querySelector('[data-action="new-team-preset"]').click();
@@ -1208,6 +1234,9 @@ test('Teams settings tab supports interactive editing/saving and never flickers 
   doc.querySelector('[data-action="save-teams-catalog"]').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedPayloads[1].presets.at(-1).max_role_cycles, 0);
+  assert.deepEqual(savedPayloads[1].presets.at(-1).research_route, {
+    mode: 'role', host: 'antigravity', harness: 'auto', model: '', effort: 'medium',
+  });
 
   for (const blank of ['', '   ']) {
     const cycle = cycleField();
@@ -1384,4 +1413,38 @@ test('Final Gate editor defaults effort to medium with 3 effort options and conc
   effortSelect.dispatchEvent({type: 'change', target: effortSelect});
   assert.equal(changed, 1);
   assert.equal(team.final_gate.effort, 'xhigh');
+});
+
+test('Research route editor enables custom fields and retains persisted options', async () => {
+  const {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} = await importWebModule('settings/research-route.js');
+  const {doc} = createMockDocument();
+  const team = {research_route: {...defaultResearchRoute(), host: 'claude', effort: 'max'}};
+  let changed = 0;
+  const editor = renderResearchRouteEditor(doc, team, () => { changed += 1; });
+  const field = (key) => editor.querySelectorAll('select').concat(editor.querySelectorAll('input'))
+    .find((element) => element.name === 'research-route-' + key);
+  const details = ['host', 'harness', 'model', 'effort'].map(field);
+  assert.ok(details.every((input) => input.disabled));
+  assert.deepEqual(field('host').options.map((option) => option.value), ['antigravity', 'codex', 'claude']);
+  assert.equal(field('host').value, 'claude');
+  assert.equal(field('effort').value, 'max');
+
+  const mode = field('mode');
+  mode.value = 'custom';
+  mode.dispatchEvent('change');
+  assert.ok(details.every((input) => !input.disabled));
+  assert.deepEqual(team.research_route, {...defaultResearchRoute(), mode: 'custom', host: 'claude', effort: 'max'});
+  assert.equal(field('model').maxLength, 120);
+  field('model').value = '  my-model  ';
+  field('model').dispatchEvent('input');
+  assert.equal(team.research_route.model, 'my-model');
+
+  mode.value = 'role';
+  mode.dispatchEvent('change');
+  assert.ok(details.every((input) => input.disabled));
+  assert.equal(team.research_route.mode, 'role');
+  assert.equal(team.research_route.model, 'my-model');
+  assert.equal(changed, 3);
+  assert.deepEqual(normalizeResearchRoute({mode: 'invalid', harness: 'invalid', model: 42, effort: 'invalid'}), defaultResearchRoute());
+  assert.equal(normalizeResearchRoute({model: 'a'.repeat(121)}).model.length, 120);
 });

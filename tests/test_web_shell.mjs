@@ -56,7 +56,13 @@ test('the shell has no inline script, inline style, inline handler or javascript
   for (const [name, data] of files) {
     if (!name.endsWith('.js')) continue;
     const code = data.toString('utf8');
-    assert.doesNotMatch(code, /\beval\s*\(|new\s+Function\s*\(|\bFunction\s*\(\s*['"]/, name);
+    if (/^assets\/vendor\/mermaid-[0-9a-f]{16}\.js$/.test(name)) {
+      assert.doesNotMatch(code, /\beval\s*\(|\bnew\s+Function\s*\(/, name);
+      // The official bundle uses the Lodash global lookup fallback after checking self.Object.
+      assert.doesNotMatch(code.replaceAll('||Function("return this")()', ''), /\bFunction\s*\(/, name);
+    } else {
+      assert.doesNotMatch(code, /\beval\s*\(|new\s+Function\s*\(|\bFunction\s*\(\s*['"]/, name);
+    }
     assert.doesNotMatch(code, /set(?:Timeout|Interval)\s*\(\s*['"`]/, name);
   }
 });
@@ -76,6 +82,7 @@ test('the CSP is strict and matches specification 16.10', () => {
   assert.deepEqual(directives['script-src'], ["'self'"]);
   assert.deepEqual(directives['style-src'], ["'self'"]);
   assert.deepEqual(directives['img-src'], ["'self'", 'blob:', 'data:']);
+  assert.deepEqual(directives['frame-src'], ["'self'", 'blob:']);
   assert.deepEqual(directives['connect-src'], ["'self'", 'wss://<relay-host>']);
   for (const name of ['frame-ancestors', 'object-src', 'base-uri', 'form-action']) assert.deepEqual(directives[name], ["'none'"], name);
   assert.doesNotMatch(SHELL_CSP, /unsafe-|nonce-|sha256-|https?:|\*/);
@@ -94,6 +101,7 @@ test('hashed names match the content; the file list and hashes are stable', {ski
     const lists = [];
     for (const dir of dirs) lists.push(await writeShell(dir));
     assert.deepEqual(lists[0], lists[1]);
+    assert.deepEqual(lists[0].map(({path: name}) => name), [...files.keys()]);
     const read = (dir, name) => fs.readFileSync(path.join(dir, name));
     for (const name of ['SHA256SUMS', 'files.json', 'csp.txt']) assert.ok(read(dirs[0], name).equals(read(dirs[1], name)), name);
     for (const {path: name, sha256: hash, bytes} of lists[0]) {
@@ -107,6 +115,36 @@ test('hashed names match the content; the file list and hashes are stable', {ski
     assert.equal(read(dirs[0], 'csp.txt').toString('utf8'), SHELL_CSP + '\n');
   } finally {
     for (const dir of dirs) fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('the standalone Mermaid frame pins its three external assets with native SRI', {skip}, async () => {
+  for (const basePath of ['', '/tower']) {
+    const {files} = await (basePath ? buildShell({basePath}) : shell());
+    const html = files.get('index.html').toString('utf8');
+    const frame = files.get('mermaid-frame.html').toString('utf8');
+    const expectedTags = [];
+    for (const [stem, ext, original] of [
+      ['mermaid-frame', 'css', 'mermaid-frame.css'],
+      ['vendor/mermaid', 'js', 'vendor/mermaid.min.js'],
+      ['mermaid-frame', 'js', 'mermaid-frame.js'],
+    ]) {
+      const data = fs.readFileSync(path.join(ROOT, 'assets', original));
+      const name = `assets/${stem}-${sha256(data).slice(0, 16)}.${ext}`;
+      assert.deepEqual(files.get(name), data);
+      const url = `${basePath}/${name}`;
+      const sri = `integrity="sha256-${createHash('sha256').update(data).digest('base64')}" crossorigin="anonymous"`;
+      expectedTags.push(ext === 'css'
+        ? `<link rel="stylesheet" href="${url}" ${sri}>`
+        : `<script src="${url}" ${sri}></script>`);
+      assert.ok(!html.includes(url), name);
+    }
+    assert.deepEqual(frame.match(/<link\b[^>]*>|<script\b[^>]*>[\s\S]*?<\/script>/g), expectedTags);
+    assert.doesNotMatch(frame, /<style\b|\sstyle\s*=/i);
+    assert.deepEqual(files.get('licenses/mermaid.LICENSE'), fs.readFileSync(path.join(ROOT, 'assets/vendor/mermaid.LICENSE')));
+    assert.doesNotMatch(html, /board-mermaid-assets/);
+    assert.equal((html.match(/<script\b/g) ?? []).length, 4);
+    assert.equal((html.match(/<link\b/g) ?? []).length, 1);
   }
 });
 

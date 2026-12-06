@@ -179,6 +179,7 @@ class Board(ThreadingHTTPServer):
         self.quota_usage = QuotaUsage()
         self.lock = threading.RLock()
         self.worktree_dispatch_lock = threading.Lock()
+        self.worktree_gc_lock = threading.Lock()
         self._team_native_resume_stop = threading.Event()
         self.transcript_lock = threading.RLock()
         self.usage_lock = threading.Lock()
@@ -249,10 +250,18 @@ class Board(ThreadingHTTPServer):
         from tatai.core import worktree_queue
         from tatai.core.worktree import reconcile_worktrees
         from tatai.storage.stores import WorktreeStore
-        from tatai.web.handlers.worktree import restore_worktree_waiters
+        from tatai.web.handlers.worktree import (
+            dispatch_idle_worktree_gc, reconcile_worktree_dispatch, restore_worktree_waiters,
+        )
         self.worktree_store = WorktreeStore(paths.DATA_DIR)
         try:
+            merging = {
+                row['session_id']: row['meta']['auto_merge']
+                for row in self.worktree_store.list_worktrees()
+                if row['managed_by_tower'] and (row['meta'].get('auto_merge') or {}).get('state') == 'merging'
+            }
             reconcile_worktrees(self.worktree_store)
+            reconcile_worktree_dispatch(self, merging)
         except Exception as exc:
             print('Worktree checkout recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
         try:
@@ -260,6 +269,10 @@ class Board(ThreadingHTTPServer):
             restore_worktree_waiters(self)
         except Exception as exc:
             print('Worktree queue recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
+            dispatch_idle_worktree_gc(self, force=True)
+        except Exception as exc:
+            print('Worktree idle cleanup failed: ' + str(exc)[:200], file=__import__('sys').stderr)
 
     def mark_observed_deleted(self, *sids):
         """Queue observed-session IDs for removal on the next `save_observed_sessions()` without blacklisting them."""

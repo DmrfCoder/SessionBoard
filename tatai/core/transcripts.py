@@ -152,11 +152,13 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     return read_raw_host_transcript(board, session_id)
 
 
-def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False):
+def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False, include_question_cards=False):
     """Look up response metadata without reading native logs or the team ledger."""
     if has_history or ledger_only:
         from tatai.core.team_orchestrator import cached_team_transcript
-        return cached_team_transcript(board, session_id, ledger_only=ledger_only)
+        return cached_team_transcript(
+            board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+        )
     return get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
 
 
@@ -166,13 +168,13 @@ def warm_transcript_cache(board, session_id):
         return None
     stamp = content_stamp(board, view)
     native_stamp = _host_snapshot_stamp(board, session_id)
-    result = read_transcript(board, session_id)
+    result = read_transcript(board, session_id, include_question_cards=True)
     # The first read can discover a transcript path, or race the final log append.
     view = _session_task(board, session_id, single_model=True)
     if view.get('status') == 'completed' and (
         content_stamp(board, view) != stamp or _host_snapshot_stamp(board, session_id) != native_stamp
     ):
-        result = read_transcript(board, session_id)
+        result = read_transcript(board, session_id, include_question_cards=True)
     return result
 
 
@@ -207,12 +209,14 @@ def _run_transcript_prewarm(board, jobs, pending):
             jobs.task_done()
 
 
-def read_transcript_image(board, session_id, message_index, image_index):
+def read_transcript_image(board, session_id, message_index, image_index, *, include_question_cards=False):
     from tatai.core import teams
     if teams.has_team_history(session_id):
         from tatai.core import team_orchestrator
         native_images = {}
-        team_orchestrator.read_team_transcript(board, session_id, native_images=native_images)
+        team_orchestrator.read_team_transcript(
+            board, session_id, native_images=native_images, include_question_cards=include_question_cards,
+        )
         entry = native_images.get((message_index, image_index))
         if entry is None:
             return None

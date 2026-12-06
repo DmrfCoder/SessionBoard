@@ -414,6 +414,14 @@ def is_preview_frame_path(path):
     )
 
 
+def is_mermaid_frame_path(path):
+    return (
+        isinstance(path, str)
+        and not path.startswith(('/api/', '/internal/'))
+        and path.endswith('/mermaid-frame.html')
+    )
+
+
 def header_values(headers, name):
     """Return all header values matching ``name`` case-insensitively (works for HTTPMessage and dict)."""
     if headers is None:
@@ -706,8 +714,11 @@ def authorize_request(method, path, principal, enforce):
     if method == 'GET' and path == '/auth/bootstrap':
         return None
 
-    # Vendored static JS libraries and brand favicons contain no user data; remote_device was already blocked above.
-    if method == 'GET' and (path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png'} or is_preview_frame_path(path)):
+    # Public static assets and sandbox frames contain no user data.
+    if method == 'GET' and (
+        path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png'}
+        or is_preview_frame_path(path) or is_mermaid_frame_path(path)
+    ):
         return None
 
     # Internal routes are strictly local_tool only.

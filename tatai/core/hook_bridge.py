@@ -1,17 +1,21 @@
 """Normalize Tower's hook policy callbacks and translate decisions to each host."""
 from __future__ import annotations
 
+import ast
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 import os
 import re
+import shlex
 import sys
 
 import cli_continuations
 import followup_outbox
 
 from tatai.core import archive_bridge, teams
+from tatai.core.write_attribution import is_readonly_shell_command
 
 INITIAL_ENTRY_TIMEOUT = 5.0
 ENTRY_TIMEOUT = 1.2
@@ -22,6 +26,7 @@ _ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
 _BLOCKING = frozenset({'PreToolUse', 'Stop'})
 _EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt'}
 _GUARD_LIMIT = 512
+_CONTEXT_LIMIT = 16000
 _FIELDS = (
     'cwd', 'prompt', 'tool_name', 'tool_input', 'last_assistant_message',
     'model', 'transcript_path', 'source', 'tool_use_id', 'tool_call_id', 'step_idx',
@@ -34,11 +39,151 @@ _FILE_MUTATING_TOOLS = frozenset({
     'writecode',
 })
 _SHELL_TOOLS = frozenset({
-    'bash', 'shell', 'shellcommand', 'execcommand', 'runcommand', 'terminal',
+    'bash', 'shell', 'shellcommand', 'exec', 'execcommand', 'runcommand', 'terminal',
+    'terminalcommand', 'runterminalcommand', 'runshellcommand',
     'powershell', 'executecommand', 'executebash', 'executepython', 'sendcommandinput',
     'writestdin', 'schedule', 'schedulejob',
 })
 _READONLY_REASON = '当前为研发工作流只读阶段，禁止使用写入或命令执行工具。'
+_WORKER_FILE_REASON = '当前子角色处于只读核查模式，禁止修改、新建或删除文件。'
+_WORKER_SHELL_REASON = '当前子角色处于只读核查模式，禁止执行可能修改工作区或系统状态的命令。'
+_COMMAND_INPUT_KEYS = ('CommandLine', 'commandLine', 'command', 'cmd', 'script')
+_SHELL_TOKEN = re.compile(
+    r'''(?P<duplicate>[12]>&[12](?=$|[\s;&|<>]))'''
+    r'''|(?P<redirect>[0-9]*(?:>>|>\||<>|>|<)|&>>?)'''
+    r'''|(?P<separator>&&|\|\||[;|\n])|(?P<space>[ \t]+)'''
+    r'''|(?P<word>(?:'[^']*'|"(?:\\[^\n]|[^"\\$`])*"|\\[^\n]|[^\s'"\\;&|<>(){}$`#*?\[\]])+)'''
+    r'''|(?P<unsupported>.)''',
+    re.DOTALL,
+)
+_SHELL_EXECUTABLE_DIRS = {'', '/bin', '/usr/bin', '/sbin', '/usr/sbin', '/opt/homebrew/bin'}
+_NON_COMMAND_SHELL_TOOLS = {'sendcommandinput', 'writestdin', 'schedule', 'schedulejob', 'executepython'}
+_PYTHON_READ_MODULES = {'collections', 'json', 'pathlib', 're', 'sys'}
+_PYTHON_READ_FUNCTIONS = {
+    'Counter', 'Path', 'all', 'any', 'bool', 'dict', 'enumerate', 'float', 'int', 'isinstance',
+    'len', 'list', 'max', 'min', 'open', 'print', 'range', 'repr', 'reversed', 'set', 'sorted',
+    'str', 'sum', 'tuple', 'zip',
+}
+_PYTHON_READ_METHODS = {
+    'compile', 'count', 'dumps', 'endswith', 'exists', 'find', 'findall', 'finditer', 'fullmatch',
+    'get', 'glob', 'group', 'groups', 'is_dir', 'is_file', 'items', 'iterdir', 'join', 'keys',
+    'load', 'loads', 'lower', 'lstrip', 'match', 'read', 'read_bytes', 'read_text',
+    'readline', 'readlines', 'resolve', 'rglob', 'rstrip', 'search', 'split',
+    'splitlines', 'startswith', 'stat', 'strip', 'upper', 'values',
+}
+_PYTHON_READ_ATTRIBUTES = _PYTHON_READ_METHODS | (_PYTHON_READ_FUNCTIONS - {'open'}) | {
+    'argv', 'name', 'parent', 'parts', 'stem', 'stdin', 'suffix', 'suffixes',
+}
+
+
+def _readonly_python(script):
+    try:
+        tree = ast.parse(script)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    nodes = list(ast.walk(tree))
+    direct_open_calls = {
+        id(node.func) for node in nodes if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name) and node.func.id == 'open'
+    }
+    for node in nodes:
+        if isinstance(node, ast.Import) and any(alias.name not in _PYTHON_READ_MODULES for alias in node.names):
+            return False
+        if isinstance(node, ast.ImportFrom) and (
+            node.level or node.module not in _PYTHON_READ_MODULES
+            or any(alias.name not in _PYTHON_READ_ATTRIBUTES for alias in node.names)
+        ):
+            return False
+        if isinstance(node, ast.Attribute) and (node.attr not in _PYTHON_READ_ATTRIBUTES or not isinstance(node.ctx, ast.Load)):
+            return False
+        if isinstance(node, ast.Name) and node.id == 'open' and id(node) not in direct_open_calls:
+            return False
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in _PYTHON_READ_FUNCTIONS:
+            name = func.id
+        elif isinstance(func, ast.Attribute) and func.attr in _PYTHON_READ_METHODS:
+            name = func.attr
+        else:
+            return False
+        if any(isinstance(arg, ast.Starred) for arg in node.args) or any(kw.arg is None for kw in node.keywords):
+            return False
+        if name == 'open':
+            modes = node.args[1:2] + [kw.value for kw in node.keywords if kw.arg == 'mode']
+            if any(kw.arg == 'opener' for kw in node.keywords) or len(node.args) > 7:
+                return False
+            if any(not isinstance(mode, ast.Constant) or mode.value not in ('r', 'rt', 'rb') for mode in modes):
+                return False
+    return True
+
+
+def _readonly_shell_segment(words):
+    executable, *args = words
+    directory, name = os.path.split(executable)
+    if directory not in _SHELL_EXECUTABLE_DIRS:
+        return False
+    if name == 'cd':
+        return len(args) == 1 and not args[0].startswith('-')
+    if name == 'jq':
+        return True
+    if re.fullmatch(r'python(?:3(?:\.\d+)?)?', name):
+        if args[:1] == ['-B']:
+            args = args[1:]
+        return len(args) >= 2 and args[0] == '-c' and _readonly_python(args[1])
+    if name == 'curl':
+        # Disable curlrc so the command line fully describes the request and output.
+        return bool(args and args[0] in {'-q', '--disable'} and any(
+            arg.startswith(('http://', 'https://')) for arg in args[1:]
+        ) and all(
+            arg in {'--fail', '--head', '--silent', '--show-error', '--location'}
+            or re.fullmatch(r'-[fsSIL]+', arg) or arg.startswith(('http://', 'https://')) for arg in args[1:]
+        ))
+    if name in {'less', 'more'}:
+        return False  # Interactive pagers can launch commands.
+    if name == 'awk' and any(arg.startswith('-') and arg not in {'-', '--'} and not arg.startswith(('-F', '-v')) for arg in args):
+        return False
+    return is_readonly_shell_command(shlex.join((name, *args)))
+
+
+def _is_mutating_shell_command(tool_input):
+    """Fail closed unless each command and redirection can be classified as read-only."""
+    command = tool_input
+    if isinstance(tool_input, dict):
+        command = next((tool_input[key] for key in _COMMAND_INPUT_KEYS if key in tool_input), None)
+    if not isinstance(command, str) or not command.strip() or '\0' in command:
+        return True
+
+    words = []
+    redirect = None
+    found = False
+    for token in _SHELL_TOKEN.finditer(command):
+        kind, raw = token.lastgroup, token.group()
+        if kind == 'space':
+            continue
+        if kind == 'word':
+            word, = shlex.split(raw)
+            if redirect is None:
+                words.append(word)
+            elif not redirect.endswith('<') and word != '/dev/null':
+                return True
+            redirect = None
+        elif redirect is not None or kind == 'unsupported':
+            return True
+        elif kind == 'redirect':
+            redirect = raw
+        elif kind == 'duplicate':
+            if raw not in {'2>&1', '1>&2'}:
+                return True
+        elif words:
+            if not _readonly_shell_segment(words):
+                return True
+            found, words = True, []
+        elif raw != '\n':
+            return True
+    if redirect is not None:
+        return True
+    return not (_readonly_shell_segment(words) if words else found)
 
 
 def _session_key(event):
@@ -128,6 +273,17 @@ def _payload(board, event, provider, host_root):
         coordinator = False
     elif isinstance(explicit_coordinator, bool) and team:
         coordinator = explicit_coordinator
+    role_spec = next((role for role in config.get('roles', []) if role['id'] == role_id), None)
+    permission = event.get('team_permission_mode')
+    if not isinstance(permission, str) or permission not in teams.VALID_PERMISSION_MODES:
+        permission_slot = slot_for_worker
+        if permission_slot is None and not coordinator and len(active_slots) == 1:
+            sole_slot = active_slots[0]
+            if isinstance(sole_slot, dict) and role_id and sole_slot.get('role_id') == role_id:
+                permission_slot = sole_slot
+        permission = (permission_slot or {}).get('permission_mode')
+        if not permission and not coordinator and role_spec:
+            permission = role_spec.get('permission_mode')
     with board.lock:
         task = board.sessions.get(host_root) or {}
         followup = getattr(board, 'followups', {}).get(host_root) or {}
@@ -154,6 +310,7 @@ def _payload(board, event, provider, host_root):
         workflow_request_id=workflow_id if isinstance(workflow_id, str) and workflow_id.startswith('workflow_') else None,
         turn_id=turn_id, is_team_session=bool(team), team_role_id=role_id,
         is_coordinator=coordinator, team_turn_read_only=bool(state.get('turn_read_only')),
+        team_worker_read_only=permission == 'read_only',
     )
     if team and subagent:
         payload['archive_mode'] = 'read_only'
@@ -163,7 +320,6 @@ def _payload(board, event, provider, host_root):
         if is_delegated_subslot and archive_mode in write_modes:
             archive_mode = 'auto'
         if archive_mode not in teams.VALID_ARCHIVE_MODES or archive_mode == 'auto':
-            role_spec = next((role for role in config.get('roles', []) if role['id'] == role_id), None)
             if is_delegated_subslot and role_spec:
                 configured_mode = str(role_spec.get('archive_mode') or '').strip().lower()
                 if configured_mode in write_modes:
@@ -208,12 +364,15 @@ class _PolicyGuard:
     had_tool_progress: bool = False
     context_injected_since_block: bool = False
 
-    def reset_blocks(self):
+    def reset_stop_blocks(self):
         self.consecutive_stop_blocks = 0
         self.same_reason_stop_blocks = 0
         self.last_stop_reason = None
-        self.consecutive_pretool_denies = 0
         self.stop_blocked_after_tool_deny = False
+
+    def reset_blocks(self):
+        self.reset_stop_blocks()
+        self.consecutive_pretool_denies = 0
 
     def tool_progress(self):
         self.reset_blocks()
@@ -230,10 +389,10 @@ class _PolicyGuard:
         self.context_injected_since_block = False
         self.awaiting_new_turn_after_stop = True
 
-    def update_entry(self, event, available, disabled, require_response, context):
+    def update_entry(self, event, available, require_response, context):
         name = event['hook_event_name']
         if not available:
-            if disabled or require_response:
+            if require_response:
                 return
             self.entry_degraded = True
             self.awaiting_new_turn_after_stop = False
@@ -303,23 +462,37 @@ def _hook_bridge_disabled():
 
 def needs_entry_policy_preflight(board, provider, session_id, *, root_session_id=None) -> bool:
     """Check whether the worker's prompt-entry policy needs a retry before dispatch."""
-    if _hook_bridge_disabled() or archive_bridge._is_disabled() or not archive_bridge._read_token():
+    if _hook_bridge_disabled():
         return False
+    extensions = [
+        extension for extension in archive_bridge.hook_extensions()
+        if extension.handles(_prompt_entry_event(provider))
+        and (extension.id is not None or not archive_bridge._is_disabled())
+        and archive_bridge._validate_backend_url(extension.backend_url)
+        and extension.read_token()
+    ]
     key = _session_key({
         'provider': provider, 'session_id': session_id, 'root_board_sid': session_id,
         'team_root_session_id': root_session_id,
     })
     with board.lock:
-        guards = getattr(board, '_hook_policy_guard', None)
-        guard = guards.get(key) if guards is not None else None
-        return guard is None or guard.entry_degraded or not guard.initial_prompt_entry_settled
+        guards = getattr(board, '_hook_policy_guard', {})
+        for extension in extensions:
+            guard = guards.get((key, extension.id))
+            if guard is None or guard.entry_degraded or not guard.initial_prompt_entry_settled:
+                return True
+    return False
+
+
+def _prompt_entry_event(provider):
+    return 'PreInvocation' if provider == 'antigravity' else 'UserPromptSubmit'
 
 
 def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id, cwd='', prompt='',
                        archive_mode='coordinator_write', is_coordinator=True, model='') -> dict:
     """Retry policy lookup through the worker's normal prompt-entry path."""
     return request_policy(board, {
-        'hook_event_name': 'PreInvocation' if provider == 'antigravity' else 'UserPromptSubmit',
+        'hook_event_name': _prompt_entry_event(provider),
         'provider': provider, 'session_id': session_id, 'root_board_sid': session_id,
         'team_root_session_id': root_session_id, 'team_role_id': role_id,
         'is_coordinator': bool(is_coordinator), 'archive_mode': archive_mode,
@@ -331,12 +504,19 @@ def _dictionary(value):
     return value if isinstance(value, dict) else {}
 
 
-def _reason(output):
+def _ordered_text(values):
+    return list(dict.fromkeys(value.strip() for value in values if isinstance(value, str) and value.strip()))
+
+
+def _reason(output, *, legacy=False):
     specific = _dictionary(output.get('hookSpecificOutput'))
-    for value in (specific.get('permissionDecisionReason'), output.get('reason'), output.get('message')):
-        if isinstance(value, str) and value.strip():
-            return value.strip()[:16000]
-    return '研发工作流策略拒绝本次操作。'
+    if legacy:
+        reasons = _ordered_text((specific.get('permissionDecisionReason'), output.get('reason'), output.get('message')))
+        return (reasons or ['研发工作流策略拒绝本次操作。'])[:1]
+    reasons = _ordered_text((output.get('reason'), output.get('permissionDecisionReason'),
+                             specific.get('permissionDecisionReason'), output.get('stopReason'),
+                             output.get('message')))
+    return reasons or ['扩展策略拒绝本次操作。']
 
 
 def _blocked(output, event_name):
@@ -353,6 +533,13 @@ def _blocked(output, event_name):
 def _render_block(provider, event_name, reason):
     if event_name == 'Stop':
         return {'decision': 'continue' if provider == 'antigravity' else 'block', 'reason': reason}
+    if event_name in _ENTRY_EVENTS:
+        if provider == 'antigravity':
+            return {'terminationBehavior': 'terminate',
+                    'injectSteps': [{'errorMessage': {'userMessage': reason}}]}
+        return {'continue': False, 'stopReason': reason}
+    if event_name == 'PostToolUse':
+        return {'decision': 'block', 'reason': reason}
     if provider == 'antigravity':
         return {'decision': 'deny', 'reason': reason}
     return {'hookSpecificOutput': {
@@ -381,8 +568,114 @@ def mark_board_stop(board, event, stops):
         followup_outbox.sync_from_followup(sid, request_id, status='failed', stopped=True)
 
 
+def _request_extension(extension, payload):
+    timeout = payload['client_timeout_ms'] / 1000
+    return archive_bridge._post_json(extension.policy_path, payload, timeout=timeout,
+                                     disabled=False, extension=extension)
+
+
+@dataclass
+class _ExtensionResult:
+    contexts: list[str]
+    goal_archive_step: int | None
+    reasons: list[str]
+    stop_reason: str | None = None
+    warning: str | None = None
+
+
+def _extension_result(response, payload, event, guard, *, legacy, require_response, local_block, fail_closed):
+    name = event['hook_event_name']
+    response = _dictionary(response)
+    output = response.get('output', response)
+    policy = _dictionary(output)
+    specific = _dictionary(policy.get('hookSpecificOutput'))
+    context, nested = policy.get('additionalContext'), specific.get('additionalContext')
+    contexts = _ordered_text((context or nested,) if legacy else (context, nested))
+    decision = policy.get('decision')
+    permission = policy.get('permissionDecision')
+    nested_permission = specific.get('permissionDecision')
+    halt = policy.get('continue') is False
+    available = response.get('ok') is not False and (
+        (response.get('ok') is True and 'output' in response and output == {})
+        or decision in ('allow', 'deny', 'block', 'continue')
+        or permission in ('allow', 'deny') or nested_permission in ('allow', 'deny')
+        or isinstance(context or nested, str) or (not legacy and (bool(contexts) or halt))
+    )
+    if name in _ENTRY_EVENTS:
+        guard.update_entry(event, available, require_response, contexts)
+    recovery = payload.get('goal_recovery')
+    step = policy.get('goal_archive_step')
+    receipt = (step if contexts and response.get('ok') is not False and recovery
+               and type(step) is int and step == recovery['checkpoint_step'] else None)
+
+    stop_reason = None
+    if legacy and halt and (
+        name in _ENTRY_EVENTS or (name == 'PreToolUse' and payload['provider'] == 'antigravity')
+    ):
+        stop_reason = policy.get('stopReason') or '工作流上下文恢复失败'
+    if legacy:
+        denied = _blocked(policy, name)
+    else:
+        denied = (decision in ('deny', 'block') or permission == 'deny' or nested_permission == 'deny'
+                  or halt or (name == 'Stop' and decision == 'continue'))
+    if name == 'Stop' and (payload['subagent'] or (payload['is_team_session'] and not payload['is_coordinator'])):
+        denied = False
+    reasons = [_READONLY_REASON] if fail_closed and not available else []
+    if legacy and (reasons or local_block):
+        return _ExtensionResult(contexts, receipt, reasons or [local_block], stop_reason)
+    warning = None
+    if denied:
+        enforce = require_response or payload['workflow_read_only'] or payload['team_turn_read_only']
+        if guard.entry_degraded and not enforce:
+            stop_reason = None
+            warning = 'suppressed external block after entry policy failure'
+        else:
+            external_reasons = _reason(policy, legacy=legacy)
+            if name == 'Stop' and not enforce:
+                warning = guard.stop_block_warning('\n\n'.join(external_reasons)[:_CONTEXT_LIMIT])
+            if not warning:
+                reasons.extend(external_reasons)
+    elif name == 'Stop' and available and not reasons:
+        guard.reset_stop_blocks()
+    return _ExtensionResult(contexts, receipt, reasons, stop_reason, warning)
+
+
+def _merge_policy_results(results, local_block, fail_closed):
+    contexts, reasons, stop_reasons = [], [], []
+    for reply in results:
+        contexts.extend(reply.contexts)
+        reasons.extend(reply.reasons)
+        stop_reasons.append(reply.stop_reason)
+    if local_block:
+        reasons.insert(0, local_block)
+    if fail_closed and not results:
+        reasons.append(_READONLY_REASON)
+    result = {}
+    if contexts:
+        parts = _ordered_text(contexts)
+        result['context'] = '\n\n'.join(parts)[:_CONTEXT_LIMIT]
+        retained = set()
+        length = 0
+        for part in parts:
+            length += len(part)
+            if length > _CONTEXT_LIMIT:
+                break
+            retained.add(part)
+            length += 2
+        # A checkpoint receipt only counts if the extension's context survived clipping.
+        for reply in results:
+            if reply.goal_archive_step is not None and retained.issuperset(reply.contexts):
+                result['goal_archive_step'] = reply.goal_archive_step
+                break
+    if reasons:
+        result['block'] = '\n\n'.join(_ordered_text(reasons))[:_CONTEXT_LIMIT]
+    if stop_reasons := _ordered_text(stop_reasons):
+        result['stop_reason'] = '\n\n'.join(stop_reasons)[:_CONTEXT_LIMIT]
+    return result
+
+
 def request_policy(board, event, *, require_response=False):
-    """Evaluate local read-only enforcement and request a best-effort external policy."""
+    """Apply local read-only rules and evaluate the subscribed extension policies."""
     name = event['hook_event_name']
     if name not in _EVENTS or any(event.get(key) for key in ('async_rewake', 'isolated_background', 'ephemeral')):
         return {}
@@ -393,83 +686,79 @@ def request_policy(board, event, *, require_response=False):
             event = dict(event, hook_event_name='Interrupt')
             name = 'Interrupt'
     key = _session_key(event)
+    disabled = _hook_bridge_disabled()
+    extensions = [extension for extension in archive_bridge.hook_extensions()
+                  if 'hook_policy' in extension.capabilities] if not disabled else []
     if name == 'PostToolUse':
         with board.lock:
-            _policy_guard(board, key).tool_progress()
-        return {}
+            for extension in extensions:
+                _policy_guard(board, (key, extension.id)).tool_progress()
+        # Only registered extensions subscribed to this event need an HTTP request.
+        if not any(extension.id is not None and extension.handles(name) for extension in extensions):
+            return {}
     payload = _payload(board, event, *key[:2])
     read_only = payload['workflow_read_only'] or payload['team_turn_read_only']
-    enforce_policy = require_response or read_only
+    enforce = require_response or read_only
     tool_name = re.split(r'__|\.', str(payload['tool_name'] or ''))[-1].lower()
     tool = re.sub(r'[^a-z0-9]', '', tool_name)
-    timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
-    disabled = _hook_bridge_disabled()
-    with board.lock:
-        guard = _policy_guard(board, key)
-        if name in _PROMPT_ENTRY_EVENTS and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
-            timeout = INITIAL_ENTRY_TIMEOUT
-        if not enforce_policy and (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded:
-            payload['entry_policy_degraded'] = True
-    payload['client_timeout_ms'] = int(round(timeout * 1000))
-    response = {}
-    if not disabled:
-        response = archive_bridge._post_json('/api/hooks/policy', payload, timeout=timeout, disabled=False) or {}
-    output = response.get('output', response)
-    policy = _dictionary(output)
-    specific = _dictionary(policy.get('hookSpecificOutput'))
-    context = policy.get('additionalContext') or specific.get('additionalContext')
-    policy_available = response.get('ok') is not False and (
-        (response.get('ok') is True and 'output' in response and output == {})
-        or policy.get('decision') in ('allow', 'deny', 'block', 'continue')
-        or policy.get('permissionDecision') in ('allow', 'deny')
-        or specific.get('permissionDecision') in ('allow', 'deny')
-        or isinstance(context, str)
-    )
-    result = {}
-    if isinstance(context, str) and context.strip():
-        result['context'] = context.strip()[:16000]
-        step = policy.get('goal_archive_step')
-        recovery = payload.get('goal_recovery')
-        if response.get('ok') is not False and recovery and type(step) is int and step == recovery['checkpoint_step']:
-            result['goal_archive_step'] = step
-    if policy.get('continue') is False and (
-        name in _ENTRY_EVENTS
-        or (name == 'PreToolUse' and payload['provider'] == 'antigravity')
-    ):
-        result['stop_reason'] = policy.get('stopReason') or '工作流上下文恢复失败'
-    warning = None
-    with board.lock:
-        guard = _policy_guard(board, key)
-        if name in _ENTRY_EVENTS:
-            guard.update_entry(event, policy_available, disabled, require_response, result.get('context'))
-        if require_response and not policy_available:
-            result['block'] = _READONLY_REASON
-        elif name == 'PreToolUse' and read_only and (
-            tool in _FILE_MUTATING_TOOLS or (tool in _SHELL_TOOLS and not policy_available)
+    local_block = None
+    if name == 'PreToolUse' and read_only and tool in _FILE_MUTATING_TOOLS:
+        local_block = _READONLY_REASON
+    elif name == 'PreToolUse' and payload['team_worker_read_only']:
+        if tool in _FILE_MUTATING_TOOLS:
+            local_block = _WORKER_FILE_REASON
+        elif tool in _SHELL_TOOLS and (
+            tool in _NON_COMMAND_SHELL_TOOLS or _is_mutating_shell_command(payload['tool_input'])
         ):
-            result['block'] = _READONLY_REASON
-        elif _blocked(policy, name) and not (
-            name == 'Stop' and (payload['subagent'] or (payload['is_team_session'] and not payload['is_coordinator']))
-        ):
-            if guard.entry_degraded and not enforce_policy:
-                result.pop('stop_reason', None)
-                warning = 'suppressed external block after entry policy failure'
-            else:
-                result['block'] = _reason(policy)
-                if name == 'Stop' and not enforce_policy:
-                    warning = guard.stop_block_warning(result['block'])
-                    if warning:
-                        result.pop('block')
+            local_block = _WORKER_SHELL_REASON
+    fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
+    targets = [extension for extension in extensions if extension.handles(name)]
+    requests = []
+    with board.lock:
+        for extension in targets:
+            guard = _policy_guard(board, (key, extension.id))
+            timeout = BLOCKING_TIMEOUT if name in _BLOCKING else ENTRY_TIMEOUT
+            if name in _PROMPT_ENTRY_EVENTS and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
+                timeout = INITIAL_ENTRY_TIMEOUT
+            request = dict(payload, client_timeout_ms=int(round(timeout * 1000)))
+            if not enforce and (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded:
+                request['entry_policy_degraded'] = True
+            requests.append(request)
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as executor:
+            responses = list(executor.map(_request_extension, targets, requests))
+    elif targets:
+        responses = [_request_extension(targets[0], requests[0])]
+    else:
+        responses = []
 
+    results = []
+    with board.lock:
+        for extension, response in zip(targets, responses):
+            guard = _policy_guard(board, (key, extension.id))
+            results.append(_extension_result(
+                response, payload, event, guard, legacy=extension.id is None,
+                require_response=require_response, local_block=local_block, fail_closed=fail_closed,
+            ))
+        # The legacy result already applies its established local-rule precedence.
+        result = _merge_policy_results(results, None if targets and targets[0].id is None else local_block,
+                                       fail_closed)
+        blocked = result.get('block') or result.get('stop_reason')
         if name == 'PreToolUse':
-            if not (result.get('block') or result.get('stop_reason')):
-                guard.tool_progress()
-            elif not enforce_policy:
-                guard.tool_denied()
-        elif name in {'Stop', 'Interrupt'} and not result.get('block'):
-            guard.finish_turn()
-    if warning:
-        print(f'[hook-policy] WARNING: {warning} ({payload["provider"]} {name})', file=sys.stderr)
+            if not blocked:
+                for extension in extensions:
+                    _policy_guard(board, (key, extension.id)).tool_progress()
+            elif not enforce:
+                for extension, reply in zip(targets, results):
+                    if reply.reasons or reply.stop_reason:
+                        _policy_guard(board, (key, extension.id)).tool_denied()
+        elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
+            for extension in extensions:
+                _policy_guard(board, (key, extension.id)).finish_turn()
+    for extension, reply in zip(targets, results):
+        if reply.warning:
+            print(f'[hook-policy] WARNING: {reply.warning} ({payload["provider"]} {name}, {extension.id!r})',
+                  file=sys.stderr)
     return result
 
 
@@ -489,7 +778,13 @@ def merge_output(event, output, policy):
         return output
     merged = dict(output or {})
     if policy.get('block') and not _blocked(merged, name):
-        merged = _render_block(provider, name, policy['block'])
+        restriction = _render_block(provider, name, policy['block'])
+        if name in _ENTRY_EVENTS:
+            if provider == 'antigravity':
+                restriction['injectSteps'] = [*(merged.get('injectSteps') or []), *restriction['injectSteps']]
+            merged.update(restriction)
+        else:
+            merged = restriction
     context = policy.get('context')
     if policy.get('stop_reason'):
         if provider == 'antigravity':

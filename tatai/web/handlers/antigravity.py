@@ -53,7 +53,8 @@ from tatai.hosts.claude.hooks import CLAUDE_STOP_REASON, mark_claude_stopped
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.handlers.worktree import (
-    WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, finish_antigravity_launch,
+    WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, check_worktree_deploy_guard,
+    finish_antigravity_launch, observe_main_deploy_hook, worktree_deploy_prompt,
     recover_antigravity_launch,
 )
 from tatai.web.limits import MAX_PROMPT_CHARS
@@ -364,6 +365,11 @@ class AntigravityHandlers:
             )
             if record and (project_id := resolve_project_id_for_cwd(record['repo_root'])):
                 job['project_id'] = project_id
+            elif job.get('launch_id'):
+                with self.server.lock:
+                    info = antigravity_launches(self.server).get(job['launch_id']) or {}
+                    if info.get('worktree_deploy_source'):
+                        job['project_id'] = info['project_id']
         self.send_json(200, {'job': job})
 
     def handle_antigravity_sidecar_complete(self):
@@ -485,9 +491,12 @@ class AntigravityHandlers:
                 return
             record = launch.record
         launch_binding = {'worktree_reservation_id': launch_id} if launch and (record or launch.waiter) else {}
+        if launch and launch.deployment:
+            launch_binding['worktree_deploy_source'] = launch.deployment[0]
         if transport_mode == 'app':
-            project_id = resolve_project_id_for_cwd(record['repo_root']) if record else None
-            if record and not project_id:
+            deployment = launch and launch.deployment
+            project_id = resolve_project_id_for_cwd(record['repo_root'] if record else root) if record or deployment else None
+            if (record or deployment) and not project_id:
                 raise WorktreeRequestError('Antigravity 桌面端未找到主仓的已注册项目', 409)
             try:
                 paths = adopt_draft_images(images, launch_id)
@@ -511,6 +520,7 @@ class AntigravityHandlers:
                         'launch_req_id': launch_req_id,
                         'transport': 'app_sidecar',
                         'excluded_conv_ids': excluded_conv_ids,
+                        **({'project_id': project_id} if deployment else {}),
                         **launch_binding,
                     }
                     if model:
@@ -610,7 +620,7 @@ class AntigravityHandlers:
         try:
             paths = adopt_draft_images(images, launch_id)
             extra_dirs = [tatai.paths.UPLOADS_DIR / launch_id] if paths else []
-            full_prompt = image_prompt(prompt, paths, tool='read_file')
+            full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='read_file'), record)
             turn_id = f'agy-new-{launch_id[:8]}'
 
             def _bind_new_agy(native_id, active_runner):
@@ -941,13 +951,23 @@ class AntigravityHandlers:
         self.send_json(200, {'ok': True})
 
     def _worktree_tool_denial(self, event, *session_ids):
-        if event['hook_event_name'] != 'PreToolUse' or event.get('cli_runner'):
+        if event['hook_event_name'] != 'PreToolUse':
+            return None
+        root = event.get('root_session_id') or next((sid for sid in session_ids if sid), None) or event['session_id']
+        verdict = check_worktree_deploy_guard(
+            self.server, root, event.get('tool_name'), event.get('tool_input'),
+            launch_id=event.get('launch_id'), native_id=event.get('native_session_id'),
+        )
+        if verdict:
+            return antigravity_queue.deny_tool_output(verdict['reason'])
+        if event.get('cli_runner'):
             return None
         record = event.get('worktree_record') if 'worktree_record' in event else bound_worktree(
             self.server, *session_ids, event.get('session_id'), event.get('root_session_id'),
             launch_id=event.get('launch_id'), native_id=event.get('native_session_id'), include_inactive=True,
         )
-        if record and record['worktree_path'] != record['repo_root']:
+        if (record and record['worktree_path'] != record['repo_root']
+                and not self._antigravity_worktree_released(record, root)):
             verdict = evaluate_antigravity_tool_call(
                 event.get('tool_name'), event.get('tool_input'),
                 repo_root=record['repo_root'], worktree_path=record['worktree_path'],
@@ -955,6 +975,13 @@ class AntigravityHandlers:
             if not verdict['allow']:
                 return antigravity_queue.deny_tool_output(verdict['reason'])
         return None
+
+    def _antigravity_worktree_released(self, record, sid):
+        if record['status'] != 'cleaned':
+            return False
+        with self.server.lock:
+            task = self.server.sessions.get(sid) or {}
+            return task.get('cwd') == record['repo_root']
 
     def handle_antigravity_hook(self):
         try:
@@ -1001,6 +1028,7 @@ class AntigravityHandlers:
                 default_out = self._worktree_tool_denial(event, mapped_root) or default_out
                 policy = hook_bridge.request_policy(self.server, event)
                 output = hook_bridge.merge_output(event, default_out, policy)
+                observe_main_deploy_hook(self.server, mapped_root or sid, event, output)
                 self.send_json(200, {'output': output, 'wait': None, 'session_id': sid})
                 return
             launch_id = event.get('launch_id')
@@ -1044,6 +1072,8 @@ class AntigravityHandlers:
                     self.server, sid, root_sid, event.get('root_session_id'),
                     launch_id=launch_id, native_id=native_id, include_inactive=True,
                 )
+                if record and self._antigravity_worktree_released(record, root_sid):
+                    record = None
                 event['worktree_record'] = record
                 if record:
                     event['worktree_cwd'] = record['worktree_path']
@@ -1072,6 +1102,8 @@ class AntigravityHandlers:
                                  team_role_id=launch_info['team_role_id'])
                     if 'team_is_coordinator' in launch_info:
                         event['is_coordinator'] = launch_info['team_is_coordinator']
+                    if launch_info.get('team_permission_mode'):
+                        event['team_permission_mode'] = launch_info['team_permission_mode']
                     archive_mode = launch_info.get('team_archive_mode')
                     if archive_mode:
                         event['archive_mode'] = archive_mode
@@ -1141,6 +1173,7 @@ class AntigravityHandlers:
                         and event.get('fully_idle', True)
                         and root_sid in pending_cli_followups(self.server)
                     )
+            observe_main_deploy_hook(self.server, root_sid, event, output, wait=wait)
             guest_approval_req = event.get('_guest_approval_ticket')
             if guest_approval_req is not None:
                 self._open_guest_antigravity_approval(guest_approval_req)

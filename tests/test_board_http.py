@@ -27,6 +27,7 @@ import session_hosts
 from tatai.core import board as core_board
 from tatai.core import prompts as core_prompts
 from tatai.core import teams
+from tatai.core.transcripts import read_raw_host_transcript
 from tatai.core import uploads as core_uploads
 from tatai.hosts.codex import turns as codex_turns
 from tatai.remote.peer_hub import PeerStore
@@ -182,6 +183,53 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertTrue(data['session_meta']['team_enabled'])
             self.assertTrue(data['session_meta']['team_has_history'])
 
+    def test_messages_question_card_echo_and_image_indices_follow_principal(self):
+        rollout_path = self.folder / 'image-rollout.jsonl'
+        rollout_path.write_text(json.dumps({
+            'type': 'response_item', 'timestamp': '2026-12-05T15:46:50Z',
+            'payload': {'type': 'message', 'role': 'user', 'content': [
+                {'type': 'input_text', 'text': '后续附图'},
+                {'type': 'input_image', 'image_url': 'data:image/png;base64,' + base64.b64encode(PNG).decode()},
+            ]},
+        }) + '\n', encoding='utf-8')
+        self.board.rollout_paths[WORKER_SID] = rollout_path
+        attached, = read_raw_host_transcript(self.board, WORKER_SID)['messages']
+        teams.enable_team_session(SID, teams.daily_dev_preset(), virtual_root=True)
+        teams.append_ledger_entry(SID, 'user', '原问题')
+        teams.record_user_question_confirmation(
+            SID, {'q': '先给我解释'}, questions=[{'id': 'q', 'question': '怎么收口？'}], ticket_id='ticket',
+        )
+        teams.append_ledger_entry(SID, 'user', attached['text'], meta={
+            'single_model_message': attached, 'native_session_id': WORKER_SID,
+        })
+        pending = [{'id': 'next', 'questions': [{'question': '下一张待答卡片'}]}]
+        self.board.questions.get.return_value = {'pending': pending}
+
+        status, data = self.messages()
+        self.assertEqual(status, 200)
+        self.assertNotIn('pending_questions', data)
+        self.board.questions.get.assert_not_called()
+        card = data['messages'][1]
+        self.assertEqual(card['team_meta']['kind'], 'user_confirmation')
+        self.assertEqual(card['team_meta']['qa_pairs'], [{'question': '怎么收口？', 'answer': '先给我解释'}])
+        image_url = data['messages'][2]['images'][0]['url']
+        self.assertEqual(image_url, f'/api/sessions/{SID}/images/2/0')
+        self.assertEqual(self.call(image_url), (200, PNG))
+        self.assertEqual(self.messages(query='?include_meta=1')[1]['pending_questions'], pending)
+
+        guest = web_auth.Principal(kind='share_guest', is_local=False, via='remote', device_id=None,
+                                   authenticated=True, share_session_id=SID, share_mode='view')
+        with patch.object(web_handler.Handler, '_resolve_current_principal', return_value=(guest, None)):
+            for query in ('', '?final_only=1&include_meta=1'):
+                status, data = self.messages(query=query)
+                self.assertEqual(status, 200)
+                self.assertEqual([m['text'] for m in data['messages']], ['原问题', '后续附图'])
+                self.assertNotIn('pending_questions', data)
+                guest_url = data['messages'][1]['images'][0]['url']
+                self.assertEqual(guest_url, f'/api/sessions/{SID}/images/1/0')
+                self.assertEqual(self.call(guest_url), (200, PNG))
+            self.assertEqual(self.call(image_url)[0], 404)
+
     def test_messages_unobserved_team_history_uses_readonly_ledger(self):
         preset = teams.daily_dev_preset()
         teams.enable_team_session(SID, preset, data_dir=self.folder, virtual_root=True)
@@ -334,6 +382,94 @@ class BoardHTTPTest(unittest.TestCase):
         status,body=self.call('/api/sessions');self.assertEqual(json.loads(body)['sessions'][0]['title'],'测试会话')
         for path in ['/internal/topic-context','/api/workflow-transfer',f'/api/sessions/{SID}/delivery']:
             self.assertEqual(self.call(path,'POST',{})[0],404,path)
+
+    def test_session_list_question_payload_matches_detail_for_each_source(self):
+        headers = {'Cookie': self.board.auth.session_cookie_header().split(';', 1)[0]}
+        task = self.board.sessions[SID]
+        task.update(status='running')
+        self.board.sessions[WORKER_SID] = dict(task, session_id=WORKER_SID, provider='antigravity', status='completed')
+        question = {'id': 'q0', 'question': '如何继续？', 'options': [{'label': '继续', 'description': '使用当前方案'}]}
+        cases = (
+            ('claude', 'wait'), ('antigravity', 'wait'), ('antigravity', 'desktop'),
+            ('codex', 'bridge'), ('codex', 'native'),
+        )
+        for provider, source in cases:
+            with self.subTest(source=source, provider=provider):
+                task.update(provider=provider, needs_input=source == 'native')
+                ticket = None
+                waits = None
+                desktop_path = self.folder / 'transcript.jsonl'
+                if source == 'wait':
+                    waits = (web_routes.claude_waits if provider == 'claude' else web_routes.antigravity_waits)(self.board)
+                    ticket = waits.open(SID, 'question', 60, {'questions': [question]})
+                elif source == 'desktop':
+                    desktop_path.write_text(json.dumps({
+                        'type': 'PLANNER_RESPONSE', 'step_index': 7,
+                        'tool_calls': [{'name': 'ask_question', 'args': {'questions': json.dumps([question])}}],
+                    }) + '\n', encoding='utf-8')
+                    self.board.antigravity_transcripts[SID] = desktop_path
+                    self.board.antigravity_transcripts[WORKER_SID] = desktop_path
+                else:
+                    group = {'id': source, 'kind': 'blocking', 'turn_id': 'turn', 'questions': [question]}
+                    bridge = Mock(spec=app_server_bridge.AppServerBridge)
+                    bridge.pending_questions.return_value = [group] if source == 'bridge' else []
+                    self.board.followups[SID] = {'bridge': bridge}
+                    if source == 'native':
+                        def read_native(sid):
+                            self.assertEqual(sid, SID)
+                            self.assertFalse(self.board.lock._is_owned())
+                            return {'connected': False, 'pending': [group], 'error': '状态暂不可用'}
+
+                        self.board.questions.get.side_effect = read_native
+
+                with patch.object(web_routes.antigravity_launch, 'resolve_agy', return_value='/fixture/agy'):
+                    status, body = self.call('/api/sessions', extra_headers=headers)
+                    self.assertEqual(status, 200, body)
+                    rows = {row['session_id']: row for row in json.loads(body)['sessions']}
+                    row = rows[SID]
+                    self.assertEqual(row['awaiting'], 'question')
+                    self.assertTrue(row['needs_input'])
+                    self.assertNotIn('pending_questions', rows[WORKER_SID])
+                    self.assertNotIn('questions_connected', rows[WORKER_SID])
+                    status, body = self.call(f'/api/sessions/{SID}/questions', extra_headers=headers)
+                    self.assertEqual(status, 200, body)
+                    data = json.loads(body)
+                self.assertEqual(row['pending_questions'], data['pending'])
+                self.assertIs(row['questions_connected'], data['connected'])
+                self.assertEqual(row['awaiting_ticket'], data['pending'][0]['id'])
+                self.assertEqual(data['pending'][0]['questions'][0]['question'], question['question'])
+                if ticket:
+                    self.assertEqual(row['awaiting_deadline'], ticket['deadline'])
+                    waits.close(ticket['id'])
+                if source == 'desktop':
+                    self.assertTrue(row['desktop_awaiting_question'])
+                    self.assertEqual(row['awaiting_ticket'], 'desktop-7')
+                    self.assertTrue(data['pending'][0]['desktop_only'])
+                    self.assertTrue(data['pending'][0]['can_continue_from_board'])
+                if source == 'native':
+                    self.assertEqual(self.board.questions.get.call_count, 2)
+                else:
+                    self.board.questions.get.assert_not_called()
+
+        self.assertNotIn('pending_questions', task)
+        self.assertNotIn('questions_connected', task)
+
+    def test_share_guest_metadata_excludes_session_list_question_payload(self):
+        self.board.sessions[SID]['provider'] = 'claude'
+        web_routes.claude_waits(self.board).open(SID, 'question', 60, {'questions': [{'question': '待回答'}]})
+        share = self.board.share_store().create(SID, mode='view')
+        headers = {
+            web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.SHARE_GUEST_PRINCIPAL_VALUE,
+            web_auth.HEADER_SHARE_ID: share.share_id_str,
+        }
+        self.assertEqual(self.call('/api/sessions', extra_headers=headers)[0], 403)
+        status, body = self.call('/api/share/session', extra_headers=headers)
+        self.assertEqual(status, 200, body)
+        row = json.loads(body)['session']
+        self.assertEqual(row['awaiting'], 'question')
+        self.assertNotIn('pending_questions', row)
+        self.assertNotIn('questions_connected', row)
 
     def test_sessions_project_worker_activity_only_while_team_is_running(self):
         worker_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6af'
@@ -633,6 +769,90 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertNotIn('x-frame-options', headers, path)
             self.assertIn('frame-ancestors http://127.0.0.1:* http://localhost:*', headers.get('content-security-policy', ''), path)
         self.assertIsNotNone(web_auth.authorize_request('GET', '/api/preview-frame.html', unauth, enforce=True))
+
+    def test_mermaid_frame_root_and_nested_paths_use_isolated_csp(self):
+        origins = f'http://127.0.0.1:{self.port} http://localhost:{self.port}'
+        csp = (
+            f"default-src 'none'; script-src {origins}; style-src 'unsafe-inline' {origins}; img-src data: blob:; "
+            f"font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {origins}"
+        )
+        expected = (paths.ASSETS_DIR / 'mermaid-frame.html').read_bytes()
+        with patch.object(self.board.auth, '_enforce_override', True):
+            for path in ('/mermaid-frame.html', f'/tasks/{SID}/mermaid-frame.html'):
+                with self.subTest(path=path), closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)) as conn:
+                    conn.request('GET', path)
+                    response = conn.getresponse()
+                    body = response.read()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.getheader('Content-Type'), 'text/html; charset=utf-8')
+                    self.assertEqual(response.getheader('Content-Security-Policy'), csp)
+                    self.assertIsNone(response.getheader('X-Frame-Options'))
+                    self.assertEqual(body, expected)
+                    self.assertIn(b'<link rel="stylesheet" href="/assets/mermaid-frame.css">', body)
+                    self.assertIn(b'<script src="/assets/vendor/mermaid.min.js"></script>', body)
+                    self.assertIn(b'<script src="/assets/mermaid-frame.js"></script>', body)
+                    self.assertNotRegex(body, rb'<(?:script\s*>|style\b)')
+
+            status, body = self.call('/api/mermaid-frame.html')
+            self.assertEqual(status, 401)
+            self.assertEqual(json.loads(body)['error'], 'authentication_required')
+            self.assertEqual(self.call('/internal/mermaid-frame.html')[0], 403)
+
+    def test_mermaid_frame_only_includes_valid_local_host_origins(self):
+        # Exercise the frame's CSP builder independently of the board's existing Host gate.
+        for host, allowed in (
+            ('localhost', True),
+            ('192.168.1.42:5312', True),
+            ('tower.local:5312', True),
+            ('[::1]:5312', True),
+            ('[192.168.1.42]:5312', False),
+            ('tower.local:65536', False),
+            ('tower.example.com', False),
+            ('8.8.8.8:5312', False),
+            ('tower.local https://example.com', False),
+            ("tower.local; script-src *", False),
+            ('tower.local\r\nX-Test: injected', False),
+        ):
+            with self.subTest(host=host):
+                handler = Mock(headers={'Host': host}, server=self.board)
+                web_routes.get_mermaid_frame(handler, '/mermaid-frame.html', None)
+                csp = handler.send_bytes.call_args[1]['extra_headers']['Content-Security-Policy']
+                origins = [f'http://127.0.0.1:{self.port}', f'http://localhost:{self.port}']
+                if allowed:
+                    origins.append(f'http://{host}')
+                self.assertTrue(csp.isascii())
+                self.assertNotRegex(csp, r'[\r\n]')
+                directives = dict(directive.strip().split(' ', 1) for directive in csp.split(';'))
+                self.assertEqual(directives['script-src'].split(), origins)
+                self.assertEqual(directives['style-src'].split(), ["'unsafe-inline'", *origins])
+                self.assertEqual(directives['frame-ancestors'].split(), origins)
+
+    def test_mermaid_frame_assets_are_served_without_authentication(self):
+        assets = (
+            ('mermaid-frame.js', 'text/javascript; charset=utf-8', 'public, max-age=86400'),
+            ('mermaid-frame.css', 'text/css; charset=utf-8', 'public, max-age=86400'),
+            ('vendor/mermaid.min.js', 'text/javascript; charset=utf-8', 'no-store'),
+        )
+        with patch.object(self.board.auth, '_enforce_override', True):
+            for asset, mime, cache in assets:
+                with self.subTest(asset=asset), closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)) as conn:
+                    conn.request('GET', f'/assets/{asset}', headers={'Origin': 'null'})
+                    response = conn.getresponse()
+                    body = response.read()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.getheader('Content-Type'), mime)
+                    self.assertEqual(response.getheader('Cache-Control'), cache)
+                    self.assertEqual(response.getheader('Cross-Origin-Resource-Policy'), 'cross-origin')
+                    self.assertEqual(response.getheader('Access-Control-Allow-Origin'), '*')
+                    self.assertEqual(body, (paths.ASSETS_DIR / asset).read_bytes())
+
+            for path in ('/', '/api/sessions', '/mermaid-frame.html', '/assets/vendor/marked.umd.js', '/assets/vendor/purify.min.js'):
+                with self.subTest(path=path), closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)) as conn:
+                    conn.request('GET', path)
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertIsNone(response.getheader('Cross-Origin-Resource-Policy'))
+                    self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
 
 
 if __name__=='__main__':unittest.main()

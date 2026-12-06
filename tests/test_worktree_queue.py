@@ -1,16 +1,22 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.core import worktree
 from tatai.core import worktree_queue as queue
+from tatai.core.dispatch import dispatch_ready_worktree_waiters
 from tatai.storage.db import open_db
 from tatai.storage.schema import DB_FILENAME, SCHEMA_V1_DDL, SCHEMA_V1_NAME
 from tatai.storage.stores import get_worktree_store
+from tatai.web.handlers import worktree as orchestration
 from tests.test_worktree_core import GitWorktreeFixture
 
 
@@ -22,6 +28,127 @@ class WorktreeQueueTests(GitWorktreeFixture):
             'waiting_for': ['existing'],
         }
         return queue.enqueue_waiter(self.store, **{**fields, **kwargs})
+
+    def board(self):
+        return SimpleNamespace(lock=threading.RLock(), worktree_store=self.store, sessions={},
+                               followups={}, pending_cli_followups={}, bump_event_seq=Mock())
+
+    def session_checkout(self, board, sid):
+        row, checkout = self.create(sid)
+        board.sessions[sid] = {'session_id': sid, 'cwd': str(checkout), 'status': 'completed'}
+        (checkout / f'{sid}.txt').write_text(sid)
+        orchestration.arm_worktree_auto_merge(board, sid)
+        return row
+
+    def dispatch(self, board):
+        outcomes = dispatch_ready_worktree_waiters(board)
+        for worker in threading.enumerate():
+            if worker.name.startswith('worktree-auto-merge-'):
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+        return outcomes
+
+    def test_busy_merges_retry_in_order_before_waiting_new_sessions(self):
+        board = self.board()
+        root = str(self.repo)
+        board.sessions['main'] = {'session_id': 'main', 'cwd': root, 'status': 'running'}
+        first = self.session_checkout(board, 'first-auto-merge')
+        second = self.session_checkout(board, 'second-auto-merge')
+        waiter = self.enqueue('new-session')
+        with patch.object(orchestration, 'launch_waiter', return_value={'ok': True}) as launch:
+            self.dispatch(board)
+            self.dispatch(board)
+            first_queued = self.store.get_worktree(first['session_id'])['meta']['auto_merge']
+            second_queued = self.store.get_worktree(second['session_id'])['meta']['auto_merge']
+            self.assertEqual([first_queued['state'], second_queued['state']], ['queued', 'queued'])
+            self.assertLess(first_queued['queued_at'], second_queued['queued_at'])
+            for _ in range(3):
+                self.dispatch(board)
+            self.assertEqual(self.store.get_worktree(first['session_id'])['meta']['auto_merge']['retry_count'], 0)
+
+            board.sessions['main']['status'] = 'completed'
+            self.dispatch(board)
+            launch.assert_not_called()
+            self.assertTrue((self.repo / 'first-auto-merge.txt').exists())
+            self.assertFalse((self.repo / 'second-auto-merge.txt').exists())
+            self.assertEqual(self.store.get_waiter(waiter['session_id'])['status'], 'waiting')
+            self.dispatch(board)
+            self.dispatch(board)
+            launch.assert_called_once()
+            self.assertTrue((self.repo / 'second-auto-merge.txt').exists())
+        self.assertEqual(self.store.get_waiter(waiter['session_id'])['status'], 'dispatched')
+
+    def test_busy_retry_limit_only_counts_attempts_that_race_with_main(self):
+        board = self.board()
+        sid = self.session_checkout(board, 'busy-race')['session_id']
+        # Selection observes an idle main checkout. Git preflight sees a newly running task.
+        with patch.object(orchestration, 'active_main_sessions', return_value=[{'session_id': 'racer'}]):
+            self.dispatch(board)
+            for retry in range(orchestration.MAX_AUTO_MERGE_BUSY_RETRIES):
+                previous = self.store.get_worktree(sid)['meta']['auto_merge']
+                self.assertEqual((previous['state'], previous['retry_count']), ('queued', retry))
+                self.dispatch(board)
+            self.dispatch(board)
+        state = self.store.get_worktree(sid)['meta']['auto_merge']
+        self.assertEqual((state['state'], state['retry_count']), ('blocked', orchestration.MAX_AUTO_MERGE_BUSY_RETRIES))
+        self.assertFalse((self.repo / 'busy-race.txt').exists())
+
+    def test_restart_restores_merge_queue_and_blocks_interrupted_conflict_resolution(self):
+        board = self.board()
+        sid = self.session_checkout(board, 'recover-merging')['session_id']
+        repair = self.session_checkout(board, 'recover-conflict')['session_id']
+        queued_at = 321.0
+        merging = {'state': 'merging', 'target_branch': 'main', 'queued_at': queued_at, 'retry_count': 2}
+        self.store.update_worktree_meta(sid, {'auto_merge': merging})
+        self.store.update_worktree_meta(repair, {'auto_merge': {'state': 'resolving_conflict', 'attempt': 1}})
+        restored = self.board()
+        restored.sessions.update(board.sessions)
+        worktree.reconcile_worktrees(self.store)
+        orchestration.reconcile_worktree_dispatch(restored, {sid: merging})
+        queued = self.store.get_worktree(sid)['meta']['auto_merge']
+        self.assertEqual((queued['state'], queued['queued_at'], queued['retry_count']), ('queued', queued_at, 2))
+        self.assertEqual(self.store.get_worktree(repair)['meta']['auto_merge']['state'], 'blocked')
+        self.dispatch(restored)
+        self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'merged')
+        self.assertFalse((self.repo / 'recover-conflict.txt').exists())
+
+    def test_new_followup_exits_queue_and_gets_a_fresh_retry_budget(self):
+        board = self.board()
+        sid = self.session_checkout(board, 'new-followup')['session_id']
+        peer = {'session_id': 'main', 'cwd': str(self.repo), 'status': 'running'}
+        board.sessions['main'] = peer
+        self.dispatch(board)
+        first = self.store.get_worktree(sid)['meta']['auto_merge']
+        self.assertEqual(first['state'], 'queued')
+        board.sessions[sid]['status'] = 'running'
+        orchestration.arm_worktree_auto_merge(board, sid)
+        self.dispatch(board)
+        self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'skipped')
+        self.assertFalse((self.repo / 'new-followup.txt').exists())
+        board.sessions[sid]['status'] = 'completed'
+        self.dispatch(board)
+        queued = self.store.get_worktree(sid)['meta']['auto_merge']
+        self.assertEqual((queued['state'], queued['retry_count']), ('queued', 0))
+        self.assertGreater(queued['queued_at'], first['queued_at'])
+        peer['status'] = 'completed'
+        self.dispatch(board)
+        self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'merged')
+
+    def test_restart_recovers_deployment_recorded_before_an_already_persisted_merge(self):
+        board = self.board()
+        row = self.session_checkout(board, 'recover-handoff')
+        sid = row['session_id']
+        self.store.update_worktree_meta(sid, {'deferred_deploy': {
+            'requested': True, 'blocked_command': 'make macos-install', 'host': 'codex', 'at': 1,
+        }})
+        merged = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual(merged['state'], 'merged')
+        restored = self.board()
+        orchestration.reconcile_worktree_dispatch(restored, {})
+        handoff = self.store.get_worktree(sid)['meta']['deploy_handoff']
+        self.assertEqual((handoff['state'], handoff['merged_commit']), ('queued', merged['merged_commit']))
+        orchestration.reconcile_worktree_dispatch(restored, {})
+        self.assertEqual(self.store.get_worktree(sid)['meta']['deploy_handoff'], handoff)
 
     def test_fifo_dirty_handoff_waiting_state_and_persistence(self):
         first, second = [self.enqueue(name) for name in ('older', 'newer')]

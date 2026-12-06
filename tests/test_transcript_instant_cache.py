@@ -128,13 +128,18 @@ class TranscriptInstantCacheTests(unittest.TestCase):
             patch.object(teams, 'list_ledger_entries', wraps=teams.list_ledger_entries) as ledger,
             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}) as native,
         ):
-            first = team_orchestrator.read_team_transcript(self.board, ROOT)
+            first = team_orchestrator.read_team_transcript(self.board, ROOT, include_question_cards=True)
             first['messages'][0]['images'][0]['url'] = 'changed by caller'
             mapped = {}
-            hit = team_orchestrator.read_team_transcript(self.board, ROOT, native_images=mapped)
+            hit = team_orchestrator.read_team_transcript(
+                self.board, ROOT, native_images=mapped, include_question_cards=True,
+            )
             self.assertEqual(hit['messages'][0]['images'][0]['url'], f'/api/sessions/{ROOT}/images/0/0')
             self.assertEqual(mapped, {(0, 0): (WORKER, 0, 0)})
-            self.assertEqual(transcripts.read_transcript_image(self.board, ROOT, 0, 0), ('image/png', PNG))
+            self.assertEqual(
+                transcripts.read_transcript_image(self.board, ROOT, 0, 0, include_question_cards=True),
+                ('image/png', PNG),
+            )
             ledger.assert_called_once_with(ROOT)
             native.assert_called_once_with(self.board, ROOT)
             first_response = self.get_messages(ROOT)
@@ -145,19 +150,19 @@ class TranscriptInstantCacheTests(unittest.TestCase):
                 patch.object(followup_outbox, 'has_unlanded', side_effect=lambda sid: sid == ROOT),
                 patch.object(followup_outbox, 'reconcile') as reconcile,
             ):
-                team_orchestrator.read_team_transcript(self.board, ROOT)
+                team_orchestrator.read_team_transcript(self.board, ROOT, include_question_cards=True)
                 reconcile.assert_called_once_with(ROOT, [{'role': 'user', 'request_id': 'team_req_test'}])
             native.assert_called_once()
 
             old_stamp = events.content_stamp(self.board, team_task)
             root_log.write_text('native updated', encoding='utf-8')
             self.assertNotEqual(events.content_stamp(self.board, team_task), old_stamp)
-            team_orchestrator.read_team_transcript(self.board, ROOT)
+            team_orchestrator.read_team_transcript(self.board, ROOT, include_question_cards=True)
             ledger.assert_called_once()
             self.assertEqual(native.call_count, 2)
 
             teams.append_ledger_entry(ROOT, 'system', 'new ledger entry')
-            refreshed = team_orchestrator.read_team_transcript(self.board, ROOT)
+            refreshed = team_orchestrator.read_team_transcript(self.board, ROOT, include_question_cards=True)
             self.assertEqual(refreshed['messages'][-1]['text'], 'new ledger entry')
             self.assertEqual(ledger.call_count, 2)
             self.assertEqual(native.call_count, 3)
@@ -276,7 +281,7 @@ class TranscriptInstantCacheTests(unittest.TestCase):
             patch.object(routes, 'read_transcript', wraps=transcripts.read_transcript) as read,
         ):
             self.get_messages(ROOT, first)
-            read.assert_called_once_with(self.board, ROOT)
+            read.assert_called_once_with(self.board, ROOT, ledger_only=False, include_question_cards=True)
 
         with log.open('a', encoding='utf-8') as out:
             out.write(log_message('user', 'second prompt') + log_message('assistant', 'second answer'))

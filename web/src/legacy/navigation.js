@@ -90,10 +90,17 @@ function select(id,markAsRead=false,opts=null){
   quote=null;
   questionGroups=[];
   questionSignature="";
-  renderQuestions();
+  questionConnected=false;
   chosenModel='';
   chosenEffort='';
   settingsSignature='';
+  const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
+  const hasPreloadedQuestions=!!id&&typeof hydratePendingQuestionsFromTask==='function'&&hydratePendingQuestionsFromTask(id,task);
+  if(!hasPreloadedQuestions){
+    const notice=$('question-notice');
+    if(notice)notice.textContent='';
+    renderQuestions({preserveDismissal:true})
+  }
   listSignature='';
   const revealList=!wasListVisible&&isListVisible();
   renderList(revealList);
@@ -112,13 +119,13 @@ function select(id,markAsRead=false,opts=null){
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
       boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
     }
-    const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
     showCachedConversation(id,gen);
     showTask();
     const canUseCompletedCache=opts?.skipNetworkIfFresh&&task?.status==='completed'
       &&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task);
+    refreshQuestions();
     if(canUseCompletedCache){
       finishCachedMessageSync();
     }else{
@@ -127,7 +134,6 @@ function select(id,markAsRead=false,opts=null){
       refreshMessages();
     }
     refreshFollowup();
-    refreshQuestions();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
       refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);

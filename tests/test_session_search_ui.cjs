@@ -29,6 +29,10 @@ function element(tagName) {
     getAttribute(name) { return attributes.get(name); },
     append(...nodes) { this.children.push(...nodes); },
     prepend(...nodes) { this.children.unshift(...nodes); },
+    insertBefore(node, reference) {
+      if (reference === null) this.append(node);
+      else this.children.splice(this.children.indexOf(reference), 0, node);
+    },
     replaceChildren(...nodes) { this.children = nodes; },
     querySelectorAll(selector) {
       const [tag, className] = selector.split('.');
@@ -113,7 +117,7 @@ function harness(tasks, {guest = false, mobile = false} = {}) {
     isShareGuest: () => guest,
     tasks, list, listSignature: '', selected: null,
   });
-  vm.runInContext(legacy('fetch.js', 'api.js', 'task-row.js', 'task-list.js', 'ui-polish-bindings.js'), scope);
+  vm.runInContext(legacy('fetch.js', 'api.js', 'task-row.js', 'task-list.js', 'worktree.js', 'ui-polish-bindings.js'), scope);
   return {
     scope, requests, list, elements, sidebar,
     mediaChange(matches) { media.matches = matches; mediaChange(); },
@@ -162,6 +166,7 @@ test('debounces message-only search and renders safe, case-insensitive literal h
 
   assert.deepEqual(h.rows(), ['body']);
   const row = h.list.querySelector('a.task');
+  assert.equal(row.querySelector('.task-worktree-row'), undefined);
   const preview = row.querySelector('.task-search-snippet');
   assert.equal(row.children[row.children.indexOf(preview) - 1].className, 'task-bottom');
   assert.equal(preview.querySelector('.task-search-hit-tag').textContent, '消息 · 3 处');
@@ -225,6 +230,33 @@ test('desktop keeps the shortcut hint and closes empty search on blur', () => {
   h.advance(1);
   assert.equal(wrap.hidden, true);
   assert.equal(h.sidebar.classList.contains('is-search-open'), false);
+});
+
+test('places Worktree information below session metadata and above message snippets', async () => {
+  const branch = 'tower/a-long-branch-name-for-an-isolated-session';
+  const h = harness([
+    task('managed', 'Isolated', 30, {worktree: {branch_name: branch, managed_by_tower: true, status: 'active'}}),
+    task('waiting', 'Queued', 20, {worktree_wait: {status: 'waiting'}}),
+    task('direct', 'Shared', 10, {main_concurrency_warning: {peer_count: 2}}),
+    task('cleaned', 'Cleaned up', 5, {worktree: {branch_name: branch, status: 'cleaned'}}),
+  ]);
+  h.search('needle');
+  h.advance(220);
+  h.requests[0].reply([hit('managed', 'needle'), hit('waiting', 'needle'), hit('direct', 'needle'), hit('cleaned', 'needle')]);
+  await settle();
+
+  const [managed, waiting, direct, cleaned] = h.list.querySelectorAll('a.task');
+  for (const row of [managed, waiting, direct]) {
+    assert.deepEqual(row.children.map(node => node.className), ['task-top', 'task-bottom', 'task-worktree-row', 'task-search-snippet']);
+    assert.equal(row.querySelector('.task-bottom').querySelector('.worktree-badge'), undefined);
+    assert.equal(row.querySelector('.task-worktree-row').querySelector('.row-actions'), row.querySelector('.row-actions'));
+  }
+  assert.equal(managed.querySelector('.worktree-badge-text').textContent, 'wt ' + branch);
+  assert.equal(managed.querySelector('.worktree-badge').title, branch + ' · 看板托管');
+  assert.equal(waiting.querySelector('.worktree-badge-warning').textContent, '等待主目录空闲');
+  assert.equal(waiting.querySelector('.state-tag').hidden, true);
+  assert.equal(direct.querySelector('.worktree-badge-warning').textContent, '主目录并发');
+  assert.equal(cleaned.querySelector('.task-worktree-row'), undefined);
 });
 
 test('keeps instant metadata hits ahead of message-only hits, including pinned and grouped results', async () => {

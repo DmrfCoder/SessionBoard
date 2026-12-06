@@ -578,7 +578,8 @@ def run_direct_agentapi_job(
             def _runner(cmd, **kwargs):
                 if run is subprocess.run:
                     kwargs.setdefault('cwd', exec_cwd)
-                return run(cmd, env=env_dict, **kwargs)
+                kwargs['env'] = env_dict
+                return run(cmd, **kwargs)
             return sidecar_worker.execute_job(exec_job, base_cmd, True, run=_runner, timeout=timeout)
 
         result = _invoke(child_env)

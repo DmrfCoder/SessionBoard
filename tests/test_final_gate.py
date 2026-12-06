@@ -180,6 +180,41 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(teams.normalize_final_gate({'max_rejections': 9})['max_rejections'], 3)
         self.assertEqual(teams.normalize_final_gate({'max_rejections': -1})['max_rejections'], 0)
 
+    def test_high_risk_change_requires_independent_gate_even_when_small(self):
+        cfg = teams.tiered_dev_preset()
+        paths = (
+            'tatai/core/hook_bridge.py', 'auth/login.py', 'payment/checkout.py', 'macos/scripts/install-app.sh',
+            'tatai/core/team_orchestrator.py', 'tatai/core/final_gate.py', '.GitHub/Workflows/ci.yml',
+            'src/PaymentService.ts', r'src\permissions\update.ts', 'migrations/001.py (已删除/还原)',
+        )
+        for path in paths:
+            for executed_roles in ([], ['2-2']):
+                with self.subTest(path=path, executed_roles=executed_roles):
+                    context = dict(
+                        executed_roles=executed_roles, changed_files=[path], changed_file_count=1,
+                        changed_lines=5, has_passing_verification=True,
+                    )
+                    self.assertEqual(final_gate.classify_gate_mode(cfg, context), 'full')
+                    reviewed = dict(context, has_independent_review=True)
+                    self.assertEqual(final_gate.classify_gate_mode(cfg, reviewed), 'light')
+                    for reason in ('has_passing_verification', 'has_failure_signal', 'previous_rejection',
+                                   'explicit_full_verification'):
+                        self.assertEqual(final_gate.classify_gate_mode(
+                            cfg, dict(reviewed, **{reason: reason != 'has_passing_verification'}),
+                        ), 'full')
+
+    def test_small_business_documentation_and_test_changes_can_skip_gate(self):
+        paths = ('src/payload.py', 'docs/auth.md', 'docs/order.rst', 'tests/test_auth.py',
+                 'tests/auth/fixture.py', 'src/auth/test_login.py', 'auth/login_test.ts',
+                 'auth/login.test.tsx', 'auth/login.spec.ts')
+        self.assertFalse(final_gate.has_high_risk_changed_files(paths))
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(final_gate.classify_gate_mode(self.cfg, dict(
+                    executed_roles=['2-2'], changed_files=[path], changed_file_count=1,
+                    changed_lines=10, has_passing_verification=True,
+                )), 'skip')
+
     def test_heterogeneous_routing_and_untrusted_claude(self):
         self.assertEqual(final_gate.resolve_gate_target(self.cfg, '/workspace')['model'], 'gpt-6.2-sol')
         self.cfg['roles'][0]['host'] = 'codex'
@@ -195,7 +230,9 @@ class FinalGateTests(unittest.TestCase):
             self.assertEqual(final_gate.resolve_gate_target(self.cfg, '/workspace')['host'], 'claude')
             claude.return_value = None
             trusted.reset_mock()
-            self.assertTrue(final_gate.resolve_gate_target(self.cfg, '/workspace')['same_family_fallback'])
+            target = final_gate.resolve_gate_target(self.cfg, '/workspace')
+            self.assertEqual((target['host'], target['harness']), ('codex', 'cli'))
+            self.assertTrue(target['same_family_fallback'])
             trusted.assert_not_called()
         self.cfg['final_gate'].update(host='claude', model='sonnet', effort='high')
         actual = final_gate.resolve_gate_target(self.cfg, '/workspace')
@@ -899,3 +936,54 @@ class FinalGateTests(unittest.TestCase):
         ):
             with self.subTest(blocker=blocker):
                 self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, **blocker)), 'full')
+
+    def test_queued_local_install_non_blocking_guidance_and_separation(self):
+        prompt = final_gate._build_prompt(
+            '修复功能并打包验签、云端发布、本机安装',
+            [{'item_key': 'local_install', 'text': '覆盖安装 /Applications/Tower.app', 'required': True, 'status': 'pending'}],
+            [
+                {'seq': 1, 'role': '2-1', 'changed_files': [], 'reply': '单测全部通过；build-release-dmg.sh 与 codesign --verify --deep --strict 通过；云端发布 HTTP 200'},
+                {'seq': 2, 'role': '1-2', 'changed_files': [], 'reply': '检测到活跃多 Agent 会话，已按 --wait-idle --detach 后台排队等待收尾'},
+            ],
+            [],
+            '代码、单测、云端发布及客户端打包验签均已完成；本机安装已按升级守卫在后台排队等待活跃会话结束后自动执行，尚未完成本机安装与重启。',
+            turn_user_prompt='修复并发布上线和本机安装',
+        )
+        self.assertIn('本机客户端排队安装例外', prompt)
+        self.assertIn('codesign --verify --deep --strict', prompt)
+        self.assertIn('--wait-idle --detach', prompt)
+        self.assertIn('needs_user_waiver', prompt)
+        self.assertIn('needs_execution', prompt)
+
+        queued_audit = {
+            'verdict': 'REJECT',
+            'summary': '其余已通过，本机安装排队等待其他活跃会话收尾',
+            'hard_issues': [{
+                'category': 'unmet_criterion',
+                'item_key': 'local_install',
+                'reason': '本机客户端已原子打包并验签，覆盖安装正在后台排队等待活跃多 Agent 会话结束',
+                'action_required': 'needs_user_waiver',
+            }],
+            'item_updates': [],
+        }
+        separated = final_gate.apply_non_blocking_separation(queued_audit)
+        self.assertEqual(separated['verdict'], 'PASS')
+        self.assertTrue(separated['advisory_only'])
+        self.assertEqual(separated['hard_issues'], [])
+        self.assertEqual(len(separated['advisory_notes']), 1)
+
+        false_claim_audit = {
+            'verdict': 'REJECT',
+            'summary': '草稿虚报已完成本机安装',
+            'hard_issues': [{
+                'category': 'unmet_criterion',
+                'item_key': 'local_install',
+                'reason': '草稿宣称已完成本机覆盖安装与重启，但无对应完成回执',
+                'action_required': 'needs_execution',
+            }],
+            'item_updates': [],
+        }
+        blocked = final_gate.apply_non_blocking_separation(false_claim_audit)
+        self.assertEqual(blocked['verdict'], 'REJECT')
+        self.assertNotIn('advisory_only', blocked)
+        self.assertEqual(len(blocked['hard_issues']), 1)

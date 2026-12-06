@@ -87,7 +87,8 @@ const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_
 const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
-function isTeamOrchestrationItem(item){
+function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
+  if(questionPrompt)return false;
   const meta=item.team_meta;
   const kind=meta?.kind||item.kind;
   if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
@@ -191,7 +192,9 @@ function renderTeamOrchestrationGroup(groups,nodes,inProgress,keep){
 function hasTeamFinalReplyAfter(groups,end){
   for(let i=end;i<groups.length;i++){
     const group=groups[i];
-    if(group.optimistic||group.items[0]?.role==='user')break;
+    const first=group.items?.[0];
+    if(first?.team_meta?.kind==='user_confirmation')continue;
+    if(group.optimistic||first?.role==='user')break;
     if(group.items.some(item=>{
       const kind=item.team_meta?.kind||item.kind;
       return item.role==='assistant'&&item.phase==='final_answer'&&item.team_meta?.is_intermediate!==true&&
@@ -227,7 +230,10 @@ function groupTeamOrchestration(groups,nodes,liveGroup,keep){
 function renderConversation(){
   if(!selected)return;
   const currentTask=tasks.find(x=>x.session_id===selected);
-  if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(currentTask);
+  if(typeof reconcileTeamGateFromMessages==='function'&&reconcileTeamGateFromMessages(currentTask)){
+    if(typeof saveSessionListSnapshot==='function')saveSessionListSnapshot();
+    renderTeamGateRulingState(selected);
+  }else if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(currentTask);
   const provider=selectedProvider();
   if(provider&&messageNodes.labelProvider!==provider){messageNodes.clear();messageNodes.labelProvider=provider}
   conversationScroller.beforeRender();
@@ -237,6 +243,7 @@ function renderConversation(){
     const kind=rawItem.team_meta?.kind||rawItem.kind;
     const isTeamCard=teamConversationCards.has(kind);
     const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
+    const questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(rawItem);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
       (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
@@ -244,18 +251,18 @@ function renderConversation(){
     }else if(!isTeamCard&&rawItem.role==='assistant'&&boundary){
       item={...rawItem,phase:'final_answer',team_meta:rawItem.team_meta?.is_intermediate
         ?{...rawItem.team_meta,is_intermediate:false}:rawItem.team_meta};
-    }else if(kind==='role_reply'&&rawItem.phase!=='final_answer'){
+    }else if(kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
       item={...rawItem,phase:'final_answer'};
     }
-    const orchestration=isTeamOrchestrationItem(item);
-    const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
+    const orchestration=isTeamOrchestrationItem(item,questionPrompt);
+    const process=!isTeamCard&&!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
     if(item.kind==='compaction'&&last?.process)last.items.push(item);
     else if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey){
       last.items.push(item);
       last.orchestration=last.orchestration||orchestration;
     }else{
-      const processLike=process||(!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
-      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,items:[item]});
+      const processLike=process||(!questionPrompt&&!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
+      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,items:[item]});
     }
   }
   const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
@@ -289,7 +296,7 @@ function renderConversation(){
   }
   let latestUserTimeSec=0;
   for(const m of serverMessages){
-    if(m?.role==='user'){
+    if(m?.role==='user'&&m.team_meta?.kind!=='user_confirmation'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
@@ -404,7 +411,12 @@ function renderConversation(){
     nodes.push(cached.node);
   }
   if(groups.some(group=>group.orchestration)){
-    const liveGroup=currentTask?.team?.enabled&&sessionRunning?lastServerGroup:null;
+    // An explanation or a submitted card reply can interrupt the stream while the team still runs.
+    const liveGroup=currentTask?.team?.enabled&&sessionRunning?groups.findLast(group=>{
+      const first=group.items?.[0];
+      return first&&first.kind!=='compaction'&&first.team_meta?.kind!=='user_confirmation'&&
+        (!group.questionPrompt||first.phase==='final_answer');
+    }):null;
     nodes=groupTeamOrchestration(groups,nodes,liveGroup,keep);
   }
   if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){

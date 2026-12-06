@@ -142,10 +142,19 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         self.assertNotRegex(body, r'(?i)dora|bytedcli|douyin|抖音|/users/|bytedance|字节|larkoffice')
         self.assertEqual(body, json.dumps(self.expected, ensure_ascii=False, indent=2) + '\n')
         qa = next(r for r in self.expected['roles'] if r['id'] == 'qa')
-        ladder_qa = next(r for r in self.expected['presets'][0]['roles'] if r['id'] == 'qa')
-        self.assertEqual(qa['prompt'], ladder_qa['prompt'])
+        ladder = self.expected['presets'][0]
+        ladder_qa = next(r for r in ladder['roles'] if r['id'] == 'qa')
+        self.assertNotIn('@ops', ladder_qa['prompt'])
+        self.assertIn('常规脚本回测交给 @1-2', ladder_qa['prompt'])
+        self.assertIn('复杂部署与深层排障交给 @2-1', ladder_qa['prompt'])
+        self.assertIn('服务端与开发机全链路脚本回测交给 @ops', qa['prompt'])
         self.assertEqual(qa['archive_mode'], 'read_only')
         self.assertEqual(qa['color'], '#16a34a')
+        research_route = ladder['research_route']
+        self.assertEqual(research_route['mode'], 'custom')
+        self.assertEqual(research_route['host'], 'antigravity')
+        self.assertEqual(research_route['model'], 'gemini-4-neon-medium')
+        self.assertEqual(research_route['effort'], 'medium')
 
     def test_packaged_source_seeds_the_full_catalog(self):
         expected_digest = hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest()

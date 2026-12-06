@@ -22,6 +22,14 @@
 .worktree-check input { flex: none; margin: 2px 0 0; accent-color: var(--accent-ink); }
 .worktree-create .worktree-check { margin-block: 0 6px; }
 .worktree-create .worktree-check:last-child { margin-bottom: 0; }
+.worktree-auto-merge-choice {
+  display: grid;
+  gap: 4px;
+  padding: 7px 0 7px 10px;
+  border-inline-start: 2px solid var(--border-default);
+}
+.worktree-auto-merge-choice .worktree-check { margin-block: 0; }
+.worktree-auto-merge-choice .worktree-hint { padding-inline-start: 21px; }
 .worktree-field { display: grid; gap: 5px; min-width: 0; }
 .worktree-field input:not([type="checkbox"]) {
   width: 100%;
@@ -34,40 +42,152 @@
 }
 .worktree-create select { width: 100%; }
 .worktree-hint { font-size: 12px; color: var(--text-secondary); line-height: 1.5; overflow-wrap: anywhere; }
+.task-worktree-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  margin-top: 1px;
+}
+.task-worktree-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 1 1 0;
+  gap: inherit;
+  min-width: min(100%, 100px);
+}
+.task .task-worktree-row .row-actions {
+  position: static;
+  transform: none;
+  flex: none;
+  padding: 0;
+  background: none;
+}
+.worktree-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 6px;
+  border: 1px solid #BFDBFE;
+  border-radius: 5px;
+  background: var(--blue-50);
+  color: #1D4ED8;
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1.45;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.worktree-badge-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.worktree-badge-branch::before, .task-worktree-row .worktree-badge-warning::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.worktree-badge-readonly {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+.worktree-alert, .worktree-badge-warning { background: #FFFBEB; border-color: #FDE68A; color: #B45309; }
+.task-worktree-row .worktree-badge-warning { flex: none; }
+.task-worktree-row .worktree-badge-warning::before { background: #D97706; }
 .worktree-alert {
-  border-inline-start: 2px solid var(--status-ask);
-  border-radius: 4px;
-  background: var(--amber-50);
+  border-width: 1px;
+  border-style: solid;
+  border-radius: 8px;
   padding: 7px 10px;
-  color: var(--text-primary);
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 .worktree-danger { color: var(--status-err); }
-.worktree-badge {
-  display: inline-block;
-  max-width: 11ch;
-  flex: 0 1 auto;
-  padding: 1px 5px;
-  border: 1px solid var(--border-default);
-  border-radius: 5px;
-  background: var(--bg-muted);
-  color: var(--text-secondary);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  white-space: nowrap;
+.worktree-detail {
+  flex: none;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
 }
-.worktree-badge-readonly { border-style: dashed; background: transparent; }
-.worktree-badge-warning { max-width: 13ch; background: var(--amber-50); color: var(--text-primary); }
-.worktree-detail { flex: none; padding: 7px 14px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-canvas); }
 .worktree-detail > * + * { margin-top: 6px; }
 .worktree-detail[data-waiting="true"] ~ #composer-area { display: none; }
-.worktree-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
-.worktree-row button { flex: none; }
-.worktree-detail .worktree-badge { max-width: min(100%, 48ch); font-size: 11px; }
+.worktree-status, .worktree-summary, .worktree-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.worktree-status {
+  gap: 8px 12px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.worktree-summary { flex: 1 1 280px; gap: 4px 8px; }
+.worktree-summary .worktree-hint { flex: 1 1 170px; min-width: 0; }
+.worktree-actions { gap: 5px; }
+.worktree-alert > .worktree-actions { margin-top: 7px; }
+.worktree-actions .subtle-button { padding: 4px 8px; border-radius: 6px; font-size: 11px; }
+.worktree-auto-merge-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.worktree-auto-merge-toggle:hover { background: var(--bg-hover); }
+.worktree-auto-merge-toggle input { margin: 0; accent-color: var(--status-run); }
+.worktree-auto-merge-toggle:has(input:disabled) { opacity: .65; cursor: wait; }
+.worktree-detail .worktree-badge { font-size: 11px; }
+.worktree-auto-merge-result { white-space: normal; overflow-wrap: anywhere; }
+.worktree-auto-merge-success { border-color: #BBF7D0; background: #ECFDF5; color: #166534; }
+.worktree-alert.worktree-lifecycle-neutral {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+.worktree-auto-merge-blocked, .worktree-deploy-handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.worktree-auto-merge-blocked > [role="alert"], .worktree-deploy-handoff > [role] { flex: 1 1 220px; min-width: 0; }
+.worktree-alert:is(.worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
+.worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
+.worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
+@media (prefers-color-scheme: dark) {
+  .worktree-badge { background: #192B43; border-color: #35547A; color: #B7D6FE; }
+  .worktree-badge-readonly { background: #242B36; border-color: #566276; color: #C4CEDC; }
+  .worktree-alert, .worktree-badge-warning { background: #332819; border-color: #71552E; color: #F5CF8C; }
+  .task-worktree-row .worktree-badge-warning::before { background: #E8A84D; }
+  .worktree-alert.worktree-danger { color: #FCA5A5; }
+  .worktree-auto-merge-success { border-color: #37654D; background: #1A3328; color: #A7F3CA; }
+  .worktree-detail {
+    --bg-canvas: #171C25;
+    --bg-surface: #202734;
+    --bg-muted: #293242;
+    --border-subtle: #303949;
+    --border-default: #3B465A;
+    --border-strong: #566276;
+    --text-primary: #EDF2FB;
+    --text-secondary: #BEC9DA;
+    --status-run: #93C5FD;
+  }
+}
 .worktree-dialog {
   width: min(540px, calc(100% - 24px));
   max-height: calc(100dvh - 28px);
@@ -86,6 +206,7 @@
 .worktree-dialog-head h2 { margin: 0; }
 .worktree-dialog button:focus-visible, .worktree-create button:focus-visible, .worktree-detail button:focus-visible,
 .worktree-dialog input:focus-visible, .worktree-create input:focus-visible, .worktree-dialog textarea:focus-visible,
+.worktree-auto-merge-toggle input:focus-visible, .worktree-default-controls button:focus-visible,
 .worktree-dialog select:focus-visible, .worktree-create select:focus-visible, .worktree-patch:focus-visible {
   outline: 2px solid var(--status-run);
   outline-offset: 2px;
@@ -102,7 +223,7 @@
 .worktree-sessions, .worktree-commits ul { padding-inline-start: 18px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .worktree-sessions { margin-block: 4px 0; }
 .worktree-reasons { display: flex; flex-wrap: wrap; gap: 5px; }
-.worktree-reasons .worktree-badge { max-width: 100%; white-space: normal; }
+.worktree-reasons .worktree-badge { white-space: normal; }
 .worktree-choices { display: grid; gap: 7px; }
 .worktree-choices > button { display: grid; gap: 2px; min-height: 44px; text-align: start; white-space: normal; }
 .worktree-choices small { font-weight: 400; }
@@ -147,8 +268,10 @@
 .worktree-patch .wt-hunk { color: var(--status-run); background: var(--blue-50); }
 .worktree-patch .wt-meta { color: var(--text-secondary); background: var(--bg-muted); font-weight: 650; }
 @media (max-width: 600px) {
+  [data-section="worktree-auto-commit-deploy"] .cn-seg-btn { min-height: 44px; }
   .worktree-detail { padding-inline: 10px; }
   .worktree-detail button, #worktree-diff-files button { min-height: 36px; }
+  .worktree-auto-merge-toggle { min-height: 36px; }
   .worktree-dialog { padding: 13px; }
   .worktree-diff-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr) minmax(0,3fr); height: 64dvh; }
 }
