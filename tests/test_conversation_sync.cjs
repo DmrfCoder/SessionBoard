@@ -188,5 +188,33 @@ function fixture(responses){
     await scope.refreshMessages();
     assert.equal(calls.length,0,'completed conversation with matching cached stamp must skip redundant /messages fetch');
   }
+  {
+    const {scope,calls}=fixture([]);
+    scope.tasks=[{session_id:'s1',status:'completed',content_stamp:'done'}];
+    scope.serverMessages=[];
+    scope.shownRevision=0;
+    vm.runInContext('shownStamp="done"',scope);
+    await scope.refreshMessages();
+    assert.equal(calls.length,0,'an empty conversation can have a fresh cache');
+  }
+  {
+    const {scope,calls}=fixture([{messages:[{text:'previous computer'}],revision:2,stamp:'done',delay:20},
+      {messages:[{text:'active computer'}],revision:3,stamp:'done'}]);
+    scope.selected=null;
+    scope.tasks=[{session_id:'s1',status:'completed',content_stamp:'done'}];
+    scope.messageCache=scope.createMessageCache(null,3);
+    let computer='one';
+    scope.activeComputerScope=()=>`pc:${computer}:`;
+    scope.currentComputerEpoch=()=>computer;
+    scope.messageCache.save('s1',[],1,'old');
+    const first=scope.prefetchSessionIntent('s1');
+    assert.strictEqual(scope.prefetchSessionIntent('s1'),first,'repeated intent shares the request');
+    computer='two';
+    await scope.prefetchSessionIntent('s1');
+    await first;
+    assert.equal(calls.length,2,'computers with the same session ID get independent requests');
+    assert.equal(scope.messageCache.peek('s1').messages[0].text,'active computer');
+    assert.equal(scope.messageCache.peekFor('one','s1').stamp,'old','a result from an expired computer epoch is discarded');
+  }
   console.log('conversation sync ok');
 })().catch(e=>{console.error(e);process.exit(1)});

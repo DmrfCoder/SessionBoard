@@ -986,12 +986,26 @@ test('in-conversation keyword search highlights matches, jumps prev/next, auto-u
 
 test('page HTML includes search box, pin toggle, and in-chat search bar without inline handlers', () => {
   const html = page();
-  for (const id of ['task-search', 'task-search-clear', 'pin-task', 'chat-search-toggle', 'chat-search-bar', 'chat-search-input', 'chat-search-count', 'chat-search-prev', 'chat-search-next', 'chat-search-close']) {
+  for (const id of ['task-search', 'task-search-clear', 'task-search-cancel', 'pin-task', 'chat-search-toggle', 'chat-search-bar', 'chat-search-input', 'chat-search-count', 'chat-search-prev', 'chat-search-next', 'chat-search-close']) {
     assert.match(html, new RegExp(`id="${id}"`), `page must contain #${id}`);
   }
   // Keep the opening tags while ignoring JavaScript variables and CSS declarations.
   const markup = html.replace(/(<(script|style)\b[^>]*>)[\s\S]*?(<\/\2>)/gi, '$1$3');
   assert.doesNotMatch(markup, /<[a-z][^>]*\son[a-z]+\s*=/i, 'must not contain inline event handlers');
+  assert.match(markup, /<svg class="sidebar-search-icon"[^>]*aria-hidden="true"><circle/);
+  assert.doesNotMatch(markup, /⌕|<[a-z][^>]*\sstyle\s*=/i);
+});
+
+test('mobile search replaces the toolbar and keeps conversation search in one row', () => {
+  const html = page();
+  assert.match(html, /\.sidebar-search-toggle\{[^}]*display:inline-flex;align-items:center/);
+  assert.match(html, /\.sidebar:is\(\.is-search-open,:has\(#sidebar-search:not\(\[hidden\]\)\)\):not\(:has\(#sidebar-search\[hidden\]\)\) > \.brand\{display:none\}/);
+  assert.match(html, /\.sidebar-search\{order:-1;gap:6px;padding:8px 14px 6px\}/);
+  assert.match(html, /\.sidebar-search-cancel\{display:none\}/);
+  assert.match(html, /\.sidebar-search-cancel\{display:inline-flex/);
+  assert.match(html, /\.chat-search-bar\{[^}]*flex-wrap:nowrap;align-items:center/);
+  assert.match(html, /\.chat-search-bar input\{flex:1;min-width:0;[^}]*border-radius:999px/);
+  assert.match(html, /\.chat-search-count:empty\{display:none\}/);
 });
 
 test('compiled CSS in assets/dashboard.html enforces horizontal containment on bubbles, code blocks, and detail panes', () => {

@@ -12,7 +12,8 @@ function maybeMarkSelectedRead(freshMessages=false){
   const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===selected):null;
   if(!task||task.status!=='completed')return;
   if(!freshMessages&&task.content_stamp&&task.content_stamp!==shownStamp)return;
-  if(pendingRead||task.unread){pendingRead=false;markRead(selected)}
+  pendingRead=false;
+  if(task.unread)markRead(selected)
 }
 
 function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
@@ -47,45 +48,90 @@ function pruneOptimisticForSelected(id){
   return removed
 }
 
+function taskNeedsLiveMessageSync(task){
+  return task.status==='running'||task.status==='launching'||task.team?.status==='running'
+    ||task.status_pending||task.awaiting||task.needs_approval||Number(task.pending_approvals)>0||task.needs_input
+    ||task.pending_outbox?.length||task.queued_messages?.length
+    ||(typeof queuedMessages!=='undefined'&&queuedMessages?.length)
+    ||(typeof optimisticItems==='function'&&optimisticItems(task.session_id).length>0)
+    ||(typeof followup!=='undefined'&&(
+      ['starting','running','needs_approval','waiting_relay','waiting_session'].includes(followup?.status)
+      ||!!followup?.confirmation_pending
+    ))
+}
+
+function selectedMessagesAreFresh(task){
+  return !fullReload&&!syncFailed&&shownRevision>=0&&!!task?.content_stamp
+    &&shownStamp===task.content_stamp&&!taskNeedsLiveMessageSync(task)
+}
+
+function finishCachedMessageSync(){
+  if(typeof messagesLoading!=='undefined')messagesLoading=false;
+  if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
+  lastMessagesAt=Date.now();
+  showSync();
+  maybeMarkSelectedRead(true)
+}
+
+function conversationMessagesPath(id,have,revision,stamp){
+  let path='/api/sessions/'+id+'/messages';
+  if(have){
+    path+='?since='+have;
+    if(revision>=0)path+='&rev='+encodeURIComponent(String(revision));
+    if(stamp)path+='&stamp='+encodeURIComponent(String(stamp));
+  }
+  return path
+}
+
+function messageCacheWaitMs(){
+  return typeof Tatai!=='undefined'&&Tatai.net?.isRelay?500:150
+}
+
+async function waitForMessageSource(promise,signal,timeout){
+  let stop,timer;
+  const interrupted=new Promise(resolve=>{
+    stop=()=>resolve(null);
+    if(signal?.aborted)stop();
+    else signal?.addEventListener('abort',stop,{once:true});
+    if(timeout)timer=setTimeout(stop,timeout);
+  });
+  try{return await Promise.race([promise,interrupted])}catch(e){return null}
+  finally{
+    clearTimeout(timer);
+    signal?.removeEventListener('abort',stop)
+  }
+}
+
 async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
-  const isRelayMode=typeof Tatai!=='undefined'&&!!Tatai.net?.isRelay;
-  if(isRelayMode&&!fullReload&&serverMessages.length===0&&typeof pendingCacheLoad!=='undefined'&&pendingCacheLoad&&pendingCacheLoad.id===id&&pendingCacheLoad.generation===generation){
-    try{
-      await Promise.race([
-        pendingCacheLoad.promise,
-        new Promise(resolve=>setTimeout(resolve,500)),
-      ])
-    }catch(e){}
-    if(selected!==id||generation!==selectionGeneration)return;
-  }
-  if(!fullReload&&shownRevision>=0&&serverMessages.length>0&&!syncFailed){
-    const curTask=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-    const hasPendingLocal=(typeof optimisticItems==='function'&&optimisticItems(id).length>0)||(Array.isArray(curTask?.pending_outbox)&&curTask.pending_outbox.length>0)||(typeof queuedMessages!=='undefined'&&Array.isArray(queuedMessages)&&queuedMessages.length>0);
-    if(curTask&&curTask.status!=='running'&&curTask.status!=='launching'&&!hasPendingLocal&&curTask.content_stamp&&curTask.content_stamp===shownStamp){
-      if(typeof messagesLoading!=='undefined')messagesLoading=false;
-      if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
-      lastMessagesAt=Date.now();
-      showSync();
-      maybeMarkSelectedRead(true);
-      return
-    }
-  }
-  const have=fullReload?0:serverMessages.length;
-  fullReload=false;
+  const currentTask=()=>Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
   const controller=new AbortController();
   messagesAbort=controller;
-  if(typeof messagesLoading!=='undefined')messagesLoading=true;
-  showSync();
   try{
-    let msgUrl='/api/sessions/'+id+'/messages';
-    if(have){
-      msgUrl+='?since='+have;
-      if(shownRevision>=0)msgUrl+='&rev='+encodeURIComponent(String(shownRevision));
-      if(shownStamp)msgUrl+='&stamp='+encodeURIComponent(String(shownStamp));
+    const openingPrefetch=!fullReload&&findInflightPrefetch(id,currentTask()?.content_stamp);
+    if(!fullReload&&serverMessages.length===0&&typeof pendingCacheLoad!=='undefined'&&pendingCacheLoad?.id===id&&pendingCacheLoad.generation===generation){
+      const openingSource=openingPrefetch?Promise.race([pendingCacheLoad.promise,openingPrefetch.promise]):pendingCacheLoad.promise;
+      await waitForMessageSource(openingSource,controller.signal,messageCacheWaitMs());
+      if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
     }
-    const data=await fetchBoardJson(msgUrl,{signal:controller.signal});
+    if(selectedMessagesAreFresh(currentTask())){finishCachedMessageSync();return}
+    const stamp=currentTask()?.content_stamp;
+    const prefetch=!fullReload&&(findInflightPrefetch(id,stamp)||(openingPrefetch?.stamp===stamp?openingPrefetch:null));
+    let data=null;
+    if(prefetch){
+      const result=await waitForMessageSource(prefetch.promise,controller.signal);
+      if(controller.signal.aborted||selected!==id||generation!==selectionGeneration)return;
+      if(selectedMessagesAreFresh(currentTask())){finishCachedMessageSync();return}
+      if(result?.stamp&&result.stamp===currentTask()?.content_stamp)data=result;
+    }
+    if(!data){
+      const have=fullReload?0:serverMessages.length;
+      fullReload=false;
+      if(typeof messagesLoading!=='undefined')messagesLoading=true;
+      showSync();
+      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal});
+    }
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
@@ -115,7 +161,7 @@ async function loadMessages(){
     if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function'){outboxChanged=reconcileOutbox(id,data.outbox)}
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
-    if(data.revision===shownRevision&&merged.length===serverMessages.length){
+    if(data.revision===shownRevision&&merged.length===serverMessages.length&&(!stampChanged||merged===serverMessages)){
       const pruned=pruneOptimisticForSelected(id);
       if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
       if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
@@ -142,6 +188,7 @@ async function loadMessages(){
     showSync();
     if(shownRevision<0&&!optimisticItems(id).length)messages.replaceChildren(empty('暂时无法读取对话。'))
   }finally{
+    if(messagesAbort===controller)messagesAbort=null;
     if(selected===id&&generation===selectionGeneration&&typeof messagesLoading!=='undefined'&&messagesLoading){
       messagesLoading=false;
       showSync()
@@ -157,6 +204,7 @@ function syncText(){
   const task=tasks.find(x=>x.session_id===selected);
   const stale=!!(task?.content_stamp&&task.content_stamp!==shownStamp);
   if(loadingNow&&(initialPending||stale||shownRevision<0))return'正在加载最新消息…';
+  if(initialPending)return'';
   if(!stale){staleSince=0;return''}
   if(!staleSince){staleSince=Date.now();setTimeout(showSync,450)}
   return Date.now()-staleSince>400?'正在同步最新内容…':''
@@ -172,54 +220,113 @@ function showSync(){
   el.classList.toggle('loading',!syncFailed&&!!text)
 }
 
-// Unread sessions that changed (plus running, pending-outbox, and recently active ones) are fetched in the background, so opening one shows its latest turn at once.
-async function prefetchConversations(){
-  if(prefetching||document.visibilityState==='hidden')return;
-  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
-  prefetching=true;
-  try{
-    const candidates=tasks
-      .filter(t=>t&&t.session_id&&t.session_id!==selected&&!t.board_archived&&t.content_stamp)
-      .sort((a,b)=>{
-        const aHot=(Array.isArray(a.pending_outbox)&&a.pending_outbox.length>0)||a.status==='running'||a.status==='launching'?1:0;
-        const bHot=(Array.isArray(b.pending_outbox)&&b.pending_outbox.length>0)||b.status==='running'||b.status==='launching'?1:0;
-        if(aHot!==bHot)return bHot-aHot;
-        const aUnread=a.unread?1:0,bUnread=b.unread?1:0;
-        if(aUnread!==bUnread)return bUnread-aUnread;
-        return Number(b.last_activity_at||b.updated_at||0)-Number(a.last_activity_at||a.updated_at||0)
-      })
-      .slice(0,12);
-    let fetched=0;
-    for(const task of candidates){
-      if(document.visibilityState==='hidden'||staleComputer())break;
-      const id=task.session_id;
-      if(id===selected)continue;
-      const cached=await messageCache.load(id);
-      if(staleComputer())break;
-      if(cached?.stamp===task.content_stamp)continue;
+const inflightPrefetches=new Map();
+const pendingCompletedPrefetches=new Set();
+let prefetchEpoch=null,prefetchAgain=false;
+
+function prefetchComputerEpoch(){
+  return typeof currentComputerEpoch==='function'?currentComputerEpoch():''
+}
+
+function prefetchSessionKey(id){
+  return (typeof activeComputerScope==='function'?activeComputerScope():'')+id
+}
+
+function findInflightPrefetch(id,stamp){
+  const entry=inflightPrefetches.get(prefetchSessionKey(id));
+  return entry?.stamp===stamp&&entry?.epoch===prefetchComputerEpoch()?entry:null
+}
+
+function prefetchSession(task){
+  const id=task.session_id,stamp=task.content_stamp;
+  const inflight=findInflightPrefetch(id,stamp);
+  if(inflight)return inflight.promise;
+  const peeked=messageCache.peek(id);
+  if(peeked?.stamp===stamp&&peeked.revision>=0)return;
+  const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
+  const entry={epoch,stamp,promise:null};
+  inflightPrefetches.set(key,entry);
+  const isCurrent=()=>epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
+  entry.promise=(async()=>{
+    try{
+      const cached=peeked||await waitForMessageSource(messageCache.load(id),null,messageCacheWaitMs());
+      if(!isCurrent()||(cached?.stamp===stamp&&cached.revision>=0))return null;
       const old=cached?.messages||[];
-      let pUrl='/api/sessions/'+id+'/messages';
-      if(old.length){
-        pUrl+='?since='+old.length;
-        if(Number.isFinite(cached?.revision)&&cached.revision>=0)pUrl+='&rev='+encodeURIComponent(String(cached.revision));
-        if(cached?.stamp)pUrl+='&stamp='+encodeURIComponent(String(cached.stamp));
-      }
-      let data=await fetchBoardJson(pUrl),merged=mergeMessages(old,data);
-      if(staleComputer())break;
+      let data=await fetchBoardJson(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
+      if(!isCurrent())return null;
+      let merged=mergeMessages(old,data);
       if(merged===null&&old.length){
-        data=await fetchBoardJson('/api/sessions/'+id+'/messages');
-        if(staleComputer())break;
+        data=await fetchBoardJson(conversationMessagesPath(id,0));
+        if(!isCurrent())return null;
         merged=mergeMessages([],data)
       }
-      if(merged&&id!==selected&&!staleComputer()){
-        messageCache.save(id,merged,data.revision,data.stamp??null);
-        if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
+      if(merged===null)return null;
+      if(id!==selected&&tasks.find(t=>t.session_id===id)?.content_stamp===stamp){
+        const latest=messageCache.peek(id);
+        if(!latest||latest===cached||latest.stamp!==stamp){
+          messageCache.save(id,merged,data.revision,data.stamp??null);
+          if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
+        }
       }
-      fetched++;
-      if(fetched>=3)break
-    }
-  }catch(e){}finally{prefetching=false}
+      return {...data,start:undefined,messages:merged}
+    }catch(e){return null}
+    finally{if(inflightPrefetches.get(key)===entry)inflightPrefetches.delete(key)}
+  })();
+  return entry.promise
+}
+
+function prefetchSessionIntent(id){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  if(id===selected||document.visibilityState==='hidden')return;
+  const task=tasks.find(t=>t.session_id===id);
+  if(task?.content_stamp)return prefetchSession(task)
+}
+
+function prefetchPriority(task){
+  if(task.status==='completed'){
+    if(pendingCompletedPrefetches.has(task.session_id))return 0;
+    return task.unread?1:2
+  }
+  return task.pending_outbox?.length||task.status==='running'||task.status==='launching'?3:4
+}
+
+async function prefetchConversations(completedIds=[]){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  const epoch=prefetchComputerEpoch();
+  if(prefetchEpoch!==epoch){
+    prefetchEpoch=epoch;
+    prefetching=false;
+    pendingCompletedPrefetches.clear();
+  }
+  for(const id of completedIds)pendingCompletedPrefetches.add(id);
+  if(document.visibilityState==='hidden')return;
+  if(prefetching){prefetchAgain=true;return}
+  prefetching=true;
+  try{
+    const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
+    do{
+      prefetchAgain=false;
+      const candidates=tasks.filter(t=>{
+        if(!t?.session_id||t.session_id===selected||t.board_archived||!t.content_stamp)return false;
+        const cached=messageCache.peek(t.session_id);
+        return cached?.stamp!==t.content_stamp||!(cached.revision>=0)
+      }).sort((a,b)=>prefetchPriority(a)-prefetchPriority(b)
+        ||Number(b.last_activity_at||b.updated_at||0)-Number(a.last_activity_at||a.updated_at||0));
+      const remaining=candidates.slice(8).filter(t=>pendingCompletedPrefetches.has(t.session_id));
+      pendingCompletedPrefetches.clear();
+      for(const task of remaining)pendingCompletedPrefetches.add(task.session_id);
+      const batch=candidates.slice(0,8);
+      let next=0;
+      async function worker(){
+        while(next<batch.length&&canContinue()){
+          const candidate=batch[next++];
+          const task=tasks.find(t=>t.session_id===candidate.session_id);
+          if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived)await prefetchSession(task)
+        }
+      }
+      await Promise.all(Array.from({length:Math.min(3,batch.length)},worker));
+    }while(canContinue()&&(prefetchAgain||pendingCompletedPrefetches.size))
+  }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 
 async function refreshQuestions(){

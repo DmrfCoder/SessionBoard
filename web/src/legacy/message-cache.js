@@ -8,6 +8,7 @@ function computerCacheScope(compId){
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
+  const reads=new Map();
   const scopedKey=id=>(typeof activeComputerScope==='function'?activeComputerScope():'')+id;
   const scopedKeyFor=(compId,id)=>computerCacheScope(compId)+id;
   function remember(key,entry){
@@ -17,14 +18,19 @@ function createMessageCache(store,limit){
   }
   async function loadByKey(key){
     if(memory.has(key))return memory.get(key);
-    try{
-      const entry=await store?.get(key);
-      if(entry&&Array.isArray(entry.messages)&&!memory.has(key))remember(key,entry);
+    if(reads.has(key))return reads.get(key);
+    const read=Promise.resolve().then(()=>store?.get(key)).then(entry=>{
+      if(Array.isArray(entry?.messages)&&reads.get(key)===read)remember(key,entry);
       return memory.get(key)||null
-    }catch(e){return null}
+    },()=>memory.get(key)||null).finally(()=>{
+      if(reads.get(key)===read)reads.delete(key)
+    });
+    reads.set(key,read);
+    return read
   }
   function saveByKey(key,messages,revision,stamp=null){
     const entry={messages,revision,stamp,savedAt:Date.now()};
+    reads.delete(key);
     remember(key,entry);
     try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
   }

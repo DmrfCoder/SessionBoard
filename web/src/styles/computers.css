@@ -167,6 +167,10 @@
 @media(max-width:760px){
   .computer-switcher-slot{order:1;flex:1;min-width:0;margin-top:0}
   .computer-switcher-slot.has-multi{order:6;flex:1 0 100%;margin-top:6px}
+  /* Keep the separate computer row in place when the search input replaces the toolbar. */
+  .sidebar:has(#sidebar-search:not([hidden])) > .brand:has(#computer-switcher-slot.has-multi:not([hidden])){display:flex;padding-top:0}
+  .sidebar:has(#sidebar-search:not([hidden])) > .brand > .brand-row{display:none}
+  .sidebar:has(#sidebar-search:not([hidden])) .computer-switcher-slot.has-multi{margin-top:0}
   .computer-strip{padding:2.5px;border-radius:11px;background:#F4F4F5;border-color:transparent}
   .computer-strip.is-single{border-radius:999px;padding:2px 4px 2px 3px}
   .computer-strip.is-single .computer-tab{height:28px;border-radius:999px;padding:0 8px;background:transparent;box-shadow:none}

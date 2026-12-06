@@ -60,7 +60,12 @@ async function refreshOnce(expectedEpoch){
   try{
     const data=await fetchBoardJson('/api/sessions');
     if(staleComputer())return;
+    const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
     tasks=typeof applyPendingArchiveOverrides==='function'?applyPendingArchiveOverrides(data.sessions):data.sessions;
+    const completedChanges=tasks.filter(task=>{
+      const previous=previousStates.get(task.session_id);
+      return task.status==='completed'&&previous&&(previous.status!=='completed'||previous.stamp!==task.content_stamp)
+    }).map(task=>task.session_id);
     if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
     if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
@@ -94,6 +99,7 @@ async function refreshOnce(expectedEpoch){
     $('connection').title=uiText('sidebar.connected','看板服务已连接');
     $('connection').className='connection';
     if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('online');
+    prefetchConversations(completedChanges);
     if(!selected&&!draft&&tasks.length&&matchMedia('(min-width:761px)').matches){
       const wanted=pathSelection();
       select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:tasks[0].session_id,true)
@@ -121,7 +127,6 @@ async function refreshOnce(expectedEpoch){
       if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
-      prefetchConversations()
     }
   }catch(e){
     if(staleComputer())return;

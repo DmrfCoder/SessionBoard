@@ -6942,8 +6942,9 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
     enabled = bool(info and state.get('enabled', True) is True)
     target = teams.coordinator_worker_sid(info) or root_session_id
     with board.lock:
-        root_task = dict(board.sessions.get(root_session_id) or {})
-        target_task = root_task if target == root_session_id else dict(board.sessions.get(target) or {})
+        sessions = vars(board).get('sessions', {})
+        root_task = dict(sessions.get(root_session_id) or {})
+        target_task = root_task if target == root_session_id else dict(sessions.get(target) or {})
     virtual = root_task.get('is_team_root') or state.get('virtual_root')
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))

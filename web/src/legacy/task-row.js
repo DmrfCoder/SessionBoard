@@ -292,6 +292,14 @@ function taskRow(task,searchHit,searchQuery){
   }
   a.append(top,bottom);
   if(typeof searchHit?.snippet==='string'&&searchHit.snippet)a.append(taskSearchSnippet(searchHit,searchQuery));
+  if(typeof prefetchSessionIntent==='function'){
+    a.addEventListener('pointerdown',event=>{
+      if(event.button===0&&event.isPrimary!==false&&!(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey))prefetchSessionIntent(task.session_id)
+    });
+    a.addEventListener('mouseenter',event=>{
+      if(event.pointerType!=='touch'&&!event.sourceCapabilities?.firesTouchEvents&&matchMedia('(any-hover:hover)').matches)prefetchSessionIntent(task.session_id)
+    });
+  }
   a.addEventListener('click',event=>{
     if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
     if(Number(a.dataset.swipeSuppressUntil||0)>Date.now()){event.preventDefault();return}

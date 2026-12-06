@@ -26,21 +26,22 @@ from tatai.hosts.claude.state import claude_waits
 def _raw_host_sources(board, task, *, discover_children=False):
     session_id = task.get('session_id')
     provider = task.get('provider', 'codex')
+    stores = vars(board)
 
     def file_version(sid, native_id, *, root=False):
         path = None
         if provider == 'claude':
-            hint = getattr(board, 'claude_transcripts', {}).get(sid)
+            hint = stores.get('claude_transcripts', {}).get(sid)
             path = claude_sessions.known_transcript(native_id, hint)
             if path is None and discover_children and not root:
                 path = claude_sessions.find_transcript(native_id, hint)
         elif provider == 'antigravity':
-            hint = getattr(board, 'antigravity_transcripts', {}).get(sid)
+            hint = stores.get('antigravity_transcripts', {}).get(sid)
             path = antigravity_sessions.known_transcript(native_id, hint)
             if path is None and discover_children and not root:
                 path = antigravity_sessions.find_transcript(native_id, hint)
         elif provider == 'codex':
-            path = getattr(board, 'rollout_paths', {}).get(sid if root else native_id)
+            path = stores.get('rollout_paths', {}).get(sid if root else native_id)
         if path is None:
             return None
         try:
@@ -85,6 +86,7 @@ def raw_transcript_cache_stamp(board, task):
 def content_stamp(board, task, *, include_outbox=True):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
+    sessions = vars(board).get('sessions', {})
     from tatai.core import teams
     if session_id and teams.is_team_session(session_id):
         tstamp = teams.ledger_stamp(session_id)
@@ -95,7 +97,7 @@ def content_stamp(board, task, *, include_outbox=True):
         if task.get('provider') == 'antigravity' and wsid != session_id:
             wpart = ':' + _raw_host_stamp(board, task)
         if wsid:
-            wtask = task if wsid == session_id else getattr(board, 'sessions', {}).get(wsid)
+            wtask = task if wsid == session_id else sessions.get(wsid)
             if isinstance(wtask, dict):
                 wpart += ':' + _raw_host_stamp(board, wtask)
         outbox_part = followup_outbox.session_stamp(session_id) if include_outbox else ''
@@ -105,12 +107,12 @@ def content_stamp(board, task, *, include_outbox=True):
                                       teams.coordinator_role_id(config)))
         return f"{tstamp}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
     target = teams.resolve_single_model_target(session_id) if session_id else None
-    native_task = (getattr(board, 'sessions', {}).get(target) or {}) if target and target != session_id else task
+    native_task = (sessions.get(target) or {}) if target and target != session_id else task
     marker = _raw_host_stamp(board, native_task) if native_task else ''
     if session_id and teams.has_team_history(session_id):
         marker = f'{teams.ledger_stamp(session_id)}:{marker}'
         if target and target != session_id:
-            root_task = getattr(board, 'sessions', {}).get(session_id) or task
+            root_task = sessions.get(session_id) or task
             if root_task.get('provider') == 'antigravity' and not root_task.get('is_team_root'):
                 marker += ':' + _raw_host_stamp(board, root_task)
     base = '%s:%s' % (marker, native_task.get('status', ''))
@@ -193,7 +195,7 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
     last = None
     last_spool = 0.0
     previous = None
-    prewarm = rounds is None or getattr(board, 'enable_transcript_prewarm', False)
+    prewarm = rounds is None or vars(board).get('enable_transcript_prewarm', False)
     if prewarm:
         from tatai.core.transcripts import queue_transcript_prewarm
     while rounds is None or rounds > 0:

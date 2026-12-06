@@ -5,7 +5,7 @@ const {readFileSync} = require('node:fs');
 const {resolve} = require('node:path');
 const {test} = require('node:test');
 const vm = require('node:vm');
-const {legacy} = require('./harness/frontend.cjs');
+const {legacy, page} = require('./harness/frontend.cjs');
 
 function fixture({mobile = true, observe = true} = {}) {
   const nodes = new Map();
@@ -80,14 +80,23 @@ function fixture({mobile = true, observe = true} = {}) {
   add(toolbar, 'reopen-question-btn', true);
   add(card, 'photo-error');
   const form = add(card, 'form');
+  add(form, 'photo-input', true);
   const prompt = add(form, 'prompt');
-  add(form, 'send');
+  const composeBar = add(form, 'compose-bar');
+  const composeBarLeft = add(composeBar, 'compose-bar-left');
+  add(composeBarLeft, 'photo-picker');
+  add(composeBar, 'send');
 
   const media = {
     matches: mobile,
     addEventListener(name, listener) { assert.equal(name, 'change'); mediaListener = listener; }
   };
   document.createElement = tag => element(tag);
+  document.createElementNS = (namespace, tag) => {
+    assert.equal(namespace, 'http://www.w3.org/2000/svg');
+    return element(tag);
+  };
+  document.querySelectorAll = () => [];
   document.addEventListener = (name, listener) => readyListeners.set(name, listener);
   class Observer {
     constructor(callback) { this.callback = callback; this.targets = new Map(); mutationObserver = this; }
@@ -170,8 +179,14 @@ test('composer tools and reading mode disclose independently and show queued cou
   const fab = nodes.get('mobile-compose-fab');
   const hide = nodes.get('mobile-composer-collapse');
   assert.equal(tools.parentElement, form);
+  assert.equal(hide.parentElement, form);
   assert.equal(tools.getAttribute('aria-expanded'), 'false');
   assert.match(tools.getAttribute('aria-controls'), /composer-toolbar team-mention-menu/);
+  assert.doesNotMatch(tools.getAttribute('aria-controls'), /\bphoto-picker\b/);
+  const glyph = tools.children[1];
+  assert.equal(glyph.getAttribute('aria-hidden'), 'true');
+  assert.equal(glyph.firstElementChild.tag, 'svg');
+  assert.equal(glyph.firstElementChild.firstElementChild.tag, 'path');
   tools.click();
   assert.equal(area.classList.contains('mobile-composer-tools-open'), true);
   assert.equal(tools.getAttribute('aria-expanded'), 'true');
@@ -196,6 +211,33 @@ test('composer tools and reading mode disclose independently and show queued cou
   shell.classList.add('keyboard-open');
   mutate(shell, 'attributes', 'class');
   assert.equal(shell.classList.contains('mobile-composer-collapsed'), false);
+});
+
+test('one photo button click opens the native input with tools closed, open, or typing', () => {
+  const {scope, document, shell, area, nodes, prompt} = fixture();
+  vm.runInNewContext(legacy('composer-bindings.js'), scope);
+  const picker = nodes.get('photo-picker');
+  let opens = 0;
+  nodes.get('photo-input').addEventListener('click', () => { opens += 1; });
+
+  picker.click();
+  assert.equal(opens, 1);
+  assert.equal(area.classList.contains('mobile-composer-tools-open'), false);
+  nodes.get('mobile-composer-tools-toggle').click();
+  picker.click();
+  assert.equal(opens, 2);
+  assert.equal(area.classList.contains('mobile-composer-tools-open'), true);
+  nodes.get('mobile-composer-tools-toggle').click();
+
+  prompt.focus();
+  shell.classList.add('keyboard-open');
+  let prevented = false;
+  picker.fire('mousedown', {preventDefault() { prevented = true; }});
+  assert.equal(prevented, true, 'keep the typing layout in place through the click');
+  picker.click();
+  assert.equal(opens, 3);
+  assert.equal(document.activeElement, prompt);
+  assert.equal(area.classList.contains('mobile-composer-tools-open'), false);
 });
 
 test('approval, ruling, retry, reopened question, and error states keep actions accessible', () => {
@@ -269,6 +311,17 @@ test('mobile styling uses scoped, higher-specificity fold rules and CSP-compatib
   assert.match(css, /^\.mobile-only-ctrl,#mobile-compose-fab,#mobile-aux-toggle\{display:none\}/m);
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*#shell\.mobile-detail\.mobile-chrome-ready:not\(\.mobile-aux-open\) :is\(#team-flow-bar,#team-acceptance-bar,/);
   assert.match(css, /#shell\.mobile-detail\.mobile-chrome-ready #composer-area:not\(\.mobile-composer-tools-open\) :is\(#team-mention-menu,/);
+  for (const [, selector, declarations] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/#photo-picker|\.photo-picker|\.compose-bar-left/.test(selector)) {
+      assert.doesNotMatch(declarations, /display:\s*none/, selector);
+    }
+  }
+  assert.match(css, /\.mobile-chrome-ready #compose-bar,\.mobile-chrome-ready \.compose-bar-left,[\s\S]*?\{display:contents\}/);
+  assert.match(css, /#form\{\s*display:grid;grid-template-columns:auto auto minmax\(0,1fr\) auto auto/);
+  assert.match(css, /\.keyboard-open #composer-area:not\(\.mobile-composer-tools-open\) #form\{\s*grid-template-columns:auto minmax\(0,1fr\) auto/);
+  const photoButton = /<button\b[^>]*\bid="photo-picker"[^>]*>[\s\S]*?<\/button>/.exec(page())?.[0];
+  assert.match(photoButton, /aria-label="从相册选择图片" title="添加图片"><svg width="17" height="17"/);
+  assert.doesNotMatch(photoButton, /＋|\s(?:style|onclick)=/i);
   assert.match(css, /#composer-area:not\(\.mobile-composer-tools-open\) \.composer-toolbar:has\(\.followup-state\.error,#retry-turn-btn:not\(\[hidden\]\),#reopen-question-btn:not\(\[hidden\]\)\)\{\s+display:flex!important/);
   assert.match(css, /#shell\.mobile-detail\.mobile-composer-collapsed #composer-area \.composer-inner\{display:none\}/);
   assert.match(css, /\.mobile-composer-collapsed .* #mobile-compose-fab\{\s*display:inline-flex/);

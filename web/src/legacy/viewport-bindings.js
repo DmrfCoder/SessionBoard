@@ -161,7 +161,8 @@ function setupMobileCollapsibleChrome(){
       const glyph=document.createElement('span');
       glyph.className='mobile-chrome-icon';
       glyph.setAttribute('aria-hidden','true');
-      glyph.textContent=icon;
+      if(typeof icon==='string')glyph.textContent=icon;
+      else glyph.append(icon);
       el.append(caption,glyph);
       el.addEventListener('click',click);
       return el
@@ -177,7 +178,19 @@ function setupMobileCollapsibleChrome(){
       setMobileHeaderCollapsed(false);
       aux.focus({preventScroll:true})
     });
-    const tools=button('mobile-composer-tools-toggle','输入工具','composer-toolbar team-mention-menu photo-picker settings-toggle queued-panel','＋',()=>{
+    const svgNamespace='http://www.w3.org/2000/svg';
+    const toolsIcon=document.createElementNS(svgNamespace,'svg');
+    toolsIcon.setAttribute('viewBox','0 0 20 20');
+    toolsIcon.setAttribute('width','17');
+    toolsIcon.setAttribute('height','17');
+    toolsIcon.setAttribute('fill','none');
+    toolsIcon.setAttribute('stroke','currentColor');
+    toolsIcon.setAttribute('stroke-width','1.5');
+    toolsIcon.setAttribute('stroke-linecap','round');
+    const sliders=document.createElementNS(svgNamespace,'path');
+    sliders.setAttribute('d','M3.5 6.5h4m3 0h6m-9-2v4M3.5 13.5h6m3 0h4m-4-2v4');
+    toolsIcon.append(sliders);
+    const tools=button('mobile-composer-tools-toggle','输入工具','composer-toolbar team-mention-menu settings-toggle queued-panel',toolsIcon,()=>{
       const open=!area.classList.contains('mobile-composer-tools-open');
       if(open&&shell.classList.contains('keyboard-open')&&document.activeElement===$('prompt'))document.activeElement.blur?.();
       setMobileComposerToolsOpen(open)
@@ -194,6 +207,9 @@ function setupMobileCollapsibleChrome(){
     form.prepend(tools);
     form.append(hideComposer);
     detail.append(restoreComposer);
+    $('photo-picker')?.addEventListener('mousedown',event=>{
+      if(mobile.matches&&document.activeElement===$('prompt'))event.preventDefault()
+    });
     $('prompt')?.addEventListener('focus',()=>{if(mobile.matches)setMobileComposerCollapsed(false)});
     $('conversation')?.addEventListener('click',event=>{
       if(mobile.matches&&shell.classList.contains('mobile-composer-collapsed')&&event.target.closest?.('.quote-button:not(.copy-button)')){

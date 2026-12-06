@@ -78,8 +78,7 @@ def _read_host_transcript(board, session_id, provider):
     if provider == 'trae':
         from tatai.core.turn_metrics import attach_turn_metrics
         result = session_hosts.transcript(session_id)
-        with board.lock:
-            task = dict(board.sessions.get(session_id) or {})
+        task = _session_task(board, session_id)
         open_turn = bool(task.get('status') == 'running')
         msgs = [dict(m) for m in (result.get('messages') or []) if isinstance(m, dict)]
         cur_metrics, mrev = attach_turn_metrics(
@@ -100,9 +99,15 @@ def _read_host_transcript(board, session_id, provider):
     return result
 
 
-def _session_task(board, session_id):
+def _session_task(board, session_id, *, single_model=False):
+    if not isinstance(vars(board).get('sessions'), dict):
+        return {}
     with board.lock:
-        return dict(board.sessions.get(session_id) or {})
+        task = board.sessions.get(session_id) or {}
+        if single_model and task:
+            from tatai.core.followup_state import single_model_task_view
+            return single_model_task_view(board, task)[1]
+        return dict(task)
 
 
 def _host_snapshot_stamp(board, session_id):
@@ -126,7 +131,7 @@ def read_raw_host_transcript(board, session_id):
                 wire_stamp = content_stamp(board, _session_task(board, session_id), include_outbox=False)
                 if stamp == _host_snapshot_stamp(board, session_id):
                     with _transcript_lock(board):
-                        image_entry = board.transcripts.get(session_id)
+                        image_entry = vars(board).get('transcripts', {}).get(session_id)
                     put_transcript_snapshot(board, 'host', session_id, stamp, result,
                                             image_entry=image_entry, content_stamp=wire_stamp)
     if followup_outbox.has_unlanded(session_id):
@@ -156,20 +161,14 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
 
 
 def warm_transcript_cache(board, session_id):
-    from tatai.core.followup_state import single_model_task_view
-
-    with board.lock:
-        task = board.sessions.get(session_id)
-        view = single_model_task_view(board, task)[1] if task else {}
+    view = _session_task(board, session_id, single_model=True)
     if view.get('status') != 'completed':
         return None
     stamp = content_stamp(board, view)
     native_stamp = _host_snapshot_stamp(board, session_id)
     result = read_transcript(board, session_id)
     # The first read can discover a transcript path, or race the final log append.
-    with board.lock:
-        task = board.sessions.get(session_id)
-        view = single_model_task_view(board, task)[1] if task else {}
+    view = _session_task(board, session_id, single_model=True)
     if view.get('status') == 'completed' and (
         content_stamp(board, view) != stamp or _host_snapshot_stamp(board, session_id) != native_stamp
     ):
@@ -179,7 +178,7 @@ def warm_transcript_cache(board, session_id):
 
 def queue_transcript_prewarm(board, session_id):
     with _transcript_lock(board):
-        state = getattr(board, '_transcript_prewarm', None)
+        state = vars(board).get('_transcript_prewarm')
         if state is None:
             state = board._transcript_prewarm = (Queue(maxsize=16), set())
             threading.Thread(target=_run_transcript_prewarm, args=(board, *state),

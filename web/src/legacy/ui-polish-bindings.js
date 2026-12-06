@@ -2,9 +2,13 @@
 
 {
   const taskSearchWrap=$('sidebar-search'),taskSearchToggle=$('task-search-toggle'),taskSearchInput=$('task-search'),taskSearchClear=$('task-search-clear');
+  const taskSearchCancel=$('task-search-cancel');
+  const taskSearchSidebar=taskSearchWrap?.closest?.('.sidebar');
+  const taskSearchMobile=typeof matchMedia==='function'?matchMedia('(max-width:760px)'):null;
   let taskSearchBlurTimer=0;
   function syncTaskSearchVisibility(open){
     if(taskSearchWrap)taskSearchWrap.hidden=!open;
+    taskSearchSidebar?.classList.toggle('is-search-open',open);
     if(taskSearchToggle){
       taskSearchToggle.setAttribute('aria-expanded',String(!!open));
       taskSearchToggle.classList?.toggle?.('is-open',!!open);
@@ -18,44 +22,51 @@
       if(selectText)taskSearchInput.select?.();
     }
   }
-  function closeTaskSearch({clear=false}={}){
+  function cancelTaskSearch(){
+    taskSearchInput?.blur?.();
     clearTimeout(taskSearchBlurTimer);
-    if(clear&&taskSearchInput&&taskSearchInput.value){
+    if(taskSearchInput){
       taskSearchInput.value='';
       setTaskSearch('');
     }
-    if(!taskSearchInput?.value?.trim()){
-      syncTaskSearchVisibility(false);
-    }
+    syncTaskSearchVisibility(false);
+    taskSearchToggle?.focus?.({preventScroll:true});
   }
   if(taskSearchToggle){
     taskSearchToggle.addEventListener('click',()=>{
       const isOpen=taskSearchWrap?!taskSearchWrap.hidden:false;
       if(isOpen){
-        closeTaskSearch({clear:true});
-        taskSearchInput?.blur?.();
+        cancelTaskSearch();
       }else{
         openTaskSearch(true);
       }
     });
   }
+  taskSearchCancel?.addEventListener('click',cancelTaskSearch);
   if(taskSearchInput){
-    taskSearchInput.placeholder=uiText('sidebar.searchPlaceholder','搜索标题、消息内容、项目或 ID（/）');
+    const syncPlaceholder=()=>{
+      taskSearchInput.placeholder=taskSearchMobile?.matches?'搜索会话、内容或项目':uiText('sidebar.searchPlaceholder','搜索标题、消息内容、项目或 ID（/）');
+    };
+    syncPlaceholder();
+    taskSearchMobile?.addEventListener?.('change',syncPlaceholder);
     taskSearchInput.addEventListener('input',()=>{
       if(taskSearchInput.value)syncTaskSearchVisibility(true);
       setTaskSearch(taskSearchInput.value);
     });
     taskSearchInput.addEventListener('blur',()=>{
-      if(!taskSearchInput.value.trim()){
+      if(!taskSearchMobile?.matches&&!taskSearchInput.value.trim()){
         clearTimeout(taskSearchBlurTimer);
         taskSearchBlurTimer=setTimeout(()=>{
-          if(!taskSearchInput.value.trim())syncTaskSearchVisibility(false);
+          if(!taskSearchMobile?.matches&&!taskSearchInput.value.trim())syncTaskSearchVisibility(false);
         },140);
       }
     });
     taskSearchInput.addEventListener('keydown',event=>{
       if(event.key==='Escape'){
-        if(taskSearchInput.value){
+        if(taskSearchMobile?.matches){
+          event.preventDefault();
+          cancelTaskSearch();
+        }else if(taskSearchInput.value){
           event.preventDefault();
           taskSearchInput.value='';
           setTaskSearch('')
@@ -116,6 +127,11 @@
   addEventListener('keydown',event=>{
     if(anyModalOpen())return;
     const key=String(event.key||'');
+    if(key==='Escape'&&taskSearchMobile?.matches&&taskSearchWrap&&!taskSearchWrap.hidden&&!$('shell')?.classList.contains('mobile-detail')){
+      event.preventDefault();
+      cancelTaskSearch();
+      return
+    }
     if((event.metaKey||event.ctrlKey)&&!event.altKey&&key.toLowerCase()==='k'){
       if(taskSearchInput){
         event.preventDefault();

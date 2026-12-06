@@ -116,6 +116,7 @@ function createFullBoardFixture({
     matchMedia: (query) => {
       if (query.includes('max-width:760px')) return {matches: mobile};
       if (query.includes('min-width:761px')) return {matches: !mobile};
+      if (query === '(any-hover:hover)') return {matches: !mobile};
       return {matches: false};
     },
     isMobileLayout: () => mobile,
@@ -151,6 +152,7 @@ function createFullBoardFixture({
     renderQuestions() {},
     renderDraftComposer() {},
     hostIcon: () => makeEl('span'),
+    dateTime: {format: () => ''},
     antigravityUsesCli: () => false,
     awaitNewSession: async () => {},
     refreshQuestions: async () => {},
@@ -180,6 +182,8 @@ function createFullBoardFixture({
     finalOnlyKey: 'codex-session-board-final-only:',
     finalOnly: false,
     shownStamp: null,
+    messagesLoading: false,
+    sessionInitialSyncPending: false,
     messagesAbort: null,
     messagesBusy: null,
     messagesAgain: false,
@@ -219,10 +223,12 @@ function createFullBoardFixture({
     'hosts.js',
     'outbox.js',
     'conversation.js',
+    'task-row.js',
     'sync.js',
     'live-updates.js',
     'live-updates-bindings.js',
     'followups.js',
+    'confirmation.js',
     'refresh.js',
     'draft.js',
     'navigation.js',
@@ -526,7 +532,160 @@ test('sendDraft uploads photos with bounded concurrency 4 preserving index order
   assert.deepEqual(Array.from(createdBody.image_ids), ['d-0.png', 'd-1.png', 'd-2.png', 'd-3.png', 'd-4.png']);
 });
 
-test('Mobile cross-device flow: pending_outbox renders at 0ms on select, non-unread running sessions prefetch (up to 3), and slow IndexedDB does not delay /messages', async () => {
+function boardReply(data) {
+  return {ok: true, status: 200, text: async () => JSON.stringify(data)};
+}
+
+function messageRequests(h) {
+  return h.requests.filter(({url}) => url.includes('/messages'));
+}
+
+test('a completed conversation opens from memory while follow-up and confirmation sync in the background', async () => {
+  const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+  let resolveFollowup, resolveConfirmation;
+  const followupResponse = new Promise(resolve => { resolveFollowup = resolve; });
+  const confirmationResponse = new Promise(resolve => { resolveConfirmation = resolve; });
+  const h = createFullBoardFixture({initialTasks: [task], fetchHandler: url => {
+    if (url.endsWith('/followup')) return followupResponse;
+    if (url.endsWith('/confirmation')) return confirmationResponse;
+    return boardReply({});
+  }});
+  h.scope.messageCache.save(SID_A, [{role: 'assistant', text: '最新回复'}], 2, 'done');
+  h.scope.navigateToTask(SID_A);
+  assert.equal(h.renderSnapshots[0].serverCount, 1, 'the navigation call renders the cache synchronously');
+  assert.equal(h.scope.serverMessages[0].text, '最新回复');
+  assert.equal(h.getEl('sync-state').hidden, true);
+  assert.equal(h.scope.sessionInitialSyncPending, false);
+  assert.equal(h.scope.messagesLoading, false);
+  assert.equal(messageRequests(h).length, 0);
+  assert.ok(h.requests.some(({url}) => url === `/api/sessions/${SID_A}/followup`));
+  assert.ok(h.requests.some(({url}) => url === `/api/sessions/${SID_A}/confirmation`));
+  assert.equal(h.scope.followup, null);
+  assert.equal(h.scope.confirmationBySession.has(SID_A), false);
+
+  h.scope.navigateToTask(SID_A);
+  assert.equal(messageRequests(h).length, 0, 'reopening the same fresh detail uses the cached messages too');
+  resolveFollowup(boardReply({followup: {status: 'failed', error: 'retry needed', confirmation_pending: true}}));
+  resolveConfirmation(boardReply({enabled: true}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.scope.followup.confirmation_pending, true);
+  assert.equal(h.scope.followup.error, 'retry needed');
+  assert.equal(h.scope.confirmationBySession.get(SID_A).enabled, true);
+  assert.equal(h.getEl('sync-state').hidden, true);
+  assert.equal(messageRequests(h).length, 0);
+});
+
+test('completed details with a pending follow-up still refresh their messages', async () => {
+  for (const followup of [{confirmation_pending: true}, ...['needs_approval', 'waiting_relay', 'waiting_session'].map(status => ({status}))]) {
+    const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+    const pending = JSON.stringify(followup);
+    const h = createFullBoardFixture({initialTasks: [task], fetchHandler: url => boardReply(
+      url.endsWith('/followup') ? {followup} : {unchanged: true, messages: [], revision: 2, stamp: 'done'},
+    )});
+    h.scope.messageCache.save(SID_A, [{role: 'assistant', text: '最新回复'}], 2, 'done');
+    h.scope.navigateToTask(SID_A);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(messageRequests(h).length, 0, pending);
+
+    h.requests.length = 0;
+    h.scope.navigateToTask(SID_A);
+    assert.ok(h.scope.messagesBusy, pending);
+    await h.scope.messagesBusy;
+    assert.equal(messageRequests(h).length, 1, pending);
+    assert.ok(h.requests.some(({url}) => url === `/api/sessions/${SID_A}/followup`), pending);
+  }
+});
+
+test('share guests do not prefetch sessions on row intent or list refresh', async () => {
+  const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+  const h = createFullBoardFixture({initialTasks: [task], fetchHandler: async () => boardReply({})});
+  h.scope.isShareGuest = () => true;
+  await h.scope.prefetchSessionIntent(SID_A);
+  await h.scope.prefetchConversations([SID_A]);
+  assert.equal(h.requests.length, 0);
+});
+
+test('a cold local detail waits for matching IndexedDB data and marks an unread conversation read', async () => {
+  let loadFromDisk;
+  const disk = new Promise((resolve) => { loadFromDisk = resolve; });
+  const task = {session_id: SID_A, status: 'completed', unread: true, content_stamp: 'done'};
+  const h = createFullBoardFixture({initialTasks: [task], store: {get: () => disk}, fetchHandler: async () => boardReply({})});
+  h.scope.navigateToTask(SID_A);
+  assert.equal(messageRequests(h).length, 0);
+  assert.equal(h.getEl('sync-state').hidden, true);
+  assert.equal(h.scope.messagesLoading, false);
+  loadFromDisk({messages: [{role: 'assistant', text: '本地缓存的最新回复'}], revision: 3, stamp: 'done'});
+  await h.scope.messagesBusy;
+  assert.equal(h.scope.serverMessages[0].text, '本地缓存的最新回复');
+  assert.equal(messageRequests(h).length, 0);
+  assert.equal(h.requests.filter(({url, method}) => url === `/api/sessions/${SID_A}/read` && method === 'POST').length, 1);
+  assert.equal(h.getEl('sync-state').hidden, true);
+});
+
+test('pointerdown starts a delta read that the click reuses while keeping cached messages visible', async () => {
+  let resolvePrefetch;
+  const delta = new Promise((resolve) => { resolvePrefetch = resolve; });
+  const task = {session_id: SID_A, status: 'completed', content_stamp: 'done'};
+  const h = createFullBoardFixture({initialTasks: [task], fetchHandler: () => delta});
+  h.scope.messageCache.save(SID_A, [{role: 'user', text: '原消息'}, {role: 'assistant', text: '旧回复'}], 2, 'running');
+  const row = h.scope.taskRow(task);
+  row.dispatchEvent({type: 'mouseenter', sourceCapabilities: {firesTouchEvents: true}});
+  assert.equal(h.requests.length, 0, 'touch-generated hover does not prefetch');
+  row.dispatchEvent({type: 'pointerdown', button: 0, pointerType: 'touch', isPrimary: true});
+  assert.equal(h.requests[0].url, `/api/sessions/${SID_A}/messages?since=2&rev=2&stamp=running`);
+
+  row.dispatchEvent({type: 'click', preventDefault() {}});
+  assert.equal(messageRequests(h).length, 1);
+  assert.equal(h.scope.serverMessages[1].text, '旧回复');
+  assert.equal(h.getEl('sync-state').hidden, true);
+  resolvePrefetch(boardReply({start: 1, messages: [{role: 'assistant', text: '最新回复'}], revision: 2, stamp: 'done'}));
+  await h.scope.messagesBusy;
+  assert.equal(messageRequests(h).length, 1, 'the click did not repeat the prefetched request');
+  assert.equal(h.scope.serverMessages[1].text, '最新回复', 'a new content stamp can replace a reply at the same revision and length');
+  assert.equal(h.scope.messageCache.peek(SID_A).stamp, 'done');
+  assert.equal(h.getEl('sync-state').hidden, true);
+});
+
+test('refresh starts three concurrent reads for changed and unread completed tasks and catches changes during a batch', async () => {
+  const task = (session_id, status, content_stamp, last_activity_at, unread = false) =>
+    ({session_id, status, content_stamp, last_activity_at, unread});
+  const running = task(SID_B, 'running', 'b1', 50);
+  const unread = task(SID_C, 'completed', 'c1', 40, true);
+  const transitioned = task(SID_A, 'completed', 'a2', 20);
+  const updated = task(SID_D, 'completed', 'd2', 30);
+  let sessions = [running, unread, transitioned, updated];
+  const pending = new Map();
+  let onFirstBatchStarted;
+  const firstBatchStarted = new Promise((resolve) => { onFirstBatchStarted = resolve; });
+  const h = createFullBoardFixture({
+    initialTasks: [running, unread, {...transitioned, status: 'running', content_stamp: 'a1'}, {...updated, content_stamp: 'd1'}],
+    fetchHandler: async (url) => {
+      if (url === '/api/sessions') return boardReply({sessions});
+      const id = url.split('/')[3];
+      const requested = sessions.find((entry) => entry.session_id === id);
+      if (id !== SID_B) {
+        await new Promise((resolve) => {
+          pending.set(id, resolve);
+          if (pending.size === 3) onFirstBatchStarted();
+        });
+      }
+      return boardReply({messages: [], revision: 1, stamp: requested.content_stamp});
+    },
+  });
+  const messageIds = () => h.requests.filter((request) => request.url.includes('/messages')).map((request) => request.url.split('/')[3]);
+  await h.scope.refreshOnce();
+  await firstBatchStarted;
+  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C], 'changed completed, then unread completed, before running');
+
+  sessions = [{...running, status: 'completed', content_stamp: 'b2'}, ...sessions.slice(1)];
+  await h.scope.refreshOnce();
+  for (const id of [SID_D, SID_A, SID_C]) pending.get(id)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C, SID_B]);
+  assert.equal(h.scope.messageCache.peek(SID_B)?.stamp, 'b2');
+});
+
+test('Mobile cross-device flow renders pending outbox immediately and bounds the wait for slow IndexedDB', async () => {
   const desktopPending = [{
     requestId: 'req-desktop-1',
     text: '桌面端刚发的指令',
@@ -550,10 +709,13 @@ test('Mobile cross-device flow: pending_outbox renders at 0ms on select, non-unr
     async get(id) { return fastIdb.get(id) || null; },
     async put(id, entry) { fastIdb.set(id, entry); },
   };
+  let releaseSlowIdb;
+  const slowIdb = new Promise((resolve) => { releaseSlowIdb = resolve; });
   const slowStore = {
     async get(id) {
-      await new Promise((r) => setTimeout(r, 300));
-      return fastIdb.get(id) || null;
+      const entry = fastIdb.get(id) || null;
+      await slowIdb;
+      return entry;
     },
     async put(id, entry) { fastIdb.set(id, entry); },
   };
@@ -608,12 +770,13 @@ test('Mobile cross-device flow: pending_outbox renders at 0ms on select, non-unr
   assert.equal(h.scope.optimisticItems(SID_A).length, 1, 'refreshOnce must populate optimisticBySession from task.pending_outbox');
   assert.equal(h.scope.optimisticItems(SID_A)[0].text, '桌面端刚发的指令');
 
-  // 2) Prefetch runs on non-unread running/pending sessions too (up to 3 per cycle!)
+  // 2) Prefetch runs on non-unread running/pending sessions too.
   await new Promise((r) => setTimeout(r, 80));
   const prefetchedSids = h.requests
     .filter((r) => r.url.includes('/messages'))
     .map((r) => r.url.split('/')[3]);
-  assert.equal(prefetchedSids.length, 3, `prefetchConversations must prefetch up to 3 stale sessions, got ${JSON.stringify(prefetchedSids)}`);
+  assert.equal(prefetchedSids.length, 4, 'the batch warms all four stale sessions');
+  assert.equal(prefetchedSids[0], SID_C, 'unread completed sessions prefetch first');
   assert.ok(prefetchedSids.includes(SID_A), 'must prefetch running/pending_outbox session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_B), 'must prefetch running session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_C), 'must prefetch unread session');
@@ -624,34 +787,28 @@ test('Mobile cross-device flow: pending_outbox renders at 0ms on select, non-unr
   h.scope.reconcileTasksPendingOutbox([{session_id: SID_B, status: 'completed', content_stamp: '151:completed'}]);
   assert.equal(h.scope.optimisticItems(SID_B).length, 0, 'landed fromOutbox item must be pruned against matching cached stamp');
 
-  // 3) Cold select(SID_A) with RAM cache empty & slow 300ms IndexedDB:
-  //    - Desktop pending_outbox renders synchronously at 0ms
-  //    - /messages starts IMMEDIATELY in parallel without waiting 300ms on IndexedDB!
-  //    - Fresh network /messages (20ms) wins and late IndexedDB (300ms) never overwrites it!
+  // 3) Pending outbox renders synchronously while the cold cache read gets a brief head start.
   fastIdb.set(SID_A, {messages: [{role: 'user', text: '旧消息'}, {role: 'assistant', text: '旧回复', phase: 'final_answer'}], revision: 2, stamp: '100:completed', savedAt: 1000});
   h.scope.messageCache = h.scope.createMessageCache(slowStore, 30); // empty RAM, slow IDB
   h.scope.optimisticBySession.clear();
   h.requests.length = 0;
   h.renderSnapshots.length = 0;
 
-  const tapAt = Date.now();
   h.scope.select(SID_A, true);
 
   // Immediately after synchronous select(): Desktop's unlanded message is ALREADY rendered!
   assert.ok(h.renderSnapshots.length >= 1, 'select() with pending_outbox must render synchronously at 0ms');
   assert.equal(h.renderSnapshots[0].optimistic[0]?.text, '桌面端刚发的指令');
 
-  // /messages MUST already be requested synchronously (0ms, NOT waiting 300ms on IndexedDB!)
-  const firstMsgReq = h.requests.find((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`));
-  assert.ok(firstMsgReq, 'select() must start refreshMessages() immediately without waiting on IndexedDB');
-  assert.ok(firstMsgReq.at - tapAt < 50, `refreshMessages() delayed by ${firstMsgReq.at - tapAt}ms`);
-
-  // Wait for fast network (20ms) AND slow IndexedDB (300ms) to both settle
+  assert.ok(!h.requests.some((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`)), 'the first read briefly waits for IndexedDB');
+  const pendingCache = vm.runInContext('pendingCacheLoad.promise', h.scope);
   await h.scope.messagesBusy;
+  assert.equal(h.requests.filter((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`)).length, 1, 'a slow cache cannot block the network read');
   assert.equal(h.scope.serverMessages.length, 3);
   assert.equal(h.scope.optimisticItems(SID_A).length, 0, 'landed message reconciled & pruned in single /messages RTT');
   assert.equal(h.scope.followup?.client_request_id, 'req-desktop-1', 'loadMessages must apply data.followup');
-  await new Promise((r) => setTimeout(r, 340));
+  releaseSlowIdb();
+  await pendingCache;
   assert.equal(h.scope.serverMessages.length, 3, 'late IndexedDB resolution must NEVER overwrite fresh network messages');
 
   // 4) Tapping already-selected session via navigateToTask(SID_A) still triggers refreshMessages & refreshFollowup!

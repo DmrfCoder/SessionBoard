@@ -9,10 +9,10 @@ _lock_setup = threading.Lock()
 
 
 def _transcript_lock(board):
-    lock = getattr(board, 'transcript_lock', None)
+    lock = vars(board).get('transcript_lock')
     if lock is None:
         with _lock_setup:
-            lock = getattr(board, 'transcript_lock', None)
+            lock = vars(board).get('transcript_lock')
             if lock is None:
                 lock = board.transcript_lock = threading.RLock()
     return lock
@@ -22,7 +22,7 @@ def _session_transcript_lock(board, session_id, *, team=False):
     # Teams can read a worker's raw transcript (including their own root).
     # Only raw or team reads of the same session serialize with one another.
     with _transcript_lock(board):
-        locks = getattr(board, '_session_transcript_locks', None)
+        locks = vars(board).get('_session_transcript_locks')
         if locks is None:
             locks = board._session_transcript_locks = WeakValueDictionary()
         key = (session_id, team)
@@ -55,7 +55,7 @@ def transcript_metrics_version(task):
 
 def transcript_file_cache(board, name):
     with _transcript_lock(board):
-        cache = getattr(board, name, None)
+        cache = vars(board).get(name)
         if cache is None:
             cache = {}
             setattr(board, name, cache)
@@ -63,7 +63,7 @@ def transcript_file_cache(board, name):
 
 
 def _formatted_cache(board):
-    cache = getattr(board, '_formatted_transcript_cache', None)
+    cache = vars(board).get('_formatted_transcript_cache')
     if cache is None:
         cache = board._formatted_transcript_cache = OrderedDict()
     return cache

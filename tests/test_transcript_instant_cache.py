@@ -81,6 +81,34 @@ class TranscriptInstantCacheTests(unittest.TestCase):
         self.assertEqual(code, 200)
         return payload
 
+    def test_board_without_sessions_reads_native_log_and_skips_prewarm(self):
+        path = self.add_codex_log(ROOT, log_message('assistant', 'native answer'))
+        board = SimpleNamespace(lock=threading.Lock(), rollout_paths={ROOT: path}, transcripts={})
+
+        self.assertIsNone(transcripts.warm_transcript_cache(board, ROOT))
+        self.assertEqual(transcripts.read_transcript(board, ROOT)['messages'][0]['text'], 'native answer')
+        self.assertIsNone(transcripts.cached_transcript_snapshot(board, ROOT, has_history=False))
+
+    def test_mock_board_initializes_and_reuses_real_transcript_caches(self):
+        path = self.add_codex_log(ROOT, log_message('assistant', 'cached answer'))
+        board = Mock(lock=threading.RLock(), sessions=self.board.sessions)
+
+        self.assertIsNone(transcripts.cached_transcript_snapshot(board, ROOT, has_history=False))
+        board.rollout_paths = {ROOT: path}
+        board.transcripts = {}
+        warmed = transcripts.warm_transcript_cache(board, ROOT)
+        self.assertEqual(warmed['messages'][0]['text'], 'cached answer')
+        with patch.object(codex, '_sync_codex_file_entry', side_effect=AssertionError('unexpected native read')):
+            self.assertEqual(transcripts.read_transcript(board, ROOT), warmed)
+
+        with patch.object(transcripts.threading, 'Thread') as thread:
+            transcripts.queue_transcript_prewarm(board, ROOT)
+            transcripts.queue_transcript_prewarm(board, ROOT)
+        queue, pending = board._transcript_prewarm
+        self.assertEqual(queue.qsize(), 1)
+        self.assertEqual(pending, {ROOT})
+        thread.return_value.start.assert_called_once_with()
+
     def test_completed_team_cache_preserves_native_images_and_invalidates_sources(self):
         team_task = self.add_task(ROOT, provider='antigravity')
         root_log = self.data / 'transcript.jsonl'

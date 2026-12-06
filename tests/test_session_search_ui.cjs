@@ -42,7 +42,7 @@ function element(tagName) {
     },
     querySelector(selector) { return this.querySelectorAll(selector)[0]; },
     addEventListener(type, fn) { listeners.set(type, fn); },
-    dispatch(type) { listeners.get(type)?.(); },
+    dispatch(type, event) { listeners.get(type)?.(event); },
   };
 }
 
@@ -53,13 +53,21 @@ const hit = (session_id, snippet, match_count = 1) => ({
   session_id, snippet, match_count, role: 'assistant', timestamp: '2026-12-05T02:00:00Z',
 });
 
-function harness(tasks, {guest = false} = {}) {
+function harness(tasks, {guest = false, mobile = false} = {}) {
   const requests = [];
   const timers = new Map();
-  const elements = new Map(['task-search', 'task-search-clear', 'task-search-toggle', 'sidebar-search']
+  const elements = new Map(['shell', 'task-search', 'task-search-clear', 'task-search-cancel', 'task-search-toggle', 'sidebar-search']
     .map(id => [id, element('div')]));
   const list = element('nav');
   const input = elements.get('task-search');
+  const sidebar = element('aside');
+  const searchWrap = elements.get('sidebar-search');
+  searchWrap.hidden = true;
+  searchWrap.closest = selector => selector === '.sidebar' ? sidebar : null;
+  const media = {matches: mobile};
+  let mediaChange;
+  media.addEventListener = (type, fn) => { if (type === 'change') mediaChange = fn; };
+  const windowListeners = new Map();
   const switchListeners = [];
   let computer = 'local';
   let now = 0;
@@ -98,15 +106,18 @@ function harness(tasks, {guest = false} = {}) {
     boardBase: '',
     boardPath: path => path,
     dateTime: new Intl.DateTimeFormat('zh-CN', {hour: '2-digit', minute: '2-digit'}),
-    addEventListener() {},
+    addEventListener: (type, fn) => windowListeners.set(type, fn),
+    anyModalOpen: () => false,
     hostIcon: () => element('span'),
-    matchMedia: () => ({matches: false}),
+    matchMedia: () => media,
     isShareGuest: () => guest,
     tasks, list, listSignature: '', selected: null,
   });
   vm.runInContext(legacy('fetch.js', 'api.js', 'task-row.js', 'task-list.js', 'ui-polish-bindings.js'), scope);
   return {
-    scope, requests, list,
+    scope, requests, list, elements, sidebar,
+    mediaChange(matches) { media.matches = matches; mediaChange(); },
+    pressEscape() { windowListeners.get('keydown')({key: 'Escape', preventDefault() {}}); },
     advance(ms) {
       now += ms;
       for (const [id, {fn, at}] of timers) {
@@ -163,6 +174,57 @@ test('debounces message-only search and renders safe, case-insensitive literal h
     assert.equal(node.getAttribute('style'), undefined);
     assert.equal(node.style, undefined);
   }
+});
+
+test('mobile search stays open on blur and cancel clears pending search and restores the toolbar', async () => {
+  const h = harness([task('a', 'Notes', 10)], {mobile: true});
+  const input = h.elements.get('task-search');
+  const toggle = h.elements.get('task-search-toggle');
+  const wrap = h.elements.get('sidebar-search');
+  assert.equal(input.placeholder, '搜索会话、内容或项目');
+  toggle.dispatch('click');
+  assert.equal(wrap.hidden, false);
+  assert.equal(h.sidebar.classList.contains('is-search-open'), true);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+
+  input.dispatch('blur');
+  h.advance(140);
+  assert.equal(wrap.hidden, false);
+  h.search('needle');
+  h.advance(220);
+  h.elements.get('task-search-cancel').dispatch('click');
+  assert.equal(wrap.hidden, true);
+  assert.equal(h.sidebar.classList.contains('is-search-open'), false);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(input.value, '');
+  assert.equal(h.elements.get('task-search-clear').hidden, true);
+  assert.equal(h.requests[0].signal.aborted, true);
+  h.requests[0].reply([hit('a', 'needle')]);
+  await settle();
+  assert.deepEqual(h.rows(), ['a']);
+  assert.equal(h.list.querySelector('.task-search-snippet'), undefined);
+
+  toggle.dispatch('click');
+  h.search('Notes');
+  input.dispatch('blur');
+  h.pressEscape();
+  assert.equal(wrap.hidden, true);
+  assert.equal(input.value, '');
+});
+
+test('desktop keeps the shortcut hint and closes empty search on blur', () => {
+  const h = harness([], {mobile: true});
+  const input = h.elements.get('task-search');
+  const wrap = h.elements.get('sidebar-search');
+  h.mediaChange(false);
+  assert.equal(input.placeholder, '搜索标题、消息内容、项目或 ID（/）');
+  h.elements.get('task-search-toggle').dispatch('click');
+  input.dispatch('blur');
+  h.advance(139);
+  assert.equal(wrap.hidden, false);
+  h.advance(1);
+  assert.equal(wrap.hidden, true);
+  assert.equal(h.sidebar.classList.contains('is-search-open'), false);
 });
 
 test('keeps instant metadata hits ahead of message-only hits, including pinned and grouped results', async () => {

@@ -62,11 +62,12 @@ function showCachedConversation(id,generation=selectionGeneration){
         const postReadyPeek=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
         if(applyCachedConversation(id,postReadyPeek))return true;
       }
+      const cacheScope=typeof activeComputerScope==='function'?activeComputerScope():'';
       const entry=await Promise.race([
         typeof messageCache!=='undefined'&&typeof messageCache?.load==='function'?messageCache.load(id):Promise.resolve(null),
         new Promise(resolve=>setTimeout(()=>resolve(null),1200)),
       ]);
-      if(generation===selectionGeneration&&serverMessages.length===0&&shownRevision<0){
+      if(generation===selectionGeneration&&(typeof activeComputerScope!=='function'||activeComputerScope()===cacheScope)){
         return applyCachedConversation(id,entry)
       }
       return false
