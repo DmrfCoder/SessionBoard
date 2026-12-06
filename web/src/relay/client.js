@@ -2,7 +2,7 @@
 // encrypted session. Network-agnostic: the caller supplies `link` ({ send(bytes), close(code) }) and feeds
 // every incoming WebSocket message to `receive(bytes)`; `linkClosed(code)` reports a closed socket.
 
-import { CLIENT_LINK_PING_SECONDS, EnvelopeType, ErrorCode, InnerType, SUPPORTED_VERSIONS } from './constants.js';
+import { CLIENT_LINK_PING_SECONDS, EnvelopeType, ErrorCode, HEARTBEAT_SECONDS, InnerType, SUPPORTED_VERSIONS } from './constants.js';
 import { b64urlDecode, b64urlEncode, concat, toBytes } from './bytes.js';
 import { constantTimeEqual, generateIdentity, identityFromKeys, systemRandomness } from './crypto.js';
 import { encodeClientData, encodeClientOpen, encodeClientOpenSlug, encodePing, parseEnvelope } from './envelope.js';
@@ -22,6 +22,7 @@ const encoder = new TextEncoder();
 // so an 8 MiB upload never sits in memory twice.
 const BLOB_SLICE = 256 * 1024;
 const BLOB_HIGH_WATER = 1024 * 1024;
+const RECENT_PEER_FRAME_SECONDS = 3;
 
 const isBlob = (body) => typeof Blob !== 'undefined' && body instanceof Blob;
 
@@ -169,6 +170,8 @@ export class RelayClient {
   #inbox = []; #waiters = []; #opened = null; #accept = null;
   #session = null; #streams = new Map(); #linkClosed = false; #lastLinkSend = 0; #linkPings = 0n; #progress = [];
 
+  #lastPeerFrameAt = -Infinity; #probe = null;
+
   constructor({ link, store, randomness = systemRandomness, versions = SUPPORTED_VERSIONS, clock = () => Date.now() / 1000 }) {
     this.#link = link;
     this.#store = store;
@@ -241,6 +244,10 @@ export class RelayClient {
       return;
     }
     const events = await this.#session.receive(payload, this.#clock());
+    if (this.#session.isOpen) {
+      this.#lastPeerFrameAt = this.#clock();
+      this.#probe?.finish(true);
+    }
     await this.#flush();
     this.#dispatch(events);
     this.#wakeProgress();
@@ -263,6 +270,7 @@ export class RelayClient {
     if (this.phase === 'closed') return;
     this.phase = 'closed';
     this.closeCode = code;
+    this.#probe?.finish(false);
     const err = closedError(code, authenticated);
     for (const waiter of this.#waiters.splice(0)) waiter.reject(err);
     this.#opened?.reject(err);
@@ -537,14 +545,38 @@ export class RelayClient {
     }
   }
 
+  get needsProbe() {
+    return this.#clock() - this.#lastPeerFrameAt >= HEARTBEAT_SECONDS;
+  }
+
+  // PONG and any other valid encrypted record prove the computer is reachable end to end.
+  // Relay-level WebSocket traffic does not count.
+  probe({timeoutMs = 2500} = {}) {
+    if (this.phase !== 'session' || !this.#session?.isOpen) return Promise.resolve(false);
+    if (this.#clock() - this.#lastPeerFrameAt < RECENT_PEER_FRAME_SECONDS) return Promise.resolve(true);
+    if (this.#probe) return this.#probe.promise;
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    const finish = (alive) => {
+      clearTimeout(timer);
+      this.#probe = null;
+      resolve(alive);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    this.#probe = {promise, finish};
+    this.#session.ping();
+    this.#flush().catch(() => { if (this.#probe?.promise === promise) finish(false); });
+    return promise;
+  }
+
   // Drive timers; call about once a second. In a session the end-to-end heartbeat keeps the link alive; before
   // that (pairing, waiting for confirmation, handshaking) an envelope PING goes out every 20 idle seconds.
   async tick(now = this.#clock()) {
-    if (this.phase === 'session') {
+    if (this.phase === 'session' && !this.#probe) {
       const events = this.#session.tick(now);
       await this.#flush();
       this.#dispatch(events);
-    } else if (this.phase !== 'idle' && this.phase !== 'closed' && now - this.#lastLinkSend >= CLIENT_LINK_PING_SECONDS) {
+    } else if (this.phase !== 'session' && this.phase !== 'idle' && this.phase !== 'closed' && now - this.#lastLinkSend >= CLIENT_LINK_PING_SECONDS) {
       this.#linkPings += 1n;
       const payload = new Uint8Array(8);
       new DataView(payload.buffer).setBigUint64(0, this.#linkPings);

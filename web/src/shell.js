@@ -34,6 +34,8 @@ import { PairingFlow, defaultDeviceName, parsePairingFragment } from './remote/p
 import { pinErrorMessage, unlockDeviceWithPin } from './remote/pin-unlock.js';
 import { chooseActive, forgetActive, listRecords, lookupRememberedAgentId, recordProblem, rememberActive } from './remote/records.js';
 import { ShareRelayConnection } from './remote/share-connection.js';
+import { listenForWake } from './remote/recovery.js';
+import { connectionIndicator, isRecoveryBuffered } from './remote/status.js';
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
@@ -101,7 +103,8 @@ net.isRelay = true;
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities, document: doc});
 
-let statusBarMount = null;
+let unmountStatusBar = null;
+let unwatchActiveConnection = null;
 let switcherMount = null;
 let pool = null;
 
@@ -119,6 +122,7 @@ if (!isShareRoute) {
     net,
     onActiveConnectionChange(conn, rec) {
       activeConnection = conn;
+      watchActiveConnection(conn);
       remountStatusBar(conn, rec);
     },
     onEmpty() {
@@ -138,7 +142,7 @@ const settings = createSettings({
 });
 const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc, onNotify: toast.show})
 const onboarding = createOnboarding({net, i18n, isRelay: true, document: doc, onNotify: toast.show});
-const tabBadge = createTabBadge({document: doc, window: win, basePath: relayBase});
+const tabBadge = createTabBadge({document: doc, window: win, basePath: relayBase, showConnectionInSession: true});
 
 const shareGuestState = isShareRoute
   ? {
@@ -177,6 +181,8 @@ win.Tatai = {
   relay: {
     mode: isShareRoute ? 'share' : 'relay',
     get connection() { return activeConnection; },
+    resume: resumeRelay,
+    isRecovering: () => isRecoveryBuffered(activeConnection.status),
   },
   shareGuest: shareGuestState,
   i18n,
@@ -195,18 +201,18 @@ const pairing = loc.pathname === '/pair' || loc.pathname === `${relayBase}/pair`
 const fragment = pairing ? loc.hash : '';
 if (pairing && loc.hash) win.history.replaceState(win.history.state, '', `${relayBase}/pair`);
 
-win.addEventListener('online', () => {
-  if (pool) pool.nudgeAll();
-  else activeConnection.nudge();
-});
-doc.addEventListener('visibilitychange', () => {
-  if (doc.visibilityState === 'visible') {
-    if (pool) pool.nudgeAll();
-    else activeConnection.nudge();
-  }
+function resumeRelay(options) {
+  return pool ? pool.resumeAll(options) : activeConnection.resume(options);
+}
+
+listenForWake(doc, win, (options) => {
+  if (typeof win.resume === 'function') win.resume(options);
+  else resumeRelay(options);
 });
 win.addEventListener('pagehide', (event) => {
   if (!event.persisted) {
+    unwatchActiveConnection?.();
+    unmountStatusBar?.();
     switcherMount?.dispose?.();
     approvals.dispose();
     mermaid.dispose();
@@ -224,12 +230,39 @@ const reload = (slug = urlSlug) => loc.replace(targetUrlFor(slug));
 
 tabBadge.mount();
 
+function watchActiveConnection(connection, renderExtra) {
+  unwatchActiveConnection?.();
+  let graceTimer = null;
+  let last = connection.status;
+  const render = (status) => {
+    win.clearTimeout(graceTimer);
+    const state = connectionIndicator(status);
+    if (state && typeof win.renderRelayConnectionStatus === 'function') win.renderRelayConnectionStatus(state);
+    else if (state) tabBadge.setConnectionStatus(state);
+    renderExtra?.();
+    const remaining = status.recoveryUntil - Date.now();
+    if (state === 'loading' && remaining > 0) {
+      graceTimer = win.setTimeout(() => render(connection.status), remaining);
+    }
+    const ready = state === 'online' && (status.session !== last.session || last.recovering);
+    const newSession = status.session !== last.session;
+    last = status;
+    if (ready) win.resume?.({reconnectEvents: newSession, relayReady: true});
+  };
+  const unsubscribe = connection.subscribe(render);
+  unwatchActiveConnection = () => {
+    unsubscribe();
+    win.clearTimeout(graceTimer);
+  };
+  render(last);
+}
+
 function remountStatusBar(conn, activeRec) {
   if (!doc || !conn) return;
-  try { statusBarMount?.remove?.(); } catch {}
+  unmountStatusBar?.();
   const records = pool ? pool.list().filter((c) => c.kind === 'remote')
     .map((c) => ({agentId: c.id, agentName: c.name, slug: c.slug})) : [];
-  statusBarMount = mountStatusBar(doc, conn, {
+  unmountStatusBar = mountStatusBar(doc, conn, {
     records,
     active: activeRec || {agentId: '', agentName: ''},
     showBanner: !pool,
@@ -467,17 +500,23 @@ function mountShareTopBar() {
         nickBtn.textContent = `访客：${displayNick} ✎`;
       }
     }
-    if (st.state === 'connected') {
+    if (isRecoveryBuffered(st)) {
+      statusEl.textContent = COPY.state.recovering;
+      statusEl.dataset.tone = 'info';
+      retryBtn.hidden = true;
+      banner.hidden = true;
+    } else if (st.state === 'connected' && !st.recovering) {
       statusEl.textContent = COPY.share.encryptedOnline;
       statusEl.dataset.tone = 'ok';
       retryBtn.hidden = true;
       banner.hidden = true;
-    } else if (st.state === 'waiting') {
-      const isOffline = st.reason === 'offline';
+    } else if (st.state === 'waiting' || (connectionIndicator(st) === 'error' && !st.terminal)) {
+      const isOffline = st.agentOnline === false || st.reason === 'offline';
+      const rekeying = st.reason === 'rekey';
       statusEl.textContent = isOffline ? COPY.agentOffline : COPY.state.waiting;
-      statusEl.dataset.tone = 'warn';
-      retryBtn.hidden = false;
-      banner.dataset.tone = 'warn';
+      statusEl.dataset.tone = rekeying ? 'info' : 'error';
+      retryBtn.hidden = rekeying || (st.state !== 'waiting' && !(st.state === 'connecting' && st.recoveryUntil));
+      banner.dataset.tone = rekeying ? 'busy' : 'error';
       banner.textContent = isOffline ? COPY.share.offlineBanner : COPY.share.reconnectingBanner;
       banner.hidden = false;
     } else if (st.state === 'connecting' || st.state === 'idle') {
@@ -493,8 +532,7 @@ function mountShareTopBar() {
     }
   };
   shareGuestState.onShareChange = renderBar;
-  primaryConnection.subscribe(renderBar);
-  renderBar();
+  watchActiveConnection(primaryConnection, renderBar);
 }
 
 function enterShareGuest() {
@@ -505,14 +543,9 @@ function enterShareGuest() {
     return messagePage(layer, doc, {title: COPY.share.malformedTitle, body: COPY.share.malformedBody});
   }
   mountShareTopBar();
-  let lastSession = 0;
   primaryConnection.subscribe((status) => {
     if (status.state === 'connected') {
       layer.close();
-      if (status.session !== lastSession) {
-        lastSession = status.session;
-        if (typeof win.refresh === 'function') win.refresh();
-      }
       return;
     }
     if (!status.terminal) return;

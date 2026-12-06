@@ -9,6 +9,7 @@ import { cryptoAvailable } from '../relay/crypto.js';
 import { SharePasscodeRequired } from '../relay/share_auth.js';
 import { backoffDelay, classifyClose, FAST_FAIL } from './connection.js';
 import { LinkUnreachable, openLink } from './link.js';
+import { isTransientDisconnect, RECOVERY_GRACE_MS, recoveryDeadline, WAKE_AFTER_MS, WakeRecovery } from './recovery.js';
 
 const SHARE_TERMINAL = new Set([
   'revoked', 'shareInvalid', 'shareExpired', 'passcodeRequired', 'passcodeInvalid',
@@ -39,6 +40,8 @@ export class ShareRelayConnection {
   #status; #listeners = new Set(); #generation = 0; #client = null; #socket = null;
   #retryTimer = null; #tickTimer = null; #attempt = 0; #canChatHint = false;
 
+  #wake = new WakeRecovery(); #connectingSince = 0;
+
   constructor({
     url, link, passcode = '', nickname = '',
     WebSocket = globalThis.WebSocket, timers = defaultTimers, random = Math.random,
@@ -55,7 +58,7 @@ export class ShareRelayConnection {
     this.#available = available;
     this.#status = Object.freeze({
       state: 'idle', reason: null, code: null, agentOnline: null, agentName: null,
-      attempt: 0, retryAt: null, session: 0, terminal: false, maxStreams: 0, canChat: false,
+      attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null, maxStreams: 0, canChat: false,
     });
   }
 
@@ -85,43 +88,66 @@ export class ShareRelayConnection {
     this.#connect();
   }
 
-  reconnectWith({ passcode = this.#passcode, nickname = this.#nickname } = {}) {
+  reconnectWith({passcode = this.#passcode, nickname = this.#nickname} = {}) {
     this.#passcode = passcode || '';
     this.#nickname = nickname || '';
-    this.#attempt = 0;
-    this.#timers.clearTimeout(this.#retryTimer);
-    this.#retryTimer = null;
-    this.#stopTicks();
-    const prev = this.#client;
-    this.#client = null;
-    if (prev) prev.close(ErrorCode.SHUTDOWN).catch(() => {});
-    this.#connect();
+    this.#wake.reset();
+    this.#restart(null);
   }
 
   stop(reason = 'stopped', extra = {}) {
+    this.#wake.reset();
+    this.#discardLink();
+    this.#set({state: 'stopped', reason, retryAt: null, recovering: false, recoveryUntil: null, ...extra});
+  }
+
+  nudge() {
+    const {state, recoveryUntil} = this.#status;
+    if (state === 'waiting') {
+      this.#timers.clearTimeout(this.#retryTimer);
+      this.#retryTimer = null;
+      this.#connect();
+    } else if (state === 'connecting' && recoveryUntil && recoveryUntil <= Date.now()) {
+      this.#wake.startRetries();
+      this.#restart(Date.now() + RECOVERY_GRACE_MS);
+    }
+  }
+
+  resume(options) {
+    return this.#wake.resume(this, options, {
+      startedAt: this.#connectingSince,
+      timers: this.#timers,
+      beginProbe: () => this.#set({recovering: true, recoveryUntil: Date.now() + RECOVERY_GRACE_MS}),
+      finishProbe: () => this.#set({recovering: false, recoveryUntil: null}),
+      restart: (deadline) => this.#restart(deadline),
+    });
+  }
+
+  #restart(recoveryUntil) {
+    this.#discardLink();
+    this.#attempt = 0;
+    this.#connect({recovering: recoveryUntil !== null, recoveryUntil});
+  }
+
+  #discardLink() {
     this.#generation++;
     this.#timers.clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
     this.#stopTicks();
     const client = this.#client;
-    this.#client = null;
+    const socket = this.#socket;
+    this.#client = this.#socket = null;
     if (client) client.close(ErrorCode.SHUTDOWN).catch(() => {});
-    this.#set({ state: 'stopped', reason, agentOnline: this.#status.agentOnline, retryAt: null, ...extra });
-  }
-
-  nudge() {
-    if (this.#status.state !== 'waiting') return;
-    this.#timers.clearTimeout(this.#retryTimer);
-    this.#retryTimer = null;
-    this.#connect();
+    try { socket?.close(); } catch { /* already closed */ }
   }
 
   whenConnected({ signal = null, timeoutMs = 15000, wait = false } = {}) {
-    const ready = () => this.#status.state === 'connected' && this.#client;
+    const ready = () => this.#status.state === 'connected' && !this.#status.recovering && this.#client;
     if (ready()) return Promise.resolve(this.#client);
     const refusal = () => {
       if (this.#status.terminal) return new Error(`share connection stopped: ${this.#status.reason}`);
-      if (!wait && FAST_FAIL.has(this.#status.reason)) return new Error(`share connection unavailable: ${this.#status.reason}`);
+      if (!wait && FAST_FAIL.has(this.#status.reason)
+          && !(this.#status.recovering && isTransientDisconnect(this.#status.reason))) return new Error(`share connection unavailable: ${this.#status.reason}`);
       return null;
     };
     const refused = refusal();
@@ -148,10 +174,11 @@ export class ShareRelayConnection {
     });
   }
 
-  async #connect() {
+  async #connect(recovery = {}) {
     const generation = ++this.#generation;
     this.#attempt++;
-    this.#set({ state: 'connecting', attempt: this.#attempt, retryAt: null });
+    this.#connectingSince = Date.now();
+    this.#set({ state: 'connecting', attempt: this.#attempt, retryAt: null, ...recovery });
     let client = null;
     try {
       ({ client } = await openLink({
@@ -181,15 +208,16 @@ export class ShareRelayConnection {
       });
       if (generation !== this.#generation) return;
       this.#attempt = 0;
+      this.#wake.reset();
       this.#canChatHint = Boolean(accepted.canChat);
       this.#set({
-        state: 'connected', reason: null, code: null, agentOnline: true,
+        state: 'connected', reason: null, code: null, agentOnline: true, recovering: false, recoveryUntil: null,
         agentName: accepted.agentName, attempt: 0,
         session: this.#status.session + 1, maxStreams: accepted.maxStreams,
         canChat: Boolean(accepted.canChat),
       });
     } catch (err) {
-      if (err instanceof SharePasscodeRequired) {
+      if (generation === this.#generation && err instanceof SharePasscodeRequired) {
         this.#canChatHint = Boolean(err.canChat);
       }
       if (generation === this.#generation && client.phase !== 'closed') {
@@ -201,7 +229,22 @@ export class ShareRelayConnection {
 
   #startTicks(client) {
     this.#stopTicks();
-    this.#tickTimer = this.#timers.setInterval(() => { client.tick().catch(() => {}); }, 1000);
+    let lastTickAt = Date.now();
+    this.#tickTimer = this.#timers.setInterval(() => {
+      if (client !== this.#client) return;
+      const now = Date.now();
+      const elapsed = now - lastTickAt;
+      lastTickAt = now;
+      if (this.#status.state === 'connected') {
+        if (this.#status.recovering) return;
+        // A queued heartbeat can run before the browser dispatches its foreground events.
+        if (elapsed >= WAKE_AFTER_MS) {
+          this.resume({hiddenMs: elapsed});
+          return;
+        }
+      }
+      client.tick().catch(() => {});
+    }, 1000);
   }
 
   #stopTicks() {
@@ -221,13 +264,17 @@ export class ShareRelayConnection {
       this.stop(reason, { code, canChat: this.#canChatHint });
       return;
     }
-    const delay = backoffDelay(reason, this.#attempt, this.#random);
+    const wakeDelay = this.#wake.retryDelay(reason);
+    const delayMs = wakeDelay ?? backoffDelay(reason, this.#attempt, this.#random) * 1000;
+    const recoveryUntil = recoveryDeadline(this.#status, reason);
+    const recovering = wakeDelay !== null
+      || (this.#status.state === 'connected' && this.#status.recovering && isTransientDisconnect(reason));
     const agentOnline = reason === 'offline' ? false : reason === 'rekey' ? true : null;
     const waitGeneration = this.#generation;
-    this.#set({ state: 'waiting', reason, code, agentOnline, retryAt: Date.now() + delay * 1000 });
     this.#retryTimer = this.#timers.setTimeout(() => {
       this.#retryTimer = null;
       if (waitGeneration === this.#generation && this.#status.state === 'waiting') this.#connect();
-    }, delay * 1000);
+    }, delayMs);
+    this.#set({ state: 'waiting', reason, code, agentOnline, recovering, recoveryUntil, retryAt: Date.now() + delayMs });
   }
 }

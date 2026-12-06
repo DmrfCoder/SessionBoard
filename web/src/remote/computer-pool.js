@@ -307,7 +307,7 @@ export function createComputerPool({
         entry.record.agentName = status.agentName;
       }
       notify();
-      if (status.state === 'connected') {
+      if (status.state === 'connected' && !status.recovering) {
         pushKnownComputers(entry);
         if (entry.id !== activeId) probeBackgroundEntry(entry);
       }
@@ -550,6 +550,15 @@ export function createComputerPool({
     }
   }
 
+  function resumeAll(options) {
+    const active = entries.get(activeId);
+    for (const entry of entries.values()) {
+      if (entry.started && entry !== active) entry.connection.resume(options);
+    }
+    // Background connections must not hold up the active board's refresh.
+    return (active?.connection || primaryConnection).resume(options);
+  }
+
   function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0, attention = undefined} = {}) {
     const entry = entries.get(id);
     if (!entry) return;
@@ -619,6 +628,7 @@ export function createComputerPool({
     remove,
     reconnect,
     nudgeAll,
+    resumeAll,
     refreshPeers: syncRecordsFromStore,
     transportFor(id) {
       const entry = entries.get(id);

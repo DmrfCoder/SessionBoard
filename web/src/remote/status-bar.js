@@ -25,7 +25,11 @@ export function mountStatusBar(doc, connection, {records = [], active = null, on
   if (anchor) anchor.after(box); else doc.body.prepend(box);
   if (banner) doc.body.prepend(banner);
 
+  let graceTimer = null;
   const render = () => {
+    if (graceTimer !== null) timers.clearTimeout(graceTimer);
+    const remaining = connection.status.recoveryUntil - Date.now();
+    graceTimer = remaining > 0 ? timers.setTimeout(render, remaining) : null;
     const view = describeStatus(connection.status, {agentName: active?.agentName});
     summary.textContent = view.line;
     box.dataset.tone = view.tone;
@@ -45,6 +49,7 @@ export function mountStatusBar(doc, connection, {records = [], active = null, on
     : null;
   return () => {
     unsubscribe();
+    if (graceTimer !== null) timers.clearTimeout(graceTimer);
     if (timer !== null) timers.clearInterval(timer);
     box.remove();
     banner?.remove();

@@ -59,9 +59,10 @@ test('changing one literal is reported where it happened', {skip}, () => {
 });
 
 test('swapping two top-level statements that are not function declarations is reported', {skip}, () => {
-  const swapped = replaceOnce(page, "addEventListener('focus',resume);\naddEventListener('pageshow',resume);",
-    "addEventListener('pageshow',resume);\naddEventListener('focus',resume);");
-  const found = assertReported(swapped, 'script', /addEventListener\('focus',resume\);\) is missing or out of order .*before: page \d+:\d+/);
+  const approveBinding = "$('approve').addEventListener('click',()=>decide('accept'));";
+  const declineBinding = "$('decline').addEventListener('click',()=>decide('decline'));";
+  const swapped = replaceOnce(page, approveBinding + '\n' + declineBinding, declineBinding + '\n' + approveBinding);
+  const found = assertReported(swapped, 'script', /approve.*is missing or out of order .*before: page \d+:\d+/);
   assert.ok(found.some(d => /new or out of order \(after: page \d+:\d+/.test(d)), found.join('\n'));
   // A declaration moved before an event binding that preceded it is a reorder too ...
   const declaration = 'const legacyApprovalAttempts=new Map();\n';

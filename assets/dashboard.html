@@ -31,7 +31,9 @@
 .brand-row h1{margin:0;font-size:15px;font-weight:720;letter-spacing:-.025em;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .connection{display:inline-block;width:6.5px;height:6.5px;border-radius:50%;background:var(--green-600);font-size:0;line-height:0;color:transparent;overflow:hidden;flex:none;transition:background .2s ease}
 .connection.loading{background:#9CA3AF}
-.connection.error{width:auto;height:auto;padding:2px 7px;border-radius:999px;background:var(--red-50);color:var(--status-err);font-size:11px;font-weight:650;line-height:1.3;white-space:nowrap}
+.connection:is(.recovering,.error){width:auto;height:auto;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:650;line-height:1.3;white-space:nowrap}
+.connection.recovering{background:var(--amber-50);color:#92400E}
+.connection.error{background:var(--red-50);color:var(--status-err)}
 .counts{display:none}
 .new-task-button{flex:none;display:inline-flex;align-items:center;gap:4px;height:29px;padding:0 11px;border:0;border-radius:8px;background:var(--accent-ink);color:#fff;font-size:12px;font-weight:620;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.12);transition:background .12s ease,transform .1s ease}
 .new-task-button:hover{background:var(--accent-ink-hover)}
@@ -555,6 +557,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .relay-state{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:11.5px;font-weight:550;white-space:nowrap}
 .relay-state:before{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}
 .relay-state.connected{display:none}
+.relay-state.recovering{color:#92400E}
 .relay-state.disconnected{color:var(--status-ask);display:inline-flex}
 .followup-state{flex:1 1 200px;min-width:0;margin:0;font-size:11.5px;line-height:1.45;color:var(--text-secondary)}
 .followup-state:empty{display:none}
@@ -586,7 +589,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .settings-toggle:hover:not(:disabled){border-color:var(--border-default);background:var(--bg-hover);color:var(--text-primary)}
 .settings-toggle[aria-expanded="true"]{border-color:var(--accent-ink);background:var(--bg-surface);color:var(--text-primary)}
 .settings-toggle .channel-dot{width:6px;height:6px;border-radius:50%;background:var(--green-600);flex:none}
-.settings-toggle .channel-dot.disconnected{background:var(--status-ask)}
+.settings-toggle .channel-dot:is(.disconnected,.recovering){background:var(--status-ask)}
 .settings-toggle #settings-summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .settings-toggle .chevron{font-size:13px;line-height:1;margin-top:-2px;transition:transform .15s ease;flex:none}
 .settings-toggle[aria-expanded="true"] .chevron{transform:rotate(180deg)}
@@ -847,11 +850,13 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .mark.brand-icon,.brand-row h1{display:none}
   .brand-title-wrap{order:1;flex:1;min-width:0;display:flex;align-items:center}
   .brand-title-wrap:has(.connection:not(.loading):not(.error)){display:none}
-  .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap{display:none}
+  .brand:has(#computer-switcher-slot:not([hidden]):not(.has-multi)) .brand-title-wrap:not(:has(.connection.recovering,.connection.error)){display:none}
   .connection{display:none;align-items:center;gap:6px;width:auto;height:26px;padding:0 10px;border-radius:999px;background:#F0FDF4;border:1px solid #BBF7D0;color:#15803D;font-size:11.5px;font-weight:620;line-height:1;overflow:visible;white-space:nowrap}
   .connection::before{content:"";width:6.5px;height:6.5px;border-radius:50%;background:#16A34A;box-shadow:0 0 0 2px rgba(22,163,74,.18);flex:none}
   .connection.loading{display:inline-flex;background:#F4F4F5;border-color:#E4E4E7;color:var(--text-secondary)}
   .connection.loading::before{background:#9CA3AF;box-shadow:none;animation:computer-pulse 1.2s ease-in-out infinite}
+  .connection.recovering{display:inline-flex;background:var(--amber-50);border-color:#FDE68A;color:#92400E}
+  .connection.recovering::before{background:var(--status-ask)}
   .connection.error{display:inline-flex;background:var(--red-50);border-color:#FECACA;color:var(--status-err)}
   .connection.error::before{background:var(--status-err);box-shadow:0 0 0 2px rgba(220,38,38,.18)}
   .brand:not(:has(.connection.loading,.connection.error,#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle{flex:1;min-width:0;width:auto;justify-content:flex-start;padding:0 13px;gap:7px;color:var(--text-tertiary)}
@@ -16340,13 +16345,12 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     const cleanBase = String(baseTitle || "Tower").replace(/^\(\d+\+?\)\s*/, "").trim() || "Tower";
     const cleanActive = String(activeTitle || "").replace(/\s+/g, " ").trim();
     const prefix = count > 0 ? `(${count > 99 ? "99+" : count}) ` : "";
+    if (options?.compact && (!cleanActive || options.showConnectionInSession)) {
+      if (options.connectionStatus === "loading") return `${prefix}🟡 ${cleanBase}`;
+      if (options.connectionStatus === "error") return `${prefix}🔴 ${cleanBase} · 离线`;
+      if (!cleanActive && options.connectionStatus === "online") return `${prefix}🟢 ${cleanBase}`;
+    }
     if (!cleanActive) {
-      if (options?.compact && options?.connectionStatus) {
-        const st = options.connectionStatus;
-        if (st === "online") return `${prefix}🟢 ${cleanBase}`;
-        if (st === "loading") return `${prefix}🟡 ${cleanBase}`;
-        if (st === "error") return `${prefix}🔴 ${cleanBase} · 离线`;
-      }
       return `${prefix}${cleanBase}`;
     }
     if (options?.compact) {
@@ -16358,7 +16362,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     document: doc2 = globalThis.document,
     window: win = globalThis.window,
     basePath = "",
-    baseTitle = "Tower"
+    baseTitle = "Tower",
+    showConnectionInSession = false
   } = {}) {
     let mounted = false;
     let currentCount = 0;
@@ -16380,7 +16385,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     function applyTitle() {
       const expectedTitle = formatTabTitle(currentCount, baseTitle, currentPageTitle, {
         compact: isCompactViewport(),
-        connectionStatus: currentConnectionStatus
+        connectionStatus: currentConnectionStatus,
+        showConnectionInSession
       });
       if (doc2 && doc2.title !== expectedTitle) {
         doc2.title = expectedTitle;
@@ -29049,13 +29055,14 @@ function schedulePoll(){
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   pollTimer=setTimeout(async()=>{
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    await refresh();
+    if(!resumeQueued)await refresh();
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
     schedulePoll()
   },liveEvents?10000:2000)
 }
 
 function kick(){
+  if(resumeQueued)return;
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
@@ -29070,7 +29077,8 @@ function kick(){
   kickTimer=setTimeout(()=>{refresh()},120)
 }
 
-let lastEventAt=0,resumeQueued=false;
+let lastEventAt=0,resumeQueued=null;
+const RELAY_RESUME_LIMIT_MS=3500;
 
 function connectEvents(){
   ensureReadSyncChannel();
@@ -29098,24 +29106,44 @@ function connectEvents(){
   }catch(e){liveEvents=false}
 }
 
-function resume(){
+function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
   clearTimeout(kickTimer);
   kickTimer=null;
-  if(!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
-  if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
-  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
-  if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
-  if(!resumeQueued){
-    resumeQueued=true;
-    Promise.resolve().then(()=>{
-      resumeQueued=false;
-      if(typeof refresh==='function')refresh();
-      if(typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)){
-        if(typeof refreshMessages==='function')refreshMessages();
-        if(typeof refreshFollowup==='function')refreshFollowup()
-      }
-    })
+  const relay=Tatai.relay;
+  const connection=relay?.connection;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  if(hiddenMs<3000&&resumeQueued?.connection===connection&&resumeQueued?.epoch===myEpoch){
+    resumeQueued.reconnectEvents||=reconnectEvents;
+    resumeQueued.relayReady||=relayReady;
+    return resumeQueued.promise
   }
+  const job=resumeQueued={connection,epoch:myEpoch,reconnectEvents,relayReady,promise:null};
+  job.promise=Promise.resolve().then(async()=>{
+    if(relay?.resume&&!job.relayReady){
+      let timer;
+      let ready;
+      try{
+        ready=await Promise.race([
+          relay.resume({hiddenMs,forceProbe}),
+          new Promise(resolve=>{timer=setTimeout(()=>resolve(false),RELAY_RESUME_LIMIT_MS)})
+        ])
+      }catch(e){ready=false}
+      finally{clearTimeout(timer)}
+      // A new encrypted session calls resume again when it is ready.
+      if(!ready&&!job.relayReady)return
+    }
+    if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
+    Tatai.approvals?.markEventDirty?.();
+    if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
+    if(typeof refresh==='function')refresh();
+    if(typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)){
+      if(typeof refreshMessages==='function')refreshMessages();
+      if(typeof refreshFollowup==='function')refreshFollowup()
+    }
+  }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
+  return job.promise
 }
 
 let runningStaleTickTimer=null;
@@ -29212,10 +29240,13 @@ function syncLiveTurnTimer(){
 startRunningStaleTicker();
 // Catch up when the page becomes visible, gains focus or comes back online.
 
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')resume()});
-addEventListener('focus',resume);
-addEventListener('pageshow',resume);
-addEventListener('online',resume);
+// The remote shell records the background duration and coalesces these events itself.
+if(typeof Tatai==='undefined'||!Tatai.relay?.resume){
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')resume()});
+  addEventListener('focus',()=>resume());
+  addEventListener('pageshow',()=>resume());
+  addEventListener('online',()=>resume())
+}
 // Question cards for structured questions asked by the model.
 
 var dismissedQuestionBySession;
@@ -29963,10 +29994,40 @@ function saveSessionListSnapshot(installedHosts=null){
   boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
 }
 
+function renderRelayConnectionStatus(state){
+  const connection=$('connection');
+  const channel=$('relay-state');
+  const dot=$('channel-dot');
+  const recovering=state==='loading';
+  const online=state==='online';
+  const label=recovering?'重连中…':online?uiText('sidebar.connected','看板服务已连接'):'连接中断';
+  const detail=recovering||online?label:uiText('sidebar.disconnected','看板服务连接中断');
+  if(connection){
+    connection.textContent=label;
+    connection.title=detail;
+    connection.className=online?'connection':'connection '+(recovering?'loading recovering':'error')
+  }
+  if(typeof Tatai!=='undefined')Tatai.tabBadge?.setConnectionStatus?.(state);
+  if(!online&&channel){
+    channel.textContent=detail;
+    channel.className='relay-state '+(recovering?'recovering':'disconnected');
+  }
+  if(!online)dot?.classList?.toggle?.('disconnected',!recovering);
+  dot?.classList?.toggle?.('recovering',recovering)
+}
+
 async function refreshOnce(expectedEpoch){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const startedAt=Date.now();
+  const relay=typeof Tatai!=='undefined'?Tatai.relay:null;
+  const relaySession=relay?.connection?.status?.session;
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
+  const showRefreshError=()=>{
+    if(staleComputer())return;
+    const status=relay?.connection?.status;
+    if(status?.state==='connected'&&status.session!==relaySession)return;
+    renderRelayConnectionStatus(relay?.isRecovering?.()?'loading':'error')
+  };
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
       const data=await fetchBoardJson('/api/share/session');
@@ -30001,7 +30062,7 @@ async function refreshOnce(expectedEpoch){
       await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup()]);
       if(staleComputer())return;
       showSync();
-    }catch(e){}
+    }catch(e){showRefreshError()}
     return
   }
   try{
@@ -30041,10 +30102,9 @@ async function refreshOnce(expectedEpoch){
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length;
     if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
-    $('connection').textContent=uiText('sidebar.connected','看板服务已连接');
-    $('connection').title=uiText('sidebar.connected','看板服务已连接');
-    $('connection').className='connection';
-    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('online');
+    if(!relay||relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering){
+      renderRelayConnectionStatus('online')
+    }
     prefetchConversations(completedChanges);
     const firstSession=!selected&&!draft&&tasks.find(task=>!task.is_draft_creating);
     if(firstSession&&matchMedia('(min-width:761px)').matches){
@@ -30075,14 +30135,7 @@ async function refreshOnce(expectedEpoch){
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     }
   }catch(e){
-    if(staleComputer())return;
-    $('connection').textContent='连接中断';
-    $('connection').title=uiText('sidebar.disconnected','看板服务连接中断');
-    $('connection').className='connection error';
-    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('error');
-    $('relay-state').textContent=uiText('sidebar.disconnected','看板服务连接中断');
-    $('relay-state').className='relay-state disconnected';
-    $('channel-dot')?.classList?.toggle?.('disconnected',true)
+    showRefreshError()
   }
 }
 // Photos waiting to be sent with the next message, with smart compression & background pre-upload.

@@ -35,13 +35,14 @@ function schedulePoll(){
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   pollTimer=setTimeout(async()=>{
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
-    await refresh();
+    if(!resumeQueued)await refresh();
     if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))return;
     schedulePoll()
   },liveEvents?10000:2000)
 }
 
 function kick(){
+  if(resumeQueued)return;
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
@@ -56,7 +57,8 @@ function kick(){
   kickTimer=setTimeout(()=>{refresh()},120)
 }
 
-let lastEventAt=0,resumeQueued=false;
+let lastEventAt=0,resumeQueued=null;
+const RELAY_RESUME_LIMIT_MS=3500;
 
 function connectEvents(){
   ensureReadSyncChannel();
@@ -84,24 +86,44 @@ function connectEvents(){
   }catch(e){liveEvents=false}
 }
 
-function resume(){
+function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
   clearTimeout(kickTimer);
   kickTimer=null;
-  if(!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
-  if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
-  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
-  if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
-  if(!resumeQueued){
-    resumeQueued=true;
-    Promise.resolve().then(()=>{
-      resumeQueued=false;
-      if(typeof refresh==='function')refresh();
-      if(typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)){
-        if(typeof refreshMessages==='function')refreshMessages();
-        if(typeof refreshFollowup==='function')refreshFollowup()
-      }
-    })
+  const relay=Tatai.relay;
+  const connection=relay?.connection;
+  const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  if(hiddenMs<3000&&resumeQueued?.connection===connection&&resumeQueued?.epoch===myEpoch){
+    resumeQueued.reconnectEvents||=reconnectEvents;
+    resumeQueued.relayReady||=relayReady;
+    return resumeQueued.promise
   }
+  const job=resumeQueued={connection,epoch:myEpoch,reconnectEvents,relayReady,promise:null};
+  job.promise=Promise.resolve().then(async()=>{
+    if(relay?.resume&&!job.relayReady){
+      let timer;
+      let ready;
+      try{
+        ready=await Promise.race([
+          relay.resume({hiddenMs,forceProbe}),
+          new Promise(resolve=>{timer=setTimeout(()=>resolve(false),RELAY_RESUME_LIMIT_MS)})
+        ])
+      }catch(e){ready=false}
+      finally{clearTimeout(timer)}
+      // A new encrypted session calls resume again when it is ready.
+      if(!ready&&!job.relayReady)return
+    }
+    if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
+    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
+    Tatai.approvals?.markEventDirty?.();
+    if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
+    if(typeof refresh==='function')refresh();
+    if(typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)){
+      if(typeof refreshMessages==='function')refreshMessages();
+      if(typeof refreshFollowup==='function')refreshFollowup()
+    }
+  }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
+  return job.promise
 }
 
 let runningStaleTickTimer=null;

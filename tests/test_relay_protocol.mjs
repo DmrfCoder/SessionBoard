@@ -762,7 +762,9 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
   await relay.startAgentLink();
   assert.equal(toHex(relay.agentId), ready.agent_id);
   const store = new R.MemoryKeyStore();
-  const newClient = () => relay.connectClient((link) => new R.RelayClient({ link, store }));
+  let clockOffset = 0;
+  const clock = () => Date.now() / 1000 + clockOffset;
+  const newClient = () => relay.connectClient((link) => new R.RelayClient({ link, store, clock }));
 
   // 1. Pairing from the QR link, confirmed on the computer after comparing codes; then a handshake on the same
   //    connection. While waiting, the device keeps its relay link alive with envelope PINGs.
@@ -792,6 +794,31 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
   assert.equal(accepted.agentName, 'Interop Mac');
   const opened = await agent.event('session');
   assert.equal(opened.device_id, paired.device_id);
+
+  await t.test('wake probe uses the encrypted computer link and defers the idle timeout', async () => {
+    let sent = 0;
+    relay.tamper = (_connId, payload) => { sent++; return [payload]; };
+    assert.equal(await client.probe(), true);
+    assert.equal(sent, 0, 'ACCEPT is recent authenticated activity');
+
+    clockOffset += R.IDLE_TIMEOUT_SECONDS + 1;
+    assert.equal(client.needsProbe, true);
+    const probe = client.probe();
+    await client.tick();
+    assert.equal(client.phase, 'session');
+    assert.equal(await probe, true);
+    assert.equal(sent, 1, 'sent an encrypted PING to the computer');
+
+    clockOffset += 4;
+    let delayed;
+    relay.tamper = (connId, payload) => { delayed = R.envelope.encodeData(connId, payload); return []; };
+    const silent = client.probe({timeoutMs: 50});
+    relay.clients.get(relay.lastConnId).deliver(R.envelope.encodePing(EnvelopeType.PONG, new Uint8Array(8)));
+    assert.equal(await silent, false, 'a relay PONG does not prove that the computer is alive');
+    await until(() => delayed);
+    relay.tamper = null;
+    relay.agent.sendEnvelope(delayed);
+  });
 
   // 2. A request with a body, and the response; the agent sees which device sent it.
   const followup = JSON.stringify({ prompt: '你好，塔台' });

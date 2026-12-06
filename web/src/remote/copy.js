@@ -9,6 +9,7 @@ export const COPY = Object.freeze({
   state: Object.freeze({
     idle: '准备连接…',
     connecting: '正在连接…',
+    recovering: '重连中…',
     connected: '已连接',
     waiting: '已断开，正在重试',
     stopped: '已停止',

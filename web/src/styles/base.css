@@ -21,7 +21,9 @@
 .brand-row h1{margin:0;font-size:15px;font-weight:720;letter-spacing:-.025em;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .connection{display:inline-block;width:6.5px;height:6.5px;border-radius:50%;background:var(--green-600);font-size:0;line-height:0;color:transparent;overflow:hidden;flex:none;transition:background .2s ease}
 .connection.loading{background:#9CA3AF}
-.connection.error{width:auto;height:auto;padding:2px 7px;border-radius:999px;background:var(--red-50);color:var(--status-err);font-size:11px;font-weight:650;line-height:1.3;white-space:nowrap}
+.connection:is(.recovering,.error){width:auto;height:auto;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:650;line-height:1.3;white-space:nowrap}
+.connection.recovering{background:var(--amber-50);color:#92400E}
+.connection.error{background:var(--red-50);color:var(--status-err)}
 .counts{display:none}
 .new-task-button{flex:none;display:inline-flex;align-items:center;gap:4px;height:29px;padding:0 11px;border:0;border-radius:8px;background:var(--accent-ink);color:#fff;font-size:12px;font-weight:620;cursor:pointer;box-shadow:0 1px 2px rgba(0,0,0,.12);transition:background .12s ease,transform .1s ease}
 .new-task-button:hover{background:var(--accent-ink-hover)}

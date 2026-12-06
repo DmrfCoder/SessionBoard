@@ -58,13 +58,12 @@ export function formatTabTitle(rawCount = 0, baseTitle = 'Tower', activeTitle = 
   const cleanBase = String(baseTitle || 'Tower').replace(/^\(\d+\+?\)\s*/, '').trim() || 'Tower';
   const cleanActive = String(activeTitle || '').replace(/\s+/g, ' ').trim();
   const prefix = count > 0 ? `(${count > 99 ? '99+' : count}) ` : '';
+  if (options?.compact && (!cleanActive || options.showConnectionInSession)) {
+    if (options.connectionStatus === 'loading') return `${prefix}🟡 ${cleanBase}`;
+    if (options.connectionStatus === 'error') return `${prefix}🔴 ${cleanBase} · 离线`;
+    if (!cleanActive && options.connectionStatus === 'online') return `${prefix}🟢 ${cleanBase}`;
+  }
   if (!cleanActive) {
-    if (options?.compact && options?.connectionStatus) {
-      const st = options.connectionStatus;
-      if (st === 'online') return `${prefix}🟢 ${cleanBase}`;
-      if (st === 'loading') return `${prefix}🟡 ${cleanBase}`;
-      if (st === 'error') return `${prefix}🔴 ${cleanBase} · 离线`;
-    }
     return `${prefix}${cleanBase}`;
   }
   if (options?.compact) {
@@ -78,6 +77,7 @@ export function createTabBadge({
   window: win = globalThis.window,
   basePath = '',
   baseTitle = 'Tower',
+  showConnectionInSession = false,
 } = {}) {
   let mounted = false;
   let currentCount = 0;
@@ -102,6 +102,7 @@ export function createTabBadge({
     const expectedTitle = formatTabTitle(currentCount, baseTitle, currentPageTitle, {
       compact: isCompactViewport(),
       connectionStatus: currentConnectionStatus,
+      showConnectionInSession,
     });
     if (doc && doc.title !== expectedTitle) {
       doc.title = expectedTitle;

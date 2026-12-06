@@ -27,10 +27,40 @@ function saveSessionListSnapshot(installedHosts=null){
   boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
 }
 
+function renderRelayConnectionStatus(state){
+  const connection=$('connection');
+  const channel=$('relay-state');
+  const dot=$('channel-dot');
+  const recovering=state==='loading';
+  const online=state==='online';
+  const label=recovering?'重连中…':online?uiText('sidebar.connected','看板服务已连接'):'连接中断';
+  const detail=recovering||online?label:uiText('sidebar.disconnected','看板服务连接中断');
+  if(connection){
+    connection.textContent=label;
+    connection.title=detail;
+    connection.className=online?'connection':'connection '+(recovering?'loading recovering':'error')
+  }
+  if(typeof Tatai!=='undefined')Tatai.tabBadge?.setConnectionStatus?.(state);
+  if(!online&&channel){
+    channel.textContent=detail;
+    channel.className='relay-state '+(recovering?'recovering':'disconnected');
+  }
+  if(!online)dot?.classList?.toggle?.('disconnected',!recovering);
+  dot?.classList?.toggle?.('recovering',recovering)
+}
+
 async function refreshOnce(expectedEpoch){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const startedAt=Date.now();
+  const relay=typeof Tatai!=='undefined'?Tatai.relay:null;
+  const relaySession=relay?.connection?.status?.session;
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
+  const showRefreshError=()=>{
+    if(staleComputer())return;
+    const status=relay?.connection?.status;
+    if(status?.state==='connected'&&status.session!==relaySession)return;
+    renderRelayConnectionStatus(relay?.isRecovering?.()?'loading':'error')
+  };
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
       const data=await fetchBoardJson('/api/share/session');
@@ -65,7 +95,7 @@ async function refreshOnce(expectedEpoch){
       await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup()]);
       if(staleComputer())return;
       showSync();
-    }catch(e){}
+    }catch(e){showRefreshError()}
     return
   }
   try{
@@ -105,10 +135,9 @@ async function refreshOnce(expectedEpoch){
     $('total').textContent=tasks.length;
     $('running').textContent=tasks.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length;
     if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
-    $('connection').textContent=uiText('sidebar.connected','看板服务已连接');
-    $('connection').title=uiText('sidebar.connected','看板服务已连接');
-    $('connection').className='connection';
-    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('online');
+    if(!relay||relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering){
+      renderRelayConnectionStatus('online')
+    }
     prefetchConversations(completedChanges);
     const firstSession=!selected&&!draft&&tasks.find(task=>!task.is_draft_creating);
     if(firstSession&&matchMedia('(min-width:761px)').matches){
@@ -139,13 +168,6 @@ async function refreshOnce(expectedEpoch){
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     }
   }catch(e){
-    if(staleComputer())return;
-    $('connection').textContent='连接中断';
-    $('connection').title=uiText('sidebar.disconnected','看板服务连接中断');
-    $('connection').className='connection error';
-    if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('error');
-    $('relay-state').textContent=uiText('sidebar.disconnected','看板服务连接中断');
-    $('relay-state').className='relay-state disconnected';
-    $('channel-dot')?.classList?.toggle?.('disconnected',true)
+    showRefreshError()
   }
 }

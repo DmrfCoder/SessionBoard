@@ -178,7 +178,7 @@ test('the status line says relay, computer and state; the banner explains proble
   const base = { state: 'connected', reason: null, agentOnline: true, agentName: 'Mac mini', retryAt: null };
   assert.deepEqual(describeStatus(base), { tone: 'ok', line: '经中继连接 · Mac mini · 已连接', agent: '电脑在线', detail: null, retry: false });
   const offline = describeStatus({ ...base, state: 'waiting', reason: 'offline', agentOnline: false, retryAt: 10000 }, { now: 3000 });
-  assert.equal(offline.tone, 'warn');
+  assert.equal(offline.tone, 'error');
   assert.equal(offline.agent, '电脑不在线');
   assert.equal(offline.detail, `${COPY.reason.offline}（7 秒后重试）`);
   assert.equal(offline.retry, true);
