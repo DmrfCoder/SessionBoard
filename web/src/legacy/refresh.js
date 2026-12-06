@@ -22,12 +22,14 @@ function saveSessionListSnapshot(installedHosts=null){
   if(typeof boardSnapshotCache==='undefined'||typeof boardSnapshotCache?.save!=='function')return;
   let list=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
   if(typeof archiveSnapshotTasks==='function')list=archiveSnapshotTasks(list);
+  else if(typeof confirmedReadSnapshot==='function')list=list.map(task=>confirmedReadSnapshot(task));
   list=list.filter(task=>task&&!task.is_draft_creating);
   boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
 }
 
 async function refreshOnce(expectedEpoch){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
+  const startedAt=Date.now();
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
   if(typeof isShareGuest==='function'&&isShareGuest()){
     try{
@@ -37,6 +39,7 @@ async function refreshOnce(expectedEpoch){
         Tatai.shareGuest.updateShare(data.share);
       }
       tasks=data.session?[data.session]:[];
+      if(typeof applyMarkedReadStamps==='function')tasks=applyMarkedReadStamps(tasks,undefined,true,startedAt);
       if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
       if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
       const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
@@ -69,7 +72,9 @@ async function refreshOnce(expectedEpoch){
     const data=await fetchBoardJson('/api/sessions');
     if(staleComputer())return;
     const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
-    tasks=typeof applyPendingArchiveOverrides==='function'?applyPendingArchiveOverrides(data.sessions):data.sessions;
+    if(typeof syncScopedSessionReads==='function')syncScopedSessionReads();
+    tasks=typeof applySessionListOverrides==='function'?applySessionListOverrides(data.sessions,{startedAt}):data.sessions;
+    if(typeof applySessionListOverrides!=='function'&&typeof applyMarkedReadStamps==='function')tasks=applyMarkedReadStamps(tasks,undefined,true,startedAt);
     if(typeof applyPendingNewSessions==='function')tasks=applyPendingNewSessions(tasks);
     if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);
     const completedChanges=tasks.filter(task=>{
@@ -89,18 +94,7 @@ async function refreshOnce(expectedEpoch){
     }
     saveSessionListSnapshot(data.installed_hosts||null);
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
-    if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
-    if(typeof readingIds!=='undefined'&&readingIds.size){
-      for(const t of tasks)if(readingIds.has(t.session_id)&&t.status==='completed')t.unread=false
-    }
-    if(typeof markedReadStamps!=='undefined'&&markedReadStamps.size){
-      for(const t of tasks){
-        const readStamp=markedReadStamps.get(t.session_id);
-        if(!readStamp)continue;
-        if(t.status==='completed'&&t.content_stamp===readStamp)t.unread=false;
-        else markedReadStamps.delete(t.session_id)
-      }
-    }
+    if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(data.sessions);
     antigravityStatus=data.antigravity||null;
     if(data.installed_hosts&&typeof setInstalledHosts==='function')setInstalledHosts(data.installed_hosts);
     else if(typeof syncQuotaVisibility==='function')syncQuotaVisibility();

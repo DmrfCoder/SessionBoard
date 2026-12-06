@@ -597,7 +597,7 @@ test('post-deploy commit defaults to on, saves independently, and reports a remo
       const error = commitCard().findAll(node => node.attributes.role === 'alert')[0];
       assert.match(error.textContent, /当前设备无权修改全局 Worktree 设置/);
       assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
-      assert.deepEqual(notifications, []);
+      assert.deepEqual(notifications, [[error.textContent, 'error']]);
     } else {
       assert.match(commitCard().textContent, /默认关闭/);
       assert.equal(button('关闭').attributes['aria-pressed'], 'true');

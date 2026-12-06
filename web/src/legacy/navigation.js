@@ -19,6 +19,8 @@ function select(id,markAsRead=false,opts=null){
   if(selected!==id&&typeof resetChatSearchForSession==='function')resetChatSearchForSession(id);
   selectionGeneration++;
   messagesAbort?.abort();
+  if(typeof abortFollowupFetch==='function')abortFollowupFetch();
+  if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   syncFailed=false;
   staleSince=0;
   shownStamp=null;

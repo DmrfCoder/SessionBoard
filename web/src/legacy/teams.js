@@ -9,6 +9,7 @@ const teamCatalogByComputer = new Map();
 let teamCatalogComputerId = '';
 let teamCatalog = {presets: [], roles: [], host_hints: {}};
 let teamCatalogLoaded = false;
+let teamCatalogRequest = null;
 
 const TEAM_ICON_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#2563eb"/><circle cx="5.3" cy="6" r="1.7" fill="#fff"/><circle cx="10.7" cy="6" r="1.7" fill="#93c5fd"/><path d="M2.7 12.2c0-1.6 1.2-2.6 2.7-2.6s2.7 1 2.7 2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><path d="M8.3 12.2c.1-1.4 1.1-2.3 2.4-2.3 1.3 0 2.3.9 2.4 2.3" fill="none" stroke="#93c5fd" stroke-width="1.4" stroke-linecap="round"/></svg>';
 
@@ -22,6 +23,12 @@ function activeTeamCatalogComputerId() {
 
 function resetTeamCatalogForActiveComputer() {
   const compId = activeTeamCatalogComputerId();
+  if (activeTeamModal && typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(activeTeamModal.epoch)) {
+    closeSessionTeamModal();
+  }
+  if (typeof closeStaleShareModal === 'function') closeStaleShareModal();
+  teamCatalogRequest?.abort?.();
+  teamCatalogRequest = null;
   teamCatalogComputerId = compId;
   teamCatalogLoaded = false;
   const cached = teamCatalogByComputer.get(compId);
@@ -36,10 +43,14 @@ async function loadTeamCatalog(force = false) {
   }
   if (teamCatalogLoaded && !force && teamCatalog.presets.length) return teamCatalog;
   const myEpoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  const stale = () => (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch))
+  teamCatalogRequest?.abort?.();
+  const request = typeof AbortController === 'function' ? new AbortController() : {};
+  teamCatalogRequest = request;
+  const timer = setTimeout(() => request.abort?.(), 15000);
+  const stale = () => teamCatalogRequest !== request || request.signal?.aborted || (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch))
     || activeTeamCatalogComputerId() !== compId;
   try {
-    const res = await fetch('/api/teams/catalog', {cache: 'no-store'});
+    const res = await fetch('/api/teams/catalog', {cache: 'no-store', signal: request.signal});
     if (!res.ok || stale()) return teamCatalog;
     const data = await readJson(res);
     if (stale()) return teamCatalog;
@@ -55,6 +66,7 @@ async function loadTeamCatalog(force = false) {
     while (teamCatalogByComputer.size > 8) {
       teamCatalogByComputer.delete(teamCatalogByComputer.keys().next().value);
     }
+    activeTeamModal?.refreshCatalog?.();
     if (typeof draft !== 'undefined' && draft && draft.host === 'team') {
       if (!draft.team || !draft.teamCustomized) {
         const wantedId = draft.team?.id;
@@ -68,7 +80,11 @@ async function loadTeamCatalog(force = false) {
     if (typeof selected !== 'undefined' && selected && typeof showTask === 'function') {
       renderTeamMentionBar(tasks.find((x) => x.session_id === selected));
     }
-  } catch (e) {}
+  } catch {}
+  finally {
+    clearTimeout(timer);
+    if (teamCatalogRequest === request) teamCatalogRequest = null;
+  }
   return teamCatalog;
 }
 
@@ -224,20 +240,25 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   top.className = 'draft-team-top';
   const pills = document.createElement('div');
   pills.className = 'draft-team-presets';
-  const presets = teamCatalog.presets.length ? teamCatalog.presets : [defaultFallbackTeamConfig()];
-  for (const p of presets) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tm-preset-pill' + (teamCfg.id === p.id ? ' is-active' : '');
-    btn.textContent = p.name;
-    btn.title = p.description || p.name;
-    btn.addEventListener('click', () => {
-      const cloned = cloneTeamData(p);
-      Object.assign(teamCfg, cloned);
-      onUpdate();
-    });
-    pills.append(btn);
+  function refreshPresets() {
+    pills.replaceChildren();
+    const presets = teamCatalog.presets.length ? teamCatalog.presets : [defaultFallbackTeamConfig()];
+    for (const p of presets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tm-preset-pill' + (teamCfg.id === p.id ? ' is-active' : '');
+      btn.textContent = p.name;
+      btn.title = p.description || p.name;
+      btn.addEventListener('click', () => {
+        const cloned = cloneTeamData(p);
+        Object.assign(teamCfg, cloned);
+        onUpdate();
+      });
+      pills.append(btn);
+    }
   }
+  refreshPresets();
+  wrap.refreshPresets = refreshPresets;
   const manageBtn = document.createElement('button');
   manageBtn.type = 'button';
   manageBtn.className = 'subtle-button';
@@ -581,14 +602,22 @@ function closeSessionTeamModal() {
 
 async function openSessionTeamModal(sessionId) {
   const myEpoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  await loadTeamCatalog(true);
-  if (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch)) return;
+  if (activeTeamModal?.sessionId === sessionId && activeTeamModal?.epoch === myEpoch) {
+    const pending = activeTeamModal.pendingSubmission;
+    if (pending) {
+      await pending;
+      if (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch)) return;
+      return openSessionTeamModal(sessionId);
+    }
+    return activeTeamModal.catalogRefresh;
+  }
   const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
   if (!task) return;
   closeSessionTeamModal();
+  if (teamCatalogComputerId !== activeTeamCatalogComputerId()) resetTeamCatalogForActiveComputer();
 
   const isAlreadyTeam = !!task.team?.enabled;
-  const workingCfg = isAlreadyTeam
+  let workingCfg = isAlreadyTeam
     ? cloneTeamData({
       id: task.team.preset_id || 'session-team',
       name: task.team.name || '当前协同编队',
@@ -609,13 +638,30 @@ async function openSessionTeamModal(sessionId) {
   let immediatePrompt = '';
   let errText = '';
   let submitting = false;
+  let edited = false;
+  let editor;
 
   const backdrop = document.createElement('div');
   backdrop.className = 'team-modal-backdrop';
+  backdrop.sessionId = sessionId;
+  backdrop.epoch = myEpoch;
+  const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(myEpoch);
+  const current = () => activeTeamModal === backdrop && sameComputer();
+  backdrop.addEventListener('input', () => { edited = true; });
+  backdrop.addEventListener('change', () => { edited = true; });
+  function trackSubmission(run) {
+    return () => {
+      if (!current() || submitting) return;
+      const request = run().finally(() => { backdrop.pendingSubmission = null; });
+      backdrop.pendingSubmission = request;
+      return request;
+    };
+  }
   backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeSessionTeamModal(); });
   activeTeamModal = backdrop;
 
   const renderModal = () => {
+    const scrollTop = backdrop.firstElementChild?.scrollTop || 0;
     const dialog = document.createElement('div');
     dialog.className = 'team-modal-dialog';
     dialog.setAttribute('role', 'dialog');
@@ -641,10 +687,12 @@ async function openSessionTeamModal(sessionId) {
         : '当前会话的历史记录将随新编队继续使用。';
     dialog.append(head, sub);
 
-    dialog.append(buildCompactTeamEditor(workingCfg, () => {
+    editor = buildCompactTeamEditor(workingCfg, () => {
+      edited = true;
       if (!workingCfg.roles.some((r) => r.id === bindRoleId)) bindRoleId = workingCfg.roles[0]?.id || '';
       renderModal();
-    }, {showGate: true}));
+    }, {showGate: true});
+    dialog.append(editor);
 
     if (!isAlreadyTeam && !task.team_resume_config) {
       const bindWrap = document.createElement('label');
@@ -692,11 +740,10 @@ async function openSessionTeamModal(sessionId) {
     if (isAlreadyTeam && task.team.status !== 'running') {
       const exitB = document.createElement('button');
       exitB.type = 'button';
-      exitB.className = 'subtle-button';
+      exitB.className = 'subtle-button team-modal-exit' + (submitting ? ' is-action-busy' : '');
       exitB.disabled = submitting;
       exitB.textContent = '退出多 Agent 模式';
-      exitB.style.marginRight = 'auto';
-      exitB.addEventListener('click', async () => {
+      exitB.addEventListener('click', trackSubmission(async () => {
         submitting = true;
         errText = '';
         renderModal();
@@ -707,18 +754,19 @@ async function openSessionTeamModal(sessionId) {
             body: JSON.stringify({action: 'disable'}),
           });
           const data = await readJson(res);
-          if (typeof isCurrentComputerEpoch === 'function' && !isCurrentComputerEpoch(myEpoch)) return;
           if (!res.ok) throw new Error(data.error || '退出多 Agent 模式失败');
-          closeSessionTeamModal();
+          if (!sameComputer()) return;
+          if (current()) closeSessionTeamModal();
           if (selected === sessionId) fullReload = true;
-          await refresh();
+          if (typeof refresh === 'function') void refresh({silent: true});
           if (typeof showNotice === 'function') showNotice('已退出多 Agent 模式，恢复为单模型会话');
         } catch (err) {
           errText = err?.message || '退出失败';
           submitting = false;
-          renderModal();
+          globalThis.Tatai?.toast?.show?.(errText, 'error');
+          if (current()) renderModal();
         }
-      });
+      }));
       actions.append(exitB);
     }
     const cancelB = document.createElement('button');
@@ -729,10 +777,10 @@ async function openSessionTeamModal(sessionId) {
 
     const submitB = document.createElement('button');
     submitB.type = 'button';
-    submitB.className = 'send';
+    submitB.className = 'send' + (submitting ? ' is-action-busy' : '');
     submitB.disabled = submitting;
     submitB.textContent = submitting ? '正在保存…' : (isAlreadyTeam ? '保存编队变更' : '立即开启多 Agent 协作');
-    submitB.addEventListener('click', async () => {
+    submitB.addEventListener('click', trackSubmission(async () => {
       submitting = true;
       errText = '';
       renderModal();
@@ -749,24 +797,43 @@ async function openSessionTeamModal(sessionId) {
         });
         const data = await readJson(res);
         if (!res.ok) throw Error(data.error || '操作失败');
-        closeSessionTeamModal();
-        shownRevision = -1;
-        fullReload = true;
-        if (typeof refresh === 'function') await refresh();
+        if (!sameComputer()) return;
+        if (current()) closeSessionTeamModal();
+        if (selected === sessionId) {
+          shownRevision = -1;
+          fullReload = true;
+        }
+        if (typeof refresh === 'function') void refresh({silent: true});
       } catch (err) {
         errText = err.message;
         submitting = false;
-        renderModal();
+        globalThis.Tatai?.toast?.show?.(errText, 'error');
+        if (current()) renderModal();
       }
-    });
+    }));
     actions.append(cancelB, submitB);
     dialog.append(actions);
 
     backdrop.replaceChildren(dialog);
+    dialog.scrollTop = scrollTop;
   };
 
   renderModal();
   document.body.append(backdrop);
+  backdrop.refreshCatalog = () => {
+    if (!current() || submitting) return;
+    const fresh = teamCatalog.presets.find(item => item.id === workingCfg.id) || teamCatalog.presets[0];
+    const focused = backdrop.contains?.(document.activeElement);
+    if (fresh && !isAlreadyTeam && !task.team_resume_config && !edited && !focused) {
+      workingCfg = cloneTeamData(fresh);
+      bindRoleId = workingCfg.roles.find(r => r.host === task.provider)?.id || workingCfg.roles[0]?.id || '';
+      renderModal();
+    } else {
+      editor.refreshPresets();
+    }
+  };
+  backdrop.catalogRefresh = loadTeamCatalog(true);
+  return backdrop.catalogRefresh;
 }
 
 function _showCheckpointFeedback(card, message) {
@@ -780,79 +847,157 @@ function _showCheckpointFeedback(card, message) {
   fb.textContent = message;
 }
 
-async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = '', ui = null) {
-  if (!sessionId) return;
-  const btn = ui?.btn || null;
-  const card = ui?.card || null;
-  const prevText = btn ? btn.textContent : '';
-  const taskBefore = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-  const cpBefore = taskBefore?.team?.checkpoint || null;
-  const isHarnessRetry = cpBefore?.kind === 'harness_unavailable' && harnessOverride !== 'cli';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = isHarnessRetry ? '检测桌面端连接中…' : '继续执行中…';
+const pendingTeamActions = new Map();
+const originalTeamActionTasks = new WeakMap();
+const TEAM_ACTION_SETTLE_MS = 5000;
+
+function teamActionKey(id, epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '') {
+  return JSON.stringify([epoch, id]);
+}
+
+function matchesTeamAction(task, attempt) {
+  return task.team?.status === attempt.previous.team.status
+    && task.team?.checkpoint?.checkpoint_id === attempt.previous.team.checkpoint?.checkpoint_id
+    && (!attempt.previous.prompt_at || (Number(task.prompt_at) || 0) <= Number(attempt.previous.prompt_at));
+}
+
+function overlayTeamAction(task) {
+  return {
+    ...task,
+    status: 'running',
+    last_error: '',
+    team: {...task.team, status: 'running', checkpoint: null, last_error: ''},
+  };
+}
+
+function applyPendingTeamActions(list, epoch) {
+  const now = Date.now();
+  for (const [key, attempt] of pendingTeamActions) {
+    if (attempt.until && now >= attempt.until) pendingTeamActions.delete(key);
   }
-  const existingFb = card?.querySelector?.('.team-checkpoint-feedback');
-  if (existingFb) existingFb.remove();
+  return list.map(task => {
+    const attempt = task && pendingTeamActions.get(teamActionKey(task.session_id, epoch));
+    if (!attempt?.previous) return task;
+    if (!matchesTeamAction(task, attempt)) return task;
+    attempt.previous = task;
+    attempt.displayed = overlayTeamAction(task);
+    originalTeamActionTasks.set(attempt.displayed, task);
+    return attempt.displayed;
+  });
+}
+
+async function runTeamAction(sessionId, body, {btn = null, card = null, label, fallback} = {}) {
+  if (!sessionId) return;
+  const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
+  const key = teamActionKey(sessionId, epoch);
+  const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch);
+  const generation = typeof selectionGeneration === 'number' ? selectionGeneration : null;
+  const sameView = () => sameComputer() && (typeof selected === 'undefined' || selected === sessionId)
+    && (generation === null || generation === selectionGeneration);
+  const findIndex = () => Array.isArray(tasks) ? tasks.findIndex(task => task.session_id === sessionId) : -1;
+  const index = findIndex();
+  const task = index >= 0 ? tasks[index] : null;
+  const locked = pendingTeamActions.get(key);
+  if (locked && (!locked.until || (Date.now() < locked.until &&
+    (task === locked.displayed || (task && locked.previous && matchesTeamAction(task, locked)))))) return;
+  const attempt = {previous: task?.team ? task : null, displayed: null, until: 0};
+  pendingTeamActions.set(key, attempt);
+
+  const actionButtons = Array.from(card?.querySelectorAll?.('.team-checkpoint-actions button') || []);
+  if (btn && !actionButtons.includes(btn)) actionButtons.push(btn);
+  const previousButtons = actionButtons.map(button => ({button, disabled: button.disabled, text: button.textContent}));
+  for (const button of actionButtons) button.disabled = true;
+  if (btn) {
+    btn.textContent = label;
+    btn.classList?.add('is-action-busy');
+  }
+  function restoreButtons() {
+    for (const {button, disabled, text} of previousButtons) {
+      button.disabled = disabled;
+      button.textContent = text;
+    }
+    btn?.classList?.remove('is-action-busy');
+  }
+  card?.querySelector?.('.team-checkpoint-feedback')?.remove();
+  if (attempt.previous) {
+    attempt.displayed = overlayTeamAction(task);
+    originalTeamActionTasks.set(attempt.displayed, task);
+    tasks[index] = attempt.displayed;
+  }
+  card?.classList?.add('is-optimistic-pending');
+  if (sameView()) {
+    if (card && typeof showTask === 'function') showTask();
+    else if (attempt.displayed && typeof $ === 'function' && $('team-flow-bar')) renderTeamFlowBar(attempt.displayed);
+  }
+  if (typeof renderList === 'function') renderList();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
   try {
-    const body = {action: 'continue_checkpoint', note};
-    if (harnessOverride) body.harness_override = harnessOverride;
-    if (cpBefore?.checkpoint_id) body.checkpoint_id = cpBefore.checkpoint_id;
-    const res = await fetch('/api/sessions/' + sessionId + '/team', {
+    const response = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '/team', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
+      signal: controller?.signal,
     });
-    const data = await readJson(res);
-    if (!res.ok) throw Error(data.error || '继续执行失败');
-    if (typeof refresh === 'function') await refresh();
-    if (isHarnessRetry) {
-      await new Promise((r) => setTimeout(r, 450));
-      if (typeof refresh === 'function') await refresh();
-      const taskAfter = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-      const cpAfter = taskAfter?.team?.checkpoint || null;
-      if (
-        taskAfter?.team?.status === 'paused_checkpoint'
-        && cpAfter?.kind === 'harness_unavailable'
-        && (!cpBefore?.checkpoint_id || cpAfter.checkpoint_id === cpBefore.checkpoint_id)
-      ) {
-        const host = String(cpAfter.blocked_host || '').toLowerCase();
-        const msg = host === 'codex'
-          ? '仍未检测到本机 Codex App 原生中继连接。若 Codex 桌面端刚打开或重启，请先在 Codex App 内点开或发送任意一条会话激活插件后再重试，或点击「本轮改用命令行通道继续」。'
-          : '仍未检测到对应桌面端桥接连接，请确认桌面端已打开且桥接插件已启用后再重试，或点击「本轮改用命令行通道继续」。';
-        _showCheckpointFeedback(card, msg);
-        followup = {...(followup || {}), notice: msg};
-        if (typeof showTask === 'function') showTask();
-      }
+    const data = await readJson(response);
+    if (!response.ok) throw new Error(data.error || fallback);
+    if (!sameComputer()) {
+      pendingTeamActions.delete(key);
+      return;
     }
-  } catch (err) {
-    const msg = err?.message || '继续下一阶段失败';
-    _showCheckpointFeedback(card, msg);
-    followup = {...(followup || {}), notice: msg};
-    if (typeof showTask === 'function') showTask();
+    attempt.until = Date.now() + TEAM_ACTION_SETTLE_MS;
+    const at = findIndex();
+    if (at >= 0 && tasks[at] === attempt.displayed && data.team?.status && data.team.status !== 'running') {
+      tasks[at] = {...attempt.previous, team: data.team};
+      pendingTeamActions.delete(key);
+      restoreButtons();
+    }
+    if (sameView()) {
+      if (typeof showTask === 'function') showTask();
+      if (card && typeof renderConversation === 'function') renderConversation();
+    }
+    if (typeof refresh === 'function') void refresh({silent: true});
+  } catch (error) {
+    pendingTeamActions.delete(key);
+    const at = sameComputer() ? findIndex() : -1;
+    if (at >= 0 && tasks[at] === attempt.displayed) tasks[at] = attempt.previous;
+    restoreButtons();
+    const message = controller?.signal?.aborted ? '请求超时，请刷新会话状态后重试' : error?.message || fallback;
+    const toast = globalThis.Tatai?.toast;
+    toast?.show?.(message, 'error');
+    if (!toast?.show && !sameView() && typeof showListNotice === 'function') showListNotice(message);
+    if (sameView()) {
+      _showCheckpointFeedback(card, message);
+      if (!toast?.show && !card?.isConnected && typeof followup !== 'undefined') followup = {...(followup || {}), notice: message};
+      if (typeof showTask === 'function') showTask();
+    }
+    if (sameComputer() && typeof renderList === 'function') renderList();
   } finally {
-    if (btn && btn.isConnected) {
-      btn.disabled = false;
-      btn.textContent = prevText;
-    }
+    if (timer !== null) clearTimeout(timer);
+    card?.classList?.remove('is-optimistic-pending');
   }
 }
 
-async function retryTeamSession(sessionId) {
-  if (!sessionId) return;
-  try {
-    const res = await fetch('/api/sessions/' + sessionId + '/team', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action: 'retry'}),
-    });
-    const data = await readJson(res);
-    if (!res.ok) throw Error(data.error || '重试多模型协同失败');
-    if (typeof refresh === 'function') await refresh();
-  } catch (err) {
-    followup = {...(followup || {}), notice: '重试多模型协同失败：' + err.message};
-    if (typeof showTask === 'function') showTask();
-  }
+async function continueTeamCheckpoint(sessionId, note = '', harnessOverride = '', ui = null) {
+  const task = Array.isArray(tasks) ? tasks.find(item => item.session_id === sessionId) : null;
+  const checkpoint = task?.team?.checkpoint;
+  const body = {action: 'continue_checkpoint', note};
+  if (harnessOverride) body.harness_override = harnessOverride;
+  if (checkpoint?.checkpoint_id) body.checkpoint_id = checkpoint.checkpoint_id;
+  const checkingDesktop = checkpoint?.kind === 'harness_unavailable' && harnessOverride !== 'cli';
+  return runTeamAction(sessionId, body, {
+    ...ui,
+    label: checkingDesktop ? '检测桌面端连接中…' : '继续执行中…',
+    fallback: '继续执行失败',
+  });
+}
+
+async function retryTeamSession(sessionId, triggerBtn) {
+  return runTeamAction(sessionId, {action: 'retry'}, {
+    btn: triggerBtn,
+    label: '重试中…',
+    fallback: '重试多模型协同失败',
+  });
 }
 
 // ----- Timeline Rendering for Team Events & Role Replies ----------------------------------------------------
@@ -1430,21 +1575,21 @@ function renderTeamEventCard(item, sessionId) {
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = `继续执行下一轮（@${tm.next_role_mention || '成员'}）`;
-        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       } else if (isHopLimitPause) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = `放行继续执行（@${tm.next_role_mention || '成员'}）`;
-        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = `确认并交由 @${tm.next_role_mention || '下一角色'} 继续`;
-        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId));
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       }
     }
@@ -2194,6 +2339,7 @@ function applyTeamGateRuling(task, ruling) {
 }
 
 function applyPendingTeamGateRulings(list, epoch) {
+  if (pendingTeamActions.size) list = applyPendingTeamActions(list, epoch);
   if (!pendingTeamGateRulings.size) return list;
   const now = Date.now();
   for (const [key, ruling] of pendingTeamGateRulings) {
@@ -2219,6 +2365,7 @@ function applyPendingTeamGateRulings(list, epoch) {
 }
 
 function teamGateSnapshotTasks(list) {
+  list = list.map(task => originalTeamActionTasks.get(task) || task);
   if (!pendingTeamGateRulings.size) return list;
   return list.map(task => {
     const ruling = task && pendingTeamGateRulings.get(teamGateRulingKey(task.session_id));

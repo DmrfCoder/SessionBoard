@@ -66,7 +66,13 @@ export function createApprovals({
   const fetchedSessions = new Set();
   const inFlightBySession = new Map();
   const refreshAgainSessions = new Set();
-  const submittingIds = new Set();
+  const deviceScope = () => globalThis.Tatai?.computers?.cacheScopeId?.() || globalThis.Tatai?.computers?.activeId?.() || '';
+  const decisionKey = (scope, ticketId) => JSON.stringify([scope, ticketId]);
+  const submittingDecisions = new Map();
+  const settledTicketDecisions = new Map();
+  const settledMs = 12000;
+  let activeScope = deviceScope();
+  let scopeGeneration = 0;
   const expiredRefreshedIds = new Set();
   const latestUserTimeBySession = new Map();
 
@@ -107,21 +113,36 @@ export function createApprovals({
     doc,
     i18n,
     storage,
+    deviceScope,
     onBeforeOpen: () => {
       if (typeof hooks.onBeforePermissionOpen === 'function') hooks.onBeforePermissionOpen();
     },
     onSelectTier: async (sessionId, tier) => {
-      const res = await updateSessionPermission(net, sessionId, tier);
+      const scope = deviceScope();
+      const controller = new AbortController();
+      const timeout = net?.isRelay || globalThis.Tatai?.computers?.isActiveRemote?.() ? 20000 : 8000;
+      const timer = setTimeoutFn(() => controller.abort(), timeout);
+      let res;
+      try {
+        res = await updateSessionPermission({
+          request: (path, options) => net.request(path, {...options, signal: controller.signal}),
+        }, sessionId, tier);
+      } catch (error) {
+        if (controller.signal.aborted) throw Error('等待保存响应超时，请核对权限档位后重试');
+        throw error;
+      } finally {
+        clearTimeoutFn(timer);
+      }
       if (res.ok) {
         const updated = {
           permission_tier: res.data.permission_tier,
           permission_override: res.data.permission_override ?? null,
           endpoint: res.data.endpoint,
         };
-        if (lastTask && lastTask.session_id === sessionId) {
+        if (scope === deviceScope() && lastTask?.session_id === sessionId) {
           lastTask = {...lastTask, ...updated};
         }
-        if (typeof hooks.onTaskPermissionChanged === 'function') {
+        if (scope === deviceScope() && typeof hooks.onTaskPermissionChanged === 'function') {
           hooks.onTaskPermissionChanged(sessionId, updated);
         }
         return {ok: true, status: res.status, ...updated};
@@ -135,6 +156,34 @@ export function createApprovals({
     },
   });
 
+  function syncDeviceScope() {
+    const scope = deviceScope();
+    if (activeScope === scope) return;
+    activeScope = scope;
+    scopeGeneration++;
+    selectedSessionId = null;
+    lastTask = lastDraft = null;
+    permissionsSnapshot = null;
+    permissionsPromise = null;
+    lastPermissionsAttemptAt = 0;
+    for (const collection of [ticketsBySession, detailCache, detailRequested, sessionMeta, fetchedSessions, inFlightBySession, refreshAgainSessions, expiredRefreshedIds, latestUserTimeBySession]) {
+      collection.clear();
+    }
+  }
+
+  function decisionDisplay(sessionId, list) {
+    const tickets = new Map(list.map(ticket => [ticket.id, ticket]));
+    for (const [key, decision] of settledTicketDecisions) {
+      if (decision.until <= Date.now()) {
+        settledTicketDecisions.delete(key);
+      } else if (decision.scope === activeScope && decision.sid === sessionId) {
+        const serverTicket = tickets.get(decision.ticket.id);
+        if (!serverTicket || serverTicket.state === 'pending') tickets.set(decision.ticket.id, decision.ticket);
+      }
+    }
+    return [...tickets.values()];
+  }
+
   function renderCurrentStream() {
     const stream = getStreamEl();
     if (!stream) return;
@@ -143,9 +192,20 @@ export function createApprovals({
       syncTimer();
       return;
     }
-    const list = ticketsBySession.get(selectedSessionId) || [];
+    const list = decisionDisplay(selectedSessionId, ticketsBySession.get(selectedSessionId) || []);
     const latestUserMessageTime = latestUserTimeBySession.get(selectedSessionId) || 0;
-    cards.render(stream, list, {permissionsSnapshot, sessionId: selectedSessionId, latestUserMessageTime});
+    const submitting = [...submittingDecisions.values()].filter(entry => entry.scope === activeScope && entry.sid === selectedSessionId);
+    const hiddenIds = new Set(submitting.map(entry => entry.ticketId));
+    cards.render(stream, list.filter(ticket => !hiddenIds.has(ticket.id)), {permissionsSnapshot, sessionId: selectedSessionId, latestUserMessageTime});
+    for (const entry of submitting) {
+      const status = doc.createElement('div');
+      status.className = 'approval-card is-optimistic-pending';
+      status.dataset.ticketId = entry.ticketId;
+      status.setAttribute('role', 'status');
+      status.textContent = t('approvals.submitting', undefined, '提交中…');
+      stream.append(status);
+      stream.hidden = false;
+    }
     syncTimer();
   }
 
@@ -207,6 +267,7 @@ export function createApprovals({
   }
 
   async function ensureTicketDetails(sessionId, tickets) {
+    const generation = scopeGeneration;
     const pendingMissing = tickets.filter(
       (ticket) => ticket?.state === 'pending' && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id),
     );
@@ -215,6 +276,7 @@ export function createApprovals({
       detailRequested.add(ticket.id);
       try {
         const res = await fetchApprovalDetail(net, ticket.id);
+        if (generation !== scopeGeneration || activeScope !== deviceScope()) return;
         if (res.ok && res.data && res.data.id) {
           replaceTicketInSession(sessionId, res.data);
           if (selectedSessionId === sessionId) renderCurrentStream();
@@ -229,6 +291,8 @@ export function createApprovals({
   }
 
   async function loadPermissions({force = false} = {}) {
+    syncDeviceScope();
+    const generation = scopeGeneration;
     if (capabilities && capabilities.get().approvals === false && !force) {
       permissionUI.hide();
       return null;
@@ -243,6 +307,7 @@ export function createApprovals({
     permissionsPromise = (async () => {
       try {
         const res = await fetchPermissions(net);
+        if (generation !== scopeGeneration || activeScope !== deviceScope()) return null;
         if (res.ok && res.data && typeof res.data === 'object') {
           capabilities?.set({approvals: true});
           permissionsSnapshot = res.data;
@@ -262,7 +327,7 @@ export function createApprovals({
       } catch {
         // Permissions load failure degrades gracefully without breaking the board.
       } finally {
-        permissionsPromise = null;
+        if (generation === scopeGeneration) permissionsPromise = null;
       }
       return permissionsSnapshot;
     })();
@@ -270,11 +335,13 @@ export function createApprovals({
   }
 
   async function fetchApprovalsOnce(sessionId) {
+    const generation = scopeGeneration;
     if (capabilities && capabilities.get().approvals === false) {
       return ticketsBySession.get(sessionId) || [];
     }
     try {
       const res = await fetchSessionApprovals(net, sessionId);
+      if (generation !== scopeGeneration || activeScope !== deviceScope()) return [];
       if (res.status === 404 || res.status === 405 || res.status === 501) {
         capabilities?.set({approvals: false});
         permissionUI.hide();
@@ -298,6 +365,8 @@ export function createApprovals({
   }
 
   function refreshSessionApprovals(sessionId, {force = false} = {}) {
+    syncDeviceScope();
+    const generation = scopeGeneration;
     if (!sessionId) return Promise.resolve([]);
     if (inFlightBySession.has(sessionId)) {
       if (force) refreshAgainSessions.add(sessionId);
@@ -309,9 +378,9 @@ export function createApprovals({
         do {
           refreshAgainSessions.delete(sessionId);
           result = await fetchApprovalsOnce(sessionId);
-        } while (refreshAgainSessions.has(sessionId));
+        } while (generation === scopeGeneration && refreshAgainSessions.has(sessionId));
       } finally {
-        inFlightBySession.delete(sessionId);
+        if (generation === scopeGeneration) inFlightBySession.delete(sessionId);
       }
       return result;
     })();
@@ -320,6 +389,7 @@ export function createApprovals({
   }
 
   function selectSession(sessionId, task = null) {
+    syncDeviceScope();
     selectedSessionId = sessionId || null;
     lastDraft = null;
     lastDraftOpts = null;
@@ -346,6 +416,7 @@ export function createApprovals({
   }
 
   function syncSession(task, {hadEvent = false} = {}) {
+    syncDeviceScope();
     if (!task || !task.session_id) return Promise.resolve([]);
     const hasApprovalSignals = Number(task.pending_approvals || 0) > 0 || Boolean(task.permission_tier);
     if (hasApprovalSignals) capabilities?.set({approvals: true});
@@ -400,14 +471,31 @@ export function createApprovals({
   }
 
   async function decideTicket(ticketId, decision, message = null, sessionHint = null) {
-    if (!ticketId || !decision || submittingIds.has(ticketId)) return null;
+    syncDeviceScope();
+    const scope = activeScope;
+    const key = decisionKey(scope, ticketId);
+    if (!ticketId || !decision || submittingDecisions.has(key) || settledTicketDecisions.get(key)?.until > Date.now()) return null;
     const sid = sessionHint || findTicketSession(ticketId);
-    submittingIds.add(ticketId);
-    cards.setSubmitting(ticketId, decision);
+    const original = (ticketsBySession.get(sid) || []).find(ticket => ticket.id === ticketId);
+    if (original && original.state !== 'pending') return null;
+    const isVisible = () => scope === deviceScope() && activeScope === scope && selectedSessionId === sid;
+    submittingDecisions.set(key, {scope, sid, ticketId});
     cards.setNotice(ticketId, null);
     if (selectedSessionId === sid) renderCurrentStream();
 
     let result = null;
+    let failure = '';
+    const settle = ticket => {
+      if (!ticket || !sid || ticket.state === 'pending') return;
+      const entry = {scope, sid, ticket, until: Date.now() + settledMs};
+      settledTicketDecisions.set(key, entry);
+      setTimeoutFn?.(() => { if (settledTicketDecisions.get(key) === entry) settledTicketDecisions.delete(key); }, settledMs)?.unref?.();
+      if (scope === deviceScope() && activeScope === scope) replaceTicketInSession(sid, ticket);
+    };
+    const warn = text => {
+      failure = text;
+      if (scope === deviceScope() && activeScope === scope) cards.setNotice(ticketId, {type: 'error', text});
+    };
     try {
       const res = await decideApproval(net, ticketId, {
         decision,
@@ -416,9 +504,10 @@ export function createApprovals({
       result = res;
 
       if (res.ok) {
+        const ticket = res.data?.ticket || (original && {...original, state: decision.startsWith('deny') ? 'denied' : 'approved', decision, message, actions: []});
+        settle(ticket);
+        if (scope !== deviceScope() || activeScope !== scope) return result;
         cards.clearDraft(ticketId);
-        const ticket = res.data?.ticket;
-        if (ticket && sid) replaceTicketInSession(sid, ticket);
         if (res.data?.delivered === false) {
           const reason = ticket?.delivery || res.data?.message || t('approvals.hostDisconnected', undefined, '宿主连接已断开');
           cards.setNotice(ticketId, {
@@ -431,18 +520,19 @@ export function createApprovals({
         }
         if (typeof hooks.onSessionsChanged === 'function') hooks.onSessionsChanged();
       } else if (res.status === 409) {
-        cards.clearDraft(ticketId);
         let latest = res.data?.ticket || null;
-        if (latest && sid) replaceTicketInSession(sid, latest);
+        settle(latest);
         try {
           const fresh = await fetchApprovalDetail(net, ticketId);
           if (fresh.ok && fresh.data && fresh.data.id) {
             latest = fresh.data;
-            if (sid) replaceTicketInSession(sid, latest);
+            settle(latest);
           }
         } catch {
           // Keep 409 ticket snapshot when follow-up GET fails.
         }
+        if (scope !== deviceScope() || activeScope !== scope) return result;
+        if (latest && isTerminalState(latest.state)) cards.clearDraft(ticketId);
         cards.setNotice(ticketId, {
           type: 'info',
           text: conflictMessageFor(res.data?.code || res.data?.error, latest),
@@ -450,37 +540,27 @@ export function createApprovals({
         cards.markExpanded(ticketId, true);
         if (typeof hooks.onSessionsChanged === 'function') hooks.onSessionsChanged();
       } else if (res.status === 403) {
-        cards.setNotice(ticketId, {
-          type: 'error',
-          text: res.data?.message || t('approvals.forbiddenNotice', undefined, '当前来源受远程权限上限限制，无法执行该操作'),
-        });
-        if (sid) refreshSessionApprovals(sid, {force: true});
+        warn(res.data?.message || t('approvals.forbiddenNotice', undefined, '当前来源受远程权限上限限制，无法执行该操作'));
+        if (isVisible()) refreshSessionApprovals(sid, {force: true});
       } else if (res.status === 400) {
-        cards.setNotice(ticketId, {
-          type: 'error',
-          text: res.data?.message || t('approvals.badRequestNotice', undefined, '审批决定无效，请检查后重试'),
-        });
+        warn(res.data?.message || t('approvals.badRequestNotice', undefined, '审批决定无效，请检查后重试'));
       } else if (res.status === 404) {
-        cards.setNotice(ticketId, {
-          type: 'error',
-          text: res.data?.message || t('approvals.notFoundNotice', undefined, '未找到该审批票据，已刷新状态'),
-        });
-        if (sid) refreshSessionApprovals(sid, {force: true});
+        warn(res.data?.message || t('approvals.notFoundNotice', undefined, '未找到该审批票据，已刷新状态'));
+        if (isVisible()) refreshSessionApprovals(sid, {force: true});
       } else {
-        cards.setNotice(ticketId, {
-          type: 'error',
-          text: res.data?.message || t('approvals.networkErrorNotice', undefined, '提交审批决定失败，请检查连接后重试'),
-        });
+        warn(res.data?.message || t('approvals.networkErrorNotice', undefined, '提交审批决定失败，请检查连接后重试'));
       }
     } catch {
-      cards.setNotice(ticketId, {
-        type: 'error',
-        text: t('approvals.networkErrorNotice', undefined, '提交审批决定失败，请检查连接后重试'),
-      });
+      warn(t('approvals.networkErrorNotice', undefined, '提交审批决定失败，请检查连接后重试'));
     } finally {
-      submittingIds.delete(ticketId);
-      cards.setSubmitting(ticketId, null);
-      if (selectedSessionId === sid) renderCurrentStream();
+      submittingDecisions.delete(key);
+      if (failure && original && scope === deviceScope() && activeScope === scope &&
+          !(ticketsBySession.get(sid) || []).some(ticket => ticket.id === ticketId)) replaceTicketInSession(sid, original);
+      if (isVisible()) renderCurrentStream();
+      if (failure) {
+        if (globalThis.Tatai?.toast?.show) globalThis.Tatai?.toast?.show?.(failure, 'error');
+        else if (!isVisible() && typeof globalThis.showListNotice === 'function') globalThis.showListNotice(failure);
+      }
     }
     return result;
   }
@@ -491,6 +571,7 @@ export function createApprovals({
   }
 
   function renderPermissionForTask(task, opts = {}) {
+    syncDeviceScope();
     lastTask = task || null;
     lastTaskOpts = opts || {};
     lastDraft = null;
@@ -506,6 +587,7 @@ export function createApprovals({
   }
 
   function renderPermissionForDraft(draft, opts = {}) {
+    syncDeviceScope();
     lastDraft = draft || null;
     lastDraftOpts = opts || {};
     lastTask = null;
@@ -527,12 +609,13 @@ export function createApprovals({
 
   function hasPendingTickets(sessionId) {
     if (!sessionId) return false;
-    const list = ticketsBySession.get(sessionId) || [];
-    return list.some((ticket) => ticket?.state === 'pending');
+    if (activeScope !== deviceScope()) return false;
+    if ([...submittingDecisions.values()].some(entry => entry.scope === activeScope && entry.sid === sessionId)) return true;
+    return decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []).some(ticket => ticket?.state === 'pending');
   }
 
   function getSessionTickets(sessionId) {
-    return (ticketsBySession.get(sessionId) || []).slice();
+    return activeScope === deviceScope()?decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []):[];
   }
 
   function setLatestUserMessageTime(sessionId, tsSec) {

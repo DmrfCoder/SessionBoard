@@ -148,7 +148,7 @@ function syncRetryTurnButton(task){
     btn.title='';
     return
   }
-  const isBusy=typeof busy!=='undefined'&&!!busy;
+  const isBusy=composerSubmitBusy(task?.session_id);
   btn.hidden=false;
   btn.disabled=isBusy;
   btn.dataset.mode=info.mode||'continue';
@@ -156,16 +156,14 @@ function syncRetryTurnButton(task){
   btn.title=info.mode==='resend'?'重新发送上次失败的消息':'重试因异常中断的上一轮执行'
 }
 
-function retryFailedTurn(){
+function retryFailedTurn(triggerBtn=$('retry-turn-btn')){
   const id=typeof selected!=='undefined'?selected:'';
-  if(!id||(typeof busy!=='undefined'&&busy))return;
+  if(!id||composerSubmitBusy(id))return;
   const task=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   const info=retryableTurnError(task);
   if(!info)return;
   if(info.source==='team_failed'&&typeof retryTeamSession==='function'){
-    if(task?.team?.last_error)task.team.last_error='';
-    if(task&&task.last_error)task.last_error='';
-    retryTeamSession(id);
+    retryTeamSession(id,triggerBtn);
     return
   }
   if(info.source==='optimistic'&&info.optimisticItem){
@@ -253,7 +251,7 @@ function syncQuestionReopenButton(task){
 
 function nudgeMissingQuestionCard(){
   const id=typeof selected!=='undefined'?selected:'';
-  if(!id||(typeof busy!=='undefined'&&busy))return;
+  if(!id||composerSubmitBusy(id))return;
   const task=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
   if(!missingQuestionCardTurn(task))return;
   const item={
@@ -319,6 +317,50 @@ function claudeStateText(task){
 }
 
 let queuedEditDraft='';
+const queuedActions=new Map();
+const failedQueueEdits=new Map();
+const COMPOSER_SETTLED_MS=12000;
+
+function composerSubmitBusy(id=selected){
+  return (typeof busy!=='undefined'&&busy)||(typeof isFollowupSubmitting==='function'&&isFollowupSubmitting(id))
+}
+
+function composerScope(){
+  return typeof activeComputerScope==='function'?activeComputerScope():''
+}
+
+function composerEpoch(){
+  return typeof currentComputerEpoch==='function'?currentComputerEpoch():''
+}
+
+function composerKey(id,requestId=''){
+  return JSON.stringify([composerScope(),id,requestId])
+}
+
+function queuedActionFor(id,requestId){
+  const key=composerKey(id,requestId),action=queuedActions.get(key);
+  if(action?.until>0&&action.until<=Date.now()){queuedActions.delete(key);return null}
+  return action
+}
+
+function pendingQueuePromotion(id){
+  const key=composerKey(id);
+  for(const action of queuedActions.values()){
+    if(action.sessionKey===key&&action.kind==='send'&&!action.until)return action
+  }
+  return null
+}
+
+function reportComposerActionError(message,visible){
+  if(globalThis.Tatai?.toast?.show){
+    globalThis.Tatai?.toast?.show?.(message,'error')
+  }else if(visible){
+    followup={...(followup||{}),notice:message};
+    const target=$('followup-state');
+    if(target){target.textContent=message;target.classList?.add?.('error')}
+  }else if(typeof showListNotice==='function')showListNotice(message,'error')
+}
+
 const QUEUED_SEND_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10"/><path d="M9 4l4 4-4 4"/></svg>';
 const QUEUED_EDIT_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/></svg>';
 const QUEUED_DEL_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10"/><path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5"/><path d="M4.5 4.5l.6 8.2a1.3 1.3 0 0 0 1.3 1.3h3.2a1.3 1.3 0 0 0 1.3-1.3l.6-8.2"/></svg>';
@@ -336,10 +378,12 @@ function currentQueuedItems(task){
   for(const row of serverList){
     if(!row||!row.request_id)continue;
     seen.add(row.request_id);
+    const action=queuedActionFor(sid,row.request_id);
+    if(action?.kind==='delete')continue;
     const local=optById.get(row.request_id);
     out.push({
       request_id:row.request_id,
-      text:typeof row.text==='string'?row.text:(local?.text||''),
+      text:action?.kind==='edit'?action.text:typeof row.text==='string'?row.text:(local?.text||''),
       images:Array.isArray(row.images)?row.images:(Array.isArray(local?.images)?local.images:[]),
       localPhotos:Array.isArray(local?.photos)?local.photos:[],
       quote:row.quote||local?.quote||null,
@@ -348,11 +392,12 @@ function currentQueuedItems(task){
   }
   for(const item of optList){
     if(!item||!item.requestId||seen.has(item.requestId))continue;
-    if(item.willQueue!==true||!['pending','sending','queued'].includes(item.state))continue;
+    const action=queuedActionFor(sid,item.requestId);
+    if(action?.kind==='delete'||item.willQueue!==true||!['pending','sending','queued'].includes(item.state))continue;
     seen.add(item.requestId);
     out.push({
       request_id:item.requestId,
-      text:typeof item.text==='string'?item.text:'',
+      text:action?.kind==='edit'?action.text:typeof item.text==='string'?item.text:'',
       images:Array.isArray(item.images)?item.images:[],
       localPhotos:Array.isArray(item.photos)?item.photos:[],
       quote:item.quote||null,
@@ -450,10 +495,11 @@ function renderQueuedPanel(task){
   }
   const collapsed=typeof queuedCollapsed!=='undefined'?!!queuedCollapsed:false;
   const editingId=typeof queuedEditingId!=='undefined'?queuedEditingId:null;
-  const busyId=typeof queuedBusyId!=='undefined'?queuedBusyId:null;
+  const sid=task?.session_id||selected;
+  const promotion=pendingQueuePromotion(sid);
   const countEl=$('queued-count'),toggleBtn=$('queued-toggle'),listEl=$('queued-list'),subEl=$('queued-sub');
   if(countEl)countEl.textContent=String(items.length);
-  if(subEl)subEl.textContent='本轮结束后自动发送';
+  if(subEl)subEl.textContent=promotion?'正在插队发送…':'本轮结束后自动发送';
   if(toggleBtn)toggleBtn.setAttribute('aria-expanded',String(!collapsed));
   panel.classList.toggle('is-collapsed',collapsed);
   panel.hidden=false;
@@ -461,15 +507,17 @@ function renderQueuedPanel(task){
   const sig=JSON.stringify([
     collapsed,
     editingId,
-    busyId,
-    items.map(x=>[x.request_id,x.text,x.pendingSend,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url)]),
+    promotion?.requestId,
+    items.map(x=>[x.request_id,x.text,x.pendingSend,queuedActionFor(sid,x.request_id)?.until===0,(x.localPhotos||[]).map(p=>p.url),(x.images||[]).map(im=>im.url)]),
   ]);
   if(panel.dataset.sig===sig)return true;
   panel.dataset.sig=sig;
   if(!listEl||collapsed)return true;
   const rows=items.map(entry=>{
+    const action=queuedActionFor(sid,entry.request_id),rowBusy=action?.until===0;
     const row=document.createElement('div');
-    row.className='queued-item'+(entry.pendingSend?' is-pending':'')+(editingId===entry.request_id?' is-editing':'');
+    row.className='queued-item'+(entry.pendingSend?' is-pending':'')+(editingId===entry.request_id?' is-editing':'')+(rowBusy?' is-optimistic-pending':'');
+    if(rowBusy)row.setAttribute('aria-busy','true');
     row.dataset.requestId=entry.request_id;
     const thumbs=buildQueuedThumbs(entry);
     if(thumbs)row.append(thumbs);
@@ -479,13 +527,14 @@ function renderQueuedPanel(task){
       const ta=document.createElement('textarea');
       ta.className='queued-edit-input';
       ta.rows=2;
-      ta.value=queuedEditDraft!==''?queuedEditDraft:entry.text;
+      ta.value=queuedEditDraft;
       ta.placeholder='编辑排队消息内容…';
-      ta.disabled=busyId===entry.request_id;
+      ta.disabled=rowBusy;
       ta.addEventListener('input',()=>{queuedEditDraft=ta.value});
       ta.addEventListener('keydown',ev=>{
         if(ev.key==='Escape'){
           ev.preventDefault();
+          failedQueueEdits.delete(composerKey(sid,entry.request_id));
           queuedEditingId=null;
           queuedEditDraft='';
           renderQueuedPanel(task);
@@ -500,8 +549,9 @@ function renderQueuedPanel(task){
       cancelBtn.type='button';
       cancelBtn.className='queued-edit-cancel';
       cancelBtn.textContent='取消';
-      cancelBtn.disabled=busyId===entry.request_id;
+      cancelBtn.disabled=rowBusy;
       cancelBtn.addEventListener('click',()=>{
+        failedQueueEdits.delete(composerKey(sid,entry.request_id));
         queuedEditingId=null;
         queuedEditDraft='';
         renderQueuedPanel(task);
@@ -509,8 +559,8 @@ function renderQueuedPanel(task){
       const saveBtn=document.createElement('button');
       saveBtn.type='button';
       saveBtn.className='queued-edit-save';
-      saveBtn.textContent=busyId===entry.request_id?'保存中…':'保存';
-      saveBtn.disabled=busyId===entry.request_id;
+      saveBtn.textContent=rowBusy?'保存中…':'保存';
+      saveBtn.disabled=rowBusy;
       saveBtn.addEventListener('click',()=>saveEditedQueuedMessage(entry.request_id,ta.value));
       btns.append(cancelBtn,saveBtn);
       editWrap.append(ta,btns);
@@ -525,7 +575,7 @@ function renderQueuedPanel(task){
       row.append(textWrap);
       const actions=document.createElement('div');
       actions.className='queued-item-actions';
-      const isBusy=entry.pendingSend||busyId===entry.request_id;
+      const isBusy=entry.pendingSend||rowBusy;
       const sendNowBtn=document.createElement('button');
       sendNowBtn.type='button';
       sendNowBtn.className='queued-act-btn is-send';
@@ -533,7 +583,12 @@ function renderQueuedPanel(task){
       sendNowBtn.setAttribute('aria-label','立即发送');
       sendNowBtn.title='立即发送（中断当前轮并立刻执行这条）';
       sendNowBtn.innerHTML=QUEUED_SEND_SVG;
-      sendNowBtn.disabled=isBusy;
+      sendNowBtn.disabled=isBusy||!!promotion;
+      if(action?.kind==='send'&&rowBusy){
+        sendNowBtn.classList.add('is-action-busy');
+        sendNowBtn.setAttribute('aria-label','正在插队发送…');
+        sendNowBtn.title='正在插队发送…'
+      }
       sendNowBtn.addEventListener('click',()=>sendQueuedMessageNow(entry.request_id));
       const editBtn=document.createElement('button');
       editBtn.type='button';
@@ -545,7 +600,7 @@ function renderQueuedPanel(task){
       editBtn.disabled=isBusy;
       editBtn.addEventListener('click',()=>{
         queuedEditingId=entry.request_id;
-        queuedEditDraft=entry.text||'';
+        queuedEditDraft=failedQueueEdits.get(composerKey(sid,entry.request_id))??entry.text??'';
         renderQueuedPanel(task);
       });
       const delBtn=document.createElement('button');
@@ -566,98 +621,108 @@ function renderQueuedPanel(task){
   return true;
 }
 
-function applyQueuedActionResponse(id,data){
-  if(selected!==id||!data||typeof data!=='object')return;
-  if('followup' in data)followup=data.followup||null;
-  if(typeof queuedMessages!=='undefined'&&Array.isArray(data.queued_messages))queuedMessages=data.queued_messages;
-  if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox);
+function deleteQueuedMessage(reqId){
+  return runQueuedAction(reqId,'delete',{cancel:true,request_id:reqId},'删除排队消息失败')
 }
 
-async function deleteQueuedMessage(reqId){
-  const id=selected;
-  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
-  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
+function saveEditedQueuedMessage(reqId,nextText){
+  const cleaned=String(nextText||'').trim();
+  const entry=currentQueuedItems(tasks.find(x=>x.session_id===selected)).find(x=>x.request_id===reqId);
+  if(!entry)return;
+  if(!cleaned&&!(entry.images?.length||entry.localPhotos?.length)){
+    reportComposerActionError('排队消息内容不能为空',true);
+    return
+  }
+  return runQueuedAction(reqId,'edit',{edit_queued:reqId,prompt:cleaned},'保存排队消息失败',String(nextText??''))
+}
+
+function sendQueuedMessageNow(reqId){
+  return runQueuedAction(reqId,'send',{send_now:reqId},'插队发送失败')
+}
+
+async function runQueuedAction(requestId,kind,body,errorLabel,editDraft=''){
+  const id=selected,epoch=composerEpoch(),key=composerKey(id,requestId),generation=typeof selectionGeneration==='number'?selectionGeneration:0;
+  const visible=()=>selected===id&&composerEpoch()===epoch;
+  const current=tasks.find(x=>x.session_id===id);
+  const existing=queuedActionFor(id,requestId);
+  if(!id||!requestId||existing?.until===0||existing?.kind==='delete'||(kind==='send'&&(pendingQueuePromotion(id)||stopActionFor(current)?.busy)))return;
+  const original=queuedMessages.find(row=>row.request_id===requestId),originalIndex=queuedMessages.indexOf(original);
+  const optimistic=typeof optimisticItems==='function'?optimisticItems(id):[];
+  const hiddenIndex=kind==='delete'?optimistic.findIndex(item=>item.requestId===requestId):-1;
+  const hiddenItem=hiddenIndex>=0?optimistic.splice(hiddenIndex,1)[0]:null;
+  const action={kind,requestId,sessionKey:composerKey(id),text:body.prompt,until:0};
+  const promotionStopNeeded=!!(current?.status==='running'||current?.team?.status==='running'||['starting','running'].includes(followup?.status));
+  action.stopping=promotionStopNeeded;
+  queuedActions.set(key,action);
+  if(typeof queuedEditingId!=='undefined'&&queuedEditingId===requestId){
+    queuedEditingId=null;
+    queuedEditDraft=''
+  }
+  if(typeof renderConversation==='function')renderConversation();
   showTask();
+  let committed=false;
   try{
-    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true,request_id:reqId})});
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'删除失败');
-    if(typeof queuedEditingId!=='undefined'&&queuedEditingId===reqId){queuedEditingId=null;queuedEditDraft=''}
-    applyQueuedActionResponse(id,data);
-    if(typeof optimisticItems==='function'){
-      const opt=optimisticItems(id);
-      const idx=opt.findIndex(x=>x.requestId===reqId);
-      if(idx>=0){
-        for(const photo of opt[idx].photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
-        opt.splice(idx,1);
+    if(!response.ok)throw Error(data.error||errorLabel);
+    committed=true;
+    failedQueueEdits.delete(key);
+    if(hiddenItem&&typeof URL!=='undefined'){
+      for(const photo of hiddenItem.photos||[])URL.revokeObjectURL?.(photo.url)
+    }
+    if(kind==='edit'){
+      const item=optimistic.find(row=>row.requestId===requestId);
+      if(item)item.text=action.text
+    }
+    if(visible()){
+      const next=data.queued_messages?.find(row=>row.request_id===requestId);
+      if(kind==='delete'||kind==='send'){
+        queuedMessages=queuedMessages.filter(row=>row.request_id!==requestId);
+        if(kind==='send'&&(next||(!Array.isArray(data.queued_messages)&&original)))queuedMessages.unshift(next||original)
+      }else queuedMessages=queuedMessages.map(row=>row.request_id===requestId?(next||{...row,text:action.text}):row);
+      if(kind==='send'&&data.need_interrupt){
+        const mode=current?.stop_requested||current?.stop_stalled?'force':'stop';
+        await runStopAction(mode,{id,current,epoch})
+      }
+    }else if(kind==='send'&&data.need_interrupt&&composerEpoch()===epoch){
+      const mode=current?.stop_requested||current?.stop_stalled?'force':'stop';
+      await runStopAction(mode,{id,current,epoch})
+    }else if(kind==='send'&&data.need_interrupt){
+      reportComposerActionError('消息已移至队首。请切回原电脑停止当前轮次。',false)
+    }
+  }catch(e){
+    if(!committed){
+      if(existing?.until>Date.now())queuedActions.set(key,existing);
+      else queuedActions.delete(key);
+      if(kind==='edit'){
+        failedQueueEdits.set(key,editDraft);
+        if(visible()&&(typeof selectionGeneration!=='number'||selectionGeneration===generation)&&!queuedEditingId){
+          queuedEditingId=requestId;
+          queuedEditDraft=editDraft
+        }
+      }
+      if(hiddenItem){
+        const target=composerKey(id,requestId)===key?optimisticItems(id):optimistic;
+        if(!target.some(row=>row.requestId===requestId))target.splice(Math.min(hiddenIndex,target.length),0,hiddenItem)
+      }
+      if(visible()&&original&&!queuedMessages.some(row=>row.request_id===requestId)){
+        queuedMessages.splice(Math.min(originalIndex,queuedMessages.length),0,original)
       }
     }
-    if(typeof renderConversation==='function')renderConversation();
-  }catch(e){
-    if(selected===id)followup={...(followup||{}),notice:e.message};
+    if(visible()){renderConversation();showTask()}
+    reportComposerActionError(errorLabel+'：'+(e.message||'请重试'),visible())
   }finally{
-    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
-    if(selected===id)showTask();
-  }
-}
-
-async function saveEditedQueuedMessage(reqId,nextText){
-  const id=selected;
-  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
-  const cleaned=String(nextText||'').trim();
-  const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  const entry=currentQueuedItems(current).find(x=>x.request_id===reqId);
-  if(!cleaned&&!(entry?.images?.length||entry?.localPhotos?.length)){
-    if(selected===id){followup={...(followup||{}),notice:'排队消息内容不能为空'};showTask()}
-    return;
-  }
-  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
-  showTask();
-  try{
-    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({edit_queued:reqId,prompt:cleaned})});
-    const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'保存失败');
-    if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
-    queuedEditDraft='';
-    applyQueuedActionResponse(id,data);
-    if(typeof optimisticItems==='function'){
-      const opt=optimisticItems(id).find(x=>x.requestId===reqId);
-      if(opt)opt.text=cleaned;
+    if(committed){
+      if(kind==='send')queuedActions.delete(key);
+      else{
+        action.until=Date.now()+COMPOSER_SETTLED_MS;
+        setTimeout(()=>{if(queuedActions.get(key)===action)queuedActions.delete(key)},COMPOSER_SETTLED_MS)?.unref?.()
+      }
     }
-  }catch(e){
-    if(selected===id)followup={...(followup||{}),notice:e.message};
-  }finally{
-    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
-    if(selected===id)showTask();
-  }
-}
-
-async function sendQueuedMessageNow(reqId){
-  const id=selected;
-  if(!id||!reqId||(typeof queuedBusyId!=='undefined'&&queuedBusyId))return;
-  if(typeof queuedBusyId!=='undefined')queuedBusyId=reqId;
-  showTask();
-  let needInterrupt=false;
-  try{
-    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({send_now:reqId})});
-    const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'插队发送失败');
-    if(typeof queuedEditingId!=='undefined'&&queuedEditingId===reqId){queuedEditingId=null;queuedEditDraft=''}
-    applyQueuedActionResponse(id,data);
-    needInterrupt=!!data.need_interrupt;
-    if(typeof renderConversation==='function')renderConversation();
-  }catch(e){
-    if(selected===id)followup={...(followup||{}),notice:e.message};
-  }finally{
-    if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
-    if(selected===id)showTask();
-  }
-  if(needInterrupt&&selected===id){
-    const current=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-    if((current?.stop_stalled||current?.stop_requested)&&typeof forceStopCurrent==='function'){
-      await forceStopCurrent();
-    }else if(typeof interruptCurrent==='function'){
-      await interruptCurrent();
+    if(visible()&&committed){
+      renderConversation();
+      showTask();
+      if(typeof refreshFollowup==='function')void refreshFollowup({force:true})
     }
   }
 }
@@ -668,24 +733,36 @@ function renderClaudeComposer(task,action){
   const hasQueuedPanel=!!(typeof $==='function'&&$('queued-panel'));
   const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
-  const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
-  const confirmPending=!!followup?.confirmation_pending;
+  const stopAction=stopActionFor(task);
+  const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=!stopAction?.finished&&['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
+  const confirmPending=confirmationPendingForComposer();
+  const confirming=typeof confirmationResolutionFor==='function'&&confirmationResolutionFor(selected,followup)?.until===Infinity;
+  const switchingTransport=provider==='antigravity'&&typeof activeAntigravityTransportWrite==='function'&&activeAntigravityTransportWrite()?.until===Infinity;
   const needsApproval=followup?.status==='needs_approval';
   const canQueueWhileBusy=(hasQueuedPanel||hasActiveQuestion)&&!confirmPending&&!needsApproval;
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
-  const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0),stopping=!!task?.stop_requested;
-  const runningNow=cliActive||task?.status==='running'||task?.team?.status==='running';
+  const typed=!!String($('prompt').value||'').trim()||(typeof pendingPhotos!=='undefined'&&pendingPhotos.length>0);
+  const promotion=pendingQueuePromotion(task?.session_id);
+  const promotingStop=!!promotion?.stopping;
+  const stopping=promotingStop||(stopAction?.requested??!!task?.stop_requested);
+  const submitting=composerSubmitBusy(task?.session_id);
+  const runningNow=!stopAction?.finished&&(cliActive||task?.status==='running'||task?.team?.status==='running');
   const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting||hasActiveQuestion);
   const showLegacyCancel=waiting&&!hasQueuedPanel&&!allowQueueSend;
+  const cancelingQueue=showLegacyCancel&&queuedActions.has(composerKey(task?.session_id,'legacy-cancel'));
   const stoppable=!allowQueueSend&&!showLegacyCancel&&(cliActive||(runningNow&&!typed));
-  const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!interruptBusy;
-  const showBusyLabel=busy&&(typeof busySlow==='undefined'||busySlow);
-  const blocked=busy||!task||confirmPending||(!allowQueueSend&&(cliActive||needsApproval));
+  const stoppingBusy=!!stopAction?.busy||(typeof interruptBusy!=='undefined'&&interruptBusy);
+  const canForceStop=stoppable&&stopping&&!!task?.stop_stalled&&!stoppingBusy&&!promotingStop;
+  const sendButtonBusy=submitting&&(typed||!stoppable);
+  const blocked=submitting||!task||confirmPending||(!allowQueueSend&&(cliActive||needsApproval));
   action.dataset.mode=showLegacyCancel?'cancel':canForceStop?'force-stop':stoppable?'interrupt':'send';
   action.classList.toggle('stop-mode',showLegacyCancel||stoppable);
-  action.disabled=busy||(canForceStop?false:stoppable?(interruptBusy||stopping):(blocked&&!showLegacyCancel));
-  action.textContent=showBusyLabel?'发送中…':showLegacyCancel?'取消排队':canForceStop?'强制结束':stoppable?(interruptBusy||stopping?'正在停止…':'停止'):'发送';
+  action.disabled=confirming||switchingTransport||cancelingQueue||(stopAction?.busy&&!typed)?true:(canForceStop?false:stoppable?(stoppingBusy||stopping):(blocked&&!showLegacyCancel));
+  action.classList.toggle('is-action-busy',Boolean(confirming||switchingTransport||sendButtonBusy||cancelingQueue||(!typed&&(stopAction?.busy||promotingStop))));
+  action.setAttribute?.('aria-busy',String(Boolean(confirming||switchingTransport||sendButtonBusy||cancelingQueue||(!typed&&(stopAction?.busy||promotingStop)))));
+  const showSendLabel=sendButtonBusy&&(typeof followupSendingLabel==='function'?followupSendingLabel(task?.session_id):(typeof busySlow==='undefined'||busySlow));
+  action.textContent=confirming?'正在处理需求确认…':switchingTransport?'正在切换通道…':!typed&&stopAction?.busy?stopAction.label:!typed&&promotingStop?'正在插队发送…':sendButtonBusy?(showSendLabel?'发送中…':'发送'):showLegacyCancel?(cancelingQueue?'正在取消排队…':'取消排队'):canForceStop?'强制结束':stoppable?(stoppingBusy||stopping?'正在停止…':'停止'):'发送';
   action.title=canForceStop?'桌面端当前步骤耗时过长或被弹窗阻塞，点击立即在看板结束本轮':stoppable?(hasActiveQuestion?'停止当前 '+hostLabel+' 任务；不想选选项时，也可直接在下方输入追问并发送':'停止当前 '+hostLabel+' 任务；输入内容后可直接排队下一条追问'):'';
   if(task?.team?.enabled){
     $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':runningNow?'协同执行中，发送将自动排队…':'输入消息，继续追问…';
@@ -697,15 +774,33 @@ function renderClaudeComposer(task,action){
 }
 
 async function cancelQueued(){
-  const id=selected;
-  if(!id||busy)return;
-  busy=true;
+  const id=selected,epoch=composerEpoch();
+  if(!id||composerSubmitBusy(id))return;
+  const key=composerKey(id,'legacy-cancel');
+  if(queuedActions.has(key))return;
+  queuedActions.set(key,{kind:'cancel',until:0});
+  const visible=()=>selected===id&&composerEpoch()===epoch;
   showTask();
   try{
     const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true})});
     const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'取消失败')
-  }catch(e){followup={...followup,notice:e.message}}finally{busy=false;await refreshFollowup();showTask()}
+    if(!response.ok)throw Error(data.error||'取消失败');
+    if(visible()){
+      followup=data.followup||{status:'canceled'};
+      const item=typeof optimisticItems==='function'&&optimisticItems(id).find(row=>row.requestId===data.canceled);
+      if(item){
+        item.state='canceled';
+        item.willQueue=false;
+        renderConversation()
+      }
+      void refreshFollowup({force:true})
+    }
+  }catch(e){
+    reportComposerActionError('取消排队失败：'+e.message,visible())
+  }finally{
+    queuedActions.delete(key);
+    if(visible())showTask()
+  }
 }
 
 function renderShareGuestComposer(task){
@@ -764,8 +859,10 @@ function renderShareGuestComposer(task){
   const action=$('send');
   action.dataset.mode='send';
   action.classList.remove('stop-mode');
-  action.disabled=busy||!task||waiting||['starting','running','needs_approval'].includes(activeFollowup?.status);
-  action.textContent=(busy&&(typeof busySlow==='undefined'||busySlow))?'发送中…':'发送';
+  const submitting=composerSubmitBusy(task?.session_id);
+  action.classList.toggle('is-action-busy',Boolean(submitting));
+  action.disabled=submitting||!task||waiting||['starting','running','needs_approval'].includes(activeFollowup?.status);
+  action.textContent=submitting?'发送中…':'发送';
   action.title='';
   const preview=$('quote-preview');
   preview.hidden=!quote;
@@ -800,11 +897,12 @@ function renderComposer(task){
   }
   $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
-  const cliRunning=['starting','running','needs_approval'].includes(followup?.status);
-  const running=task?.status==='running'||task?.team?.status==='running'||cliRunning;
+  const stopAction=stopActionFor(task);
+  const cliRunning=!stopAction?.finished&&['starting','running','needs_approval'].includes(followup?.status);
+  const running=!stopAction?.finished&&(task?.status==='running'||task?.team?.status==='running'||cliRunning);
   const waiting=['waiting_relay','waiting_session'].includes(followup?.status);
   // Model/effort apply per turn, so they stay adjustable while a turn runs or is queued; the pick takes effect on the next message.
-  const settingsLocked=busy||!task||!!followup?.confirmation_pending;
+  const settingsLocked=!task||confirmationPendingForComposer();
   const settingsHint=running||waiting?'（本轮执行中，调整将用于下一条消息）':'';
   $('prompt').disabled=!task;
   $('photo-picker').disabled=!task;
@@ -814,12 +912,12 @@ function renderComposer(task){
   const isFollowupError=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
   if(task?.status==='completed'&&!running&&(interruptNotice.startsWith('已请求停止')||interruptNotice.startsWith('已取消停止')))interruptNotice='';
   const stopNotice=interruptNotice;
-  $('confirmation-review').hidden=!followup?.confirmation_pending;
+  $('confirmation-review').hidden=!confirmationPendingForComposer();
   $('confirmation-review-text').textContent='请先查看上方 '+providerName(task?.provider)+' 对需求的复述。确认后才会执行原任务。';
   const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
-  $('approval').hidden=followup?.status!=='needs_approval'||hasUnifiedApprovals;
-  $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
   const attempt=currentApprovalAttempt();
+  $('approval').hidden=followup?.status!=='needs_approval'||hasUnifiedApprovals||!!attempt?.resolved;
+  $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
   $('approve').disabled=$('decline').disabled=!!attempt?.busy;
   $('approve').textContent=attempt?.busy==='accept'?'提交中…':'批准一次';
   $('decline').textContent=attempt?.busy==='decline'?'提交中…':'拒绝';
@@ -843,8 +941,9 @@ function renderComposer(task){
     const active=busy||!task||task.status!=='completed'||running||waiting||!!followup?.confirmation_pending;
     action.dataset.mode=running?'interrupt':'send';
     action.classList.toggle('stop-mode',running);
-    action.disabled=running?(busy||interruptBusy):true;
-    action.textContent=running?(interruptBusy?'正在停止…':'停止'):'发送';
+    action.disabled=running?!!(stopAction?.busy||stopAction?.requested):true;
+    action.classList.toggle('is-action-busy',!!stopAction?.busy);
+    action.textContent=stopAction?.busy?stopAction.label:running?(stopAction?.requested?'正在停止…':'停止'):'发送';
     action.title=running?'将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 内同步停止）':'';
     $('prompt').placeholder=running?'任务正在执行，可点击右侧「停止」重置看板状态…':'输入消息，继续追问…';
     $('model-select').disabled=true;
@@ -892,7 +991,7 @@ function renderComposer(task){
     const isStopErr=stopNotice.startsWith('停止失败')||stopNotice.startsWith('取消停止失败')||stopNotice.startsWith('强制结束失败');
     const isHostErr=retryableTurnError(task)?.source==='host_error';
     state.classList.toggle('error',isFollowupError||isStopErr||isHostErr);
-    const hostStop=task?.stop_requested?(task?.stop_stalled?('已预约在当前步骤结束后停止；'+hostLabel+' 桌面端当前步骤耗时较长或被弹窗阻塞，可点击右侧「强制结束」立即在看板结束本轮。'):('已请求停止：'+hostLabel+' 桌面会话做完当前这一步就会停下。')):stopNotice||'';
+    const hostStop=stopAction?.busy?stopAction.label:(stopAction?.requested??task?.stop_requested)?(task?.stop_stalled?('已预约在当前步骤结束后停止；'+hostLabel+' 桌面端当前步骤耗时较长或被弹窗阻塞，可点击右侧「强制结束」立即在看板结束本轮。'):('已请求停止：'+hostLabel+' 桌面会话做完当前这一步就会停下。')):stopNotice||'';
     state.textContent=hostStop||(agy?antigravityStateText(task):claudeStateText(task));
     renderClaudeComposer(task,action);
   }else{
@@ -933,48 +1032,58 @@ function renderComposer(task){
   syncSettingChips();
 }
 
-async function interruptCurrent(){
-  const id=selected,current=tasks.find(x=>x.session_id===id),turnId=current?.turn_id;
-  if(!id||interruptBusy||busy)return;
-  if(!turnId&&!current?.team?.enabled&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){interruptNotice='请刷新看板，获取当前运行轮次后再停止。';showTask();return}
-  interruptBusy=true;
-  interruptNotice='';
-  showTask();
-  try{
-    const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({turn_id:turnId})});
-    const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'停止失败');
-    if(selected===id)interruptNotice=data.notice||'已请求停止，等待任务停下。';
-    await refresh()
-  }catch(e){if(selected===id)interruptNotice='停止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}
+function confirmationPendingForComposer(){
+  return !!followup?.confirmation_pending&&!(typeof confirmationResolutionFor==='function'&&confirmationResolutionFor(selected,followup))
 }
 
-async function cancelStopRequest(){
-  const id=selected;
-  if(!id||interruptBusy||busy)return;
-  interruptBusy=true;
-  interruptNotice='';
-  showTask();
-  try{
-    const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cancel:true})});
-    const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'取消停止失败');
-    if(selected===id)interruptNotice=data.notice||'';
-    await refresh()
-  }catch(e){if(selected===id)interruptNotice='取消停止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}
+const stopActions=new Map();
+
+function stopActionFor(task){
+  const key=composerKey(task?.session_id),action=stopActions.get(key);
+  if(!action)return null;
+  const newTurn=task?.turn_id&&action.turnId&&task.turn_id!==action.turnId;
+  const runEnded=task?.status==='completed'&&!['starting','running','needs_approval'].includes(followup?.status);
+  if(action.until<=Date.now()||newTurn||(!action.busy&&runEnded)){
+    stopActions.delete(key);
+    return null
+  }
+  return action
 }
 
-async function forceStopCurrent(){
-  const id=selected,current=tasks.find(x=>x.session_id===id),turnId=current?.turn_id;
-  if(!id||interruptBusy||busy)return;
-  interruptBusy=true;
-  interruptNotice='';
-  showTask();
+function interruptCurrent(){return runStopAction('stop')}
+function cancelStopRequest(){return runStopAction('cancel')}
+function forceStopCurrent(){return runStopAction('force')}
+
+async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_id===id),epoch=composerEpoch()}={}){
+  const key=composerKey(id),previous=stopActionFor(current),turnId=current?.turn_id;
+  const visible=()=>selected===id&&composerEpoch()===epoch;
+  if(!id||composerEpoch()!==epoch||previous?.busy)return;
+  if(mode==='stop'&&!turnId&&!current?.team?.enabled&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
+    reportComposerActionError('请刷新看板，获取当前运行轮次后再停止。',visible());
+    return
+  }
+  const [label,errorLabel]=mode==='force'?['正在强制结束…','强制结束失败']:mode==='cancel'?['正在取消停止…','取消停止失败']:['正在停止…','停止失败'];
+  const action={turnId,busy:true,label,requested:mode!=='cancel',until:Infinity};
+  stopActions.set(key,action);
+  if(visible()){interruptNotice='';showTask()}
+  const body=mode==='cancel'?{cancel:true}:{turn_id:turnId,...(mode==='force'?{force:true}:{})};
   try{
-    const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({turn_id:turnId,force:true})});
+    const response=await fetch('/api/sessions/'+id+'/interrupt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'强制结束失败');
-    if(selected===id)interruptNotice=data.notice||'已在看板结束当前轮次；可直接在下方发送新消息继续。';
-    await refresh()
-  }catch(e){if(selected===id)interruptNotice='停止失败：'+e.message}finally{interruptBusy=false;if(selected===id)showTask()}
+    if(!response.ok||data.ok===false)throw Error(data.error||errorLabel);
+    action.finished=['stopped','completed'].includes(data.status);
+    action.requested=mode!=='cancel'&&!data.canceled&&!action.finished;
+    action.until=Date.now()+COMPOSER_SETTLED_MS;
+    if(visible())interruptNotice=data.notice||(mode==='cancel'?'已取消停止请求。':action.finished?'已在看板结束当前轮次。':'已请求停止，等待任务停下。');
+    if(composerEpoch()===epoch&&typeof refresh==='function')void refresh()
+  }catch(e){
+    if(previous?.until>Date.now())stopActions.set(key,previous);
+    else stopActions.delete(key);
+    if(visible()){interruptNotice=errorLabel+'：'+e.message;showTask()}
+    reportComposerActionError(errorLabel+'：'+(e.message||'请重试'),visible())
+  }finally{
+    action.busy=false;
+    if(visible())showTask();
+    if(Number.isFinite(action.until)&&typeof setTimeout==='function')setTimeout(()=>{if(stopActions.get(key)===action)stopActions.delete(key)},COMPOSER_SETTLED_MS)?.unref?.()
+  }
 }

@@ -3,6 +3,7 @@
 // App Translocation warning, and Antigravity App vs Turbo CLI transport switcher.
 
 import {
+  createLatestSettingsLoad,
   fetchAdminHealth,
   fetchAntigravityTransport,
   getWorktrees,
@@ -51,8 +52,13 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   let loading = false;
   let busyHost = null;
   let busyTransport = false;
+  let transportSettledUntil = 0;
+  const latestLoad = createLatestSettingsLoad();
+  const latestWorktrees = createLatestSettingsLoad();
+  const worktreeSettledUntil = new Map();
   let worktreeSettings = null;
   let worktreePending = false;
+  let worktreeSavingKey = null;
   let worktreeFeedback = null;
   let feedback = null;
   let traeWorkspace = '';
@@ -63,32 +69,40 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   }
 
   async function loadWorktreeSettings() {
-    if (worktreePending) return;
+    if (!root || worktreePending) return;
+    const {signal, isCurrent} = latestWorktrees.start();
     worktreePending = true;
     worktreeFeedback = null;
     render();
     const key = WORKTREE_SETTINGS[0].key;
     const fallback = '无法读取全局 Worktree 设置，请刷新后重试';
     try {
-      const res = await getWorktrees(net);
+      const res = await getWorktrees(net, {signal});
+      if (!isCurrent()) return;
       if (!res.ok || res.data.ok === false) {
         worktreeFeedback = {key, text: errorMessage(res, fallback)};
         return;
       }
       worktreeSettings = Object.fromEntries(WORKTREE_SETTINGS.map(({key}) => [
-        key, res.data.settings?.[key] !== false,
+        key, Date.now() < (worktreeSettledUntil.get(key) || 0)
+          ? worktreeSettings[key] : res.data.settings?.[key] !== false,
       ]));
-    } catch {
-      worktreeFeedback = {key, text: fallback};
+    } catch (error) {
+      if (isCurrent()) worktreeFeedback = {key, text: error.message || fallback};
     } finally {
-      worktreePending = false;
-      render();
+      if (isCurrent()) {
+        worktreePending = false;
+        render();
+      }
     }
   }
 
   async function saveWorktreeSetting({key, label}, enabled) {
     if (worktreePending || !worktreeSettings || worktreeSettings[key] === enabled) return;
+    const previous = worktreeSettings;
     worktreePending = true;
+    worktreeSavingKey = key;
+    worktreeSettings = {...previous, [key]: enabled};
     worktreeFeedback = null;
     render();
     const fallback = `保存${label}失败，请重试`;
@@ -96,16 +110,20 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
       const res = await setWorktreeSettings(net, {[key]: enabled});
       if (res.ok && res.data.ok !== false && typeof res.data.settings?.[key] === 'boolean') {
         worktreeSettings = {...worktreeSettings, ...res.data.settings};
-        if (root) onNotify?.(`已${worktreeSettings[key] ? '开启' : '关闭'} ${label}`, 'ok');
+        worktreeSettledUntil.set(key, Date.now() + 5000);
+        onNotify?.(`已${worktreeSettings[key] ? '开启' : '关闭'} ${label}`, 'ok');
       } else {
         const text = res.status === 403
           ? '当前设备无权修改全局 Worktree 设置，请在主机端修改或授权。'
           : errorMessage(res, fallback);
-        worktreeFeedback = {key, text};
+        throw new Error(text);
       }
-    } catch {
-      worktreeFeedback = {key, text: fallback};
+    } catch (error) {
+      worktreeSettings = previous;
+      worktreeFeedback = {key, text: error.message || fallback};
+      onNotify?.(worktreeFeedback.text, 'error');
     } finally {
+      worktreeSavingKey = null;
       worktreePending = false;
       render();
     }
@@ -136,8 +154,8 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
         attrs: {role: 'group', 'aria-label': groupLabel, 'aria-busy': worktreePending},
       }, ...[true, false].map(enabled => el(doc, 'button', {
         type: 'button',
-        className: `cn-seg-btn${value === enabled ? ' active' : ''}`,
-        text: enabled ? '开启（默认）' : '关闭',
+        className: `cn-seg-btn${value === enabled ? ' active' : ''}${worktreeSavingKey === key && value === enabled ? ' is-action-busy' : ''}`,
+        text: worktreeSavingKey === key && value === enabled ? '保存中…' : enabled ? '开启（默认）' : '关闭',
         attrs: {'aria-pressed': value === enabled},
         disabled: worktreePending || value === undefined,
         on: {click: () => saveWorktreeSetting(setting, enabled)},
@@ -146,37 +164,32 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     );
   }
 
-  async function load({probe = true, refresh = false} = {}) {
-    if (isRelay) {
-      loading = false;
-      try {
-        const trRes = await fetchAntigravityTransport(net);
-        if (trRes.ok) agyTransport = trRes.data;
-      } catch {
-        // ignore
-      }
-      render();
-      return;
-    }
+  async function load({probe = true, refresh = false, background = false} = {}) {
+    if (!root || (background && loading)) return;
+    const {signal, isCurrent} = latestLoad.start();
     loading = true;
+    if (!background && feedback?.tone === 'error') feedback = null;
     render();
     try {
       const [hRes, trRes] = await Promise.all([
-        fetchAdminHealth(net, {probe, refresh}),
-        fetchAntigravityTransport(net),
+        isRelay ? null : fetchAdminHealth(net, {probe, refresh, signal}),
+        fetchAntigravityTransport(net, {signal}),
       ]);
-      if (hRes.ok) {
+      if (!isCurrent()) return;
+      if (hRes?.ok) {
         health = hRes.data;
-        if (typeof onHealthChanged === 'function') onHealthChanged(health);
-      } else {
+        onHealthChanged?.(health);
+      } else if (hRes) {
         setFeedback(errorMessage(hRes, '无法获取宿主探测状态'), 'error');
       }
-      if (trRes.ok) agyTransport = trRes.data;
-    } catch {
-      setFeedback('读取宿主接入状态失败，请稍后重试', 'error');
+      if (trRes.ok && !busyTransport && Date.now() >= transportSettledUntil) agyTransport = trRes.data;
+    } catch (error) {
+      if (isCurrent()) setFeedback(error.message || '读取宿主接入状态失败，请稍后重试', 'error');
     } finally {
-      loading = false;
-      render();
+      if (isCurrent()) {
+        loading = false;
+        render();
+      }
     }
   }
 
@@ -206,8 +219,9 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
       const msg = errorMessage(res, `${HOST_DISPLAY_NAMES[hostId] || hostId} 操作失败`);
       feedback = {text: msg, tone: res.status === 409 ? 'warn' : 'error'};
       if (typeof onNotify === 'function') onNotify(msg, 'error');
-    } catch {
-      feedback = {text: '网络请求失败，无法完成宿主操作', tone: 'error'};
+    } catch (error) {
+      feedback = {text: error.message || '网络请求失败，无法完成宿主操作', tone: 'error'};
+      onNotify?.(feedback.text, 'error');
     } finally {
       busyHost = null;
       render();
@@ -216,21 +230,23 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
 
   async function switchAntigravityMode(mode) {
     if (busyTransport) return;
+    const previous = agyTransport;
     busyTransport = true;
+    agyTransport = {...agyTransport, mode};
     feedback = null;
     render();
     try {
       const res = await updateAntigravityTransport(net, mode);
-      if (res.ok) {
-        agyTransport = res.data;
-        const label = mode === 'app' ? 'App 原会话直连（推荐）' : 'Turbo CLI（agy -p）';
-        feedback = {text: `Antigravity 默认通道已切换为：${label}`, tone: 'ok'};
-        if (typeof onNotify === 'function') onNotify(feedback.text, 'ok');
-      } else {
-        feedback = {text: errorMessage(res, '切换 Antigravity 通道失败'), tone: 'error'};
-      }
-    } catch {
-      feedback = {text: '切换 Antigravity 通道失败，请稍后重试', tone: 'error'};
+      if (!res.ok) throw new Error(errorMessage(res, '切换 Antigravity 通道失败'));
+      agyTransport = {...agyTransport, ...res.data};
+      transportSettledUntil = Date.now() + 5000;
+      const label = mode === 'app' ? 'App 原会话直连（推荐）' : 'Turbo CLI（agy -p）';
+      feedback = {text: `Antigravity 默认通道已切换为：${label}`, tone: 'ok'};
+      onNotify?.(feedback.text, 'ok');
+    } catch (error) {
+      agyTransport = previous;
+      feedback = {text: error.message || '切换 Antigravity 通道失败，请稍后重试', tone: 'error'};
+      onNotify?.(feedback.text, 'error');
     } finally {
       busyTransport = false;
       render();
@@ -271,17 +287,19 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
         {className: 'cn-segmented'},
         el(doc, 'button', {
           type: 'button',
-          className: `cn-seg-btn${mode === 'app' ? ' active' : ''}`,
+          className: `cn-seg-btn${mode === 'app' ? ' active' : ''}${busyTransport && mode === 'app' ? ' is-action-busy' : ''}`,
           disabled: busyTransport,
-          text: 'App 原会话直连（默认）',
+          text: busyTransport && mode === 'app' ? '切换中…' : 'App 原会话直连（默认）',
+          attrs: {'aria-pressed': mode === 'app'},
           dataset: {agyMode: 'app'},
           on: {click: () => switchAntigravityMode('app')},
         }),
         el(doc, 'button', {
           type: 'button',
-          className: `cn-seg-btn${mode === 'cli' ? ' active' : ''}`,
+          className: `cn-seg-btn${mode === 'cli' ? ' active' : ''}${busyTransport && mode === 'cli' ? ' is-action-busy' : ''}`,
           disabled: busyTransport || !cliAvailable,
-          text: cliAvailable ? 'Turbo CLI（agy -p）' : 'Turbo CLI（未检测到 agy）',
+          text: busyTransport && mode === 'cli' ? '切换中…' : cliAvailable ? 'Turbo CLI（agy -p）' : 'Turbo CLI（未检测到 agy）',
+          attrs: {'aria-pressed': mode === 'cli'},
           dataset: {agyMode: 'cli'},
           on: {click: () => switchAntigravityMode('cli')},
         }),
@@ -386,6 +404,13 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     );
   }
 
+  function loadingSkeleton(text) {
+    return el(doc, 'div', {className: 'cn-skeleton', attrs: {role: 'status', 'aria-busy': 'true'}},
+      el(doc, 'span', {className: 'cn-muted', text}),
+      ...[1, 2, 3].map(() => el(doc, 'span', {className: 'cn-skeleton-line', attrs: {'aria-hidden': 'true'}})),
+    );
+  }
+
   function render() {
     if (!root) return;
     clear(root);
@@ -398,7 +423,7 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     if (isRelay) {
       root.append(
         noticeBox(doc, '宿主插件与钩子的安装、卸载和本地探测仅支持在电脑端本机浏览器中操作。', 'info'),
-        renderAntigravityCard(),
+        loading && !agyTransport ? loadingSkeleton('正在读取 Antigravity 默认通道…') : renderAntigravityCard(),
         ...worktreeCards,
       );
       return;
@@ -418,8 +443,8 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
       el(doc, 'button', {
         type: 'button',
         className: 'cn-btn cn-btn-secondary',
-        disabled: loading,
-        text: loading ? '探测中…' : '重新探测',
+        attrs: {'aria-busy': String(loading)},
+        text: loading ? '正在探测，点击重新开始' : '重新探测',
         dataset: {action: 'reprobe-hosts'},
         on: {click: () => load({probe: true, refresh: true})},
       }),
@@ -435,7 +460,7 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     }
 
     if (loading && !health) {
-      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在探测本机已安装的宿主与版本…'}), ...worktreeCards);
+      root.append(loadingSkeleton('正在探测本机已安装的宿主与版本…'), ...worktreeCards);
       return;
     }
 
@@ -450,10 +475,12 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
       root = container;
       return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false})]);
     },
-    refresh() {
-      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: true})]);
+    refresh({background = false} = {}) {
+      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background})]);
     },
     destroy() {
+      latestLoad.cancel();
+      latestWorktrees.cancel();
       root = null;
     },
   };

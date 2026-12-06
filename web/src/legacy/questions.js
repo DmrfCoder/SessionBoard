@@ -5,15 +5,24 @@ const answeredDesktopQuestionKeys=new Set();
 // A list or questions response already in flight may still contain a resolved question.
 const answeredQuestionAtByKey=new Map(),ANSWERED_QUESTION_TTL_MS=30000;
 
-function isDesktopQuestionAnswered(sessionId,groupId){
-  if(!sessionId||!groupId)return false;
-  return answeredDesktopQuestionKeys.has(sessionId+':'+groupId)
+function questionKey(sessionId,groupId){
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  return scope+sessionId+':'+groupId
 }
 
-function isQuestionAnsweredLocally(sessionId,groupId){
+function isDesktopQuestionAnswered(sessionId,groupId){
+  if(!sessionId||!groupId)return false;
+  return answeredDesktopQuestionKeys.has(questionKey(sessionId,groupId))
+}
+
+function isQuestionAnsweredLocally(sessionId,groupId,{confirmedOnly=false}={}){
   if(!sessionId||!groupId)return false;
   if(isDesktopQuestionAnswered(sessionId,groupId))return true;
-  const key=sessionId+':'+groupId,answeredAt=answeredQuestionAtByKey.get(key);
+  const key=questionKey(sessionId,groupId),answeredAt=answeredQuestionAtByKey.get(key);
+  if(!confirmedOnly&&typeof questionSends!=='undefined'){
+    const submission=questionSends.get(key);
+    if(submission?.state==='sending'||submission?.state==='sent'&&submission.until>Date.now())return true
+  }
   if(answeredAt===undefined)return false;
   if(Date.now()-answeredAt<ANSWERED_QUESTION_TTL_MS)return true;
   answeredQuestionAtByKey.delete(key);
@@ -21,7 +30,7 @@ function isQuestionAnsweredLocally(sessionId,groupId){
 }
 
 function rememberAnsweredQuestion(sessionId,groupId){
-  const key=sessionId+':'+groupId;
+  const key=questionKey(sessionId,groupId);
   if(String(groupId).startsWith('desktop-')){
     answeredDesktopQuestionKeys.add(key);
     return
@@ -38,7 +47,7 @@ function pruneAnsweredQuestionsFromTask(task){
   const id=task.session_id,pending=task.pending_questions;
   let changed=false;
   if(Array.isArray(pending)){
-    const remaining=pending.filter(g=>!isQuestionAnsweredLocally(id,g?.id));
+    const remaining=pending.filter(g=>!isQuestionAnsweredLocally(id,g?.id,{confirmedOnly:true}));
     if(remaining.length!==pending.length){
       changed=true;
       if(remaining.length)task.pending_questions=remaining;
@@ -48,7 +57,7 @@ function pruneAnsweredQuestionsFromTask(task){
       }
     }
   }
-  if(!task.pending_questions?.length&&task.awaiting==='question'&&isQuestionAnsweredLocally(id,task.awaiting_ticket)){
+  if(!task.pending_questions?.length&&task.awaiting==='question'&&isQuestionAnsweredLocally(id,task.awaiting_ticket,{confirmedOnly:true})){
     delete task.awaiting;
     delete task.awaiting_ticket;
     delete task.awaiting_deadline;
@@ -80,24 +89,24 @@ function questionGroupKey(groups){
 
 function isQuestionDismissed(){
   const key=questionGroupKey(questionGroups);
-  return !!(selected&&key&&(dismissedQuestionBySession||=new Map()).get(selected)===key)
+  return !!(selected&&key&&(dismissedQuestionBySession||=new Map()).get(questionKey(selected,''))===key)
 }
 
 function dismissQuestionPanel(){
   const key=questionGroupKey(questionGroups);
   if(!selected||!key)return;
-  (dismissedQuestionBySession||=new Map()).set(selected,key);
+  (dismissedQuestionBySession||=new Map()).set(questionKey(selected,''),key);
   renderQuestions()
 }
 
 function reopenQuestionPanel(){
-  if(selected)(dismissedQuestionBySession||=new Map()).delete(selected);
+  if(selected)(dismissedQuestionBySession||=new Map()).delete(questionKey(selected,''));
   renderQuestions()
 }
 
 function renderQuestions({preserveDismissal=false}={}){
   const hasQuestions=questionGroups.length>0;
-  if(!hasQuestions&&selected&&!preserveDismissal)(dismissedQuestionBySession||=new Map()).delete(selected);
+  if(!hasQuestions&&selected&&!preserveDismissal)(dismissedQuestionBySession||=new Map()).delete(questionKey(selected,''));
   const isDismissed=hasQuestions&&isQuestionDismissed();
   const panel=$('question-panel');
   if(panel)panel.hidden=!hasQuestions||isDismissed;
@@ -116,7 +125,7 @@ function renderQuestions({preserveDismissal=false}={}){
     }
   }
   const hasReadOnlyDesktop=questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
-  const signatureFor=()=>JSON.stringify([selected,questionGroups,questionConnected,hasReadOnlyDesktop&&!$('open-app')?.hidden,isDismissed,questionGroups.map(g=>questionSends.get(selected+':'+g.id)?.state)]);
+  const signatureFor=()=>JSON.stringify([selected,questionGroups,questionConnected,hasReadOnlyDesktop&&!$('open-app')?.hidden,isDismissed,questionGroups.map(g=>questionSends.get(questionKey(selected,g.id))?.state)]);
   const signature=signatureFor();
   if(signature===questionSignature)return;
   questionSignature=signature;
@@ -137,7 +146,8 @@ function renderQuestions({preserveDismissal=false}={}){
     const hostLabel=group.kind==='antigravity'?'Antigravity':group.kind==='claude'?'Claude App':'App';
     const readOnlyDesktop=group.desktop_only===true&&group.can_continue_from_board!==true;
     const continueFromDesktop=group.desktop_only===true&&group.can_continue_from_board===true;
-    const form=document.createElement('form'),sendKey=id+':'+group.id,sending=questionSends.get(sendKey);
+    const form=document.createElement('form'),sendKey=questionKey(id,group.id),sending=questionSends.get(sendKey);
+    const retry=sending?.state==='uncertain';
     form.dataset.questionId=group.id;
     if(readOnlyDesktop)form.dataset.desktopOnly='true';
     for(const question of group.questions){
@@ -255,20 +265,21 @@ function renderQuestions({preserveDismissal=false}={}){
       const submit=document.createElement('button');
       submit.type='submit';
       submit.className='question-submit';
-      submit.disabled=!!sending||!questionConnected;
-      submit.textContent=sending?.state==='sending'?'提交中…':sending?('已提交 · 等待 '+hostLabel+' 同步'):'提交答案并继续';
+      submit.disabled=!!sending&&!retry||!questionConnected;
+      submit.textContent=retry?'重试提交答案':sending?.state==='sending'?'提交中…':sending?('已提交 · 等待 '+hostLabel+' 同步'):'提交答案并继续';
       const notice=document.createElement('div');
       notice.className='question-notice';
       notice.textContent=sending?.notice||(continueFromDesktop?'提交后看板会自动继承上下文在当前会话继续执行':'');
       form.append(submit,notice);
       form.addEventListener('submit',async event=>{
         event.preventDefault();
-        if(selected!==id||questionSends.has(sendKey)||isQuestionAnsweredLocally(id,group.id))return;
-        const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-        const sameComputer=()=>typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch);
+        if(selected!==id||questionKey(id,group.id)!==sendKey||isQuestionAnsweredLocally(id,group.id))return;
+        const prior=questionSends.get(sendKey);
+        if(prior&&prior.state!=='uncertain')return;
+        const sameComputer=()=>questionKey(id,group.id)===sendKey;
         const stillSelected=()=>selected===id&&sameComputer();
         const answers={};
-        for(const q of group.questions){
+        if(!prior)for(const q of group.questions){
           const d=questionDrafts.get(sendKey+':'+q.id);
           const otherOpt=Array.isArray(q.options)?q.options.find(opt=>typeof opt==='object'&&!!opt&&(opt.isOther===true||opt.is_other===true)):null;
           const otherVal=otherOpt?(typeof otherOpt==='string'?otherOpt:otherOpt.label):'';
@@ -292,44 +303,61 @@ function renderQuestions({preserveDismissal=false}={}){
           if(!answer){notice.textContent='请回答每个问题，也可以填写自定义回答';return}
           answers[q.id]=answer
         }
-        const payload={question_id:group.id,turn_id:group.turn_id,answers,client_request_id:newRequestId()};
-        questionSends.set(sendKey,{state:'sending'});
-        questionSignature='';
+        const payload=prior?.payload||{question_id:group.id,turn_id:group.turn_id,answers,client_request_id:newRequestId()};
+        const attempt={state:'sending',payload};
+        questionSends.set(sendKey,attempt);
+        const groupIndex=questionGroups.findIndex(g=>g?.id===group.id);
+        questionGroups=questionGroups.filter(g=>g?.id!==group.id);
         renderQuestions();
+        let uncertain=true;
         try{
           const response=await fetch('/api/sessions/'+id+'/questions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+          uncertain=response.ok||!response.status||response.status>=500;
           const data=await readJson(response);
           if(!response.ok){
-            if(!data.uncertain)questionSends.delete(sendKey);else questionSends.set(sendKey,{state:'uncertain',notice:data.error});
+            uncertain=!!data.uncertain||response.status>=500;
             throw Error(data.error||'答案提交失败')
           }
           const resolved=data.resolved===true;
           if(resolved){
-            rememberAnsweredQuestion(id,group.id);
+            if(sameComputer())rememberAnsweredQuestion(id,group.id);
+            else answeredQuestionAtByKey.set(sendKey,Date.now());
             questionSends.delete(sendKey);
-            if(sameComputer()&&pruneAnsweredQuestionsFromTask(tasks.find(t=>t.session_id===id))&&typeof renderList==='function')renderList();
-          }else questionSends.set(sendKey,{state:'sent',notice:data.notice});
-          if(stillSelected()){
-            if(resolved){
-              questionGroups=questionGroups.filter(g=>g&&g.id!==group.id);
-              questionSignature='';
-              renderQuestions();
-              if(typeof showTask==='function')showTask();
-            }
-            $('question-notice').textContent=data.notice;
-            await refreshQuestions({force:resolved});
-            if(!stillSelected())return;
-            await refreshMessages();
-            if(stillSelected()&&typeof refreshFollowup==='function')await refreshFollowup()
+            for(const q of group.questions)questionDrafts.delete(sendKey+':'+q.id);
+            if(sameComputer()&&pruneAnsweredQuestionsFromTask(tasks.find(t=>t.session_id===id))&&typeof renderList==='function')renderList()
+          }else{
+            attempt.state='sent';
+            attempt.until=Date.now()+ANSWERED_QUESTION_TTL_MS;
+            if(typeof setTimeout==='function')setTimeout(()=>{
+              if(questionSends.get(sendKey)!==attempt)return;
+              attempt.state='uncertain';
+              attempt.notice='提交结果待核对，可用原提交重试';
+              if(stillSelected())void refreshQuestions({force:true})
+            },ANSWERED_QUESTION_TTL_MS)?.unref?.()
           }
-        }
-        catch(error){
-          if(questionSends.get(sendKey)?.state==='sending')questionSends.set(sendKey,{state:'uncertain',notice:'提交结果待核对，请先在 '+hostLabel+' 查看，避免重复提交'});
           if(stillSelected()){
+            $('question-notice').textContent=data.notice||'';
+            if(typeof showTask==='function')showTask();
+            void refreshQuestions({force:resolved});
+            void refreshMessages();
+            if(typeof refreshFollowup==='function')void refreshFollowup({force:true})
+          }
+        }catch(error){
+          const errorMessage=error.message||'答案提交失败';
+          if(uncertain){
+            attempt.state='uncertain';
+            attempt.notice='提交结果待核对，可用原答案重试。'+errorMessage
+          }else questionSends.delete(sendKey);
+          if(stillSelected()){
+            if(!questionGroups.some(g=>g?.id===group.id)){
+              questionGroups.splice(Math.max(0,groupIndex),0,group)
+            }
             questionSignature='';
             renderQuestions();
-            $('question-notice').textContent=error.message
+            $('question-notice').textContent=errorMessage
           }
+          if(globalThis.Tatai?.toast?.show)globalThis.Tatai?.toast?.show?.(errorMessage,'error');
+          else if(!stillSelected()&&typeof showListNotice==='function')showListNotice(errorMessage)
         }
       })
     }

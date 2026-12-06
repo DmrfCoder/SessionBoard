@@ -319,14 +319,16 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     const task = {session_id: 'queue-team', status: 'completed', provider: 'codex',
       team: {enabled: true, status: 'running'}};
     const requests = [];
-    let interrupts = 0;
+    let followupState = {};
     const itemId = 'queued-team-1';
     const scope = vm.createContext({
       ...sandbox,
+      AbortController,
       $: getEl,
       document: {...sandbox.document, querySelectorAll: () => []},
       tasks: [task],
       selected: task.session_id,
+      queuedMessages: [],
       pendingPhotos: [],
       questionGroups: [],
       optimisticBySession: new Map(),
@@ -341,23 +343,25 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
       settingsSignature: '',
       interruptBusy: false,
       hookQueuedProvider: () => false,
+      fetchBoardJson: async () => followupState,
       fetch: async (url, {body}) => {
         const payload = JSON.parse(body);
         requests.push([url, payload]);
+        if (url.endsWith('/interrupt')) return {ok: true, _json: {ok: true}};
         const text = payload.prompt || '改后追问';
-        return {ok: true, _json: {
+        followupState = {
           queued: !payload.cancel,
           queued_messages: payload.cancel ? [] : [{request_id: itemId, text}],
           need_interrupt: !!payload.send_now,
           followup: {status: 'running'},
           outbox: payload.cancel ? [] : [{requestId: itemId, state: 'queued', text}],
-        }};
+        };
+        return {ok: true, _json: followupState};
       },
     });
     vm.runInContext(legacy('composer.js', 'outbox.js', 'conversation.js', 'followups.js', 'composer-bindings.js'), scope);
     scope.renderConversation = () => {};
     scope.showTask = () => scope.renderQueuedPanel(task);
-    scope.interruptCurrent = async () => { interrupts++; };
     const sendFollowup = scope.sendFollowup;
     let sent;
     scope.sendFollowup = (item) => {
@@ -402,9 +406,10 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     assert.match(collectText(getEl('queued-list')), /改后追问/);
     await scope.sendQueuedMessageNow(itemId);
     assert.equal(requests[2][1].send_now, itemId);
-    assert.equal(interrupts, 1);
+    assert.equal(requests[3][0], '/api/sessions/queue-team/interrupt');
+    assert.equal(requests.filter(([url]) => url.endsWith('/interrupt')).length, 1);
     await scope.deleteQueuedMessage(itemId);
-    assert.deepEqual(requests[3][1], {cancel: true, request_id: itemId});
+    assert.deepEqual(requests[4][1], {cancel: true, request_id: itemId});
     assert.equal(getEl('queued-panel').hidden, true);
   }
 

@@ -6,6 +6,8 @@ const WORKTREE_MODES={
   direct:'直接在本目录立即并行'
 };
 const WORKTREE_PREFERENCES={worktree:'use_worktree',wait_main:'wait_main',direct:'direct_main'};
+const WORKTREE_PREFLIGHT_TTL_MS=15000;
+const worktreePreflights=new Map();
 const WORKTREE_AUTO_MERGE_HINT='任务干净完成、主仓干净且无冲突时自动提交并合回，保留隔离目录以便继续追问';
 
 function worktreeAbortController(){
@@ -117,56 +119,83 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   choice.needsTrust=choice.requiresTrust||worktreeUsesClaude(host,team);
   // Worktrees Tower creates for the user's own repo are trusted for Claude automatically.
   choice.trust=choice.needsTrust;
-  if(path&&!newFolder&&!choice.preflight&&!choice.pending&&!choice.error)refreshWorktreeChoice(choice);
+  if(path&&!newFolder&&!choice.preflight&&!choice.pending&&!choice.error){
+    const cached=worktreePreflights.get(key);
+    if(cached&&Date.now()-cached.at<WORKTREE_PREFLIGHT_TTL_MS){
+      applyWorktreePreflight(choice,cached.preflight,'',cached.at);
+      renderWorktreeChoice(choice)
+    }else refreshWorktreeChoice(choice)
+  }
   else renderWorktreeChoice(choice);
   return choice
 }
 
-function refreshWorktreeChoice(choice,{preserveDecision=false}={}){
+function applyWorktreePreflight(choice,preflight,baseRef,at){
+  choice.preflight=preflight;
+  choice.preflightAt=at;
+  choice.baseRef=baseRef||preflight.current_branch||preflight.base_ref||'';
+  choice.preflightBaseRef=choice.baseRef;
+  if(!choice.manual)choice.enabled=!!preflight.default_enable_worktree;
+  if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true
+}
+
+function refreshWorktreeChoice(choice,{preserveDecision=false,immediate=false}={}){
   choice.cancelPreflight?.();
   const controller=worktreeAbortController();
-  const baseRef=choice.baseRef;
-  const previous=choice.preflight;
+  const baseRef=choice.baseRef,previous=choice.preflight;
   const decision=preserveDecision?choice.result:null;
   choice.error='';
   choice.result=null;
-  choice.pending=new Promise(resolve=>{
-    const timer=setTimeout(async()=>{
-      const timeout=setTimeout(()=>controller.abort(),12000);
-      try{
-        const preflight=await requestWorktreeJson('/api/worktrees/preflight',{
-          cwd:choice.cwd,host:choice.host,base_ref:baseRef||null
-        },controller.signal);
-        if(choice.cancelPreflight!==cancel)return;
-        choice.preflight=preflight;
-        choice.baseRef=baseRef||preflight.current_branch||preflight.base_ref||'';
-        if(!choice.manual)choice.enabled=!!preflight.default_enable_worktree;
-        if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true;
-        if(decision&&(!preflight.force_confirm_low_disk||(previous?.force_confirm_low_disk&&
-          previous.estimated_checkout_bytes===preflight.estimated_checkout_bytes&&
-          JSON.stringify(previous.confirm_reasons)===JSON.stringify(preflight.confirm_reasons))))choice.result=decision
-      }catch(error){
-        if(choice.cancelPreflight===cancel)choice.error=controller.signal?.aborted?'Git Worktree 预检超时':error.message
-      }finally{
-        clearTimeout(timeout);
-        if(choice.cancelPreflight===cancel){
-          choice.pending=null;
-          choice.cancelPreflight=null;
-          renderWorktreeChoice(choice)
-        }
-        resolve()
-      }
-    },220);
-    function cancel(){
-      clearTimeout(timer);
-      controller.abort();
+  let timer,timeout,resolve;
+  const pending=new Promise(done=>{resolve=done});
+  choice.pending=pending;
+  function finish(){
+    clearTimeout(timer);
+    clearTimeout(timeout);
+    if(choice.cancelPreflight===cancel){
       choice.pending=null;
       choice.cancelPreflight=null;
-      resolve()
+      choice.startPreflight=null;
+      renderWorktreeChoice(choice)
     }
-    choice.cancelPreflight=cancel
-  });
-  renderWorktreeChoice(choice)
+    resolve()
+  }
+  function cancel(){
+    controller.abort();
+    finish()
+  }
+  async function start(){
+    clearTimeout(timer);
+    choice.startPreflight=null;
+    timeout=setTimeout(()=>controller.abort(),12000);
+    try{
+      const preflight=await requestWorktreeJson('/api/worktrees/preflight',{
+        cwd:choice.cwd,host:choice.host,base_ref:baseRef||null
+      },controller.signal);
+      if(choice.cancelPreflight!==cancel||choice.epoch!==worktreeEpoch())return;
+      if(controller.signal?.aborted)throw Error('Git Worktree 预检超时');
+      const at=Date.now();
+      applyWorktreePreflight(choice,preflight,baseRef,at);
+      if(!baseRef||baseRef===preflight.current_branch){
+        worktreePreflights.delete(choice.key);
+        worktreePreflights.set(choice.key,{preflight,at});
+        if(worktreePreflights.size>16)worktreePreflights.delete(worktreePreflights.keys().next().value)
+      }
+      if(decision&&(!preflight.force_confirm_low_disk||(previous?.force_confirm_low_disk&&
+        previous.estimated_checkout_bytes===preflight.estimated_checkout_bytes&&
+        JSON.stringify(previous.confirm_reasons)===JSON.stringify(preflight.confirm_reasons))))choice.result=decision
+    }catch(error){
+      if(choice.cancelPreflight===cancel)choice.error=controller.signal?.aborted?'Git Worktree 预检超时':error.message
+    }finally{
+      finish()
+    }
+  }
+  choice.cancelPreflight=cancel;
+  choice.startPreflight=start;
+  renderWorktreeChoice(choice);
+  if(immediate)void start();
+  else timer=setTimeout(start,220);
+  return pending
 }
 
 function worktreeAvailable(choice){
@@ -201,7 +230,7 @@ function renderWorktreeChoice(choice){
   if(choice.newFolder){
     box.append(worktreeNode('div','请先选择已有的 Git 工作目录。','worktree-hint'))
   }else if(choice.pending){
-    const loading=worktreeNode('div','正在预检仓库和磁盘…','worktree-hint');
+    const loading=worktreeNode('div','预检仓库中…','worktree-hint is-optimistic-pending');
     loading.setAttribute('role','status');
     box.append(loading)
   }else if(choice.error){
@@ -317,14 +346,22 @@ function showWorktreeDiskChoice(choice,pf,promoting=false){
 
 async function worktreeLaunchChoice(choice,forcedPreflight){
   if(!choice?.cwd)return {};
-  if(choice.pending)await choice.pending;
-  else if(!forcedPreflight&&choice.preflight&&!choice.newFolder&&(!choice.manual||choice.enabled)){
-    refreshWorktreeChoice(choice,{preserveDecision:true});
-    await choice.pending
+  if(choice.epoch!==worktreeEpoch())throw Error('连接的电脑已切换，请重试');
+  if(!forcedPreflight){
+    if(choice.pending){
+      const pending=choice.pending;
+      choice.startPreflight?.();
+      await pending
+    }else if(!choice.newFolder&&(!choice.manual||choice.enabled)&&
+      (choice.error||choice.preflightBaseRef!==choice.baseRef||Date.now()-choice.preflightAt>=WORKTREE_PREFLIGHT_TTL_MS||!choice.preflightAt)){
+      await refreshWorktreeChoice(choice,{preserveDecision:true,immediate:true})
+    }
   }
   if(choice.epoch!==worktreeEpoch())throw Error('连接的电脑已切换，请重试');
   if(forcedPreflight){
+    choice.cancelPreflight?.();
     choice.preflight=forcedPreflight;
+    choice.preflightAt=0;
     if(!choice.autoMergeManual)choice.autoMerge=forcedPreflight.default_auto_merge_on_complete??true;
     choice.enabled=true;
     choice.result=null
@@ -620,7 +657,7 @@ function drawWorktreeDetail(state){
   );
   const deployId=['started','blocked'].includes(handoff?.state)&&handoff.deploy_session_id;
   const deploySessionId=deployId&&tasks.some(item=>item.session_id===deployId)?deployId:null;
-  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError,autoMergeRequest?.checked,deploySessionId,postCommit]);
+  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError,state.progress,autoMergeRequest?.checked,deploySessionId,postCommit]);
   if(state.drawn===signature)return;
   state.drawn=signature;
   bar.replaceChildren();
@@ -735,6 +772,11 @@ function drawWorktreeDetail(state){
   }
   const commitNotice=postCommit&&worktreePostDeployCommit(postCommit);
   if(commitNotice)bar.append(commitNotice);
+  if(state.progress){
+    const progress=worktreeNode('div',state.progress,'worktree-hint is-action-busy');
+    progress.setAttribute('role','status');
+    bar.append(progress)
+  }
   if(notice){
     const line=worktreeNode('div',notice,state.noticeError?'worktree-alert worktree-danger':'worktree-hint');
     line.setAttribute('role',state.noticeError?'alert':'status');
@@ -753,9 +795,11 @@ async function runWorktreeAction(state,run){
   }catch(error){
     state.notice=error.message;
     state.noticeError=true;
-    if(worktreeStateCurrent(state)&&error.status===409)await refresh()
+    globalThis.Tatai?.toast?.show?.(state.notice,'error');
+    if(worktreeStateCurrent(state)&&error.status===409)void refresh()
   }finally{
     state.busy=false;
+    state.progress='';
     if(worktreeStateCurrent(state))drawWorktreeDetail(state)
   }
 }
@@ -767,12 +811,26 @@ async function refreshAfterWorktreeAction(state,data,notice){
   if(record&&target)target.worktree=record;
   if(data.worktree_wait&&target)target.worktree_wait=data.worktree_wait;
   state.notice=notice;
+  state.progress='';
   state.noticeError=false;
   if(state.diskDialog)state.diskDialog=null;
   state.statusKey='';
   renderWorktreeDetail(target||state.task);
   renderList();
-  await refresh()
+  void refresh()
+}
+
+async function requestWorktreeAction(state,action,payload){
+  const controller=worktreeAbortController();
+  const timeout=setTimeout(()=>controller.abort(),20000);
+  try{
+    return await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/${action}`,payload,controller.signal)
+  }catch(error){
+    if(controller.signal?.aborted)throw Error('请求超时，请刷新 Worktree 状态后重试');
+    throw error
+  }finally{
+    clearTimeout(timeout)
+  }
 }
 
 function worktreeActionDecision(title,render){
@@ -788,11 +846,15 @@ async function cancelWorktreeWait(state){
       worktreeButton('取消排队',()=>choose(true),'subtle-button worktree-danger'))
   });
   if(!confirmed||!worktreeStateCurrent(state))return;
-  const data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/wait-cancel`,{});
+  state.progress='正在取消排队…';
+  drawWorktreeDetail(state);
+  const data=await requestWorktreeAction(state,'wait-cancel',{});
   await refreshAfterWorktreeAction(state,data,'已取消排队。')
 }
 
 async function promoteWorktreeWait(state){
+  state.progress='正在切换到 Worktree 并行执行…';
+  drawWorktreeDetail(state);
   const waiter=state.task.worktree_wait;
   const needsTrust=worktreeUsesClaude(waiter.host||state.task.provider,state.task.team);
   const choice={needsTrust,trust:needsTrust,autoMerge:waiter.worktree_auto_merge};
@@ -804,7 +866,7 @@ async function promoteWorktreeWait(state){
   for(;;){
     if(!worktreeStateCurrent(state))return;
     try{
-      data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/wait-promote`,payload);
+      data=await requestWorktreeAction(state,'wait-promote',payload);
       break
     }catch(error){
       if(error.status!==409)throw error;
@@ -813,8 +875,12 @@ async function promoteWorktreeWait(state){
         payload.claude_trust_worktree=choice.needsTrust=choice.trust=true
       }else if(code==='worktree_disk_confirm_required'&&!payload.worktree_confirm_disk&&error.data.preflight){
         state.diskDialog=$('worktree-disk-confirm-modal');
+        state.progress='等待确认 Worktree 磁盘占用';
+        drawWorktreeDetail(state);
         const decision=await showWorktreeDiskChoice(choice,error.data.preflight,true);
         if(!decision)return;
+        state.progress='正在切换到 Worktree 并行执行…';
+        drawWorktreeDetail(state);
         payload.worktree_confirm_disk=true;
         payload.claude_trust_worktree=choice.trust;
         payload.base_ref=error.data.preflight.base_ref||payload.base_ref
@@ -1011,34 +1077,75 @@ function openWorktreeMerge(state){
 
 async function removeSessionWorktree(state){
   const branch=state.task.worktree.branch_name;
-  const confirm=risks=>worktreeActionDecision(risks?'强制清理 Worktree':'清理隔离目录',(body,choose)=>{
-    const options=worktreeCheck(branch?'同时删除临时分支 '+branch:'同时删除临时分支',!risks||risks.deleteBranch);
-    body.append(worktreeNode('div',risks?'强制清理将丢失下面列出的改动。可保留临时分支以保留已有提交。':'清理会移除会话的隔离目录。','worktree-hint'));
+  const dialog=$('worktree-action-modal'),body=$('worktree-action-body'),title=$('worktree-action-title');
+  const closeButton=dialog.querySelector('form[method="dialog"] button');
+  let busy=false;
+  let saved=null;
+  function render(risks=null,deleteBranch=true){
+    title.textContent=risks?'强制清理 Worktree':'清理隔离目录';
+    const options=worktreeCheck(branch?'同时删除临时分支 '+branch:'同时删除临时分支',deleteBranch);
+    body.replaceChildren(worktreeNode('div',risks?'强制清理将丢失下面列出的改动。可保留临时分支以保留已有提交。':'清理会移除会话的隔离目录。','worktree-hint'));
     if(risks){
-      const info=risks.info;
-      const dirt=worktreeList(info.uncommitted_files),commits=worktreeList(info.unmerged_commits);
-      body.append(worktreeNode('div','未提交文件 '+(info.uncommitted_count??dirt.length)+' 个，未合入且未推送的提交 '+(info.unmerged_count??commits.length)+' 个。','worktree-alert worktree-danger'));
+      const dirt=worktreeList(risks.uncommitted_files),commits=worktreeList(risks.unmerged_commits);
+      body.append(worktreeNode('div','未提交文件 '+(risks.uncommitted_count??dirt.length)+' 个，未合入且未推送的提交 '+(risks.unmerged_count??commits.length)+' 个。','worktree-alert worktree-danger'));
       const list=worktreeNode('ul','','worktree-sessions');
       for(const file of dirt)list.append(worktreeNode('li',typeof file==='string'?file:file.path||'未知文件'));
       for(const commit of commits)list.append(worktreeNode('li',typeof commit==='string'?commit:
         [commit.commit?.slice(0,8),commit.subject].filter(Boolean).join(' · ')));
-      for(const risk of worktreeList(info.risks))list.append(worktreeNode('li',typeof risk==='string'?risk:risk.message||risk.code||'其他清理风险'));
-      if(info.operation_in_progress)list.append(worktreeNode('li','隔离目录有未完成的 Git 操作'));
+      for(const risk of worktreeList(risks.risks))list.append(worktreeNode('li',typeof risk==='string'?risk:risk.message||risk.code||'其他清理风险'));
+      if(risks.operation_in_progress)list.append(worktreeNode('li','隔离目录有未完成的 Git 操作'));
       if(list.childNodes.length)body.append(list)
     }
-    body.append(options.wrapper,
-      worktreeButton(risks?'确认强制清理':'确认清理',()=>choose({force:!!risks,delete_branch:options.input.checked}),'subtle-button worktree-danger'))
-  });
-  const initial=await confirm(null);
-  if(!initial||!worktreeStateCurrent(state))return;
-  let data;
-  try{
-    data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/remove`,initial)
-  }catch(error){
-    if(error.status!==409||!error.data?.requires_force||!worktreeStateCurrent(state))throw error;
-    const forced=await confirm({info:error.data,deleteBranch:initial.delete_branch});
-    if(!forced||!worktreeStateCurrent(state))return;
-    data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/remove`,forced)
+    const label=risks?'确认强制清理':'确认清理';
+    const errorBox=worktreeNode('div','','worktree-alert worktree-danger');
+    errorBox.hidden=true;
+    errorBox.setAttribute('role','alert');
+    const apply=worktreeButton(label,async()=>{
+      if(busy||!worktreeStateCurrent(state))return;
+      busy=true;
+      const payload={force:!!risks,delete_branch:options.input.checked};
+      state.progress='正在清理隔离目录…';
+      drawWorktreeDetail(state);
+      errorBox.hidden=true;
+      apply.disabled=options.input.disabled=true;
+      if(closeButton)closeButton.disabled=true;
+      apply.classList.add('is-action-busy');
+      apply.textContent='清理中…';
+      try{
+        saved=await requestWorktreeAction(state,'remove',payload);
+        if(worktreeStateCurrent(state)&&dialog.open)dialog.close()
+      }catch(error){
+        if(worktreeStateCurrent(state)&&dialog.open){
+          if(error.status===409&&error.data?.requires_force&&!risks){
+            state.progress='等待确认强制清理';
+            drawWorktreeDetail(state);
+            render(error.data,payload.delete_branch)
+          }else{
+            errorBox.textContent=error.message;
+            errorBox.hidden=false;
+            globalThis.Tatai?.toast?.show?.(error.message,'error')
+          }
+        }else{
+          globalThis.Tatai?.toast?.show?.(error.message,'error')
+        }
+      }finally{
+        busy=false;
+        if(state.progress==='正在清理隔离目录…')state.progress='';
+        if(worktreeStateCurrent(state))drawWorktreeDetail(state);
+        apply.disabled=options.input.disabled=false;
+        if(closeButton)closeButton.disabled=false;
+        apply.classList.remove?.('is-action-busy');
+        apply.textContent=label
+      }
+    },'subtle-button worktree-danger');
+    body.append(options.wrapper,errorBox,apply)
   }
-  await refreshAfterWorktreeAction(state,data,['已清理隔离目录。',...worktreeList(data.warnings)].join(' '))
+
+  render();
+  dialog.oncancel=event=>{if(busy)event.preventDefault()};
+  await new Promise(resolve=>{
+    dialog.addEventListener('close',()=>{dialog.oncancel=null;resolve()},{once:true});
+    openWorktreeDialog(dialog)
+  });
+  if(saved)await refreshAfterWorktreeAction(state,saved,['已清理隔离目录。',...worktreeList(saved.warnings)].join(' '))
 }

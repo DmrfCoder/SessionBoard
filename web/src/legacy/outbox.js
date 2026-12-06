@@ -87,7 +87,7 @@ function nextStepNode(step){
 
 function sendChoice(text){
   const id=selected;
-  if(!id||busy)return;
+  if(!id||busy||(typeof isFollowupSubmitting==='function'&&isFollowupSubmitting(id)))return;
   const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
@@ -97,37 +97,57 @@ function sendChoice(text){
   sendFollowup(item)
 }
 
+const dismissedOutboxIds=new Map();
+
+function outboxDismissKey(id,requestId){
+  const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
+  return JSON.stringify([scope,id,requestId])
+}
+
+function isOutboxDismissed(id,requestId){
+  const key=outboxDismissKey(id,requestId),entry=dismissedOutboxIds.get(key);
+  if(entry?.until<=Date.now()){dismissedOutboxIds.delete(key);return false}
+  return !!entry
+}
+
 async function dismissOutbox(item){
-  const id=item.sessionId||selected;
-  if(!id||item.dismissing)return;
-  item.dismissing=true;
+  const id=item.sessionId||selected,requestId=item.requestId;
+  if(!id||!requestId||id!==selected||isOutboxDismissed(id,requestId))return;
+  const key=outboxDismissKey(id,requestId);
+  const inScope=()=>outboxDismissKey(id,requestId)===key;
+  const visible=()=>selected===id&&inScope();
+  const list=optimisticItems(id),index=list.findIndex(row=>row.requestId===requestId);
+  if(index<0)return;
+  const entry={until:Infinity};
+  dismissedOutboxIds.set(key,entry);
+  list.splice(index,1);
+  renderConversation();
   try{
-    let postOk=true;
-    try{
-      const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dismiss:item.requestId})});
-      if(!response.ok&&response.status!==404){
-        const data=await readJson(response).catch(()=>({}));
-        throw Error(data.error||'移除失败')
-      }
-    }catch(err){
-      if(item.fromServer)throw err;
-      postOk=false
+    const response=await fetch('/api/sessions/'+id+'/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dismiss:requestId})}).catch(error=>{
+      // A receipt created on this browser can still be cleared when the host is unreachable.
+      if(item.fromServer)throw error;
+      return null
+    });
+    if(response&&!response.ok&&response.status!==404){
+      const data=await readJson(response).catch(()=>({}));
+      throw Error(data.error||'移除失败')
     }
-    const list=optimisticItems(id),idx=list.findIndex(x=>x.requestId===item.requestId);
-    if(idx>=0){
-      for(const photo of list[idx].photos||[])if(typeof URL!=='undefined'&&URL.revokeObjectURL)URL.revokeObjectURL(photo.url);
-      list.splice(idx,1)
-    }
-    if(selected===id){
-      renderConversation();
-      if(postOk&&typeof refreshFollowup==='function')await refreshFollowup()
-    }
+    const settledMs=12000;
+    entry.until=Date.now()+settledMs;
+    setTimeout(()=>{if(dismissedOutboxIds.get(key)===entry)dismissedOutboxIds.delete(key)},settledMs)?.unref?.();
+    if(typeof URL!=='undefined')for(const photo of item.photos||[])URL.revokeObjectURL?.(photo.url);
+    if(response&&visible()&&typeof refreshFollowup==='function')void refreshFollowup({force:true})
   }catch(e){
-    item.dismissing=false;
-    if(selected===id){
+    dismissedOutboxIds.delete(key);
+    const target=inScope()?optimisticItems(id):list;
+    if(!target.some(row=>row.requestId===requestId))target.splice(Math.min(index,target.length),0,item);
+    if(visible()){renderConversation();showTask()}
+    if(typeof reportComposerActionError==='function')reportComposerActionError(e.message||'移除失败',visible());
+    else if(globalThis.Tatai?.toast?.show)globalThis.Tatai?.toast?.show?.(e.message||'移除失败','error');
+    else if(visible()){
       followup={...(followup||{}),notice:e.message||'移除失败'};
       showTask()
-    }
+    }else if(typeof showListNotice==='function')showListNotice(e.message||'移除失败')
   }
 }
 
@@ -141,9 +161,10 @@ function optimisticNode(item){
   const state=document.createElement('span');
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
   const queuedForLater=item.state==='queued'&&(item.willQueue===true||(typeof queuedMessages!=='undefined'&&queuedMessages?.some(row=>row?.request_id===item.requestId)));
-  const sendText=item.state==='creating'?'正在创建会话…':item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  const sendText=item.state==='creating'?(item.progress||'正在创建会话…'):item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
   state.textContent=sendText;
-  section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'');
+  section.className='message user optimistic'+(isMuted?' is-muted':'')+(sendText?' has-send-status':'')+(item.state==='sending'?' is-optimistic-pending':'');
+  if(item.state==='sending')section.setAttribute('aria-busy','true');
   head.append(label,state);
   if(Number.isFinite(item.createdAt)&&item.createdAt>=1e9&&typeof dateTime!=='undefined'&&typeof dateTime?.format==='function'){
     const d=new Date(item.createdAt>1e11?item.createdAt:item.createdAt*1000);

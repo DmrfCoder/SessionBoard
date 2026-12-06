@@ -45,6 +45,8 @@ export function createLocalComputerManager({
   let disposed = false;
   let savedOrder = readSavedOrder(storage);
   const peerPrefsTs = new Map();
+  const pendingPeerActions = new Map();
+  let peersRevision = 0;
 
   const canonicalKey = (comp) => {
     if (!comp) return '';
@@ -160,7 +162,13 @@ export function createLocalComputerManager({
   };
 
   function allComputers() {
-    return applyComputerOrder([localComputer, ...remotePeers], savedOrder.order, canonicalKey);
+    return applyComputerOrder([localComputer, ...remotePeers.map(displayPeer)], savedOrder.order, canonicalKey);
+  }
+
+  function displayPeer(peer) {
+    if (!peer) return peer;
+    const patch = pendingPeerActions.get(peer.id);
+    return patch ? {...peer, ...patch} : peer;
   }
 
   function findById(id) {
@@ -194,10 +202,12 @@ export function createLocalComputerManager({
 
   async function refreshPeers({restoreSaved = false} = {}) {
     if (disposed) return allComputers();
+    const revision = ++peersRevision;
     try {
       const res = await directFetch(boardPath(base, '/api/peers'), {cache: 'no-store'});
       if (!res?.ok || typeof res.json !== 'function') return allComputers();
       const data = await res.json();
+      if (disposed || revision !== peersRevision) return allComputers();
       if (data?.local && typeof data.local === 'object') {
         localComputer = {...localComputer, ...data.local, id: 'local', kind: 'local', state: 'connected'};
       }
@@ -273,6 +283,7 @@ export function createLocalComputerManager({
       err.userMessage = err.message;
       throw err;
     }
+    peersRevision++;
     if (Array.isArray(data.peers)) {
       remotePeers = data.peers.map((p) => ({...p, kind: 'remote'}));
     } else if (data.peer) {
@@ -286,57 +297,66 @@ export function createLocalComputerManager({
     return added;
   }
 
-  async function rename(id, alias) {
-    if (id === 'local') return localComputer;
-    const res = await directFetch(boardPath(base, `/api/peers/${encodeURIComponent(id)}/rename`), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({alias: String(alias || '')}),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error || '重命名失败');
-    if (Array.isArray(data.peers)) remotePeers = data.peers.map((p) => ({...p, kind: 'remote'}));
+  async function changePeer(id, action, fallback, patch, body, apply) {
+    if (!findById(id) || pendingPeerActions.has(id)) return false;
+    pendingPeerActions.set(id, patch);
     notify();
-    return findById(id);
-  }
-
-  async function remove(id) {
-    if (id === 'local') return false;
-    const res = await directFetch(boardPath(base, `/api/peers/${encodeURIComponent(id)}/remove`), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: '{}',
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error || '解绑失败');
-    const oldTransport = peerTransports.get(id);
-    peerTransports.delete(id);
-    try { oldTransport?.dispose?.(); } catch {}
-    if (Array.isArray(data.peers)) remotePeers = data.peers.map((p) => ({...p, kind: 'remote'}));
-    else remotePeers = remotePeers.filter((p) => p.id !== id);
-    if (activeId === id) {
-      await switchTo('local');
-    } else {
+    try {
+      const res = await directFetch(boardPath(base, `/api/peers/${encodeURIComponent(id)}/${action}`), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+        signal: globalThis.AbortSignal?.timeout?.(10000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || fallback);
+      peersRevision++;
+      return await apply(data);
+    } catch (error) {
+      if (error?.name === 'TimeoutError') throw new Error(`${fallback}，请求超时，请重试`);
+      throw error;
+    } finally {
+      pendingPeerActions.delete(id);
       notify();
     }
-    return true;
   }
 
-  async function reconnect(id) {
-    if (id === 'local') return localComputer;
-    const res = await directFetch(boardPath(base, `/api/peers/${encodeURIComponent(id)}/reconnect`), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: '{}',
+  function rename(id, alias) {
+    if (id === 'local') return Promise.resolve(localComputer);
+    const peer = findById(id);
+    if (!peer) return Promise.resolve(null);
+    const clean = String(alias || '').trim().slice(0, 48);
+    const patch = {alias: clean, name: clean || peer.agentName || peer.slug || '远程电脑'};
+    return changePeer(id, 'rename', '更新备注失败', patch, {alias: clean}, (data) => {
+      const saved = data.peer || data.peers?.find(item => item.id === id) || patch;
+      const current = findById(id);
+      if (current) Object.assign(current, {alias: saved.alias ?? patch.alias, name: saved.name || patch.name});
+      return current;
     });
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      if (data?.peer) {
-        remotePeers = remotePeers.map((p) => (p.id === id ? {...p, ...data.peer, kind: 'remote'} : p));
-        notify();
+  }
+
+  function remove(id) {
+    if (id === 'local') return Promise.resolve(false);
+    return changePeer(id, 'remove', '解绑失败', {}, {}, async () => {
+      const oldTransport = peerTransports.get(id);
+      peerTransports.delete(id);
+      try { oldTransport?.dispose?.(); } catch {}
+      remotePeers = remotePeers.filter((peer) => peer.id !== id);
+      if (activeId === id) await switchTo('local');
+      return true;
+    });
+  }
+
+  function reconnect(id) {
+    if (id === 'local') return Promise.resolve(localComputer);
+    return changePeer(id, 'reconnect', '重试连接失败', {state: 'connecting', reason: null, retryAt: 0}, {}, (data) => {
+      const peer = findById(id);
+      if (peer && data.peer) {
+        // The worker can report connected while the request is in flight.
+        if (peer.state !== 'connected' || data.peer.state === 'connected') Object.assign(peer, data.peer);
       }
-    }
-    return findById(id);
+      return peer;
+    });
   }
 
   function reportMetrics(id, {total = 0, running = 0, unread = 0, pending = 0, attention = undefined} = {}) {
@@ -388,7 +408,7 @@ export function createLocalComputerManager({
     canCustomizeRelay: true,
     defaultRelayUrl: () => defaultRelay,
     list: allComputers,
-    active: () => findById(activeId) || localComputer,
+    active: () => displayPeer(findById(activeId)) || localComputer,
     activeId: () => activeId,
     isActiveRemote: () => activeId !== 'local',
     switchTo,

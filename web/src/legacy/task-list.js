@@ -2,7 +2,8 @@
 
 const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects';
 let listMode='recent',collapsedProjects=new Set(),activeSwipeWrap=null;
-let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditSaving=false,rowTitleEditError='',rowTitleEditRequestId=0;
+let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditError='',rowTitleEditRequestId=0;
+let restoredRowTitleInput=null;
 
 try{
   listMode=['recent','project'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
@@ -22,98 +23,60 @@ function isRowTitleEditMounted(){
   return !!(input&&(!input.dataset?.sessionId||input.dataset.sessionId===rowTitleEditSessionId))
 }
 
-function syncRowTitleEditorUI(){
-  const input=findRowTitleInput();
-  const row=input?.parentNode||list?.querySelector?.('.is-row-editing');
-  if(!row)return;
-  if(input)input.disabled=rowTitleEditSaving;
-  const saveBtn=row.querySelector?.('.row-title-save')||list?.querySelector?.('#row-title-save')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-save'):null);
-  const cancelBtn=row.querySelector?.('.row-title-cancel')||list?.querySelector?.('#row-title-cancel')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-cancel'):null);
-  const resetBtn=row.querySelector?.('.row-title-reset')||list?.querySelector?.('#row-title-reset')||(typeof document!=='undefined'&&typeof document.getElementById==='function'?document.getElementById('row-title-reset'):null);
-  const errEl=row.querySelector?.('.row-title-error');
-  if(saveBtn){
-    saveBtn.disabled=rowTitleEditSaving;
-    saveBtn.textContent=rowTitleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存')
-  }
-  if(cancelBtn)cancelBtn.disabled=rowTitleEditSaving;
-  if(resetBtn)resetBtn.disabled=rowTitleEditSaving;
-  if(errEl){
-    errEl.textContent=rowTitleEditError;
-    errEl.hidden=!rowTitleEditError
-  }
-}
-
-function startRowTitleEdit(id){
+function startRowTitleEdit(id,previousInput=null){
   const task=tasks.find(x=>x.session_id===id);
-  if(!task||task.is_draft_creating)return;
+  if(!task||task.is_draft_creating||sessionMutationBusy(pendingTitleOverrides,id))return;
   if(typeof cancelTitleEdit==='function')cancelTitleEdit(true);
   closeSwipeRow();
   rowTitleEditRequestId++;
-  rowTitleEditSessionId=task.session_id;
-  rowTitleEditDraft=typeof initialCustomTitleDraft==='function'?initialCustomTitleDraft(task):cleanTaskTitle(task);
-  rowTitleEditSaving=false;
-  rowTitleEditError='';
+  rowTitleEditSessionId=id;
+  const failed=failedSessionTitleDrafts.get(archiveOverrideKey(archiveScope(),id));
+  rowTitleEditDraft=failed?.value??(typeof initialCustomTitleDraft==='function'?initialCustomTitleDraft(task):cleanTaskTitle(task));
+  rowTitleEditError=failed?.error||'';
+  restoredRowTitleInput=previousInput;
   listSignature='';
   renderList(false,true);
+  restoredRowTitleInput=null;
   const input=findRowTitleInput();
-  if(input){
-    input.focus?.();
-    input.select?.()
-  }
+  input?.focus?.();
+  if(!failed)input?.select?.()
 }
 
 function cancelRowTitleEdit(rerender=true){
-  const hadEdit=!!rowTitleEditSessionId||rowTitleEditSaving||!!rowTitleEditError;
+  const hadEdit=!!rowTitleEditSessionId;
   rowTitleEditRequestId++;
   rowTitleEditSessionId=null;
   rowTitleEditDraft='';
-  rowTitleEditSaving=false;
   rowTitleEditError='';
   if(!hadEdit||!rerender)return;
   listSignature='';
   renderList()
 }
 
-async function saveRowCustomTitle(sessionId,nextTitle){
-  const id=sessionId;
-  if(!id||rowTitleEditSaving)return false;
-  const reqId=++rowTitleEditRequestId;
-  rowTitleEditSaving=true;
-  rowTitleEditError='';
-  syncRowTitleEditorUI();
-  try{
-    await persistSessionCustomTitle(id,nextTitle);
-    if(reqId===rowTitleEditRequestId){
-      rowTitleEditSaving=false;
-      rowTitleEditSessionId=null;
-      rowTitleEditDraft='';
-      rowTitleEditError=''
-    }
-    listSignature='';
-    renderList();
-    if(typeof showTask==='function'&&selected===id)showTask();
-    return true
-  }catch(e){
-    if(reqId===rowTitleEditRequestId){
-      rowTitleEditSaving=false;
-      rowTitleEditError=uiText('detail.renameFailed','重命名失败：{error}',{error:e?.message||'请稍后重试'});
-      syncRowTitleEditorUI()
-    }
-    return false
-  }
+function saveRowCustomTitle(id,nextTitle){
+  const input=findRowTitleInput();
+  const generation=typeof selectionGeneration==='undefined'?null:selectionGeneration;
+  let requestId;
+  return persistSessionCustomTitle(id,nextTitle,{
+    draft:input?.value??(rowTitleEditSessionId===id?rowTitleEditDraft:nextTitle),
+    onStart:()=>{
+      cancelRowTitleEdit(false);
+      requestId=rowTitleEditRequestId
+    },
+    onError:()=>{
+      if(requestId===rowTitleEditRequestId&&(generation===null||generation===selectionGeneration)&&
+        (!input||visibleTasks().some(task=>task.session_id===id)))startRowTitleEdit(id,input)
+    },
+  })
 }
 
 function submitRowTitleEdit(){
-  if(!rowTitleEditSessionId||rowTitleEditSaving)return;
-  const input=findRowTitleInput();
-  const nextTitle=input?input.value:rowTitleEditDraft;
-  rowTitleEditDraft=nextTitle;
-  saveRowCustomTitle(rowTitleEditSessionId,nextTitle)
+  if(!rowTitleEditSessionId)return;
+  saveRowCustomTitle(rowTitleEditSessionId,findRowTitleInput()?.value??rowTitleEditDraft)
 }
 
 function resetRowTitleEdit(){
-  if(!rowTitleEditSessionId||rowTitleEditSaving)return;
-  saveRowCustomTitle(rowTitleEditSessionId,'')
+  if(rowTitleEditSessionId)saveRowCustomTitle(rowTitleEditSessionId,'')
 }
 
 function rowTitleEditorNode(task){
@@ -122,38 +85,37 @@ function rowTitleEditorNode(task){
   row.dataset.sessionId=task.session_id;
   row.setAttribute?.('role','group');
   row.setAttribute?.('aria-label',uiText('sidebar.renameTitle','重命名此会话'));
-  const input=document.createElement('input');
-  input.type='text';
-  input.className='row-title-input';
-  input.id='row-title-input';
-  input.maxLength=120;
-  input.setAttribute?.('maxlength','120');
-  input.dataset.sessionId=task.session_id;
-  input.placeholder=uiText('detail.renamePlaceholder','输入会话名称（留空恢复默认）');
-  input.setAttribute?.('aria-label',uiText('detail.renameTitle','重命名会话'));
+  const input=restoredRowTitleInput||document.createElement('input');
+  if(!restoredRowTitleInput){
+    input.type='text';
+    input.className='row-title-input';
+    input.id='row-title-input';
+    input.maxLength=120;
+    input.dataset.sessionId=task.session_id;
+    input.placeholder=uiText('detail.renamePlaceholder','输入会话名称（留空恢复默认）');
+    input.setAttribute?.('aria-label',uiText('detail.renameTitle','重命名会话'));
+    input.addEventListener('input',()=>{rowTitleEditDraft=input.value});
+    input.addEventListener('keydown',event=>{
+      if(event.key==='Enter'){
+        if(event.isComposing||event.keyCode===229)return;
+        event.preventDefault();
+        event.stopPropagation();
+        submitRowTitleEdit()
+      }else if(event.key==='Escape'){
+        event.preventDefault();
+        event.stopPropagation();
+        cancelRowTitleEdit(true)
+      }
+    });
+  }
   input.value=rowTitleEditDraft;
-  input.disabled=rowTitleEditSaving;
-  input.addEventListener('input',()=>{rowTitleEditDraft=input.value});
-  input.addEventListener('keydown',event=>{
-    if(event.key==='Enter'){
-      if(event.isComposing||event.keyCode===229)return;
-      event.preventDefault();
-      event.stopPropagation();
-      submitRowTitleEdit()
-    }else if(event.key==='Escape'){
-      event.preventDefault();
-      event.stopPropagation();
-      cancelRowTitleEdit(true)
-    }
-  });
   const actions=document.createElement('div');
   actions.className='row-title-actions';
   const saveBtn=document.createElement('button');
   saveBtn.type='button';
   saveBtn.id='row-title-save';
   saveBtn.className='row-title-btn primary row-title-save';
-  saveBtn.textContent=rowTitleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存');
-  saveBtn.disabled=rowTitleEditSaving;
+  saveBtn.textContent=uiText('common.save','保存');
   saveBtn.addEventListener('click',event=>{
     event.preventDefault();
     event.stopPropagation();
@@ -164,7 +126,6 @@ function rowTitleEditorNode(task){
   cancelBtn.id='row-title-cancel';
   cancelBtn.className='row-title-btn row-title-cancel';
   cancelBtn.textContent=uiText('common.cancel','取消');
-  cancelBtn.disabled=rowTitleEditSaving;
   cancelBtn.addEventListener('click',event=>{
     event.preventDefault();
     event.stopPropagation();
@@ -177,7 +138,6 @@ function rowTitleEditorNode(task){
     resetBtn.id='row-title-reset';
     resetBtn.className='row-title-btn reset row-title-reset';
     resetBtn.textContent=uiText('detail.renameReset','恢复默认');
-    resetBtn.disabled=rowTitleEditSaving;
     resetBtn.addEventListener('click',event=>{
       event.preventDefault();
       event.stopPropagation();
@@ -446,7 +406,6 @@ function listRow(task){
     sRead.addEventListener('click',event=>{
       event.preventDefault();
       event.stopPropagation();
-      sRead.disabled=true;
       closeSwipeRow(wrap);
       markRead(task.session_id)
     });
@@ -526,7 +485,6 @@ function listRow(task){
       read.addEventListener('click',event=>{
         event.preventDefault();
         event.stopPropagation();
-        read.disabled=true;
         markRead(task.session_id)
       });
       actions.append(read)
@@ -535,7 +493,9 @@ function listRow(task){
     if(pinSupported){
       const pin=document.createElement('button');
       pin.type='button';
-      pin.className='row-pin'+(task.pinned?' is-pinned':'');
+      pin.disabled=sessionMutationBusy(pendingPinOverrides,task.session_id);
+      pin.className='row-pin'+(task.pinned?' is-pinned':'')+(pin.disabled?' is-action-busy':'');
+      pin.setAttribute?.('aria-busy',String(pin.disabled));
       pin.setAttribute?.('aria-pressed',String(!!task.pinned));
       pin.title=task.pinned?uiText('sidebar.unpinTitle','取消置顶此会话'):uiText('sidebar.pinTitle','置顶此会话到列表顶部');
       pin.setAttribute?.('aria-label',task.pinned?uiText('sidebar.unpin','取消置顶'):uiText('sidebar.pin','置顶'));
@@ -543,13 +503,14 @@ function listRow(task){
       pin.addEventListener('click',event=>{
         event.preventDefault();
         event.stopPropagation();
-        setPinned(task.session_id,!task.pinned,pin)
+        setPinned(task.session_id,!task.pinned)
       });
       actions.append(pin)
     }
     const rename=document.createElement('button');
     rename.type='button';
-    rename.className='row-rename';
+    rename.disabled=sessionMutationBusy(pendingTitleOverrides,task.session_id);
+    rename.className='row-rename'+(rename.disabled?' is-action-busy':'');
     rename.textContent=uiText('sidebar.rename','改名');
     rename.title=uiText('sidebar.renameTitle','重命名此会话');
     rename.addEventListener('click',event=>{
@@ -839,36 +800,130 @@ function visibleTasks(){
   return pool
 }
 
-async function setPinned(id,pinned,button){
-  const task=tasks.find(x=>x.session_id===id);
-  if(!task||task.is_draft_creating)return;
-  if(button)button.disabled=true;
-  try{
-    const response=await fetch('/api/sessions/'+id+'/pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pinned})});
-    if(response.status===404||response.status===405){
-      if(typeof Tatai!=='undefined'&&Tatai.capabilities)Tatai.capabilities.set({pin:false});
-      listSignature='';
-      renderList();
-      if(typeof showTask==='function'&&selected===id)showTask();
-      return
+const pendingPinOverrides=new Map(),pendingTitleOverrides=new Map();
+const SESSION_MUTATION_SETTLE_MS=5000;
+
+function sessionMutationBusy(overrides,id){
+  const entry=overrides.get(archiveOverrideKey(archiveScope(),id));
+  return !!entry&&!entry.settled
+}
+
+function applySessionListOverrides(items,{scope=archiveScope(),authoritative=true,startedAt=Date.now()}={}){
+  let visible=applyPendingArchiveOverrides(items,{scope,authoritative});
+  for(const overrides of [pendingPinOverrides,pendingTitleOverrides]){
+    for(const [key,entry] of overrides){
+      if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)overrides.delete(key);
     }
-    if(!response.ok)throw Error(response.status===403?uiText('sidebar.pinGatewayDenied','看板网关未放行置顶，请更新网关'):'HTTP '+response.status);
-    let data={};
-    try{data=await readJson(response)}catch(e){}
-    if(task){
-      task.pinned=pinned;
-      if(pinned)task.pinned_at=typeof data.pinned_at==='number'?data.pinned_at:Date.now()/1000;
-      else delete task.pinned_at
-    }
-    listSignature='';
-    renderList();
-    if(typeof showTask==='function'&&selected===id)showTask()
-  }catch(e){
-    if(button)button.disabled=false;
-    showListNotice(uiText(pinned?'sidebar.pinFailed':'sidebar.unpinFailed',(pinned?'置顶':'取消置顶')+'失败：{error}',{error:e.message}))
-  }finally{
-    if(button)button.disabled=false
+    visible=visible.map(task=>{
+      if(!task)return task;
+      const key=archiveOverrideKey(scope,task.session_id);
+      const entry=overrides.get(key);
+      if(!entry)return task;
+      if(authoritative&&entry.settled&&entry.matches(task,entry.patch)){
+        overrides.delete(key);
+        return task
+      }
+      return {...task,...entry.patch}
+    })
   }
+  return typeof applyMarkedReadStamps==='function'?applyMarkedReadStamps(visible,scope,authoritative,startedAt):visible
+}
+
+function reportSessionMutationError(message,scope){
+  const toast=globalThis.Tatai?.toast;
+  if(archiveScope()===scope||typeof toast?.show!=='function')showListNotice(message);
+  toast?.show?.(message,'error')
+}
+
+function updateComputerSnapshotTask(scope,id,update){
+  if(typeof computerSnapshots==='undefined'||typeof computerCacheScope!=='function')return;
+  for(const [computer,snapshot] of computerSnapshots){
+    if(computerCacheScope(computer)!==scope)continue;
+    const task=snapshot.tasks?.find(item=>item?.session_id===id);
+    if(task)update(task)
+  }
+}
+
+function renderListPreservingTitleInput(){
+  const input=isRowTitleEditMounted()?findRowTitleInput():null;
+  if(!input){renderList();return}
+  const focused=typeof document!=='undefined'&&document.activeElement===input;
+  const {selectionStart,selectionEnd,selectionDirection}=input;
+  rowTitleEditDraft=input.value;
+  restoredRowTitleInput=input;
+  try{renderList(false,true)}finally{restoredRowTitleInput=null}
+  if(focused&&findRowTitleInput()===input){
+    input.focus?.({preventScroll:true});
+    input.setSelectionRange?.(selectionStart,selectionEnd,selectionDirection)
+  }
+}
+
+function renderSessionMutation(id){
+  listSignature='';
+  renderListPreservingTitleInput();
+  if(typeof showTask==='function'&&selected===id)showTask()
+}
+
+async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,onError){
+  const scope=archiveScope(),key=archiveOverrideKey(scope,id);
+  const task=tasks.find(item=>item.session_id===id);
+  if(!task||task.is_draft_creating||sessionMutationBusy(overrides,id))return false;
+  const previous=overrides.get(key);
+  const patch=makePatch(task);
+  const confirmed=Object.fromEntries(Object.keys(patch).map(field=>[field,task[field]]));
+  const entry={scope,patch,confirmed,matches,settled:false,expiresAt:Infinity};
+  overrides.set(key,entry);
+  const sendRequest=archiveRequest();
+  const signal=globalThis.AbortSignal?.timeout?.(20000);
+  const request=(url,options)=>sendRequest(url,{...options,signal});
+  const activeTask=()=>archiveScope()===scope?tasks.find(item=>item.session_id===id):null;
+  onStart?.();
+  Object.assign(task,patch);
+  renderSessionMutation(id);
+  try{
+    entry.patch=await send(request,patch,scope);
+  }catch(error){
+    if(previous&&Date.now()<previous.expiresAt)overrides.set(key,previous);
+    else overrides.delete(key);
+    const current=activeTask();
+    if(current)Object.assign(current,confirmed);
+    if(archiveScope()===scope)renderSessionMutation(id);
+    onError(signal?.aborted?Error('请求超时，请重试'):error,scope);
+    return false
+  }
+  entry.confirmed=entry.patch;
+  entry.settled=true;
+  entry.expiresAt=Date.now()+SESSION_MUTATION_SETTLE_MS;
+  updateComputerSnapshotTask(scope,id,item=>Object.assign(item,entry.patch));
+  const current=activeTask();
+  if(current)Object.assign(current,entry.patch);
+  if(archiveScope()===scope)renderSessionMutation(id);
+  return true
+}
+
+function setPinned(id,pinned){
+  return changeSessionFields(
+    id,pendingPinOverrides,
+    ()=>({pinned,pinned_at:pinned?Date.now()/1000:undefined}),
+    (task,patch)=>!!task.pinned===patch.pinned,
+    async(request,patch,scope)=>{
+      const response=await request('/api/sessions/'+id+'/pin',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pinned})
+      });
+      if(response.status===404||response.status===405){
+        if(archiveScope()===scope&&typeof Tatai!=='undefined'&&Tatai.capabilities)Tatai.capabilities.set({pin:false});
+        throw Error('当前设备不支持置顶')
+      }
+      if(!response.ok)throw Error(response.status===403?uiText('sidebar.pinGatewayDenied','看板网关未放行置顶，请更新网关'):'HTTP '+response.status);
+      let data={};
+      try{data=await readJson(response)}catch(e){}
+      return {...patch,pinned_at:pinned&&typeof data.pinned_at==='number'?data.pinned_at:patch.pinned_at}
+    },
+    null,(error,scope)=>reportSessionMutationError(uiText(
+      pinned?'sidebar.pinFailed':'sidebar.unpinFailed',
+      (pinned?'置顶':'取消置顶')+'失败：{error}',{error:error.message}
+    ),scope)
+  )
 }
 
 const pendingArchiveOverrides=new Map();
@@ -901,11 +956,15 @@ function applyPendingArchiveOverrides(list,{scope=archiveScope(),authoritative=t
   })
 }
 
+// Used by all list snapshot writers, including the draft creation path.
 function archiveSnapshotTasks(list,scope=archiveScope()){
   return list.map(task=>{
     if(!task)return task;
-    const entry=pendingArchiveOverrides.get(archiveOverrideKey(scope,task.session_id));
-    return {...task,board_archived:entry?.confirmed.archived??task.board_archived}
+    const key=archiveOverrideKey(scope,task.session_id);
+    const entry=pendingArchiveOverrides.get(key);
+    const snapshot={...task,board_archived:entry?.confirmed.archived??task.board_archived,
+      ...pendingPinOverrides.get(key)?.confirmed,...pendingTitleOverrides.get(key)?.confirmed};
+    return typeof confirmedReadSnapshot==='function'?confirmedReadSnapshot(snapshot,scope):snapshot
   })
 }
 
@@ -1013,6 +1072,33 @@ async function setProjectArchived(items,archived,button){
   }
 }
 
+const readAllPendingScopes=new Set();
+
+async function markAllVisibleRead(unread,button){
+  const scope=archiveScope();
+  if(readAllPendingScopes.has(scope))return;
+  readAllPendingScopes.add(scope);
+  setReadAllButtonBusy(button,true);
+  const requests=unread.map(task=>markRead(task.session_id,{quiet:true,redraw:false}));
+  redrawMarkedReads();
+  const results=await Promise.all(requests);
+  readAllPendingScopes.delete(scope);
+  if(archiveScope()===scope){
+    setReadAllButtonBusy(button,false);
+    listSignature='';
+    redrawMarkedReads()
+  }
+  const failed=results.filter(ok=>!ok).length;
+  if(failed)reportSessionMutationError(failed+' 条会话标为已读失败，请重试',scope)
+}
+
+function setReadAllButtonBusy(button,pending){
+  button.disabled=pending;
+  button.classList?.toggle?.('is-action-busy',pending);
+  button.setAttribute?.('aria-busy',String(pending));
+  button.textContent=pending?'正在标为已读…':'全部已读'
+}
+
 function listTools(){
   const pool=unarchivedPool(),byHost=new Map();
   for(const t of pool){
@@ -1057,16 +1143,14 @@ function listTools(){
   if(quickSlot){
     const items=[];
     const unread=visibleTasks().filter(task=>task.unread);
-    if(unread.length){
+    const readingAll=readAllPendingScopes.has(archiveScope());
+    if(unread.length||readingAll){
       const b=document.createElement('button');
       b.type='button';
       b.className='read-all';
-      b.textContent='全部已读';
-      b.title='将当前列表中的 '+unread.length+' 条未读会话标为已读';
-      b.addEventListener('click',async()=>{
-        b.disabled=true;
-        await Promise.all(unread.map(task=>markRead(task.session_id)))
-      });
+      setReadAllButtonBusy(b,readingAll);
+      b.title=readingAll?b.textContent:'将当前列表中的 '+unread.length+' 条未读会话标为已读';
+      b.addEventListener('click',()=>markAllVisibleRead(visibleTasks().filter(task=>task.unread),b));
       items.push(b)
     }
     if(listMode==='project'&&statusFilter!=='archived'){
@@ -1231,7 +1315,6 @@ function renderList(restoring=false,force=false){
     rowTitleEditRequestId++;
     rowTitleEditSessionId=null;
     rowTitleEditDraft='';
-    rowTitleEditSaving=false;
     rowTitleEditError=''
   }
   if(!force&&isRowTitleEditMounted())return;

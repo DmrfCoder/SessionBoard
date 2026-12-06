@@ -6,35 +6,50 @@ function initialCustomTitleDraft(task){
     :cleanTaskTitle(task)
 }
 
-async function persistSessionCustomTitle(id,nextTitle){
+const failedSessionTitleDrafts=new Map();
+
+function persistSessionCustomTitle(id,nextTitle,{draft=nextTitle,onStart,onError}={}){
   const normalized=String(nextTitle??'').replace(/\s+/g,' ').trim().slice(0,120);
-  let response=await fetch('/api/sessions/'+id+'/title',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:normalized})});
-  if(response.status===403){
-    response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({custom_title:normalized,mark_read:false})});
-  }
-  let data={};
-  try{
-    data=typeof readJson==='function'?await readJson(response):JSON.parse(await response.text())
-  }catch(e){
-    if(!response.ok)throw e
-  }
-  if(!response.ok){
-    throw Error(data?.error||(typeof responseProblem==='function'?responseProblem(response.status):'HTTP '+response.status))
-  }
-  const target=typeof tasks!=='undefined'&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  if(target){
-    if(Object.prototype.hasOwnProperty.call(data,'custom_title')){
-      target.custom_title=data.custom_title||null;
-      if(typeof data.auto_title==='string')target.auto_title=data.auto_title;
-      if(typeof data.title==='string')target.title=data.title
-    }else{
-      const autoTitle=typeof target.auto_title==='string'?target.auto_title:(target.title||'');
-      target.auto_title=autoTitle;
-      target.custom_title=normalized||null;
-      target.title=normalized||autoTitle
+  const key=archiveOverrideKey(archiveScope(),id);
+  return changeSessionFields(
+    id,pendingTitleOverrides,
+    task=>{
+      const autoTitle=typeof task.auto_title==='string'?task.auto_title:(task.title||'');
+      return {auto_title:autoTitle,custom_title:normalized||null,title:normalized||autoTitle}
+    },
+    (task,patch)=>(task.custom_title||null)===patch.custom_title,
+    async(request,patch)=>{
+      const headers={'Content-Type':'application/json'};
+      let response=await request('/api/sessions/'+id+'/title',{
+        method:'POST',headers,body:JSON.stringify({title:normalized})
+      });
+      if(response.status===403){
+        response=await request('/api/sessions/'+id+'/read',{
+          method:'POST',headers,body:JSON.stringify({custom_title:normalized,mark_read:false})
+        })
+      }
+      let data={};
+      try{
+        data=(typeof readJson==='function'?await readJson(response):JSON.parse(await response.text()))||{}
+      }catch(e){}
+      if(!response.ok){
+        throw Error(data.error||(typeof responseProblem==='function'?responseProblem(response.status):'HTTP '+response.status))
+      }
+      const customTitle=Object.prototype.hasOwnProperty.call(data,'custom_title')?data.custom_title||null:patch.custom_title;
+      const autoTitle=typeof data.auto_title==='string'?data.auto_title:patch.auto_title;
+      return {auto_title:autoTitle,custom_title:customTitle,title:typeof data.title==='string'?data.title:customTitle||autoTitle}
+    },
+    ()=>{
+      failedSessionTitleDrafts.delete(key);
+      onStart?.()
+    },
+    (failure,scope)=>{
+      const error=uiText('detail.renameFailed','重命名失败：{error}',{error:failure.message||'请稍后重试'});
+      failedSessionTitleDrafts.set(key,{value:draft,error});
+      reportSessionMutationError(error,scope);
+      if(scope===archiveScope())onError?.()
     }
-  }
-  return {normalized,data,target}
+  )
 }
 
 function cleanTaskTitle(task){

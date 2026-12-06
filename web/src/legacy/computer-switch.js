@@ -56,7 +56,8 @@ function captureComputerSnapshot(compId){
   if(tasksOwnerComputerId&&tasksOwnerComputerId!==compId)return;
   if(!tasksOwnerComputerId&&(!Array.isArray(tasks)||!tasks.length))return;
   const prevSnap=computerSnapshots.get(compId);
-  const realTasks=tasks.filter(task=>!task.is_draft_creating);
+  const confirmedTasks=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
+  const realTasks=confirmedTasks.filter(task=>!task.is_draft_creating);
   const scope=computerCacheScope(compId);
   // A cached view is not proof that the server has confirmed a newly created session.
   const pendingIds=typeof pendingNewSessions!=='undefined'
@@ -234,6 +235,7 @@ async function syncBackgroundComputer(compId){
     do{
       entry.again=false;
       if(entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
+      const startedAt=Date.now();
       const res=await transport.request('/api/sessions',{method:'GET',cache:'no-store'});
       if(!res?.ok||entry.stopped||Tatai.computers?.activeId?.()===compId||Tatai.computers?.transportFor?.(compId)!==transport)break;
       const data=await res.json();
@@ -242,8 +244,8 @@ async function syncBackgroundComputer(compId){
       const prev=computerSnapshots.get(compId);
       const sessions=data.sessions;
       const compScope=computerCacheScope(compId);
-      let visible=typeof applyPendingArchiveOverrides==='function'
-        ?applyPendingArchiveOverrides(sessions,{scope:compScope})
+      let visible=typeof applySessionListOverrides==='function'
+        ?applySessionListOverrides(sessions,{scope:compScope,startedAt})
         :sessions;
       if(typeof applyPendingNewSessions==='function'){
         visible=applyPendingNewSessions(visible,{scope:compScope,authoritative:true});
@@ -252,9 +254,13 @@ async function syncBackgroundComputer(compId){
       const nextSelected=prev?.selected&&visible.some(x=>x&&x.session_id===prev.selected)
         ?prev.selected
         :(visible.find(x=>x&&!x.board_archived)?.session_id||visible[0]?.session_id||null);
+      const visibleById=new Map(visible.map(task=>[task.session_id,task]));
+      const snapshotTasks=sessions.map(task=>visibleById.get(task.session_id)||task);
+      const confirmed=typeof archiveSnapshotTasks==='function'
+        ?archiveSnapshotTasks(snapshotTasks,compScope):snapshotTasks.map(task=>({...task}));
       const nextSnap={
         ...(prev||{}),
-        tasks:sessions.map(t=>({...t})),
+        tasks:confirmed,
         selected:nextSelected,
         hostFilter:prev?.hostFilter||'all',
         statusFilter:prev?.statusFilter||'all',
@@ -272,7 +278,7 @@ async function syncBackgroundComputer(compId){
       };
       computerSnapshots.set(compId,nextSnap);
       if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'&&typeof computerCacheScope==='function'){
-        boardSnapshotCache.save(computerCacheScope(compId),{tasks:sessions,selected:nextSelected,installedHosts:data.installed_hosts||null});
+        boardSnapshotCache.save(compScope,{tasks:confirmed,selected:nextSelected,installedHosts:data.installed_hosts||null});
       }
       if(typeof Tatai!=='undefined'&&typeof Tatai.computers?.reportMetrics==='function'){
         Tatai.computers.reportMetrics(compId,metrics);
@@ -398,6 +404,7 @@ function handleComputerSwitched(detail){
     captureComputerSnapshot(prevId);
   }
   computerSwitchGen++;
+  const epoch=currentComputerEpoch();
 
   // Hand off live background sync: nextId becomes foreground, prevId moves into live background sync.
   stopBackgroundSync(nextId);
@@ -412,6 +419,8 @@ function handleComputerSwitched(detail){
   eventSource=null;
   liveEvents=false;
   messagesAbort?.abort?.();
+  if(typeof abortFollowupFetch==='function')abortFollowupFetch();
+  if(typeof abortConfirmationFetch==='function')abortConfirmationFetch();
   messagesAbort=null;
   messagesBusy=null;
   messagesAgain=false;
@@ -440,8 +449,6 @@ function handleComputerSwitched(detail){
   if(typeof queuedMessages!=='undefined')queuedMessages=[];
   if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
   if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
-  readingIds.clear();
-  if(typeof markedReadStamps!=='undefined'&&markedReadStamps?.clear)markedReadStamps.clear();
 
   let snap=computerSnapshots.get(nextId);
   if(!snap&&nextId&&typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.load==='function'&&typeof computerCacheScope==='function'){
@@ -465,7 +472,7 @@ function handleComputerSwitched(detail){
   }
   const targetScope=activeComputerScope();
   let cachedTasks=snap?.tasks.map(t=>({...t}))||[];
-  if(typeof applyPendingArchiveOverrides==='function')cachedTasks=applyPendingArchiveOverrides(cachedTasks,{scope:targetScope,authoritative:false});
+  if(typeof applySessionListOverrides==='function')cachedTasks=applySessionListOverrides(cachedTasks,{scope:targetScope,authoritative:false});
   if(typeof applyPendingNewSessions==='function')cachedTasks=applyPendingNewSessions(cachedTasks,{scope:targetScope,authoritative:false});
   const hasWarmSnap=Boolean(snap||cachedTasks.length);
   const isFreshSnap=Boolean(snap&&snap.syncedAt>0&&(Date.now()-snap.syncedAt)<BG_FRESH_MS);
@@ -570,6 +577,7 @@ function handleComputerSwitched(detail){
   schedulePoll();
   if(!isFreshSnap){
     Promise.resolve(refresh()).finally(()=>{
+      if(!isCurrentComputerEpoch(epoch))return;
       clearTimeout(computerSwitchTimer);
       $('shell')?.classList?.remove?.('is-computer-switching');
     });

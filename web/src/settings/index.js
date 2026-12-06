@@ -44,6 +44,7 @@ export function createSettings({
   let navButtons = new Map();
   let activeTabId = remoteNow() ? 'permissions' : 'hosts';
   let activeController = null;
+  let tabRequests = null;
   let isOpen = false;
   let keydownHandler = null;
   let lastAutoRefreshAt = 0;
@@ -64,9 +65,21 @@ export function createSettings({
       || doc.documentElement;
   }
 
-  function makeTabController(tabId) {
+  function makeTabController(tabId, signal) {
+    const transport = net?.transport;
+    const sameComputer = () => net?.transport === transport;
     const common = {
-      net,
+      net: {
+        transport,
+        settingsSignal: signal,
+        request(path, init = {}) {
+          if (!sameComputer()) throw new DOMException('已切换电脑', 'AbortError');
+          return net.request(path, {
+            signal: !init.method || init.method === 'GET' ? signal : undefined,
+            ...init,
+          });
+        },
+      },
       i18n,
       doc,
       isRelay: remoteNow(),
@@ -74,18 +87,18 @@ export function createSettings({
     };
     switch (tabId) {
       case 'hosts':
-        return createHostsTab({...common, onHealthChanged: (h) => hooks.onHealthChanged?.(h)});
+        return createHostsTab({...common, onHealthChanged: (h) => { if (!signal.aborted && sameComputer()) hooks.onHealthChanged?.(h); }});
       case 'teams':
         return createTeamsTab(common);
       case 'permissions':
-        return createPermissionsTab({...common, onPermissionsSaved: (s) => hooks.onPermissionsSaved?.(s)});
+        return createPermissionsTab({...common, onPermissionsSaved: (s) => { if (sameComputer()) hooks.onPermissionsSaved?.(s); }});
       case 'remote':
         return createRemoteTab({
           ...common,
           setIntervalFn,
           clearIntervalFn,
           copyText,
-          onPairingCountChanged: (n) => hooks.onPairingCountChanged?.(n),
+          onPairingCountChanged: (n) => { if (!signal.aborted && sameComputer()) hooks.onPairingCountChanged?.(n); },
         });
       case 'feishu':
         return createFeishuTab({
@@ -95,7 +108,7 @@ export function createSettings({
           copyText,
         });
       case 'storage':
-        return createStorageTab({...common, onDataCleared: (d) => hooks.onDataCleared?.(d)});
+        return createStorageTab({...common, onDataCleared: (d) => { if (sameComputer()) hooks.onDataCleared?.(d); }});
       case 'about':
         return createAboutTab({
           ...common,
@@ -117,10 +130,12 @@ export function createSettings({
       else btn.classList.remove('active');
       btn.setAttribute('aria-selected', id === activeTabId ? 'true' : 'false');
     }
+    tabRequests?.abort();
     if (activeController && typeof activeController.destroy === 'function') {
       activeController.destroy();
     }
-    activeController = makeTabController(activeTabId);
+    tabRequests = new AbortController();
+    activeController = makeTabController(activeTabId, tabRequests.signal);
     if (bodyEl) {
       clear(bodyEl);
       const panel = el(doc, 'div', {className: 'cn-tab-panel', dataset: {tabPanel: activeTabId}});
@@ -235,10 +250,12 @@ export function createSettings({
   function close() {
     if (!isOpen) return;
     isOpen = false;
+    tabRequests?.abort();
     if (activeController && typeof activeController.destroy === 'function') {
       activeController.destroy();
     }
     activeController = null;
+    tabRequests = null;
     if (keydownHandler) {
       doc.removeEventListener?.('keydown', keydownHandler);
       keydownHandler = null;
@@ -266,7 +283,7 @@ export function createSettings({
       if (now - lastAutoRefreshAt < 2500) return Promise.resolve();
       lastAutoRefreshAt = now;
       if (activeTabId === 'permissions' || activeTabId === 'feishu') return Promise.resolve();
-      return activeController.refresh();
+      return activeController.refresh({background: true});
     },
   };
 }

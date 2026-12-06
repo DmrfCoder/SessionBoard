@@ -11,6 +11,8 @@
 //   unlock screen;
 // - keeps /pair#v=1&a=...&s=... compatible for direct link/QR tests.
 
+import {createOnboarding} from './onboarding/index.js';
+import {createToast} from './toast.js';
 import { createApprovals } from './approvals/index.js';
 import { createCapabilities } from './capabilities.js';
 import { mountComputerSwitcher } from './computers/switcher.js';
@@ -125,14 +127,17 @@ if (!isShareRoute) {
   });
 }
 
+const toast = createToast({document: doc});
 const settings = createSettings({
+  onNotify: toast.show,
   net,
   i18n,
   isRelay: true,
   activeComputerName: () => pool?.active?.()?.name || '',
   document: doc,
 });
-const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc});
+const health = createHealth({net, i18n, isRelay: true, capabilities, document: doc, onNotify: toast.show})
+const onboarding = createOnboarding({net, i18n, isRelay: true, document: doc, onNotify: toast.show});
 const tabBadge = createTabBadge({document: doc, window: win, basePath: relayBase});
 
 const shareGuestState = isShareRoute
@@ -165,6 +170,7 @@ if (isShareRoute) {
 const mermaid = createMermaidRenderer({window: win, document: doc});
 win.Tatai = {
   capabilities,
+  toast,
   net,
   computers: pool,
   shell: {mode: isShareRoute ? 'share' : 'relay', strictCsp: true},
@@ -180,6 +186,7 @@ win.Tatai = {
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
+  onboarding,
   quotaUsage: createQuotaUsage({net, document: doc}),
   tabBadge,
 };
@@ -203,6 +210,10 @@ win.addEventListener('pagehide', (event) => {
     switcherMount?.dispose?.();
     approvals.dispose();
     mermaid.dispose();
+    settings.close();
+    health.destroy();
+    onboarding.close();
+    toast.dispose();
     if (pool) pool.dispose();
     else primaryTransport.dispose();
   }

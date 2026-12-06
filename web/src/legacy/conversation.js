@@ -459,35 +459,105 @@ function renderConversation(){
 }
 
 const markedReadStamps=new Map();
+const READ_SETTLE_MS=5000;
+let scopedReadChannel;
 
-async function markRead(id){
-  if(!id)return;
-  const inflight=typeof readingIds!=='undefined'?readingIds:null;
-  if(inflight?.has(id))return;
-  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  const stamp=task?.content_stamp||null,wasUnread=!!task?.unread;
-  inflight?.add(id);
-  if(task&&task.unread){
-    task.unread=false;
-    if(typeof renderList==='function')renderList()
+function readScope(){
+  return typeof activeComputerScope==='function'?activeComputerScope():''
+}
+
+function readMatches(task,entry){
+  return !!task&&task.status===entry.status&&(task.content_stamp||null)===entry.stamp
+}
+
+function applyMarkedReadStamps(items,scope=readScope(),authoritative=true,startedAt=Date.now()){
+  for(const [key,entry] of markedReadStamps){
+    if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)markedReadStamps.delete(key);
   }
-  let ok=false;
-  try{
-    const response=await fetch('/api/sessions/'+id+'/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-    ok=!!response?.ok
-  }catch(e){}finally{
-    inflight?.delete(id)
-  }
-  const current=Array.isArray(tasks)?tasks.find(x=>x.session_id===id):null;
-  if(ok){
-    if(stamp)markedReadStamps.set(id,stamp);
-    if(typeof broadcastSessionRead==='function')broadcastSessionRead(id,stamp);
-    if(current&&current.unread&&(!stamp||current.content_stamp===stamp)){
-      current.unread=false;
-      if(typeof renderList==='function')renderList()
+  return items.map(task=>{
+    if(!task)return task;
+    const key=scope+task.session_id;
+    const entry=markedReadStamps.get(key);
+    if(!entry)return task;
+    if(authoritative&&entry.settled&&(!readMatches(task,entry)||!task.unread)){
+      markedReadStamps.delete(key);
+      return task
     }
-  }else if(wasUnread&&current&&current.status==='completed'){
-    current.unread=true;
-    if(typeof renderList==='function')renderList()
-  }
+    return task.unread&&readMatches(task,entry)?{...task,unread:false}:task
+  })
+}
+
+function confirmedReadSnapshot(task,scope=readScope()){
+  const entry=task&&markedReadStamps.get(scope+task.session_id);
+  if(!entry||!readMatches(task,entry))return task;
+  return {...task,unread:entry.settled?false:entry.wasUnread}
+}
+
+function redrawMarkedReads(){
+  if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
+  if(typeof renderListPreservingTitleInput==='function')renderListPreservingTitleInput();
+  else if(typeof renderList==='function')renderList()
+}
+
+function syncScopedSessionReads(){
+  if(scopedReadChannel||typeof BroadcastChannel!=='function')return scopedReadChannel;
+  try{
+    const channel=new BroadcastChannel('tatai.scoped-read-sync');
+    channel.unref?.();
+    channel.onmessage=({data})=>{
+      if(data?.scope!==readScope()||typeof data.id!=='string')return;
+      const task=tasks.find(item=>item.session_id===data.id);
+      const key=data.scope+data.id;
+      if(readMatches(task,data)&&task.unread&&!markedReadStamps.has(key)){
+        const {scope,stamp,status}=data;
+        markedReadStamps.set(key,{scope,stamp,status,settled:true,expiresAt:Date.now()+READ_SETTLE_MS});
+        task.unread=false;
+        redrawMarkedReads()
+      }
+      if(typeof kick==='function')kick()
+    };
+    scopedReadChannel=channel
+  }catch(e){}
+  return scopedReadChannel
+}
+
+function markRead(id,{quiet=false,redraw=true}={}){
+  const task=tasks.find(item=>item.session_id===id);
+  if(!id||!task)return Promise.resolve(false);
+  const scope=readScope(),key=scope+id;
+  if(readingIds.has(key))return markedReadStamps.get(key).request;
+  const entry={scope,stamp:task.content_stamp||null,status:task.status,wasUnread:!!task.unread,settled:false};
+  readingIds.add(key);
+  markedReadStamps.set(key,entry);
+  task.unread=false;
+  entry.request=(async()=>{
+    try{
+      const response=await fetch('/api/sessions/'+id+'/read',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:globalThis.AbortSignal?.timeout?.(20000)
+      });
+      if(!response?.ok)throw Error('HTTP '+response?.status);
+      entry.settled=true;
+      entry.expiresAt=Date.now()+READ_SETTLE_MS;
+      if(typeof updateComputerSnapshotTask==='function'){
+        updateComputerSnapshotTask(scope,id,item=>{if(readMatches(item,entry))item.unread=false})
+      }
+      try{syncScopedSessionReads()?.postMessage({scope,id,stamp:entry.stamp,status:entry.status})}catch(e){}
+      return true
+    }catch(error){
+      markedReadStamps.delete(key);
+      if(scope===readScope()){
+        const current=tasks.find(item=>item.session_id===id);
+        if(readMatches(current,entry))current.unread=entry.wasUnread;
+        if(redraw)redrawMarkedReads()
+      }
+      if(!quiet){
+        const message='标为已读失败，请重试';
+        if(typeof reportSessionMutationError==='function')reportSessionMutationError(message,scope);
+        else globalThis.Tatai?.toast?.show?.(message,'error')
+      }
+      return false
+    }finally{readingIds.delete(key)}
+  })();
+  if(redraw)redrawMarkedReads();
+  return entry.request
 }

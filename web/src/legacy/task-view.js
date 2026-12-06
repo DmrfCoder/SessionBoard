@@ -1,8 +1,9 @@
 // Showing the selected task: header, actions, inline rename and composer.
 
-let titleEditSessionId=null,titleEditSaving=false,titleEditError='',titleEditRequestId=0;
+let titleEditSessionId=null,titleEditError='',titleEditRequestId=0;
 
 function syncTitleEditorUI(task){
+  const pending=!!task&&typeof sessionMutationBusy==='function'&&sessionMutationBusy(pendingTitleOverrides,task.session_id);
   const isDraft=typeof draft!=='undefined'&&!!draft;
   const editing=!!(task&&!isDraft&&titleEditSessionId&&titleEditSessionId===task.session_id);
   const head=$('detail-head');
@@ -11,34 +12,26 @@ function syncTitleEditorUI(task){
   const renameBtn=$('rename-task-inline');
   const editor=$('detail-title-editor');
   const projEl=$('detail-title-proj');
-  const input=$('detail-title-input');
-  const saveBtn=$('detail-title-save');
-  const cancelBtn=$('detail-title-cancel');
   const resetBtn=$('detail-title-reset');
   const errEl=$('detail-title-error');
   const moreRenameBtn=$('detail-rename-btn');
   if(wrap)wrap.classList?.toggle?.('is-editing',editing);
   if(head)head.classList?.toggle?.('is-editing-title',editing);
   if(titleEl)titleEl.hidden=editing;
-  if(renameBtn)renameBtn.hidden=!task||isDraft||editing;
+  if(renameBtn){
+    renameBtn.hidden=!task||isDraft||editing;
+    renameBtn.disabled=pending;
+    renameBtn.classList?.toggle?.('is-action-busy',pending)
+  }
   if(editor)editor.hidden=!editing;
-  if(moreRenameBtn)moreRenameBtn.disabled=!task||isDraft;
+  if(moreRenameBtn)moreRenameBtn.disabled=!task||isDraft||pending;
   if(editing){
     if(projEl){
       const proj=String(task.project_name||'').trim();
       projEl.textContent=proj?proj+' ·':'';
       projEl.hidden=!proj
     }
-    if(input)input.disabled=titleEditSaving;
-    if(saveBtn){
-      saveBtn.disabled=titleEditSaving;
-      saveBtn.textContent=titleEditSaving?uiText('detail.renaming','保存中…'):uiText('common.save','保存')
-    }
-    if(cancelBtn)cancelBtn.disabled=titleEditSaving;
-    if(resetBtn){
-      resetBtn.hidden=!task.custom_title;
-      resetBtn.disabled=titleEditSaving
-    }
+    if(resetBtn)resetBtn.hidden=!task.custom_title;
     if(errEl){
       errEl.textContent=titleEditError;
       errEl.hidden=!titleEditError
@@ -52,13 +45,13 @@ function syncTitleEditorUI(task){
 function startTitleEdit(){
   if((typeof draft!=='undefined'&&draft)||!selected)return;
   const task=tasks.find(x=>x.session_id===selected);
-  if(!task)return;
+  if(!task||sessionMutationBusy(pendingTitleOverrides,task.session_id))return;
   if(typeof closeDetailMore==='function')closeDetailMore();
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
   titleEditRequestId++;
   titleEditSessionId=task.session_id;
-  titleEditSaving=false;
-  titleEditError='';
+  const failed=failedSessionTitleDrafts.get(archiveOverrideKey(archiveScope(),task.session_id));
+  titleEditError=failed?.error||'';
   const input=$('detail-title-input');
   if(input){
     const initial=typeof initialCustomTitleDraft==='function'
@@ -66,53 +59,37 @@ function startTitleEdit(){
       :(typeof task.custom_title==='string'&&task.custom_title.trim()
         ?task.custom_title.trim()
         :(typeof cleanTaskTitle==='function'?cleanTaskTitle(task):String(task.title||'').trim()));
-    input.value=initial
+    input.value=failed?.value??initial
   }
   syncTitleEditorUI(task);
   if(input){
     input.focus?.();
-    input.select?.()
+    if(!failed)input.select?.()
   }
 }
 
 function cancelTitleEdit(rerender=true){
-  const hadEdit=!!titleEditSessionId||titleEditSaving||!!titleEditError;
+  const hadEdit=!!titleEditSessionId;
   titleEditRequestId++;
   titleEditSessionId=null;
-  titleEditSaving=false;
   titleEditError='';
   if(!hadEdit&&!rerender)return;
   const task=selected?tasks.find(x=>x.session_id===selected):null;
   syncTitleEditorUI(task)
 }
 
-async function saveCustomTitle(sessionId,nextTitle){
-  const id=sessionId;
-  if(!id||titleEditSaving)return false;
-  const reqId=++titleEditRequestId;
-  titleEditSaving=true;
-  titleEditError='';
-  const currentTask=tasks.find(x=>x.session_id===selected);
-  syncTitleEditorUI(currentTask);
-  try{
-    await persistSessionCustomTitle(id,nextTitle);
-    if(reqId===titleEditRequestId){
-      titleEditSaving=false;
-      titleEditSessionId=null;
-      titleEditError=''
-    }
-    if(typeof listSignature!=='undefined')listSignature='';
-    if(typeof renderList==='function')renderList();
-    if(selected===id||reqId===titleEditRequestId)showTask();
-    return true
-  }catch(e){
-    if(reqId===titleEditRequestId){
-      titleEditSaving=false;
-      titleEditError=uiText('detail.renameFailed','重命名失败：{error}',{error:e?.message||'请稍后重试'});
-      syncTitleEditorUI(tasks.find(x=>x.session_id===selected))
-    }
-    return false
-  }
+function saveCustomTitle(id,nextTitle){
+  let requestId;
+  return persistSessionCustomTitle(id,nextTitle,{
+    draft:$('detail-title-input')?.value??nextTitle,
+    onStart:()=>{
+      cancelTitleEdit(true);
+      requestId=titleEditRequestId
+    },
+    onError:()=>{
+      if(selected===id&&requestId===titleEditRequestId)startTitleEdit()
+    },
+  })
 }
 
 function submitTitleEdit(){
@@ -203,6 +180,9 @@ function showTask(){
     pinBtn.setAttribute('aria-pressed',String(pinned));
     pinBtn.setAttribute('aria-label',pinTip);
     pinBtn.classList?.toggle('is-pinned',pinned);
+    pinBtn.disabled=!!task&&typeof sessionMutationBusy==='function'&&sessionMutationBusy(pendingPinOverrides,task.session_id);
+    pinBtn.classList?.toggle('is-action-busy',pinBtn.disabled);
+    pinBtn.setAttribute('aria-busy',String(pinBtn.disabled));
     const pinLabelEl=typeof pinBtn.querySelector==='function'?pinBtn.querySelector('.sr-only'):null;
     if(pinLabelEl)pinLabelEl.textContent=pinLabel;
     else pinBtn.textContent=pinLabel;

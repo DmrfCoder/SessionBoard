@@ -10,6 +10,7 @@
 //   Tatai.settings   seven-tab console settings modal (web/src/settings/).
 //   Tatai.health     four-host & channel health panel + one-click repair (web/src/health/).
 //   Tatai.onboarding first-run six-step onboarding wizard (web/src/onboarding/).
+import {createToast} from './toast.js';
 import {createApprovals} from './approvals/index.js';
 import {createCapabilities} from './capabilities.js';
 import {createLocalComputerManager} from './computers/local-manager.js';
@@ -54,7 +55,9 @@ const computers = createLocalComputerManager({
 
 const i18n = createI18n();
 const approvals = createApprovals({net, i18n, capabilities});
+const toast = createToast({document: doc});
 const settings = createSettings({
+  onNotify: toast.show,
   net,
   i18n,
   isRelay: false,
@@ -62,13 +65,14 @@ const settings = createSettings({
   activeComputerName: () => computers.active()?.name || '',
 });
 const health = createHealth({
+  onNotify: toast.show,
   net,
   i18n,
   isRelay: false,
   isRemote: () => computers.isActiveRemote(),
   capabilities,
 });
-const onboarding = createOnboarding({net, i18n, isRelay: false});
+const onboarding = createOnboarding({net, i18n, isRelay: false, onNotify: toast.show});
 const tabBadge = createTabBadge({document: doc, window: globalThis});
 tabBadge.mount();
 const mermaid = createMermaidRenderer({window: globalThis, document: doc});
@@ -93,12 +97,17 @@ if (typeof globalThis.addEventListener === 'function') {
       computers.dispose();
       directImages?.dispose();
       mermaid.dispose();
+      settings.close();
+      health.destroy();
+      onboarding.close();
+      toast.dispose();
     }
   });
 }
 
 globalThis.Tatai = {
   capabilities,
+  toast,
   net,
   computers,
   i18n,

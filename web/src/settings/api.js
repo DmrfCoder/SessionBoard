@@ -1,34 +1,80 @@
 // API client for Settings (M4-1), Health Panel (M4-2), and Onboarding (M4-3).
 // Every call flows through `Tatai.net.request()` with explicit HTTP methods.
 
-async function requestJson(net, path, options = {}) {
-  const init = {
-    cache: 'no-store',
-    ...options,
-  };
-  if (options.body !== undefined && typeof options.body !== 'string') {
-    init.headers = {'Content-Type': 'application/json', ...(options.headers || {})};
-    init.body = JSON.stringify(options.body);
+export async function requestJson(net, path, {
+  signal,
+  timeoutMs = net.transport?.name === 'relay' ? 20000 : 12000,
+  ...options
+} = {}) {
+  const controller = new AbortController();
+  // Closing a tab cancels its reads. A submitted write can still report its outcome.
+  const tabSignal = !options.method || options.method === 'GET' ? net.settingsSignal : null;
+  const signals = new Set([signal, tabSignal].filter(Boolean));
+  const abort = () => controller.abort(new DOMException('请求已取消', 'AbortError'));
+  for (const source of signals) {
+    if (source.aborted) abort();
+    else source.addEventListener('abort', abort, {once: true});
   }
-  const response = await net.request(path, init);
-  let data = {};
+  const timer = setTimeout(() => controller.abort(new Error('请求超时，请检查连接后重试')), timeoutMs);
+  let rejectAbort;
+  const aborted = new Promise((_, reject) => {
+    rejectAbort = () => reject(controller.signal.reason);
+  });
+  controller.signal.addEventListener('abort', rejectAbort, {once: true});
   try {
-    const text = await response.text();
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = {};
+    if (controller.signal.aborted) throw controller.signal.reason;
+    const init = {cache: 'no-store', ...options, signal: controller.signal};
+    if (options.body !== undefined && typeof options.body !== 'string') {
+      init.headers = {'Content-Type': 'application/json', ...(options.headers || {})};
+      init.body = JSON.stringify(options.body);
+    }
+    const request = async () => {
+      const response = await net.request(path, init);
+      const body = await response.text();
+      let data = {};
+      try {
+        data = body ? JSON.parse(body) : {};
+      } catch {
+        // Preserve HTTP status when the response contains a non-JSON error page.
+      }
+      return {ok: response.ok, status: response.status, data};
+    };
+    return await Promise.race([aborted, request()]);
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener('abort', rejectAbort);
+    for (const source of signals) source.removeEventListener('abort', abort);
   }
-  return {ok: response.ok, status: response.status, data};
+}
+
+// One active read per controller. Consumers check isCurrent before publishing results.
+export function createLatestSettingsLoad() {
+  let seq = 0;
+  let controller = null;
+  function cancel() {
+    seq++;
+    controller?.abort();
+    controller = null;
+  }
+  return {
+    cancel,
+    start() {
+      cancel();
+      controller = new AbortController();
+      const current = seq;
+      return {signal: controller.signal, isCurrent: () => current === seq};
+    },
+  };
 }
 
 // ----- Local Admin (/api/admin/*) ------------------------------------------------------------------------
 
-export function fetchAdminHealth(net, {probe = false, refresh = false} = {}) {
+export function fetchAdminHealth(net, {probe = false, refresh = false, ...options} = {}) {
   const params = [];
   if (probe) params.push('probe=1');
   if (refresh) params.push('refresh=1');
   const qs = params.length ? `?${params.join('&')}` : '';
-  return requestJson(net, `/api/admin/health${qs}`, {method: 'GET'});
+  return requestJson(net, `/api/admin/health${qs}`, {...options, method: 'GET'});
 }
 
 export function installHostHooks(net, host, payload = {}) {
@@ -43,8 +89,8 @@ export function repairHostHooks(net, host, payload = {}) {
   return requestJson(net, `/api/admin/hosts/${encodeURIComponent(host)}/repair`, {method: 'POST', body: payload});
 }
 
-export function fetchAdminStorage(net) {
-  return requestJson(net, '/api/admin/storage', {method: 'GET'});
+export function fetchAdminStorage(net, options = {}) {
+  return requestJson(net, '/api/admin/storage', {...options, method: 'GET'});
 }
 
 export function pruneAdminStorage(net, payload = {dry_run: true, max_age_days: 30}) {
@@ -55,8 +101,8 @@ export function clearAdminStorage(net, payload) {
   return requestJson(net, '/api/admin/storage/clear', {method: 'POST', body: payload});
 }
 
-export function fetchAppPrefs(net) {
-  return requestJson(net, '/api/admin/app-prefs', {method: 'GET'});
+export function fetchAppPrefs(net, options = {}) {
+  return requestJson(net, '/api/admin/app-prefs', {...options, method: 'GET'});
 }
 
 export function saveAppPrefs(net, payload) {
@@ -73,16 +119,16 @@ export function savePermissionsSettings(net, payload) {
   return requestJson(net, '/api/permissions', {method: 'PUT', body: payload});
 }
 
-export function fetchAntigravityTransport(net) {
-  return requestJson(net, '/api/antigravity-transport', {method: 'GET'});
+export function fetchAntigravityTransport(net, options = {}) {
+  return requestJson(net, '/api/antigravity-transport', {...options, method: 'GET'});
 }
 
 export function updateAntigravityTransport(net, mode) {
   return requestJson(net, '/api/antigravity-transport', {method: 'POST', body: {mode}});
 }
 
-export function getWorktrees(net) {
-  return requestJson(net, '/api/worktrees', {method: 'GET'});
+export function getWorktrees(net, options = {}) {
+  return requestJson(net, '/api/worktrees', {...options, method: 'GET'});
 }
 
 export function setWorktreeSettings(net, payload) {

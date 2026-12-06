@@ -18,21 +18,7 @@ $('final-only-btn')?.addEventListener('click',()=>setFinalOnly(!finalOnly));
 
 $('clear-quote').addEventListener('click',()=>{quote=null;showTask()});
 
-$('confirm-before').addEventListener('change',async event=>{
-  const id=selected,enabled=event.target.checked;
-  if(!id)return;
-  confirmationBySession.set(id,{...(confirmationBySession.get(id)||{}),enabled,loading:true});
-  showTask();
-  try{
-    const response=await fetch('/api/sessions/'+id+'/confirmation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});
-    const data=await readJson(response);
-    if(!response.ok)throw Error(data.error||'保存失败');
-    confirmationBySession.set(id,{...(confirmationBySession.get(id)||{}),...data,enabled:!!data.enabled,loading:false})
-  }catch(e){
-    confirmationBySession.set(id,{...(confirmationBySession.get(id)||{}),enabled:!enabled,loading:false});
-    followup={...followup,notice:'确认开关保存失败：'+e.message}
-  }finally{if(selected===id)showTask()}
-});
+$('confirm-before').addEventListener('change',event=>setConfirmationEnabled(selected,event.target.checked));
 
 $('copy-screen').addEventListener('click',async event=>{
   const btn=event.currentTarget,cmd=btn.dataset.cmd;
@@ -85,15 +71,6 @@ $('detail-title-input')?.addEventListener('keydown',event=>{
   }
 });
 
-; // An empty statement the original page had after resolveConfirmation; kept so the statement sequence stays identical.
 $('confirm-execute').addEventListener('click',()=>resolveConfirmation('confirm'));
 $('cancel-execute').addEventListener('click',()=>resolveConfirmation('cancel'));
-
-$('edit-requirement').addEventListener('click',async()=>{
-  const text=followup?.original_prompt||optimisticItems(selected).at(-1)?.text||'';
-  if(await resolveConfirmation('cancel')){
-    $('prompt').value=text;
-    schedulePromptResize();
-    $('prompt').focus()
-  }
-});
+$('edit-requirement').addEventListener('click',()=>resolveConfirmation('cancel',{edit:true}));

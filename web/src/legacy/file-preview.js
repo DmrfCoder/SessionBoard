@@ -2,6 +2,8 @@
 
 let filePreviewOpen=false,previewStack=[],previewCurrent=null,previewAbort=null,previewBlobUrls=[],previewAssetMsgHandler=null,previewCleanupFns=[];
 
+const previewDownloads=new WeakMap();
+
 function formatByteSize(bytes){
   if(!Number.isFinite(bytes)||bytes<0)return '';
   if(bytes<1024)return bytes+' B';
@@ -40,20 +42,62 @@ async function fetchPreviewBlobUrl(rawPath,signal){
   return URL.createObjectURL(blob);
 }
 
-async function triggerPreviewDownload(rawPath,filename){
+async function triggerPreviewDownload(rawPath,filename,control=$('file-preview-download')){
   if(!rawPath||typeof URL?.createObjectURL!=='function')return;
+  if(control&&previewDownloads.has(control))return;
+  const source=previewAbort;
+  const download={label:control?.textContent,disabled:control?.disabled};
+  if(control){
+    previewDownloads.set(control,download);
+    control.disabled=true;
+    control.setAttribute('aria-disabled','true');
+    control.setAttribute('aria-busy','true');
+    control.classList?.add('is-action-busy');
+    control.textContent='下载中…'
+  }
   try{
-    const blobUrl=await fetchPreviewBlobUrl(rawPath,previewAbort?.signal);
+    const blobUrl=await fetchPreviewBlobUrl(rawPath,source?.signal);
+    if(previewAbort!==source||source?.signal.aborted){
+      URL.revokeObjectURL(blobUrl);
+      return
+    }
     previewBlobUrls.push(blobUrl);
-    const a=document.createElement('a');
-    a.href=blobUrl;
-    a.setAttribute('download',filename||'file');
-    a.click?.();
-  }catch{}
+    const link=document.createElement('a');
+    link.href=blobUrl;
+    link.setAttribute('download',filename||'file');
+    link.click?.()
+  }catch(error){
+    if(previewAbort===source&&!source?.signal.aborted){
+      const message=error?.message||'下载失败，请重试';
+      const toast=globalThis.Tatai?.toast;
+      if(toast?.show)toast.show(message,'error');
+      else if(control?.parentElement){
+        const feedback=document.createElement('span');
+        feedback.className='preview-error';
+        feedback.setAttribute('role','alert');
+        feedback.textContent=message;
+        control.parentElement.append(feedback)
+      }
+    }
+  }finally{
+    if(control&&previewDownloads.get(control)===download)resetPreviewDownloadControl(control)
+  }
+}
+
+function resetPreviewDownloadControl(control){
+  const previous=previewDownloads.get(control);
+  if(!previous)return;
+  previewDownloads.delete(control);
+  control.disabled=previous.disabled;
+  control.removeAttribute('aria-disabled');
+  control.removeAttribute('aria-busy');
+  control.classList?.remove('is-action-busy');
+  control.textContent=previous.label
 }
 
 function configurePreviewDownloadLink(linkEl,downloadUrl,filename){
   if(!linkEl)return;
+  resetPreviewDownloadControl(linkEl);
   if(!downloadUrl){
     linkEl.hidden=true;
     linkEl.removeAttribute('href');
@@ -803,7 +847,7 @@ function renderFilePreview(data,sid){
         const dlBtn=document.createElement('button');dlBtn.type='button';dlBtn.className='subtle-button';dlBtn.textContent='下载 PDF';
         dlBtn.addEventListener('click',event=>{
           event.preventDefault();
-          triggerPreviewDownload(data.download_url,data.name||'document.pdf');
+          triggerPreviewDownload(data.download_url,data.name||'document.pdf',dlBtn);
         });
         actions.append(dlBtn);
       }
@@ -1015,7 +1059,7 @@ function renderFilePreview(data,sid){
       a.addEventListener('click',event=>{
         event.preventDefault();
         event.stopPropagation();
-        triggerPreviewDownload(a.dataset.relayDownload,a.dataset.relayDownloadName);
+        triggerPreviewDownload(a.dataset.relayDownload,a.dataset.relayDownloadName,a);
       });
     }
     bin.append(a);
@@ -1028,6 +1072,7 @@ async function openFilePreview(rawRef,opts={}){
   if(!sid||!rawRef)return null;
   if(opts.push&&previewCurrent)previewStack.push(previewCurrent);
   else if(!opts.fromBack&&!opts.push)previewStack=[];
+  previewCurrent=null;
   revokePreviewBlobs();
   const modal=$('file-preview-modal'),body=$('file-preview-body'),wasOpen=filePreviewOpen;
   filePreviewOpen=true;
@@ -1063,7 +1108,12 @@ async function openFilePreview(rawRef,opts={}){
 function filePreviewBack(){
   if(previewStack.length){
     const prev=previewStack.pop();
-    return openFilePreview(prev.ref,{base:prev.base,sessionId:prev.sessionId,fromBack:true});
+    previewAbort?.abort?.();
+    if(!prev.data)return openFilePreview(prev.ref,{base:prev.base,sessionId:prev.sessionId,fromBack:true});
+    previewAbort=typeof AbortController==='function'?new AbortController():null;
+    previewCurrent=prev;
+    renderFilePreview(prev.data,prev.sessionId);
+    return prev.data;
   }
   closeFilePreview();
 }

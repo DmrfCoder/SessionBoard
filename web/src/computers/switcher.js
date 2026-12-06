@@ -87,6 +87,10 @@ export function mountComputerSwitcher({
   let bindError = '';
   let popoverError = '';
   let showAdvancedRelay = false;
+  const peerActions = new Map();
+  const failedRenameDrafts = new Map();
+  const reconnectErrors = new Map();
+  let popoverVersion = 0;
 
   let triggerBtn = null;
   let currentTabsEl = null;
@@ -452,6 +456,7 @@ export function mountComputerSwitcher({
   function closePopover() {
     if (!popoverOpen) return;
     popoverOpen = false;
+    popoverVersion++;
     renamingId = null;
     renameDraft = '';
     confirmRemoveId = null;
@@ -528,28 +533,60 @@ export function mountComputerSwitcher({
     await manager.switchTo(id);
   }
 
-  async function commitRename(id) {
-    const next = renameDraft.trim();
-    renamingId = null;
-    renameDraft = '';
+  async function runPeerAction(id, action, message, run, onError) {
+    if (peerActions.has(id)) return;
+    peerActions.set(id, action);
     popoverError = '';
+    const version = popoverVersion;
+    renderAll();
     try {
-      await manager.rename(id, next);
+      await run();
     } catch (err) {
-      popoverError = err?.message || '更新备注失败';
+      const error = err?.message || message;
+      if (popoverVersion === version) popoverError = error;
+      onError?.(error, popoverOpen && popoverVersion === version);
+      globalThis.Tatai?.toast?.show?.(error, 'error');
+    } finally {
+      peerActions.delete(id);
+      renderAll();
     }
-    if (popoverOpen) renderPopover();
   }
 
-  async function commitRemove(id) {
-    confirmRemoveId = null;
-    popoverError = '';
-    try {
+  function commitRename(id) {
+    if (renamingId !== id || peerActions.has(id)) return;
+    const draft = renameDraft;
+    renamingId = null;
+    failedRenameDrafts.delete(id);
+    return runPeerAction(id, 'rename', '更新备注失败', () => manager.rename(id, draft.trim()), (_error, restore) => {
+      failedRenameDrafts.set(id, draft);
+      if (restore && !renamingId && !confirmRemoveId) {
+        renamingId = id;
+        renameDraft = draft;
+      }
+    });
+  }
+
+  function commitRemove(id) {
+    if (confirmRemoveId !== id) return;
+    return runPeerAction(id, 'remove', '解绑失败', async () => {
       await manager.remove(id);
-    } catch (err) {
-      popoverError = err?.message || '解绑失败';
+      if (confirmRemoveId === id) confirmRemoveId = null;
+    });
+  }
+
+  function reconnect(id) {
+    if (typeof manager.reconnect !== 'function' || peerActions.has(id)) return;
+    reconnectErrors.delete(id);
+    return runPeerAction(id, 'reconnect', '重试连接失败', () => manager.reconnect(id), (error) => {
+      reconnectErrors.set(id, error);
+    });
+  }
+
+  function displayedComputer(comp) {
+    if (comp && peerActions.get(comp.id) === 'reconnect') {
+      return {...comp, state: 'connecting', reason: null, retryAt: 0};
     }
-    if (popoverOpen) renderPopover();
+    return comp;
   }
 
   function renderTrigger() {
@@ -557,11 +594,11 @@ export function mountComputerSwitcher({
       pendingTriggerRerender = true;
       return;
     }
-    const rawItems = manager.list();
+    const rawItems = manager.list().map(displayedComputer);
     const items = rawItems.length
       ? rawItems
       : [manager.active() || {id: 'local', kind: 'local', name: '本机电脑', state: 'connected'}];
-    const active = manager.active() || items[0];
+    const active = displayedComputer(manager.active()) || items[0];
     const activeId = active?.id || manager.activeId();
     const isMulti = items.length > 1;
     slot.classList?.toggle?.('has-multi', isMulti);
@@ -622,7 +659,7 @@ export function mountComputerSwitcher({
               if (!isMulti) {
                 togglePopover();
               } else if (comp.kind === 'remote' && (comp.state === 'offline' || comp.state === 'waiting')) {
-                manager.reconnect?.(comp.id);
+                reconnect(comp.id);
               }
               return;
             }
@@ -711,7 +748,7 @@ export function mountComputerSwitcher({
     if (!popoverOpen) return;
     if (popoverBackdrop) popoverBackdrop.remove();
 
-    const items = manager.list();
+    const items = manager.list().map(displayedComputer);
     const activeId = manager.activeId();
     const onlineCount = items.filter((c) => c.state === 'connected').length;
 
@@ -721,6 +758,7 @@ export function mountComputerSwitcher({
       const tone = stateTone(comp.state);
       const isEditing = renamingId === comp.id;
       const isConfirming = confirmRemoveId === comp.id;
+      const action = peerActions.get(comp.id);
 
       if (isEditing) {
         const input = makeEl(doc, 'input', {
@@ -732,7 +770,7 @@ export function mountComputerSwitcher({
           'aria-label': '重命名电脑备注',
           oninput: (e) => { renameDraft = e.target.value; },
           onkeydown: (e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
               e.preventDefault();
               commitRename(comp.id);
             } else if (e.key === 'Escape') {
@@ -795,12 +833,17 @@ export function mountComputerSwitcher({
       }
 
       const actions = makeEl(doc, 'div', {class: 'computer-item-actions'});
-      if (isConfirming) {
+      if (action === 'rename') {
+        actions.append(makeEl(doc, 'span', {class: 'computer-sub-state is-optimistic-pending', role: 'status', text: '正在保存…'}));
+      } else if (isConfirming) {
+        const removing = action === 'remove';
         actions.append(
           makeEl(doc, 'button', {
             type: 'button',
-            class: 'computer-mini-btn is-danger',
-            text: '确认解绑',
+            class: `computer-mini-btn is-danger${removing ? ' is-action-busy' : ''}`,
+            disabled: removing,
+            'aria-busy': String(removing),
+            text: removing ? '正在解绑…' : '确认解绑',
             onclick: (e) => {
               e.stopPropagation();
               commitRemove(comp.id);
@@ -810,6 +853,7 @@ export function mountComputerSwitcher({
             type: 'button',
             class: 'computer-mini-btn',
             text: '取消',
+            disabled: removing,
             onclick: (e) => {
               e.stopPropagation();
               confirmRemoveId = null;
@@ -855,6 +899,7 @@ export function mountComputerSwitcher({
               makeEl(doc, 'button', {
                 type: 'button',
                 class: 'computer-mini-btn is-primary',
+                disabled: !!action,
                 text: '重验',
                 title: '重新输入 6 位密码恢复连接',
                 onclick: (e) => {
@@ -877,7 +922,7 @@ export function mountComputerSwitcher({
                 'aria-label': '立即重试连接',
                 onclick: (e) => {
                   e.stopPropagation();
-                  manager.reconnect?.(comp.id);
+                  reconnect(comp.id);
                 },
               }),
             );
@@ -887,12 +932,13 @@ export function mountComputerSwitcher({
               type: 'button',
               class: 'computer-icon-act',
               html: EDIT_SVG,
+              disabled: !!action,
               title: '自定义备注名',
               'aria-label': '自定义备注名',
               onclick: (e) => {
                 e.stopPropagation();
                 renamingId = comp.id;
-                renameDraft = comp.alias || comp.name || '';
+                renameDraft = failedRenameDrafts.get(comp.id) ?? (comp.alias || comp.name || '');
                 confirmRemoveId = null;
                 renderPopover();
               },
@@ -901,6 +947,7 @@ export function mountComputerSwitcher({
               type: 'button',
               class: 'computer-icon-act is-danger',
               html: CLOSE_SVG,
+              disabled: !!action,
               title: '解绑此电脑',
               'aria-label': '解绑此电脑',
               onclick: (e) => {
@@ -927,7 +974,7 @@ export function mountComputerSwitcher({
             selectComputer(comp.id);
           },
           onkeydown: (e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
+            if (!isConfirming && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
               e.preventDefault();
               selectComputer(comp.id);
             }
@@ -1281,7 +1328,7 @@ export function mountComputerSwitcher({
   }
 
   function renderOfflineBanner() {
-    const active = manager.active();
+    const active = displayedComputer(manager.active());
     const items = manager.list();
     const detailSection = typeof doc.querySelector === 'function' ? doc.querySelector('section.detail') : null;
     if (!detailSection) {
@@ -1292,7 +1339,7 @@ export function mountComputerSwitcher({
     const needsBanner = Boolean(
       active
       && active.kind === 'remote'
-      && ['offline', 'waiting', 'revoked', 'keyLost'].includes(active.state),
+      && ['offline', 'waiting', 'connecting', 'revoked', 'keyLost'].includes(active.state),
     );
 
     if (!needsBanner) {
@@ -1312,11 +1359,12 @@ export function mountComputerSwitcher({
       : 0;
     const retrySuffix = retrySec > 0 ? `（${retrySec} 秒后重试）` : '';
     syncBannerTick(!isRevoked && Number(active.retryAt) > Date.now());
-    const text = isRevoked
+    const retrying = peerActions.get(active.id) === 'reconnect';
+    const text = reconnectErrors.get(active.id) || (isRevoked
       ? `「${active.name}」的免密授权已失效，需要重新输入 6 位密码验证。`
       : active.state === 'offline' || active.reason === 'offline'
         ? `「${active.name}」不在线：请确认电脑已开机、Tower 正在运行并已联网${retrySuffix}`
-        : `正在重新连接「${active.name}」…${retrySuffix}`;
+        : `正在重新连接「${active.name}」…${retrySuffix}`);
 
     const actions = [];
     if (isRevoked) {
@@ -1336,9 +1384,11 @@ export function mountComputerSwitcher({
       actions.push(
         makeEl(doc, 'button', {
           type: 'button',
-          class: 'computer-banner-btn',
-          text: '立即重试',
-          onclick: () => manager.reconnect?.(active.id),
+          class: `computer-banner-btn${retrying ? ' is-action-busy' : ''}`,
+          disabled: retrying || typeof manager.reconnect !== 'function',
+          'aria-busy': String(retrying),
+          text: retrying ? '正在重试…' : '立即重试',
+          onclick: () => reconnect(active.id),
         }),
       );
     }

@@ -868,6 +868,9 @@ test('G5 Codex draft model/effort, G7 Claude note, G12 Antigravity effort unknow
   const postedThreads = [];
   const postedQuestions = [];
   const scope = {
+    AbortController,
+    setTimeout,
+    clearTimeout,
     $: (id) => controls.get(id) || null,
     document: doc,
     Option: function Option(text, value) {

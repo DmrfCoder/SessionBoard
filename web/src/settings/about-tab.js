@@ -2,7 +2,7 @@
 // Displays version, runtime hash, data directory, auto_open_at_login preference,
 // re-open first-run onboarding wizard button, Apache-2.0 license, and E2EE security summary.
 
-import {fetchAdminHealth, fetchAppPrefs, saveAppPrefs} from './api.js';
+import {createLatestSettingsLoad, fetchAdminHealth, fetchAppPrefs, saveAppPrefs} from './api.js';
 import {badge, clear, el, errorMessage, noticeBox} from './dom.js';
 
 export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) {
@@ -12,47 +12,57 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
   let loading = false;
   let saving = false;
   let feedback = null;
+  let prefsSettledUntil = 0;
+  const latestLoad = createLatestSettingsLoad();
 
   async function load() {
     if (isRelay) {
       render();
       return;
     }
+    if (!root || loading || saving) return;
+    const {signal, isCurrent} = latestLoad.start();
     loading = true;
     render();
     try {
       const [pRes, hRes] = await Promise.all([
-        fetchAppPrefs(net),
-        fetchAdminHealth(net, {probe: false}),
+        fetchAppPrefs(net, {signal}),
+        fetchAdminHealth(net, {probe: false, signal}),
       ]);
-      if (pRes.ok) prefs = pRes.data.app_prefs || pRes.data;
+      if (!isCurrent()) return;
+      if (pRes.ok && Date.now() >= prefsSettledUntil) prefs = pRes.data.app_prefs || pRes.data;
       if (hRes.ok) runtime = hRes.data.runtime || null;
-    } catch {
-      feedback = {text: '读取应用信息失败', tone: 'error'};
+    } catch (error) {
+      if (isCurrent()) feedback = {text: error.message || '读取应用信息失败', tone: 'error'};
     } finally {
-      loading = false;
-      render();
+      if (isCurrent()) {
+        loading = false;
+        render();
+      }
     }
   }
 
   async function toggleAutoOpen(checked) {
     if (isRelay || saving) return;
+    latestLoad.cancel();
+    loading = false;
+    const previous = prefs;
+    prefs = {...previous, auto_open_at_login: Boolean(checked)};
     saving = true;
     feedback = null;
     render();
     try {
       const res = await saveAppPrefs(net, {auto_open_at_login: Boolean(checked)});
-      if (res.ok) {
-        prefs = res.data.app_prefs || {...prefs, auto_open_at_login: Boolean(checked)};
-        feedback = {text: checked ? '已开启「登录时自动打开」' : '已关闭「登录时自动打开」', tone: 'ok'};
-        if (typeof onNotify === 'function') onNotify(feedback.text, 'ok');
-      } else {
-        feedback = {text: errorMessage(res, '保存登录自启偏好失败'), tone: 'error'};
-      }
-    } catch {
-      feedback = {text: '保存登录自启偏好失败', tone: 'error'};
+      if (!res.ok) throw new Error(errorMessage(res, '保存登录自启偏好失败'));
+      prefs = res.data.app_prefs || prefs;
+      prefsSettledUntil = Date.now() + 5000;
+      feedback = {text: checked ? '已开启「登录时自动打开」' : '已关闭「登录时自动打开」', tone: 'ok'};
+    } catch (error) {
+      prefs = previous;
+      feedback = {text: error.message || '保存登录自启偏好失败', tone: 'error'};
     } finally {
       saving = false;
+      onNotify?.(feedback.text, feedback.tone);
       render();
     }
   }
@@ -115,7 +125,7 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
           el(
             doc,
             'label',
-            {className: 'cn-check-row'},
+            {className: 'cn-check-row', attrs: {'aria-busy': String(saving)}},
             el(doc, 'input', {
               type: 'checkbox',
               checked: prefs ? Boolean(prefs.auto_open_at_login) : true,
@@ -124,6 +134,7 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
               on: {change: (e) => toggleAutoOpen(e.target.checked)},
             }),
             el(doc, 'span', {text: '登录 macOS 时自动打开 Tower（菜单栏常驻并拉起本地服务）'}),
+            saving ? el(doc, 'span', {className: 'cn-muted is-action-busy', text: '保存中…'}) : null,
           ),
           el(doc, 'p', {className: 'cn-muted', text: '开启后可在系统登录时自动恢复宿主观测与飞书/远程连接；也可随时在菜单栏或此处关闭。'}),
           typeof onOpenOnboarding === 'function'
@@ -172,6 +183,7 @@ export function createAboutTab({net, doc, isRelay, onNotify, onOpenOnboarding}) 
       return load();
     },
     destroy() {
+      latestLoad.cancel();
       root = null;
     },
   };
