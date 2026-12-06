@@ -59,6 +59,7 @@ export function createMermaidRenderer(options = {}) {
 
   return {
     render,
+    warmup: () => sandbox?.warmup(),
     isSupported: source => Boolean(supportedDiagram(source)),
     detectDiagramType: detectMermaidDiagram,
     getCached,

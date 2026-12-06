@@ -771,6 +771,72 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   syncView(mermaidViewCache.get(viewKey)||'preview');
 }
 
+function renderMermaidCodeBlock(mermaid,rawCode,preview){
+  const {wrap,bar,copyBtn,viewKey}=preview;
+  let feedback,status,retryBtn;
+
+  function showStatus(message,canRetry=false){
+    if(!feedback){
+      feedback=document.createElement('div');
+      feedback.className='mermaid-feedback';
+      status=document.createElement('span');
+      status.className='mermaid-status';
+      status.setAttribute('role','status');
+      retryBtn=document.createElement('button');
+      retryBtn.type='button';
+      retryBtn.className='mermaid-retry-btn';
+      retryBtn.textContent=uiText('codeBlock.mermaidRetry','重试');
+      retryBtn.addEventListener('click',event=>{
+        event.preventDefault();
+        event.stopPropagation();
+        if(!retryBtn.hidden)render(true);
+      });
+      feedback.append(status,retryBtn);
+      bar.insertBefore(feedback,copyBtn);
+      bar.classList.add('has-mermaid-feedback');
+    }
+    status.textContent=message;
+    retryBtn.hidden=!canRetry;
+  }
+
+  function complete(rendered,retrying){
+    if(rendered?.ok&&rendered.dataUrl){
+      if(retrying)mermaidViewCache.delete(viewKey);
+      mountMermaidCodePreview({...preview,rendered});
+    }else if(rendered?.reason!=='unsupported'){
+      let message;
+      switch(rendered?.reason){
+        case 'timeout': message=uiText('codeBlock.mermaidTimeout','图表加载超时'); break;
+        case 'syntax': message=uiText('codeBlock.mermaidSyntax','图表语法异常'); break;
+        default: message=uiText('codeBlock.mermaidFailed','图表渲染失败');
+      }
+      showStatus(message,true);
+      return;
+    }
+    feedback?.remove();
+    bar.classList.remove('has-mermaid-feedback');
+  }
+
+  function render(retrying=false){
+    try{
+      const rendered=mermaid.render(rawCode);
+      if(typeof rendered?.then!=='function'){
+        complete(rendered,retrying);
+        return;
+      }
+      showStatus(uiText('codeBlock.mermaidLoading','图表加载中…'));
+      const settle=result=>{
+        if(wrap.isConnected)complete(result,retrying);
+      };
+      Promise.resolve(rendered).then(settle,()=>settle({ok:false,reason:'render'}));
+    }catch{
+      complete({ok:false,reason:'render'},retrying);
+    }
+  }
+
+  render();
+}
+
 function enhanceMarkdownCodeBlocks(element,options={}){
   if(typeof document==='undefined'||typeof element?.querySelectorAll!=='function')return;
   const foldLimit=typeof CODE_FOLD_LINES==='number'?CODE_FOLD_LINES:28;
@@ -847,26 +913,17 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const mermaid=typeof Tatai!=='undefined'?Tatai?.mermaid:null;
     if(typeof mermaid?.render!=='function')continue;
     const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-    const mount=rendered=>{
-      if(rendered?.ok&&rendered.dataUrl&&!wrap.classList.contains('has-mermaid-preview')){
-        mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey});
-      }
-    };
-    const render=()=>{
-      try{
-        const rendered=mermaid.render(rawCode);
-        if(typeof rendered?.then==='function'){
-          Promise.resolve(rendered).then(result=>{
-            if(wrap.isConnected)mount(result);
-          }).catch(()=>{});
-        }else mount(rendered);
-      }catch{/* Keep the code visible if the diagram cannot be rendered. */}
-    };
+    const preview={wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey};
     const cached=mermaid.getCached?.(rawCode);
-    if(cached){mount(cached);continue}
+    if(cached){mountMermaidCodePreview({...preview,rendered:cached});continue}
+    const render=()=>renderMermaidCodeBlock(mermaid,rawCode,preview);
     streaming??=isStreamingMermaidMarkdown(options);
-    if(streaming)delayedMermaidRenders.push(()=>{if(wrap.isConnected)render()});
-    else render();
+    if(streaming){
+      const supported=mermaid.isSupported?.(rawCode);
+      if(supported===false)continue;
+      if(supported)mermaid.warmup?.();
+      delayedMermaidRenders.push(()=>{if(wrap.isConnected)render()});
+    }else render();
   }
   if(delayedMermaidRenders.length){
     const messageKey=options.foldPrefix?.match(/:(?:msg|proc):server-\d+(?:-\d+)?:/)?.[0]||'';

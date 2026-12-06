@@ -12,4 +12,11 @@ export const EN_US = {
     confirmationAnswer: 'A',
     questionPrompt: 'Confirmation requested',
   },
+  codeBlock: {
+    mermaidLoading: 'Loading diagram…',
+    mermaidTimeout: 'Diagram loading timed out',
+    mermaidSyntax: 'Diagram syntax error',
+    mermaidFailed: 'Could not render diagram',
+    mermaidRetry: 'Retry',
+  },
 };
