@@ -598,7 +598,6 @@ async function openSessionTeamModal(sessionId) {
     : cloneTeamData(task.team_resume_config || teamCatalog.presets[0] || defaultFallbackTeamConfig());
 
   let bindRoleId = workingCfg.roles.find((r) => r.host === task.provider)?.id || workingCfg.roles[0]?.id || '';
-  let trustFolder = false;
   let immediatePrompt = '';
   let errText = '';
   let submitting = false;
@@ -673,17 +672,6 @@ async function openSessionTeamModal(sessionId) {
       dialog.append(promptWrap);
     }
 
-    if (teamUsesClaude(workingCfg)) {
-      const trustLbl = document.createElement('label');
-      trustLbl.className = 'tm-check';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = trustFolder;
-      cb.addEventListener('change', () => { trustFolder = cb.checked; });
-      trustLbl.append(cb, document.createTextNode('若项目目录尚未被 Claude 信任，允许信任此工作区以便 Claude 角色执行'));
-      dialog.append(trustLbl);
-    }
-
     if (errText) {
       const errNode = document.createElement('div');
       errNode.className = 'modal-error';
@@ -748,7 +736,6 @@ async function openSessionTeamModal(sessionId) {
             action: isAlreadyTeam ? 'update' : 'enable',
             team: workingCfg,
             bind_role_id: bindRoleId,
-            trustFolder,
             prompt: isAlreadyTeam ? '' : immediatePrompt.trim(),
           }),
         });

@@ -178,21 +178,17 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(self.call('/api/worktrees/preference', {'repo_root': str(self.repo), 'preference': None})[0], 200)
         self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
 
-    def test_claude_explicit_trust_and_rollback(self):
+    def test_claude_worktree_is_trusted_automatically_and_rolls_back(self):
         request = {'host': 'claude', 'projectId': str(self.repo), 'prompt': 'Claude 测试', 'worktree_mode': 'worktree'}
         with patch.object(claude.cli_turn_runner, 'CliTurnRunner') as runner:
-            code, denied = self.call('/api/threads', request)
-            self.assertEqual(code, 409, denied)
-            self.assertEqual(denied['code'], 'claude_worktree_trust_required')
-            self.assertFalse(claude_launch.CLAUDE_CONFIG.exists())
-            self.assertEqual(self.store.list_worktrees(), [])
             runner.return_value.start.side_effect = OSError('模拟启动失败')
-            code, failure = self.call('/api/threads', dict(request, claude_trust_worktree=True))
+            code, failure = self.call('/api/threads', request)
             self.assertEqual(code, 503, failure)
             self.assertEqual(self.store.list_worktrees(), [])
             self.assertEqual(self.git(self.repo, 'worktree', 'list', '--porcelain').stdout.count('worktree '), 1)
             runner.return_value.start.side_effect = None
-            code, result = self.call('/api/threads', dict(request, claude_trust_worktree=True))
+            # No separate "trust the worktree" confirmation is required any more.
+            code, result = self.call('/api/threads', request)
             self.assertEqual(code, 201, result)
         sid = result['threadId']
         record = self.sessions()[sid]['worktree']
@@ -402,10 +398,13 @@ class WorktreeAPITests(GitWorktreeFixture):
             'worktree_mode': 'wait_main',
         })
         self.assertEqual(code, 202, queued)
-        code, no_trust = self.call(self.worktree_url(queued['session_id'], 'wait-promote'), {})
-        self.assertEqual(code, 409, no_trust)
-        self.assertEqual(no_trust['code'], 'claude_worktree_trust_required')
-        self.assertEqual(self.store.get_waiter(queued['session_id'])['status'], 'waiting')
+        with patch.object(claude.cli_turn_runner, 'CliTurnRunner'):
+            code, promoted = self.call(self.worktree_url(queued['session_id'], 'wait-promote'), {})
+        # Promoting a Claude waiter no longer asks to trust the new worktree.
+        self.assertEqual(code, 200, promoted)
+        self.assertNotEqual(promoted.get('code'), 'claude_worktree_trust_required')
+        self.assertEqual(promoted['worktree_wait']['status'], 'promoted')
+        self.assertTrue(claude_launch.is_trusted(self.sessions()[promoted['session_id']]['worktree']['worktree_path']))
 
     def test_team_shares_one_checkout_and_honors_claude_trust(self):
         request = {
@@ -417,11 +416,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             ]},
         }
         with patch('tatai.core.team_orchestrator.start_team_turn') as start:
-            code, denied = self.call('/api/threads', request)
-            self.assertEqual(code, 409, denied)
-            self.assertEqual(denied['code'], 'claude_worktree_trust_required')
-            start.assert_not_called()
-            code, result = self.call('/api/threads', dict(request, claude_trust_worktree=True))
+            code, result = self.call('/api/threads', request)
             self.assertEqual(code, 201, result)
         sid = result['threadId']
         start.assert_called_once()

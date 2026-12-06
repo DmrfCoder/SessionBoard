@@ -22,7 +22,7 @@ $('create-new-task').addEventListener('click',()=>{
   let preset;
   if(projectId==='__chat__')preset={root:'__chat__',name:'纯聊天',target:{chat:true}};else if(folder){
     const root=folder.path+(folder.newFolder?'/'+folder.newFolder:'');
-    preset={root,name:root.split('/').filter(Boolean).pop()||root,target:{folderPath:folder.path,newFolder:folder.newFolder||undefined,trustFolder:$('folder-trust').checked}}
+    preset={root,name:root.split('/').filter(Boolean).pop()||root,target:{folderPath:folder.path,newFolder:folder.newFolder||undefined}}
   }else{
     const project=newTaskProjects.find(item=>item.projectId===projectId);
     if(!project){$('new-task-error').textContent='请选择项目或文件夹';return}

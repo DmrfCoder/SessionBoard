@@ -342,9 +342,12 @@ class FinalGateTests(unittest.TestCase):
         target = dict(final_gate.resolve_gate_target(self.cfg, '/unused'), host='claude', model='opus')
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude'), \
-             patch.object(final_gate.claude_launch, 'is_trusted', return_value=False) as trusted:
-            with self.assertRaisesRegex(RuntimeError, '未经信任'):
+             patch.object(final_gate.claude_launch, 'is_trusted', return_value=False) as trusted, \
+             patch.object(final_gate.claude_launch, 'auto_trust_folder', return_value=None) as auto_trust:
+            # Outside home (auto trust refuses) the Claude gate still cannot run.
+            with self.assertRaisesRegex(RuntimeError, '个人目录'):
                 final_gate._gate_command(target, '/workspace', Path(tmp), '审核')
+            auto_trust.assert_called_once_with('/workspace')
             trusted.return_value = True
             large_prompt = '审核正文' * 80000
             command, stdin, output = final_gate._gate_command(target, '/workspace', Path(tmp), large_prompt)

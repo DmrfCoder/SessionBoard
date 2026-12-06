@@ -104,20 +104,19 @@ class TeamHandlers:
             payload['team'] = team_cfg
             root = launch.prepare(
                 root, 'team', title, uses_claude=uses_claude, provider=lead_host,
-                can_launch_main=not requires_trust or payload.get('trustFolder') is True or payload.get('chat') is True,
+                can_launch_main=True,
             )
             if root is None:
                 return
             requires_trust = requires_trust and launch.record is None
         if requires_trust:
-            if payload.get('trustFolder') is True or payload.get('chat') is True:
-                try:
-                    claude_launch.ensure_trusted_folder(root)
-                except OSError as exc:
-                    respond(503, {'error': f'写入 Claude 目录信任失败：{exc}'})
-                    return
-            else:
-                respond(400, {'error': '编队中包含 Claude 角色，请先勾选“我信任这个文件夹”'})
+            try:
+                trusted = claude_launch.auto_trust_folder(root)
+            except (OSError, ValueError) as exc:
+                respond(503, {'error': f'写入 Claude 目录信任失败：{exc}'})
+                return
+            if not trusted:
+                respond(400, {'error': '编队中包含 Claude 角色，只能在个人目录下的项目中运行'})
                 return
 
         session_id = launch.reservation_id if launch else str(uuid.uuid4())
@@ -209,10 +208,8 @@ class TeamHandlers:
                 team_cfg = teams.validate_team_config(raw_team)
                 cwd = task.get('cwd') or ''
                 if any(r['host'] == 'claude' for r in team_cfg['roles']) and cwd and not claude_launch.is_trusted(cwd):
-                    if payload.get('trustFolder') is True:
-                        claude_launch.ensure_trusted_folder(cwd)
-                    else:
-                        self.send_json(400, {'error': '编队中包含 Claude 角色，请勾选“信任当前项目目录”后再开启'})
+                    if not claude_launch.auto_trust_folder(cwd):
+                        self.send_json(400, {'error': '编队中包含 Claude 角色，只能在个人目录下的项目中运行'})
                         return
                 already_team = teams.is_team_session(session_id)
                 if already_team:

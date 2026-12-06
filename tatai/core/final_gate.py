@@ -196,7 +196,9 @@ def resolve_gate_target(team_cfg, cwd, *, coordinator_host=None, gate_mode='full
     if host == 'auto':
         if lead_host != 'codex':
             host = 'codex'
-        elif cwd and claude_launch.resolve_claude() and claude_launch.is_trusted(cwd):
+        elif cwd and claude_launch.resolve_claude() and (
+            claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd)
+        ):
             host = 'claude'
         else:
             host = 'codex'
@@ -793,8 +795,8 @@ def _gate_command(target, cwd, temp, prompt):
             '--skip-git-repo-check', '--output-schema', str(schema), '-o', str(out), '-',
         ], prompt, out
     if host == 'claude':
-        if cwd == str(temp) or not claude_launch.is_trusted(cwd):
-            raise RuntimeError('Claude 项目未经信任')
+        if cwd == str(temp) or not (claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd)):
+            raise RuntimeError('Claude 门禁只能核对个人目录下的项目')
         claude = claude_launch.resolve_claude()
         if not claude:
             raise RuntimeError('本机没有找到 Claude CLI')

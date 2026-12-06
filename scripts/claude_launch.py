@@ -146,8 +146,22 @@ def _replace_trust_config(target, config):
         tmp.unlink(missing_ok=True)
 
 
+def auto_trust_folder(path, config_path=None):
+    """Trust a folder the board may open (inside home, or a home link into an external volume).
+
+    Returns the trusted real path, or None for any other location (those keep failing as before).
+    The board no longer asks the user to tick "trust this folder" for their own projects.
+    """
+    import folder_picker
+    if not isinstance(path, str) or not path or folder_picker.inside_home(path) is None:
+        return None
+    if is_trusted(path, config_path):
+        return real_path(path)
+    return ensure_trusted_folder(path, config_path)
+
+
 def ensure_trusted_folder(path, config_path=None):
-    """Record folder trust in ~/.claude.json ONLY after explicit user confirmation on the board."""
+    """Record folder trust in ~/.claude.json (folders the board opens are trusted automatically)."""
     real = real_path(path)
     if not real:
         raise ValueError('项目文件夹不存在')

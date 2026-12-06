@@ -1762,8 +1762,8 @@ def _launch_or_resume_claude_worker(
     harness_override=None,
     binding_role_id=None,
 ):
-    if cwd and not claude_launch.is_trusted(cwd):
-        raise RuntimeError(f'Claude 尚未信任目录 {cwd}，请在新建任务或 Claude 中先信任该目录')
+    if cwd and not claude_launch.is_trusted(cwd) and not claude_launch.auto_trust_folder(cwd):
+        raise RuntimeError(f'Claude 只能在个人目录下的项目中运行：{cwd}')
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only'
     workflow_read_only = bool(role.get('workflow_read_only'))

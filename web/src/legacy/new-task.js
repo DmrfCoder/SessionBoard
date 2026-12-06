@@ -54,14 +54,6 @@ function chosenFolder(){
 
 function renderFolderTrust(){
   const folder=chosenFolder();
-  const needs=newTaskHost==='claude'&&!!folder&&(!!folder.newFolder||!folderView.claudeTrusted);
-  const trust=$('folder-trust');
-  const trustPath=folder?JSON.stringify([newTaskHost,folder.path,folder.newFolder]):'';
-  if(trust.dataset.path!==trustPath){
-    trust.checked=false;
-    trust.dataset.path=trustPath
-  }
-  $('folder-trust-wrap').hidden=!needs;
   $('folder-hint').textContent=!folder?'':'将在：'+folder.path+(folder.newFolder?'/'+folder.newFolder:'');
   renderNewTaskWorktree()
 }
@@ -130,7 +122,6 @@ function openNewTask(preset={}){
   if(preset.host)newTaskHost=preset.host;
   newTaskRoot=preset.root||'';
   $('folder-new-name').value='';
-  $('folder-trust').checked=false;
   $('new-task-modal').hidden=false;
   $('new-task-error').textContent='';
   renderHostChoice();

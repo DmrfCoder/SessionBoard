@@ -636,7 +636,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .draft-note{font-size:12.5px;line-height:1.7;margin-top:14px;color:var(--text-tertiary)}
 .draft-options{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:10px 18px;margin-top:14px;font-size:12px;color:var(--text-secondary)}.draft-options:empty{display:none}
 .draft-options select{font:inherit;font-size:12px;border:1px solid var(--border-default);border-radius:8px;padding:5px 8px;background:var(--bg-surface);color:var(--text-primary)}
-.draft-trust{flex-basis:100%;display:flex;justify-content:center;align-items:center;gap:6px;color:#92400E;font-weight:600}.draft-trust input{accent-color:var(--accent-ink)}
+
 
 /* ================= MODALS & LIGHTBOX ================= */
 .modal-backdrop{position:fixed;inset:0;background:rgba(9,9,11,.42);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:grid;place-items:center;padding:18px;z-index:45}
@@ -666,8 +666,6 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .folder-item:hover{background:var(--bg-hover)}
 .folder-empty{font-size:12px;color:var(--text-tertiary);padding:6px 8px}
 .folder-new input{width:100%;margin-top:6px;border:1px solid var(--border-default);border-radius:8px;padding:7px 9px;font:inherit;font-size:12px;background:var(--bg-surface);color:var(--text-primary);transition:border-color .14s ease,box-shadow .14s ease}
-.modal .folder-trust{display:flex;align-items:flex-start;gap:7px;margin:8px 0 0;font-weight:600;color:#92400E;font-size:12px}
-.folder-trust input{margin-top:2px;accent-color:var(--accent-ink)}
 .folder-hint{font-size:11px;color:var(--text-tertiary);margin-top:6px;overflow-wrap:anywhere}
 
 .lightbox{position:fixed;inset:0;z-index:60;background:rgba(9,9,11,.92);display:flex;align-items:center;justify-content:center;padding:24px;overflow:hidden;overscroll-behavior:contain;touch-action:none;user-select:none;-webkit-user-select:none}
@@ -2735,7 +2733,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       <div class="compose-note" title="模型和思考深度默认沿用当前任务；点击左下角模型胶囊可调整本轮设置">Enter 发送 · Shift + Enter 换行</div>
     </div></div></section>
 </main>
-<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button><button type="button" data-host="trae" aria-pressed="false">TRAE</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><label class="folder-trust" id="folder-trust-wrap" hidden><input type="checkbox" id="folder-trust"><span>我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件</span></label><div class="folder-hint" id="folder-hint"></div></div><div class="worktree-create" id="new-task-worktree" hidden></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="查看图片"><button class="lightbox-close" id="lightbox-close" type="button" aria-label="关闭">×</button><button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" aria-label="上一张" hidden>‹</button><img class="lightbox-neighbor lightbox-neighbor-prev" id="lightbox-prev-img" alt="" aria-hidden="true" hidden><img id="lightbox-image" alt=""><img class="lightbox-neighbor lightbox-neighbor-next" id="lightbox-next-img" alt="" aria-hidden="true" hidden><button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" aria-label="下一张" hidden>›</button><div class="lightbox-caption" id="lightbox-caption" hidden></div></div><div class="file-preview-modal" id="file-preview-modal" hidden role="dialog" aria-modal="true" aria-labelledby="file-preview-title"><div class="file-preview-sheet"><header class="file-preview-head"><button class="subtle-button file-preview-back" id="file-preview-back" type="button" aria-label="返回">‹ 返回</button><div class="file-preview-heading"><h2 id="file-preview-title">文件预览</h2><div class="file-preview-path" id="file-preview-path"></div></div><div class="file-preview-actions"><button class="subtle-button file-preview-copy-content" id="file-preview-copy-content" type="button" hidden>复制全文</button><button class="subtle-button" id="file-preview-copy" type="button">复制路径</button><a class="subtle-button" id="file-preview-download" href="#" download hidden>下载</a><button class="file-preview-close" id="file-preview-close" type="button" aria-label="关闭">✕</button></div></header><div class="file-preview-body" id="file-preview-body"></div></div></div><div class="modal-backdrop" id="new-task-modal" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-task-title"><h2 id="new-task-title">新建任务</h2><p>选择应用和项目（或文件夹），然后在对话页里输入第一条消息，可以附图片。</p><div class="host-choice" role="group" aria-label="在哪个应用里新建"><button type="button" data-host="codex" aria-pressed="true">ChatGPT</button><button type="button" data-host="claude" aria-pressed="false">Claude</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity</button><button type="button" data-host="team" aria-pressed="false">多 Agent 协同</button><button type="button" data-host="trae" aria-pressed="false">TRAE</button></div><div class="host-note" id="new-task-note"></div><label for="project-select">项目</label><select id="project-select"></select><div class="folder-picker" id="folder-picker" hidden><div class="folder-path"><button type="button" id="folder-up" aria-label="上一级">‹ 上一级</button><span id="folder-current"></span></div><div class="folder-list" id="folder-list" role="list"></div><div class="folder-new"><input id="folder-new-name" maxlength="80" placeholder="在这里新建子文件夹（可选）" aria-label="新建子文件夹名"></div><div class="folder-hint" id="folder-hint"></div></div><div class="worktree-create" id="new-task-worktree" hidden></div><div class="modal-error" id="new-task-error" role="alert"></div><div class="modal-actions"><button class="subtle-button" id="cancel-new-task" type="button">取消</button><button class="send" id="create-new-task" type="button">开始对话</button></div></div></div>
 <div id="console-modal-root"></div>
 <dialog class="modal worktree-dialog" id="worktree-disk-confirm-modal" aria-labelledby="worktree-disk-title">
   <header class="worktree-dialog-head">
@@ -19289,7 +19287,6 @@ async function openSessionTeamModal(sessionId) {
     : cloneTeamData(task.team_resume_config || teamCatalog.presets[0] || defaultFallbackTeamConfig());
 
   let bindRoleId = workingCfg.roles.find((r) => r.host === task.provider)?.id || workingCfg.roles[0]?.id || '';
-  let trustFolder = false;
   let immediatePrompt = '';
   let errText = '';
   let submitting = false;
@@ -19364,17 +19361,6 @@ async function openSessionTeamModal(sessionId) {
       dialog.append(promptWrap);
     }
 
-    if (teamUsesClaude(workingCfg)) {
-      const trustLbl = document.createElement('label');
-      trustLbl.className = 'tm-check';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = trustFolder;
-      cb.addEventListener('change', () => { trustFolder = cb.checked; });
-      trustLbl.append(cb, document.createTextNode('若项目目录尚未被 Claude 信任，允许信任此工作区以便 Claude 角色执行'));
-      dialog.append(trustLbl);
-    }
-
     if (errText) {
       const errNode = document.createElement('div');
       errNode.className = 'modal-error';
@@ -19439,7 +19425,6 @@ async function openSessionTeamModal(sessionId) {
             action: isAlreadyTeam ? 'update' : 'enable',
             team: workingCfg,
             bind_role_id: bindRoleId,
-            trustFolder,
             prompt: isAlreadyTeam ? '' : immediatePrompt.trim(),
           }),
         });
@@ -30094,14 +30079,6 @@ function chosenFolder(){
 
 function renderFolderTrust(){
   const folder=chosenFolder();
-  const needs=newTaskHost==='claude'&&!!folder&&(!!folder.newFolder||!folderView.claudeTrusted);
-  const trust=$('folder-trust');
-  const trustPath=folder?JSON.stringify([newTaskHost,folder.path,folder.newFolder]):'';
-  if(trust.dataset.path!==trustPath){
-    trust.checked=false;
-    trust.dataset.path=trustPath
-  }
-  $('folder-trust-wrap').hidden=!needs;
   $('folder-hint').textContent=!folder?'':'将在：'+folder.path+(folder.newFolder?'/'+folder.newFolder:'');
   renderNewTaskWorktree()
 }
@@ -30170,7 +30147,6 @@ function openNewTask(preset={}){
   if(preset.host)newTaskHost=preset.host;
   newTaskRoot=preset.root||'';
   $('folder-new-name').value='';
-  $('folder-trust').checked=false;
   $('new-task-modal').hidden=false;
   $('new-task-error').textContent='';
   renderHostChoice();
@@ -30184,7 +30160,6 @@ const WORKTREE_MODES={
   direct:'直接在本目录立即并行'
 };
 const WORKTREE_PREFERENCES={worktree:'use_worktree',wait_main:'wait_main',direct:'direct_main'};
-const WORKTREE_TRUST_LABEL='同时授权 Claude 信任本次新建的隔离目录';
 
 function worktreeAbortController(){
   return typeof AbortController==='function'?new AbortController():{signal:undefined,abort(){}}
@@ -30284,7 +30259,8 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   if(choice!==previous)disposeWorktreeChoice(previous);
   choice.container=container;
   choice.needsTrust=choice.requiresTrust||worktreeUsesClaude(host,team);
-  if(!choice.needsTrust)choice.trust=false;
+  // Worktrees Tower creates for the user's own repo are trusted for Claude automatically.
+  choice.trust=choice.needsTrust;
   if(path&&!newFolder&&!choice.preflight&&!choice.pending&&!choice.error)refreshWorktreeChoice(choice);
   else renderWorktreeChoice(choice);
   return choice
@@ -30353,7 +30329,6 @@ function renderWorktreeChoice(choice){
     choice.manual=true;
     choice.enabled=value;
     choice.result=null;
-    if(!value)choice.trust=false;
     renderWorktreeChoice(choice);
     if(value&&worktreeNeedsDecision(pf)&&!worktreePreference(pf))reviewRisk()
   }
@@ -30402,11 +30377,6 @@ function renderWorktreeChoice(choice){
     if(select.options.length)box.append(worktreeField('基线分支',select));
     if(pf.main_dirty)box.append(worktreeNode('div','主仓未提交改动不会被带入隔离区。','worktree-hint'));
     if(pf.host_support?.mode==='antigravity_app_guard')box.append(worktreeNode('div','Gemini App 桌面端免 CLI 隔离。自动启用路径注入与工具调用前主仓防误改护栏。','worktree-hint'));
-    if(choice.needsTrust&&mode==='worktree'){
-      const trust=worktreeCheck(WORKTREE_TRUST_LABEL,choice.trust,value=>{choice.trust=value});
-      trust.input.dataset.wtControl='trust';
-      box.append(trust.wrapper)
-    }
     if(!choice.pending&&!choice.error&&worktreeHasRisk(pf)){
       const preference=worktreePreference(pf);
       const decided=choice.result?.mode||preference;
@@ -30458,7 +30428,6 @@ function showWorktreeDiskChoice(choice,pf,promoting=false){
   if(active.length)occupancy.append(worktreeSessionList(active));
   const remember=worktreeCheck('对本仓库记住偏好',false);
   let parallel;
-  const trust=worktreeCheck(WORKTREE_TRUST_LABEL,choice.trust,value=>{choice.trust=value;parallel.disabled=!value});
   const actions=worktreeNode('div','','worktree-choices');
   choice.dialog=dialog;
   return worktreeDecision(dialog,choose=>{
@@ -30469,12 +30438,10 @@ function showWorktreeDiskChoice(choice,pf,promoting=false){
     }
     const wait=action('wait_main','推荐 · 零额外检出空间','send');
     parallel=action('worktree','创建独立工作目录',promoting?'send':'subtle-button');
-    parallel.disabled=choice.needsTrust&&!choice.trust;
     const direct=action('direct','可能与活跃会话产生文件冲突','subtle-button worktree-danger');
     actions.append(...(promoting?[parallel]:[wait,parallel,direct]));
     body.replaceChildren(metrics,worktreeNode('div','Git 历史对象库与主仓共享，不重复复制。','worktree-hint'),reasons,occupancy);
     if(pf.force_confirm_low_disk)body.append(worktreeNode('div','当前触发低磁盘红线，仍需人工确认。','worktree-alert worktree-danger'));
-    if(choice.needsTrust)body.append(trust.wrapper);
     if(!promoting)body.append(remember.wrapper);
     body.append(actions)
   },()=>{choice.dialog=null});
@@ -30507,7 +30474,6 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
     if(!result)return null;
     choice.result=result
   }
-  if(result.mode==='worktree'&&choice.needsTrust&&!choice.trust)throw Error('请先授权 Claude 信任本次创建的隔离目录');
   return {
     worktree_mode:result.mode,worktree_base_ref:choice.baseRef||pf?.base_ref||undefined,
     worktree_confirm_disk:!!result.confirmed,worktree_remember_pref:result.remember?WORKTREE_PREFERENCES[result.mode]:undefined,
@@ -30756,15 +30722,8 @@ async function cancelWorktreeWait(state){
 
 async function promoteWorktreeWait(state){
   const waiter=state.task.worktree_wait;
-  const choice={needsTrust:worktreeUsesClaude(waiter.host||state.task.provider,state.task.team),trust:false};
-  const showTrust=()=>worktreeActionDecision('授权 Claude 信任隔离目录',(body,choose)=>{
-    const trust=worktreeCheck(WORKTREE_TRUST_LABEL,false,value=>{button.disabled=!value});
-    const button=worktreeButton('使用 Worktree 立即并行',()=>choose(true),'send');
-    button.disabled=true;
-    body.append(trust.wrapper,button)
-  });
-  if(choice.needsTrust&&!await showTrust())return;
-  choice.trust=choice.needsTrust;
+  const needsTrust=worktreeUsesClaude(waiter.host||state.task.provider,state.task.team);
+  const choice={needsTrust,trust:needsTrust};
   const payload={claude_trust_worktree:choice.trust,base_ref:waiter.base_ref||undefined};
   let data;
   // The server validates Claude trust and fresh disk usage before claiming the waiter.
@@ -30777,7 +30736,6 @@ async function promoteWorktreeWait(state){
       if(error.status!==409)throw error;
       const code=worktreeErrorCode(error);
       if(code==='claude_worktree_trust_required'&&!payload.claude_trust_worktree){
-        if(!await showTrust())return;
         payload.claude_trust_worktree=choice.needsTrust=choice.trust=true
       }else if(code==='worktree_disk_confirm_required'&&!payload.worktree_confirm_disk&&error.data.preflight){
         state.diskDialog=$('worktree-disk-confirm-modal');
@@ -31126,40 +31084,6 @@ function renderDraftIntro(){
   if(draft.host==='team'&&typeof buildCompactTeamEditor==='function'){
     const tcfg=ensureDraftTeamConfig(draft);
     options.append(buildCompactTeamEditor(tcfg,()=>{if(draft)draft.teamCustomized=true;renderDraftIntro();renderDraftComposer()}));
-    if(teamUsesClaude(tcfg)){
-      const d=draft;
-      if(d.trusted===false&&!d.target?.trustFolder){
-        const trust=document.createElement('label');
-        trust.className='draft-trust';
-        const cb=document.createElement('input');
-        cb.type='checkbox';
-        cb.checked=d.trust;
-        cb.addEventListener('change',()=>{
-          d.trust=cb.checked;
-          if(cb.checked&&d.error){d.error='';renderDraftComposer()}
-        });
-        trust.append(cb,document.createTextNode('当前编队含 Claude 角色：我信任这个文件夹以便 Claude 读取与执行'));
-        options.append(trust)
-      }
-      if(d.trusted===null)checkDraftTrust(d)
-    }
-  }
-  if(draft.host==='claude'){
-    const d=draft;
-    if(d.trusted===false&&!d.target?.trustFolder){
-      const trust=document.createElement('label');
-      trust.className='draft-trust';
-      const box=document.createElement('input');
-      box.type='checkbox';
-      box.checked=d.trust;
-      box.addEventListener('change',()=>{
-        d.trust=box.checked;
-        if(box.checked&&d.error){d.error='';renderDraftComposer()}
-      });
-      trust.append(box,document.createTextNode('我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件'));
-      options.append(trust)
-    }
-    if(d.trusted===null)checkDraftTrust(d)
   }
   const note=document.createElement('p');
   note.className='draft-note';
@@ -31180,15 +31104,6 @@ function renderDraftIntro(){
   messages.replaceChildren(box)
 }
 
-async function checkDraftTrust(d){
-  try{
-    if(d.target?.chat){d.trusted=true;return}
-    const response=await fetch('/api/folders?path='+encodeURIComponent(d.target?.folderPath||d.root),{cache:'no-store'});
-    const data=await readJson(response);
-    d.trusted=response.ok&&!d.target?.newFolder?data.claudeTrusted===true:!d.target?.newFolder
-  }catch(e){d.trusted=true}
-  if(draft===d)renderDraftIntro()
-}
 
 async function draftTarget(d){
   if(d.root&&(d.host==='antigravity'||d.host==='claude'||d.host==='team')){
@@ -31280,9 +31195,8 @@ async function sendDraft(){
         imageIds.push(result.image_id)
       }
     }
-    if(launch.worktree_mode!=='worktree'&&(d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&d.trusted===false&&!d.trust&&!d.target?.trustFolder)throw Error('Claude 还没信任过这个文件夹，请先勾选上方的“我信任这个文件夹”');
+    // Folders opened from the board are trusted for Claude automatically by the server.
     const target={...(d.target||await draftTarget(d))};
-    if((d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&target.folderPath&&d.trust)target.trustFolder=true;
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
     if(d.host==='team'&&d.team)body.team=d.team;
     if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){
@@ -33981,7 +33895,7 @@ $('create-new-task').addEventListener('click',()=>{
   let preset;
   if(projectId==='__chat__')preset={root:'__chat__',name:'纯聊天',target:{chat:true}};else if(folder){
     const root=folder.path+(folder.newFolder?'/'+folder.newFolder:'');
-    preset={root,name:root.split('/').filter(Boolean).pop()||root,target:{folderPath:folder.path,newFolder:folder.newFolder||undefined,trustFolder:$('folder-trust').checked}}
+    preset={root,name:root.split('/').filter(Boolean).pop()||root,target:{folderPath:folder.path,newFolder:folder.newFolder||undefined}}
   }else{
     const project=newTaskProjects.find(item=>item.projectId===projectId);
     if(!project){$('new-task-error').textContent='请选择项目或文件夹';return}
