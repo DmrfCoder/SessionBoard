@@ -114,8 +114,8 @@ def hand_off_stale_claude_followups(board, now=None, launcher=None):
             folder = claude_launch.real_path(task.get('cwd') or '')
             if not folder:
                 raise RuntimeError('原会话的项目文件夹已不存在')
-            if not claude_launch.is_trusted(folder):
-                raise RuntimeError('Claude 还没有信任原会话的项目文件夹')
+            if not claude_launch.is_trusted(folder) and not claude_launch.auto_trust_folder(task.get('cwd') or folder):
+                raise RuntimeError('原会话的项目文件夹不在个人目录下，Claude 无法接手')
             native = str(uuid.uuid4())
             target = session_hosts.canonical('claude', native)
             if not claude_queue.move(sid, target):

@@ -56,18 +56,26 @@ CREATE INDEX IF NOT EXISTS idx_cli_child_native ON cli_child_map(provider, child
 '''
 
 _cache_lock = threading.Lock()
-_cache = {'db': None, 'mtime': None, 'child_to_root': {}, 'native_to_root': {}}
+_write_gen = 0
+_cache = {'fp': None, 'by_root': {}, 'child_to_root': {}, 'native_to_root': {}}
 
 
 def _writable_db():
     db = session_hosts.database()
-    db.executescript(_SCHEMA)
+    if not session_hosts._is_schema_initialized('cli_continuations', session_hosts.DB, conn=db):
+        db.executescript(_SCHEMA)
+        session_hosts._mark_schema_initialized('cli_continuations', session_hosts.DB, conn=db)
     return db
 
 
 def _invalidate_cache():
+    global _write_gen
     with _cache_lock:
-        _cache['mtime'] = None
+        _write_gen += 1
+        _cache['fp'] = None
+        _cache['by_root'] = {}
+        _cache['child_to_root'] = {}
+        _cache['native_to_root'] = {}
 
 
 _SQLITE_IO_ERRORS = (
@@ -90,7 +98,9 @@ def _readonly_rows(sql, params=()):
         with closing(sqlite3.connect(str(path), timeout=3)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
-            return [dict(r) for r in db.execute(sql, params).fetchall()]
+            rows = [dict(r) for r in db.execute(sql, params).fetchall()]
+        session_hosts._ensure_wal_keeper(path, harden_permissions=True)
+        return rows
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
         if 'no such table' in msg:
@@ -106,44 +116,111 @@ def _readonly_rows(sql, params=()):
         raise
 
 
-def _refresh_child_cache():
+def _clone_formatted(info):
+    if info is None:
+        return None
+    return {
+        'root_session_id': info['root_session_id'],
+        'provider': info['provider'],
+        'active_cli_id': info['active_cli_id'],
+        'cli_chain': [dict(seg) if isinstance(seg, dict) else seg for seg in info['cli_chain']],
+        'synced_app_count': info['synced_app_count'],
+        'unsynced_cli_turns': [dict(t) if isinstance(t, dict) else t for t in info['unsynced_cli_turns']],
+        'updated_at': info['updated_at'],
+    }
+
+
+def _load_snapshot():
     path = session_hosts.DB
     if not path.is_file():
         with _cache_lock:
-            _cache.update(db=str(path), mtime=None, child_to_root={}, native_to_root={})
-            return {}, {}
-    try:
-        mtime = path.stat().st_mtime_ns
-    except OSError:
-        return {}, {}
+            _cache.update(fp=None, by_root={}, child_to_root={}, native_to_root={})
+        return {}, {}, {}
     with _cache_lock:
-        if _cache['db'] == str(path) and _cache['mtime'] == mtime:
-            return dict(_cache['child_to_root']), dict(_cache['native_to_root'])
-    rows = _readonly_rows('SELECT child_session_id, provider, child_native_id, root_session_id FROM cli_child_map')
+        fp = (str(path), session_hosts._db_and_wal_signature(path), _write_gen)
+        if _cache['fp'] == fp:
+            return _cache['by_root'], _cache['child_to_root'], _cache['native_to_root']
+    child_rows = []
+    cont_rows = []
+
+    def _query_both(db):
+        nonlocal child_rows, cont_rows
+        for tbl_sql, target in (
+            ('SELECT child_session_id, provider, child_native_id, root_session_id FROM cli_child_map', 'child'),
+            ('SELECT * FROM cli_continuations', 'cont'),
+        ):
+            try:
+                fetched = [dict(r) for r in db.execute(tbl_sql).fetchall()]
+            except sqlite3.OperationalError as exc:
+                if 'no such table' in str(exc).lower():
+                    fetched = []
+                else:
+                    raise
+            if target == 'child':
+                child_rows = fetched
+            else:
+                cont_rows = fetched
+
+    try:
+        with closing(sqlite3.connect(str(path), timeout=3)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            _query_both(db)
+        session_hosts._ensure_wal_keeper(path, harden_permissions=True)
+    except sqlite3.OperationalError as exc:
+        if _is_sqlite_io_error(exc):
+            try:
+                uri = f'{path.resolve().as_uri()}?mode=ro&immutable=1'
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                    db.row_factory = sqlite3.Row
+                    _query_both(db)
+            except (sqlite3.Error, OSError):
+                return {}, {}, {}
+        else:
+            raise
+
     by_sid, by_native = {}, {}
-    for row in rows:
+    for row in child_rows:
         csid = row['child_session_id']
         rsid = row['root_session_id']
         if csid and rsid and csid != rsid:
             by_sid[csid] = rsid
             by_native[(row['provider'], row['child_native_id'])] = rsid
             by_native[(None, row['child_native_id'])] = rsid
+    by_root = {}
+    for row in cont_rows:
+        formatted = _format_row(row)
+        if formatted and formatted.get('root_session_id'):
+            by_root[formatted['root_session_id']] = formatted
     with _cache_lock:
-        _cache.update(db=str(path), mtime=mtime, child_to_root=by_sid, native_to_root=by_native)
+        if _write_gen == fp[2]:
+            final_fp = (str(path), session_hosts._db_and_wal_signature(path), fp[2])
+            _cache.update(fp=final_fp, by_root=by_root, child_to_root=by_sid, native_to_root=by_native)
+    return by_root, by_sid, by_native
+
+
+def _refresh_child_cache():
+    _, by_sid, by_native = _load_snapshot()
     return dict(by_sid), dict(by_native)
 
 
 def all_child_ids():
     """Set of canonical session IDs that are child CLI continuations (hidden from sidebar)."""
-    by_sid, _ = _refresh_child_cache()
+    _, by_sid, _ = _load_snapshot()
     return set(by_sid.keys())
+
+
+def all_continuations():
+    """Return a shallow snapshot mapping ``root_session_id -> continuation dict`` (read-only cache)."""
+    by_root, _, _ = _load_snapshot()
+    return dict(by_root)
 
 
 def root_for_child(identifier, provider=None):
     """Return `root_session_id` if `identifier` (canonical or native ID) is a child CLI session."""
     if not isinstance(identifier, str) or not identifier:
         return None
-    by_sid, by_native = _refresh_child_cache()
+    _, by_sid, by_native = _load_snapshot()
     if identifier in by_sid:
         return by_sid[identifier]
     if provider:
@@ -185,8 +262,10 @@ def _format_row(row):
 
 def get(root_session_id):
     """Read continuation state for `root_session_id` without creating the database."""
-    rows = _readonly_rows('SELECT * FROM cli_continuations WHERE root_session_id=?', (root_session_id,))
-    return _format_row(rows[0]) if rows else None
+    if not root_session_id:
+        return None
+    by_root, _, _ = _load_snapshot()
+    return _clone_formatted(by_root.get(root_session_id))
 
 
 def active_native_id(root_session_id, fallback_native_id=None):

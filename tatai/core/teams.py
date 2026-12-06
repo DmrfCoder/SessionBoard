@@ -20,6 +20,12 @@ import unicodedata
 import uuid
 
 from tatai import paths
+from tatai.storage.wal_keeper import (
+    ensure_wal_keeper,
+    harden_db_permissions,
+    is_schema_initialized,
+    mark_schema_initialized,
+)
 
 VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
@@ -891,30 +897,34 @@ def _open_db(data_dir=None, *, write=False):
     try:
         conn.row_factory = sqlite3.Row
         if write:
-            try:
-                os.chmod(str(db_path), 0o600)
-            except OSError:
-                pass
-            conn.execute('PRAGMA journal_mode=WAL')
-            conn.executescript(_SCHEMA)
-            if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
-                conn.execute('BEGIN IMMEDIATE')
-                with conn:
-                    if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
-                        conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
-                        conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
-            if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                conn.execute('BEGIN IMMEDIATE')
-                with conn:
-                    if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                        conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
-            if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                conn.execute('BEGIN IMMEDIATE')
-                with conn:
-                    if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                        conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
+            if not is_schema_initialized('teams', db_path, conn=conn):
+                harden_db_permissions(db_path)
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.executescript(_SCHEMA)
+                if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
+                    conn.execute('BEGIN IMMEDIATE')
+                    with conn:
+                        if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
+                            conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
+                            conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
+                if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                    conn.execute('BEGIN IMMEDIATE')
+                    with conn:
+                        if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                            conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
+                if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                    conn.execute('BEGIN IMMEDIATE')
+                    with conn:
+                        if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
+                            conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
+                harden_db_permissions(db_path)
+                mark_schema_initialized('teams', db_path, conn=conn)
+            else:
+                harden_db_permissions(db_path)
+            ensure_wal_keeper(db_path, harden_permissions=True)
         else:
             conn.execute('PRAGMA query_only=ON')
+            ensure_wal_keeper(db_path, harden_permissions=True)
     except BaseException:
         conn.close()
         raise
@@ -939,12 +949,12 @@ def _refresh_cache(data_dir=None):
             return
         try:
             wal = db_path.with_name(db_path.name + '-wal').stat()
-            wal_fingerprint = (wal.st_mtime_ns, wal.st_size)
+            wal_fingerprint = (wal.st_ino, wal.st_mtime_ns, wal.st_size)
         except FileNotFoundError:
-            wal_fingerprint = (0, 0)
+            wal_fingerprint = (0, 0, 0)
         except OSError:
             return
-        fingerprint = (main.st_mtime_ns, main.st_size, *wal_fingerprint)
+        fingerprint = (main.st_dev, main.st_ino, main.st_mtime_ns, main.st_size, *wal_fingerprint)
         if _runtime_cache['db_path'] == str(db_path) and _runtime_cache['fingerprint'] == fingerprint:
             return
         conn = None
@@ -999,6 +1009,19 @@ def _cached_team_field(field, data_dir):
         if _runtime_cache['db_path'] != str(_db_file(data_dir)):
             return {}
         return _runtime_cache[field]
+
+
+def runtime_flags(data_dir=None):
+    """Return ``(team_ids, history_ids, single_targets)`` in a single cache check."""
+    with _lock:
+        _refresh_cache(data_dir)
+        if _runtime_cache['db_path'] != str(_db_file(data_dir)):
+            return (frozenset(), frozenset(), {})
+        return (
+            frozenset(_runtime_cache['team_ids']),
+            frozenset(_runtime_cache['history_ids']),
+            dict(_runtime_cache['single_targets']),
+        )
 
 
 _REQUIRED_SEED_MARKERS = frozenset({

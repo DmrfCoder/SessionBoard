@@ -1491,6 +1491,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
              patch.object(team_orchestrator, 'direct_bridge_available', return_value=True), \
              patch.object(team_orchestrator, 'dispatch_antigravity_sidecar_followup', side_effect=fake_agy_dispatch), \
              patch.object(team_orchestrator, 'relay_health', return_value={'status': 'ready', 'app_connected': False}), \
+             patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=True), \
              patch.object(team_orchestrator, 'resolve_codex_cli', return_value='/opt/homebrew/bin/codex'), \
              patch.object(team_orchestrator, 'codex_project_for', return_value='proj-test'), \
              patch.object(self.board, 'available_models', return_value=[]), \

@@ -9,7 +9,7 @@ import re
 import threading
 import time
 
-from app_server_bridge import AppServerBridge, query_app_server
+from app_server_bridge import AppServerBridge, BridgeError, query_app_server, start_named_thread
 import cli_continuations
 import folder_picker
 
@@ -192,10 +192,11 @@ class CodexHandlers:
                     raise RuntimeError(bridge.start_error or 'Codex 创建任务超时')
                 session_id = bridge.task_id
             else:
-                result = query_app_server([('thread/start', start_params)], experimental=True)[0]
-                if 'error' in result:
-                    raise RuntimeError(result['error'])
-                session_id = (result.get('thread') or {}).get('id')
+                # Name the empty thread so Codex persists it; later follow-ups can then find it.
+                try:
+                    session_id = start_named_thread(start_params, prompt[:120] or '未命名任务').get('id')
+                except BridgeError as exc:
+                    raise RuntimeError(str(exc)) from exc
             if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(f'{session_id}.jsonl'):
                 raise RuntimeError('Codex 未返回有效任务 ID')
             if launch:

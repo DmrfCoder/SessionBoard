@@ -227,6 +227,63 @@ class CliTurnRunnerTests(unittest.TestCase):
             self.assertNotEqual(vals.get('model'), '<synthetic>')
 
 
+class ReadOnlyShellTests(unittest.TestCase):
+    def test_read_only_shell_allowlist(self):
+        allowed = (
+            'git diff', 'git diff --stat HEAD~1', 'git -C /repo --no-pager log -5 --oneline', 'git status --short',
+            'git show HEAD:src/a.py', 'git branch -a', 'git stash list', 'git config --get user.name',
+            'ls -la src && cat src/a.py | head -50', 'rg -n "TODO" src || true', 'grep -rn foo . 2>&1 | wc -l',
+            "find . -name '*.py' -not -path './node_modules/*'", "sed -n '10,40p' src/a.py", 'cd web && npm test',
+            'make test-py T="tests/test_a.py"', 'python3 -m pytest -q tests/test_a.py', 'npm run test:unit',
+            'npx tsc --noEmit', 'go test ./...', './gradlew testDebugUnitTest', 'git diff >/dev/null 2>&1',
+        )
+        denied = (
+            'git commit -m x', 'git checkout -- a.py', 'git branch -D old', 'git stash', 'git reset --hard',
+            'git diff --output=/tmp/x', 'git config user.name x', 'rm -rf build', 'echo hi > a.txt', 'cat a >> b',
+            'find . -name "*.pyc" -delete', "find . -exec rm {} \\;", "sed -i 's/a/b/' a.py", "sed -n 'w out' a",
+            'sort -o out.txt in.txt', 'echo $(rm -rf x)', 'echo `id`', 'FOO=1 ls', 'sleep 1 &', 'tee a.txt',
+            'python3 script.py', 'npm install', 'make build', 'make test install', 'curl https://x', 'cat <<EOF',
+            '', 'ls; rm a',
+        )
+        for cmd in allowed:
+            with self.subTest(allowed=cmd):
+                self.assertTrue(runner_mod.is_read_only_shell_command(cmd))
+        for cmd in denied:
+            with self.subTest(denied=cmd):
+                self.assertFalse(runner_mod.is_read_only_shell_command(cmd))
+
+    def test_build_command_keeps_bash_for_vetted_read_only_roles(self):
+        def denied(**kw):
+            cmd = runner_mod.build_claude_command('/tmp', '审查', read_only=True, claude_bin='/usr/bin/claude', **kw)
+            return cmd[cmd.index('--disallowedTools') + 1]
+
+        self.assertEqual(denied(permission_tier='ask', stdio_control=True, read_only_shell=True),
+                         'Edit,Write,MultiEdit,NotebookEdit')
+        # Without stdio control the runner cannot vet calls, so Bash is still removed.
+        self.assertEqual(denied(read_only_shell=True), 'Bash,Edit,Write,NotebookEdit')
+        self.assertEqual(denied(permission_tier='ask', stdio_control=True), 'Bash,Edit,Write,NotebookEdit')
+
+    def _decide(self, tool_name, tool_input, *, read_only_shell=True):
+        runner = runner_mod.CliTurnRunner(
+            'claude', root_session_id=None, cwd='/tmp', command=['claude'], read_only=True,
+            read_only_shell=read_only_shell, stdio_control=True,
+        )
+        sent = []
+        runner._send_control_response = lambda request_id, decision: sent.append(decision)
+        runner._handle_can_use_tool('req-1', {'tool_name': tool_name, 'input': tool_input})
+        return sent[0]['behavior'] if sent else None
+
+    def test_runner_vets_tools_for_read_only_roles(self):
+        self.assertEqual(self._decide('Bash', {'command': 'git diff HEAD'}), 'allow')
+        self.assertEqual(self._decide('Bash', {'command': 'git commit -am x'}), 'deny')
+        self.assertEqual(self._decide('Read', {'file_path': '/tmp/a.png'}), 'allow')
+        self.assertEqual(self._decide('Skill', {'skill': 'jofun-app'}), 'allow')
+        for tool in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'mcp__x__delete'):
+            self.assertEqual(self._decide(tool, {}), 'deny')
+        # Board recap / read-only Q&A turns (no read_only_shell) keep denying Bash outright.
+        self.assertEqual(self._decide('Bash', {'command': 'git diff'}, read_only_shell=False), 'deny')
+
+
 class AppServerBridgeTurboTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

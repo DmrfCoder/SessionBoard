@@ -58,7 +58,9 @@ _stamp_cache = {'fp': None, 'by_session': {}, 'items_by_session': {}, 'raw_by_se
 
 def _writable_db():
     db = session_hosts.database()
-    db.executescript(_SCHEMA)
+    if not session_hosts._is_schema_initialized('followup_outbox', session_hosts.DB, conn=db):
+        db.executescript(_SCHEMA)
+        session_hosts._mark_schema_initialized('followup_outbox', session_hosts.DB, conn=db)
     return db
 
 
@@ -75,7 +77,7 @@ def _bump_cache():
 def _file_sig(path):
     try:
         st = path.stat()
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
@@ -100,7 +102,9 @@ def _readonly_rows(sql, params=()):
         with closing(sqlite3.connect(str(path), timeout=3)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
-            return [dict(r) for r in db.execute(sql, params).fetchall()]
+            rows = [dict(r) for r in db.execute(sql, params).fetchall()]
+        session_hosts._ensure_wal_keeper(path, harden_permissions=True)
+        return rows
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
         if 'no such table' in msg:
@@ -189,14 +193,23 @@ def _unlanded_stamps():
     return _unlanded_snapshot()[0]
 
 
+def unlanded_stamps():
+    """Return cached ``session_id -> (count, max_updated_at, digest)`` snapshot (read-only)."""
+    return _unlanded_stamps()
+
+
+def format_session_stamp(entry):
+    """Format a single entry from :func:`unlanded_stamps` into the compact stamp string."""
+    if not entry:
+        return ''
+    return f'{entry[0]}:{entry[1]:.6f}:{entry[2]}'
+
+
 def session_stamp(session_id):
     """Compact change marker for unlanded outbox rows of `session_id` (read-only)."""
     if not session_id:
         return ''
-    entry = _unlanded_stamps().get(session_id)
-    if not entry:
-        return ''
-    return f'{entry[0]}:{entry[1]:.6f}:{entry[2]}'
+    return format_session_stamp(_unlanded_stamps().get(session_id))
 
 
 def global_stamp():

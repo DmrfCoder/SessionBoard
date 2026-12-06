@@ -1,6 +1,7 @@
 """Exercise the macOS installer with temporary bundles and real process locks."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -465,6 +466,58 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertEqual((self.target / 'Contents/Resources/python/lib/mock.pyc').read_bytes(), b'old')
         self.assertFalse(self.backup.exists())
         self.assertFalse(self.staging.exists())
+
+    def test_external_volume_projects_are_primed_through_the_new_backend(self):
+        source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
+        namespace = {'__name__': __name__}
+        (self.home / 'code').mkdir()
+        (self.home / 'code' / 'eat').symlink_to('/Volumes/FakeDrive/Projects/eat')
+        (self.home / 'code' / 'memo').symlink_to('/Volumes/FakeDrive/Projects/memo')
+        (self.home / 'code' / 'local').mkdir()
+        with sqlite3.connect(self.data / 'board-state.sqlite3') as conn:
+            conn.execute('CREATE TABLE observed_sessions (session_id TEXT, cwd TEXT, last_activity_at REAL)')
+            conn.executemany('INSERT INTO observed_sessions VALUES (?, ?, ?)', [
+                ('a', str(self.home / 'code' / 'eat' / 'apps'), 30.0),
+                ('b', str(self.home / 'code' / 'memo'), 20.0),
+                ('c', str(self.home / 'code' / 'local'), 40.0),
+                ('d', '/Volumes/Other/x', 10.0),
+            ])
+        (self.data / 'token').write_text('tok')
+        argv = ['-', *self.args('--skip-relaunch')]
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
+             patch.dict(os.environ, self.env, clear=True):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            installer = namespace['Installer'](namespace['parse_args']())
+            # One project per volume, newest first; never touches the volume itself.
+            self.assertEqual(installer.external_volume_projects(),
+                             {'FakeDrive': str(self.home / 'code' / 'eat' / 'apps')})
+            opened = []
+
+            class Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def read(self):
+                    return b'{}'
+
+            def fake_open(request, timeout=None):
+                opened.append((request.full_url, request.headers.get('X-board-token'), timeout))
+                return Response()
+
+            out = io.StringIO()
+            with patch.object(namespace['LOOPBACK'], 'open', side_effect=fake_open), redirect_stdout(out):
+                installer.prime_volume_access()
+            self.assertIn('VOLUME_ACCESS_OK volume=FakeDrive', out.getvalue())
+            self.assertEqual(opened[0][1:], ('tok', 10))
+            self.assertIn('/api/folders?path=', opened[0][0])
+            out = io.StringIO()
+            with patch.object(namespace['LOOPBACK'], 'open', side_effect=TimeoutError()), redirect_stdout(out):
+                installer.prime_volume_access()
+            self.assertIn('VOLUME_ACCESS_PENDING volume=FakeDrive', out.getvalue())
+            self.assertIn('可移除宗卷', out.getvalue())
 
     def test_failed_installed_signature_restores_previous_bundle(self):
         self.env['TEST_FAIL_VERIFY_TARGET'] = str(self.target)

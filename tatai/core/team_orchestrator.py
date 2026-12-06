@@ -26,7 +26,7 @@ import antigravity_followups as antigravity_queue
 import antigravity_launch
 from app_controls import interrupt_app_turn
 from app_native_bridge import AppNativeBridge, relay_health
-from app_server_bridge import AppServerBridge, BridgeError, query_app_server, resolve_codex_cli
+from app_server_bridge import AppServerBridge, BridgeError, query_app_server, resolve_codex_cli, start_named_thread
 import claude_launch
 import cli_turn_runner
 import followup_outbox
@@ -89,6 +89,7 @@ _active_runs_lock = threading.Lock()
 _active_stop_events = {}  # root_session_id -> threading.Event
 _parallel_state_lock = threading.RLock()
 _LOG = logging.getLogger(__name__)
+_CODEX_TOP_LEVEL_KEY_RE = re.compile(r'''(approval_policy|sandbox_mode)\s*=\s*["']([^"']*)["']\s*(?:#.*)?$''')
 
 WORKER_STEP_TIMEOUT = 7200.0  # 2h hard ceiling for actively progressing coding/testing steps
 WORKER_IDLE_TIMEOUT = 1800.0  # 30m inactivity/stall timeout when zero activity heartbeats arrive
@@ -101,6 +102,54 @@ RESTART_AUTO_RESUME_MAX_RETRIES = 2
 RESTART_RECOVERY_WINDOW = 600.0
 CLI_FALLBACK_NOTICE = '桌面原生未连接，已按主控授权改用命令行'
 READONLY_CODEX_FAILOVER_NOTICE = 'Antigravity 不可用，已切换至 Codex CLI'
+WORKSPACE_PROBE_TIMEOUT = 3.0
+WORKSPACE_WAIT_INTERVAL = 3.0
+_workspace_probes = {}  # path -> {'done': Event, 'ok': bool, 'reason': str}
+_workspace_probe_lock = threading.Lock()
+
+
+def workspace_access_hint(path):
+    return (
+        f'Tower 暂时无法访问工作目录 {path}。如果项目在外接硬盘上，macOS 可能正在等待「可移除宗卷」授权：'
+        '请在系统弹窗中点「允许」，或到「系统设置 → 隐私与安全性 → 文件和文件夹 → Tower」打开「可移除宗卷」，'
+        '授权后会自动继续。'
+    )
+
+
+def probe_workspace_access(path, timeout=WORKSPACE_PROBE_TIMEOUT):
+    """Whether `path` can be listed within `timeout`, as `(ok, reason)`.
+
+    File access by Tower can block indefinitely (e.g. macOS holds `open()` while a privacy prompt for a
+    removable volume is pending), so the probe runs on a daemon thread and only one probe per path is ever
+    in flight; a stuck probe is reused instead of piling up threads. `reason` is `blocked`, `denied` or
+    `missing` when not ok.
+    """
+    if not path:
+        return True, ''
+    with _workspace_probe_lock:
+        probe = _workspace_probes.get(path)
+        if probe is None or probe['done'].is_set():
+            probe = {'done': threading.Event(), 'ok': False, 'reason': 'blocked'}
+            _workspace_probes[path] = probe
+
+            def run(entry=probe):
+                try:
+                    with os.scandir(path) as items:
+                        next(items, None)
+                    entry.update(ok=True, reason='')
+                except FileNotFoundError:
+                    entry.update(ok=False, reason='missing')
+                except OSError:
+                    entry.update(ok=False, reason='denied')
+                finally:
+                    entry['done'].set()
+
+            threading.Thread(target=run, daemon=True, name='workspace-access-probe').start()
+    if not probe['done'].wait(timeout):
+        return False, 'blocked'
+    return probe['ok'], probe['reason']
+
+
 MAX_WORKER_WAITS = 12
 CONVERGENCE_ROLE_CYCLE_LIMIT = 3  # Consecutive stalled waves before pausing a delegation.
 MAX_PARALLEL_NONWRITE_BATCH = 4
@@ -131,6 +180,12 @@ class _ReadonlyCodexFailover(Exception):
         self.role = role
 
 
+class _QuotaOnFallbackHost(RuntimeError):
+    def __init__(self, host, error):
+        super().__init__(str(error))
+        self.host = host
+
+
 class TeamBusyError(RuntimeError):
     pass
 
@@ -141,6 +196,30 @@ def is_team_run_active(session_id):
         return False
     with _active_runs_lock:
         return session_id in _active_stop_events
+
+
+def codex_app_runs_unattended():
+    """True when the Codex desktop App will run Tower-created threads without asking for approval.
+
+    The App resumes a thread created elsewhere with the top-level `approval_policy` / `sandbox_mode`
+    of ~/.codex/config.toml; per-thread `thread/start` settings and the App's own "Full access"
+    composer choice do not carry over (verified with Codex 0.171). Anything else makes the first
+    sandboxed command wait for a click in the App that the board never sees.
+    """
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    try:
+        text = (home / 'config.toml').read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return False
+    top = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('['):
+            break  # only top-level keys set the defaults
+        match = _CODEX_TOP_LEVEL_KEY_RE.match(stripped)
+        if match:
+            top[match.group(1)] = match.group(2)
+    return top.get('approval_policy') == 'never' and top.get('sandbox_mode') == 'danger-full-access'
 
 
 def check_native_harness_ready(board, host):
@@ -319,6 +398,16 @@ def _poll_native_resume(board, candidates, previously_ready):
                     hosts_ready = False
                     break
             if not hosts_ready:
+                continue
+            with board.lock:
+                resume_cwd = (board.sessions.get(sid) or {}).get('cwd') or ''
+            accessible, access_reason = probe_workspace_access(resume_cwd)
+            if not accessible and access_reason == 'blocked':
+                # Do not start a turn that would hang on the workspace; say why and keep waiting.
+                hint = workspace_access_hint(resume_cwd)
+                if cp.get('reason') != hint:
+                    teams.update_team_state(sid, checkpoint=dict(cp, reason=hint, workspace_blocked=True))
+                    board.bump_event_seq()
                 continue
             key = sid, cp['checkpoint_id'], cp['auto_resume_until']
             if req_hosts and key not in previously_ready:
@@ -1950,6 +2039,12 @@ def _launch_or_resume_codex_worker(
     effective_harness = harness_override or role.get('harness') or 'auto'
     want_app = effective_harness == 'app'
     app_ready = False
+    if want_app and not codex_app_runs_unattended() and resolve_codex_cli():
+        # The desktop App would stop at its first sandboxed command for an approval the board cannot
+        # see, then time out with no output. Run the step approval-free on the Codex CLI instead.
+        _LOG.warning('Codex App does not run unattended (config.toml approval_policy/sandbox_mode); '
+                     'role %s runs on the Codex CLI', role.get('id'))
+        want_app = False
     if want_app:
         if read_only:
             raise RuntimeError('Codex 桌面原生通道无法强制执行只读权限，请为当前角色显式选择 CLI。')
@@ -1992,10 +2087,13 @@ def _launch_or_resume_codex_worker(
         if model:
             start_params['model'] = model
         if app_ready:
-            result = query_app_server([('thread/start', start_params)], experimental=True)[0]
-            if 'error' in result:
-                raise RuntimeError(str(result['error']))
-            worker_sid = (result.get('thread') or {}).get('id')
+            # Name the thread right away: that persists its rollout so the desktop App can load and run it.
+            try:
+                thread = start_named_thread(start_params, f"[{role['name']}] {clean_prompt[:60]}")
+            except BridgeError as exc:
+                raise RuntimeError(str(exc)) from exc
+            worker_sid = thread.get('id')
+            thread_path = thread.get('path') if isinstance(thread.get('path'), str) else None
             if not isinstance(worker_sid, str) or not SESSION_ID_RE.fullmatch(f'{worker_sid}.jsonl'):
                 raise RuntimeError('Codex 未返回有效会话 ID')
             now = time.time()
@@ -2020,11 +2118,14 @@ def _launch_or_resume_codex_worker(
                 }
             teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid)
             baseline_count = 0
+            if thread_path:
+                with board.lock:
+                    board.rollout_paths[worker_sid] = thread_path
             bridge = AppNativeBridge(
                 worker_sid,
                 prompt_with_imgs,
                 board.update_followup,
-                board.rollout_paths.get(worker_sid),
+                thread_path or board.rollout_paths.get(worker_sid),
                 paths.DATA_DIR / 'companion.log',
                 model=model,
                 effort=effort,
@@ -2047,7 +2148,8 @@ def _launch_or_resume_codex_worker(
 
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        tier = perms.effective_tier_for('codex_cli')
+        # Team workers never stop for a human approval: the board's interactive tier does not apply here.
+        tier = TIER_TURBO
         bridge = AppServerBridge(
             None,
             prompt_with_imgs,
@@ -2169,11 +2271,14 @@ def _launch_or_resume_claude_worker(
     harness_override=None,
     binding_role_id=None,
 ):
-    if cwd and not claude_launch.is_trusted(cwd):
-        raise RuntimeError(f'Claude 尚未信任目录 {cwd}，请在新建任务或 Claude 中先信任该目录')
+    if cwd and not claude_launch.is_trusted(cwd) and not claude_launch.auto_trust_folder(cwd):
+        raise RuntimeError(f'Claude 只能在个人目录下的项目中运行：{cwd}')
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only'
     workflow_read_only = bool(role.get('workflow_read_only'))
+    # Read-only team roles (reviewers, researchers) keep a vetted Bash for git diff / status / tests
+    # instead of losing the shell entirely; file-writing tools stay blocked.
+    read_only_shell = read_only and not workflow_read_only
     model = role.get('model') or None
     effort = role.get('effort') or None
     try:
@@ -2190,7 +2295,8 @@ def _launch_or_resume_claude_worker(
         teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'claude', native)
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        tier = TIER_ASK if workflow_read_only else perms.effective_tier_for('claude_cli')
+        # Read-only roles get automatic allow/deny for a vetted Bash; every other team worker runs approval-free.
+        tier = TIER_ASK if (workflow_read_only or read_only_shell) else TIER_TURBO
         use_stdio = (tier != TIER_TURBO) or perms.configured
 
         def workflow_tool_denial(sid, native_id, tool_name, tool_input):
@@ -2211,6 +2317,7 @@ def _launch_or_resume_claude_worker(
             permission_tier=tier,
             stdio_control=use_stdio,
             workflow_read_only=workflow_read_only,
+            read_only_shell=read_only_shell,
         )
         now = time.time()
         turn_id = f'claude-team-{native[:8]}'
@@ -2228,6 +2335,7 @@ def _launch_or_resume_claude_worker(
             prompt=prompt_with_imgs if use_stdio else None,
             read_only=read_only,
             read_only_tool_denial=workflow_tool_denial if workflow_read_only else None,
+            read_only_shell=read_only_shell,
             permission_tier=tier,
             stdio_control=use_stdio,
             approval_store=approvals,
@@ -2294,6 +2402,7 @@ def _launch_or_resume_claude_worker(
         stage=None,
         task=wtask_copy,
         workflow_read_only=workflow_read_only,
+        read_only_shell=read_only_shell,
     )
     return worker_sid, baseline_count, 'cli'
 
@@ -2404,6 +2513,7 @@ def _launch_or_resume_antigravity_worker(
                     'team_permission_mode': team_permission_mode,
                     'team_action_mode': team_action_mode,
                     'team_mode': team_mode,
+                    **({'team_read_only': True} if read_only else {}),
                     'team_role_spec': dict(team_role_spec, harness='app'),
                     'excluded_conv_ids': excluded_conv_ids,
                     **({'model': model} if model else {}),
@@ -2566,7 +2676,7 @@ def _launch_or_resume_antigravity_worker(
         else:
             perms = board_permissions(board)
             approvals = board_approvals(board)
-            acp_tier = perms.effective_tier_for('antigravity_cli')
+            acp_tier = TIER_TURBO  # team workers never stop for a human approval
             def workflow_tool_denial(sid, native_id, tool_name, tool_input):
                 return hook_bridge.runner_read_only_denial(board, sid, 'antigravity', native_id, tool_name, tool_input)
 
@@ -2820,6 +2930,7 @@ def _make_active_role_slot(
         'brief': brief or '',
         'started_at': slot_started,
         **_role_routing_metadata(role, phase_label),
+        **({'read_only': True} if role.get('permission_mode') == 'read_only' else {}),
     }
     clean_slot_id = slot_id.strip() if isinstance(slot_id, str) and slot_id.strip() else None
     if clean_slot_id:
@@ -3272,6 +3383,29 @@ def _extract_step_turn_metrics(
     return metrics
 
 
+def _wait_workspace_accessible(board, root_sid, cwd, stop_event):
+    """Hold a step until its workspace is readable, showing why instead of hanging silently."""
+    accessible, reason = probe_workspace_access(cwd)
+    if accessible or reason != 'blocked':
+        # Missing or explicitly denied folders keep failing the step the usual way; only wait on a hang.
+        return
+    hint = workspace_access_hint(cwd)
+    teams.update_team_state(root_sid, phase_label='等待访问工作目录', active_task_brief=hint[:240])
+    board.bump_event_seq()
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError('已停止')
+        accessible, reason = probe_workspace_access(cwd)
+        if accessible or reason != 'blocked':
+            teams.update_team_state(root_sid, phase_label=None)
+            board.bump_event_seq()
+            return
+        if stop_event is not None:
+            stop_event.wait(WORKSPACE_WAIT_INTERVAL)
+        else:
+            time.sleep(WORKSPACE_WAIT_INTERVAL)
+
+
 def _try_attach_inflight_worker(
     board,
     root_sid,
@@ -3391,6 +3525,162 @@ def _try_attach_inflight_worker(
     return None, None, 0, None, False
 
 
+# --- Quota fallback -------------------------------------------------------------------------
+# A subscription limit (Claude 5-hour/weekly, Codex usage, Gemini quota) must not end the team run:
+# the same step reruns on another host, and later steps skip the exhausted host until it resets.
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"hit your (?:[\w-]+ )?(?:usage )?limit|usage limit (?:reached|exceeded)|out of (?:extra )?usage"
+    r"|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted)|exceeded your current quota|insufficient_quota",
+    re.IGNORECASE,
+)
+_QUOTA_RESET_RE = re.compile(
+    r"resets?\s+(?:at\s+)?(?:(?P<mon>[A-Za-z]{3,9})\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)\s*\((?P<tz>[A-Za-z_]+/[A-Za-z_/]+)\)",
+    re.IGNORECASE,
+)
+QUOTA_FALLBACK_DEFAULT_SECONDS = 3600
+QUOTA_FALLBACK_HOSTS = {
+    'claude': ('antigravity', 'codex'),
+    'codex': ('antigravity', 'claude'),
+    'antigravity': ('claude', 'codex'),
+}
+_quota_lock = threading.Lock()
+_quota_exhausted_until = {}
+
+
+def is_quota_exhausted_error(message):
+    """True when a worker error says the host's subscription quota is used up."""
+    return bool(message and _QUOTA_EXHAUSTED_RE.search(str(message)))
+
+
+def quota_reset_at(message, now=None):
+    """Epoch seconds when the quota named in `message` resets, or a default window from `now`."""
+    now = time.time() if now is None else now
+    match = _QUOTA_RESET_RE.search(str(message or ''))
+    if match:
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo(match.group('tz'))
+            local_now = datetime.fromtimestamp(now, zone)
+            hour = int(match.group('hour')) % 12 + (12 if match.group('ampm').lower() == 'pm' else 0)
+            minute = int(match.group('minute') or 0)
+            if match.group('mon'):
+                month = datetime.strptime(match.group('mon')[:3].title(), '%b').month
+                target = local_now.replace(month=month, day=int(match.group('day')), hour=hour,
+                                           minute=minute, second=0, microsecond=0)
+                if target.timestamp() < now - 86400:
+                    target = target.replace(year=target.year + 1)
+            else:
+                target = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if target.timestamp() <= now:
+                    target = datetime.fromtimestamp(target.timestamp() + 86400, zone)
+            if target.timestamp() > now:
+                return target.timestamp()
+        except Exception:
+            _LOG.debug('Unable to parse quota reset time from %r', message, exc_info=True)
+    return now + QUOTA_FALLBACK_DEFAULT_SECONDS
+
+
+def mark_host_quota_exhausted(host, message, now=None):
+    until = quota_reset_at(message, now)
+    with _quota_lock:
+        until = _quota_exhausted_until[host] = max(until, _quota_exhausted_until.get(host, 0))
+    return until
+
+
+def host_quota_exhausted(host, now=None):
+    now = time.time() if now is None else now
+    with _quota_lock:
+        until = _quota_exhausted_until.get(host)
+        if until is not None and until <= now:
+            _quota_exhausted_until.pop(host, None)
+            return False
+        return until is not None
+
+
+def _quota_fallback_role(team_cfg, role, now=None, *, excluded_hosts=()):
+    """`role` moved onto a host with quota left, keeping its identity and mandate; None if none is left.
+
+    A same-level role on another host in the team (e.g. a disabled "Gemini 备援" twin) supplies the
+    host, model, effort and harness; otherwise the host default model at the role's effort is used.
+    """
+    origin = role.get('quota_fallback_from') or role.get('host')
+    twins = [
+        r for r in (team_cfg.get('roles') or [])
+        if r.get('id') != role.get('id') and r.get('host') != origin
+        and role.get('level') and r.get('level') == role.get('level')
+    ]
+    twins.sort(key=lambda r: (not str(r.get('id') or '').startswith(f"{role.get('id')}-"), not r.get('enabled')))
+    candidates = [(r['host'], r) for r in twins]
+    candidates += [(h, None) for h in QUOTA_FALLBACK_HOSTS.get(origin, ())]
+    seen = set(excluded_hosts)
+    for host, twin in candidates:
+        if host in seen or host == origin or host not in QUOTA_FALLBACK_HOSTS or host_quota_exhausted(host, now):
+            continue
+        seen.add(host)
+        effort = (twin or {}).get('effort') or role.get('effort') or 'high'
+        if twin:
+            model, harness = twin.get('model') or '', twin.get('harness') or 'cli'
+        else:
+            model = f'gemini-4-neon-{effort}' if host == 'antigravity' else ''
+            harness = 'cli'
+        return dict(role, host=host, model=model, effort=effort, harness=harness, quota_fallback_from=origin)
+    return None
+
+
+def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
+    """Run one role step, moving it to another host when its host's subscription quota is used up."""
+    workflow_actor = bool(
+        str(kwargs.get('root_req_id') or '').startswith('workflow_')
+        and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
+    )
+    attach = kwargs.get('resume_attach')
+    if not workflow_actor and not attach and host_quota_exhausted(role.get('host')):
+        role = _quota_fallback_role(team_cfg, role)
+        if role is None:
+            raise RuntimeError('编队备用宿主的订阅额度均已耗尽')
+        kwargs.update(harness_override=None, codex_options=None)
+    attempts = 0
+    unavailable_hosts = set()
+    while True:
+        try:
+            return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+        except RuntimeError as exc:
+            stop_event = kwargs.get('stop_event')
+            if workflow_actor or not is_quota_exhausted_error(exc) or (
+                stop_event is not None and stop_event.is_set()
+            ):
+                raise
+            failed_host = role['host']
+            if isinstance(exc, _QuotaOnFallbackHost):
+                unavailable_hosts.add(failed_host)
+                failed_host = exc.host
+            until = mark_host_quota_exhausted(failed_host, str(exc))
+            fallback = _quota_fallback_role(team_cfg, role, excluded_hosts=unavailable_hosts)
+            if not fallback or attempts >= 2:
+                raise
+            attempts += 1
+            reset_text = datetime.fromtimestamp(until).strftime('%m-%d %H:%M')
+            note = (
+                f"@{role['mention']} 所在的 {failed_host} 额度已用完（{str(exc)[:160]}），"
+                f"本步自动改用 {fallback['host']}"
+                f"{('（' + fallback['model'] + '）') if fallback.get('model') else ''} 继续；"
+                f"预计 {reset_text} 额度恢复前，后续步骤也直接走备用模型。"
+            )
+            _LOG.warning('Quota exhausted for role %s on %s; retrying on %s', role.get('id'), failed_host, fallback['host'])
+            try:
+                teams.append_ledger_entry(
+                    root_sid, 'system', note, role_id=role.get('id'),
+                    meta={'kind': 'quota_fallback', 'from_host': failed_host, 'to_host': fallback['host'],
+                          'to_model': fallback.get('model') or '', 'reset_at': until},
+                )
+                board.bump_event_seq()
+            except Exception:
+                _LOG.exception('Unable to record the quota fallback note')
+            role = fallback
+            kwargs.update(harness_override=None, codex_options=None, resume_attach=None)
+
+
 def _is_codex_cli_available():
     try:
         return bool(resolve_codex_cli())
@@ -3406,6 +3696,7 @@ _ANTIGRAVITY_RETRYABLE_ERROR = re.compile(
     r'rate[-_ ]limit(?:ed| exceeded)?|too many requests)\b|(?:^|\bHTTP\s+)429\b|配额(?:不足|耗尽|用尽)|限流',
     re.IGNORECASE,
 )
+_ANTIGRAVITY_TRANSIENT_QUOTA_RE = re.compile(r'^HTTP\s+429:\s*quota exceeded\.?$', re.IGNORECASE)
 
 
 def _build_readonly_codex_failover_role(role, *, reason):
@@ -3420,7 +3711,7 @@ def _build_readonly_codex_failover_role(role, *, reason):
     )
 
 
-def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **options):
+def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **options):
     """Run one role step, retrying eligible Antigravity failures once on Codex CLI."""
     attach = options.get('resume_attach')
     attach = attach if isinstance(attach, dict) else {}
@@ -3456,12 +3747,17 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **opti
             },
         )
         board.bump_event_seq()
-    return _execute_role_attempt(
-        board, root_sid, team_cfg, fallback_role, instruction_text,
-        **dict(options, harness_override='cli', effort_override=None, codex_options=(None, fallback_role['effort']),
-               phase_label=fallback_role['phase_label'], worker_binding_role_id=binding_id,
-               resume_attach=attach if recovering_failover else None),
-    )
+    try:
+        return _execute_role_attempt(
+            board, root_sid, team_cfg, fallback_role, instruction_text,
+            **dict(options, harness_override='cli', effort_override=None, codex_options=(None, fallback_role['effort']),
+                   phase_label=fallback_role['phase_label'], worker_binding_role_id=binding_id,
+                   resume_attach=attach if recovering_failover else None),
+        )
+    except RuntimeError as exc:
+        if is_quota_exhausted_error(exc):
+            raise _QuotaOnFallbackHost(fallback_role['host'], exc) from exc
+        raise
 
 
 def _execute_role_attempt(
@@ -3754,6 +4050,7 @@ def _execute_role_attempt(
     )
     full_prompt = worktree_deploy_prompt(full_prompt, checkout)
 
+    _wait_workspace_accessible(board, root_sid, cwd, stop_event)
     norm_scope_paths = teams.normalize_delegate_scope(scope_paths)
     step_is_read_only = bool(turn_read_only or str(role.get('permission_mode') or '').strip().lower() == 'read_only')
     if not step_is_read_only:
@@ -4048,11 +4345,15 @@ def _execute_role_attempt(
             exc.host == 'antigravity' if isinstance(exc, _HarnessUnavailablePause)
             else bool(_ANTIGRAVITY_RETRYABLE_ERROR.search(str(exc)))
         )
+        # An unqualified 429 from a read-only App step can be transient. Explicit
+        # subscription limits go to the shared cooldown and same-level host selection.
+        subscription_limit = is_quota_exhausted_error(exc) and not _ANTIGRAVITY_TRANSIENT_QUOTA_RE.fullmatch(str(exc))
         if (
-            retryable and host == 'antigravity' and not is_coordinator and not is_root_worker
+            retryable and not subscription_limit and host == 'antigravity' and not is_coordinator and not is_root_worker
             and not direct_user_target and team_cfg.get('mode') != 'pipeline' and not failover
             and (role.get('permission_mode') == 'read_only' or role.get('action_mode') in {'research', 'review', 'plan'})
-            and (stop_event is None or not stop_event.is_set()) and _is_codex_cli_available()
+            and (stop_event is None or not stop_event.is_set())
+            and not host_quota_exhausted('codex') and _is_codex_cli_available()
         ):
             raise _ReadonlyCodexFailover(dict(role, phase_label=phase_label), str(exc)) from exc
         raise
@@ -5101,7 +5402,7 @@ def _audit_closing_reply(
     }
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
-        active_harness='cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
+        active_harness=target.get('harness') or 'cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
         phase_label='终验门禁核对中', active_task_brief='正在以独立冷上下文核对验收清单与原始实测回执…',
         final_gate_state={'status': 'running', **audit_meta},
     )
@@ -5398,6 +5699,11 @@ def _apply_level_and_mode_routing(
         role['action_mode'] = action
 
     if action == 'research':
+        # Research keeps the role's configured host/model/effort (what the settings panel shows is what runs);
+        # only the mode-specific constraints apply. A writable role gets a separate binding so the read-only
+        # research session never replaces its normal worker session.
+        if role.get('permission_mode') != 'read_only':
+            role['worker_binding_role_id'] = f"{role['id']}#research"
         role.update(permission_mode='read_only', archive_mode='read_only',
                     session_policy='fresh', phase_label='只读调研')
         route = _normalize_research_route((team_cfg or {}).get('research_route'))
@@ -5789,12 +6095,19 @@ def _run_dynamic_flow(
         role_cycle_limit, acceptance_baseline, resume_state=(frame or {}).get('convergence_state'),
     )
     tracker.observe_wave([], acceptance_baseline)
+    pre_gate_budget_baseline = None
 
     def observe_completed_wave(steps):
-        nonlocal budget_hops, wave_budget_charged
+        nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline
         numbered_steps = [(role, brief, dict(dispatch, wave_number=total_hops), result)
                           for role, brief, dispatch, result in steps]
-        wave_productive = tracker.observe_wave(numbered_steps, passed_acceptance_count())
+        accepted = passed_acceptance_count()
+        wave_productive = tracker.observe_wave(numbered_steps, accepted)
+        if steps and pre_gate_budget_baseline is not None:
+            # Compare automatic rework with the previous receipts for budget purposes.
+            # The live convergence window and any user-resumed checkpoint start fresh.
+            wave_productive = pre_gate_budget_baseline.observe_wave(numbered_steps, accepted) and wave_productive
+            pre_gate_budget_baseline = None
         if steps and not wave_productive and not wave_budget_charged:
             budget_hops += 1
             wave_budget_charged = True
@@ -5969,6 +6282,9 @@ def _run_dynamic_flow(
                     _commit_role_reply(board, root_sid, current_role, res, gate_meta=audit, clear_active_worker=True)
                     return 'completed'
                 gate_rejects += 1
+                pre_gate_budget_baseline = _ConvergenceTracker(
+                    role_cycle_limit, resume_state=tracker.checkpoint_state(),
+                )
                 tracker.reset_for_phase_transition('final_gate_reject')
                 if budget_hops < hop_budget:
                     budget_hops += 1

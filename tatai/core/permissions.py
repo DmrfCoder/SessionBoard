@@ -580,13 +580,30 @@ def effective_endpoint(board, session_id, *, task=None):
     return resolve_session_origin(task_snap, transcript_path=tpath_hint, rollout_path=rpath_hint)['endpoint']
 
 
+def is_team_worker_session(session_id):
+    """True for a hidden multi-agent team worker; those turns never wait for a human approval."""
+    from tatai.core import teams
+    try:
+        return bool(teams.root_for_worker_session(session_id))
+    except Exception:
+        return False
+
+
 def effective_tier(board, session_id, *, task=None, endpoint=None):
-    """Compute the effective permission tier for `session_id` on `board`."""
+    """Compute the effective permission tier for `session_id` on `board`.
+
+    Team workers always run turbo: the board's interactive tier is for sessions a person drives,
+    and an approval nobody is watching for only stalls the team until its step times out.
+    """
     ep = endpoint if endpoint in approval_model.ENDPOINTS else effective_endpoint(board, session_id, task=task)
-    return board_permissions(board).effective_tier_for(ep, session_id)
+    perms = board_permissions(board)
+    if perms.allowed_tiers(ep) != (approval_policy.HOST,) and is_team_worker_session(session_id):
+        return approval_policy.TURBO
+    return perms.effective_tier_for(ep, session_id)
 
 
 __all__ = [
+    'is_team_worker_session',
     'APPROVALS_FILENAME',
     'PERMISSIONS_FILENAME',
     'PermissionSettings',

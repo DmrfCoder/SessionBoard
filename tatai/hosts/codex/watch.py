@@ -52,6 +52,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
 
     # Process older rollout files before newer ones so CLI continuations override earlier files.
     candidates.sort(key=lambda item: (item[0], item[1]))
+    changed = False
 
     for (_, _, path, stat, session_id) in candidates:
         try:
@@ -68,6 +69,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
             offsets[path] = offset + last_newline + 1
         except OSError:
             continue
+        changed = True
         root_for_codex = cli_continuations.root_for_child(session_id, 'codex')
         from tatai.core import teams
         team_root = None
@@ -221,7 +223,8 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                 if latest_activity is not None:
                     task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
     sync_codex_app_unread(board)
-    persist_observed(board)
+    if changed:
+        persist_observed(board)
 
 
 def watch_rollouts(board):
@@ -321,6 +324,7 @@ def refresh_display_metadata(board):
     """Use Codex's saved task names and local project labels for the sidebar."""
     while True:
         try:
+            changed = False
             with board.lock:
                 session_ids = [sid for (sid, task) in board.sessions.items() if codex_task(task)]
             if session_ids:
@@ -351,6 +355,7 @@ def refresh_display_metadata(board):
                             board.excluded_sessions.add(session_id)
                             board.sessions.pop(session_id, None)
                             board.followups.pop(session_id, None)
+                            changed = True
                             continue
                         if (
                             isinstance(err_msg, str)
@@ -363,16 +368,26 @@ def refresh_display_metadata(board):
                         thread = result.get('thread') or {}
                         name = thread.get('name')
                         if isinstance(name, str) and name.strip():
-                            task['title'] = name.strip()
+                            clean_name = name.strip()
+                            if task.get('title') != clean_name:
+                                task['title'] = clean_name
+                                changed = True
                         cwd = thread.get('cwd') or task.get('cwd')
-                        if isinstance(cwd, str):
+                        if isinstance(cwd, str) and task.get('cwd') != cwd:
                             task['cwd'] = cwd
+                            changed = True
                         assignment = assignments.get(session_id) or {}
                         project = projects.get(assignment.get('projectId'))
-                        task['project_name'] = _display_project_name(cwd, project, project_names)
+                        display_project = _display_project_name(cwd, project, project_names)
+                        if task.get('project_name') != display_project:
+                            task['project_name'] = display_project
+                            changed = True
                         updated_at = thread.get('updatedAt')
                         if isinstance(updated_at, (int, float)):
-                            task['last_activity_at'] = max(task.get('last_activity_at', 0), updated_at)
+                            next_act = max(task.get('last_activity_at', 0), updated_at)
+                            if task.get('last_activity_at') != next_act:
+                                task['last_activity_at'] = next_act
+                                changed = True
                 for session_id in stale_ephemeral_candidates:
                     if next(paths.SESSIONS_DIR.rglob(f'*{session_id}.jsonl'), None) is not None:
                         continue
@@ -382,6 +397,7 @@ def refresh_display_metadata(board):
                             board.excluded_sessions.add(session_id)
                             board.sessions.pop(session_id, None)
                             board.followups.pop(session_id, None)
+                            changed = True
             cutoff = time.time() - 180
             with board.lock:
                 transient_ids = [sid for (sid, task) in board.sessions.items() if not task.get('observed_by_board') and not task.get('created_by_board') and codex_task(task) and (task.get('created_at', 0) < cutoff) and (sid not in board.rollout_paths)]
@@ -393,7 +409,9 @@ def refresh_display_metadata(board):
                     if task and (not task.get('observed_by_board')) and (not task.get('created_by_board')) and (task.get('created_at', 0) < cutoff) and (session_id not in board.rollout_paths):
                         board.sessions.pop(session_id, None)
                         board.followups.pop(session_id, None)
-            persist_observed(board)
+                        changed = True
+            if changed:
+                persist_observed(board)
         except Exception as exc:
             with (paths.DATA_DIR / 'metadata.log').open('a') as output:
                 output.write(f'{time.time():.0f} {type(exc).__name__}: {exc}\n')
@@ -428,6 +446,7 @@ def reconcile_observed_status(board):
             for sid, row in board.sessions.items()
             if row.get('status') == 'running' and row.get('provider') == 'trae'
         ]
+    changed = False
     for sid, turn, updated in pending:
         try:
             native_session_idle(sid)
@@ -439,6 +458,7 @@ def reconcile_observed_status(board):
                     or current.get('turn_id') != turn or current.get('updated_at') != updated):
                 continue
             current.update(status='completed', status_pending=False, last_event='host_idle_verified', updated_at=time.time())
+            changed = True
     if running_trae:
         now = time.time()
         closed_trae_sids = set()
@@ -482,7 +502,9 @@ def reconcile_observed_status(board):
                         pass
             if changed_trae:
                 board.bump_event_seq()
-    persist_observed(board)
+                changed = True
+    if changed:
+        persist_observed(board)
 
 
 def watch_observed_status(board):

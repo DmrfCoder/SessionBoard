@@ -23,7 +23,7 @@ from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits
 from tatai.hosts.claude.state import claude_waits
 
 
-def _raw_host_sources(board, task, *, discover_children=False):
+def _raw_host_sources(board, task, *, discover_children=False, continuations=None):
     session_id = task.get('session_id')
     provider = task.get('provider', 'codex')
     stores = vars(board)
@@ -49,7 +49,9 @@ def _raw_host_sources(board, task, *, discover_children=False):
         except OSError:
             return None
 
-    continuation = cli_continuations.get(session_id) if session_id else None
+    continuation = None
+    if session_id:
+        continuation = continuations.get(session_id) if continuations is not None else cli_continuations.get(session_id)
     chain = (continuation or {}).get('cli_chain') or []
     root = file_version(session_id, task.get('native_session_id'), root=True)
     segments = [
@@ -63,8 +65,8 @@ def _stamp_digest(value):
     return hashlib.sha1(repr(value).encode('utf-8')).hexdigest()[:16]
 
 
-def _raw_host_stamp(board, task):
-    root, segments = _raw_host_sources(board, task, discover_children=True)
+def _raw_host_stamp(board, task, *, continuations=None):
+    root, segments = _raw_host_sources(board, task, discover_children=True, continuations=continuations)
     if root is not None or segments:
         return _stamp_digest((root, segments))
     return 't%s' % task.get('last_activity_at', task.get('updated_at', 0))
@@ -83,45 +85,65 @@ def raw_transcript_cache_stamp(board, task):
     return _stamp_digest((root, segments, task_fields, transcript_metrics_version(task)))
 
 
-def content_stamp(board, task, *, include_outbox=True):
+def _outbox_stamp(session_id, outbox_stamps, include_outbox):
+    if not session_id or not include_outbox:
+        return ''
+    if outbox_stamps is not None:
+        return followup_outbox.format_session_stamp(outbox_stamps.get(session_id))
+    return followup_outbox.session_stamp(session_id)
+
+
+def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None):
     """Cheap marker of a session's conversation, including any bound CLI continuation files."""
     session_id = task.get('session_id')
     sessions = vars(board).get('sessions', {})
     from tatai.core import teams
-    if session_id and teams.is_team_session(session_id):
+    if team_flags is not None:
+        team_ids, history_ids, single_targets = team_flags
+        is_team = bool(session_id and session_id in team_ids)
+        has_history = bool(session_id and session_id in history_ids)
+        target = single_targets.get(session_id) if session_id else None
+    else:
+        is_team = bool(session_id and teams.is_team_session(session_id))
+        has_history = bool(session_id and not is_team and teams.has_team_history(session_id))
+        target = teams.resolve_single_model_target(session_id) if session_id and not is_team else None
+    if is_team:
         tstamp = teams.ledger_stamp(session_id)
         tinfo = teams.get_team_session(session_id, allow_migration=False)
         state = (tinfo or {}).get('state') or {}
         wsid = state.get('active_worker_sid')
         wpart = ''
         if task.get('provider') == 'antigravity' and wsid != session_id:
-            wpart = ':' + _raw_host_stamp(board, task)
+            wpart = ':' + _raw_host_stamp(board, task, continuations=continuations)
         if wsid:
             wtask = task if wsid == session_id else sessions.get(wsid)
             if isinstance(wtask, dict):
-                wpart += ':' + _raw_host_stamp(board, wtask)
-        outbox_part = followup_outbox.session_stamp(session_id) if include_outbox else ''
+                wpart += ':' + _raw_host_stamp(board, wtask, continuations=continuations)
+        outbox_part = _outbox_stamp(session_id, outbox_stamps, include_outbox)
         config = (tinfo or {}).get('config') or {}
         format_stamp = _stamp_digest((state.get('enabled', True), state.get('status'), wsid,
                                       config.get('mode'), config.get('coordinator_role'),
                                       teams.coordinator_role_id(config)))
         return f"{tstamp}:{format_stamp}:{task.get('status', '')}{wpart}" + (f':o{outbox_part}' if outbox_part else '')
-    target = teams.resolve_single_model_target(session_id) if session_id else None
     native_task = (sessions.get(target) or {}) if target and target != session_id else task
-    marker = _raw_host_stamp(board, native_task) if native_task else ''
-    if session_id and teams.has_team_history(session_id):
+    marker = _raw_host_stamp(board, native_task, continuations=continuations) if native_task else ''
+    if has_history:
         marker = f'{teams.ledger_stamp(session_id)}:{marker}'
         if target and target != session_id:
             root_task = sessions.get(session_id) or task
             if root_task.get('provider') == 'antigravity' and not root_task.get('is_team_root'):
-                marker += ':' + _raw_host_stamp(board, root_task)
+                marker += ':' + _raw_host_stamp(board, root_task, continuations=continuations)
     base = '%s:%s' % (marker, native_task.get('status', ''))
-    outbox_part = followup_outbox.session_stamp(target or session_id) if session_id and include_outbox else ''
+    outbox_part = _outbox_stamp(target or session_id, outbox_stamps, include_outbox)
     return f'{base}:o{outbox_part}' if outbox_part else base
 
 
 def board_signature(board, *, transcript_snapshot=None):
     """Everything a watching browser should react to at once: conversations, states, waits."""
+    from tatai.core import teams
+    continuations = cli_continuations.all_continuations()
+    outbox_stamps = followup_outbox.unlanded_stamps()
+    team_flags = teams.runtime_flags()
     with board.lock:
         custom_titles = getattr(board, 'custom_titles', None) or {}
         read_markers = getattr(board, 'read_markers', None) or {}
@@ -148,24 +170,31 @@ def board_signature(board, *, transcript_snapshot=None):
         from tatai.core.board import board_archived
         from tatai.core.followup_state import single_model_task_view
         from tatai.core.session_search import is_visible_session
-        from tatai.core import teams
         session_view = SimpleNamespace(sessions=tasks)
         continuation_ids = cli_continuations.all_child_ids()
         hidden_workers = teams.all_hidden_worker_session_ids()
     for row in rows:
         sid = row[0]
         task = tasks[sid]
-        stamp = content_stamp(board, task)
+        stamp = content_stamp(
+            board, task, continuations=continuations, outbox_stamps=outbox_stamps, team_flags=team_flags,
+        )
         row.append(stamp)
         if (transcript_snapshot is not None and task.get('session_id')
                 and is_visible_session(board, task, continuation_ids, hidden_workers)):
-            _, view = single_model_task_view(session_view, task)
+            _, view = single_model_task_view(session_view, task, single_targets=team_flags[2])
             transcript_snapshot[sid] = (
                 view.get('status'), stamp, view.get('last_activity_at') or view.get('updated_at') or 0,
                 board_archived(view, row[8]),
             )
     waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
-    outbox_sig = followup_outbox.global_stamp()
+    outbox_sig = (
+        '|'.join(
+            f'{sid}={cnt}:{upd:.6f}:{dig}'
+            for sid, (cnt, upd, dig) in sorted(outbox_stamps.items())
+        )
+        if outbox_stamps else ''
+    )
     agy_sig = [get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected()]
     approvals = getattr(board, 'approvals', None)
     approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0

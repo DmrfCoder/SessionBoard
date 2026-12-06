@@ -3,6 +3,7 @@
 scripts/server.py is the thin entry point that captures RUNTIME before importing tatai and calls
 serve()."""
 import json
+import os
 import threading
 import time
 
@@ -19,8 +20,22 @@ from tatai.web.auth import write_private_text
 from tatai.web.handler import Handler
 
 
+def _ensure_spotlight_excluded(data_dir):
+    """Best-effort create `.metadata_never_index` so macOS Spotlight skips Tower runtime DB/WAL churn."""
+    marker = data_dir / '.metadata_never_index'
+    try:
+        if marker.is_symlink() or marker.exists():
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        fd = os.open(str(marker), flags, 0o600)
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def serve():
     paths.DATA_DIR.mkdir(mode=448, parents=True, exist_ok=True)
+    _ensure_spotlight_excluded(paths.DATA_DIR)
     with Board((paths.HOST, paths.PORT), Handler) as board:
         write_private_text(paths.DATA_DIR / 'token', board.token)
         write_private_text(paths.DATA_DIR / 'connector-token', board.connector_token)

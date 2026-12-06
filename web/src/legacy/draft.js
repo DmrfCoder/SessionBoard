@@ -100,7 +100,7 @@ function startDraft(preset,pendingDraft=null){
   if(!pendingDraft||draft!==pendingDraft){
     saveListScroll();
     select(null);
-    draft=pendingDraft||{host:['claude','antigravity','team','trae'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',trusted:null,trust:!!preset.target?.trustFolder,model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
+    draft=pendingDraft||{host:['claude','antigravity','team','trae'].includes(preset.host)?preset.host:'codex',root:preset.root||'',name:preset.name||'',target:preset.target||null,id:newDraftId(),sending:false,error:'',model:'',effort:'',team:null,teamCustomized:false,worktree:preset.worktree||null};
     $('prompt').value=pendingDraft?'':promptDrafts.load('new:'+draft.root);
     if(!pendingDraft&&typeof switchPendingPhotos==='function')switchPendingPhotos(null,'new:'+(draft.root||''));
     if(!pendingDraft&&draft.host==='team'&&typeof loadTeamCatalog==='function'){ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
@@ -181,40 +181,6 @@ function renderDraftIntro(){
   if(draft.host==='team'&&typeof buildCompactTeamEditor==='function'){
     const tcfg=ensureDraftTeamConfig(draft);
     options.append(buildCompactTeamEditor(tcfg,()=>{if(draft)draft.teamCustomized=true;renderDraftIntro();renderDraftComposer()}));
-    if(teamUsesClaude(tcfg)){
-      const d=draft;
-      if(d.trusted===false&&!d.target?.trustFolder){
-        const trust=document.createElement('label');
-        trust.className='draft-trust';
-        const cb=document.createElement('input');
-        cb.type='checkbox';
-        cb.checked=d.trust;
-        cb.addEventListener('change',()=>{
-          d.trust=cb.checked;
-          if(cb.checked&&d.error){d.error='';renderDraftComposer()}
-        });
-        trust.append(cb,document.createTextNode('当前编队含 Claude 角色：我信任这个文件夹以便 Claude 读取与执行'));
-        options.append(trust)
-      }
-      if(d.trusted===null)checkDraftTrust(d)
-    }
-  }
-  if(draft.host==='claude'){
-    const d=draft;
-    if(d.trusted===false&&!d.target?.trustFolder){
-      const trust=document.createElement('label');
-      trust.className='draft-trust';
-      const box=document.createElement('input');
-      box.type='checkbox';
-      box.checked=d.trust;
-      box.addEventListener('change',()=>{
-        d.trust=box.checked;
-        if(box.checked&&d.error){d.error='';renderDraftComposer()}
-      });
-      trust.append(box,document.createTextNode('我信任这个文件夹：Claude 将能读取、编辑并执行其中的文件'));
-      options.append(trust)
-    }
-    if(d.trusted===null)checkDraftTrust(d)
   }
   const note=document.createElement('p');
   note.className='draft-note';
@@ -235,15 +201,6 @@ function renderDraftIntro(){
   messages.replaceChildren(box)
 }
 
-async function checkDraftTrust(d){
-  try{
-    if(d.target?.chat){d.trusted=true;return}
-    const response=await fetch('/api/folders?path='+encodeURIComponent(d.target?.folderPath||d.root),{cache:'no-store'});
-    const data=await readJson(response);
-    d.trusted=response.ok&&!d.target?.newFolder?data.claudeTrusted===true:!d.target?.newFolder
-  }catch(e){d.trusted=true}
-  if(draft===d)renderDraftIntro()
-}
 
 async function draftTarget(d){
   if(d.root&&(d.host==='antigravity'||d.host==='claude'||d.host==='team')){
@@ -276,11 +233,6 @@ async function createDraftThread(d,body,launch,stillCurrent){
   }catch(error){
     if(error.status!==409||!stillCurrent()||!d.worktree)throw error;
     const code=worktreeErrorCode(error);
-    if(code==='claude_worktree_trust_required'){
-      d.worktree.trust=false;
-      d.worktree.needsTrust=d.worktree.requiresTrust=true;
-      throw Error('请先授权 Claude 信任本次创建的隔离目录')
-    }
     if(code!=='worktree_disk_confirm_required'||!error.data.preflight)throw error;
     launch=await worktreeLaunchChoice(d.worktree,error.data.preflight);
     return launch&&stillCurrent()?send(launch):null
@@ -325,9 +277,7 @@ async function sendDraft(){
       }
     }
     if(!stillCurrent())return;
-    if(launch.worktree_mode!=='worktree'&&(d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&d.trusted===false&&!d.trust&&!d.target?.trustFolder)throw Error('Claude 还没信任过这个文件夹，请先勾选上方的“我信任这个文件夹”');
     const target={...(d.target||await draftTarget(d))};
-    if((d.host==='claude'||(d.host==='team'&&typeof teamUsesClaude==='function'&&teamUsesClaude(d.team)))&&target.folderPath&&d.trust)target.trustFolder=true;
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
     if(d.host==='team'&&d.team)body.team=d.team;
     if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){

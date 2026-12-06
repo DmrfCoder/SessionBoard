@@ -805,11 +805,16 @@ class TeamLevelTests(unittest.TestCase):
                                         permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
                                         phase_label='只读调研', worker_binding_role_id='1-2#research',
                                         research_route_applied=self.cfg['research_route']))
-        default_research = route(light, action_mode='research')
-        self.assertEqual(default_research, dict(light, effective_level='1-2', action_mode='research',
-                                                permission_mode='read_only', archive_mode='read_only',
-                                                session_policy='fresh', phase_label='只读调研'))
-        self.assertNotIn('worker_binding_role_id', route(reviewer, action_mode='research'))
+        research = route(light, action_mode='research')
+        # Research keeps the configured host/model/effort; only read-only/fresh constraints are applied.
+        self.assertEqual(research, dict(light, effective_level='1-2', action_mode='research',
+                                        permission_mode='read_only', archive_mode='read_only', session_policy='fresh',
+                                        phase_label='只读调研', worker_binding_role_id='1-2#research'))
+        self.assertEqual((research['host'], research['model']), (light['host'], light['model']))
+        reviewer_research = route(reviewer, action_mode='research')
+        self.assertEqual((reviewer_research['host'], reviewer_research['model']), (reviewer['host'], reviewer['model']))
+        read_only_role = dict(light, id='scout', permission_mode='read_only')
+        self.assertNotIn('worker_binding_role_id', route(read_only_role, action_mode='research'))
         down = route(dev, level_override='1-2', action_mode='code')
         self.assertEqual((down['effort'], down['effective_level'], down['phase_label']), ('medium', '1-2', '轻量修改'))
         self.assertEqual(route(light, level_override='2-1')['effort'], 'high')
@@ -1234,6 +1239,7 @@ class TeamLevelTests(unittest.TestCase):
             self.assertEqual({key: meta[key] for key in ('role_level', 'effective_level', 'action_mode', 'phase_label')},
                              {'role_level': '1-2', 'effective_level': '2-1', 'action_mode': 'research', 'phase_label': '只读调研'})
         self.assertEqual(handoff['meta']['to_host'], 'antigravity')
+        self.assertEqual(handoff['meta']['research_route_applied'], self.cfg['research_route'])
 
     def test_self_review_blocked_after_actual_write_and_independent_review_allowed(self):
         board, repo = self._flow_fixture()
@@ -1442,6 +1448,7 @@ class TeamLevelTests(unittest.TestCase):
                 return '完成', None
             self.assertEqual((role['host'], role['effective_level'], role['action_mode']),
                              ('antigravity', '2-1', 'research'))
+            self.assertEqual(role['worker_binding_role_id'], '1-2#research')
             return '完成调研', 'research-worker'
 
         remaining_item = remaining[0]

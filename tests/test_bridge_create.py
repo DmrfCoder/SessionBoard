@@ -66,3 +66,59 @@ class BridgeCreateTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StartNamedThreadTests(unittest.TestCase):
+    def test_start_then_name_in_one_connection(self):
+        import app_server_bridge
+        calls = []
+
+        class FakeClient:
+            def __init__(self, *a, **k):
+                self.process = None
+
+            def request(self, method, params, timeout=None):
+                calls.append((method, params))
+                if method == 'thread/start':
+                    return {'thread': {'id': 'thread-1', 'path': '/tmp/rollout-thread-1.jsonl'}}
+                return {}
+
+            def send(self, message):
+                calls.append((message['method'], message.get('params')))
+
+        class FakeProcess:
+            stdin = stdout = type('S', (), {'close': lambda self: None})()
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        with patch.object(app_server_bridge, 'AppServerBridge', FakeClient), \
+                patch.object(app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+                patch.object(app_server_bridge.subprocess, 'Popen', return_value=FakeProcess()):
+            thread = app_server_bridge.start_named_thread({'cwd': '/tmp/x'}, '  [电脑操作员]\n 走查  ')
+        self.assertEqual(thread['path'], '/tmp/rollout-thread-1.jsonl')
+        self.assertEqual([m for m, _ in calls], ['initialize', 'initialized', 'thread/start', 'thread/name/set'])
+        self.assertEqual(calls[-1][1], {'threadId': 'thread-1', 'name': '[电脑操作员] 走查'})
+
+
+class NativeBridgeTranscriptWaitTests(unittest.TestCase):
+    def test_waits_briefly_for_a_new_thread_rollout(self):
+        import tempfile, threading, time
+        from pathlib import Path
+        import app_native_bridge
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / 'rollout-new.jsonl'
+            bridge = app_native_bridge.AppNativeBridge('00000000-0000-4000-8000-000000000001', 'p',
+                                                       lambda *a, **k: None, rollout, None)
+            threading.Timer(0.3, lambda: rollout.write_text('{}\n')).start()
+            self.assertEqual(bridge.transcript_path(wait=3), rollout)
+            missing = app_native_bridge.AppNativeBridge('00000000-0000-4000-8000-000000000002', 'p',
+                                                        lambda *a, **k: None, Path(tmp) / 'never.jsonl', None)
+            started = time.monotonic()
+            with patch.object(app_native_bridge.Path, 'home', return_value=Path(tmp)):
+                with self.assertRaisesRegex(RuntimeError, '找不到此任务的本地会话记录'):
+                    missing.transcript_path(wait=0.2)
+            self.assertLess(time.monotonic() - started, 2)

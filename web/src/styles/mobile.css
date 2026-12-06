@@ -282,5 +282,9 @@
   .file-preview-back,.file-preview-actions .subtle-button{padding:5px 8px;font-size:11.5px;white-space:nowrap}
   .file-preview-actions{gap:4px;margin-left:auto}
   .file-preview-close{width:28px;height:28px;font-size:14px}
+  .preview-ppt-bar{gap:6px}
+  .preview-ppt-jump{max-width:180px;flex:1}
+  .preview-ppt-stage{padding:4px;border-radius:8px}
+  .preview-ppt-thumb{width:96px;padding:5px}
 }
 @media(prefers-reduced-motion:reduce){.settings-toggle .chevron,.chip,.settings-toggle,.task{transition:none}}

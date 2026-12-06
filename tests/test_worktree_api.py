@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -1098,21 +1099,17 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(self.call('/api/worktrees/preference', {'repo_root': str(self.repo), 'preference': None})[0], 200)
         self.assertIsNone(self.store.get_repo_preference(str(self.repo)))
 
-    def test_claude_explicit_trust_and_rollback(self):
+    def test_claude_worktree_is_trusted_automatically_and_rolls_back(self):
         request = {'host': 'claude', 'projectId': str(self.repo), 'prompt': 'Claude 测试', 'worktree_mode': 'worktree'}
         with patch.object(claude.cli_turn_runner, 'CliTurnRunner') as runner:
-            code, denied = self.call('/api/threads', request)
-            self.assertEqual(code, 409, denied)
-            self.assertEqual(denied['code'], 'claude_worktree_trust_required')
-            self.assertFalse(claude_launch.CLAUDE_CONFIG.exists())
-            self.assertEqual(self.store.list_worktrees(), [])
             runner.return_value.start.side_effect = OSError('模拟启动失败')
-            code, failure = self.call('/api/threads', dict(request, claude_trust_worktree=True))
+            code, failure = self.call('/api/threads', request)
             self.assertEqual(code, 503, failure)
             self.assertEqual(self.store.list_worktrees(), [])
             self.assertEqual(self.git(self.repo, 'worktree', 'list', '--porcelain').stdout.count('worktree '), 1)
             runner.return_value.start.side_effect = None
-            code, result = self.call('/api/threads', dict(request, claude_trust_worktree=True))
+            # No separate "trust the worktree" confirmation is required any more.
+            code, result = self.call('/api/threads', request)
             self.assertEqual(code, 201, result)
         sid = result['threadId']
         record = self.sessions()[sid]['worktree']
@@ -1358,10 +1355,13 @@ class WorktreeAPITests(GitWorktreeFixture):
             'worktree_mode': 'wait_main',
         })
         self.assertEqual(code, 202, queued)
-        code, no_trust = self.call(self.worktree_url(queued['session_id'], 'wait-promote'), {})
-        self.assertEqual(code, 409, no_trust)
-        self.assertEqual(no_trust['code'], 'claude_worktree_trust_required')
-        self.assertEqual(self.store.get_waiter(queued['session_id'])['status'], 'waiting')
+        with patch.object(claude.cli_turn_runner, 'CliTurnRunner'):
+            code, promoted = self.call(self.worktree_url(queued['session_id'], 'wait-promote'), {})
+        # Promoting a Claude waiter no longer asks to trust the new worktree.
+        self.assertEqual(code, 200, promoted)
+        self.assertNotEqual(promoted.get('code'), 'claude_worktree_trust_required')
+        self.assertEqual(promoted['worktree_wait']['status'], 'promoted')
+        self.assertTrue(claude_launch.is_trusted(self.sessions()[promoted['session_id']]['worktree']['worktree_path']))
 
     def test_team_shares_one_checkout_and_honors_claude_trust(self):
         request = {
@@ -1373,11 +1373,7 @@ class WorktreeAPITests(GitWorktreeFixture):
             ]},
         }
         with patch('tatai.core.team_orchestrator.start_team_turn') as start:
-            code, denied = self.call('/api/threads', request)
-            self.assertEqual(code, 409, denied)
-            self.assertEqual(denied['code'], 'claude_worktree_trust_required')
-            start.assert_not_called()
-            code, result = self.call('/api/threads', dict(request, claude_trust_worktree=True))
+            code, result = self.call('/api/threads', request)
             self.assertEqual(code, 201, result)
         sid = result['threadId']
         start.assert_called_once()
@@ -1442,8 +1438,10 @@ class WorktreeAPITests(GitWorktreeFixture):
                 cli = Mock(task_id=worker_sid, thread_ready=ready, start_error=None)
                 with (
                     patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
+                    patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=True),
                     patch.object(team_orchestrator, 'codex_project_for', return_value=self.project_id) as project,
-                    patch.object(team_orchestrator, 'query_app_server', return_value=[{'thread': {'id': worker_sid}}]) as app,
+                    patch.object(team_orchestrator, 'start_named_thread',
+                                 return_value={'id': worker_sid, 'path': '/tmp/rollout.jsonl'}) as app,
                     patch.object(team_orchestrator, 'AppNativeBridge'),
                     patch.object(team_orchestrator, 'AppServerBridge', return_value=cli) as cli_start,
                     patch.object(teams, 'bind_worker_session'),
@@ -1454,10 +1452,52 @@ class WorktreeAPITests(GitWorktreeFixture):
                 project.assert_called_once_with(str(self.repo))
                 params = {'cwd': str(checkout), 'projectId': self.project_id}
                 if harness == 'app':
-                    app.assert_called_once_with([('thread/start', params)], experimental=True)
+                    self.assertEqual(app.call_args.args[0], params)
+                    self.assertTrue(app.call_args.args[1].startswith('['))
                 else:
                     self.assertEqual(cli_start.call_args.kwargs['start_params'], params)
                 self.assertEqual(self.board.sessions[worker_sid]['cwd'], str(checkout))
+
+    def test_team_codex_app_role_runs_on_cli_when_the_app_would_ask_for_approval(self):
+        root_sid = str(uuid.uuid4())
+        _, checkout = self.create(session_id=root_sid, host='team')
+        worker_sid = str(uuid.uuid4())
+        ready = threading.Event()
+        ready.set()
+        cli = Mock(task_id=worker_sid, thread_ready=ready, start_error=None)
+        with (
+            patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=False),
+            patch.object(team_orchestrator, 'resolve_codex_cli', return_value='/usr/bin/codex'),
+            patch.object(team_orchestrator, 'check_native_harness_ready') as native,
+            patch.object(team_orchestrator, 'codex_project_for', return_value=self.project_id),
+            patch.object(team_orchestrator, 'start_named_thread') as app,
+            patch.object(team_orchestrator, 'AppServerBridge', return_value=cli) as cli_start,
+            patch.object(teams, 'bind_worker_session'),
+        ):
+            _, _, harness = team_orchestrator._launch_or_resume_codex_worker(
+                self.board, root_sid, {'id': 'operator', 'name': '电脑操作员', 'harness': 'app'},
+                str(checkout), '走查', '走查', [], None,
+            )
+        self.assertEqual(harness, 'cli')
+        native.assert_not_called()
+        app.assert_not_called()
+        self.assertEqual(cli_start.call_args.kwargs['permission_tier'], 'turbo')
+
+    def test_codex_app_unattended_reads_only_top_level_defaults(self):
+        cases = {
+            'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n[desktop]\nx = 1\n': True,
+            "approval_policy = 'never'  # unattended\nsandbox_mode='danger-full-access'\n": True,
+            'approval_policy = "never"\n': False,
+            'model = "x"\n[profiles.a]\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n': False,
+            'approval_policy = "on-request"\nsandbox_mode = "danger-full-access"\n': False,
+        }
+        for body, expected in cases.items():
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as home:
+                Path(home, 'config.toml').write_text(body, encoding='utf-8')
+                with patch.dict(os.environ, {'CODEX_HOME': home}):
+                    self.assertIs(team_orchestrator.codex_app_runs_unattended(), expected)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'CODEX_HOME': home}):
+            self.assertFalse(team_orchestrator.codex_app_runs_unattended())
 
     def test_status_diff_merge_preview_merge_and_force_remove(self):
         self.mock_codex()

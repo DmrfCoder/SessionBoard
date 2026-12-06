@@ -506,6 +506,7 @@ class RelayService:
             if self._share_store is not None:
                 self._share_store.clear()
             old_link_ready = old.link_state != 'closed'
+            self.status_object.update(state='connecting', online_since=None, retry_at=None, reason=None, message=None)
             self._connector = AgentConnector(identity, self._registry, self._endpoint.relay_host,
                                              self.config.agent_name,
                                              confirmation_timeout=self.config.confirmation_timeout,

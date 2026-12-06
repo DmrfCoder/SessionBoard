@@ -1104,6 +1104,8 @@ class AntigravityHandlers:
                         event['is_coordinator'] = launch_info['team_is_coordinator']
                     if launch_info.get('team_permission_mode'):
                         event['team_permission_mode'] = launch_info['team_permission_mode']
+                    if launch_info.get('team_read_only'):
+                        event['team_role_read_only'] = True
                     archive_mode = launch_info.get('team_archive_mode')
                     if archive_mode:
                         event['archive_mode'] = archive_mode

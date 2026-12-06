@@ -332,6 +332,55 @@ class HookBridgeTests(unittest.TestCase):
             teams.update_team_state(ROOT, status='idle', turn_read_only=False)
             self.assertIsNone(self.apply(edit))
 
+    def test_antigravity_read_only_team_roles_are_enforced_by_hooks(self):
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
+        team = teams.enable_team_session(ROOT, cfg)
+        teams.bind_worker_session(ROOT, team['coordinator_role'], ROOT, 'codex')
+        teams.update_team_state(ROOT, status='running', turn_read_only=False, turn_id='team-turn')
+        research_sid, writer_sid = 'agy-research', 'agy-writer'
+        writer_role = next(r['id'] for r in cfg['roles'] if r.get('permission_mode') == 'write' and r['id'] != team['coordinator_role'])
+        teams.bind_worker_session(ROOT, f'{writer_role}#research', research_sid, 'antigravity')
+        teams.bind_worker_session(ROOT, writer_role, writer_sid, 'antigravity')
+
+        def decision(session, tool, provider='antigravity', **extra):
+            out = self.apply(self.event('PreToolUse', session_id=session, provider=provider, tool_name=tool, **extra))
+            if not out:
+                return 'allow'
+            return out.get('decision') or out['hookSpecificOutput']['permissionDecision']
+
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None):
+            # Routed research session on a writable role: writes and mutating shell blocked, reads allowed.
+            self.assertEqual(decision(research_sid, 'write_to_file'), 'deny')
+            self.assertEqual(decision(research_sid, 'run_command', tool_input={'CommandLine': 'rm -rf src'}), 'deny')
+            self.assertEqual(decision(research_sid, 'run_command', tool_input={'CommandLine': 'git diff --stat'}), 'allow')
+            self.assertEqual(decision(research_sid, 'view_file'), 'allow')
+            # The same role's normal writable session is untouched.
+            self.assertEqual(decision(writer_sid, 'write_to_file'), 'allow')
+            # Cold start before binding: the launch flag alone enforces read-only.
+            self.assertEqual(decision('agy-cold', 'write_to_file', team_root_session_id=ROOT,
+                                      team_role_id=writer_role, team_role_read_only=True), 'deny')
+            # Codex keeps relying on its own sandbox (no new hook-level shell gating).
+            self.assertEqual(decision(research_sid, 'exec_command', provider='codex',
+                                      tool_input={'command': 'python3 build.py'}), 'allow')
+
+    def test_gemini_app_final_gate_conversation_is_read_only(self):
+        from tatai.core import final_gate
+
+        def decision(tool, **extra):
+            out = self.apply(self.event('PreToolUse', session_id='gate-conv', provider='antigravity',
+                                        native_session_id='gate-conv', tool_name=tool, **extra))
+            if not out:
+                return 'allow'
+            return out.get('decision') or out['hookSpecificOutput']['permissionDecision']
+
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None):
+            self.assertEqual(decision('write_to_file'), 'allow')
+            with patch.object(final_gate, '_active_app_gates', {'gate-conv'}):
+                self.assertEqual(decision('write_to_file'), 'deny')
+                self.assertEqual(decision('run_command', tool_input={'CommandLine': 'rm -rf .'}), 'deny')
+                self.assertEqual(decision('run_command', tool_input={'CommandLine': 'git diff --stat'}), 'allow')
+                self.assertEqual(decision('view_file'), 'allow')
+
     def test_antigravity_tool_hooks_filter_invocation_only_fields(self):
         illegal = {'injectSteps': [{'systemMessage': {'systemMessage': 'internal'}}],
                    'terminationBehavior': 'terminate'}

@@ -285,6 +285,7 @@ class Board(ThreadingHTTPServer):
                     pending.add(sid)
 
     def save_observed_sessions(self):
+        from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
         with self.lock:
             rows = []
             for row in self.sessions.values():
@@ -298,9 +299,34 @@ class Board(ThreadingHTTPServer):
             # Never delete a session that is currently live in memory.
             pending_deletions.difference_update(self.sessions.keys())
             excluded = set(self.excluded_sessions) | pending_deletions
+            obs_path = Path(self.observed_sessions_path)
+            if obs_path.name == observed_sessions.STANDARD_FILENAME:
+                storage_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+            else:
+                storage_sig = ('json', str(obs_path), file_signature(obs_path))
+            sorted_rows = sorted(rows, key=lambda r: r['session_id'])
+            payload_key = json.dumps(
+                {'rows': sorted_rows, 'excluded': sorted(excluded)},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            )
+            if (
+                getattr(self, '_last_observed_save_key', None) == payload_key
+                and getattr(self, '_last_observed_save_sig', None) == storage_sig
+            ):
+                if isinstance(getattr(self, '_pending_observed_deletions', None), set):
+                    self._pending_observed_deletions.difference_update(pending_deletions)
+                return
             observed_sessions.upsert(self.observed_sessions_path, rows, excluded=excluded)
             if isinstance(getattr(self, '_pending_observed_deletions', None), set):
                 self._pending_observed_deletions.difference_update(pending_deletions)
+            if obs_path.name == observed_sessions.STANDARD_FILENAME:
+                post_sig = ('sqlite', str(obs_path.parent), db_and_wal_signature(storage.db_path(obs_path.parent)))
+            else:
+                post_sig = ('json', str(obs_path), file_signature(obs_path))
+            self._last_observed_save_key = payload_key
+            self._last_observed_save_sig = post_sig
 
     def record_followup_request(self, session_id, request_id):
         """Persist accepted IDs before dispatch so retries cannot deliver twice."""
@@ -332,6 +358,15 @@ class Board(ThreadingHTTPServer):
             self.read_markers[session_id] = new_seen
             rm_dir, rm_extra = _state_target('read_markers', paths.READ_MARKERS_FILE, _INITIAL_READ_MARKERS_FILE)
             storage.save_read_marker(rm_dir, session_id, new_seen, extra_sources=rm_extra)
+            # The reply has been seen: clear the "finished with a new reply" flag so later activity that is not
+            # a reply (a CLI process exiting after its turn, child/worker hook events, metadata refreshes) cannot
+            # turn the session unread again. Only the next real turn end sets it back. Codex mirrors its desktop
+            # app's own unread state, so it keeps that sync.
+            cleared = bool(task.get('app_unread')) and task.get('provider') != 'codex'
+            if cleared:
+                task['app_unread'] = False
+        if cleared:
+            persist_observed(self)
         self.bump_event_seq()
         return True
 
@@ -1097,6 +1132,11 @@ class Board(ThreadingHTTPServer):
             pass
         try:
             self.stop_relay()
+        except Exception:
+            pass
+        try:
+            storage.close_wal_keeper(paths.DATA_DIR)
+            storage.close_wal_keeper(session_hosts.DB)
         except Exception:
             pass
         super().server_close()

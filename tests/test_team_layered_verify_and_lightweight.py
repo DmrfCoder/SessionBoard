@@ -334,6 +334,12 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertFalse(final_gate.should_run_final_gate(cfg, trivial_ctx))
         high_risk_ctx = dict(trivial_ctx, changed_files=['auth.py', 'test_auth.py'])
         self.assertEqual(final_gate.classify_gate_mode(cfg, high_risk_ctx), 'full')
+        self.assertTrue(final_gate.should_run_final_gate(cfg, high_risk_ctx))
+
+        # Sensitive paths outside the high-risk production set still require a gate.
+        sensitive_ctx = dict(trivial_ctx, changed_files=['src/privileges.py', 'test_formatter.py'])
+        self.assertEqual(final_gate.classify_gate_mode(cfg, sensitive_ctx), 'light')
+        self.assertTrue(final_gate.should_run_final_gate(cfg, sensitive_ctx))
 
         # Pure doc edit -> 'skip'
         doc_ctx = {

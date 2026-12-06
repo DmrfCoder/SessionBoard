@@ -164,14 +164,8 @@ class ClaudeHandlers:
             if folder_picker.inside_home(folder) is None:
                 respond(400, {'error': '请选择个人目录下的文件夹'})
                 return
-            if new_name or not claude_launch.is_trusted(folder):
-                if payload.get('trustFolder') is not True:
-                    requires_original_trust = True
-                    if not launch or new_name:
-                        respond(400, {'error': '这个文件夹 Claude 还没有信任过，请先勾选"我信任这个文件夹"'})
-                        return
-                else:
-                    trust_now = True
+            # Folders chosen on the board are the user's own projects: trust them automatically.
+            trust_now = bool(new_name) or not claude_launch.is_trusted(folder)
             try:
                 root = folder_picker.target_folder(folder, new_name)
             except (ValueError, OSError) as exc:
@@ -180,10 +174,11 @@ class ClaudeHandlers:
         else:
             root = payload.get('projectId')
             trusted = {item['rootPath'] for item in claude_launch.trusted_projects()}
-            requires_original_trust = not isinstance(root, str) or root not in trusted
-            if requires_original_trust and (not launch or folder_picker.inside_home(root) is None):
-                respond(400, {'error': '请选择 Claude 已信任的项目'})
-                return
+            if not isinstance(root, str) or root not in trusted:
+                if not isinstance(root, str) or folder_picker.inside_home(root) is None:
+                    respond(400, {'error': '请选择个人目录下的项目'})
+                    return
+                trust_now = True
         title = (prompt or '查看图片').splitlines()[0][:120]
         project_name = Path(root).name if root else '本地任务'
         if launch:

@@ -448,11 +448,8 @@ def _disk_gate(preflight, confirmed):
 
 
 def _trust_gate(uses_claude, trusted):
-    if uses_claude and trusted is not True:
-        raise WorktreeRequestError(
-            '请授权 Claude 信任本次新建的 Worktree 目录', 409,
-            code='claude_worktree_trust_required',
-        )
+    """Worktrees Tower creates for the user's own repository are trusted for Claude automatically."""
+    return None
 
 
 def _wait_session(board, waiter, status=None):

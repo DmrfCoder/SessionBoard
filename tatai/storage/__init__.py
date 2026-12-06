@@ -11,6 +11,7 @@ from tatai.storage.cleanup import (
 )
 from tatai.storage.db import (
     BUSY_TIMEOUT_MS,
+    close_wal_keeper,
     connect,
     db_exists,
     db_path,
@@ -85,6 +86,7 @@ __all__ = [
     'UnsafeStoragePathError',
     'UnsupportedSchemaVersionError',
     'clean_model_name',
+    'close_wal_keeper',
     'confirmation_transaction',
     'connect',
     'db_exists',

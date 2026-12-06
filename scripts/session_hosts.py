@@ -14,6 +14,7 @@ import sqlite3
 import shlex
 import stat
 import sys
+import threading
 import time
 import uuid
 
@@ -25,6 +26,32 @@ try:
     from tatai import identity as _identity
 except ImportError:
     _identity = None
+
+try:
+    from tatai.storage.wal_keeper import (
+        db_and_wal_signature as _db_and_wal_signature,
+        ensure_wal_keeper as _ensure_wal_keeper,
+        is_schema_initialized as _is_schema_initialized,
+        mark_schema_initialized as _mark_schema_initialized,
+    )
+except ImportError:
+    def _db_and_wal_signature(path):
+        def _sig(p):
+            try:
+                st = os.stat(str(p))
+                return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+        return (_sig(path), _sig(Path(str(path) + '-wal')))
+
+    def _ensure_wal_keeper(path, *, harden_permissions=True):
+        return False
+
+    def _is_schema_initialized(namespace, path, *, conn=None):
+        return False
+
+    def _mark_schema_initialized(namespace, path, *, conn=None):
+        return False
 
 _ENV_DATA_DIR = _identity.ENV_DATA_DIR if _identity else 'BOARD_DATA_DIR'
 _DEFAULT_DATA_DIR = (
@@ -73,6 +100,20 @@ def _check_safe_db_file(path):
             raise PermissionError('拒绝使用不安全的会话宿主数据库文件：%s' % target)
 
 
+_read_cache_lock = threading.Lock()
+_write_gen = 0
+_owner_cache = {'fp': None, 'by_sid': {}}
+_pending_native_cache = {'fp': None, 'rows': []}
+
+
+def _bump_read_cache():
+    global _write_gen
+    with _read_cache_lock:
+        _write_gen += 1
+        _owner_cache['fp'] = None
+        _pending_native_cache['fp'] = None
+
+
 def _harden_db_permissions(path):
     """Ensure SQLite DB and WAL/SHM sidecars are owner-only (0600)."""
     for suffix in ('', '-wal', '-shm'):
@@ -81,7 +122,7 @@ def _harden_db_permissions(path):
             info = os.lstat(str(target))
         except FileNotFoundError:
             continue
-        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode):
+        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and (info.st_mode & 0o077):
             try:
                 os.chmod(str(target), 0o600)
             except OSError:
@@ -93,61 +134,91 @@ def database():
     _check_safe_db_file(DB)
     db = sqlite3.connect(DB, timeout=3, isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.execute('PRAGMA journal_mode=WAL')
-    db.executescript('''
-        CREATE TABLE IF NOT EXISTS session_hosts(
-          session_id TEXT PRIMARY KEY, provider TEXT NOT NULL,
-          native_session_id TEXT NOT NULL, cwd TEXT, updated_at REAL NOT NULL,
-          UNIQUE(provider,native_session_id));
-        CREATE TABLE IF NOT EXISTS trae_turns(
-          session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL,
-          open INTEGER NOT NULL, prompt TEXT, updated_at REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS trae_requests(
-          request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-          prompt TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL,
-          turn_id TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
-        CREATE UNIQUE INDEX IF NOT EXISTS trae_one_active_request ON trae_requests(session_id)
-          WHERE state IN ('delivered','started');
-        CREATE TABLE IF NOT EXISTS trae_approvals(
-          session_id TEXT NOT NULL, turn_id TEXT NOT NULL, command_hash TEXT NOT NULL,
-          expires_at REAL NOT NULL, PRIMARY KEY(session_id,turn_id,command_hash));
-        CREATE TABLE IF NOT EXISTS trae_messages(
-          id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,
-          turn_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
-          timestamp REAL NOT NULL, UNIQUE(session_id,turn_id,role,text));
-        CREATE TABLE IF NOT EXISTS trae_channel_probes(
-          request_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,wait_turn_id TEXT,
-          expected_reply TEXT NOT NULL,prompt_observed_at REAL,started_at REAL,
-          completed_at REAL,passed INTEGER,report_dir TEXT,report_written INTEGER DEFAULT 0);
-    ''')
-    columns = {row[1] for row in db.execute('PRAGMA table_info(trae_requests)')}
-    for name in ('native_nonce', 'native_error'):
-        if name not in columns:
-            db.execute('ALTER TABLE trae_requests ADD COLUMN '+name+' TEXT')
-    probe_columns = {row[1] for row in db.execute('PRAGMA table_info(trae_channel_probes)')}
-    for name, definition in (('report_dir','TEXT'),('report_written','INTEGER DEFAULT 0')):
-        if name not in probe_columns:
-            db.execute('ALTER TABLE trae_channel_probes ADD COLUMN '+name+' '+definition)
-    # A native send reservation must exclude both Hook fallback and another send.
-    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS trae_one_native_request ON trae_requests(session_id) "
-               "WHERE state IN ('waking','uncertain','delivered','started')")
-    _harden_db_permissions(DB)
+    try:
+        if not _is_schema_initialized('session_hosts', DB, conn=db):
+            db.execute('PRAGMA journal_mode=WAL')
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS session_hosts(
+                  session_id TEXT PRIMARY KEY, provider TEXT NOT NULL,
+                  native_session_id TEXT NOT NULL, cwd TEXT, updated_at REAL NOT NULL,
+                  UNIQUE(provider,native_session_id));
+                CREATE TABLE IF NOT EXISTS trae_turns(
+                  session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL,
+                  open INTEGER NOT NULL, prompt TEXT, updated_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS trae_requests(
+                  request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                  prompt TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL,
+                  turn_id TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+                CREATE UNIQUE INDEX IF NOT EXISTS trae_one_active_request ON trae_requests(session_id)
+                  WHERE state IN ('delivered','started');
+                CREATE TABLE IF NOT EXISTS trae_approvals(
+                  session_id TEXT NOT NULL, turn_id TEXT NOT NULL, command_hash TEXT NOT NULL,
+                  expires_at REAL NOT NULL, PRIMARY KEY(session_id,turn_id,command_hash));
+                CREATE TABLE IF NOT EXISTS trae_messages(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,
+                  turn_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+                  timestamp REAL NOT NULL, UNIQUE(session_id,turn_id,role,text));
+                CREATE TABLE IF NOT EXISTS trae_channel_probes(
+                  request_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,wait_turn_id TEXT,
+                  expected_reply TEXT NOT NULL,prompt_observed_at REAL,started_at REAL,
+                  completed_at REAL,passed INTEGER,report_dir TEXT,report_written INTEGER DEFAULT 0);
+            ''')
+            columns = {row[1] for row in db.execute('PRAGMA table_info(trae_requests)')}
+            for name in ('native_nonce', 'native_error'):
+                if name not in columns:
+                    db.execute('ALTER TABLE trae_requests ADD COLUMN '+name+' TEXT')
+            probe_columns = {row[1] for row in db.execute('PRAGMA table_info(trae_channel_probes)')}
+            for name, definition in (('report_dir','TEXT'),('report_written','INTEGER DEFAULT 0')):
+                if name not in probe_columns:
+                    db.execute('ALTER TABLE trae_channel_probes ADD COLUMN '+name+' '+definition)
+            # A native send reservation must exclude both Hook fallback and another send.
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS trae_one_native_request ON trae_requests(session_id) "
+                       "WHERE state IN ('waking','uncertain','delivered','started')")
+            _harden_db_permissions(DB)
+            _mark_schema_initialized('session_hosts', DB, conn=db)
+        else:
+            _harden_db_permissions(DB)
+        _ensure_wal_keeper(DB, harden_permissions=True)
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+def _owner_map():
+    """Load and cache the `session_hosts` table keyed by DB+WAL signature."""
+    path = DB
+    _check_safe_db_file(path)
+    if not path.is_file():
+        return {}
+    with _read_cache_lock:
+        fp = (str(path), _db_and_wal_signature(path), _write_gen)
+        if _owner_cache['fp'] == fp:
+            return _owner_cache['by_sid']
+    by_sid = {}
+    try:
+        with closing(sqlite3.connect(path, timeout=3)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            for row in db.execute('SELECT * FROM session_hosts').fetchall():
+                item = dict(row)
+                by_sid[item['session_id']] = item
+        _ensure_wal_keeper(path, harden_permissions=True)
+    except sqlite3.OperationalError as exc:
+        if 'no such table' not in str(exc).lower():
+            raise
+    with _read_cache_lock:
+        if _write_gen == fp[2]:
+            _owner_cache['fp'] = (str(path), _db_and_wal_signature(path), fp[2])
+            _owner_cache['by_sid'] = by_sid
+    return by_sid
 
 
 def owner(session_id):
     # Existing Codex IDs and v1 frozen requests need no migration.
-    try:
-        _check_safe_db_file(DB)
-    except PermissionError:
-        raise
-    if DB.is_file():
-        with closing(sqlite3.connect(DB, timeout=3)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA query_only=ON')
-            row = db.execute('SELECT * FROM session_hosts WHERE session_id=?', (session_id,)).fetchone()
-            if row:
-                return dict(row)
+    hit = _owner_map().get(session_id)
+    if hit is not None:
+        return dict(hit)
     return {'session_id':session_id, 'provider':'codex', 'native_session_id':session_id}
 
 
@@ -167,6 +238,7 @@ def observed_sessions():
             rows = db.execute('SELECT h.session_id,h.provider,h.native_session_id,h.cwd,h.updated_at,'
                               't.turn_id,t.open,t.prompt FROM session_hosts h LEFT JOIN trae_turns t '
                               'ON t.session_id=h.session_id ORDER BY h.updated_at').fetchall()
+            _ensure_wal_keeper(path, harden_permissions=True)
             return [dict(row) for row in rows]
 
     try:
@@ -184,15 +256,27 @@ def observed_sessions():
 
 def register(provider, native_id, cwd=None):
     sid = canonical(provider, native_id)
+    # Fast-path: skip SQLite writes when the session is already registered with identical metadata.
+    if DB.is_file():
+        existing = _owner_map().get(sid)
+        if existing is not None:
+            if (existing['provider'], existing['native_session_id']) != (provider, native_id):
+                raise ValueError('会话平台身份冲突')
+            if cwd is None or existing.get('cwd') == cwd:
+                return sid
     with closing(database()) as db:
         db.execute('BEGIN IMMEDIATE')
         prior = db.execute('SELECT * FROM session_hosts WHERE session_id=?', (sid,)).fetchone()
         if prior and (prior['provider'], prior['native_session_id']) != (provider, native_id):
             raise ValueError('会话平台身份冲突')
+        if prior and (cwd is None or prior['cwd'] == cwd):
+            db.commit()
+            return sid
         db.execute('INSERT INTO session_hosts VALUES(?,?,?,?,?) ON CONFLICT(session_id) '
                    'DO UPDATE SET cwd=COALESCE(excluded.cwd,cwd),updated_at=excluded.updated_at',
                    (sid, provider, native_id, cwd, time.time()))
         db.commit()
+    _bump_read_cache()
     return sid
 
 
@@ -235,6 +319,7 @@ def normalize_trae(raw):
         else:
             tid = turn['turn_id'] if turn and turn['open'] else None
         db.commit()
+    _bump_read_cache()
     event = {**raw, 'session_id':sid, 'turn_id':tid, 'provider':'trae',
              'native_session_id':raw['session_id']}
     if name == 'SessionStart' and not event.get('source'):
@@ -262,6 +347,7 @@ def enqueue(session_id, request_id, prompt):
                        'VALUES(?,?,?,?,?,NULL,?,?)',
                        (request_id,session_id,prompt,digest,'queued',now,now))
         db.commit()
+    _bump_read_cache()
     return request(request_id)
 
 
@@ -284,12 +370,34 @@ def native_prompt(row):
 
 
 def pending_native():
-    with closing(database()) as db:
-        return [dict(row) for row in db.execute(
-            "SELECT r.* FROM trae_requests r LEFT JOIN trae_channel_probes p ON p.request_id=r.request_id "
-            "LEFT JOIN trae_turns t ON t.session_id=r.session_id "
-            "WHERE r.state IN ('queued','waking','uncertain') AND "
-            "(p.wait_turn_id IS NULL OR t.turn_id<>p.wait_turn_id OR t.open=0) ORDER BY r.created_at")]
+    path = DB
+    _check_safe_db_file(path)
+    if not path.is_file():
+        return []
+    with _read_cache_lock:
+        fp = (str(path), _db_and_wal_signature(path), _write_gen)
+        if _pending_native_cache['fp'] == fp:
+            return [dict(r) for r in _pending_native_cache['rows']]
+    try:
+        with closing(sqlite3.connect(path, timeout=3)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            rows = [dict(row) for row in db.execute(
+                "SELECT r.* FROM trae_requests r LEFT JOIN trae_channel_probes p ON p.request_id=r.request_id "
+                "LEFT JOIN trae_turns t ON t.session_id=r.session_id "
+                "WHERE r.state IN ('queued','waking','uncertain') AND "
+                "(p.wait_turn_id IS NULL OR t.turn_id<>p.wait_turn_id OR t.open=0) ORDER BY r.created_at")]
+        _ensure_wal_keeper(path, harden_permissions=True)
+    except sqlite3.OperationalError as exc:
+        if 'no such table' in str(exc).lower():
+            rows = []
+        else:
+            raise
+    with _read_cache_lock:
+        if _write_gen == fp[2]:
+            _pending_native_cache['fp'] = (str(path), _db_and_wal_signature(path), fp[2])
+            _pending_native_cache['rows'] = rows
+    return [dict(r) for r in rows]
 
 
 def is_probe(request_id):
@@ -326,6 +434,7 @@ def enqueue_probe(session_id, request_id, prompt, expected_reply, report_dir=Non
                    (request_id, session_id, turn['turn_id'] if turn and turn['open'] else None, expected_reply, report_dir))
         # Technical probes never use passive Hook fallback or a business event.
         db.commit()
+    _bump_read_cache()
     return request(request_id)
 
 
@@ -360,6 +469,7 @@ def reserve_native(request_id, eligible):
         db.execute("UPDATE trae_requests SET state='waking',native_nonce=?,updated_at=? WHERE request_id=?",
                    (nonce, time.time(), request_id))
         db.commit()
+        _bump_read_cache()
         return {**dict(row), 'state':'waking', 'native_nonce':nonce}
 
 
@@ -371,6 +481,7 @@ def native_outcome(request_id, state, error=None, *, fallback=False):
         db.execute("UPDATE trae_requests SET state=?,native_error=?,native_nonce=CASE WHEN ? THEN NULL "
                    "ELSE native_nonce END,updated_at=? WHERE request_id=? AND state IN ('queued','waking','uncertain')",
                    (state, error, fallback, time.time(), request_id))
+    _bump_read_cache()
 
 
 def claim(event, eligible=None):
@@ -396,12 +507,14 @@ def claim(event, eligible=None):
                 break
         if not row:
             db.commit()
+            _bump_read_cache()
             return None
         db.execute("UPDATE trae_requests SET state='delivered',turn_id=?,updated_at=? WHERE request_id=?",
                    (tid,time.time(),row['request_id']))
         db.execute('INSERT OR IGNORE INTO trae_messages(session_id,turn_id,role,text,timestamp) VALUES(?,?,?,?,?)',
                    (sid,tid,'user',row['prompt'],time.time()))
         db.commit()
+        _bump_read_cache()
         return {**dict(row), 'state':'delivered', 'turn_id':tid}
 
 
@@ -416,6 +529,7 @@ def started(event):
             if event['hook_event_name'] == 'PreToolUse':
                 db.execute('UPDATE trae_channel_probes SET started_at=? WHERE request_id=?',
                            (time.time(), row['request_id']))
+        _bump_read_cache()
     return row
 
 
@@ -441,6 +555,7 @@ def finish(event):
         db.execute('UPDATE trae_turns SET open=0,updated_at=? WHERE session_id=? AND turn_id=?',
                    (time.time(),event['session_id'],event.get('turn_id')))
         db.commit()
+    _bump_read_cache()
     if row:
         probe = is_probe(row['request_id'])
         if probe and probe['passed']:
@@ -466,6 +581,7 @@ def close_open_turns(session_id):
             (now, session_id),
         )
         db.commit()
+        _bump_read_cache()
         return cur.rowcount or 0
 
 
@@ -535,6 +651,7 @@ def status():
         db.execute('PRAGMA query_only=ON')
         count = db.execute("SELECT count(*) FROM session_hosts WHERE provider='trae'").fetchone()[0]
         pending = db.execute("SELECT count(*) FROM trae_requests WHERE state IN ('queued','waking','uncertain')").fetchone()[0]
+    _ensure_wal_keeper(DB, harden_permissions=True)
     from trae_native_transport import health
     relays = health()
     connected = any(item.get('ready') for item in relays)

@@ -1332,6 +1332,24 @@ sys.exit(1)
         self.assertEqual(seen_envs[0].get('ANTIGRAVITY_PROJECT_ID'), 'proj-uuid-1234')
         self.assertEqual(seen_envs[1].get('ANTIGRAVITY_PROJECT_ID'), 'other-proj-999')
 
+class NewConversationTitleTests(unittest.TestCase):
+    def test_new_conversation_passes_safe_title_only(self):
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, 'Created conversation 11111111-2222-4333-8444-555555555555', '')
+
+        job = {'job_id': 'j', 'kind': 'new_conversation', 'prompt': '核对', 'model': 'gemini-4-neon-medium',
+               'title': 'tower-final-gate-probe'}
+        sidecar_worker.execute_job(job, ['agentapi'], True, run=run)
+        self.assertEqual(seen[-1], ['agentapi', 'new-conversation', '--model=gemini-4-neon-medium',
+                                    '--title=tower-final-gate-probe', '--', '核对'])
+        sidecar_worker.execute_job(dict(job, title='bad; rm -rf /'), ['agentapi'], True, run=run)
+        self.assertNotIn('--title=bad; rm -rf /', seen[-1])
+        self.assertFalse(any(arg.startswith('--title=') for arg in seen[-1]))
+
+
 
 if __name__ == '__main__':
     unittest.main()

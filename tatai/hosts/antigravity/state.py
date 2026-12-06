@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import threading
 import time
 
 import antigravity_followups as antigravity_queue
@@ -16,6 +17,7 @@ from tatai import identity, paths, storage
 from tatai.core.prompts import editable_prompt
 from tatai.hosts.antigravity.sidecar import AntigravitySidecarQueue
 from tatai.hosts.origins import antigravity_transport_for_origin, resolve_session_origin
+from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
 
 
 def antigravity_waits(board):
@@ -47,19 +49,40 @@ def antigravity_launches(board):
 
 
 ANTIGRAVITY_TRANSPORT_MODES = frozenset({'app', 'cli'})
+_TRANSPORT_CACHE_LOCK = threading.Lock()
+_TRANSPORT_WRITE_GEN = 0
+_TRANSPORT_CACHE = {'fp': None, 'mode': 'app'}
+
+
+def _transport_fingerprint(base):
+    return (
+        str(base),
+        db_and_wal_signature(storage.db_path(base)),
+        file_signature(base / 'antigravity-transport.json'),
+        _TRANSPORT_WRITE_GEN,
+    )
 
 
 def get_antigravity_transport_mode(data_dir=None):
     """Read Antigravity transport mode ('app' default, or 'cli'); never writes on read."""
     base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
+    with _TRANSPORT_CACHE_LOCK:
+        fp = _transport_fingerprint(base)
+        if _TRANSPORT_CACHE['fp'] == fp:
+            return _TRANSPORT_CACHE['mode']
+    mode = 'app'
     try:
         raw = storage.get_kv(base, 'antigravity_transport')
-        mode = raw.get('mode') if isinstance(raw, dict) else None
-        if mode in ANTIGRAVITY_TRANSPORT_MODES:
-            return mode
+        candidate = raw.get('mode') if isinstance(raw, dict) else None
+        if candidate in ANTIGRAVITY_TRANSPORT_MODES:
+            mode = candidate
     except (OSError, ValueError):
-        pass
-    return 'app'
+        mode = 'app'
+    with _TRANSPORT_CACHE_LOCK:
+        if _TRANSPORT_WRITE_GEN == fp[3]:
+            _TRANSPORT_CACHE['fp'] = _transport_fingerprint(base)
+            _TRANSPORT_CACHE['mode'] = mode
+    return mode
 
 
 def effective_antigravity_transport(task, *, transcript_hint=None, lookup_transcript=True, data_dir=None, global_mode=None):
@@ -82,10 +105,14 @@ def effective_antigravity_transport(task, *, transcript_hint=None, lookup_transc
 
 def set_antigravity_transport_mode(mode, data_dir=None):
     """Validate and atomically persist Antigravity transport mode ('app' or 'cli')."""
+    global _TRANSPORT_WRITE_GEN
     if mode not in ANTIGRAVITY_TRANSPORT_MODES:
         raise ValueError('Antigravity 通道只能是 app 或 cli')
     base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
     storage.set_kv(base, 'antigravity_transport', {'mode': mode, 'updated_at': time.time()})
+    with _TRANSPORT_CACHE_LOCK:
+        _TRANSPORT_WRITE_GEN += 1
+        _TRANSPORT_CACHE['fp'] = None
     return mode
 
 

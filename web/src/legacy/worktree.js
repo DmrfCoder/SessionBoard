@@ -6,7 +6,6 @@ const WORKTREE_MODES={
   direct:'直接在本目录立即并行'
 };
 const WORKTREE_PREFERENCES={worktree:'use_worktree',wait_main:'wait_main',direct:'direct_main'};
-const WORKTREE_TRUST_LABEL='同时授权 Claude 信任本次新建的隔离目录';
 const WORKTREE_AUTO_MERGE_HINT='任务干净完成、主仓干净且无冲突时自动提交并合回，保留隔离目录以便继续追问';
 
 function worktreeAbortController(){
@@ -116,7 +115,8 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   if(choice!==previous)disposeWorktreeChoice(previous);
   choice.container=container;
   choice.needsTrust=choice.requiresTrust||worktreeUsesClaude(host,team);
-  if(!choice.needsTrust)choice.trust=false;
+  // Worktrees Tower creates for the user's own repo are trusted for Claude automatically.
+  choice.trust=choice.needsTrust;
   if(path&&!newFolder&&!choice.preflight&&!choice.pending&&!choice.error)refreshWorktreeChoice(choice);
   else renderWorktreeChoice(choice);
   return choice
@@ -186,7 +186,6 @@ function renderWorktreeChoice(choice){
     choice.manual=true;
     choice.enabled=value;
     choice.result=null;
-    if(!value)choice.trust=false;
     renderWorktreeChoice(choice);
     if(value&&worktreeNeedsDecision(pf)&&!worktreePreference(pf))reviewRisk()
   }
@@ -246,11 +245,6 @@ function renderWorktreeChoice(choice){
     box.append(autoMergeField);
     if(pf.main_dirty)box.append(worktreeNode('div','主仓未提交改动不会被带入隔离区。','worktree-hint'));
     if(pf.host_support?.mode==='antigravity_app_guard')box.append(worktreeNode('div','Gemini App 桌面端免 CLI 隔离。自动启用路径注入与工具调用前主仓防误改护栏。','worktree-hint'));
-    if(choice.needsTrust&&mode==='worktree'){
-      const trust=worktreeCheck(WORKTREE_TRUST_LABEL,choice.trust,value=>{choice.trust=value});
-      trust.input.dataset.wtControl='trust';
-      box.append(trust.wrapper)
-    }
     if(!choice.pending&&!choice.error&&worktreeHasRisk(pf)){
       const preference=worktreePreference(pf);
       const decided=choice.result?.mode||preference;
@@ -302,7 +296,6 @@ function showWorktreeDiskChoice(choice,pf,promoting=false){
   if(active.length)occupancy.append(worktreeSessionList(active));
   const remember=worktreeCheck('对本仓库记住偏好',false);
   let parallel;
-  const trust=worktreeCheck(WORKTREE_TRUST_LABEL,choice.trust,value=>{choice.trust=value;parallel.disabled=!value});
   const actions=worktreeNode('div','','worktree-choices');
   choice.dialog=dialog;
   return worktreeDecision(dialog,choose=>{
@@ -313,12 +306,10 @@ function showWorktreeDiskChoice(choice,pf,promoting=false){
     }
     const wait=action('wait_main','推荐 · 零额外检出空间','send');
     parallel=action('worktree','创建独立工作目录',promoting?'send':'subtle-button');
-    parallel.disabled=choice.needsTrust&&!choice.trust;
     const direct=action('direct','可能与活跃会话产生文件冲突','subtle-button worktree-danger');
     actions.append(...(promoting?[parallel]:[wait,parallel,direct]));
     body.replaceChildren(metrics,worktreeNode('div','Git 历史对象库与主仓共享，不重复复制。','worktree-hint'),reasons,occupancy);
     if(pf.force_confirm_low_disk)body.append(worktreeNode('div','当前触发低磁盘红线，仍需人工确认。','worktree-alert worktree-danger'));
-    if(choice.needsTrust)body.append(trust.wrapper);
     if(!promoting)body.append(remember.wrapper);
     body.append(actions)
   },()=>{choice.dialog=null});
@@ -352,7 +343,6 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
     if(!result)return null;
     choice.result=result
   }
-  if(result.mode==='worktree'&&choice.needsTrust&&!choice.trust)throw Error('请先授权 Claude 信任本次创建的隔离目录');
   return {
     worktree_mode:result.mode,worktree_base_ref:choice.baseRef||pf?.base_ref||undefined,
     ...(['worktree','wait_main'].includes(result.mode)?{worktree_auto_merge:Boolean(choice.autoMerge)}:{}),
@@ -804,18 +794,8 @@ async function cancelWorktreeWait(state){
 
 async function promoteWorktreeWait(state){
   const waiter=state.task.worktree_wait;
-  const choice={
-    needsTrust:worktreeUsesClaude(waiter.host||state.task.provider,state.task.team),trust:false,
-    autoMerge:waiter.worktree_auto_merge
-  };
-  const showTrust=()=>worktreeActionDecision('授权 Claude 信任隔离目录',(body,choose)=>{
-    const trust=worktreeCheck(WORKTREE_TRUST_LABEL,false,value=>{button.disabled=!value});
-    const button=worktreeButton('使用 Worktree 立即并行',()=>choose(true),'send');
-    button.disabled=true;
-    body.append(trust.wrapper,button)
-  });
-  if(choice.needsTrust&&!await showTrust())return;
-  choice.trust=choice.needsTrust;
+  const needsTrust=worktreeUsesClaude(waiter.host||state.task.provider,state.task.team);
+  const choice={needsTrust,trust:needsTrust,autoMerge:waiter.worktree_auto_merge};
   const payload={claude_trust_worktree:choice.trust,base_ref:waiter.base_ref||undefined};
   // Older wait responses omit this value. The server retains the stored launch choice in that case.
   if(typeof choice.autoMerge==='boolean')payload.worktree_auto_merge=choice.autoMerge;
@@ -830,7 +810,6 @@ async function promoteWorktreeWait(state){
       if(error.status!==409)throw error;
       const code=worktreeErrorCode(error);
       if(code==='claude_worktree_trust_required'&&!payload.claude_trust_worktree){
-        if(!await showTrust())return;
         payload.claude_trust_worktree=choice.needsTrust=choice.trust=true
       }else if(code==='worktree_disk_confirm_required'&&!payload.worktree_confirm_disk&&error.data.preflight){
         state.diskDialog=$('worktree-disk-confirm-modal');

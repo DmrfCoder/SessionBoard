@@ -1322,3 +1322,86 @@ test('directory preview renders upward parent_dir row (including empty subfolder
   await flushMicrotasks();
   assert.equal(h.getEl('file-preview-title').textContent, '📁 v2rayN-jp-configs');
 });
+
+test('pptx preview renders slides, navigation, notes toggle, scroll mode, and copy content', async () => {
+  const pptPayload = {
+    kind: 'pptx',
+    name: '2027共创方案.pptx',
+    path: '/Users/demo/Desktop/2027共创方案.pptx',
+    dir: '/Users/demo/Desktop',
+    size: 245760,
+    width: 1280,
+    height: 720,
+    total_slides: 2,
+    truncated: false,
+    content: '--- Slide 1: 序章 ---\n核心标题\n\n--- Slide 2: 数据表 ---\n品牌 | 目标',
+    download_url: '/api/sessions/t/file-raw?path=2027.pptx&download=1',
+    media: {'ppt/media/logo.png': 'data:image/png;base64,AAAA'},
+    slides: [
+      {
+        index: 1,
+        title: '序章',
+        bg: {type: 'solid', color: '#11131A'},
+        notes: '第一页演讲者备注',
+        items: [
+          {
+            k: 'shape', x: 80, y: 60, w: 600, h: 120, g: 'roundRect', rad: 16,
+            fill: {type: 'solid', color: '#FD438E'},
+            tx: {v: 'ctr', pad: [8, 12, 8, 12], wrap: true, p: [{a: 'ctr', r: [{t: '核心标题', sz: 32, b: 1, c: '#FFFFFF', hl: '#FFFF00'}]}]},
+          },
+          {k: 'image', x: 80, y: 220, w: 120, h: 80, media: 'ppt/media/logo.png'},
+        ],
+      },
+      {
+        index: 2,
+        title: '数据表',
+        bg: {type: 'solid', color: '#FFFFFF'},
+        items: [
+          {
+            k: 'table', x: 60, y: 80, w: 800, h: 200, cols: [400, 400],
+            rows: [{h: 60, c: [{bg: '#152CA7', tx: {v: 'ctr', pad: [4, 6, 4, 6], wrap: true, p: [{r: [{t: '品牌', sz: 16, c: '#FFFFFF'}]}]}}]}],
+          },
+        ],
+      },
+    ],
+  };
+  const h = createPreviewHarness({
+    fetchMap: () => pptPayload,
+  });
+
+  await h.scope.openFilePreview('file:///Users/demo/Desktop/2027共创方案.pptx');
+  const body = h.getEl('file-preview-body');
+  assert.equal(h.getEl('file-preview-title').textContent, '2027共创方案.pptx');
+  assert.equal(h.getEl('file-preview-copy-content').hidden, false);
+
+  // Renders single-slide stage with slide 1 shape, highlight, and embedded image
+  const stage = body.querySelector('.preview-ppt-stage');
+  assert.ok(stage, 'expected single-slide stage');
+  assert.equal(stage.querySelectorAll('.preview-ppt-shape').length, 1);
+  assert.equal(stage.querySelectorAll('.preview-ppt-img').length, 1);
+  assert.equal(stage.querySelector('.preview-ppt-run').textContent, '核心标题');
+  assert.equal(stage.querySelector('.preview-ppt-run').style.backgroundColor, '#FFFF00');
+
+  // Notes toggle reveals speaker notes for Slide 1
+  const notesBox = body.querySelector('.preview-ppt-notes');
+  assert.equal(notesBox.hidden, true);
+  const notesBtn = body.querySelector('.preview-ppt-notes-toggle');
+  assert.ok(notesBtn);
+  notesBtn.dispatch('click');
+  assert.equal(notesBox.hidden, false);
+  assert.ok(notesBox.querySelector('.preview-ppt-notes-body').textContent.includes('第一页演讲者备注'));
+
+  // Next button advances to Slide 2 (table slide)
+  const navBtns = body.querySelectorAll('.preview-ppt-nav-btn');
+  assert.equal(navBtns.length, 2);
+  navBtns[1].dispatch('click');
+  assert.equal(stage.querySelectorAll('.preview-ppt-table').length, 1);
+  assert.equal(stage.querySelector('.preview-ppt-td').style.backgroundColor, '#152CA7');
+
+  // Switching to continuous scroll mode renders both slides
+  const tabs = body.querySelectorAll('.preview-html-tab');
+  tabs[1].dispatch('click');
+  const scrollWrap = body.querySelector('.preview-ppt-scroll');
+  assert.equal(scrollWrap.hidden, false);
+  assert.equal(scrollWrap.querySelectorAll('.preview-ppt-scroll-card').length, 2);
+});

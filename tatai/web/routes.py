@@ -377,6 +377,10 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
+    team_flags = teams.runtime_flags()
+    team_ids, history_ids, single_targets = team_flags
+    continuations_map = cli_continuations.all_continuations()
+    outbox_stamps = followup_outbox.unlanded_stamps()
     pending_outbox_map = list_unlanded_by_session()
     agy_mode = get_antigravity_transport_mode()
     pinned_map = load_pinned_sessions(server)
@@ -398,7 +402,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 server.sessions.pop(cid, None)
         sessions = sorted(
             (
-                single_model_task_view(server, item)[1]
+                single_model_task_view(server, item, single_targets=single_targets)[1]
                 for item in server.sessions.values()
                 if is_visible_session(visibility, item, child_ids, hidden_team_workers)
             ),
@@ -414,7 +418,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
-            native_sid = teams.resolve_single_model_target(sid) or sid
+            native_sid = single_targets.get(sid) or sid
             question_sids = [native_sid]
             auto_title = task.get('title') or ''
             custom_title = custom_titles.get(sid) or None
@@ -447,11 +451,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             if task['pinned']:
                 task['pinned_at'] = pinned_at
             task.pop('app_unread', None)
-            task['content_stamp'] = content_stamp(server, task)
+            task['content_stamp'] = content_stamp(
+                server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
+            )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
                 task['pending_outbox'] = pending_outbox
-            cont = cli_continuations.get(native_sid)
+            cont = continuations_map.get(native_sid)
             task['has_cli_continuation'] = bool(cont and cont.get('active_cli_id'))
             if is_local:
                 cmd = terminal_resume_command(task)
@@ -474,11 +480,11 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
             if pcount > 0:
                 task['needs_approval'] = True
-            if teams.has_team_history(sid) and not teams.is_team_session(sid):
+            if sid in history_ids and sid not in team_ids:
                 previous = teams.get_team_session(sid)
                 if previous:
                     task['team_resume_config'] = previous['config']
-            if teams.is_team_session(sid):
+            if sid in team_ids:
                 tpub = teams.public_session_info(sid)
                 if tpub:
                     task['team'] = tpub

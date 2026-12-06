@@ -40,6 +40,50 @@ class FolderPickerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 folder_picker.list_folders(outside)
 
+    def test_home_symlink_into_external_volume_is_accepted_as_home_path(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        volumes = Path(claude_launch.real_path(outside.name))
+        (volumes / 'Drive' / 'Projects' / 'eat' / 'apps').mkdir(parents=True)
+        (volumes / 'Drive' / '.secret').mkdir()
+        elsewhere = volumes.parent / (volumes.name + '-not-a-volume')
+        elsewhere.mkdir()
+        self.addCleanup(elsewhere.rmdir)
+        (self.home / 'work' / 'eat').symlink_to(volumes / 'Drive' / 'Projects' / 'eat')
+        (self.home / 'work' / 'hidden-link').symlink_to(volumes / 'Drive' / '.secret')
+        (self.home / 'work' / 'etc-link').symlink_to(elsewhere)
+        (self.home / 'work' / 'ssh-link').symlink_to(self.home / '.hidden')
+        with patch.object(folder_picker, 'EXTERNAL_VOLUME_ROOTS', (str(volumes),)):
+            linked = str(self.home / 'work' / 'eat')
+            self.assertEqual(folder_picker.inside_home(linked), linked)
+            self.assertEqual(folder_picker.inside_home(linked + '/apps'), linked + '/apps')
+            self.assertEqual(folder_picker.target_folder(linked), linked)
+            self.assertEqual(folder_picker.target_folder(linked, 'new-app'), linked + '/new-app')
+            self.assertTrue((volumes / 'Drive' / 'Projects' / 'eat' / 'new-app').is_dir())
+            for refused in ('hidden-link', 'etc-link', 'ssh-link'):
+                with self.subTest(refused=refused):
+                    self.assertIsNone(folder_picker.inside_home(str(self.home / 'work' / refused)))
+            # The volume path itself is still outside home.
+            self.assertIsNone(folder_picker.inside_home(str(volumes / 'Drive' / 'Projects' / 'eat')))
+            listing = folder_picker.list_folders(str(self.home / 'work'))
+            self.assertEqual([f['name'] for f in listing['folders']], ['app', 'eat'])
+            inner = folder_picker.list_folders(linked)
+            self.assertEqual((inner['path'], inner['parent']), (linked, str(self.home / 'work')))
+        # Without the external-volume allowance the same link is refused as before.
+        self.assertIsNone(folder_picker.inside_home(str(self.home / 'work' / 'eat')))
+
+    def test_auto_trust_only_covers_folders_the_board_may_open(self):
+        config = self.home / 'claude.json'
+        work = str(self.home / 'work')
+        self.assertEqual(claude_launch.auto_trust_folder(work, config_path=config), work)
+        self.assertTrue(claude_launch.is_trusted(work, config_path=config))
+        # Already trusted: no rewrite needed, same answer.
+        self.assertEqual(claude_launch.auto_trust_folder(work, config_path=config), work)
+        for refused in ('/etc', str(self.home / '.hidden'), str(self.home / 'missing'), '', None):
+            with self.subTest(refused=refused):
+                self.assertIsNone(claude_launch.auto_trust_folder(refused, config_path=config))
+        self.assertFalse(claude_launch.is_trusted('/etc', config_path=config))
+
     def test_target_folder_creates_one_safe_subfolder(self):
         made = folder_picker.target_folder(str(self.home / 'work'), ' 新项目 ')
         self.assertEqual(made, str(self.home / 'work' / '新项目'))
@@ -94,21 +138,23 @@ class FolderHttpTests(test_claude_followups.ClaudeFollowupTests):
                          (200, str(self.home / 'work'), False, True))
         self.assertEqual(self.call('GET', '/api/folders?path=/etc')[0], 400)
 
-    def test_claude_in_an_untrusted_folder_needs_explicit_trust(self):
+    def test_claude_in_an_untrusted_home_folder_is_trusted_automatically(self):
         folder = str(self.home / 'work')
         with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', '修复登录']) as build_cmd, \
                 patch.object(cli_turn_runner, 'CliTurnRunner') as runner, \
                 patch.object(claude_launch, 'ensure_trusted_folder') as ensure_trust:
-            self.assertEqual(self.create(host='claude', folderPath=folder)[0], 400)
-            build_cmd.assert_not_called()
-            ensure_trust.assert_not_called()
-            # The person may confirm trust from outside too (relayed by the remote gateway).
-            status, _ = self.create(local=False, host='claude', folderPath=folder, newFolder='新项目', trustFolder=True)
+            # No "trust this folder" tick is needed any more, locally or remotely.
+            status, _ = self.create(host='claude', folderPath=folder)
+            self.assertEqual(status, 201)
+            ensure_trust.assert_called_once_with(folder)
+            status, _ = self.create(local=False, host='claude', folderPath=folder, newFolder='新项目')
             self.assertEqual(status, 201)
             expected_root = str(self.home / 'work' / '新项目')
             self.assertEqual(build_cmd.call_args.args[0], expected_root)
-            ensure_trust.assert_called_once_with(expected_root)
-            runner.return_value.start.assert_called_once()
+            ensure_trust.assert_called_with(expected_root)
+            self.assertEqual(runner.return_value.start.call_count, 2)
+            # Folders outside home are still refused.
+            self.assertEqual(self.create(host='claude', folderPath='/etc')[0], 400)
 
     def test_claude_in_an_already_trusted_folder_works_remotely_without_answering(self):
         folder = str(self.home / 'work')

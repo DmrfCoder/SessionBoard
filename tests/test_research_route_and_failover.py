@@ -31,19 +31,21 @@ class ResearchRoutingTests(unittest.TestCase):
                 self.assertEqual((role['permission_mode'], role['archive_mode'], role['session_policy']),
                                  ('read_only', 'read_only', 'fresh'))
                 self.assertEqual(role['phase_label'], '只读调研')
-                self.assertNotIn('worker_binding_role_id', role)
+                self.assertEqual(role['worker_binding_role_id'], '1-2#research')
                 self.assertNotIn('research_route_applied', role)
                 self.assertEqual(self.role['permission_mode'], 'write')
 
-    def test_custom_routes_isolate_changed_hosts_or_models(self):
-        for host, harness, model, effort, binding in (
-            ('antigravity', 'app', 'gemini-4-neon-high', 'high', '1-2#research'),
-            ('codex', 'cli', 'gpt-custom', '', '1-2#research'),
-            ('codex', 'auto', 'gpt-6.2-sol', 'low', None),
+    def test_custom_routes_isolate_changed_hosts_or_models_and_writable_roles(self):
+        for host, harness, model, effort, permission, binding in (
+            ('antigravity', 'app', 'gemini-4-neon-high', 'high', 'read_only', '1-2#research'),
+            ('codex', 'cli', 'gpt-custom', '', 'read_only', '1-2#research'),
+            ('codex', 'auto', 'gpt-6.2-sol', 'low', 'write', '1-2#research'),
+            ('codex', 'auto', 'gpt-6.2-sol', 'low', 'read_only', None),
         ):
-            with self.subTest(host=host, model=model):
+            with self.subTest(host=host, model=model, permission=permission):
                 route = dict(mode='custom', host=host, harness=harness, model=model, effort=effort)
-                item = (self.role, '只读取证', False, 'max', False, None, {}, {'action_mode': 'research'})
+                role_spec = dict(self.role, permission_mode=permission)
+                item = (role_spec, '只读取证', False, 'max', False, None, {}, {'action_mode': 'research'})
                 role = orchestrator._route_dynamic_delegation(item, '3-1', '2-2', team_cfg={'research_route': route})
                 role, _ = orchestrator._prepare_dynamic_step_role(Mock(), role, 'max', None)
                 self.assertEqual((role['host'], role['harness'], role['model'], role['effort']),

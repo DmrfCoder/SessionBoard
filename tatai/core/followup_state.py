@@ -231,11 +231,13 @@ def session_busy(board, sid):
     )
 
 
-def single_model_task_view(board, task):
+def single_model_task_view(board, task, *, single_targets=None):
     """Expose the coordinator's live state under the visible session ID."""
     from tatai.core import teams
     sid = task['session_id']
-    target_sid = teams.resolve_single_model_target(sid) or sid
+    target_sid = (
+        teams.resolve_single_model_target(sid) if single_targets is None else single_targets.get(sid)
+    ) or sid
     result = dict(task)
     target = board.sessions.get(target_sid) if target_sid != sid else None
     if target:

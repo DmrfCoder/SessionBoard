@@ -80,14 +80,8 @@ check-team-catalog:
 web-deps:
 	npm ci --no-audit --no-fund
 
-SESSIONBOARD_DASHBOARD ?= ../SessionBoard/assets/dashboard.html
-
 build:
-	@if [ -f ../SessionBoard/scripts/server.py ] && [ -d "$(dir $(SESSIONBOARD_DASHBOARD))" ]; then \
-		$(NODE) web/build.mjs --also "$(SESSIONBOARD_DASHBOARD)"; \
-	else \
-		$(NODE) web/build.mjs; \
-	fi
+	@$(NODE) web/build.mjs
 
 build-check:
 	@tmp=`mktemp -d` || exit 1; \
@@ -95,14 +89,7 @@ build-check:
 	if ! cmp -s "$$tmp/dashboard.html" assets/dashboard.html; then \
 		rm -rf "$$tmp"; echo "build-check: assets/dashboard.html is out of date; run make build and commit it" >&2; exit 1; \
 	fi; \
-	if [ -f ../SessionBoard/scripts/server.py ] && [ -f "$(SESSIONBOARD_DASHBOARD)" ]; then \
-		if ! cmp -s "$$tmp/dashboard.html" "$(SESSIONBOARD_DASHBOARD)"; then \
-			rm -rf "$$tmp"; echo "build-check: $(SESSIONBOARD_DASHBOARD) is out of date; run make build" >&2; exit 1; \
-		fi; \
-		echo "build-check: assets/dashboard.html and $(SESSIONBOARD_DASHBOARD) match web/src"; \
-	else \
-		echo "build-check: assets/dashboard.html matches web/src"; \
-	fi; \
+	echo "build-check: assets/dashboard.html matches web/src"; \
 	rm -rf "$$tmp"
 
 build-shell:

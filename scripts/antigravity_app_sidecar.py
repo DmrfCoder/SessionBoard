@@ -75,6 +75,7 @@ _NON_CONV_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 MODEL_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
+TITLE_RE = re.compile(r'^[A-Za-z0-9._ -]{1,80}$')
 UNSUPPORTED_SEND_MODEL_FLAG_RE = re.compile(
     r'(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:(?:command.line)\s+)?'
     r'(?:flag|option|argument)s?\b|\bflag provided but not defined\b)'
@@ -190,6 +191,9 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
             cleaned_model = model.strip()
             if cleaned_model and MODEL_RE.fullmatch(cleaned_model):
                 cmd.append(f'--model={cleaned_model}')
+        title = job.get('title')
+        if isinstance(title, str) and TITLE_RE.fullmatch(title.strip()):
+            cmd.append(f'--title={title.strip()}')
         cmd += ['--', prompt]
     else:
         return {

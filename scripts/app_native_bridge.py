@@ -139,6 +139,9 @@ def delegated_prompt(payload):
     return html.unescape(output[start + len("<input>"):end])
 
 
+TRANSCRIPT_WAIT_SECONDS = 10.0
+
+
 class AppNativeBridge:
     def __init__(self, task_id, prompt, on_change, rollout_path, log_path, model=None, effort=None,
                  allow_fallback=False, request_id=None):
@@ -156,13 +159,18 @@ class AppNativeBridge:
     def changed(self, **values):
         self.on_change(self.task_id, **values)
 
-    def transcript_path(self):
-        if self.rollout_path and self.rollout_path.is_file():
-            return self.rollout_path
-        matches = list((Path.home() / ".codex" / "sessions").rglob(f"*{self.task_id}.jsonl"))
-        if matches:
-            return matches[-1]
-        raise RuntimeError("找不到此任务的本地会话记录")
+    def transcript_path(self, wait=TRANSCRIPT_WAIT_SECONDS):
+        # A freshly created thread may land on disk a moment after Codex reports it.
+        deadline = time.monotonic() + max(0.0, wait)
+        while True:
+            if self.rollout_path and self.rollout_path.is_file():
+                return self.rollout_path
+            matches = list((Path.home() / ".codex" / "sessions").rglob(f"*{self.task_id}.jsonl"))
+            if matches:
+                return matches[-1]
+            if time.monotonic() >= deadline:
+                raise RuntimeError("找不到此任务的本地会话记录（Codex 尚未把该对话写入 ~/.codex/sessions）")
+            time.sleep(0.5)
 
     def dispatch(self):
         # Replaying an existing durable receipt only reads that result; it must
