@@ -1133,7 +1133,218 @@ def _split_repo_paths(cwd, clean_paths):
     return rel_paths, external_paths
 
 
-def _build_review_diff_context(cwd, changed_files, *, max_chars=24000) -> str:
+_READONLY_GIT_TIMEOUT = 3.0
+_SNAPSHOT_MAX_DIRTY_FILES = 100
+_SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024
+_SNAPSHOT_DELETED_MARKER = '__DELETED__'
+
+
+def _accepts_kwarg(fn, kw_name) -> bool:
+    target = getattr(fn, 'side_effect', None)
+    if not callable(target):
+        target = fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    return kw_name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _run_readonly_git(cwd, args, *, timeout=_READONLY_GIT_TIMEOUT):
+    """Run a strictly read-only git command without touching `.git/index` or `.git/objects`."""
+    if not cwd or not isinstance(cwd, str) or not os.path.isdir(cwd):
+        return None
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+    try:
+        return subprocess.run(
+            ['git', '-c', 'core.quotepath=false', '-C', cwd, *args],
+            capture_output=True, text=True, timeout=timeout, check=False, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_toplevel(cwd) -> str:
+    proc = _run_readonly_git(cwd, ['rev-parse', '--show-toplevel'])
+    if proc is None or proc.returncode != 0:
+        return ''
+    return (proc.stdout or '').strip()
+
+
+def _git_head_sha(cwd) -> str:
+    """Return `HEAD` commit SHA for a valid git workspace, or `''` on non-git/error."""
+    proc = _run_readonly_git(cwd, ['rev-parse', 'HEAD'])
+    if proc is None or proc.returncode != 0:
+        return ''
+    return (proc.stdout or '').strip()
+
+
+def _git_tree_sha(cwd) -> str:
+    """Return `HEAD^{tree}` SHA for a valid git workspace, or `''` on non-git/error."""
+    proc = _run_readonly_git(cwd, ['rev-parse', 'HEAD^{tree}'])
+    if proc is None or proc.returncode != 0:
+        return ''
+    return (proc.stdout or '').strip()
+
+
+def _unquote_git_path(raw) -> str:
+    text = str(raw or '').strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    return text
+
+
+def _git_changed_files_between(cwd, base_ref, target_ref='HEAD') -> list[str]:
+    """Return repo-relative files changed between `base_ref` and `target_ref`."""
+    if not cwd or not base_ref or not isinstance(base_ref, str):
+        return []
+    current_head = _git_head_sha(cwd)
+    if not current_head:
+        return []
+    if (target_ref == 'HEAD' and base_ref == current_head) or base_ref == target_ref:
+        return []
+    proc = _run_readonly_git(cwd, ['diff', '--name-only', f'{base_ref}..{target_ref}'])
+    if proc is None or proc.returncode != 0:
+        return []
+    out = []
+    seen = set()
+    for line in (proc.stdout or '').splitlines():
+        path = _unquote_git_path(line)
+        if path and path not in seen:
+            seen.add(path)
+            out.append(path)
+    return out
+
+
+def _hash_file_sha256(full_path, *, max_bytes=_SNAPSHOT_MAX_FILE_BYTES):
+    if os.path.isdir(full_path) or not os.path.isfile(full_path):
+        return None
+    try:
+        if os.path.getsize(full_path) > max_bytes:
+            return None
+        digest = hashlib.sha256()
+        with open(full_path, 'rb') as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _capture_verified_repo_snapshot(cwd) -> dict | None:
+    """Capture a strictly read-only byte-level snapshot of HEAD, tree, and dirty files."""
+    head_sha = _git_head_sha(cwd)
+    tree_sha = _git_tree_sha(cwd)
+    if not head_sha or not tree_sha:
+        return None
+    proc = _run_readonly_git(cwd, ['status', '--porcelain', '--untracked-files=all'])
+    if proc is None or proc.returncode != 0:
+        return None
+    raw_lines = [ln for ln in (proc.stdout or '').splitlines() if len(ln) >= 4]
+    if len(raw_lines) > _SNAPSHOT_MAX_DIRTY_FILES:
+        return None
+    repo_root = _git_toplevel(cwd) or cwd
+    dirty_hashes = {}
+    for raw_line in raw_lines:
+        xy = raw_line[:2]
+        path_part = raw_line[3:]
+        if ('R' in xy or 'C' in xy) and ' -> ' in path_part:
+            old_part, new_part = path_part.split(' -> ', 1)
+            if 'R' in xy:
+                old_rel = _unquote_git_path(old_part)
+                if old_rel and not old_rel.endswith('/'):
+                    dirty_hashes[old_rel] = _SNAPSHOT_DELETED_MARKER
+            path_part = new_part
+        rel_path = _unquote_git_path(path_part)
+        if not rel_path or rel_path.endswith('/'):
+            return None
+        full_path = os.path.join(repo_root, rel_path)
+        if xy[1] == 'D' or (xy[0] == 'D' and not os.path.lexists(full_path)) or not os.path.lexists(full_path):
+            dirty_hashes[rel_path] = _SNAPSHOT_DELETED_MARKER
+            continue
+        digest = _hash_file_sha256(full_path)
+        if digest is None:
+            return None
+        dirty_hashes[rel_path] = digest
+    return {
+        'head_sha': head_sha,
+        'tree_sha': tree_sha,
+        'dirty_hashes': dirty_hashes,
+    }
+
+
+def _repo_matches_verified_snapshot(cwd, snapshot) -> bool:
+    """Verify byte-for-byte whether `cwd` matches a previously verified repo snapshot."""
+    if not isinstance(snapshot, dict):
+        return False
+    snap_head = snapshot.get('head_sha')
+    snap_tree = snapshot.get('tree_sha')
+    snap_dirty = snapshot.get('dirty_hashes')
+    if not (isinstance(snap_head, str) and snap_head and isinstance(snap_tree, str) and snap_tree):
+        return False
+    if not isinstance(snap_dirty, dict):
+        return False
+    cur_snap = _capture_verified_repo_snapshot(cwd)
+    if cur_snap is None:
+        return False
+    cur_head = cur_snap['head_sha']
+    cur_tree = cur_snap['tree_sha']
+    cur_dirty = cur_snap['dirty_hashes']
+    if cur_tree == snap_tree and cur_dirty == snap_dirty:
+        return True
+    if cur_dirty or not snap_dirty or cur_head == snap_head:
+        return False
+    committed = _git_changed_files_between(cwd, snap_head, 'HEAD')
+    if set(committed) != set(snap_dirty.keys()):
+        return False
+    repo_root = _git_toplevel(cwd) or cwd
+    for rel_path, expected_hash in snap_dirty.items():
+        full_path = os.path.join(repo_root, rel_path)
+        if expected_hash == _SNAPSHOT_DELETED_MARKER:
+            if os.path.lexists(full_path):
+                return False
+            cat_proc = _run_readonly_git(cwd, ['cat-file', '-e', f'HEAD:{rel_path}'])
+            if cat_proc is None or cat_proc.returncode == 0:
+                return False
+        else:
+            if not os.path.lexists(full_path):
+                return False
+            actual_hash = _hash_file_sha256(full_path)
+            if actual_hash is None or actual_hash != expected_hash:
+                return False
+    return True
+
+
+def _normalize_review_rel_paths(paths, cwd=None) -> list[str]:
+    if not paths:
+        return []
+    if isinstance(paths, str):
+        raw_items = teams.normalize_delegate_scope(paths)
+    elif isinstance(paths, (list, tuple, set)):
+        raw_items = list(paths)
+    else:
+        return []
+    out = []
+    seen = set()
+    for entry in raw_items:
+        clean = str(entry or '').removesuffix(_DELETION_SUFFIX).strip()
+        if not clean:
+            continue
+        if cwd and os.path.isabs(clean):
+            rel = _relative_path(cwd, clean)
+            if rel:
+                clean = rel
+        for norm in teams.normalize_delegate_scope([clean]):
+            if norm and norm not in {'.', '*'} and norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return out
+
+
+def _build_review_diff_context(cwd, changed_files, *, max_chars=24000, base_ref=None) -> str:
     """Build a bounded git diff and untracked excerpt packet for review steps."""
     if not cwd or not changed_files:
         return ''
@@ -1164,14 +1375,17 @@ def _build_review_diff_context(cwd, changed_files, *, max_chars=24000) -> str:
     rel_paths, external_paths = _split_repo_paths(cwd, clean_paths)
     sections = []
     if rel_paths:
+        current_head = _git_head_sha(cwd) if base_ref else ''
+        diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
         try:
             stat_proc = subprocess.run(
-                ['git', '-C', cwd, 'diff', '--stat', '--', *rel_paths],
-                capture_output=True, text=True, timeout=5.0, check=False,
+                ['git', '-C', cwd, 'diff', '--stat', *diff_base, '--', *rel_paths],
+                capture_output=True, text=True, timeout=5.0, check=False, env=env,
             )
             diff_proc = subprocess.run(
-                ['git', '-C', cwd, 'diff', '--unified=3', '--', *rel_paths],
-                capture_output=True, text=True, timeout=5.0, check=False,
+                ['git', '-C', cwd, 'diff', '--unified=3', *diff_base, '--', *rel_paths],
+                capture_output=True, text=True, timeout=5.0, check=False, env=env,
             )
             if stat_proc.returncode != 0 or diff_proc.returncode != 0:
                 return _fallback_summary()
@@ -1188,7 +1402,7 @@ def _build_review_diff_context(cwd, changed_files, *, max_chars=24000) -> str:
         try:
             st_proc = subprocess.run(
                 ['git', '-C', cwd, 'status', '--porcelain', '--', *rel_paths],
-                capture_output=True, text=True, timeout=5.0, check=False,
+                capture_output=True, text=True, timeout=5.0, check=False, env=env,
             )
             if st_proc.returncode == 0:
                 for raw_line in (st_proc.stdout or '').splitlines():
@@ -1244,8 +1458,8 @@ def _review_slice_key(slice_label, scope_paths) -> str:
     return 'default'
 
 
-def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None) -> list[str]:
-    """Collect attributed changed files from non-reviewer role replies after `since_seq`."""
+def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None, base_ref=None) -> list[str]:
+    """Collect attributed changed files from non-reviewer role replies after `since_seq` and git commits since `base_ref`."""
     entries = teams.list_ledger_entries(root_sid, after_seq=since_seq) or []
     collected = []
     seen = set()
@@ -1265,25 +1479,33 @@ def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None) -> list[
             if isinstance(path, str) and path and path not in seen:
                 seen.add(path)
                 collected.append(path)
+    if base_ref and cwd:
+        for path in _git_changed_files_between(cwd, base_ref):
+            if path and path not in seen:
+                seen.add(path)
+                collected.append(path)
     if scope_paths:
         return _filter_files_by_scope(collected, scope_paths, fallback=True)
     return collected
 
 
-def _measure_paths_change_scope(cwd, paths) -> tuple[int, int]:
+def _measure_paths_change_scope(cwd, paths, *, base_ref=None) -> tuple[int, int]:
     """Count `(file_count, added_plus_removed_lines)` for `paths`, fail-open `(len(paths), 999)` if non-git."""
     clean_paths = _clean_unique_paths(paths)
     if not clean_paths:
         return (0, 0)
-    if not cwd or not os.path.isdir(cwd) or not os.path.exists(os.path.join(cwd, '.git')):
+    if not cwd or not os.path.isdir(cwd) or (not os.path.exists(os.path.join(cwd, '.git')) and not _git_toplevel(cwd)):
         return (len(clean_paths), 999)
     rel_paths, external_paths = _split_repo_paths(cwd, clean_paths)
     if external_paths or not rel_paths:
         return (len(clean_paths), 999)
+    current_head = _git_head_sha(cwd) if base_ref else ''
+    diff_base = [base_ref] if (base_ref and current_head and base_ref != current_head) else []
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
     try:
         proc = subprocess.run(
-            ['git', '-C', cwd, 'diff', '--numstat', '--', *rel_paths],
-            capture_output=True, text=True, timeout=5.0, check=False,
+            ['git', '-C', cwd, 'diff', '--numstat', *diff_base, '--', *rel_paths],
+            capture_output=True, text=True, timeout=5.0, check=False, env=env,
         )
         if proc.returncode != 0:
             return (len(clean_paths), 999)
@@ -1310,7 +1532,7 @@ def _measure_paths_change_scope(cwd, paths) -> tuple[int, int]:
         try:
             st_proc = subprocess.run(
                 ['git', '-C', cwd, 'status', '--porcelain', '--', *missing],
-                capture_output=True, text=True, timeout=5.0, check=False,
+                capture_output=True, text=True, timeout=5.0, check=False, env=env,
             )
             untracked_set = set()
             if st_proc.returncode == 0:
@@ -2808,71 +3030,79 @@ def _resume_trae_coordinator(board, sid, prompt, clean_prompt):
 
 def _await_worker_completion(
     board, worker_sid, stop_event, *, is_root_worker=False, after_settle=None, deadline=None,
+    wait_stats=None,
 ):
     """Wait for `worker_sid` to settle into `completed` or `failed`, respecting stop_event."""
     active_elapsed = 0.0
     idle_elapsed = 0.0
+    human_wait_secs = 0.0
     last_activity_marker = None
     last_tick = time.monotonic()
     waiting_relay_since = None
     # Give fresh launches a brief window to flip status to running
     time.sleep(0.35)
-    while True:
-        if stop_event.is_set():
-            raise InterruptedError('协同任务已停止')
-        now_m = time.monotonic()
-        dt = now_m - last_tick
-        last_tick = now_m
-        waiting_human = _worker_waiting_on_human(board, worker_sid)
-        with board.lock:
-            wtask = board.sessions.get(worker_sid) or {}
-            fstate = board.followups.get(worker_sid) or {}
-            t_status = wtask.get('status')
-            w_status = wtask.get('worker_status')
-            f_status = fstate.get('status')
-            f_err = fstate.get('error')
-            f_stopped = fstate.get('stopped')
-            activity_marker = (
-                wtask.get('last_activity_at'),
-                wtask.get('updated_at'),
-                wtask.get('subagent_activity_at'),
-                fstate.get('updated_at'),
-            )
-        if activity_marker != last_activity_marker:
-            last_activity_marker = activity_marker
-            idle_elapsed = 0.0
-        if not waiting_human:
-            active_elapsed += dt
-            idle_elapsed += dt
-        if idle_elapsed > WORKER_IDLE_TIMEOUT:
-            raise RuntimeError('当前角色长时间无响应（已超时）')
-        if active_elapsed > WORKER_STEP_TIMEOUT or (deadline is not None and now_m >= deadline):
-            raise RuntimeError('当前角色执行超时')
-        if f_status == 'failed':
-            if f_stopped or stop_event.is_set():
+    try:
+        while True:
+            if stop_event.is_set():
                 raise InterruptedError('协同任务已停止')
-            raise RuntimeError(f_err or '子角色执行失败')
-        if f_status == 'canceled':
-            raise InterruptedError('协同任务已取消')
-        if f_status == 'waiting_relay':
-            if waiting_relay_since is None:
-                waiting_relay_since = now_m
-            elif now_m - waiting_relay_since >= 15.0:
-                raise RuntimeError(f_err or '桌面原生中继暂不可用，消息未发送')
-        else:
-            waiting_relay_since = None
-        f_busy = f_status in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}
-        if is_root_worker:
-            still_busy = f_busy or (w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'})
-        else:
-            still_busy = (t_status == 'running') or f_busy
-        if not still_busy:
-            if after_settle is None:
-                return
-            reply = after_settle()
-            if reply is not None:
-                return reply
-        stop_event.wait(0.35)
+            now_m = time.monotonic()
+            dt = now_m - last_tick
+            last_tick = now_m
+            waiting_human = _worker_waiting_on_human(board, worker_sid)
+            with board.lock:
+                wtask = board.sessions.get(worker_sid) or {}
+                fstate = board.followups.get(worker_sid) or {}
+                t_status = wtask.get('status')
+                w_status = wtask.get('worker_status')
+                f_status = fstate.get('status')
+                f_err = fstate.get('error')
+                f_stopped = fstate.get('stopped')
+                activity_marker = (
+                    wtask.get('last_activity_at'),
+                    wtask.get('updated_at'),
+                    wtask.get('subagent_activity_at'),
+                    fstate.get('updated_at'),
+                )
+            if activity_marker != last_activity_marker:
+                last_activity_marker = activity_marker
+                idle_elapsed = 0.0
+            if waiting_human:
+                human_wait_secs += dt
+            else:
+                active_elapsed += dt
+                idle_elapsed += dt
+            if idle_elapsed > WORKER_IDLE_TIMEOUT:
+                raise RuntimeError('当前角色长时间无响应（已超时）')
+            if active_elapsed > WORKER_STEP_TIMEOUT or (deadline is not None and now_m >= deadline):
+                raise RuntimeError('当前角色执行超时')
+            if f_status == 'failed':
+                if f_stopped or stop_event.is_set():
+                    raise InterruptedError('协同任务已停止')
+                raise RuntimeError(f_err or '子角色执行失败')
+            if f_status == 'canceled':
+                raise InterruptedError('协同任务已取消')
+            if f_status == 'waiting_relay':
+                if waiting_relay_since is None:
+                    waiting_relay_since = now_m
+                elif now_m - waiting_relay_since >= 15.0:
+                    raise RuntimeError(f_err or '桌面原生中继暂不可用，消息未发送')
+            else:
+                waiting_relay_since = None
+            f_busy = f_status in {'starting', 'running', 'needs_approval', 'waiting_relay', 'waiting_session'}
+            if is_root_worker:
+                still_busy = f_busy or (w_status == 'running' and f_status not in {'completed', 'failed', 'canceled'})
+            else:
+                still_busy = (t_status == 'running') or f_busy
+            if not still_busy:
+                if after_settle is None:
+                    return
+                reply = after_settle()
+                if reply is not None:
+                    return reply
+            stop_event.wait(0.35)
+    finally:
+        if isinstance(wait_stats, dict):
+            wait_stats['human_wait_secs'] = float(wait_stats.get('human_wait_secs') or 0.0) + human_wait_secs
 
 
 def _safe_nonneg_int(value):
@@ -3042,11 +3272,15 @@ def _await_worker_reply(
     parallel_group=False,
     state_lock=None,
     allow_wait=True,
+    wait_stats=None,
 ):
     """Collect the reply for one role, including any explicit pauses before its final result."""
     deadline = time.monotonic() + WORKER_STEP_TIMEOUT
     is_root_worker = worker_sid == root_sid
-    _await_worker_completion(board, worker_sid, stop_event, is_root_worker=is_root_worker)
+    completion_kw = {'wait_stats': wait_stats} if _accepts_kwarg(_await_worker_completion, 'wait_stats') else {}
+    _await_worker_completion(
+        board, worker_sid, stop_event, is_root_worker=is_root_worker, **completion_kw,
+    )
     reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
     if not allow_wait:
         brief = teams.parse_wait_directive(reply)
@@ -3088,7 +3322,7 @@ def _await_worker_reply(
 
         reply, cursor = _await_worker_completion(
             board, worker_sid, stop_event, is_root_worker=is_root_worker,
-            after_settle=read_wakeup_reply, deadline=deadline,
+            after_settle=read_wakeup_reply, deadline=deadline, **completion_kw,
         )
 
 
@@ -4065,6 +4299,7 @@ def _execute_role_attempt(
         }
     step_started_at = time.time()
     step_started_monotonic = time.monotonic()
+    step_wait_stats = {'human_wait_secs': 0.0}
 
     clean_slot_id = slot_id.strip() if isinstance(slot_id, str) and slot_id.strip() else None
     valid_instance_index = (
@@ -4321,6 +4556,7 @@ def _execute_role_attempt(
                 actual_harness,
                 antigravity_transport_mode=get_antigravity_transport_mode(),
             )
+            wait_kw = {'wait_stats': step_wait_stats} if _accepts_kwarg(_await_worker_reply, 'wait_stats') else {}
             if parallel_group:
                 raw_reply = _await_worker_reply(
                     board,
@@ -4333,12 +4569,13 @@ def _execute_role_attempt(
                     parallel_group=True,
                     state_lock=state_lock,
                     **({} if wait_supported else {'allow_wait': False}),
+                    **wait_kw,
                 )
             elif wait_supported:
-                raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline_count, stop_event)
+                raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline_count, stop_event, **wait_kw)
             else:
                 raw_reply = _await_worker_reply(
-                    board, root_sid, worker_sid, baseline_count, stop_event, allow_wait=False,
+                    board, root_sid, worker_sid, baseline_count, stop_event, allow_wait=False, **wait_kw,
                 )
     except (_HarnessUnavailablePause, RuntimeError) as exc:
         retryable = (
@@ -4440,7 +4677,9 @@ def _execute_role_attempt(
             (target, brief, False, *options)
             for target, brief, _, *options in delegations
         ]
-    step_duration_ms = max(0, round((time.monotonic() - step_started_monotonic) * 1000))
+    raw_duration_ms = max(0, round((time.monotonic() - step_started_monotonic) * 1000))
+    human_wait_ms = min(raw_duration_ms, max(0, round(float(step_wait_stats.get('human_wait_secs') or 0.0) * 1000)))
+    step_duration_ms = max(0, raw_duration_ms - human_wait_ms)
     step_turn_metrics = {'duration_ms': step_duration_ms}
     if worker_sid:
         with board.lock:
@@ -4474,6 +4713,9 @@ def _execute_role_attempt(
             is_reused_worker=is_reused_worker,
             duration_ms=step_duration_ms,
         )
+    if human_wait_ms > 0:
+        step_turn_metrics['human_wait_ms'] = human_wait_ms
+        step_turn_metrics['raw_duration_ms'] = raw_duration_ms
 
     delegated_to = [
         target['mention']
@@ -4646,6 +4888,7 @@ def _record_harness_pause_checkpoint(
     stage_exec_secs=None,
     stage_uncached_tokens=None,
     dynamic_review_history=None,
+    turn_start_head=None,
 ):
     """Record a Plan A `harness_unavailable` checkpoint and transition team state to `paused_checkpoint`."""
     paused_at = time.time()
@@ -4697,6 +4940,7 @@ def _record_harness_pause_checkpoint(
         **({'stage_uncached_tokens': int(stage_uncached_tokens)} if stage_uncached_tokens is not None else {}),
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
+        **({'turn_start_head': turn_start_head} if turn_start_head else {}),
     }
     hint = (
         '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
@@ -4785,6 +5029,7 @@ def _build_dynamic_guard_checkpoint(
     stage_exec_secs=None,
     stage_uncached_tokens=None,
     dynamic_review_history=None,
+    turn_start_head=None,
     extra_fields=None,
 ):
     """Build checkpoint metadata for `hop_limit_guard` and `convergence_guard` pauses."""
@@ -4825,6 +5070,7 @@ def _build_dynamic_guard_checkpoint(
         **({'stage_uncached_tokens': int(stage_uncached_tokens)} if stage_uncached_tokens is not None else {}),
         **({'dynamic_review_history': {k: dict(v) for k, v in dynamic_review_history.items()}}
            if dynamic_review_history else {}),
+        **({'turn_start_head': turn_start_head} if turn_start_head else {}),
         **(extra_fields or {}),
         'allow_cli_fallback': bool(allow_cli_fallback),
         'effort_override': effort_override,
@@ -5227,7 +5473,7 @@ def _format_workspace_status(initial_workspace, workspace, *, allowed_paths=None
 
 def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
-    turn_start_seq, initial_workspace, round_number, stop_event,
+    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None,
 ):
     entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
     roles = {member['id']: member for member in teams.active_roles(team_cfg)}
@@ -5300,7 +5546,10 @@ def _audit_closing_reply(
     teams.auto_waive_discussion_acceptance_items(root_sid)
     items = teams.list_acceptance_items(root_sid)
     draft = result['clean_reply']
-    turn_read_only = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('turn_read_only')
+    team_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    turn_read_only = team_state.get('turn_read_only')
+    current_head = _git_head_sha(cwd)
+    turn_committed = bool(turn_start_head and current_head and current_head != turn_start_head)
     changed_file_count, changed_lines = _measure_turn_change_scope(
         cwd, initial_workspace, workspace, attributed_changed_files, include_snapshot_diff=False,
     )
@@ -5367,6 +5616,7 @@ def _audit_closing_reply(
         'explicit_full_verification': explicit_full_verification,
         'has_passing_verification': has_passing_verification,
         'has_independent_review': _receipts_have_clean_independent_review(receipt_entries, roles),
+        'turn_committed': turn_committed,
     }
     gate_mode = final_gate.classify_gate_mode(team_cfg, turn_ctx)
     if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
@@ -5425,6 +5675,19 @@ def _audit_closing_reply(
                 'branch': checkout['branch_name'], 'worktree_path': checkout['worktree_path'],
                 'target_branch': checkout['meta'].get('default_target_branch'), 'repo_root': checkout['repo_root'],
             })
+    if ('prior_verified_tree_snapshot' in params or accepts_kwargs) and _accepts_kwarg(
+        evaluate, 'prior_verified_tree_snapshot',
+    ):
+        last_snap = team_state.get('last_verified_snapshot')
+        if isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap):
+            gate_options['prior_verified_tree_snapshot'] = {
+                'head_sha': last_snap.get('head_sha') or '',
+                'tree_sha': last_snap.get('tree_sha') or '',
+                'passed_gate_seq': last_snap.get('passed_gate_seq'),
+                'passed_summary': last_snap.get('passed_summary') or '',
+                'passed_receipts': list(last_snap.get('passed_receipts') or ()),
+                'commit_only_closeout': turn_committed,
+            }
     audit = evaluate(
         target, cwd, user_goal=user_goal, items=active_items, receipts=receipts,
         workspace_status=[
@@ -5568,12 +5831,40 @@ def _audit_closing_reply(
         'FUSE_WARNING': '终验门禁熔断警示，待人工裁决',
         'ERROR': '终验门禁暂不可用',
     }[verdict]
-    teams.append_ledger_entry(root_sid, 'gate', title, meta=audit_meta)
-    teams.update_team_state(
-        root_sid, active_role_id=None, active_role_name=None, active_role_host=None,
-        active_roles=[], active_task_brief=None, active_harness=None, phase_label=None,
-        final_gate_state={'status': verdict.lower(), **audit_meta},
-    )
+    gate_seq = teams.append_ledger_entry(root_sid, 'gate', title, meta=audit_meta)
+    state_updates = {
+        'active_role_id': None,
+        'active_role_name': None,
+        'active_role_host': None,
+        'active_roles': [],
+        'active_task_brief': None,
+        'active_harness': None,
+        'phase_label': None,
+        'final_gate_state': {'status': verdict.lower(), **audit_meta},
+    }
+    if verdict == 'PASS' and (receipts or audit_meta.get('passed_items')):
+        snap = _capture_verified_repo_snapshot(cwd)
+        if snap is not None:
+            current_receipts = [
+                {
+                    'role': r.get('role') or '',
+                    'seq': r.get('seq'),
+                    'changed_files': list(r.get('changed_files') or ())[:10],
+                    'reply_excerpt': str(r.get('reply') or '').strip()[:160],
+                }
+                for r in (receipts or ())[:6]
+                if isinstance(r, dict)
+            ]
+            prior_snap = gate_options.get('prior_verified_tree_snapshot')
+            prior_receipts = list(prior_snap.get('passed_receipts') or ()) if isinstance(prior_snap, dict) else []
+            merged_receipts = (prior_receipts + current_receipts)[-6:]
+            state_updates['last_verified_snapshot'] = {
+                **snap,
+                'passed_gate_seq': gate_seq,
+                'passed_summary': str(audit_meta.get('summary') or '')[:400],
+                'passed_receipts': merged_receipts,
+            }
+    teams.update_team_state(root_sid, **state_updates)
     board.bump_event_seq()
     return audit_meta
 
@@ -5905,6 +6196,7 @@ def _prepare_review_step_context(
     review_history=None,
     worker_executor=None,
     used_warm_bindings=None,
+    turn_start_head=None,
 ):
     """Prepare cold vs. same-turn warm re-review context and micro-rework effort downgrade."""
     if not (step_role.get('action_mode') == 'review' or step_role.get('review_gate')):
@@ -5915,17 +6207,69 @@ def _prepare_review_step_context(
             'diff_context': '',
             'warm_reuse': False,
             'warm_binding_id': None,
+            'reviewed_files': [],
         }
     rkey = _review_slice_key(slice_label, scope_paths)
-    prev_rev = (review_history or {}).get(rkey)
+    matched_rkey = rkey
+    history = review_history or {}
+    prev_rev = history.get(rkey)
+    default_binding = step_role.get('worker_binding_role_id') or step_role['id']
+
+    def _binding_available(entry):
+        if used_warm_bindings is None:
+            return True
+        b_id = (entry or {}).get('binding_role_id') or default_binding
+        return b_id not in used_warm_bindings
+
+    if not force_fresh and (
+        prev_rev is None
+        or prev_rev.get('verdict') != 'REVISE'
+        or not _binding_available(prev_rev)
+    ):
+        candidate_files = _normalize_review_rel_paths(scope_paths, cwd=gate_cwd)
+        if not candidate_files:
+            candidate_files = _normalize_review_rel_paths(
+                _turn_changed_files_since(
+                    root_sid,
+                    turn_start_seq,
+                    cwd=gate_cwd,
+                    base_ref=turn_start_head,
+                ),
+                cwd=gate_cwd,
+            )
+        candidate_set = set(candidate_files)
+        best_entry = None
+        best_key = None
+        best_score = None
+        if candidate_set:
+            for hist_key, entry in history.items():
+                if not isinstance(entry, dict) or entry.get('verdict') != 'REVISE':
+                    continue
+                if not _binding_available(entry):
+                    continue
+                entry_files = set(_normalize_review_rel_paths(entry.get('reviewed_files'), cwd=gate_cwd))
+                overlap_count = sum(
+                    1 for cand in candidate_set
+                    if cand in entry_files or any(
+                        cand.startswith(ef.rstrip('/') + '/') or ef.startswith(cand.rstrip('/') + '/')
+                        for ef in entry_files
+                    )
+                )
+                if overlap_count <= 0:
+                    continue
+                score = (overlap_count, int(entry.get('last_review_seq') or 0))
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_entry = entry
+                    best_key = hist_key
+        if best_entry is not None:
+            prev_rev = best_entry
+            matched_rkey = best_key
+
     warm_eligible = bool(prev_rev is not None and not force_fresh and prev_rev.get('verdict') == 'REVISE')
     candidate_binding = None
     if warm_eligible:
-        candidate_binding = (
-            prev_rev.get('binding_role_id')
-            or step_role.get('worker_binding_role_id')
-            or step_role['id']
-        )
+        candidate_binding = prev_rev.get('binding_role_id') or default_binding
         if used_warm_bindings is not None:
             if candidate_binding in used_warm_bindings:
                 warm_eligible = False
@@ -5939,15 +6283,20 @@ def _prepare_review_step_context(
             session_policy='reuse_within_turn',
             worker_binding_role_id=candidate_binding,
         )
+        warm_base_ref = prev_rev.get('head_sha') or turn_start_head
         inc_files = _turn_changed_files_since(
             root_sid,
             prev_rev.get('last_review_seq') or 0,
             scope_paths=scope_paths,
+            cwd=gate_cwd,
+            base_ref=warm_base_ref,
         )
-        diff_context = _build_review_diff_context(gate_cwd, inc_files)
+        diff_context = _build_review_diff_context(gate_cwd, inc_files, base_ref=warm_base_ref)
         warm_codex = codex_options
         if not effort_override:
-            inc_file_count, inc_lines = _measure_paths_change_scope(gate_cwd, inc_files)
+            inc_file_count, inc_lines = _measure_paths_change_scope(
+                gate_cwd, inc_files, base_ref=warm_base_ref,
+            )
             if 0 < inc_file_count <= 3 and inc_lines <= 80:
                 prev_model = warm_role.get('model')
                 warm_role = apply_step_effort_override(warm_role, 'medium')
@@ -5961,14 +6310,19 @@ def _prepare_review_step_context(
         return {
             'step_role': warm_role,
             'codex_options': warm_codex,
-            'rkey': rkey,
+            'rkey': matched_rkey,
             'diff_context': diff_context,
             'warm_reuse': True,
             'warm_binding_id': candidate_binding,
+            'reviewed_files': _normalize_review_rel_paths(
+                [*(scope_paths or ()), *(inc_files or ())], cwd=gate_cwd,
+            ),
         }
 
-    rev_files = _turn_changed_files_since(root_sid, turn_start_seq, scope_paths=scope_paths)
-    diff_context = _build_review_diff_context(gate_cwd, rev_files)
+    rev_files = _turn_changed_files_since(
+        root_sid, turn_start_seq, scope_paths=scope_paths, cwd=gate_cwd, base_ref=turn_start_head,
+    )
+    diff_context = _build_review_diff_context(gate_cwd, rev_files, base_ref=turn_start_head)
     return {
         'step_role': step_role,
         'codex_options': codex_options,
@@ -5976,10 +6330,24 @@ def _prepare_review_step_context(
         'diff_context': diff_context,
         'warm_reuse': False,
         'warm_binding_id': None,
+        'reviewed_files': _normalize_review_rel_paths(
+            [*(scope_paths or ()), *(rev_files or ())], cwd=gate_cwd,
+        ),
     }
 
 
-def _record_review_history_entry(review_history, rkey, sub_res, step_role, *, warm_reuse=False):
+def _record_review_history_entry(
+    review_history,
+    rkey,
+    sub_res,
+    step_role,
+    *,
+    warm_reuse=False,
+    scope_paths=None,
+    reviewed_files=None,
+    cwd=None,
+    head_sha=None,
+):
     if rkey is None or not isinstance(sub_res, dict):
         return
     if (sub_res.get('reply_meta') or {}).get('worker_error'):
@@ -5991,7 +6359,15 @@ def _record_review_history_entry(review_history, rkey, sub_res, step_role, *, wa
     )
     reply_seq = int(sub_res.get('seq') or 0)
     verdict = str(sub_res.get('verdict') or '').strip().upper()
+    resolved_head = (
+        str(head_sha).strip()
+        if isinstance(head_sha, str) and head_sha.strip()
+        else (_git_head_sha(cwd) if cwd else '')
+    )
+    merged_files = _normalize_review_rel_paths([*(scope_paths or ()), *(reviewed_files or ())], cwd=cwd)
     if warm_reuse and rkey in review_history:
+        existing_files = _normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd)
+        combined_files = list(dict.fromkeys([*existing_files, *merged_files]))
         review_history[rkey]['last_review_seq'] = max(
             int(review_history[rkey].get('last_review_seq') or 0),
             reply_seq,
@@ -5999,12 +6375,19 @@ def _record_review_history_entry(review_history, rkey, sub_res, step_role, *, wa
         review_history[rkey]['binding_role_id'] = actual_binding_id
         review_history[rkey]['review_count'] = int(review_history[rkey].get('review_count') or 0) + 1
         review_history[rkey]['verdict'] = verdict
+        review_history[rkey]['reviewed_files'] = combined_files
+        if resolved_head:
+            review_history[rkey]['head_sha'] = resolved_head
+        else:
+            review_history[rkey].setdefault('head_sha', '')
     else:
         review_history[rkey] = {
             'binding_role_id': actual_binding_id,
             'last_review_seq': reply_seq,
             'review_count': 1,
             'verdict': verdict,
+            'reviewed_files': merged_files,
+            'head_sha': resolved_head,
         }
 
 
@@ -6076,16 +6459,18 @@ def _run_dynamic_flow(
 
     def _accumulate_stage_usage(res_list, wall_delta_secs):
         nonlocal stage_exec_secs, stage_uncached_tokens
-        stage_exec_secs += max(0.0, float(wall_delta_secs))
+        max_human_wait_ms = 0
         for item_res in res_list or ():
             if not isinstance(item_res, dict):
                 continue
             tm = (item_res.get('reply_meta') or {}).get('turn_metrics') or {}
             if not isinstance(tm, dict):
                 continue
+            max_human_wait_ms = max(max_human_wait_ms, _safe_nonneg_int(tm.get('human_wait_ms')))
             stage_uncached_tokens += _safe_nonneg_int(tm.get('input_tokens')) + _safe_nonneg_int(
                 tm.get('cache_write_tokens')
             )
+        stage_exec_secs += max(0.0, float(wall_delta_secs) - (max_human_wait_ms / 1000.0))
 
     def _stage_budget_reached():
         return (
@@ -6126,6 +6511,10 @@ def _run_dynamic_flow(
             wave_budget_charged = True
             teams.update_team_state(root_sid, hop_count=total_hops, budget_hop_count=budget_hops)
 
+    with board.lock:
+        gate_cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
+    turn_start_head = (frame or {}).get('turn_start_head') or _git_head_sha(gate_cwd)
+
     def checkpoint_progress():
         return {
             'dynamic_hops': total_hops,
@@ -6136,6 +6525,7 @@ def _run_dynamic_flow(
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
             'dynamic_review_history': {k: dict(v) for k, v in review_history.items()},
+            'turn_start_head': turn_start_head,
         }
 
     state_lock = threading.RLock()
@@ -6178,8 +6568,6 @@ def _run_dynamic_flow(
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
-    with board.lock:
-        gate_cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
 
     while budget_hops <= hop_budget or pending_coordinator_summary:
@@ -6289,7 +6677,7 @@ def _run_dynamic_flow(
                     board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
-                    stop_event=stop_event,
+                    stop_event=stop_event, turn_start_head=turn_start_head,
                 )
                 if not audit or audit['gate_verdict'] != 'REJECT':
                     _commit_role_reply(board, root_sid, current_role, res, gate_meta=audit, clear_active_worker=True)
@@ -6358,6 +6746,7 @@ def _run_dynamic_flow(
                         stage_exec_secs=round(stage_exec_secs, 1),
                         stage_uncached_tokens=stage_uncached_tokens,
                         dynamic_review_history=review_history,
+                        turn_start_head=turn_start_head,
                         extra_fields=guard_extra,
                     )
                     return _record_dynamic_pause_checkpoint(
@@ -6498,6 +6887,7 @@ def _run_dynamic_flow(
                     stage_exec_secs=round(stage_exec_secs, 1),
                     stage_uncached_tokens=stage_uncached_tokens,
                     dynamic_review_history=review_history,
+                    turn_start_head=turn_start_head,
                 )
                 return _record_dynamic_pause_checkpoint(
                     board,
@@ -6554,6 +6944,7 @@ def _run_dynamic_flow(
                     stage_exec_secs=round(stage_exec_secs, 1),
                     stage_uncached_tokens=stage_uncached_tokens,
                     dynamic_review_history=review_history,
+                    turn_start_head=turn_start_head,
                     extra_fields=guard_extra,
                 )
                 return _record_dynamic_pause_checkpoint(
@@ -6637,6 +7028,7 @@ def _run_dynamic_flow(
                     scope_paths=single_scope,
                     review_history=review_history,
                     worker_executor=worker_executor,
+                    turn_start_head=turn_start_head,
                 )
                 step_role = rev_ctx['step_role']
                 codex_options = rev_ctx['codex_options']
@@ -6751,6 +7143,9 @@ def _run_dynamic_flow(
                 _record_review_history_entry(
                     review_history, rev_ctx['rkey'], sub_res, step_role,
                     warm_reuse=rev_ctx['warm_reuse'],
+                    scope_paths=single_scope,
+                    reviewed_files=rev_ctx.get('reviewed_files'),
+                    cwd=gate_cwd,
                 )
                 track_step_writer(step_role, sub_res)
                 last_executed_role = step_role
@@ -6781,6 +7176,7 @@ def _run_dynamic_flow(
                     review_history=review_history,
                     worker_executor=worker_executor,
                     used_warm_bindings=used_warm_bindings,
+                    turn_start_head=turn_start_head,
                 )
                 prepared[b_idx] = (rev_ctx['step_role'], rev_ctx['codex_options'])
                 batch_review_ctx.append(rev_ctx)
@@ -7016,6 +7412,9 @@ def _run_dynamic_flow(
                     _record_review_history_entry(
                         review_history, rev_ctx['rkey'], sub_res, b_role,
                         warm_reuse=rev_ctx['warm_reuse'],
+                        scope_paths=s_info['scope_paths'],
+                        reviewed_files=rev_ctx.get('reviewed_files'),
+                        cwd=gate_cwd,
                     )
                     track_step_writer(b_role, sub_res)
                     last_executed_role = b_role
@@ -7475,6 +7874,7 @@ def start_team_turn(
                         'stage_exec_secs': 0.0 if reset_stage_budget else float(cp.get('stage_exec_secs') or 0.0),
                         'stage_uncached_tokens': 0 if reset_stage_budget else int(cp.get('stage_uncached_tokens') or 0),
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
+                        'turn_start_head': cp.get('turn_start_head') or '',
                     }
                     if coord_id:
                         coord_role = next((r for r in cur_roles if r['id'] == coord_id), None)

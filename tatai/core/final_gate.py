@@ -92,16 +92,17 @@ _HEAVY_OPERATION = (
 _DELIVERY_TARGET = r'(?:(?:在|向)?(?:本机|本地|桌面端|线上|云端|生产(?:环境)?|服务|应用|原子|签名)\s*)*'
 _DELIVERY_OBJECT = r'(?:(?:把|将)\s*[^，,。；;！？?!\n]{1,48}?)?'
 _SOURCE_EDIT_TARGET_EN = r'(?!\s+(?:(?:a|an|the)\s+)?(?:scripts?|steps?|plans?|docs?|config|(?:unit\s+|targeted\s+)?tests?)\b)'
+_STATUS_QUESTION_SUFFIX = r'(?!\s*[^，,。；;！？?!\n]{0,24}?(?:了(?:吗|嘛|么|没有?)|没有?)\s*[？?]*$)'
 _HEAVY_REQUEST_RE = re.compile(
     r'(?:^|并(?:且)?|然后|后)\s*(?:(?:请你?|帮我|帮忙|麻烦|需要|必须|务必|能否|能不能|'
     r'先|再|只|直接|一起|继续|完成|执行|运行|跑)\s*)*'
-    rf'{_DELIVERY_OBJECT}{_DELIVERY_TARGET}{_HEAVY_OPERATION}'
+    rf'{_DELIVERY_OBJECT}{_DELIVERY_TARGET}{_HEAVY_OPERATION}{_STATUS_QUESTION_SUFFIX}'
     r'|^\s*(?:(?:please|help me|can you|could you)\s+)*(?:install|reinstall|upgrade|restart|deploy|release|package|build'
     rf'){_SOURCE_EDIT_TARGET_EN}\b'
     r'|^\s*(?:please\s+)?run\s+(?:(?:device|browser)\s+)?(?:e2e|end-to-end)\b',
     re.IGNORECASE,
 )
-_DELIVERY_RESULT = r'(?:已(?:经)?(?:完成|成功|通过)|完成|完毕|成功|通过|了)'
+_DELIVERY_RESULT = r'(?:已(?:经)?(?:完成|成功|通过)|(?:完成|完毕|成功|通过)了?|好了|完了|生效了)'
 _DELIVERY_CONDITION = r'(?:后|以后|之后|时|之前|前|即可|就会|才会|会|将|再|才)'
 # Keep the target short and stop at the first result so an instructional
 # “完成后” cannot be swallowed as part of a target before a later result.
@@ -280,14 +281,20 @@ def classify_gate_mode(team_cfg, turn_ctx):
     """Classify final gate tier as `'skip'`, `'light'`, or `'full'` from objective turn evidence."""
     if not teams.normalize_final_gate(team_cfg.get('final_gate'))['enabled'] or turn_ctx.get('turn_read_only'):
         return 'skip'
-    if turn_ctx.get('heavy_delivery'):
-        return 'full'
     acceptance_items = turn_ctx.get('acceptance_items') or ()
     unmet_required = [
         item for item in acceptance_items
         if item.get('required') and item.get('status') in ('pending', 'failed')
     ]
-    if not any(turn_ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'previous_rejection')):
+    has_activity = any(
+        turn_ctx.get(key)
+        for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed', 'previous_rejection')
+    )
+    if not has_activity and not unmet_required and turn_ctx.get('pure_query'):
+        return 'skip'
+    if turn_ctx.get('heavy_delivery'):
+        return 'full'
+    if not has_activity:
         if turn_ctx.get('pure_query'):
             return 'skip'
         if unmet_required and (turn_ctx.get('claims_completion') or turn_ctx.get('explicit_closing_request')):
@@ -606,6 +613,7 @@ def _distill_early_receipt_milestones(omitted_receipts, *, budget=EARLY_MILESTON
 def _build_prompt(
     user_goal, items, receipts, workspace_status, draft, turn_user_prompt='', user_confirmations=(),
     *, prior_gate_anchors=(), worktree_deploy_deferred=False, worktree_context=None,
+    prior_verified_tree_snapshot=None,
 ):
     bounded = _bounded_receipts(receipts)
     confirmations = list(user_confirmations or ())
@@ -675,6 +683,32 @@ def _build_prompt(
             '请保留尚未验证的部署相关验收项，等待主仓部署会话的实际执行证据。'
             '若回复谎称已完成上线部署或隐瞒真实失败，仍须驳回。'
             '仍须严格核查隔离区内应完成的代码、关键测试、构建和独立审查证据。\n\n'
+        )
+    if isinstance(prior_verified_tree_snapshot, dict) and prior_verified_tree_snapshot:
+        seq_val = prior_verified_tree_snapshot.get('passed_gate_seq')
+        raw_receipts = prior_verified_tree_snapshot.get('passed_receipts')
+        evidence['prior_verified_tree_snapshot'] = {
+            'head_sha': _clip_head_tail(str(prior_verified_tree_snapshot.get('head_sha') or ''), 128),
+            'tree_sha': _clip_head_tail(str(prior_verified_tree_snapshot.get('tree_sha') or ''), 128),
+            'passed_gate_seq': (
+                seq_val if isinstance(seq_val, int) and not isinstance(seq_val, bool)
+                else (_clip_head_tail(str(seq_val), 64) if seq_val is not None else None)
+            ),
+            'passed_summary': _clip_head_tail(str(prior_verified_tree_snapshot.get('passed_summary') or ''), 500),
+            'passed_receipts': [
+                _clip_head_tail(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False), 300)
+                for item in (raw_receipts[:6] if isinstance(raw_receipts, (list, tuple)) else ())
+                if item
+            ],
+            'commit_only_closeout': bool(prior_verified_tree_snapshot.get('commit_only_closeout')),
+        }
+        guidance += (
+            '【同代码快照跨轮零改码收口规则】\n'
+            '当前代码树指纹（`prior_verified_tree_snapshot`）与上一轮已通过终验的代码快照完全一致，'
+            '本轮未改动任何源码，仅作提交或收口处理。'
+            '严禁仅因本轮未重复跑同一套测试/浏览器实测而驳回上一轮已验证通过的结论。'
+            '但仍须严格核查本轮新动作（如提交、工作区清理）是否真实落地，'
+            '且严禁谎称未执行的部署已完成。\n\n'
         )
     # The protected sections have their own caps and never reduce the latest receipts.
     remaining = PROMPT_LIMIT - len(guidance) - _json_size(evidence)
@@ -960,6 +994,7 @@ def evaluate(
     prior_gate_anchors=(),
     worktree_deploy_deferred=False,
     worktree_context=None,
+    prior_verified_tree_snapshot=None,
     timeout=180,
     stop_event=None,
 ):
@@ -981,6 +1016,7 @@ def evaluate(
                 prior_gate_anchors=prior_gate_anchors,
                 worktree_deploy_deferred=worktree_deploy_deferred,
                 worktree_context=worktree_context,
+                prior_verified_tree_snapshot=prior_verified_tree_snapshot,
             )
             if target['host'] == 'antigravity':
                 value = _evaluate_via_antigravity_app(

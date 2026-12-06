@@ -2304,6 +2304,11 @@ _RECAP_ACTION_EXCLUDE_RE = re.compile(
     r'落地|部署|打包|安装|发布|重构|新增|新建|写入|删除|补测|补齐|回测|写(?:代码|单测|脚本|文档|文件)|执行|实施|优化|解决)'
 )
 _STATUS_QUERY_RE = re.compile(r'(?:是否|是不是|有没有)[^\n。；;]{1,32}')
+_STATUS_QUERY_ACTION_RE = re.compile(
+    r'(?:请|帮我|麻烦|能不能|现在开始|立刻|马上|(?<!已经)直接)(?:再|先|直接|立刻|马上)?'
+    r'(?:实现|修改|修复|改|跑|部署|执行|落地|补测|回测|验证|打包|发布|测试|安装|重构|新增|新建|写入|删除|优化|解决)'
+    r'|(?:^|[，,；;。]|就|然后|并|再)\s*把[^\n。；;]{1,24}(?:改|修|写|删|补|部署|发布|打包|安装|重构|优化|解决|落地|推送|关联)'
+)
 _EXPLAIN_QUERY_RE = re.compile(
     r'(?:举个(?:例子|实例|示例|案例|demo)|举例(?:说明)?|(?:还是|依然|有点)?没(?:看|听|太|完全)?懂)',
     re.IGNORECASE,
@@ -2381,13 +2386,20 @@ def _is_question_clause(line):
 def _is_query_line(line):
     has_action = bool(_RECAP_ACTION_EXCLUDE_RE.search(line))
     has_req = bool(_ACCEPTANCE_REQUEST_RE.search(line))
+    status_match = _STATUS_QUERY_RE.search(line)
+    has_status_query = bool(
+        status_match
+        and not has_req
+        and not _STATUS_QUERY_ACTION_RE.search(line)
+        and not _RECAP_ACTION_EXCLUDE_RE.search(line[:status_match.start()])
+    )
     return bool(
         _is_question_clause(line)
         or re.match(r'^(?:只读|只(?:问|看)|方案讨论|问题复盘|先(?:聊|讨论|分析|看看)|请解释)', line)
         or (_RECAP_LINE_RE.search(line) and not has_action)
+        or has_status_query
         or (not has_action and not has_req and (
-            _STATUS_QUERY_RE.search(line)
-            or _EXPLAIN_QUERY_RE.search(line)
+            _EXPLAIN_QUERY_RE.search(line)
             or _DIAGNOSTIC_LOOK_RE.match(line)
         ))
     )
@@ -4562,6 +4574,7 @@ def build_worker_prompt_with_delta(
                     '职级派单：可附 level="1-2|2-1|2-2|3-1" 临时指定本单职级。省略 effort 时按职级自动调档。'
                     '用 mode="research|plan|code|ops|review" 明确执行动作，依次对应只读调研、只读方案规划、编码、部署回测和独立只读审查。'
                     '写过本轮代码的角色须由其他角色复核。'
+                    '只读调研（mode="research"）仅做静态读代码、查文档或看日志；凡需运行脚本、探测线上接口或启动无头浏览器复现的动态取证任务，直接派低阶执行模式（mode="ops"，注明不改业务源码），避免在只读沙箱内受阻返工。'
                 )
             coder_role = other_by_id.get('coder') or next(
                 (r for r in downward_roles if r.get('permission_mode') == 'write'

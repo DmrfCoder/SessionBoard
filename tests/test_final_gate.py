@@ -157,7 +157,21 @@ class FinalGateTests(unittest.TestCase):
         ), 'skip')
         self.assertEqual(classify(
             turn_user_prompt='如何体验新版？', pure_query=True, draft='安装完成，健康检查通过。',
+            acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
         ), 'full')
+        for draft in (
+            '结合当前仓库实际状态（V2.5 底座已上线）说明如下。',
+            '该能力此前已完成，且云端已部署。',
+            '历史分析显示镜像打包偷偷依赖了本地目录。',
+            '云端当前运行的是 16:04 发布的上一版本。',
+            '该配置此前已经部署生效到本地。',
+        ):
+            with self.subTest(draft=draft):
+                self.assertEqual(classify(
+                    turn_user_prompt='现在线上和本地是什么状态？',
+                    pure_query=True,
+                    draft=draft,
+                ), 'skip')
         self.assertEqual(classify(
             turn_user_prompt='请修复安装脚本的空指针并跑定向单测', draft='已修复安装逻辑，定向单测通过。',
             executed_roles=['coder'], changed_files=['installer.py', 'test_installer.py'],
@@ -1104,3 +1118,119 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(blocked['verdict'], 'REJECT')
         self.assertNotIn('advisory_only', blocked)
         self.assertEqual(len(blocked['hard_issues']), 1)
+
+    def test_fact_first_pure_query_skips_while_safety_redlines_enforce_full(self):
+        pure_query_drafts = (
+            '结合当前仓库实际状态（V2.5 底座已上线）说明当前架构。',
+            '历史流程梳理完毕，且云端已部署该能力。',
+            '镜像打包偷偷依赖了本地目录，因此需要关注构建路径。',
+            '云端当前运行的是 16:04 发布的上一版本。',
+            '该开关之前已经部署生效到本地。',
+        )
+        for draft in pure_query_drafts:
+            with self.subTest(draft=draft):
+                heavy = final_gate.has_heavy_delivery_signal(
+                    turn_user_prompt='当前线上与代码现状如何？',
+                    draft=draft,
+                    pure_query=True,
+                )
+                self.assertEqual(final_gate.classify_gate_mode(self.cfg, {
+                    'pure_query': True,
+                    'heavy_delivery': heavy,
+                    'claims_completion': True,
+                    'acceptance_items': [{'item_key': 'done', 'required': True, 'status': 'passed'}],
+                }), 'skip')
+
+        pending = [{'item_key': 'k1', 'required': True, 'status': 'pending'}]
+        for label, ctx in (
+            ('unmet_required_with_heavy_delivery', {'pure_query': True, 'heavy_delivery': True, 'acceptance_items': pending}),
+            ('executed_roles_with_heavy_delivery', {'pure_query': True, 'heavy_delivery': True, 'executed_roles': ['ops']}),
+            ('turn_committed_with_heavy_delivery', {'pure_query': True, 'heavy_delivery': True, 'turn_committed': True}),
+            ('turn_committed_without_counts', {'turn_committed': True}),
+            ('non_pure_query_false_completion_claim', {'pure_query': False, 'heavy_delivery': True}),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(final_gate.classify_gate_mode(self.cfg, ctx), 'full')
+
+    def test_status_questions_and_incidental_le_do_not_trigger_heavy_delivery_signal(self):
+        for prompt in (
+            '部署了吗',
+            '上线了没',
+            '发布了没有',
+            '安装好了吗？',
+            '本机覆盖安装好了吗？',
+            '把新版部署到云端了吗？',
+            '部署并重启了吗',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(final_gate.has_heavy_delivery_signal(turn_user_prompt=prompt))
+
+        self.assertFalse(final_gate.has_heavy_delivery_signal(draft='镜像打包偷偷依赖了本地目录'))
+        self.assertFalse(final_gate.has_heavy_delivery_signal(draft='云端当前运行的是 16:04 发布的上一版本'))
+
+        for kwargs in (
+            {'turn_user_prompt': '帮我部署一下好吗'},
+            {'turn_user_prompt': '请部署到线上，然后告诉我生效了吗'},
+            {'draft': '本机安装好了'},
+            {'draft': '打包构建完了'},
+            {'draft': '新版本部署到线上生效了'},
+        ):
+            with self.subTest(**kwargs):
+                self.assertTrue(final_gate.has_heavy_delivery_signal(**kwargs))
+
+    def test_prior_verified_tree_snapshot_in_prompt_and_evaluate(self):
+        base_args = dict(
+            user_goal='提交并收口本轮改动',
+            items=[{'item_key': 'verify', 'required': True, 'status': 'passed', 'text': '单测通过'}],
+            receipts=[{'role': 'ops', 'seq': 9, 'changed_files': [], 'reply': 'git commit 完成'}],
+            workspace_status=[],
+            draft='已完成提交并清理工作区。',
+            turn_user_prompt='把上一轮验证好的改动提交收口',
+        )
+        self.assertNotIn('同代码快照跨轮零改码收口规则', final_gate._build_prompt(**base_args))
+        self.assertNotIn('prior_verified_tree_snapshot', final_gate._build_prompt(**base_args, prior_verified_tree_snapshot={}))
+
+        snapshot = {
+            'head_sha': 'a' * 40,
+            'tree_sha': 'b' * 40,
+            'passed_gate_seq': 18,
+            'passed_summary': '摘要' * 400,
+            'passed_receipts': [f'回执-{i}-' + '详' * 400 for i in range(8)],
+            'commit_only_closeout': True,
+            'extra_noise': 'should-be-dropped',
+        }
+        prompt = final_gate._build_prompt(**base_args, prior_verified_tree_snapshot=snapshot)
+        self.assertIn('【同代码快照跨轮零改码收口规则】', prompt)
+        self.assertIn('严禁仅因本轮未重复跑同一套测试/浏览器实测而驳回上一轮已验证通过的结论', prompt)
+        self.assertIn('严禁谎称未执行的部署已完成', prompt)
+        evidence = json.loads(prompt.split('\n\n')[-1])
+        trimmed = evidence['prior_verified_tree_snapshot']
+        self.assertEqual(set(trimmed), {
+            'head_sha', 'tree_sha', 'passed_gate_seq', 'passed_summary', 'passed_receipts', 'commit_only_closeout',
+        })
+        self.assertEqual(trimmed['head_sha'], 'a' * 40)
+        self.assertEqual(trimmed['tree_sha'], 'b' * 40)
+        self.assertEqual(trimmed['passed_gate_seq'], 18)
+        self.assertLessEqual(len(trimmed['passed_summary']), 500)
+        self.assertEqual(len(trimmed['passed_receipts']), 6)
+        self.assertTrue(all(len(entry) <= 300 for entry in trimmed['passed_receipts']))
+        self.assertTrue(trimmed['commit_only_closeout'])
+
+        target = final_gate.resolve_gate_target(self.cfg, '/unused')
+        seen_prompts = []
+
+        def execute(cmd, *, cwd, env, prompt, **kwargs):
+            seen_prompts.append(prompt)
+            out = Path(cmd[cmd.index('-o') + 1])
+            out.write_text(json.dumps(passing_verdict()))
+            return ''
+
+        with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
+             patch.object(final_gate.app_server_bridge, 'resolve_model_provider', return_value=None), \
+             patch.object(final_gate, '_run_process', side_effect=execute):
+            result = final_gate.evaluate(target, '', **base_args, prior_verified_tree_snapshot=snapshot)
+        self.assertEqual(result['verdict'], 'PASS')
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn('【同代码快照跨轮零改码收口规则】', seen_prompts[0])
+        eval_evidence = json.loads(seen_prompts[0].split('\n\n')[-1])
+        self.assertEqual(eval_evidence['prior_verified_tree_snapshot'], trimmed)

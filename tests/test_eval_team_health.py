@@ -531,6 +531,125 @@ class TestEvalTeamHealth(unittest.TestCase):
         self.assertEqual(report['verdict']['code'], 'needs_convergence')
         self.assertIn('结构/效率待收敛', report['verdict']['label'])
 
+    def test_human_wait_ms_explicit_stripping_new_ledger(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None
+
+        metrics = eval_team_health.extract_reply_metrics({
+            'turn_metrics': {'duration_ms': 60_000, 'human_wait_ms': 600_000, 'raw_duration_ms': 660_000, 'tokens': 1500}
+        })
+        self.assertEqual(metrics['duration_ms'], 60_000.0)
+        self.assertEqual(metrics['human_wait_ms'], 600_000.0)
+        self.assertEqual(metrics['raw_duration_ms'], 660_000.0)
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_hw_new', 'tiered-dev', base_ts)
+        b.add_entry('s_hw_new', 'user', text='需要人工确认的新版账本任务', created_at=base_ts)
+        b.add_entry('s_hw_new', 'handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, created_at=base_ts + 10)
+        b.add_entry('s_hw_new', 'user_confirmation', role_id='3-1', text='同意方案', created_at=base_ts + 610)
+        tm_3_1 = _tm(duration_ms=60_000, input_tokens=10_000, output_tokens=2_000)
+        tm_3_1['human_wait_ms'] = 600_000
+        tm_3_1['raw_duration_ms'] = 660_000
+        b.add_entry(
+            's_hw_new', 'role_reply', role_id='3-1',
+            meta={'action_mode': 'escalate', 'turn_metrics': tm_3_1},
+            created_at=base_ts + 660,
+        )
+        b.add_entry(
+            's_hw_new', 'role_reply', role_id='1-2',
+            meta={
+                'action_mode': 'code',
+                'changed_files': ['a.py'],
+                'turn_metrics': _tm(duration_ms=240_000, input_tokens=10_000, output_tokens=2_000),
+            },
+            created_at=base_ts + 900,
+        )
+        b.add_entry('s_hw_new', 'gate', meta={'gate_tier': 'light', 'gate_verdict': 'PASS'}, created_at=base_ts + 900)
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 11:00:00',
+            baseline_hours=0.0,
+        )
+        cur = report['current']
+        # Raw wall = 900s (15.0m), explicit human_wait_ms = 600s (10.0m) -> net wall = 5.0m
+        self.assertAlmostEqual(cur['meta']['human_wait_min'], 10.0, places=4)
+        self.assertEqual(cur['meta']['human_wait_turns'], 1)
+        self.assertAlmostEqual(cur['layer2_efficiency']['escalated_median_wall_min'], 5.0, places=4)
+        self.assertAlmostEqual(cur['unit_normalized']['wall_min_per_changed_file_median'], 5.0, places=4)
+        # duration_ms in new ledger is already net: 60s / (60s + 240s) = 0.2
+        self.assertAlmostEqual(cur['layer1_pyramid']['high_tier_duration_share'], 0.2, places=6)
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('人工等待 10.0m', md)
+
+    def test_legacy_user_confirmation_gap_backfill_deduction(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_hw_legacy', 'tiered-dev', base_ts)
+
+        # Turn 1: role_reply duration_ms (660s) >= gap_ms (600s) * 0.7 -> deduct 600s -> net 60s
+        b.add_entry('s_hw_legacy', 'user', text='旧版账本人工确认任务1', created_at=base_ts)
+        b.add_entry('s_hw_legacy', 'handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, created_at=base_ts + 10)
+        b.add_entry('s_hw_legacy', 'user_confirmation', role_id='3-1', text='确认继续', created_at=base_ts + 610)
+        b.add_entry(
+            's_hw_legacy', 'role_reply', role_id='3-1',
+            meta={'action_mode': 'escalate', 'turn_metrics': _tm(duration_ms=660_000)},
+            created_at=base_ts + 670,
+        )
+        b.add_entry(
+            's_hw_legacy', 'role_reply', role_id='1-2',
+            meta={'action_mode': 'code', 'changed_files': ['legacy.py'], 'turn_metrics': _tm(duration_ms=240_000)},
+            created_at=base_ts + 910,
+        )
+        b.add_entry('s_hw_legacy', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'PASS'}, created_at=base_ts + 910)
+
+        # Turn 2: role_reply duration_ms (120s) < gap_ms (600s) * 0.7 -> keep 120s net dur, still deduct 10.0m from wall_min
+        t2 = base_ts + 2000
+        b.add_entry('s_hw_legacy', 'user', text='旧版账本人工确认任务2', created_at=t2)
+        b.add_entry('s_hw_legacy', 'handoff', role_id='2-2', meta={'escalated': True, 'to_mention': '3-1'}, created_at=t2 + 10)
+        b.add_entry('s_hw_legacy', 'user_confirmation', role_id='3-1', text='确认豁免', created_at=t2 + 610)
+        b.add_entry(
+            's_hw_legacy', 'role_reply', role_id='3-1',
+            meta={'action_mode': 'escalate', 'turn_metrics': _tm(duration_ms=120_000)},
+            created_at=t2 + 730,
+        )
+        b.add_entry(
+            's_hw_legacy', 'role_reply', role_id='1-2',
+            meta={'action_mode': 'ops', 'turn_metrics': _tm(duration_ms=180_000)},
+            created_at=t2 + 910,
+        )
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 11:30:00',
+            baseline_hours=0.0,
+        )
+        cur = report['current']
+        # Both turns waited 10.0m (600s) -> total 20.0m across 2 turns
+        self.assertAlmostEqual(cur['meta']['human_wait_min'], 20.0, places=4)
+        self.assertEqual(cur['meta']['human_wait_turns'], 2)
+        # Turn 1 raw wall = 910s (15.1667m) -> net 310s (5.1667m)
+        # Turn 2 raw wall = 910s (15.1667m) -> net 310s (5.1667m)
+        self.assertAlmostEqual(cur['layer2_efficiency']['escalated_median_wall_min'], 310.0 / 60.0, places=4)
+        # Net high_dur = 60s + 120s = 180s; low_dur = 240s + 180s = 420s -> 180 / 600 = 0.30 (vs raw 780 / 1200 = 0.65)
+        self.assertAlmostEqual(cur['layer1_pyramid']['high_tier_duration_share'], 180.0 / 600.0, places=6)
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('人工等待 20.0m', md)
+
 
 if __name__ == '__main__':
     unittest.main()

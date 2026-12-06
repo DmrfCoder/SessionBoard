@@ -126,11 +126,13 @@ def classify_role_tier(role_id: str | None, meta: dict[str, Any]) -> str:
 
 
 def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
-    """Extract duration_ms and token breakdown (including uncached_tokens) from reply meta."""
+    """Extract duration_ms, human_wait_ms, raw_duration_ms and token breakdown from reply meta."""
     tm = meta.get('turn_metrics')
     if not isinstance(tm, dict):
         tm = {}
     duration_ms = _nonneg_num(tm.get('duration_ms'))
+    human_wait_ms = _nonneg_num(tm.get('human_wait_ms'))
+    raw_duration_ms = _nonneg_num(tm.get('raw_duration_ms'))
     input_tokens = _nonneg_num(tm.get('input_tokens'))
     cache_read_tokens = _nonneg_num(tm.get('cache_read_tokens'))
     cache_write_tokens = _nonneg_num(tm.get('cache_write_tokens'))
@@ -144,6 +146,8 @@ def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
 
     return {
         'duration_ms': duration_ms,
+        'human_wait_ms': human_wait_ms,
+        'raw_duration_ms': raw_duration_ms,
         'input_tokens': input_tokens,
         'cache_read_tokens': cache_read_tokens,
         'cache_write_tokens': cache_write_tokens,
@@ -261,15 +265,49 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
 
     sum_duration_ms = 0.0
     sum_uncached = 0.0
-    for e in replies:
-        rm = extract_reply_metrics(e['meta'])
-        sum_duration_ms += rm['duration_ms']
-        sum_uncached += rm['uncached_tokens']
+    turn_human_wait_ms = 0.0
+    pending_confirm_gap_ms = 0.0
+    prev_ts = turn['user_created_at']
+    reply_net_durations: dict[int, float] = {}
+
+    for e in entries:
+        ek = e['entry_kind']
+        ts = e['created_at']
+        if ek == 'user_confirmation':
+            gap_ms = max(0.0, (ts - prev_ts) * 1000.0)
+            pending_confirm_gap_ms += gap_ms
+        elif ek == 'role_reply':
+            rm = extract_reply_metrics(e['meta'])
+            dur = rm['duration_ms']
+            hw = rm['human_wait_ms']
+            if hw > 0.0:
+                turn_human_wait_ms += hw
+                net_dur = dur
+                pending_confirm_gap_ms = 0.0
+            elif pending_confirm_gap_ms > 0.0:
+                turn_human_wait_ms += pending_confirm_gap_ms
+                if dur >= pending_confirm_gap_ms * 0.7:
+                    net_dur = max(0.0, dur - min(dur, pending_confirm_gap_ms))
+                else:
+                    net_dur = dur
+                pending_confirm_gap_ms = 0.0
+            else:
+                net_dur = dur
+            reply_net_durations[id(e)] = net_dur
+            sum_duration_ms += net_dur
+            sum_uncached += rm['uncached_tokens']
+        if ts > prev_ts:
+            prev_ts = ts
+
+    if pending_confirm_gap_ms > 0.0:
+        turn_human_wait_ms += pending_confirm_gap_ms
 
     last_ts = max((e['created_at'] for e in entries), default=turn['user_created_at'])
     if last_ts > turn['user_created_at']:
-        wall_min = (last_ts - turn['user_created_at']) / 60.0
+        raw_wall_min = (last_ts - turn['user_created_at']) / 60.0
+        wall_min = max(0.0, raw_wall_min - turn_human_wait_ms / 60000.0)
     else:
+        raw_wall_min = (sum_duration_ms + turn_human_wait_ms) / 60000.0
         wall_min = sum_duration_ms / 60000.0
 
     is_escalated = (
@@ -308,6 +346,10 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
         'gates': gates,
         'unique_changed_files': unique_files,
         'wall_min': wall_min,
+        'raw_wall_min': raw_wall_min,
+        'human_wait_ms': turn_human_wait_ms,
+        'human_wait_min': turn_human_wait_ms / 60000.0,
+        'reply_net_durations': reply_net_durations,
         'sum_uncached_tokens': sum_uncached,
         'is_escalated': is_escalated,
         'is_direct_2_2': is_direct_2_2,
@@ -382,9 +424,14 @@ def evaluate_window(
     wall_min_per_file_vals: list[float] = []
     uncached_per_file_vals: list[float] = []
     total_unique_changed_files = 0
+    total_human_wait_ms = 0.0
+    human_wait_turns = 0
 
     for turn in selected:
         info = _analyze_turn(turn)
+        if info['human_wait_ms'] > 0.0:
+            total_human_wait_ms += info['human_wait_ms']
+            human_wait_turns += 1
         if info['is_direct_2_2']:
             direct_2_2_turns += 1
         if info['is_pure_query_misfire']:
@@ -434,7 +481,7 @@ def evaluate_window(
 
             total_role_replies += 1
             metrics = extract_reply_metrics(meta)
-            dur = metrics['duration_ms']
+            dur = info['reply_net_durations'].get(id(entry), metrics['duration_ms'])
             unc = metrics['uncached_tokens']
 
             total_duration_ms += dur
@@ -562,8 +609,14 @@ def evaluate_window(
         'changed_file_turns': len(wall_min_per_file_vals),
     }
 
+    meta = {
+        'human_wait_min': total_human_wait_ms / 60000.0,
+        'human_wait_turns': human_wait_turns,
+    }
+
     return {
         'counts': counts,
+        'meta': meta,
         'layer1_pyramid': layer1,
         'layer2_efficiency': layer2,
         'layer3_guardrails': layer3,
@@ -827,6 +880,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     cur_win = report['windows']['current']
     base_win = report['windows']['baseline']
     cur_cnt = report['current']['counts']
+    cur_meta = report['current'].get('meta') or {}
+    cur_hw_min = float(cur_meta.get('human_wait_min') or 0.0)
     verdict = report['verdict']
     comp = report['comparison']
 
@@ -837,14 +892,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **当前窗口**: `{cur_win['start_iso']}` ~ `{cur_win['end_iso']}` "
         f"(轮次 {cur_cnt['turns']} | 升级轮 {cur_cnt['escalated_turns']} | "
         f"2-2直答 {cur_cnt['direct_2_2_turns']} | 回复 {cur_cnt['role_replies']} | "
-        f"变更轮 {cur_cnt['changed_file_turns']})",
+        f"变更轮 {cur_cnt['changed_file_turns']} | 人工等待 {cur_hw_min:.1f}m)",
     ]
     if base_win is not None and report['baseline'] is not None:
         base_cnt = report['baseline']['counts']
+        base_meta = report['baseline'].get('meta') or {}
+        base_hw_min = float(base_meta.get('human_wait_min') or 0.0)
         lines.append(
             f"- **对比基线**: `{base_win['start_iso']}` ~ `{base_win['end_iso']}` "
             f"(轮次 {base_cnt['turns']} | 升级轮 {base_cnt['escalated_turns']} | "
-            f"变更轮 {base_cnt['changed_file_turns']})"
+            f"变更轮 {base_cnt['changed_file_turns']} | 人工等待 {base_hw_min:.1f}m)"
         )
     else:
         lines.append('- **对比基线**: 未启用 (`--baseline-hours 0`)')
