@@ -425,16 +425,14 @@ for raw in sys.stdin:
         # 6) Empty prompt with valid model passes model to query_app_server thread/start
         empty_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6b0'
         with patch.object(board, 'available_models', return_value=catalog), \
-                patch.object(
-                    codex_handlers,
-                    'query_app_server',
-                    side_effect=[[proj_res], [{'thread': {'id': empty_sid}}]],
-                ) as qas:
+                patch.object(codex_handlers, 'query_app_server', side_effect=[[proj_res]]), \
+                patch.object(codex_handlers, 'start_named_thread', return_value={'id': empty_sid}) as start:
             st_empty, body_empty = post_threads({'projectId': project_id, 'prompt': '', 'model': 'gpt-5.4', 'effort': 'high'})
             self.assertEqual(st_empty, 201, body_empty)
+            # Empty threads are named on creation so Codex persists them for later follow-ups.
             self.assertEqual(
-                qas.call_args_list[1].args[0],
-                [('thread/start', {'projectId': project_id, 'cwd': str(self.proj), 'model': 'gpt-5.4'})],
+                start.call_args.args,
+                ({'projectId': project_id, 'cwd': str(self.proj), 'model': 'gpt-5.4'}, '未命名任务'),
             )
             self.assertEqual(board.sessions[empty_sid]['model'], 'gpt-5.4')
             self.assertEqual(board.sessions[empty_sid]['effort'], 'high')

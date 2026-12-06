@@ -482,7 +482,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 with (
                     patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
                     patch.object(team_orchestrator, 'codex_project_for', return_value=self.project_id) as project,
-                    patch.object(team_orchestrator, 'query_app_server', return_value=[{'thread': {'id': worker_sid}}]) as app,
+                    patch.object(team_orchestrator, 'start_named_thread',
+                                 return_value={'id': worker_sid, 'path': '/tmp/rollout.jsonl'}) as app,
                     patch.object(team_orchestrator, 'AppNativeBridge'),
                     patch.object(team_orchestrator, 'AppServerBridge', return_value=cli) as cli_start,
                     patch.object(teams, 'bind_worker_session'),
@@ -493,7 +494,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 project.assert_called_once_with(str(self.repo))
                 params = {'cwd': str(checkout), 'projectId': self.project_id}
                 if harness == 'app':
-                    app.assert_called_once_with([('thread/start', params)], experimental=True)
+                    self.assertEqual(app.call_args.args[0], params)
+                    self.assertTrue(app.call_args.args[1].startswith('['))
                 else:
                     self.assertEqual(cli_start.call_args.kwargs['start_params'], params)
                 self.assertEqual(self.board.sessions[worker_sid]['cwd'], str(checkout))

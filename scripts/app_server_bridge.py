@@ -1615,6 +1615,43 @@ class AppServerBridge:
         return True
 
 
+def start_named_thread(start_params, name):
+    """Start an App Server thread and name it in the same connection, returning the thread dict.
+
+    Current Codex writes a thread's rollout lazily (on its first turn). A thread started in a short-lived
+    App Server would therefore vanish with that process, and the desktop App could not pick it up for a
+    native turn. Setting its name persists the rollout immediately, so the thread survives and the App
+    can load it (`notLoaded` -> running) when the first message is delivered.
+    """
+    codex = resolve_codex_cli()
+    client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
+    process = subprocess.Popen(
+        [codex, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        bufsize=0, close_fds=True,
+    )
+    client.process = process
+    try:
+        client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"},
+                                      "capabilities": {"experimentalApi": True}}, timeout=15)
+        client.send({"method": "initialized", "params": {}})
+        thread = (client.request("thread/start", start_params, timeout=15) or {}).get("thread") or {}
+        thread_id = thread.get("id")
+        if not isinstance(thread_id, str) or not thread_id:
+            raise BridgeError("Codex 未返回有效会话 ID")
+        clean_name = " ".join(str(name or "").split())[:120] or "Tower 任务"
+        client.request("thread/name/set", {"threadId": thread_id, "name": clean_name}, timeout=15)
+        return thread
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        process.stdin.close()
+        process.stdout.close()
+
+
 def query_app_server(requests, experimental=False):
     """Run short App Server requests in one temporary connection."""
     codex = resolve_codex_cli()

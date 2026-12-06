@@ -24,7 +24,7 @@ import antigravity_followups as antigravity_queue
 import antigravity_launch
 from app_controls import interrupt_app_turn
 from app_native_bridge import AppNativeBridge, relay_health
-from app_server_bridge import AppServerBridge, query_app_server, resolve_codex_cli
+from app_server_bridge import AppServerBridge, BridgeError, query_app_server, resolve_codex_cli, start_named_thread
 import claude_launch
 import cli_turn_runner
 import followup_outbox
@@ -1585,10 +1585,13 @@ def _launch_or_resume_codex_worker(
         if model:
             start_params['model'] = model
         if app_ready:
-            result = query_app_server([('thread/start', start_params)], experimental=True)[0]
-            if 'error' in result:
-                raise RuntimeError(str(result['error']))
-            worker_sid = (result.get('thread') or {}).get('id')
+            # Name the thread right away: that persists its rollout so the desktop App can load and run it.
+            try:
+                thread = start_named_thread(start_params, f"[{role['name']}] {clean_prompt[:60]}")
+            except BridgeError as exc:
+                raise RuntimeError(str(exc)) from exc
+            worker_sid = thread.get('id')
+            thread_path = thread.get('path') if isinstance(thread.get('path'), str) else None
             if not isinstance(worker_sid, str) or not SESSION_ID_RE.fullmatch(f'{worker_sid}.jsonl'):
                 raise RuntimeError('Codex 未返回有效会话 ID')
             now = time.time()
@@ -1613,11 +1616,14 @@ def _launch_or_resume_codex_worker(
                 }
             teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid)
             baseline_count = 0
+            if thread_path:
+                with board.lock:
+                    board.rollout_paths[worker_sid] = thread_path
             bridge = AppNativeBridge(
                 worker_sid,
                 prompt_with_imgs,
                 board.update_followup,
-                board.rollout_paths.get(worker_sid),
+                thread_path or board.rollout_paths.get(worker_sid),
                 paths.DATA_DIR / 'companion.log',
                 model=model,
                 effort=effort,
