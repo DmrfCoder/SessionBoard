@@ -6,9 +6,11 @@ moved verbatim: it takes the handler as `self`, the request path and the match o
 the tables list the branch conditions in the old order, so the first matching route wins as the
 first matching branch did."""
 import json
+import logging
 import os
 import re
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import antigravity_followups as antigravity_queue
@@ -55,6 +57,8 @@ from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import APPLE_TOUCH_ICON_PNG, FAVICON_ICO, PAGE, VENDOR_SCRIPTS
 from tatai.web.summary import get_service_activity, get_summary
+
+_LOG = logging.getLogger(__name__)
 
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
@@ -208,14 +212,41 @@ def _team_active_worker_pairs(tpub):
     return pairs
 
 
+def _board_state(server):
+    return vars(server) if hasattr(server, '__dict__') else {}
+
+
+def _board_dict(state, name):
+    value = state.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def _pending_wait_questions(waits, session_id):
+    pending = getattr(waits, 'pending', None) if waits is not None else None
+    if not callable(pending):
+        return []
+    rows = pending(session_id, 'question')
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _pending_bridge_questions(bridge):
+    if not _is_app_bridge(bridge):
+        return []
+    rows = bridge.pending_questions()
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
 def _sync_team_worker_activity(server, task, worker_sids):
     """Aggregate live timestamps and deduplicated subagents across all active team workers."""
     worker_timestamps = []
     raw_subagents = []
     max_subactivity = 0
+    followups = _board_dict(_board_state(server), 'followups')
     for wsid in worker_sids:
         wtask_live = server.sessions.get(wsid) or {}
-        wfollowup = server.followups.get(wsid) or {}
+        wfollowup = followups.get(wsid)
+        if not isinstance(wfollowup, dict):
+            wfollowup = {}
         worker_subagents = wtask_live.get('active_subagents') or []
         for sub in worker_subagents:
             if not isinstance(sub, dict):
@@ -260,36 +291,56 @@ def _sync_team_worker_activity(server, task, worker_sids):
         task['subagent_activity_at'] = max_subactivity
 
 
-def get_sessions(self, path, match):
+def _notify_board_changed(server):
+    bump = getattr(server, 'bump_event_seq', None)
+    if callable(bump):
+        bump()
+
+
+def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False):
+    from tatai.core import teams
+
     child_ids = cli_continuations.all_child_ids()
-    is_local = self.from_local_browser()
-    backfill_claude_effort(self.server)
-    perms = board_permissions(self.server)
-    approvals = board_approvals(self.server)
+    hidden_team_workers = teams.all_hidden_worker_session_ids()
+    perms = board_permissions(server)
     pending_counts = {}
-    for ticket in approvals.pending():
+    for ticket in board_approvals(server).pending():
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
-    from tatai.core import teams
-    hidden_team_workers = teams.all_hidden_worker_session_ids()
     pending_outbox_map = list_unlanded_by_session()
-    with self.server.lock:
-        for cid in child_ids:
-            self.server.sessions.pop(cid, None)
+    agy_mode = get_antigravity_transport_mode()
+    pinned_map = load_pinned_sessions(server)
+    custom_titles = load_custom_titles(server)
+    board_state = _board_state(server)
+    read_markers = _board_dict(board_state, 'read_markers')
+    followups = _board_dict(board_state, 'followups')
+    rollout_paths = _board_dict(board_state, 'rollout_paths')
+    antigravity_transcripts = _board_dict(board_state, 'antigravity_transcripts')
+    claude_transcripts = _board_dict(board_state, 'claude_transcripts')
+    archived_sessions = _board_dict(board_state, 'archived_sessions')
+    claude_stop_requests = _board_dict(board_state, 'claude_stop_requests')
+    antigravity_stop_requests = _board_dict(board_state, 'antigravity_stop_requests')
+    visibility = SimpleNamespace(rollout_paths=rollout_paths)
+    with server.lock:
+        if prune_children:
+            for cid in child_ids:
+                server.sessions.pop(cid, None)
         sessions = sorted(
             (
-                single_model_task_view(self.server, item)[1]
-                for item in self.server.sessions.values()
-                if is_visible_session(self.server, item, child_ids, hidden_team_workers)
+                single_model_task_view(server, item)[1]
+                for item in server.sessions.values()
+                if is_visible_session(visibility, item, child_ids, hidden_team_workers)
             ),
-            key=lambda x: (x.get('last_activity_at', x['updated_at']), x['session_id']),
+            key=lambda task: (task.get('last_activity_at', task.get('updated_at', 0)), task['session_id']),
             reverse=True,
         )
-        agy_mode = get_antigravity_transport_mode()
-        pinned_map = load_pinned_sessions(self.server)
-        custom_titles = load_custom_titles(self.server)
-        for task in sessions:
+        summaries = sessions if session_id is None else [
+            task for task in sessions if task['session_id'] == session_id
+        ]
+        if not summaries:
+            return []
+        for task in summaries:
             task.setdefault('provider', 'codex')
             task.setdefault('native_session_id', task['session_id'])
             sid = task['session_id']
@@ -301,11 +352,11 @@ def get_sessions(self, path, match):
             if custom_title:
                 task['title'] = custom_title
             tpath_hint = (
-                getattr(self.server, 'antigravity_transcripts', {}).get(native_sid) if task['provider'] == 'antigravity'
-                else getattr(self.server, 'claude_transcripts', {}).get(native_sid) if task['provider'] == 'claude'
+                antigravity_transcripts.get(native_sid) if task['provider'] == 'antigravity'
+                else claude_transcripts.get(native_sid) if task['provider'] == 'claude'
                 else None
             )
-            rpath_hint = getattr(self.server, 'rollout_paths', {}).get(native_sid) if task['provider'] == 'codex' else None
+            rpath_hint = rollout_paths.get(native_sid) if task['provider'] == 'codex' else None
             origin_info = resolve_session_origin(task, transcript_path=tpath_hint, rollout_path=rpath_hint)
             task['origin'] = origin_info['origin']
             task['endpoint'] = origin_info['endpoint']
@@ -317,15 +368,15 @@ def get_sessions(self, path, match):
             pcount = pending_counts.get(native_sid, 0)
             task['pending_approvals'] = pcount
             task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
-            seen_at = self.server.read_markers.get(sid, 0)
+            seen_at = read_markers.get(sid, 0)
             task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
-            task['board_archived'] = board_archived(task, getattr(self.server, 'archived_sessions', {}).get(sid))
+            task['board_archived'] = board_archived(task, archived_sessions.get(sid))
             pinned_at = pinned_map.get(sid)
             task['pinned'] = isinstance(pinned_at, (int, float))
             if task['pinned']:
                 task['pinned_at'] = pinned_at
             task.pop('app_unread', None)
-            task['content_stamp'] = content_stamp(self.server, task)
+            task['content_stamp'] = content_stamp(server, task)
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
                 task['pending_outbox'] = pending_outbox
@@ -336,21 +387,19 @@ def get_sessions(self, path, match):
                 if cmd:
                     task['resume_command'] = cmd
             if task['provider'] == 'claude':
-                waits = claude_waits(self.server)
-                stop_ts = claude_stops(self.server).get(native_sid)
+                stop_ts = claude_stop_requests.get(native_sid)
                 task['stop_requested'] = stop_ts is not None
-                task['stop_stalled'] = bool(stop_ts is not None and (time.time() - stop_ts) >= 8.0)
-                questions = waits.pending(native_sid, 'question')
+                task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
+                questions = _pending_wait_questions(board_state.get('claude_waits'), native_sid)
                 task['needs_approval'] = False
                 if questions:
                     task.update(awaiting='question', awaiting_ticket=questions[0]['id'],
                                 awaiting_deadline=questions[0]['deadline'], needs_input=True)
             elif task['provider'] == 'antigravity':
-                waits = antigravity_waits(self.server)
-                stop_ts = antigravity_stops(self.server).get(native_sid)
+                stop_ts = antigravity_stop_requests.get(native_sid)
                 task['stop_requested'] = stop_ts is not None
-                task['stop_stalled'] = bool(stop_ts is not None and (time.time() - stop_ts) >= 8.0)
-                questions = waits.pending(native_sid, 'question')
+                task['stop_stalled'] = bool(isinstance(stop_ts, (int, float)) and not isinstance(stop_ts, bool) and (time.time() - stop_ts) >= 8.0)
+                questions = _pending_wait_questions(board_state.get('antigravity_waits'), native_sid)
                 task['needs_approval'] = False
                 if questions:
                     task.update(awaiting='question',
@@ -361,16 +410,18 @@ def get_sessions(self, path, match):
                 else:
                     desktop_q = bool(task.get('status') == 'running' and task.get('desktop_awaiting_question'))
                     if not desktop_q and task.get('status') == 'running':
-                        desktop_q = bool(_antigravity_pending_desktop_question(self.server, native_sid, task, tpath_hint))
+                        desktop_q = bool(_antigravity_pending_desktop_question(server, native_sid, task, tpath_hint))
                     if desktop_q:
                         task.update(awaiting='question', needs_input=True, desktop_awaiting_question=True)
                     else:
                         task['needs_input'] = False
                         task.pop('desktop_awaiting_question', None)
             elif task['provider'] == 'codex':
-                state = self.server.followups.get(native_sid)
+                state = followups.get(native_sid)
+                if not isinstance(state, dict):
+                    state = None
                 bridge = state.get('bridge') if state else None
-                bridge_qs = bridge.pending_questions() if _is_app_bridge(bridge) else []
+                bridge_qs = _pending_bridge_questions(bridge)
                 task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
                 if bridge_qs:
                     task.update(awaiting='question', awaiting_ticket=bridge_qs[0]['id'], needs_input=True)
@@ -410,13 +461,13 @@ def get_sessions(self, path, match):
                         for slot_role_id, slot_worker_sid in active_worker_pairs:
                             if slot_worker_sid == sid:
                                 continue
-                            wtask_ctx = self.server.sessions.get(slot_worker_sid)
+                            wtask_ctx = server.sessions.get(slot_worker_sid)
                             if isinstance(wtask_ctx, dict) and (wtask_ctx.get('context_tokens') or 0) > 0:
                                 ctx_task = wtask_ctx
                                 ctx_role = slot_role_id
                                 break
                     if ctx_task is None and not running_in_place and coord_wsid:
-                        ctask = self.server.sessions.get(coord_wsid)
+                        ctask = server.sessions.get(coord_wsid)
                         if isinstance(ctask, dict) and (ctask.get('context_tokens') or 0) > 0:
                             ctx_task = ctask
                             ctx_role = coord_id
@@ -433,29 +484,36 @@ def get_sessions(self, path, match):
                         task['context_source_role'] = tpub.get('active_role_id')
                     if external_worker_sids:
                         if tpub.get('status') == 'running':
-                            _sync_team_worker_activity(self.server, task, external_worker_sids)
+                            _sync_team_worker_activity(server, task, external_worker_sids)
                         total_wpcount = sum(pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids)
                         if total_wpcount > 0:
                             task['pending_approvals'] = pcount + total_wpcount
                             task['needs_approval'] = True
                         for worker_sid in external_worker_sids:
-                            wfollowup = self.server.followups.get(worker_sid) or {}
+                            wfollowup = followups.get(worker_sid)
+                            if not isinstance(wfollowup, dict):
+                                wfollowup = {}
                             wowner = session_hosts.owner(worker_sid)['provider']
-                            if wowner == 'claude' and claude_waits(self.server).pending(worker_sid, 'question'):
-                                q = claude_waits(self.server).pending(worker_sid, 'question')[0]
-                                task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
-                                break
-                            if wowner == 'antigravity' and antigravity_waits(self.server).pending(worker_sid, 'question'):
-                                q = antigravity_waits(self.server).pending(worker_sid, 'question')[0]
-                                task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
-                                break
+                            if wowner == 'claude':
+                                wqs = _pending_wait_questions(board_state.get('claude_waits'), worker_sid)
+                                if wqs:
+                                    q = wqs[0]
+                                    task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
+                                    break
+                            if wowner == 'antigravity':
+                                wqs = _pending_wait_questions(board_state.get('antigravity_waits'), worker_sid)
+                                if wqs:
+                                    q = wqs[0]
+                                    task.update(awaiting='question', awaiting_ticket=q['id'], awaiting_deadline=q['deadline'], needs_input=True)
+                                    break
                             if wowner == 'codex':
                                 wb = wfollowup.get('bridge')
-                                wqs = wb.pending_questions() if _is_app_bridge(wb) else []
+                                wqs = _pending_bridge_questions(wb)
                                 if wqs:
                                     task.update(awaiting='question', awaiting_ticket=wqs[0]['id'], needs_input=True)
                                     break
-    worktree.annotate_sessions(self.server, sessions)
+    worktree.annotate_sessions(server, sessions)
+    # A Codex session can supply the project name for other sessions in its group.
     grouping = [
         dict(task, cwd=task['worktree']['repo_root']) if task['worktree'] else task
         for task in sessions
@@ -463,6 +521,37 @@ def get_sessions(self, path, match):
     project_groups.apply(grouping, codex_project_roots())
     for task, grouped in zip(sessions, grouping):
         task.update(project_root=grouped['project_root'], project_name=grouped['project_name'])
+    return summaries
+
+
+def serialize_session_by_id(server, session_id, *, is_local=True):
+    if not session_id:
+        return None
+    rows = _session_summary_rows(server, is_local=is_local, session_id=session_id)
+    return rows[0] if rows else None
+
+
+def _with_session_summary(handler, body, *, server=None):
+    sid = body.get('threadId')
+    if sid:
+        is_local = getattr(handler, 'from_local_browser', None)
+        try:
+            summary = serialize_session_by_id(
+                server if server is not None else handler.server, sid,
+                is_local=is_local() is True if callable(is_local) else False,
+            )
+        except Exception:
+            # A failed enrichment must not turn an already-launched session into a failed create.
+            _LOG.exception('Unable to serialize new session %s', sid)
+        else:
+            if summary is not None:
+                body['session'] = summary
+    return body
+
+
+def get_sessions(self, path, match):
+    backfill_claude_effort(self.server)
+    sessions = _session_summary_rows(self.server, is_local=self.from_local_browser(), prune_children=True)
     installed_hosts = _installed_hosts_map(self.server, sessions=sessions)
     ui_prefs = load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self))
     self.send_json(200, {'booted_at': self.server.booted_at, 'sessions': sessions, 'relay_connected': relay_connected(), 'trae': session_hosts.status(), 'claude': claude_status(self.server), 'antigravity': antigravity_status(self.server), 'installed_hosts': installed_hosts, 'ui_preferences': ui_prefs})
@@ -576,10 +665,13 @@ def get_antigravity_launch(self, path, match):
     launch_id = match.group(1)
     with self.server.lock:
         info = dict(antigravity_launches(self.server).get(launch_id) or {})
-    self.send_json(200, {'launchId': launch_id,
-                         'screen': antigravity_launch.screen_name(launch_id),
-                         'threadId': info.get('session_id'),
-                         'terminal': antigravity_launch.launch_terminal(launch_id, paths.DATA_DIR / 'antigravity-launch')})
+    body = {
+        'launchId': launch_id,
+        'screen': antigravity_launch.screen_name(launch_id),
+        'threadId': info.get('session_id'),
+        'terminal': antigravity_launch.launch_terminal(launch_id, paths.DATA_DIR / 'antigravity-launch'),
+    }
+    self.send_json(200, _with_session_summary(self, body))
 
 
 def get_folders(self, path, match):
@@ -973,10 +1065,13 @@ def _antigravity_pending_desktop_question(server, sid, task, tpath_hint=None):
         return None
     if task.get('status') != 'running' and not task.get('desktop_awaiting_question'):
         return None
-    fstate = (getattr(server, 'followups', None) or {}).get(sid) or {}
+    state = _board_state(server)
+    fstate = _board_dict(state, 'followups').get(sid)
+    if not isinstance(fstate, dict):
+        fstate = {}
     if _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
         return None
-    tpath = tpath_hint or (getattr(server, 'antigravity_transcripts', None) or {}).get(sid)
+    tpath = tpath_hint or _board_dict(state, 'antigravity_transcripts').get(sid)
     if not tpath:
         native = task.get('native_session_id')
         if native:

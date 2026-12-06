@@ -200,7 +200,13 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': self.project, 'prompt': '修复登录'})
         native = value['launchId']
         sid = hosts.canonical('claude', native)
-        self.assertEqual((status, value), (201, {'threadId': sid, 'hostId': 'claude', 'pending': False, 'launchId': native}))
+        self.assertEqual(status, 201)
+        self.assertEqual(
+            {k: v for k, v in value.items() if k != 'session'},
+            {'threadId': sid, 'hostId': 'claude', 'pending': False, 'launchId': native},
+        )
+        self.assertEqual(value['session']['session_id'], sid)
+        self.assertEqual(value['session']['provider'], 'claude')
         self.assertEqual(build_cmd.call_args.args, (self.project, '修复登录'))
         runner.return_value.start.assert_called_once()
         self.assertEqual(self.board.sessions[sid]['status'], 'running')

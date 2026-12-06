@@ -61,6 +61,8 @@ class CodexHandlers:
             self.launch_thread(payload)
 
     def launch_thread(self, payload, *, launch=None):
+        from tatai.web.routes import _notify_board_changed, _with_session_summary
+
         respond = launch.respond if launch else self.send_json
         try:
             host = payload.get('host')
@@ -235,8 +237,11 @@ class CodexHandlers:
                     followup_row['effort'] = effort
                 with self.server.lock:
                     self.server.followups[session_id] = followup_row
+            _notify_board_changed(self.server)
+            if bridge is not None:
                 bridge.proceed.set()
-            respond(201, {'threadId': session_id, 'hostId': 'local'})
+            body = {'threadId': session_id, 'hostId': 'local'}
+            respond(201, body if launch else _with_session_summary(self, body))
         except (WorktreeRequestError, worktree.WorktreeError):
             raise
         except Exception as exc:

@@ -45,7 +45,7 @@ function syncRowTitleEditorUI(){
 
 function startRowTitleEdit(id){
   const task=tasks.find(x=>x.session_id===id);
-  if(!task)return;
+  if(!task||task.is_draft_creating)return;
   if(typeof cancelTitleEdit==='function')cancelTitleEdit(true);
   closeSwipeRow();
   rowTitleEditRequestId++;
@@ -424,6 +424,11 @@ function listRow(task){
   const wrap=document.createElement('div');
   wrap.className='task-swipe';
   wrap.dataset.sessionId=task.session_id;
+  if(task.is_draft_creating){
+    wrap.dataset.trayCount='0';
+    wrap.append(taskRow(task));
+    return wrap
+  }
   if(rowTitleEditSessionId&&rowTitleEditSessionId===task.session_id){
     wrap.dataset.trayCount='0';
     wrap.append(rowTitleEditorNode(task));
@@ -580,8 +585,8 @@ function syncRunningRecentFinished(){
   const now=Date.now();
   for(const task of listTasks){
     const sid=task?.session_id;
-    if(!sid)continue;
-    const isActivelyRunning=!task.board_archived&&task.status==='running'&&!isTaskPending(task);
+    if(!sid||task.is_draft_creating)continue;
+    const isActivelyRunning=!task.board_archived&&(task.status==='running'||task.status==='launching')&&!isTaskPending(task);
     if(isActivelyRunning){
       seenRunningInView.add(sid);
       runningRecentFinished.delete(sid);
@@ -715,7 +720,7 @@ function groupedListRows(shown,recentFinished){
   const created=task=>task.created_at||activityTime(task),byName=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
   const ordered=[...groups.entries()].map(([name,items])=>[name,items.sort((a,b)=>created(b)-created(a)||a.session_id.localeCompare(b.session_id))]).sort((a,b)=>byName.compare(a[0],b[0]));
   for(const [name,items] of ordered){
-    const collapsed=collapsedProjects.has(name)&&!items.some(task=>task.session_id===selected||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
+    const collapsed=collapsedProjects.has(name)&&!items.some(task=>task.is_draft_creating||task.session_id===selected||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
     const group=document.createElement('section');
     group.className='project-group'+(collapsed?' collapsed':'');
     const head=document.createElement('button');
@@ -736,7 +741,7 @@ function groupedListRows(shown,recentFinished){
     label.textContent=name;
     const count=document.createElement('span');
     count.className='project-count';
-    const running=items.filter(task=>task.status==='running').length,unread=items.filter(task=>task.unread).length;
+    const running=items.filter(isRunningListTask).length,unread=items.filter(task=>task.unread).length;
     count.textContent=items.length+(running?' · '+running+' 运行':'');
     head.append(chevron,folder,label);
     if(unread){
@@ -759,7 +764,7 @@ function groupedListRows(shown,recentFinished){
       const preferredHost=['claude','antigravity'].includes(latest?.provider)?latest.provider:'codex';
       if(root)navigateToDraft({host:preferredHost,root,name});else openNewTask({host:preferredHost})
     });
-    const archivable=items,allArchived=archivable.length>0&&archivable.every(task=>task.board_archived);
+    const archivable=items.filter(task=>!task.is_draft_creating),allArchived=archivable.length>0&&archivable.every(task=>task.board_archived);
     const archive=document.createElement('button');
     archive.type='button';
     archive.className='project-archive';
@@ -806,10 +811,14 @@ function unarchivedPool(){
 
 function matchesStatusFilter(task){
   if(statusFilter==='all'||statusFilter==='archived')return true;
-  if(statusFilter==='running')return task.status==='running'&&!isTaskPending(task);
+  if(statusFilter==='running')return isRunningListTask(task);
   if(statusFilter==='pending')return isTaskPending(task);
   if(statusFilter==='unread')return !!task.unread;
   return true
+}
+
+function isRunningListTask(task){
+  return (task.status==='running'||task.status==='launching'||task.is_draft_creating)&&!isTaskPending(task)
 }
 
 function visibleTasks(){
@@ -822,6 +831,7 @@ function visibleTasks(){
 
 async function setPinned(id,pinned,button){
   const task=tasks.find(x=>x.session_id===id);
+  if(!task||task.is_draft_creating)return;
   if(button)button.disabled=true;
   try{
     const response=await fetch('/api/sessions/'+id+'/pin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pinned})});
@@ -954,7 +964,7 @@ function sendArchiveChange({id,key,entry,previous},scope,request){
 
 async function setArchived(id,archived,button){
   const task=tasks.find(x=>x.session_id===id);
-  if(!task)return;
+  if(!task||task.is_draft_creating)return;
   const scope=archiveScope(),request=archiveRequest();
   if(button)button.disabled=true;
   const change=beginArchiveChange(task,archived,scope);
@@ -1084,7 +1094,7 @@ function listTools(){
   const archivedAll=tasks.filter(t=>!!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
   const statusCounts={
     all:activeByHost.length,
-    running:activeByHost.filter(t=>t.status==='running'&&!isTaskPending(t)).length,
+    running:activeByHost.filter(isRunningListTask).length,
     pending:activeByHost.filter(isTaskPending).length,
     unread:activeByHost.filter(t=>!!t.unread).length,
     archived:archivedAll.length
@@ -1219,7 +1229,7 @@ function renderList(restoring=false,force=false){
   const tasksLoadingNow=!contentSearchLoading&&typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!tasks.length;
   const recentKey=statusFilter==='running'?[...runningRecentFinished.keys()].sort().join(','):'';
   const contentSearchSignature=JSON.stringify([contentSearchLoading,[...contentSearchHits].map(([id,hit])=>[id,hit.snippet,hit.match_count])]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+selected+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+tasks.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.title,x.custom_title||'',x.cwd,x.status,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+selected+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   const nextSignature=signature+'#'+contentSearchSignature;
   if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();

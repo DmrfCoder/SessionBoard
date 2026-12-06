@@ -70,6 +70,8 @@ class TeamHandlers:
         self.send_json(200, {'ok': True, **catalog})
 
     def handle_create_team_session(self, payload, *, launch=None):
+        from tatai.web.routes import _notify_board_changed, _with_session_summary
+
         respond = launch.respond if launch else self.send_json
         try:
             prompt = (payload.get('prompt') or '').strip()
@@ -172,15 +174,18 @@ class TeamHandlers:
                     self.server.save_created_threads()
                 except OSError:
                     persist_observed(self.server)
+            _notify_board_changed(self.server)
             respond(503, {'error': f'启动协同编队失败：{str(exc)[:300]}'})
             return
 
-        respond(201, {
+        _notify_board_changed(self.server)
+        body = {
             'threadId': session_id,
             'hostId': 'team',
             'pending': False,
             'team': teams.public_session_info(session_id),
-        })
+        }
+        respond(201, body if launch else _with_session_summary(self, body))
 
     def handle_session_team_action(self, session_id):
         try:

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
@@ -33,7 +34,8 @@ class WorktreeRequestError(ValueError):
 
 
 def worktree_store(board):
-    return getattr(board, 'worktree_store', None) or WorktreeStore(paths.DATA_DIR)
+    store = vars(board).get('worktree_store') if hasattr(board, '__dict__') else None
+    return store if isinstance(store, WorktreeStore) else WorktreeStore(paths.DATA_DIR)
 
 
 def public_waiter(row):
@@ -137,6 +139,17 @@ def bound_worktree(board, *session_ids, launch_id=None, native_id=None, include_
 
 def _active_sessions(board):
     with board.lock:
+        state = vars(board) if hasattr(board, '__dict__') else {}
+        followups = state.get('followups')
+        pending_cli = state.get('pending_cli_followups')
+        if isinstance(followups, dict) and isinstance(pending_cli, dict):
+            activity = board
+        else:
+            activity = SimpleNamespace(
+                sessions=board.sessions,
+                followups=followups if isinstance(followups, dict) else {},
+                pending_cli_followups=pending_cli if isinstance(pending_cli, dict) else {},
+            )
         return [
             _peer(dict(task, session_id=task.get('session_id') or sid))
             for sid, task in board.sessions.items()
@@ -144,7 +157,7 @@ def _active_sessions(board):
             and (task.get('worktree_wait') or {}).get('status') != 'waiting'
             and not task.get('is_team_worker')
             and not teams.root_for_worker_session(sid)
-            and session_busy(board, sid)
+            and session_busy(activity, sid)
         ]
 
 
@@ -273,13 +286,15 @@ def restore_worktree_waiters(board):
 
 
 def settle_waiter(board, waiter, sid=None):
+    from tatai.web.routes import _notify_board_changed
+
     store = worktree_store(board)
     reservation = waiter['session_id']
     if sid:
         with board.lock:
             current = store.get_waiter(reservation)
             if not current or current['payload'].get('bound_session_id') == sid:
-                return
+                return False
             bound = store.update_waiter(reservation, payload={**current['payload'], 'bound_session_id': sid})
             if sid != reservation:
                 board.sessions.pop(reservation, None)
@@ -289,7 +304,8 @@ def settle_waiter(board, waiter, sid=None):
     else:
         shutil.rmtree(store.data_dir / 'worktree-wait-uploads' / reservation, ignore_errors=True)
         _wait_session(board, waiter)
-    board.bump_event_seq()
+    _notify_board_changed(board)
+    return True
 
 
 def rollback_worktree(board, record):
@@ -308,33 +324,39 @@ def rollback_worktree(board, record):
 
 def bind_worktree(board, record, sid):
     if not record or not sid:
-        return
+        return False
     store = worktree_store(board)
     current = store.get_worktree(record['session_id'])
     if current and current['meta'].get('bound_session_id') != sid:
-        store.update_worktree(current['session_id'], meta={**current['meta'], 'bound_session_id': sid})
+        return store.update_worktree(current['session_id'], meta={**current['meta'], 'bound_session_id': sid}) is not None
+    return False
 
 
 def finish_antigravity_launch(board, launch_id, sid=None, error=None):
     """Finish a launch whose host UUID can arrive after the create response."""
+    from tatai.web.routes import _notify_board_changed
+
     if not launch_id or not (sid or error):
-        return
+        return False
     with board.lock:
         info = antigravity_launches(board).get(launch_id) or {}
         reservation = info.get('worktree_reservation_id')
         if (sid and info.get('worktree_finalized_sid') == sid) or info.get('worktree_launch_error'):
-            return
+            return False
     if not reservation:
-        return
+        return False
     store = worktree_store(board)
     record = store.get_worktree(reservation)
     waiter = store.get_waiter(reservation)
     if sid:
-        bind_worktree(board, record, sid)
-        if waiter:
-            settle_waiter(board, waiter, sid)
+        changed = bind_worktree(board, record, sid)
+        notified = settle_waiter(board, waiter, sid) if waiter else False
         with board.lock:
             info['worktree_finalized_sid'] = sid
+        if changed and not notified:
+            _notify_board_changed(board)
+            notified = True
+        return notified
     elif not info.get('session_id') and not (waiter and waiter['payload'].get('bound_session_id')):
         try:
             if record:
@@ -346,6 +368,7 @@ def finish_antigravity_launch(board, launch_id, sid=None, error=None):
                     settle_waiter(board, failed)
         with board.lock:
             info['worktree_launch_error'] = error
+    return False
 
 
 def recover_antigravity_launch(board, request_id):
@@ -423,7 +446,7 @@ class WorktreeLaunch:
         return images
 
     def bind(self, sid):
-        bind_worktree(self.board, self.record, sid)
+        return bind_worktree(self.board, self.record, sid)
 
     def prepare(self, cwd, host, title, *, channel=None, uses_claude=False,
                 can_launch_main=True, provider=None):
@@ -494,6 +517,8 @@ class WorktreeLaunch:
         return result['worktree_path']
 
     def enqueue(self, cwd, root, host, title, provider, uses_claude, preflight, preference):
+        from tatai.web.routes import _notify_board_changed
+
         request = dict(self.payload)
         if request.get('folderPath') is not None:
             request.update(folderPath=cwd, newFolder=None)
@@ -513,14 +538,16 @@ class WorktreeLaunch:
             shutil.rmtree(self.upload_dir, ignore_errors=True)
             raise
         _wait_session(self.board, waiter)
+        _notify_board_changed(self.board)
         if preference:
             self.store.set_repo_preference(root, preference)
-        self.board.bump_event_seq()
         self.respond(202, {'ok': True, 'session_id': self.reservation_id, 'threadId': self.reservation_id,
                            'hostId': 'local' if host == 'codex' else host, 'queued': True,
                            'worktree_wait': public_waiter(waiter)})
 
     def run(self, handler):
+        from tatai.web.routes import _notify_board_changed, _with_session_summary
+
         try:
             handler.launch_thread(self.payload, launch=self)
         except WorktreeRequestError as exc:
@@ -539,9 +566,12 @@ class WorktreeLaunch:
                 except (OSError, sqlite3.Error, worktree.WorktreeError):
                     _LOG.exception('Rollback failed for Worktree %s', self.reservation_id)
         elif sid:
-            self.bind(sid)
-            if self.waiter:
-                settle_waiter(self.board, self.waiter, sid)
+            changed = self.bind(sid)
+            notified = settle_waiter(self.board, self.waiter, sid) if self.waiter else False
+            if changed and not notified:
+                _notify_board_changed(self.board)
+            if code in (201, 202):
+                _with_session_summary(handler, body, server=self.board)
         return code, body
 
 

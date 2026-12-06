@@ -164,6 +164,7 @@ function initNavigation(){
 
 function navigateToTask(id,markAsRead=true){
   if(!id){navigateBackToList();return}
+  if(typeof id==='string'&&id.startsWith('draft:')){navigateToPendingDraft(id.slice(6));return}
   backPending=false;
   clearTimeout(backFallbackTimer);
   const url=boardPath('/?task='+encodeURIComponent(id));
@@ -196,13 +197,25 @@ function navigateToTask(id,markAsRead=true){
   select(id,markAsRead,{skipNetworkIfFresh:true})
 }
 
-function navigateToDraft(preset){
+function navigateToPendingDraft(draftId){
+  if(typeof pendingNewSessions==='undefined')return;
+  const entry=pendingNewSessions.get(draftId);
+  if(entry?.threadId){navigateToTask(entry.threadId,true);return}
+  const sameEpoch=typeof samePendingNewSessionEpoch==='function'
+    ?samePendingNewSessionEpoch(entry?.epoch)
+    :entry?.epoch===pendingNewSessionEpoch();
+  if(entry?.draftRef?.sending&&entry.scope===pendingNewSessionScope()&&sameEpoch){
+    navigateToDraft(null,entry.draftRef)
+  }
+}
+
+function navigateToDraft(preset,pendingDraft=null){
   backPending=false;
   clearTimeout(backFallbackTimer);
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const url=boardPath('/'),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,draft:true},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,draft:true},'',url);
-  startDraft(preset)
+  startDraft(preset,pendingDraft)
 }
 
 function navigateBackToList(){

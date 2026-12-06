@@ -141,6 +141,7 @@ function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
 
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
+  if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
   if(task?.team?.status==='paused_checkpoint'){
@@ -173,7 +174,7 @@ function taskRowError(task){
 function statusIcon(task){
   const icon=document.createElement('i');
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
-  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'?'running':task.unread?'done-unread':'done';
+  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'||task.status==='launching'||task.is_draft_creating?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
   if(state.startsWith('done'))icon.innerHTML='<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -209,14 +210,17 @@ function taskSearchSnippet(searchHit,searchQuery){
 }
 
 function taskRow(task,searchHit,searchQuery){
-  const staleSec=runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
+  const creating=!!task.is_draft_creating;
+  const active=creating?typeof draft!=='undefined'&&draft?.id===task.draft_id:task.session_id===selected;
+  const running=task.status==='running'||task.status==='launching'||creating;
+  const staleSec=creating?0:runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const pendingApprovals=Number(task.pending_approvals||0);
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
-  a.className='task'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
-  a.href=boardPath('/?task='+encodeURIComponent(task.session_id));
-  a.setAttribute('aria-current',task.session_id===selected?'true':'false');
+  a.className='task'+(active?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
+  a.href=boardPath(creating?'/':'/?task='+encodeURIComponent(task.session_id));
+  a.setAttribute('aria-current',active?'true':'false');
   const top=document.createElement('div');
   top.className='task-top';
   if(needsAction){
@@ -224,7 +228,7 @@ function taskRow(task,searchHit,searchQuery){
     ind.className='ask-dot';
     ind.setAttribute('aria-hidden','true');
     top.append(ind)
-  }else if(task.status==='running'){
+  }else if(running){
     const ind=document.createElement('span');
     ind.className='spin-dot'+(isStalled?' stalled':'');
     ind.setAttribute('aria-hidden','true');
@@ -246,9 +250,9 @@ function taskRow(task,searchHit,searchQuery){
   bottom.className='task-bottom';
   const dot=statusIcon(task);
   const compactMeta=compactRowUsage(task);
-  const isActionState=!!(needsAction||task.status_pending||task.status==='running');
+  const isActionState=!!(needsAction||task.status_pending||running);
   const status=document.createElement('span');
-  status.className='state-tag'+(needsAction?' approval':task.status==='running'?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
+  status.className='state-tag'+(needsAction?' approval':running?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
   if(pendingApprovals>0&&task.awaiting==='question'){
     status.textContent=uiText('status.awaitingQuestion','待回答')
   }else if(isStalled){
@@ -291,6 +295,13 @@ function taskRow(task,searchHit,searchQuery){
     bottom.append(meta)
   }
   a.append(top,bottom);
+  if(creating){
+    a.addEventListener('click',event=>{
+      event.preventDefault();
+      if(typeof navigateToPendingDraft==='function')navigateToPendingDraft(task.draft_id)
+    });
+    return a
+  }
   if(typeof searchHit?.snippet==='string'&&searchHit.snippet)a.append(taskSearchSnippet(searchHit,searchQuery));
   if(typeof prefetchSessionIntent==='function'){
     a.addEventListener('pointerdown',event=>{
@@ -321,5 +332,5 @@ function activityTime(task){
 
 // When the latest message was sent: fixed while that turn runs, so the list does not reshuffle.
 function promptTime(task){
-  return Number(task.prompt_at||(task.status==='running'?(task.turn_started_at||task.created_at):0)||activityTime(task))
+  return Number(task.prompt_at||(task.status==='running'||task.status==='launching'?(task.turn_started_at||task.created_at):0)||activityTime(task))
 }

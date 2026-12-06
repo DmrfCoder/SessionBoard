@@ -35,7 +35,7 @@ from tatai.core.workspace import chat_folder
 from tatai.core.worktree_guard import evaluate_antigravity_tool_call
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.app import (
-    _bind_antigravity_app_launch,
+    _bind_antigravity_app_launch as _bind_app_launch,
     apply_antigravity_job_result,
     cancel_antigravity_invocation,
     direct_bridge_available,
@@ -86,6 +86,20 @@ _ANTIGRAVITY_EDIT_TOOLS = frozenset({
     'write_file', 'edit_file', 'write_to_file', 'replace_file_content',
     'multi_replace_file_content', 'delete_file', 'move_file',
 })
+
+
+def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=False):
+    from tatai.web.routes import _notify_board_changed
+
+    with board.lock:
+        info = antigravity_launches(board).get(launch_id)
+        prev_sid = info.get('session_id') if isinstance(info, dict) else None
+        prev_auth = bool(info.get('bound_authoritative')) if isinstance(info, dict) else False
+        had_session = bool(prev_sid and prev_sid in board.sessions)
+    sid = _bind_app_launch(board, launch_id, conv_id, authoritative=authoritative)
+    if sid and (sid != prev_sid or not had_session or (authoritative and not prev_auth)):
+        _notify_board_changed(board)
+    return sid
 
 
 def _notify_antigravity_events(board):
@@ -382,14 +396,22 @@ class AntigravityHandlers:
             self.send_json(200, {'ok': True, 'unknown': True})
             return
 
+        launch_id = job.get('launch_id') if job['kind'] == 'new_conversation' else None
         try:
+            if launch_id:
+                from tatai.web.routes import _notify_board_changed
+
+                with self.server.lock:
+                    previous_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
             apply_antigravity_job_result(self.server, job, result)
-            launch_id = job.get('launch_id')
-            if job['kind'] == 'new_conversation' and launch_id:
+            if launch_id:
                 with self.server.lock:
                     launch_info = dict(antigravity_launches(self.server).get(launch_id) or {})
-                if launch_info.get('session_id'):
-                    finish_antigravity_launch(self.server, launch_id, sid=launch_info['session_id'])
+                sid = launch_info.get('session_id')
+                if sid:
+                    notified = finish_antigravity_launch(self.server, launch_id, sid=sid)
+                    if sid != previous_sid and not notified:
+                        _notify_board_changed(self.server)
                 elif not result['ok'] and result.get('returncode') != 124:
                     finish_antigravity_launch(self.server, launch_id, error=stderr or '启动 Antigravity 会话失败')
         finally:
@@ -398,6 +420,8 @@ class AntigravityHandlers:
 
     def handle_create_antigravity_session(self, payload, *, launch=None):
         """Start a brand-new Antigravity session via App Sidecar (`agentapi`) or Turbo CLI (`agy -p`)."""
+        from tatai.web.routes import _notify_board_changed, _with_session_summary
+
         respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
@@ -446,6 +470,13 @@ class AntigravityHandlers:
                 return
             root = os.path.realpath(root)
         launch_id = launch.reservation_id if launch else str(uuid.uuid4())
+
+        def respond_created(sid):
+            body = {
+                'threadId': sid, 'hostId': 'antigravity', 'pending': sid is None, 'launchId': launch_id,
+            }
+            respond(201, body if launch else _with_session_summary(self, body))
+
         title = (prompt or '查看图片').splitlines()[0][:120]
         record = None
         if launch:
@@ -539,16 +570,10 @@ class AntigravityHandlers:
                             if bound_sid:
                                 break
                     if bound_sid:
-                        respond(201, {
-                            'threadId': bound_sid,
-                            'hostId': 'antigravity',
-                            'pending': False,
-                            'launchId': launch_id,
-                        })
+                        respond_created(bound_sid)
                         return
                     if launch_binding and result.get('returncode') == 124:
-                        respond(201, {'threadId': None, 'hostId': 'antigravity', 'pending': True,
-                                      'launchId': launch_id})
+                        respond_created(None)
                         return
                     sidecar.remove_launch_request(launch_req_id)
                     with self.server.lock:
@@ -572,24 +597,14 @@ class AntigravityHandlers:
                             if bound_sid:
                                 break
                     if bound_sid:
-                        respond(201, {
-                            'threadId': bound_sid,
-                            'hostId': 'antigravity',
-                            'pending': False,
-                            'launchId': launch_id,
-                        })
+                        respond_created(bound_sid)
                         return
             except (RuntimeError, ValueError, OSError) as exc:
                 respond(503, {'error': str(exc)[:300] or '启动 Antigravity 会话失败'})
                 return
             with self.server.lock:
                 bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
-            respond(201, {
-                'threadId': bound_sid,
-                'hostId': 'antigravity',
-                'pending': bound_sid is None,
-                'launchId': launch_id,
-            })
+            respond_created(bound_sid)
             return
 
         try:
@@ -652,7 +667,8 @@ class AntigravityHandlers:
                         'bridge': active_runner,
                     }
                     persist_observed(self.server)
-                finish_antigravity_launch(self.server, launch_id, sid=sid)
+                if not finish_antigravity_launch(self.server, launch_id, sid=sid):
+                    _notify_board_changed(self.server)
 
             env = cli_turn_runner.clean_cli_env(launch_id=launch_id, data_dir=tatai.paths.DATA_DIR, port=tatai.paths.PORT)
             if _use_legacy_agy_cli():
@@ -719,12 +735,7 @@ class AntigravityHandlers:
             return
         with self.server.lock:
             bound_sid = (antigravity_launches(self.server).get(launch_id) or {}).get('session_id')
-        respond(201, {
-            'threadId': bound_sid,
-            'hostId': 'antigravity',
-            'pending': bound_sid is None,
-            'launchId': launch_id,
-        })
+        respond_created(bound_sid)
 
     def handle_antigravity_stop(self, session_id):
         """Stop an active board `agy -p` runner immediately, or signal a native Desktop App turn via hook."""

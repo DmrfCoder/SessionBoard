@@ -45,7 +45,7 @@ function summarizeTaskMetrics(listItems){
   const active=Array.isArray(listItems)?listItems.filter(t=>t&&!t.board_archived):[];
   const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input));
   const pending=active.filter(isPend).length;
-  const running=active.filter(t=>t.status==='running'&&!isPend(t)).length;
+  const running=active.filter(t=>(t.status==='running'||t.status==='launching'||t.is_draft_creating)&&!isPend(t)).length;
   const unread=active.filter(t=>t.unread).length;
   const attention=active.filter(t=>!!(t.unread||t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting||t.needs_input)).length;
   return {total:active.length,running,unread,pending,attention};
@@ -56,11 +56,18 @@ function captureComputerSnapshot(compId){
   if(tasksOwnerComputerId&&tasksOwnerComputerId!==compId)return;
   if(!tasksOwnerComputerId&&(!Array.isArray(tasks)||!tasks.length))return;
   const prevSnap=computerSnapshots.get(compId);
-  const metrics=summarizeTaskMetrics(tasks);
+  const realTasks=tasks.filter(task=>!task.is_draft_creating);
+  const scope=computerCacheScope(compId);
+  // A cached view is not proof that the server has confirmed a newly created session.
+  const pendingIds=typeof pendingNewSessions!=='undefined'
+    ?new Set([...pendingNewSessions.values()].filter(entry=>entry.scope===scope).map(entry=>entry.threadId))
+    :new Set();
+  const snapshotTasks=realTasks.filter(task=>!pendingIds.has(task.session_id));
+  const metrics=summarizeTaskMetrics(snapshotTasks);
   const hydratedFromCache=typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache;
   computerSnapshots.set(compId,{
     ...(prevSnap||{}),
-    tasks:Array.isArray(tasks)?(typeof archiveSnapshotTasks==='function'?archiveSnapshotTasks(tasks):tasks.map(t=>({...t}))):[],
+    tasks:typeof archiveSnapshotTasks==='function'?archiveSnapshotTasks(snapshotTasks,scope):snapshotTasks.map(t=>({...t})),
     selected:selected||null,
     hostFilter:typeof hostFilter!=='undefined'?hostFilter:'all',
     statusFilter:typeof statusFilter!=='undefined'?statusFilter:'all',
@@ -234,11 +241,15 @@ async function syncBackgroundComputer(compId){
 
       const prev=computerSnapshots.get(compId);
       const sessions=data.sessions;
-      const visible=typeof applyPendingArchiveOverrides==='function'
-        ?applyPendingArchiveOverrides(sessions,{scope:computerCacheScope(compId)})
+      const compScope=computerCacheScope(compId);
+      let visible=typeof applyPendingArchiveOverrides==='function'
+        ?applyPendingArchiveOverrides(sessions,{scope:compScope})
         :sessions;
+      if(typeof applyPendingNewSessions==='function'){
+        visible=applyPendingNewSessions(visible,{scope:compScope,authoritative:true});
+      }
       const metrics=summarizeTaskMetrics(visible);
-      const nextSelected=prev?.selected&&sessions.some(x=>x&&x.session_id===prev.selected)
+      const nextSelected=prev?.selected&&visible.some(x=>x&&x.session_id===prev.selected)
         ?prev.selected
         :(visible.find(x=>x&&!x.board_archived)?.session_id||visible[0]?.session_id||null);
       const nextSnap={
@@ -452,7 +463,11 @@ function handleComputerSwitched(detail){
       };
     }
   }
-  const hasWarmSnap=Boolean(snap);
+  const targetScope=activeComputerScope();
+  let cachedTasks=snap?.tasks.map(t=>({...t}))||[];
+  if(typeof applyPendingArchiveOverrides==='function')cachedTasks=applyPendingArchiveOverrides(cachedTasks,{scope:targetScope,authoritative:false});
+  if(typeof applyPendingNewSessions==='function')cachedTasks=applyPendingNewSessions(cachedTasks,{scope:targetScope,authoritative:false});
+  const hasWarmSnap=Boolean(snap||cachedTasks.length);
   const isFreshSnap=Boolean(snap&&snap.syncedAt>0&&(Date.now()-snap.syncedAt)<BG_FRESH_MS);
   const shellEl=$('shell');
   clearTimeout(computerSwitchTimer);
@@ -467,20 +482,17 @@ function handleComputerSwitched(detail){
 
   globalThis.Tatai?.quotaUsage?.close();
   if(hasWarmSnap){
-    const cachedTasks=snap.tasks.map(t=>({...t}));
-    tasks=typeof applyPendingArchiveOverrides==='function'
-      ?applyPendingArchiveOverrides(cachedTasks,{scope:computerCacheScope(nextId),authoritative:false})
-      :cachedTasks;
-    if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=!!snap.hydratedFromCache;
+    tasks=cachedTasks;
+    if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=!!snap?.hydratedFromCache;
     tasksOwnerComputerId=nextId;
-    antigravityStatus=snap.antigravityStatus||null;
-    if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap.installedHosts||null);
-    modelCatalog=Array.isArray(snap.modelCatalog)?[...snap.modelCatalog]:[];
+    antigravityStatus=snap?.antigravityStatus||null;
+    if(typeof resetQuotaVisibilityState==='function')resetQuotaVisibilityState(snap?.installedHosts||null);
+    modelCatalog=Array.isArray(snap?.modelCatalog)?[...snap.modelCatalog]:[];
     globalThis.modelCatalog=modelCatalog;
-    hostFilter=snap.hostFilter||'all';
-    statusFilter=snap.statusFilter||'all';
+    hostFilter=snap?.hostFilter||'all';
+    statusFilter=snap?.statusFilter||'all';
     showArchived=statusFilter==='archived';
-    taskSearchQuery=snap.taskSearchQuery||'';
+    taskSearchQuery=snap?.taskSearchQuery||'';
     const searchInput=$('task-search');
     if(searchInput)searchInput.value=taskSearchQuery;
     const clearBtn=$('task-search-clear');
@@ -495,12 +507,13 @@ function handleComputerSwitched(detail){
     }
     const totalEl=$('total'),runEl=$('running');
     if(totalEl)totalEl.textContent=String(tasks.length);
-    if(runEl)runEl.textContent=String(tasks.filter(x=>x.status==='running').length);
+    if(runEl)runEl.textContent=String(tasks.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
     selected=null;
     listSignature='';
     renderList();
-    if(list&&snap.listScrollTop)list.scrollTop=snap.listScrollTop;
-    const wanted=snap.selected&&tasks.some(x=>x.session_id===snap.selected)?snap.selected:(tasks.find(x=>!x.board_archived)?.session_id||tasks[0]?.session_id||null);
+    if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
+    const realTasks=tasks.filter(task=>!task.is_draft_creating);
+    const wanted=snap?.selected&&realTasks.some(x=>x.session_id===snap.selected)?snap.selected:(realTasks.find(x=>!x.board_archived)?.session_id||realTasks[0]?.session_id||null);
     if(wanted&&matchMedia('(min-width:761px)').matches){
       select(wanted,false,{skipNetworkIfFresh:isFreshSnap});
     }else{

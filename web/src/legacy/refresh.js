@@ -62,6 +62,7 @@ async function refreshOnce(expectedEpoch){
     if(staleComputer())return;
     const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
     tasks=typeof applyPendingArchiveOverrides==='function'?applyPendingArchiveOverrides(data.sessions):data.sessions;
+    if(typeof applyPendingNewSessions==='function')tasks=applyPendingNewSessions(tasks);
     const completedChanges=tasks.filter(task=>{
       const previous=previousStates.get(task.session_id);
       return task.status==='completed'&&previous&&(previous.status!=='completed'||previous.stamp!==task.content_stamp)
@@ -70,7 +71,9 @@ async function refreshOnce(expectedEpoch){
     if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'){
-      boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:data.sessions,selected,installedHosts:data.installed_hosts||null});
+      const serverSessions=new Map(data.sessions.map(task=>[task.session_id,task]));
+      const cachedTasks=tasks.filter(task=>!task.is_draft_creating).map(task=>serverSessions.get(task.session_id)||task);
+      boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:cachedTasks,selected,installedHosts:data.installed_hosts||null});
     }
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
@@ -93,16 +96,17 @@ async function refreshOnce(expectedEpoch){
     }
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     $('total').textContent=tasks.length;
-    $('running').textContent=tasks.filter(x=>x.status==='running').length;
+    $('running').textContent=tasks.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length;
     if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
     $('connection').textContent=uiText('sidebar.connected','看板服务已连接');
     $('connection').title=uiText('sidebar.connected','看板服务已连接');
     $('connection').className='connection';
     if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setConnectionStatus==='function')Tatai.tabBadge.setConnectionStatus('online');
     prefetchConversations(completedChanges);
-    if(!selected&&!draft&&tasks.length&&matchMedia('(min-width:761px)').matches){
+    const firstSession=!selected&&!draft&&tasks.find(task=>!task.is_draft_creating);
+    if(firstSession&&matchMedia('(min-width:761px)').matches){
       const wanted=pathSelection();
-      select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:tasks[0].session_id,true)
+      select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:firstSession.session_id,true)
     }else{
       renderList();
       showTask();

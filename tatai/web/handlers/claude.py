@@ -134,6 +134,8 @@ class ClaudeHandlers:
 
     def handle_create_claude_session(self, payload, *, launch=None):
         """Start a brand-new Claude session directly via non-interactive `claude -p` in Turbo mode."""
+        from tatai.web.routes import _notify_board_changed, _with_session_summary
+
         respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
@@ -272,6 +274,7 @@ class ClaudeHandlers:
                     'bridge': runner,
                 }
                 persist_observed(self.server)
+            _notify_board_changed(self.server)
             runner.start()
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             with self.server.lock:
@@ -283,9 +286,11 @@ class ClaudeHandlers:
                         mark_deleted(session_id)
             if removed is not None:
                 persist_observed(self.server)
+                _notify_board_changed(self.server)
             respond(503, {'error': str(exc)[:300] or '启动 Claude 会话失败'})
             return
-        respond(201, {'threadId': session_id, 'hostId': 'claude', 'pending': False, 'launchId': native})
+        body = {'threadId': session_id, 'hostId': 'claude', 'pending': False, 'launchId': native}
+        respond(201, body if launch else _with_session_summary(self, body))
 
     def handle_claude_stop(self, session_id):
         """Stop an active board CLI runner immediately, or signal a native Desktop App turn via hook."""

@@ -107,21 +107,31 @@ async function openFolder(path){
 }
 
 // A Claude or Antigravity session launched via CLI binds its conversation ID as soon as its stream/hook arrives.
-async function awaitNewSession(data){
+async function awaitNewSession(data,stillCurrent=()=>true){
   if(!data.pending)return;
   const agy=data.hostId==='antigravity';
   if(!agy&&!data.threadId)return;
-  for(let i=0;i<40&&!(data.threadId&&tasks.some(task=>task.session_id===data.threadId));i++){
-    await new Promise(r=>setTimeout(r,500));
+  const ready=()=>data.threadId&&(data.session||tasks.some(task=>task.session_id===data.threadId));
+  const deadline=Date.now()+20000;
+  for(let i=0;i<133&&!ready()&&Date.now()<deadline;i++){
+    await new Promise(r=>setTimeout(r,150));
+    if(!stillCurrent()||ready())return;
     if(agy&&data.launchId&&!data.threadId){
       try{
-        const info=await (await fetch('/api/antigravity-launch/'+data.launchId,{cache:'no-store'})).json();
-        if(info.threadId)data.threadId=info.threadId
+        const response=await fetch('/api/antigravity-launch/'+data.launchId,{cache:'no-store'});
+        if(response.ok){
+          const info=await readJson(response);
+          if(info.threadId){
+            data.threadId=info.threadId;
+            if(info.session)data.session=info.session
+          }
+        }
       }catch(e){}
     }
+    if(!stillCurrent()||ready())return;
     await refresh()
   }
-  if(!data.threadId||!tasks.some(task=>task.session_id===data.threadId))throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「'+antigravitySidecarTitle()+'」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
+  if(stillCurrent()&&!ready())throw Error(agy&&!antigravityUsesCli()?'Antigravity 桌面端会话启动超时，请确认已打开 Antigravity 桌面端并启用「'+antigravitySidecarTitle()+'」。':(agy?'Antigravity':'Claude')+' CLI 会话启动超时，请确认本机已登录对应命令行后再试。')
 }
 
 function openNewTask(preset={}){
