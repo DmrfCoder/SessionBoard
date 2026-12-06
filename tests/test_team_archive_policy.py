@@ -133,6 +133,16 @@ def _unused_loopback_port():
         return s.getsockname()[1]
 
 
+def _write_extension(directory, extension_id, backend_url, token_file, /, **fields):
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = directory / f'{extension_id}.json'
+    manifest.write_text(json.dumps({
+        'v': 1, 'id': extension_id, 'name': extension_id, 'backend_url': backend_url,
+        'token_file': str(token_file), 'capabilities': ['hook_policy'], **fields,
+    }), encoding='utf-8')
+    return manifest
+
+
 class TeamArchivePolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -145,6 +155,8 @@ class TeamArchivePolicyTests(unittest.TestCase):
         self.larkai_dir.mkdir(parents=True)
         (self.larkai_dir / 'token').write_text('test-board-token-xyz', encoding='utf-8')
         self.patches = [
+            patch.dict(os.environ, {'TOWER_HOOK_EXTENSIONS_DIR': str(self.root / 'extensions'),
+                                    'LARKAI_BRIDGE_DISABLED': '0'}),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
@@ -169,6 +181,58 @@ class TeamArchivePolicyTests(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
+
+    def test_extension_discovery_merges_directories_by_id_then_sorts_by_priority(self):
+        preferred = self.root / 'Library/Application Support/Tower/extensions'
+        secondary = self.root / '.codex/session-board-ui/extensions'
+        token = self.larkai_dir / 'token'
+        base = 'http://127.0.0.1:41000'
+        _write_extension(preferred, 'shared', base, token, priority=40, events=['Stop'])
+        _write_extension(secondary, 'shared', 'http://localhost:41001', token, priority=1)
+        _write_extension(preferred, 'masked', base, token, enabled=False)
+        _write_extension(secondary, 'masked', base, token, priority=5)
+        _write_extension(secondary, 'alpha', 'http://[::1]:41002', token, priority=40)
+        _write_extension(secondary, 'last', base, token)
+        (preferred / 'broken.json').write_text('{')
+        for index, (url, fields) in enumerate((
+            ('http://example.invalid', {}), ('http://@127.0.0.1:41000', {}),
+            ('http://127.0.0.1:bad', {}), (base, {'v': True}), (base, {'priority': False}),
+            (base, {'policy_path': '//example.invalid/'}), (base, {'events': 'Stop'}),
+            (base, {'token_file': str(self.root)}), (base, {'token_file': str(self.root / 'missing')}),
+        )):
+            _write_extension(preferred, f'invalid-{index}', url, token, **fields)
+
+        with patch.dict(os.environ), patch.object(Path, 'home', return_value=self.root):
+            os.environ.pop('TOWER_HOOK_EXTENSIONS_DIR')
+            self.assertEqual(archive_bridge._extension_dirs(), [preferred, secondary])
+            extensions = archive_bridge.hook_extensions()
+        self.assertEqual([ext.id for ext in extensions], ['alpha', 'shared', 'last'])
+        shared = extensions[1]
+        self.assertEqual(shared.backend_url, base)
+        self.assertTrue(shared.handles('Stop'))
+        self.assertFalse(shared.handles('PreToolUse'))
+
+        with patch.dict(os.environ, {'TOWER_HOOK_EXTENSIONS_DIR': os.pathsep.join(map(str, [secondary, preferred]))}):
+            extensions = archive_bridge.hook_extensions()
+        self.assertEqual([ext.id for ext in extensions], ['shared', 'masked', 'alpha', 'last'])
+        self.assertEqual(extensions[0].backend_url, 'http://localhost:41001')
+
+    def test_empty_or_disabled_registry_uses_legacy_endpoint(self):
+        override = Path(os.environ['TOWER_HOOK_EXTENSIONS_DIR'])
+        with patch.dict(os.environ, {'LARKAI_BACKEND_URL': 'http://127.0.0.1:41000',
+                                     'LARKAI_DATA_DIR': str(self.larkai_dir)}):
+            for state in ('missing', 'empty', 'disabled'):
+                with self.subTest(state=state):
+                    if state == 'empty':
+                        override.mkdir()
+                    if state == 'disabled':
+                        _write_extension(override, 'disabled', 'http://localhost:41001',
+                                         self.larkai_dir / 'token', enabled=False)
+                    ext, = archive_bridge.hook_extensions()
+                    self.assertIsNone(ext.id)
+                    self.assertEqual(ext.backend_url, 'http://127.0.0.1:41000')
+                    self.assertEqual(ext.read_token(), 'test-board-token-xyz')
+                    self.assertEqual(ext.capabilities, {'hook_policy', 'archive_bridge'})
 
     def _register_team_session(self, sid, cfg, *, provider='antigravity', bind_role_id=None):
         now = time.time()
@@ -1061,7 +1125,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
             with conn:
                 for order, preset in enumerate((daily, tiered), start=-1):
                     qa = next(r for r in preset['roles'] if r['id'] == 'qa')
-                    qa['archive_mode'] = 'skip_context'
+                    qa.update(archive_mode='skip_context', prompt=teams._FACTORY_QA_PROMPT)
                     conn.execute('INSERT OR REPLACE INTO team_presets VALUES(?,?,?,1)',
                                  (preset['id'], json.dumps(preset, ensure_ascii=False), order))
                 qa_role['archive_mode'] = 'skip_context'
@@ -1125,7 +1189,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
                 teams.tiered_dev_preset() if pid == 'tiered-dev' else teams.daily_dev_preset()
             )
             qa = next(r for r in legacy['roles'] if r['id'] == 'qa')
-            qa['archive_mode'] = 'skip_context'
+            qa.update(archive_mode='skip_context', prompt=teams._FACTORY_QA_PROMPT)
             if custom_qa:
                 qa['prompt'] += ' 会话定制QA'
             teams.enable_team_session(sid, legacy, data_dir=self.data)

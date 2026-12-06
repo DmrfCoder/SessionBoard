@@ -1,0 +1,1083 @@
+#!/usr/bin/env python3
+"""Read-only multi-agent team telemetry health evaluator and before/after comparator.
+
+Reads Tower's ``teams.sqlite3`` strictly in SQLite ``mode=ro`` (Python stdlib only),
+segments ledgers into user turns, and computes a 3-layer scorecard plus unit-output
+normalized metrics with traffic-light grading and optional baseline comparison.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import statistics
+import sys
+import time
+from typing import Any
+
+DEFAULT_DB_PATH = os.path.expanduser('~/Library/Application Support/Tower/teams.sqlite3')
+
+HIGH_TIER_ROLES = frozenset({
+    '3-1', '2-2', '2-1',
+    'lead', 'architect', 'coder', 'reviewer', 'code-reviewer',
+})
+LOW_TIER_ROLES = frozenset({
+    '1-2', 'operator', 'qa', 'researcher', 'ops',
+})
+HIGH_EFFORT_VALUES = frozenset({'high', 'xhigh', 'max'})
+
+REVIEW_PASS_VERDICTS = frozenset({'PASS'})
+REVIEW_REVISE_VERDICTS = frozenset({'REVISE'})
+GATE_REJECT_VERDICTS = frozenset({'REJECT', 'FUSE_WARNING'})
+
+DEFECT_SIGNAL_RE = re.compile(
+    r'还有\s*bug|没修好|有短板|不生效|没生效|失败了|报错了|还是不行|回退|有缺陷|漏做|漏了',
+    re.IGNORECASE,
+)
+PURE_QUESTION_PREFIX_RE = re.compile(r'(?:是否|是不是|有没有|会不会|能否|可否|如果)')
+TOWER_TAG_RE = re.compile(r'<tower-[a-z0-9-]+>.*?</tower-[a-z0-9-]+>', re.DOTALL | re.IGNORECASE)
+CLAUSE_SPLIT_RE = re.compile(r'[。！？\n；;?!]+')
+
+MIN_ESCALATED_SAMPLE = 15
+
+
+def parse_timestamp(value: Any) -> float | None:
+    """Parse unix epoch float/int or ISO-8601 string into unix epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    dt = datetime.fromisoformat(text)
+    return dt.timestamp()
+
+
+def format_timestamp(epoch: float | None) -> str:
+    """Format unix epoch seconds as local ISO-like timestamp string."""
+    if epoch is None:
+        return '-'
+    return datetime.fromtimestamp(epoch).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _safe_json_loads(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _nonneg_num(val: Any) -> float:
+    if isinstance(val, bool):
+        return 0.0
+    if isinstance(val, (int, float)) and math.isfinite(val) and val >= 0:
+        return float(val)
+    return 0.0
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return float(ordered[int(idx)])
+    return float(ordered[lo] * (hi - idx) + ordered[hi] * (idx - lo))
+
+
+def _safe_div(num: float, den: float) -> float | None:
+    if den <= 0:
+        return None
+    return float(num) / float(den)
+
+
+def classify_role_tier(role_id: str | None, meta: dict[str, Any]) -> str:
+    """Classify a reply into 'high' or 'low' tier by role_id first, then effort fallback."""
+    rid = (role_id or '').strip().lower()
+    if rid in HIGH_TIER_ROLES:
+        return 'high'
+    if rid in LOW_TIER_ROLES:
+        return 'low'
+    eff = str(meta.get('effective_effort') or meta.get('effort') or '').strip().lower()
+    return 'high' if eff in HIGH_EFFORT_VALUES else 'low'
+
+
+def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
+    """Extract duration_ms and token breakdown (including uncached_tokens) from reply meta."""
+    tm = meta.get('turn_metrics')
+    if not isinstance(tm, dict):
+        tm = {}
+    duration_ms = _nonneg_num(tm.get('duration_ms'))
+    input_tokens = _nonneg_num(tm.get('input_tokens'))
+    cache_read_tokens = _nonneg_num(tm.get('cache_read_tokens'))
+    cache_write_tokens = _nonneg_num(tm.get('cache_write_tokens'))
+    output_tokens = _nonneg_num(tm.get('output_tokens'))
+    total_tokens = _nonneg_num(tm.get('tokens') if tm.get('tokens') is not None else tm.get('total_tokens'))
+
+    if input_tokens == 0.0 and cache_write_tokens == 0.0 and output_tokens == 0.0 and total_tokens > 0.0:
+        uncached_tokens = max(0.0, total_tokens - cache_read_tokens)
+    else:
+        uncached_tokens = input_tokens + cache_write_tokens + output_tokens
+
+    return {
+        'duration_ms': duration_ms,
+        'input_tokens': input_tokens,
+        'cache_read_tokens': cache_read_tokens,
+        'cache_write_tokens': cache_write_tokens,
+        'output_tokens': output_tokens,
+        'total_tokens': total_tokens,
+        'uncached_tokens': uncached_tokens,
+    }
+
+
+def has_defect_signal(user_text: str) -> bool:
+    """Detect user defect/rework complaint while excluding pure hypothetical questions like '是否...'."""
+    if not user_text:
+        return False
+    cleaned = TOWER_TAG_RE.sub(' ', user_text)
+    for clause in CLAUSE_SPLIT_RE.split(cleaned):
+        clause = clause.strip()
+        if not clause:
+            continue
+        for match in DEFECT_SIGNAL_RE.finditer(clause):
+            prefix = clause[:match.start()]
+            if not PURE_QUESTION_PREFIX_RE.search(prefix):
+                return True
+    return False
+
+
+def open_readonly_db(db_path: str) -> sqlite3.Connection:
+    """Open SQLite database strictly in read-only URI mode."""
+    abs_path = os.path.abspath(os.path.expanduser(db_path))
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f'Database file not found: {abs_path}')
+    return sqlite3.connect(f'{Path(abs_path).as_uri()}?mode=ro', uri=True)
+
+
+def load_session_turns(conn: sqlite3.Connection, preset: str = 'tiered-dev') -> tuple[int, list[dict[str, Any]]]:
+    """Load matching team sessions and segment team_ledger entries into user turns."""
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if 'team_sessions' not in tables or 'team_ledger' not in tables:
+        return 0, []
+
+    session_rows = conn.execute(
+        'SELECT root_session_id, config_json FROM team_sessions'
+    ).fetchall()
+
+    preset_filter = (preset or '').strip()
+    match_all = preset_filter.lower() == 'all' or preset_filter == ''
+    matched_sids: set[str] = set()
+    for rsid, cfg_raw in session_rows:
+        cfg = _safe_json_loads(cfg_raw)
+        sid_preset = str(cfg.get('id') or cfg.get('preset_id') or cfg.get('preset') or '').strip()
+        if match_all or sid_preset == preset_filter:
+            matched_sids.add(rsid)
+
+    if not matched_sids:
+        return 0, []
+
+    ledger_rows = conn.execute(
+        'SELECT seq, root_session_id, entry_kind, role_id, text, meta_json, created_at '
+        'FROM team_ledger ORDER BY root_session_id ASC, seq ASC'
+    ).fetchall()
+
+    turns_by_session: dict[str, list[dict[str, Any]]] = {}
+    for seq, rsid, entry_kind, role_id, text, meta_raw, created_at_raw in ledger_rows:
+        if rsid not in matched_sids:
+            continue
+        ts = parse_timestamp(created_at_raw)
+        if ts is None:
+            continue
+        meta = _safe_json_loads(meta_raw)
+        entry = {
+            'seq': int(seq),
+            'entry_kind': str(entry_kind or ''),
+            'role_id': role_id,
+            'text': text or '',
+            'meta': meta,
+            'created_at': ts,
+        }
+        if entry['entry_kind'] == 'user':
+            turns_by_session.setdefault(rsid, []).append({
+                'root_session_id': rsid,
+                'user_seq': int(seq),
+                'user_created_at': ts,
+                'user_text': entry['text'],
+                'entries': [],
+                'next_user_text': None,
+            })
+        else:
+            sess_turns = turns_by_session.get(rsid)
+            if sess_turns:
+                sess_turns[-1]['entries'].append(entry)
+
+    all_turns: list[dict[str, Any]] = []
+    for sess_turns in turns_by_session.values():
+        for idx, turn in enumerate(sess_turns):
+            if idx + 1 < len(sess_turns):
+                turn['next_user_text'] = sess_turns[idx + 1]['user_text']
+            all_turns.append(turn)
+
+    return len(matched_sids), all_turns
+
+
+def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
+    entries = turn['entries']
+    replies = [e for e in entries if e['entry_kind'] == 'role_reply']
+    handoffs = [e for e in entries if e['entry_kind'] == 'handoff']
+    gates = [e for e in entries if e['entry_kind'] == 'gate']
+
+    unique_files: set[str] = set()
+    for e in replies:
+        for path in (e['meta'].get('changed_files') or []):
+            if isinstance(path, str) and path.strip():
+                unique_files.add(path.strip())
+
+    sum_duration_ms = 0.0
+    sum_uncached = 0.0
+    for e in replies:
+        rm = extract_reply_metrics(e['meta'])
+        sum_duration_ms += rm['duration_ms']
+        sum_uncached += rm['uncached_tokens']
+
+    last_ts = max((e['created_at'] for e in entries), default=turn['user_created_at'])
+    if last_ts > turn['user_created_at']:
+        wall_min = (last_ts - turn['user_created_at']) / 60.0
+    else:
+        wall_min = sum_duration_ms / 60000.0
+
+    is_escalated = (
+        any(bool(h['meta'].get('escalated')) for h in handoffs)
+        or any(str(r['meta'].get('action_mode') or '').lower() == 'escalate' for r in replies)
+        or (len(handoffs) > 0 and any((r['role_id'] or '').strip() == '3-1' for r in replies))
+    )
+
+    is_direct_2_2 = (
+        len(replies) > 0
+        and len(handoffs) == 0
+        and all((r['role_id'] or '').strip() == '2-2' for r in replies)
+    )
+    is_pure_query_misfire = is_direct_2_2 and len(unique_files) == 0 and len(gates) > 0
+
+    has_review_pass = any(
+        str(r['meta'].get('verdict') or '').strip().upper() in REVIEW_PASS_VERDICTS
+        for r in replies
+    )
+    has_gate_reject = any(
+        str(g['meta'].get('gate_verdict') or g['meta'].get('verdict') or '').strip().upper()
+        in GATE_REJECT_VERDICTS
+        for g in gates
+    )
+
+    is_closed_delivery = len(replies) > 0 and (len(unique_files) > 0 or len(handoffs) > 0)
+    has_followup_defect = (
+        is_closed_delivery
+        and turn['next_user_text'] is not None
+        and has_defect_signal(turn['next_user_text'])
+    )
+
+    return {
+        'replies': replies,
+        'handoffs': handoffs,
+        'gates': gates,
+        'unique_changed_files': unique_files,
+        'wall_min': wall_min,
+        'sum_uncached_tokens': sum_uncached,
+        'is_escalated': is_escalated,
+        'is_direct_2_2': is_direct_2_2,
+        'is_pure_query_misfire': is_pure_query_misfire,
+        'has_review_pass': has_review_pass,
+        'has_gate_reject': has_gate_reject,
+        'is_closed_delivery': is_closed_delivery,
+        'has_followup_defect': has_followup_defect,
+    }
+
+
+def evaluate_window(
+    turns: list[dict[str, Any]],
+    start_ts: float,
+    end_ts: float,
+    *,
+    inclusive_end: bool = True,
+    total_preset_sessions: int = 0,
+) -> dict[str, Any]:
+    """Compute 3-layer scorecard and unit-normalized metrics for turns in [start_ts, end_ts)."""
+    if inclusive_end:
+        selected = [t for t in turns if start_ts <= t['user_created_at'] <= end_ts]
+    else:
+        selected = [t for t in turns if start_ts <= t['user_created_at'] < end_ts]
+
+    active_sessions = {t['root_session_id'] for t in selected}
+
+    high_dur_ms = 0.0
+    low_dur_ms = 0.0
+    high_uncached = 0.0
+    low_uncached = 0.0
+
+    code_1_2_calls = 0
+    code_2_1_calls = 0
+    ops_1_2_calls = 0
+    ops_2_1_calls = 0
+    ops_demoted_count = 0
+
+    review_pass_count = 0
+    review_revise_count = 0
+    review_uncached_all: list[float] = []
+    first_review_uncached: list[float] = []
+    warm_rereview_uncached: list[float] = []
+
+    rework_uncached = 0.0
+    rework_duration_ms = 0.0
+    total_uncached = 0.0
+    total_duration_ms = 0.0
+
+    ag_in = 0.0
+    ag_cr = 0.0
+    ag_cw = 0.0
+
+    escalated_wall_mins: list[float] = []
+    escalated_uncached: list[float] = []
+    escalated_handoffs: list[float] = []
+
+    total_gates = 0
+    light_gates = 0
+    pure_query_gate_misfires = 0
+
+    review_pass_turns = 0
+    post_review_gate_reject_turns = 0
+
+    closed_delivery_turns = 0
+    delivery_turns_with_followup = 0
+    followup_defect_turns = 0
+
+    direct_2_2_turns = 0
+    total_role_replies = 0
+
+    wall_min_per_file_vals: list[float] = []
+    uncached_per_file_vals: list[float] = []
+    total_unique_changed_files = 0
+
+    for turn in selected:
+        info = _analyze_turn(turn)
+        if info['is_direct_2_2']:
+            direct_2_2_turns += 1
+        if info['is_pure_query_misfire']:
+            pure_query_gate_misfires += 1
+
+        if info['is_escalated']:
+            escalated_wall_mins.append(info['wall_min'])
+            escalated_uncached.append(info['sum_uncached_tokens'])
+            escalated_handoffs.append(float(len(info['handoffs'])))
+
+        if info['has_review_pass']:
+            review_pass_turns += 1
+            if info['has_gate_reject']:
+                post_review_gate_reject_turns += 1
+
+        if info['is_closed_delivery']:
+            closed_delivery_turns += 1
+            if turn['next_user_text'] is not None:
+                delivery_turns_with_followup += 1
+            if info['has_followup_defect']:
+                followup_defect_turns += 1
+
+        file_cnt = len(info['unique_changed_files'])
+        if file_cnt > 0:
+            total_unique_changed_files += file_cnt
+            wall_min_per_file_vals.append(info['wall_min'] / file_cnt)
+            uncached_per_file_vals.append(info['sum_uncached_tokens'] / file_cnt)
+
+        # Sequence scan inside turn for rework attribution + reply/gate aggregation
+        in_rework = False
+        for entry in turn['entries']:
+            ek = entry['entry_kind']
+            meta = entry['meta']
+            rid = (entry['role_id'] or '').strip()
+
+            if ek == 'gate':
+                total_gates += 1
+                if str(meta.get('gate_tier') or '').strip().lower() == 'light':
+                    light_gates += 1
+                g_verdict = str(meta.get('gate_verdict') or meta.get('verdict') or '').strip().upper()
+                if g_verdict == 'REJECT':
+                    in_rework = True
+                continue
+
+            if ek != 'role_reply':
+                continue
+
+            total_role_replies += 1
+            metrics = extract_reply_metrics(meta)
+            dur = metrics['duration_ms']
+            unc = metrics['uncached_tokens']
+
+            total_duration_ms += dur
+            total_uncached += unc
+
+            tier = classify_role_tier(rid, meta)
+            if tier == 'high':
+                high_dur_ms += dur
+                high_uncached += unc
+            else:
+                low_dur_ms += dur
+                low_uncached += unc
+
+            if in_rework:
+                rework_duration_ms += dur
+                rework_uncached += unc
+
+            action_mode = str(meta.get('action_mode') or '').strip().lower()
+            if action_mode == 'code':
+                if rid == '1-2':
+                    code_1_2_calls += 1
+                elif rid == '2-1':
+                    code_2_1_calls += 1
+            elif action_mode == 'ops':
+                if rid == '1-2':
+                    ops_1_2_calls += 1
+                elif rid == '2-1':
+                    ops_2_1_calls += 1
+
+            if meta.get('ops_demoted_from'):
+                ops_demoted_count += 1
+
+            verdict = str(meta.get('verdict') or '').strip().upper()
+            if verdict in REVIEW_PASS_VERDICTS:
+                review_pass_count += 1
+            elif verdict in REVIEW_REVISE_VERDICTS:
+                review_revise_count += 1
+
+            if action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS):
+                review_uncached_all.append(unc)
+                if 'review_warm_reuse' in meta and meta.get('review_warm_reuse') is not None:
+                    if bool(meta.get('review_warm_reuse')):
+                        warm_rereview_uncached.append(unc)
+                    else:
+                        first_review_uncached.append(unc)
+
+            if str(meta.get('host') or '').strip().lower() == 'antigravity':
+                ag_in += metrics['input_tokens']
+                ag_cr += metrics['cache_read_tokens']
+                ag_cw += metrics['cache_write_tokens']
+
+            if not in_rework and verdict in REVIEW_REVISE_VERDICTS:
+                in_rework = True
+
+    escalated_count = len(escalated_wall_mins)
+    sample_sufficient = escalated_count >= MIN_ESCALATED_SAMPLE
+
+    layer1 = {
+        'high_tier_duration_share': _safe_div(high_dur_ms, high_dur_ms + low_dur_ms),
+        'high_tier_uncached_share': _safe_div(high_uncached, high_uncached + low_uncached),
+        'low_tier_code_share': _safe_div(code_1_2_calls, code_1_2_calls + code_2_1_calls),
+        'high_tier_ops_share': _safe_div(ops_2_1_calls, ops_1_2_calls + ops_2_1_calls),
+        'high_tier_duration_ms': high_dur_ms,
+        'low_tier_duration_ms': low_dur_ms,
+        'high_tier_uncached_tokens': high_uncached,
+        'low_tier_uncached_tokens': low_uncached,
+        'code_1_2_calls': code_1_2_calls,
+        'code_2_1_calls': code_2_1_calls,
+        'ops_1_2_calls': ops_1_2_calls,
+        'ops_2_1_calls': ops_2_1_calls,
+        'ops_demoted_count': ops_demoted_count,
+    }
+
+    layer2 = {
+        'review_revise_rate': _safe_div(review_revise_count, review_pass_count + review_revise_count),
+        'rework_token_share': _safe_div(rework_uncached, total_uncached),
+        'rework_duration_share': _safe_div(rework_duration_ms, total_duration_ms),
+        'review_avg_uncached_tokens': statistics.mean(review_uncached_all) if review_uncached_all else None,
+        'first_review_avg_uncached_tokens': statistics.mean(first_review_uncached) if first_review_uncached else None,
+        'warm_rereview_avg_uncached_tokens': statistics.mean(warm_rereview_uncached) if warm_rereview_uncached else None,
+        'antigravity_cache_hit_rate': _safe_div(ag_cr, ag_in + ag_cr + ag_cw),
+        'escalated_median_wall_min': statistics.median(escalated_wall_mins) if escalated_wall_mins else None,
+        'escalated_p90_wall_min': _percentile(escalated_wall_mins, 90.0),
+        'escalated_mean_uncached_tokens': statistics.mean(escalated_uncached) if escalated_uncached else None,
+        'escalated_p90_handoffs': _percentile(escalated_handoffs, 90.0),
+        'light_gate_hit_rate': _safe_div(light_gates, total_gates),
+        'pure_query_gate_misfires': pure_query_gate_misfires,
+    }
+
+    layer3 = {
+        'post_review_gate_reject_rate': _safe_div(post_review_gate_reject_turns, review_pass_turns),
+        'user_followup_defect_rate': _safe_div(followup_defect_turns, closed_delivery_turns),
+        'sample_sufficient': sample_sufficient,
+        'review_pass_turns': review_pass_turns,
+        'post_review_gate_reject_turns': post_review_gate_reject_turns,
+        'closed_delivery_turns': closed_delivery_turns,
+        'delivery_turns_with_followup': delivery_turns_with_followup,
+        'followup_defect_turns': followup_defect_turns,
+    }
+
+    unit_normalized = {
+        'turns_with_changed_files': len(wall_min_per_file_vals),
+        'total_unique_changed_files': total_unique_changed_files,
+        'wall_min_per_changed_file_median': statistics.median(wall_min_per_file_vals) if wall_min_per_file_vals else None,
+        'wall_min_per_changed_file_mean': statistics.mean(wall_min_per_file_vals) if wall_min_per_file_vals else None,
+        'uncached_tokens_per_changed_file_median': statistics.median(uncached_per_file_vals) if uncached_per_file_vals else None,
+        'uncached_tokens_per_changed_file_mean': statistics.mean(uncached_per_file_vals) if uncached_per_file_vals else None,
+    }
+
+    counts = {
+        'preset_sessions': total_preset_sessions,
+        'active_sessions': len(active_sessions),
+        'turns': len(selected),
+        'escalated_turns': escalated_count,
+        'direct_2_2_turns': direct_2_2_turns,
+        'closed_delivery_turns': closed_delivery_turns,
+        'role_replies': total_role_replies,
+        'reviews': len(review_uncached_all),
+        'review_pass': review_pass_count,
+        'review_revise': review_revise_count,
+        'first_reviews': len(first_review_uncached),
+        'warm_rereviews': len(warm_rereview_uncached),
+        'gates': total_gates,
+        'light_gates': light_gates,
+        'changed_file_turns': len(wall_min_per_file_vals),
+    }
+
+    return {
+        'counts': counts,
+        'layer1_pyramid': layer1,
+        'layer2_efficiency': layer2,
+        'layer3_guardrails': layer3,
+        'unit_normalized': unit_normalized,
+    }
+
+
+# (metric_key, section, label_zh, fmt_type, direction, target, warn, target_desc)
+METRIC_SPECS: list[tuple[str, str, str, str, str, float | None, float | None, str]] = [
+    # Layer 1
+    ('high_tier_duration_share', 'layer1_pyramid', '高阶耗时占比', 'pct', 'le', 0.55, 0.65, '<= 55%'),
+    ('high_tier_uncached_share', 'layer1_pyramid', '高阶非缓存Token占比', 'pct', 'le', 0.60, 0.70, '<= 60%'),
+    ('low_tier_code_share', 'layer1_pyramid', '低阶编码分流占比 (1-2:code)', 'pct', 'ge', 0.40, 0.25, '>= 40%'),
+    ('high_tier_ops_share', 'layer1_pyramid', '高阶越级运维占比 (2-1:ops)', 'pct', 'le', 0.05, 0.12, '<= 5%'),
+    # Layer 2
+    ('review_revise_rate', 'layer2_efficiency', 'Review 打回率 (REVISE)', 'pct', 'le', 0.18, 0.25, '<= 18%'),
+    ('rework_token_share', 'layer2_efficiency', '返工非缓存Token占比', 'pct', 'le', 0.30, 0.40, '<= 30%'),
+    ('rework_duration_share', 'layer2_efficiency', '返工耗时占比', 'pct', 'le', 0.30, 0.40, '<= 30%'),
+    ('review_avg_uncached_tokens', 'layer2_efficiency', 'Review 平均非缓存Token', 'int', 'le', 55000.0, 75000.0, '<= 55,000'),
+    ('antigravity_cache_hit_rate', 'layer2_efficiency', 'Antigravity 缓存命中率', 'pct', 'ge', 0.93, 0.88, '>= 93%'),
+    ('escalated_median_wall_min', 'layer2_efficiency', '升级轮中位耗时 (min)', 'min', 'le', 40.0, 55.0, '<= 40m'),
+    ('escalated_p90_wall_min', 'layer2_efficiency', '升级轮 P90 耗时 (min)', 'min', 'le', 120.0, 160.0, '<= 120m'),
+    ('escalated_mean_uncached_tokens', 'layer2_efficiency', '升级轮均值非缓存Token', 'int', 'le', 1100000.0, 1450000.0, '<= 1,100,000'),
+    ('escalated_p90_handoffs', 'layer2_efficiency', '升级轮 P90 交接次数', 'num', 'le', 20.0, 28.0, '<= 20'),
+    ('light_gate_hit_rate', 'layer2_efficiency', '轻量门禁命中率 (light gate)', 'pct', 'info', None, None, '参考观测'),
+    ('pure_query_gate_misfires', 'layer2_efficiency', '纯问答误触发门禁数', 'int', 'le', 0.0, 2.0, '0'),
+    # Layer 3
+    ('post_review_gate_reject_rate', 'layer3_guardrails', '过审后终验打回率', 'pct', 'le_strict', 0.15, 0.22, '<= 15%'),
+    ('user_followup_defect_rate', 'layer3_guardrails', '用户追问返工/缺陷信号率', 'pct', 'defect_guard', None, None, '不劣化于基线 (<= 8%)'),
+]
+
+
+def _grade_metric(
+    key: str,
+    cur_val: float | None,
+    base_val: float | None,
+    direction: str,
+    target: float | None,
+    warn: float | None,
+) -> str:
+    if cur_val is None:
+        return '⚪'
+    if direction == 'info':
+        return '⚪'
+    if direction == 'defect_guard':
+        if base_val is not None:
+            delta = cur_val - base_val
+            if delta > 0.05 and cur_val > 0.05:
+                return '🔴'
+            if cur_val > 0.15:
+                return '🔴'
+            if cur_val <= 0.08 and delta <= 0.05:
+                return '🟢'
+            return '🟡'
+        if cur_val <= 0.08:
+            return '🟢'
+        if cur_val <= 0.15:
+            return '🟡'
+        return '🔴'
+
+    if target is None or warn is None:
+        return '⚪'
+
+    improved = False
+    if base_val is not None:
+        eps = max(1e-6, abs(base_val) * 0.03)
+        if direction in ('le', 'le_strict'):
+            improved = cur_val < base_val - eps
+        elif direction == 'ge':
+            improved = cur_val > base_val + eps
+
+    if direction in ('le', 'le_strict'):
+        if cur_val <= target:
+            return '🟢'
+        if cur_val <= warn:
+            return '🟡'
+        if direction == 'le' and improved:
+            return '🟡'
+        return '🔴'
+
+    if direction == 'ge':
+        if cur_val >= target:
+            return '🟢'
+        if cur_val >= warn:
+            return '🟡'
+        if improved:
+            return '🟡'
+        return '🔴'
+
+    return '⚪'
+
+
+def build_report(
+    current: dict[str, Any],
+    baseline: dict[str, Any] | None,
+    *,
+    db_path: str,
+    preset: str,
+    cur_start: float,
+    cur_end: float,
+    base_start: float | None,
+    base_end: float | None,
+) -> dict[str, Any]:
+    """Assemble full structured comparison, traffic-light grades, and overall verdict."""
+    grades: dict[str, str] = {}
+    comparison: dict[str, dict[str, Any]] = {}
+
+    for key, section, label_zh, fmt_type, direction, target, warn, target_desc in METRIC_SPECS:
+        cur_val = current[section].get(key)
+        base_val = baseline[section].get(key) if baseline is not None else None
+        grade = _grade_metric(key, cur_val, base_val, direction, target, warn)
+        grades[key] = grade
+
+        delta = (cur_val - base_val) if (cur_val is not None and base_val is not None) else None
+        pct_change = ((delta / base_val) if (delta is not None and base_val not in (None, 0)) else None)
+        comparison[key] = {
+            'section': section,
+            'label': label_zh,
+            'format': fmt_type,
+            'current': cur_val,
+            'baseline': base_val,
+            'delta': delta,
+            'pct_change': pct_change,
+            'target': target_desc,
+            'grade': grade,
+        }
+
+    # Unit-normalized comparisons (informational / directional)
+    unit_keys = (
+        ('wall_min_per_changed_file_median', '每变更文件耗时 中位数 (min)', 'min'),
+        ('wall_min_per_changed_file_mean', '每变更文件耗时 均值 (min)', 'min'),
+        ('uncached_tokens_per_changed_file_median', '每变更文件非缓存Token 中位数', 'int'),
+        ('uncached_tokens_per_changed_file_mean', '每变更文件非缓存Token 均值', 'int'),
+    )
+    for key, label_zh, fmt_type in unit_keys:
+        cur_val = current['unit_normalized'].get(key)
+        base_val = baseline['unit_normalized'].get(key) if baseline is not None else None
+        delta = (cur_val - base_val) if (cur_val is not None and base_val is not None) else None
+        pct_change = ((delta / base_val) if (delta is not None and base_val not in (None, 0)) else None)
+        comparison[key] = {
+            'section': 'unit_normalized',
+            'label': label_zh,
+            'format': fmt_type,
+            'current': cur_val,
+            'baseline': base_val,
+            'delta': delta,
+            'pct_change': pct_change,
+            'target': '越低越好 (归一化)',
+            'grade': '⚪',
+        }
+
+    sample_sufficient = bool(current['layer3_guardrails']['sample_sufficient'])
+    escalated_turns = int(current['counts']['escalated_turns'])
+
+    l3_red = [
+        k for k in ('post_review_gate_reject_rate', 'user_followup_defect_rate')
+        if grades.get(k) == '🔴'
+    ]
+    l12_red = [
+        k for k, _, _, _, _, _, _, _ in METRIC_SPECS
+        if k not in ('post_review_gate_reject_rate', 'user_followup_defect_rate')
+        and grades.get(k) == '🔴'
+    ]
+    l12_yellow = [
+        k for k, _, _, _, _, _, _, _ in METRIC_SPECS
+        if k not in ('post_review_gate_reject_rate', 'user_followup_defect_rate')
+        and grades.get(k) == '🟡'
+    ]
+
+    notice = None
+    if not sample_sufficient:
+        notice = (
+            f'🟡 样本积累中：当前窗口升级轮数为 {escalated_turns}（达标阈值 >= {MIN_ESCALATED_SAMPLE}），'
+            '统计置信度有限，结论仅供参考。'
+        )
+
+    if l3_red:
+        verdict_code = 'guardrail_alert'
+        verdict_label = '🔴 质量红线告警'
+        reasons = [f"质量红线触发: {', '.join(l3_red)}"]
+    elif not sample_sufficient:
+        verdict_code = 'insufficient_sample'
+        verdict_label = '🟡 样本不足（仅供参考）'
+        reasons = [f'escalated_turns={escalated_turns} < {MIN_ESCALATED_SAMPLE}']
+    elif l12_red or l12_yellow:
+        verdict_code = 'needs_convergence'
+        verdict_label = '🔴 结构/效率待收敛' if l12_red else '🟡 结构/效率待收敛'
+        reasons = []
+        if l12_red:
+            reasons.append(f"未达标红灯项: {', '.join(l12_red)}")
+        if l12_yellow:
+            reasons.append(f"预警/收敛中项: {', '.join(l12_yellow)}")
+    else:
+        verdict_code = 'passed'
+        verdict_label = '🟢 达标通过'
+        reasons = ['全部已评估结构、效率与质量指标均达标']
+
+    return {
+        'db_path': os.path.abspath(os.path.expanduser(db_path)),
+        'preset': preset,
+        'generated_at': time.time(),
+        'windows': {
+            'current': {
+                'start': cur_start,
+                'end': cur_end,
+                'start_iso': format_timestamp(cur_start),
+                'end_iso': format_timestamp(cur_end),
+            },
+            'baseline': (
+                {
+                    'start': base_start,
+                    'end': base_end,
+                    'start_iso': format_timestamp(base_start),
+                    'end_iso': format_timestamp(base_end),
+                }
+                if baseline is not None and base_start is not None and base_end is not None
+                else None
+            ),
+        },
+        'current': current,
+        'baseline': baseline,
+        'comparison': comparison,
+        'grades': grades,
+        'verdict': {
+            'code': verdict_code,
+            'label': verdict_label,
+            'sample_sufficient': sample_sufficient,
+            'notice': notice,
+            'reasons': reasons,
+        },
+    }
+
+
+def _fmt_val(val: float | None, fmt_type: str) -> str:
+    if val is None:
+        return '-'
+    if fmt_type == 'pct':
+        return f'{val * 100:.1f}%'
+    if fmt_type == 'min':
+        return f'{val:.1f}m'
+    if fmt_type == 'int':
+        return f'{round(val):,}'
+    return f'{val:.1f}'
+
+
+def _fmt_delta(delta: float | None, fmt_type: str) -> str:
+    if delta is None:
+        return '-'
+    sign = '+' if delta > 0 else ''
+    if fmt_type == 'pct':
+        return f'{sign}{delta * 100:.1f}pp'
+    if fmt_type == 'min':
+        return f'{sign}{delta:.1f}m'
+    if fmt_type == 'int':
+        return f'{sign}{round(delta):,}'
+    return f'{sign}{delta:.1f}'
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Render report dict into a human-readable Chinese Markdown scorecard."""
+    cur_win = report['windows']['current']
+    base_win = report['windows']['baseline']
+    cur_cnt = report['current']['counts']
+    verdict = report['verdict']
+    comp = report['comparison']
+
+    lines: list[str] = [
+        f"# 多 Agent 编队健康度评估报告 ({report['preset']})",
+        '',
+        f"- **综合结论**: {verdict['label']}",
+        f"- **当前窗口**: `{cur_win['start_iso']}` ~ `{cur_win['end_iso']}` "
+        f"(轮次 {cur_cnt['turns']} | 升级轮 {cur_cnt['escalated_turns']} | "
+        f"2-2直答 {cur_cnt['direct_2_2_turns']} | 回复 {cur_cnt['role_replies']} | "
+        f"变更轮 {cur_cnt['changed_file_turns']})",
+    ]
+    if base_win is not None and report['baseline'] is not None:
+        base_cnt = report['baseline']['counts']
+        lines.append(
+            f"- **对比基线**: `{base_win['start_iso']}` ~ `{base_win['end_iso']}` "
+            f"(轮次 {base_cnt['turns']} | 升级轮 {base_cnt['escalated_turns']} | "
+            f"变更轮 {base_cnt['changed_file_turns']})"
+        )
+    else:
+        lines.append('- **对比基线**: 未启用 (`--baseline-hours 0`)')
+
+    if verdict['notice']:
+        lines.append(f"- **样本提示**: {verdict['notice']}")
+    if verdict['reasons']:
+        lines.append(f"- **判定依据**: {'; '.join(verdict['reasons'])}")
+
+    def _append_section(title: str, keys: list[str]) -> None:
+        lines.extend([
+            '',
+            f'## {title}',
+            '',
+            '| 指标 | 当前值 | 基线值 | 变化 | 目标 | 状态 |',
+            '|---|---:|---:|---:|---|:---:|',
+        ])
+        for k in keys:
+            item = comp[k]
+            fmt = item['format']
+            lines.append(
+                f"| {item['label']} | {_fmt_val(item['current'], fmt)} | "
+                f"{_fmt_val(item['baseline'], fmt)} | {_fmt_delta(item['delta'], fmt)} | "
+                f"{item['target']} | {item['grade']} |"
+            )
+
+    _append_section(
+        'Layer 1 — 正金字塔结构健康度',
+        ['high_tier_duration_share', 'high_tier_uncached_share', 'low_tier_code_share', 'high_tier_ops_share'],
+    )
+    l1 = report['current']['layer1_pyramid']
+    if l1['ops_demoted_count']:
+        lines.append(f"\n> ℹ️ 运维自动降阶记录 (`ops_demoted_from`): {l1['ops_demoted_count']} 次")
+
+    _append_section(
+        'Layer 2 — 效率与四支柱指标',
+        [
+            'review_revise_rate',
+            'rework_token_share',
+            'rework_duration_share',
+            'review_avg_uncached_tokens',
+            'antigravity_cache_hit_rate',
+            'escalated_median_wall_min',
+            'escalated_p90_wall_min',
+            'escalated_mean_uncached_tokens',
+            'escalated_p90_handoffs',
+            'light_gate_hit_rate',
+            'pure_query_gate_misfires',
+        ],
+    )
+    l2 = report['current']['layer2_efficiency']
+    if l2['first_review_avg_uncached_tokens'] is not None or l2['warm_rereview_avg_uncached_tokens'] is not None:
+        lines.append(
+            f"\n> Review 拆分 (`review_warm_reuse`): 首次 Review 均值 "
+            f"`{_fmt_val(l2['first_review_avg_uncached_tokens'], 'int')}` "
+            f"({cur_cnt['first_reviews']} 次) vs 热复用重审均值 "
+            f"`{_fmt_val(l2['warm_rereview_avg_uncached_tokens'], 'int')}` "
+            f"({cur_cnt['warm_rereviews']} 次)"
+        )
+
+    _append_section(
+        'Layer 3 — 质量防放水红线',
+        ['post_review_gate_reject_rate', 'user_followup_defect_rate'],
+    )
+    l3 = report['current']['layer3_guardrails']
+    lines.append(
+        f"\n> 样本充足度 (`sample_sufficient`): `{'是' if l3['sample_sufficient'] else '否'}` "
+        f"(升级轮 {cur_cnt['escalated_turns']}/{MIN_ESCALATED_SAMPLE}；"
+        f"过审后打回 {l3['post_review_gate_reject_turns']}/{l3['review_pass_turns']}；"
+        f"追问缺陷 {l3['followup_defect_turns']}/{l3['closed_delivery_turns']})"
+    )
+
+    _append_section(
+        '单位产出归一化（按变更文件数）',
+        [
+            'wall_min_per_changed_file_median',
+            'wall_min_per_changed_file_mean',
+            'uncached_tokens_per_changed_file_median',
+            'uncached_tokens_per_changed_file_mean',
+        ],
+    )
+
+    return '\n'.join(lines) + '\n'
+
+
+def resolve_windows(
+    *,
+    window_hours: float,
+    baseline_hours: float,
+    now_str: str | None = None,
+    current_start_str: str | None = None,
+    current_end_str: str | None = None,
+    baseline_start_str: str | None = None,
+    baseline_end_str: str | None = None,
+) -> tuple[float, float, float | None, float | None]:
+    """Resolve current and optional baseline unix timestamp ranges."""
+    now_ts = parse_timestamp(now_str) if now_str else time.time()
+    assert now_ts is not None
+
+    cur_end = parse_timestamp(current_end_str) if current_end_str else now_ts
+    assert cur_end is not None
+    cur_start = (
+        parse_timestamp(current_start_str)
+        if current_start_str
+        else cur_end - max(0.0, float(window_hours)) * 3600.0
+    )
+    assert cur_start is not None
+
+    has_explicit_base = bool(baseline_start_str or baseline_end_str)
+    if float(baseline_hours) <= 0.0 and not has_explicit_base:
+        return cur_start, cur_end, None, None
+
+    base_end = parse_timestamp(baseline_end_str) if baseline_end_str else cur_start
+    assert base_end is not None
+    base_start = (
+        parse_timestamp(baseline_start_str)
+        if baseline_start_str
+        else base_end - max(0.0, float(baseline_hours)) * 3600.0
+    )
+    assert base_start is not None
+    return cur_start, cur_end, base_start, base_end
+
+
+def run_evaluation(
+    *,
+    db_path: str = DEFAULT_DB_PATH,
+    preset: str = 'tiered-dev',
+    window_hours: float = 24.0,
+    baseline_hours: float = 24.0,
+    now_str: str | None = None,
+    current_start_str: str | None = None,
+    current_end_str: str | None = None,
+    baseline_start_str: str | None = None,
+    baseline_end_str: str | None = None,
+) -> dict[str, Any]:
+    """Execute read-only DB load and return full structured evaluation report."""
+    cur_start, cur_end, base_start, base_end = resolve_windows(
+        window_hours=window_hours,
+        baseline_hours=baseline_hours,
+        now_str=now_str,
+        current_start_str=current_start_str,
+        current_end_str=current_end_str,
+        baseline_start_str=baseline_start_str,
+        baseline_end_str=baseline_end_str,
+    )
+
+    conn = open_readonly_db(db_path)
+    try:
+        total_sessions, turns = load_session_turns(conn, preset=preset)
+    finally:
+        conn.close()
+
+    current = evaluate_window(
+        turns,
+        cur_start,
+        cur_end,
+        inclusive_end=True,
+        total_preset_sessions=total_sessions,
+    )
+    baseline = None
+    if base_start is not None and base_end is not None:
+        baseline = evaluate_window(
+            turns,
+            base_start,
+            base_end,
+            inclusive_end=(base_end != cur_start),
+            total_preset_sessions=total_sessions,
+        )
+
+    return build_report(
+        current,
+        baseline,
+        db_path=db_path,
+        preset=preset,
+        cur_start=cur_start,
+        cur_end=cur_end,
+        base_start=base_start,
+        base_end=base_end,
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description='1-click read-only multi-agent team health evaluation & comparison',
+    )
+    parser.add_argument('--db', default=DEFAULT_DB_PATH, help='Path to teams.sqlite3')
+    parser.add_argument('--preset', default='tiered-dev', help='Preset ID filter (or "all")')
+    parser.add_argument('--window-hours', type=float, default=24.0, help='Current window hours')
+    parser.add_argument(
+        '--baseline-hours',
+        type=float,
+        default=24.0,
+        help='Preceding baseline window hours (0 to skip)',
+    )
+    parser.add_argument('--now', default=None, help='Override current reference time (ISO-8601)')
+    parser.add_argument('--current-start', default=None, help='Override current window start (ISO-8601)')
+    parser.add_argument('--current-end', default=None, help='Override current window end (ISO-8601)')
+    parser.add_argument('--baseline-start', default=None, help='Override baseline window start (ISO-8601)')
+    parser.add_argument('--baseline-end', default=None, help='Override baseline window end (ISO-8601)')
+    parser.add_argument(
+        '--format',
+        choices=('markdown', 'json'),
+        default='markdown',
+        help='Output format (markdown or json)',
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        report = run_evaluation(
+            db_path=args.db,
+            preset=args.preset,
+            window_hours=args.window_hours,
+            baseline_hours=args.baseline_hours,
+            now_str=args.now,
+            current_start_str=args.current_start,
+            current_end_str=args.current_end,
+            baseline_start_str=args.baseline_start,
+            baseline_end_str=args.baseline_end,
+        )
+    except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
+        print(f'Error: {exc}', file=sys.stderr)
+        return 2
+
+    if args.format == 'json':
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render_markdown(report), end='')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

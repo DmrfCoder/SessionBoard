@@ -251,7 +251,7 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
       }
     }
   }
-  enhanceMarkdownCodeBlocks(element,{inPreview,sessionId:previewSid,foldPrefix:options.foldPrefix||''});
+  enhanceMarkdownCodeBlocks(element,{inPreview,sessionId:previewSid,foldPrefix:options.foldPrefix||'',source});
   if(vis.visualizations.length)mountCodexVisualizations(element,vis.visualizations,previewSid);
 }
 
@@ -666,12 +666,24 @@ function mountCodexVisualizations(element,visualizations,sid){
 }
 
 const MERMAID_VIEW_CACHE_MAX=128;
+const MERMAID_STREAM_DELAY=180;
 const mermaidViewCache=new Map();
+const mermaidStreamTimers=new Map();
+
+function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
+  if(inPreview)return false;
+  if(!sessionId||typeof selected==='undefined'||selected!==sessionId||typeof serverMessages==='undefined'||
+    typeof tasks==='undefined'||typeof conversationIsRunning!=='function')return false;
+  const latest=serverMessages.findLast(item=>item.kind!=='compaction');
+  if(latest?.role!=='assistant'||latest.text!==source)return false;
+  const task=tasks.find(item=>item.session_id===sessionId);
+  return conversationIsRunning(task,typeof followup!=='undefined'?followup?.status:null);
+}
 
 function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey}){
-  const {dataUrl,width,height}=rendered;
-  const altText=uiText('codeBlock.mermaidAlt','Mermaid 流程图预览');
-  const zoomLabel=uiText('codeBlock.mermaidZoomAria','放大查看流程图');
+  const {dataUrl,width,height,diagramLabel}=rendered;
+  const altText=uiText('codeBlock.mermaidAlt','Mermaid 图表预览');
+  const zoomLabel=uiText('codeBlock.mermaidZoomAria','放大查看图表');
   const zoom=event=>{
     event.preventDefault();
     event.stopPropagation();
@@ -679,6 +691,16 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   };
   const stage=document.createElement('div');
   stage.className='mermaid-preview-stage';
+  const ratio=width/Math.max(1,height);
+  if(width>=720&&ratio>=1.7)stage.classList.add('is-wide-diagram');
+  let scrollHint;
+  if(width>=1200&&ratio>=2.2){
+    stage.classList.add('is-ultra-wide-diagram');
+    scrollHint=document.createElement('div');
+    scrollHint.className='mermaid-mobile-scroll-hint';
+    scrollHint.textContent=uiText('codeBlock.mermaidScrollHint','左右滑动查看 · 点图放大');
+    wrap.insertBefore(scrollHint,pre);
+  }
   const trigger=document.createElement('button');
   trigger.type='button';
   trigger.className='mermaid-preview-trigger';
@@ -700,7 +722,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   const viewSwitch=document.createElement('div');
   viewSwitch.className='mermaid-view-switch';
   viewSwitch.setAttribute('role','group');
-  viewSwitch.setAttribute('aria-label',uiText('codeBlock.mermaidViewSwitchAria','切换流程图预览与源码'));
+  viewSwitch.setAttribute('aria-label',uiText('codeBlock.mermaidViewSwitchAria','切换图表预览与源码'));
   const zoomBtn=document.createElement('button');
   zoomBtn.type='button';
   zoomBtn.className='mermaid-zoom-btn';
@@ -709,7 +731,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   zoomBtn.addEventListener('click',zoom);
   actions.append(viewSwitch,zoomBtn,copyBtn);
   bar.append(actions);
-  langLabel.textContent=uiText('codeBlock.mermaidLang','mermaid · 流程图');
+  langLabel.textContent=diagramLabel?'mermaid · '+diagramLabel:uiText('codeBlock.mermaidLang','mermaid · 图表');
   wrap.classList.add('has-mermaid-preview');
 
   const viewButtons=new Map();
@@ -718,6 +740,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
     wrap.classList.toggle('is-mermaid-preview',isPreview);
     wrap.dataset.mermaidView=view;
     stage.hidden=!isPreview;
+    if(scrollHint)scrollHint.hidden=!isPreview;
     pre.hidden=isPreview;
     zoomBtn.hidden=!isPreview;
     if(foldBtn)foldBtn.hidden=isPreview;
@@ -752,6 +775,8 @@ function enhanceMarkdownCodeBlocks(element,options={}){
   if(typeof document==='undefined'||typeof element?.querySelectorAll!=='function')return;
   const foldLimit=typeof CODE_FOLD_LINES==='number'?CODE_FOLD_LINES:28;
   const pres=[...element.querySelectorAll('pre')];
+  const delayedMermaidRenders=[];
+  let streaming;
   for(const [index,pre] of pres.entries()){
     if(!pre||pre.dataset?.codeEnhanced==='1')continue;
     const parent=pre.parentNode;
@@ -819,17 +844,38 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     }
     const language=lang.toLowerCase();
     if(language!=='mermaid'&&language!=='mmd')continue;
-    let rendered;
-    try{
-      if(typeof Tatai==='undefined'||typeof Tatai?.mermaid?.render!=='function')continue;
-      rendered=Tatai.mermaid.render(rawCode)
-    }catch{
-      continue
-    }
-    if(rendered?.ok&&rendered.dataUrl){
-      const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-      mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey})
-    }
+    const mermaid=typeof Tatai!=='undefined'?Tatai?.mermaid:null;
+    if(typeof mermaid?.render!=='function')continue;
+    const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
+    const mount=rendered=>{
+      if(rendered?.ok&&rendered.dataUrl&&!wrap.classList.contains('has-mermaid-preview')){
+        mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey});
+      }
+    };
+    const render=()=>{
+      try{
+        const rendered=mermaid.render(rawCode);
+        if(typeof rendered?.then==='function'){
+          Promise.resolve(rendered).then(result=>{
+            if(wrap.isConnected)mount(result);
+          }).catch(()=>{});
+        }else mount(rendered);
+      }catch{/* Keep the code visible if the diagram cannot be rendered. */}
+    };
+    const cached=mermaid.getCached?.(rawCode);
+    if(cached){mount(cached);continue}
+    streaming??=isStreamingMermaidMarkdown(options);
+    if(streaming)delayedMermaidRenders.push(()=>{if(wrap.isConnected)render()});
+    else render();
+  }
+  if(delayedMermaidRenders.length){
+    const messageKey=options.foldPrefix?.match(/:(?:msg|proc):server-\d+(?:-\d+)?:/)?.[0]||'';
+    const key=(options.sessionId||'')+messageKey;
+    clearTimeout(mermaidStreamTimers.get(key));
+    mermaidStreamTimers.set(key,setTimeout(()=>{
+      mermaidStreamTimers.delete(key);
+      for(const render of delayedMermaidRenders)render();
+    },MERMAID_STREAM_DELAY));
   }
 }
 

@@ -82,6 +82,7 @@
 .code-block-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
 .code-block-wrap.has-mermaid-preview{--mermaid-control-bg:#222630;--mermaid-control-border:#42495B;--mermaid-control-hover:#2D3240;--mermaid-control-text:#E4E4E7;--mermaid-active-bg:#42495B;--mermaid-active-text:#fff;--mermaid-focus:#93C5FD}
 .has-mermaid-preview .code-block-bar{flex-wrap:wrap}
+.has-mermaid-preview .code-block-lang{text-transform:none}
 .has-mermaid-preview .code-block-actions .code-copy-btn{min-height:26px;white-space:nowrap}
 .code-block-wrap.is-mermaid-preview{--mermaid-control-bg:var(--bg-surface);--mermaid-control-border:var(--border-strong);--mermaid-control-hover:var(--bg-hover);--mermaid-control-text:var(--text-secondary);--mermaid-active-bg:var(--text-primary);--mermaid-active-text:#fff;--mermaid-focus:var(--status-run);background:var(--bg-surface);border-color:var(--border-default);border-radius:12px;box-shadow:var(--shadow-sm)}
 .is-mermaid-preview .code-block-bar{background:var(--bg-canvas);border-color:var(--border-default)}
@@ -93,6 +94,8 @@
 .mermaid-view-btn.is-active{background:var(--mermaid-active-bg);color:var(--mermaid-active-text)}
 .is-mermaid-preview .code-copy-btn:not(.copied){background:var(--mermaid-control-bg);border-color:var(--mermaid-control-border);color:var(--mermaid-control-text)}
 .has-mermaid-preview button:focus-visible{outline:2px solid var(--mermaid-focus);outline-offset:2px}
+.mermaid-sandbox-frame{position:fixed;width:1px;height:1px;border:0;opacity:0;pointer-events:none;left:-9999px;top:-9999px}
+.mermaid-mobile-scroll-hint{display:none}
 .mermaid-preview-stage{padding:14px;overflow-x:auto;text-align:center;background:var(--bg-surface)}
 .mermaid-preview-trigger{display:inline-block;vertical-align:top;max-width:100%;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
 .mermaid-preview-img{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:8px}
@@ -151,6 +154,10 @@
   .has-mermaid-preview .code-block-actions{gap:4px}
   .mermaid-view-btn,.mermaid-zoom-btn,.has-mermaid-preview .code-block-actions .code-copy-btn{padding-inline:6px}
   .mermaid-preview-stage{padding:8px}
+  .mermaid-mobile-scroll-hint{display:block;padding:6px 8px 0;font-size:11px;color:var(--text-secondary)}
+  .mermaid-preview-stage.is-wide-diagram{--mermaid-mobile-width:640px;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;text-align:left}
+  .mermaid-preview-stage.is-ultra-wide-diagram{--mermaid-mobile-width:880px}
+  .mermaid-preview-stage.is-wide-diagram :is(.mermaid-preview-trigger,.mermaid-preview-img){min-width:var(--mermaid-mobile-width)}
   .chat-search-bar{padding:8px 12px;flex-wrap:wrap}
   .chat-search-bar input{max-width:none;font-size:16px;height:34px}
   .tool-step{flex-wrap:wrap}

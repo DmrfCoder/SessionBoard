@@ -5,6 +5,7 @@
 import {fetchTeamsCatalog, saveTeamsCatalog} from './api.js';
 import {clear, el, noticeBox} from './dom.js';
 import {defaultFinalGate, renderFinalGateEditor} from './final-gate.js';
+import {defaultResearchRoute, renderResearchRouteEditor} from './research-route.js';
 
 const COLOR_OPTIONS = [
   ['#2563eb', '皇家蓝'],
@@ -820,6 +821,7 @@ export function createTeamsTab({net, doc, onNotify}) {
                 max_revisions: 2,
                 max_role_cycles: 3,
                 final_gate: defaultFinalGate(),
+                research_route: defaultResearchRoute(),
                 roles: [makeBlankRole(1), makeBlankRole(2)],
               });
               activePresetIdx = presets.length - 1;
@@ -1063,6 +1065,7 @@ export function createTeamsTab({net, doc, onNotify}) {
     );
     if (active.mode === 'dynamic') {
       metaCard.append(renderFinalGateEditor(doc, active, () => { dirty = true; }));
+      metaCard.append(renderResearchRouteEditor(doc, active, () => { dirty = true; }));
     }
     rootEl.append(metaCard);
 

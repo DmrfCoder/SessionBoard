@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from scripts import project_groups
 from tatai.core import worktree
+from tatai.storage import prune_ephemeral_files, upsert_observed_sessions
 from tatai.storage.stores import get_worktree_store
 
 
@@ -64,7 +65,298 @@ class GitWorktreeFixture(unittest.TestCase):
         }
 
 
+class MainAutoCommitTests(GitWorktreeFixture):
+    def test_full_commit_adds_modifies_and_removes_files_without_pushing(self):
+        removed = self.repo / 'removed.txt'
+        removed.write_text('previous version\n')
+        before = self.commit(self.repo, 'add file to be removed')
+        remote = self.root / 'remote.git'
+        self.git(self.root, 'clone', '--bare', str(self.repo), str(remote))
+        self.git(self.repo, 'remote', 'add', 'origin', str(remote))
+        remote_refs = self.git(remote, 'show-ref').stdout
+        hook = self.repo / '.git' / 'hooks' / 'pre-push'
+        hook.write_text('#!/bin/sh\ntouch .git/pre-push-called\nexit 1\n')
+        hook.chmod(0o755)
+
+        removed.unlink()
+        (self.repo / 'example.txt').write_text('deployed version\n')
+        (self.repo / 'added.txt').write_text('new file\n')
+        result = worktree.auto_commit_main_after_deploy(self.repo, expected_branch='main', store=self.store)
+
+        self.assertTrue(result['ok'], result)
+        self.assertEqual((result['state'], result['branch'], result['file_count'], result['pushed']),
+                         ('committed', 'main', 3, False))
+        self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip(), result['commit'])
+        self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD^').stdout.strip(), before)
+        self.assertEqual(self.git(self.repo, 'log', '-1', '--format=%s').stdout.strip(),
+                         'chore(deploy): align main after full deployment (main)')
+        self.assertEqual(self.git(self.repo, 'diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD').stdout,
+                         'A\tadded.txt\nM\texample.txt\nD\tremoved.txt\n')
+        self.assertEqual(worktree.dirty_files(self.repo), [])
+        self.assertEqual(self.git(remote, 'show-ref').stdout, remote_refs)
+        self.assertFalse((self.repo / '.git' / 'pre-push-called').exists())
+
+    def test_clean_or_no_net_change_skips_without_an_empty_commit(self):
+        before = self.snapshot()
+        result = worktree.auto_commit_main_after_deploy(self.repo, store=self.store)
+        self.assertEqual((result['ok'], result['state'], result['reason'], result['commit'], result['pushed']),
+                         (True, 'skipped', 'clean', before['main'].strip(), False))
+        self.assertEqual(self.snapshot(), before)
+
+        tracked = self.repo / 'example.txt'
+        tracked.write_text('intermediate staged content\n')
+        self.git(self.repo, 'add', 'example.txt')
+        tracked.write_bytes(before['tracked'])
+        self.assertTrue(worktree.dirty_files(self.repo))
+        self.assertEqual(worktree.auto_commit_main_after_deploy(self.repo, store=self.store), result)
+        self.assertEqual(worktree.dirty_files(self.repo), [])
+
+    def test_busy_main_skips_before_scanning_and_keeps_checkout_untouched(self):
+        (self.repo / 'example.txt').write_text('another session is writing\n')
+        before = self.snapshot()
+        with patch.object(worktree, 'scan_unsafe_main_commit_files') as scan:
+            result = worktree.auto_commit_main_after_deploy(
+                self.repo, active_main_fn=lambda root: ['other'] if root == str(self.repo) else [], store=self.store,
+            )
+        self.assertEqual((result['ok'], result['state'], result['blocker'], result['branch'], result['pushed']),
+                         (False, 'blocked', 'main_checkout_busy', 'main', False))
+        scan.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_git_operations_wrong_branch_and_detached_head_block_commit(self):
+        (self.repo / 'example.txt').write_text('pending\n')
+        marker = self.repo / '.git' / 'MERGE_HEAD'
+        marker.write_text(self.git(self.repo, 'rev-parse', 'HEAD').stdout)
+        operation = worktree.auto_commit_main_after_deploy(self.repo, expected_branch='other', store=self.store)
+        self.assertEqual(operation['blocker'], 'main_operation_in_progress')
+        marker.unlink()
+        mismatch = worktree.auto_commit_main_after_deploy(self.repo, expected_branch='other', store=self.store)
+        self.assertEqual((mismatch['blocker'], mismatch['branch']), ('branch_mismatch', 'main'))
+        self.git(self.repo, 'checkout', '--detach')
+        before = self.snapshot()
+        detached = worktree.auto_commit_main_after_deploy(self.repo, store=self.store)
+        self.assertEqual((detached['blocker'], detached['branch']), ('branch_mismatch', None))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_unsafe_scan_blocks_entire_commit_without_touching_worktree_or_index(self):
+        files = ('.env', '.env.local', '.env.example', '.env.sample', '.env.template', 'nested/private.pem',
+                 'nested/id_ed25519', 'nested/cloud-credentials.json', 'nested/client-secret.yaml', '.npmrc',
+                 '.ui-audit/screens/screenshot.png', 'build/cache', 'dist/package', '.data/state',
+                 'nested/__pycache__/cache', 'nested/cached.pyc', 'nested/test_security_audit.py',
+                 'nested/secrets_helper.py')
+        for name in files:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'fixture\n')
+        large_path = self.repo / 'nested' / 'large.dat'
+        with large_path.open('wb') as large:
+            large.truncate(worktree.DEFAULT_AUTO_COMMIT_MAX_UNTRACKED_BYTES + 1)
+        (self.repo / 'large-link').symlink_to(large_path)
+        self.git(self.repo, 'add', '-f', '--', 'nested/private.pem')
+        before = self.snapshot()
+        before_status = worktree.dirty_files(self.repo)
+
+        scan = worktree.scan_unsafe_main_commit_files(self.repo)
+        self.assertTrue(scan['has_changes'])
+        self.assertFalse(scan['safe'])
+        self.assertEqual(scan['dirty_count'], len(files) + 2)
+        expected = {
+            'unsafe_secret_files': ['.env', '.env.local', '.npmrc', 'nested/private.pem', 'nested/id_ed25519',
+                                    'nested/cloud-credentials.json', 'nested/client-secret.yaml'],
+            'unignored_artifact_dirs': ['.ui-audit/screens/screenshot.png', 'build/cache', 'dist/package',
+                                        '.data/state', 'nested/__pycache__/cache', 'nested/cached.pyc'],
+            'oversized_untracked_files': ['nested/large.dat'],
+        }
+        for kind, paths in expected.items():
+            self.assertCountEqual(scan['details'][kind], paths)
+        result = worktree.auto_commit_main_after_deploy(self.repo, store=self.store)
+        self.assertEqual((result['state'], result['blocker'], result['blockers'], result['pushed']),
+                         ('blocked', 'unsafe_secret_files', list(expected), False))
+        self.assertEqual(result['flagged_files'], scan['flagged_files'])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(worktree.dirty_files(self.repo), before_status)
+
+    def test_scan_uses_rename_destinations_and_ignores_deletions(self):
+        existing = self.repo / 'legacy-secret.txt'
+        existing.write_text('rename source\n')
+        (self.repo / 'old.pem').write_text('deleted from worktree\n')
+        (self.repo / 'old.key').write_text('deleted from index\n')
+        self.commit(self.repo, 'legacy tracked files')
+        self.git(self.repo, 'config', 'status.renames', 'true')
+        self.git(self.repo, 'mv', 'legacy-secret.txt', 'renamed\n你好.txt')
+        self.git(self.repo, 'mv', 'example.txt', 'new.key')
+        self.git(self.repo, 'rm', 'old.key')
+        (self.repo / 'old.pem').unlink()
+        scan = worktree.scan_unsafe_main_commit_files(self.repo)
+        self.assertEqual(scan['dirty_count'], 4)
+        self.assertEqual(scan['flagged_files'], ['new.key'])
+        self.assertEqual(scan['details']['unsafe_secret_files'], ['new.key'])
+
+    def test_hook_failure_restores_original_index_including_partially_staged_changes(self):
+        tracked = self.repo / 'example.txt'
+        tracked.write_text('previously staged version\n')
+        self.git(self.repo, 'add', 'example.txt')
+        tracked.write_text('working version\n')
+        pending = self.repo / 'pending.txt'
+        pending.write_text('untracked change\n')
+        hook = self.repo / '.git' / 'hooks' / 'pre-commit'
+        hook.write_text('#!/bin/sh\ntouch .git/pre-commit-called\nexit 1\n')
+        hook.chmod(0o755)
+        before = self.snapshot()
+
+        result = worktree.auto_commit_main_after_deploy(self.repo, store=self.store)
+
+        self.assertEqual((result['ok'], result['state'], result['blocker'], result['pushed']),
+                         (False, 'blocked', 'commit_failed', False))
+        self.assertTrue((self.repo / '.git' / 'pre-commit-called').exists())
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.git(self.repo, 'show', ':example.txt').stdout, 'previously staged version\n')
+        self.assertEqual(pending.read_text(), 'untracked change\n')
+
+
 class WorktreeCoreTests(GitWorktreeFixture):
+    def test_worktree_settings_persist_and_reject_non_boolean_values(self):
+        merge = 'auto_merge_on_complete'
+        commit = 'auto_commit_main_after_deploy'
+        self.assertEqual(self.store.get_settings(), {merge: True, commit: True})
+        self.assertEqual(self.store.set_settings({merge: False}), {merge: False, commit: True})
+        self.assertEqual(self.store.set_settings({commit: False}), {merge: False, commit: False})
+        self.assertEqual(self.store.set_settings({merge: True, commit: False}), {merge: True, commit: False})
+        for key in (merge, commit):
+            for invalid in (None, 0, 1, 'false', [], {}):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    self.store.set_settings({key: invalid})
+        with self.assertRaises(ValueError):
+            self.store.set_settings({merge: False, 'unknown': True})
+        self.assertEqual(get_worktree_store(self.data).get_settings(), {merge: True, commit: False})
+
+    def test_auto_merge_no_changes_and_disabled_recheck_do_not_commit(self):
+        row, path = self.create()
+        self.assertIs(row['meta']['auto_merge_on_complete'], True)
+        before = self.snapshot()
+        skip = worktree.auto_merge_worktree(row, store=self.store, active_main_fn=lambda root: [root])
+        self.assertEqual((skip['state'], skip['reason']), ('skipped', 'no_changes'))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(worktree._commit(path, 'HEAD'), row['base_commit'])
+        self.store.update_worktree_meta(row['session_id'], {'auto_merge_on_complete': False})
+        (path / 'pending.txt').write_text('pending\n')
+        skip = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual((skip['state'], skip['reason']), ('skipped', 'disabled'))
+        self.assertEqual(worktree._commit(path, 'HEAD'), row['base_commit'])
+        self.assertEqual(worktree.dirty_files(path), ['pending.txt'])
+
+    def test_auto_merge_saves_changes_and_keeps_checkout_for_another_turn(self):
+        row, path = self.create()
+        for idx in (1, 2):
+            (path / 'example.txt').write_text(f'turn {idx}\n')
+            (path / 'added.txt').write_text(f'untracked or modified in turn {idx}\n')
+            merged = worktree.auto_merge_worktree(row, store=self.store)
+            self.assertTrue(merged['ok'], merged)
+            self.assertEqual((merged['state'], merged['merge_mode_used'], merged['auto_committed']),
+                             ('merged', 'ff-only', True))
+            self.assertEqual((merged['status'], merged['blockers'], merged['conflict_files']), ('merged', [], []))
+            self.assertEqual((self.repo / 'example.txt').read_text(), f'turn {idx}\n')
+            self.assertEqual(worktree._commit(self.repo, 'HEAD'), merged['merged_commit'])
+            self.assertEqual(worktree._commit(path, 'HEAD'), merged['merged_head'])
+            self.assertEqual(merged['head_commit'], merged['merged_head'])
+            self.assertEqual(worktree._branch(path), row['branch_name'])
+            saved = self.store.get_worktree(row['session_id'])
+            self.assertEqual(saved['status'], 'active')
+            self.assertEqual(saved['meta']['merged_target'], 'main')
+            self.assertEqual(saved['meta']['auto_merge']['merged_commit'], merged['merged_commit'])
+            self.assertEqual(worktree.dirty_files(path), [])
+        self.assertTrue((self.repo / 'added.txt').is_file())
+
+    def test_auto_merge_recognizes_retained_manual_squash(self):
+        row, path = self.create()
+        (path / 'example.txt').write_text('squashed\n')
+        self.commit(path, 'squash me')
+        merged = worktree.merge_worktree(row, mode='squash', cleanup_after=False, store=self.store)
+        self.assertTrue(merged['ok'], merged)
+        before = self.snapshot()
+        result = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual((result['state'], result['reason']), ('skipped', 'no_changes'))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_auto_merge_uses_original_branch_when_main_checkout_switches(self):
+        self.git(self.repo, 'branch', 'original')
+        row, path = self.create(base_ref='original')
+        (self.repo / 'example.txt').write_text('local main changes\n')
+        (path / 'example.txt').write_text('isolated changes\n')
+        before = self.snapshot()
+        merged = worktree.auto_merge_worktree(row, store=self.store, active_main_fn=lambda root: [root])
+        self.assertTrue(merged['ok'], merged)
+        self.assertEqual(merged['target_branch'], 'original')
+        self.assertEqual(self.git(self.repo, 'show', 'original:example.txt').stdout, 'isolated changes\n')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_auto_merge_busy_and_dirty_main_leave_both_checkouts_untouched(self):
+        row, path = self.create()
+        (path / 'pending.txt').write_text('pending\n')
+        for blocker in ('main_checkout_busy', 'main_repo_dirty'):
+            with self.subTest(blocker=blocker):
+                if blocker == 'main_repo_dirty':
+                    (self.repo / 'example.txt').write_text('unsaved main\n')
+                before = self.snapshot()
+                result = worktree.auto_merge_worktree(
+                    row, store=self.store, active_main_fn=lambda root: blocker == 'main_checkout_busy',
+                )
+                self.assertEqual(result['blocker'], blocker)
+                self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['auto_merge']['state'], 'blocked')
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(worktree._commit(path, 'HEAD'), row['base_commit'])
+                self.assertEqual(self.git(path, 'status', '--porcelain').stdout, '?? pending.txt\n')
+
+    def test_auto_merge_conflict_leaves_main_untouched_and_records_conflict(self):
+        row, path = self.create()
+        (self.repo / 'example.txt').write_text('main\n')
+        self.commit(self.repo, 'main change')
+        (path / 'example.txt').write_text('worktree\n')
+        before = self.snapshot()
+        result = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual((result['state'], result['blocker'], result['conflict_files']),
+                         ('blocked', 'merge_conflict', ['example.txt']))
+        self.assertEqual(result['status'], 'blocked')
+        self.assertTrue(result['auto_committed'])
+        self.assertEqual(result['head_commit'], worktree._commit(path, 'HEAD'))
+        self.assertIsNone(result['merged_commit'])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((path / 'example.txt').read_text(), 'worktree\n')
+        self.assertEqual(worktree.dirty_files(path), [])
+        self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['auto_merge']['blocker'], 'merge_conflict')
+
+    def test_auto_merge_refuses_in_progress_operations_and_changed_branch(self):
+        row, path = self.create()
+        before = self.snapshot()
+        (path / 'pending.txt').write_text('new\n')
+        gitdir = Path(self.git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
+        marker = gitdir / 'CHERRY_PICK_HEAD'
+        marker.write_text(row['base_commit'] + '\n')
+        result = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual(result['blocker'], 'worktree_dirty')
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+        self.git(path, 'switch', '--detach')
+        result = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual(result['blocker'], 'worktree_branch_changed')
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.git(path, 'status', '--porcelain').stdout, '?? pending.txt\n')
+
+    def test_auto_merge_hook_failure_leaves_main_untouched_and_records_error(self):
+        row, path = self.create()
+        (path / 'new.txt').write_text('new\n')
+        hook = self.repo / '.git' / 'hooks' / 'pre-commit'
+        hook.write_text('#!/bin/sh\necho tower-hook-rejected >&2\nexit 1\n')
+        hook.chmod(0o755)
+        before = self.snapshot()
+        result = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertEqual((result['state'], result['blocker']), ('blocked', 'git_error'))
+        self.assertIn('tower-hook-rejected', result['message'])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(worktree._commit(path, 'HEAD'), row['base_commit'])
+        self.assertEqual((path / 'new.txt').read_text(), 'new\n')
+        self.assertEqual(self.store.get_worktree(row['session_id'])['meta']['auto_merge']['blocker'], 'git_error')
+
     def legacy_preview(self, row):
         run_git = worktree._git
 
@@ -406,3 +698,156 @@ class WorktreeCoreTests(GitWorktreeFixture):
         self.assertIn(str(external), self.git(self.repo, 'worktree', 'list', '--porcelain').stdout)
         self.assertTrue(self.git(self.repo, 'branch', '--list', row['branch_name']).stdout)
         self.assertEqual(project_groups.project_root(str(path)), str(path))
+
+    def test_reconcile_queues_interrupted_merge_and_preserves_conflict_resolution(self):
+        interrupted, _ = self.create('interrupted', meta={'auto_merge': {
+            'state': 'merging', 'target_branch': 'main', 'attempt': 2,
+        }})
+        pending = {'state': 'resolving_conflict', 'conflict_files': ['example.txt']}
+        resolving, _ = self.create('resolving', meta={'auto_merge': pending})
+        self.assertEqual(worktree.reconcile_worktrees(self.store), {'orphaned': [], 'errors': {}})
+        recovered = self.store.get_worktree(interrupted['session_id'])['meta']['auto_merge']
+        self.assertEqual((recovered['state'], recovered['target_branch'], recovered['attempt']), ('queued', 'main', 2))
+        self.assertIn('服务重启后已重新排队', recovered['message'])
+        self.assertEqual(self.store.get_worktree(resolving['session_id'])['meta']['auto_merge'], pending)
+
+    def test_gc_expires_merged_checkout_and_cleans_branch_trust_and_project_cache(self):
+        with patch('tatai.storage.stores.time.time', return_value=1000):
+            row, path = self.create('expired', host='claude')
+            (path / 'new.txt').write_text('merged\n')
+            result = worktree.auto_merge_worktree(row, store=self.store)
+            self.assertTrue(result['ok'], result)
+        self.claude_config.write_text(json.dumps({'projects': {
+            str(path): {'hasTrustDialogAccepted': True},
+        }}))
+        self.assertEqual(project_groups.project_root(str(path)), str(self.repo))
+
+        now = 1000 + worktree.DEFAULT_IDLE_CLEANUP_SECONDS
+        result = worktree.gc_idle_worktrees(self.store, now=now)
+
+        self.assertEqual(result, {'cleaned': ['expired'], 'skipped': [], 'errors': {}})
+        self.assertFalse(path.exists())
+        saved = self.store.get_worktree('expired')
+        self.assertEqual(saved['status'], 'cleaned')
+        self.assertEqual(saved['meta']['gc'], {'reason': 'idle_expired', 'cleaned_at': now})
+        self.assertFalse(self.git(self.repo, 'branch', '--list', row['branch_name']).stdout)
+        self.assertFalse(json.loads(self.claude_config.read_text())['projects'].get(str(path)))
+        self.assertEqual(project_groups.project_root(str(path)), str(path))
+        self.assertEqual((self.repo / 'new.txt').read_text(), 'merged\n')
+
+    def test_gc_quota_uses_lru_and_latest_activity_timestamp(self):
+        with patch('tatai.storage.stores.time.time', return_value=1000):
+            touched, touched_path = self.create('touched', meta={'auto_merge': {'state': 'skipped', 'at': 1300}})
+        with patch('tatai.storage.stores.time.time', return_value=1100):
+            old, old_path = self.create('least-recent')
+        with patch('tatai.storage.stores.time.time', return_value=1200):
+            recent, recent_path = self.create('recent')
+        quota = touched['size_bytes'] + recent['size_bytes']
+
+        result = worktree.gc_idle_worktrees(self.store, now=1400, quota_bytes=quota)
+
+        self.assertEqual(result['cleaned'], ['least-recent'])
+        self.assertCountEqual(result['skipped'], ['recent', 'touched'])
+        self.assertFalse(result['errors'])
+        self.assertFalse(old_path.exists())
+        self.assertTrue(touched_path.is_dir() and recent_path.is_dir())
+        self.assertEqual(self.store.managed_total_bytes(), quota)
+        self.assertEqual(self.store.get_worktree(old['session_id'])['meta']['gc']['reason'], 'quota_lru')
+
+    def test_gc_preserves_unsafe_checkouts_even_when_expired_and_over_quota(self):
+        protected = {
+            'bound-running': {'bound_session_id': 'bound'}, 'direct-running': {},
+            'queued': {'auto_merge': {'state': 'queued'}},
+            'merging': {'auto_merge': {'state': 'merging'}},
+            'resolving': {'auto_merge': {'state': 'resolving_conflict'}},
+            'deploy-queued': {'deploy_handoff': {'state': 'queued'}},
+            'deploy-started': {'deploy_handoff': {'state': 'started'}},
+            'dirty': {}, 'unmerged': {}, 'pushed': {}, 'abandoned': {},
+        }
+        paths = {}
+        with patch('tatai.storage.stores.time.time', return_value=1000):
+            for sid, meta in protected.items():
+                _, paths[sid] = self.create(sid, meta=meta)
+            self.store.update_worktree('abandoned', status='abandoned')
+            self.store.create_worktree(
+                'external', repo_root=str(self.repo), worktree_path=str(self.root / 'external'),
+                branch_name='external', base_ref='main', base_commit=worktree._commit(self.repo, 'HEAD'),
+                host='codex', managed_by_tower=False, status='active', meta={},
+            )
+        paths['external'] = self.root / 'external'
+        self.git(self.repo, 'worktree', 'add', '-b', 'external', str(paths['external']))
+        (paths['dirty'] / 'pending.txt').write_text('dirty\n')
+        (paths['unmerged'] / 'example.txt').write_text('unmerged\n')
+        self.commit(paths['unmerged'], 'unmerged')
+        (paths['pushed'] / 'example.txt').write_text('pushed\n')
+        head = self.commit(paths['pushed'], 'pushed')
+        self.git(self.repo, 'update-ref', 'refs/remotes/origin/saved', head)
+
+        result = worktree.gc_idle_worktrees(
+            self.store, active_session_ids=('bound', 'direct-running'), idle_seconds=0, quota_bytes=0, now=2000,
+        )
+
+        self.assertEqual(result['cleaned'], [])
+        self.assertCountEqual(result['skipped'], paths)
+        self.assertFalse(result['errors'])
+        for path in paths.values():
+            self.assertTrue(path.is_dir(), path)
+
+    def test_gc_does_not_treat_prior_merge_receipt_as_proof_for_new_pushed_commit(self):
+        row, path = self.create('second-turn')
+        (path / 'example.txt').write_text('merged first turn\n')
+        result = worktree.auto_merge_worktree(row, store=self.store)
+        self.assertTrue(result['ok'], result)
+        (path / 'example.txt').write_text('pushed second turn\n')
+        head = self.commit(path, 'second turn')
+        self.git(self.repo, 'update-ref', 'refs/remotes/origin/saved', head)
+
+        result = worktree.gc_idle_worktrees(self.store, quota_bytes=0)
+
+        self.assertEqual(result, {'cleaned': [], 'skipped': ['second-turn'], 'errors': {}})
+        self.assertTrue(path.is_dir())
+
+    def test_gc_protects_started_deployment_until_the_deploy_session_finishes(self):
+        sid, deploy_sid = 'deployed-worktree', 'deployment-session'
+        _, path = self.create(sid, meta={
+            'deploy_handoff': {'state': 'started', 'deploy_session_id': deploy_sid},
+        })
+
+        active = worktree.gc_idle_worktrees(self.store, active_session_ids=(deploy_sid,), idle_seconds=0)
+        self.assertEqual(active, {'cleaned': [], 'skipped': [sid], 'errors': {}})
+        self.assertTrue(path.is_dir())
+
+        finished = worktree.gc_idle_worktrees(self.store, idle_seconds=0)
+        self.assertEqual(finished, {'cleaned': [sid], 'skipped': [], 'errors': {}})
+        self.assertFalse(path.exists())
+        self.assertEqual(self.store.get_worktree(sid)['status'], 'cleaned')
+
+    def test_gc_skips_when_merge_is_queued_during_status_check(self):
+        row, path = self.create('newly-queued')
+        inspect = worktree.get_worktree_status
+
+        def status_and_queue(record):
+            result = inspect(record)
+            self.store.update_worktree_meta(row['session_id'], {'auto_merge': {'state': 'queued'}})
+            return result
+
+        with patch.object(worktree, 'get_worktree_status', side_effect=status_and_queue):
+            result = worktree.gc_idle_worktrees(self.store, quota_bytes=0)
+        self.assertEqual(result, {'cleaned': [], 'skipped': ['newly-queued'], 'errors': {}})
+        self.assertTrue(path.is_dir())
+
+    def test_storage_prune_runs_gc_and_protects_persisted_running_session(self):
+        active_id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        with patch('tatai.storage.stores.time.time', return_value=1000):
+            _, expired = self.create('expired')
+            _, active = self.create('reserved', meta={'bound_session_id': active_id})
+            upsert_observed_sessions(self.data, [{'session_id': active_id, 'provider': 'codex', 'status': 'running'}])
+        now = 1000 + worktree.DEFAULT_IDLE_CLEANUP_SECONDS
+        prune_ephemeral_files(self.data, now=now, dry_run=True)
+        self.assertTrue(expired.is_dir())
+
+        result = prune_ephemeral_files(self.data, now=now)
+
+        self.assertEqual(result['worktree_gc'], {'cleaned': ['expired'], 'skipped': ['reserved'], 'errors': {}})
+        self.assertTrue(active.is_dir())
+        self.assertFalse(expired.exists())

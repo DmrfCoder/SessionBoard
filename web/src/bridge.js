@@ -22,6 +22,7 @@ import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
+import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import {createTabBadge} from './tab-badge.js';
 
 const doc = globalThis.document;
@@ -70,6 +71,7 @@ const health = createHealth({
 const onboarding = createOnboarding({net, i18n, isRelay: false});
 const tabBadge = createTabBadge({document: doc, window: globalThis});
 tabBadge.mount();
+const mermaid = createMermaidRenderer({window: globalThis, document: doc});
 
 const switcher = mountComputerSwitcher({
   manager: computers,
@@ -90,6 +92,7 @@ if (typeof globalThis.addEventListener === 'function') {
       switcher?.dispose?.();
       computers.dispose();
       directImages?.dispose();
+      mermaid.dispose();
     }
   });
 }
@@ -99,10 +102,11 @@ globalThis.Tatai = {
   net,
   computers,
   i18n,
-  mermaid: createMermaidRenderer(),
+  mermaid,
   approvals,
   settings,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
+  teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
   quotaUsage: createQuotaUsage({net, document: doc}),
   onboarding,

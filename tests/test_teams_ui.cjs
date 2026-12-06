@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const {test} = require('node:test');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const vm = require('node:vm');
@@ -133,6 +134,94 @@ function collectText(node) {
   return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
 }
 
+test('list refresh keeps a ruling across stale snapshots and yields to a newer fuse', async () => {
+  const sid = 'gate-session';
+  const fuseError = '终验门禁熔断，待人工裁决。缺少移动端截图。';
+  const warning = (round, promptAt = 100) => ({
+    session_id: sid, status: 'completed', prompt_at: promptAt, last_error: fuseError, content_stamp: 'fuse',
+    team: {enabled: true, status: 'idle', final_gate_state: {status: 'fuse_warning', round}},
+  });
+  const original = warning(3);
+  const nodes = new Map();
+  const bar = makeEl('section');
+  bar.hidden = true;
+  nodes.set('team-gate-ruling-bar', bar);
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+  const polls = [], posts = [], snapshots = [];
+  let rowLabel;
+  const ctx = vm.createContext({
+    $, selected: sid, draft: null, tasks: [original], serverMessages: [], syncFailed: false,
+    shownStamp: 'fuse', lastMessagesAt: Date.now(), messageNodes: new Map(),
+    document: {createElement: makeEl},
+    uiText: (_key, fallback) => fallback,
+    currentComputerEpoch: () => '1:local',
+    activeComputerScope: () => '',
+    boardSnapshotCache: {save: (_scope, snapshot) => snapshots.push(structuredClone(snapshot.tasks[0]))},
+    fetchBoardJson: () => new Promise(resolve => polls.push(task => resolve({sessions: [task]}))),
+    fetch: () => new Promise(resolve => posts.push(resolve)),
+    readJson: async response => response.data,
+    renderList: () => { rowLabel = ctx.taskStatusLabel(ctx.tasks[0]); },
+    showTask: () => ctx.renderTeamGateRulingBar(ctx.tasks[0]),
+    refreshQuestions() {}, refreshMessages() {}, refreshFollowup() {}, showSync() {}, prefetchConversations() {},
+  });
+  vm.runInContext(legacy('teams.js', 'task-row.js', 'refresh.js'), ctx);
+  const action = name => findElement(bar, el => el.dataset?.gateAction === name);
+  const poll = task => {
+    const pending = ctx.refreshOnce();
+    polls.shift()(task);
+    return pending;
+  };
+  const assertRuling = () => {
+    assert.equal(rowLabel, '终验待裁决');
+    assert.equal(bar.hidden, false);
+  };
+  await poll(original);
+  assertRuling();
+  const stalePoll = ctx.refreshOnce();
+  const accepting = action('accept').click();
+  assert.equal(bar.hidden, true);
+  assert.equal(rowLabel, '已完成');
+  posts.shift()({ok: true, data: {team: {
+    ...original.team, final_gate_state: {status: 'accepted', round: 3, accepted_at: 123},
+  }}});
+  await accepting;
+  assert.equal(snapshots.at(-1).team.final_gate_state.accepted_at, 123);
+  polls.shift()(warning(3));
+  await stalePoll;
+  assert.equal(bar.hidden, true);
+  assert.equal(rowLabel, '已完成');
+  assert.equal(ctx.tasks[0].last_error, undefined);
+  assert.equal(snapshots.at(-1).team.final_gate_state.status, 'accepted');
+  assert.equal(snapshots.at(-1).last_error, undefined);
+  await poll(warning(4));
+  assertRuling();
+  assert.equal(ctx.tasks[0].team.final_gate_state.round, 4);
+
+  const reworking = action('rework').click();
+  await poll({...warning(4), title: '轮询更新的标题'});
+  assert.equal(bar.hidden, true);
+  assert.equal(ctx.tasks[0].status, 'running');
+  assert.equal(snapshots.at(-1).team.final_gate_state.status, 'fuse_warning', 'do not persist an unconfirmed click');
+  posts.shift()({ok: false, data: {error: '返修提交失败'}});
+  await reworking;
+  assertRuling();
+  assert.equal(ctx.tasks[0].status, 'completed');
+  assert.equal(ctx.tasks[0].title, '轮询更新的标题');
+  assert.equal(ctx.tasks[0].last_error, fuseError);
+  assert.match(collectText(bar), /返修提交失败/);
+
+  const superseded = action('accept').click();
+  await poll(warning(4, 120)); // The round number is reused by a new turn.
+  assertRuling();
+  posts.shift()({ok: true, data: {team: {...original.team, final_gate_state: {status: 'accepted', round: 4}}}});
+  await superseded;
+  assertRuling();
+  assert.equal(ctx.tasks[0].prompt_at, 120);
+});
+
 const fetchCalls = [];
 const sandbox = {
   console,
@@ -178,7 +267,12 @@ sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 const gateEditorSrc = fs.readFileSync(path.join(root, 'web/src/settings/final-gate.js'), 'utf8');
 vm.runInContext(gateEditorSrc.replace(/^export /gm, ''), sandbox);
-sandbox.Tatai = {teamGate: {defaults: sandbox.defaultFinalGate, renderEditor: sandbox.renderFinalGateEditor}};
+const researchEditorSrc = fs.readFileSync(path.join(root, 'web/src/settings/research-route.js'), 'utf8');
+vm.runInContext(researchEditorSrc.replace(/^export /gm, ''), sandbox);
+sandbox.Tatai = {
+  teamGate: {defaults: sandbox.defaultFinalGate, renderEditor: sandbox.renderFinalGateEditor},
+  teamResearchRoute: {defaults: sandbox.defaultResearchRoute, renderEditor: sandbox.renderResearchRouteEditor},
+};
 vm.runInContext(teamsSrc, sandbox);
 vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/task-row.js'), 'utf8'), sandbox);
 vm.runInContext(composerSrc, sandbox);
@@ -1129,8 +1223,24 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   assert.match(modalText, /App 测试员/);
   assert.match(modalText, /代码审查官/);
   sandbox.closeSessionTeamModal();
+  const draftTeam = {...catalogByComp['mac-work'].presets[0]};
+  sandbox.draft = {host: 'team', team: draftTeam, teamCustomized: false};
+  const draftEditor = sandbox.buildCompactTeamEditor(draftTeam, () => {});
+  const draftRoute = findElement(draftEditor, (element) => element.dataset?.researchRouteEditor === '1');
+  assert.ok(draftRoute);
+  const draftMode = findElement(draftRoute, (element) => element.name === 'research-route-mode');
+  draftMode.value = 'custom';
+  draftMode.dispatch('change');
+  const draftModel = findElement(draftRoute, (element) => element.name === 'research-route-model');
+  draftModel.value = 'gemini-4-neon-medium';
+  draftModel.dispatch('input');
+  assert.equal(sandbox.draft.teamCustomized, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(sandbox.draft.team.research_route)), {
+    mode: 'custom', host: 'antigravity', harness: 'auto', model: 'gemini-4-neon-medium', effort: 'medium',
+  });
+  sandbox.draft = null;
   sandbox.tasks = [{session_id: 'existing-team', provider: 'antigravity', status: 'completed', is_team_root: true,
-    team: {enabled: true, ...catalogByComp['mac-work'].presets[0],
+    team: {enabled: true, ...catalogByComp['mac-work'].presets[0], research_route: draftTeam.research_route,
       final_gate: {enabled: true, host: 'claude', harness: 'cli', model: 'opus', effort: 'high', max_rejections: 3}}}];
   await sandbox.openSessionTeamModal('existing-team');
   assert.ok(collectButtons(sandbox.document.body.children.at(-1))
@@ -1156,12 +1266,19 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
   gateToggle.checked = false;
   gateToggle.dispatch('change');
   assert.equal(modelField.disabled, true);
+  const sessionRoute = findElement(sandbox.document.body.children.at(-1),
+    (element) => element.dataset?.researchRouteEditor === '1');
+  const hostField = findElement(sessionRoute, (element) => element.name === 'research-route-host');
+  assert.equal(hostField.value, 'antigravity');
+  hostField.value = 'codex';
+  hostField.dispatch('change');
   const save = collectButtons(sandbox.document.body.children.at(-1)).find((button) => button.textContent === '保存编队变更');
   save.click();
   const saveRequest = fetchCalls.find((entry) => entry.url === '/api/sessions/existing-team/team');
   assert.equal(saveRequest.opts.body.action, 'update');
   assert.deepEqual(saveRequest.opts.body.team.final_gate, {enabled: false, host: 'claude',
     harness: 'cli', model: 'sonnet', effort: 'high', max_rejections: 3});
+  assert.deepEqual(saveRequest.opts.body.team.research_route, {...draftTeam.research_route, host: 'codex'});
   await sandbox.openSessionTeamModal('existing-team');
   sandbox.selected = 'existing-team';
   const exit = collectButtons(sandbox.document.body.children.at(-1))
@@ -1402,7 +1519,9 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
       hard_issues: ['安卓', '平板', '窄屏', '深色', '弱网', '重连', '并发'].map((name) => (
         {item_text: name, reason: '<b>缺少截图</b>', category: 'unmet_criterion', action_required: 'needs_execution'})),
     };
-    const rulingTask = {...fuseTask, provider: 'codex', team: {...fuseTask.team, final_gate_state: gate}};
+    const fuseError = '终验门禁熔断，待人工裁决。移动端缺少实测。';
+    const rulingTask = {...fuseTask, provider: 'codex', last_error: fuseError, team: {...fuseTask.team, final_gate_state: gate}};
+    const originalTeam = rulingTask.team;
     sandbox.tasks = [rulingTask];
     sandbox.selected = rulingTask.session_id;
     sandbox.serverMessages = [{role: 'user', text: '验收'}, {role: 'assistant', team_meta: {...gate, kind: 'gate', gate_verdict: 'FUSE_WARNING'}}];
@@ -1454,17 +1573,26 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     const accept = action('accept');
     const rework = action('rework');
     const failed = accept.click();
+    assert.equal(bar.hidden, true);
+    assert.equal(sandbox.taskStatusLabel(rulingTask), '已完成');
+    assert.equal(sandbox.teamGateNeedsRuling(rulingTask), false);
+    assert.equal(rulingTask.last_error, undefined);
+    assert.equal(listRenders, 1);
     assert.equal(accept.disabled, true);
     assert.equal(rework.disabled, true);
     rework.click();
     assert.equal(sent.length, 1);
     resolveRequest({ok: false, _json: {error: '终验状态已变化，请刷新后重试'}});
     await failed;
+    assert.equal(bar.hidden, false);
+    assert.equal(rulingTask.team, originalTeam);
+    assert.equal(rulingTask.last_error, fuseError);
+    assert.equal(sandbox.taskStatusLabel(rulingTask), '终验待裁决');
     const error = collectByClass(bar, 'team-gate-ruling-error')[0];
     assert.equal(error.hidden, false);
     assert.match(error.textContent, /终验状态已变化/);
-    assert.equal(accept.disabled, false);
-    const accepting = accept.click();
+    assert.equal(action('accept').disabled, false);
+    const accepting = action('accept').click();
     const accepted = {...gate, status: 'accepted', accepted_at: 1760000000};
     resolveRequest({ok: true, _json: {team: {...rulingTask.team, final_gate_state: accepted}}});
     await accepting;
@@ -1479,14 +1607,20 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     assert.equal(acceptedCard.className, 'team-gate-card is-accepted');
     assert.match(collectText(acceptedCard), /已人工采纳当前结果.*第 3 轮.*已解除待裁决状态/);
     assert.equal(messagesRefreshed, 1);
-    assert.equal(listRenders, 1);
+    assert.equal(listRenders, 4);
 
-    rulingTask.team.final_gate_state = gate;
+    sandbox.applyPendingTeamGateRulings([rulingTask]); // The list confirms acceptance.
+    const nextGate = {...gate, round: 4};
+    rulingTask.team.final_gate_state = nextGate;
     sandbox.renderTeamGateRulingBar(rulingTask);
     const reworking = action('rework').click();
+    assert.equal(bar.hidden, true);
+    assert.equal(rulingTask.status, 'running');
+    assert.equal(rulingTask.team.final_gate_state, null);
+    assert.equal(sandbox.teamGateNeedsRuling(rulingTask), false);
     resolveRequest({ok: true, _json: {team: {...rulingTask.team, status: 'running', active_role_id: null, final_gate_state: null}}});
     await reworking;
-    assert.deepEqual(sent, [{action: 'gate_accept', gate_round: 3}, {action: 'gate_accept', gate_round: 3}, {action: 'gate_rework', gate_round: 3}]);
+    assert.deepEqual(sent, [{action: 'gate_accept', gate_round: 3}, {action: 'gate_accept', gate_round: 3}, {action: 'gate_rework', gate_round: 4}]);
     assert.equal(rulingTask.status, 'running');
     assert.equal(bar.hidden, true);
     assert.equal(refreshes, 1);
@@ -1503,6 +1637,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     sandbox.renderTeamGateRulingBar(rulingTask);
     sandbox.renderTeamGateRulingBar(null);
     assert.equal(bar.hidden, true);
+    vm.runInContext('pendingTeamGateRulings.clear()', sandbox);
     delete sandbox.refreshMessages;
     delete sandbox.renderList;
     Object.assign(sandbox, {fetch, $, showTask, refresh, tasks, selected, serverMessages});
@@ -2690,6 +2825,55 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     render([user, handoff, final, user, thought, tool, final]);
     assert.equal(at(4).parentNode, messages);
     assert.equal(collectByClass(at(4), 'process-entry').length, 2);
+
+    vm.runInContext(legacy('task-row.js'), foldScope);
+    const rulingBar = makeConversationEl('section');
+    foldScope.$ = id => id === 'team-gate-ruling-bar' ? rulingBar : id === 'messages' ? messages : null;
+    const labels = [];
+    foldScope.renderList = () => labels.push(foldScope.taskStatusLabel(task));
+    foldScope.showTask = () => foldScope.renderTeamGateRulingBar(task);
+    const gateEvent = (verdict, round, timestamp) => ({
+      ...event('gate', {gate_verdict: verdict, round}), timestamp,
+    });
+    const warning = (round, promptAt) => {
+      task.team.final_gate_state = {status: 'fuse_warning', round};
+      task.last_error = '终验门禁熔断，待人工裁决。';
+      task.prompt_at = promptAt;
+    };
+    const accepted = gateEvent('ACCEPTED', 3, 110);
+    warning(3, 100);
+    render([user, gateEvent('FUSE_WARNING', 3, 105)]);
+    foldScope.showTask();
+    assert.equal(rulingBar.hidden, false);
+    render([...foldScope.serverMessages, accepted]);
+    assert.ok(findElement(messages, el => el.className === 'team-gate-card is-accepted'));
+    assert.equal(rulingBar.hidden, true);
+    assert.equal(task.team.final_gate_state.status, 'accepted');
+    assert.equal(task.last_error, undefined);
+    assert.deepEqual(labels, ['已完成']);
+
+    warning(4, 100);
+    foldScope.showTask();
+    render([user, accepted]);
+    assert.equal(task.team.final_gate_state.status, 'fuse_warning');
+    assert.equal(rulingBar.hidden, false);
+    assert.deepEqual(labels, ['已完成']);
+    warning(3, 120);
+    render([user, accepted]);
+    foldScope.showTask();
+    assert.equal(rulingBar.hidden, false, 'a cached acceptance cannot resolve a subsequent turn with the same round');
+
+    warning(3, 100);
+    const pass = gateEvent('PASS', undefined, 110);
+    render([user, pass]);
+    assert.equal(task.team.final_gate_state.status, 'fuse_warning', 'round-less results require a matching warning');
+    render([user, gateEvent('FUSE_WARNING', 3, 105), pass]);
+    assert.equal(task.team.final_gate_state.status, 'pass');
+    assert.equal(rulingBar.hidden, true);
+    warning(4, 100);
+    render([user, pass, gateEvent('FUSE_WARNING', 4, 115)]);
+    foldScope.showTask();
+    assert.equal(rulingBar.hidden, false);
   }
 
   const planningReply = {
@@ -3210,17 +3394,54 @@ vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/messages.js'), '
     checkpoint_id: 'cp-conv-1',
   });
 
+  const stallTrace = [
+    {round: 4, role_id: 'operator', role_mention: 'operator', outcome: 'fail', summary: '夹具缺少初始化数据'},
+    {round: 5, role_id: 'operator', role_mention: 'operator', outcome: 'pass', summary: '桌面端核对通过'},
+    {round: 7, role_id: 'operator', role_mention: 'operator', outcome: 'repeat', summary: '<img src=x> 无新截图'},
+    {round: 8, outcome: 'unknown', summary: '无效条目'},
+  ];
+  const traceMeta = {...convergenceTask.team.checkpoint, kind: 'checkpoint', checkpoint_kind: 'convergence_guard'};
+  const traceCheckpoint = {...convergenceTask.team.checkpoint, stall_trace: stallTrace};
+  sandbox.tasks = [{...convergenceTask, team: {...convergenceTask.team, checkpoint: traceCheckpoint}}];
+  const renderTraceCard = (meta) => sandbox.renderTeamEventCard({role: 'assistant', team_meta: meta}, 'team-hop');
+  for (const card of [renderTraceCard({...traceMeta, stall_trace: stallTrace}), renderTraceCard(traceMeta)]) {
+    assert.equal(collectByClass(card, 'team-checkpoint-trace-title')[0].textContent, '最近执行轨迹');
+    const rows = collectByClass(card, 'team-checkpoint-trace-row');
+    assert.deepEqual(rows.map((row) => row.children.map((child) => child.textContent)), [
+      ['第 4 轮', '失败/阻塞', '夹具缺少初始化数据'],
+      ['第 5 轮', '已通过', '桌面端核对通过'],
+      ['第 7 轮', '重复空转', '<img src=x> 无新截图'],
+    ]);
+    assert.equal(findElement(card, (node) => node.tagName === 'IMG'), undefined);
+  }
+  for (const card of [renderTraceCard({...traceMeta, stall_trace: []}), renderTraceCard({...traceMeta, checkpoint_id: 'prior'})]) {
+    assert.equal(collectByClass(card, 'team-checkpoint-trace').length, 0);
+  }
+
   const legacyConvergenceTask = {
     ...convergenceTask,
     team: {...convergenceTask.team, checkpoint: {kind: 'convergence_guard'}},
   };
+  sandbox.tasks = [legacyConvergenceTask];
   const legacyConvergenceCard = sandbox.renderTeamEventCard({
     role: 'assistant',
     team_meta: {kind: 'checkpoint', checkpoint_kind: 'convergence_guard'},
   }, 'team-hop');
   assert.equal(collectByClass(legacyConvergenceCard, 'team-checkpoint-title')[0].textContent,
     '连续无进展 · 自动止损暂停（@成员）');
+  assert.equal(collectByClass(legacyConvergenceCard, 'team-checkpoint-trace').length, 0);
   assert.match(collectText(legacyConvergenceCard), /当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。/);
+  // Legacy checkpoint card without checkpoint_id must NOT inherit activeCp.stall_trace when activeCp also lacks checkpoint_id
+  sandbox.tasks = [{
+    ...convergenceTask,
+    team: {...convergenceTask.team, checkpoint: {kind: 'convergence_guard', stall_trace: stallTrace}},
+  }];
+  const legacyNoIdCard = sandbox.renderTeamEventCard({
+    role: 'assistant',
+    team_meta: {kind: 'checkpoint', checkpoint_kind: 'convergence_guard'},
+  }, 'team-hop');
+  assert.equal(collectByClass(legacyNoIdCard, 'team-checkpoint-trace').length, 0);
+  sandbox.tasks = [legacyConvergenceTask];
   const legacyConvergenceFlow = sandbox.buildTeamFlowModel(legacyConvergenceTask, []);
   assert.equal(legacyConvergenceFlow.nodes.find((n) => n.state === 'paused').subtext, '连续无进展 · 已止损');
   assert.equal(legacyConvergenceFlow.headline, '已暂停：「成员」连续无进展已止损，等待介入或放行');

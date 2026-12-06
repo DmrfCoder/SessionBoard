@@ -39,7 +39,7 @@
 .task-host-proj{order:1;display:inline-flex;align-items:center;gap:4.5px;min-width:0;flex:0 1 auto}
 .proj-tag{color:var(--text-secondary);font-weight:520;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px}
 .task-sep{order:2;opacity:.4;flex:none}
-.state-tag{order:3;flex:none;font-weight:560;white-space:nowrap}
+.state-tag{order:3;min-width:0;font-weight:560;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .state-tag.running{color:var(--status-run)}
 .state-tag.stalled{color:#B45309;background:#FFFBEB;border:1px solid #FDE68A;padding:0 5px;border-radius:4px;font-size:10px;font-weight:650}
 .state-tag.approval{color:var(--status-ask);background:var(--amber-50);border:1px solid #FDE68A;padding:0 5px;border-radius:4px;font-size:10px;font-weight:650}
@@ -52,6 +52,7 @@
 .row-actions{position:absolute;right:0;top:50%;transform:translateY(-50%);display:none;align-items:center;gap:3px;padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
 .task.selected .row-actions{background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
 .task:hover .row-actions,.task:focus-within .row-actions,.task.selected .row-actions{display:inline-flex}
+.task-bottom:has(+ .task-worktree-row):has(.state-tag[hidden]):not(:has(.task-meta-info)) .task-sep{display:none}
 .mark-read,.row-rename,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.45;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}

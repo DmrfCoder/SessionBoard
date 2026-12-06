@@ -254,6 +254,29 @@ class TeamFollowupQueueTests(unittest.TestCase):
         with self.board.lock:
             self.assertEqual(len(queued_followups_list(self.board, SID)), MAX_QUEUED_FOLLOWUPS)
 
+    def test_question_card_echo_does_not_land_matching_followups(self):
+        teams.record_user_question_confirmation(
+            SID, {'q': '先给我解释'}, questions=[{'id': 'q', 'question': '怎么收口？'}], ticket_id='ticket',
+        )
+        card_text = teams.list_ledger_entries(SID)[-1]['text']
+        followup_outbox.upsert('waiting_followup', SID, 'codex', card_text)
+        self.board.followups[SID] = {
+            'status': 'running', 'original_prompt': card_text, 'client_request_id': 'synthetic_followup',
+        }
+
+        status, data = self.call('/messages')
+        self.assertEqual(status, 200)
+        card, = data['messages']
+        self.assertEqual(card['team_meta']['kind'], 'user_confirmation')
+        self.assertEqual({item['requestId'] for item in data['outbox']}, {'waiting_followup', 'synthetic_followup'})
+        self.assertFalse(followup_outbox.request_status(SID, 'waiting_followup')['landed'])
+
+        teams.append_ledger_entry(SID, 'user', card_text, meta={'request_id': 'waiting_followup'})
+        status, data = self.call('/messages')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['outbox'], [])
+        self.assertTrue(followup_outbox.request_status(SID, 'waiting_followup')['landed'])
+
     def test_every_ledger_message_timestamp_is_iso_and_usable_in_quotes(self):
         kinds = ('user', 'role_reply', 'plan', 'handoff', 'checkpoint', 'gate', 'user_confirmation', 'system')
         seconds = 1796435952.345

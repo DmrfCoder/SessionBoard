@@ -8,6 +8,7 @@ from tatai.core.worktree_guard import (
     WORKTREE_CONTEXT_MARKER,
     build_worktree_prompt_context,
     evaluate_antigravity_tool_call,
+    evaluate_worktree_deploy_command,
     inject_worktree_prompt_context,
 )
 
@@ -44,9 +45,161 @@ class WorktreeGuardTests(unittest.TestCase):
         self.assertIn(str(self.repo), context)
         self.assertIn(str(self.worktree), context)
         self.assertIn('tower/test', context)
+        self.assertIn('严禁在隔离区内直接覆盖安装', context)
+        self.assertIn('待系统合回主干后再基于主干目录执行部署', context)
         injected = inject_worktree_prompt_context('修复登录', **scope)
         self.assertEqual(injected, context + '\n\n修复登录')
         self.assertEqual(inject_worktree_prompt_context(injected, **scope), injected)
+
+    def deploy(self, command, tool='Bash'):
+        return evaluate_worktree_deploy_command(
+            tool, {'CommandLine': command, 'cwd': str(self.worktree)}, repo_root=self.repo,
+            worktree_path=self.worktree, branch_name='tower/test', target_branch='main',
+        )
+
+    def test_deployment_commands_are_denied(self):
+        for command in (
+            './macos/scripts/install-app.sh --wait-idle',
+            'bash ./install-app.sh --detach',
+            'sudo env VERSION=1 make -C . macos-install',
+            'make -j install-app',
+            'make deploy publish release',
+            './scripts/deploy-cloud.sh',
+            'zsh ./scripts/publish-site.sh',
+            'cp -R dist/Tower.app "/Applications/Tower.app"',
+            'cp -R dist/Tower.app /Applications/',
+            'mv /Applications/Tower.app /tmp/Tower.old.app',
+            'rm -rf /Applications/Tower.app/Contents',
+            'cd /Applications && rm -rf Tower.app',
+            'bash macos/scripts/build-release-dmg.sh --keep-app --output-dir /Applications',
+            'ditto dist/Tower.app /Applications/Tower.app',
+            'rsync -a dist/Tower.app/ /Applications/Tower.app/',
+            'printf x > /Applications/Tower.app/Contents/file',
+            'launchctl kickstart -k gui/501/net.jofun.tower',
+            'launchctl unload ~/Library/LaunchAgents/net.jofun.tower.plist',
+            'rsync -az build/shell/ root@47.113.223.247:/srv/tower/root/tower/ > /tmp/log',
+            'scp build/index.html jofun.net:/var/www/index.html',
+            'scp build/index.html scp://root@jofun.net:2222/var/www/index.html',
+            'rsync -a build/shell/ production:/srv/tower/root/tower/',
+            'git status && bash --noprofile -lc "echo ready; zsh -c \'make deploy\'"',
+            'sh -c "git status; make publish"',
+            '(git status; make de\\\nploy) || true',
+        ):
+            with self.subTest(command=command):
+                result = self.deploy(command, 'run_command')
+                self.assertEqual(set(result), {'allow', 'reason', 'blocked_command', 'category'})
+                self.assertFalse(result['allow'], result)
+                self.assertEqual(result['category'], 'deploy')
+                self.assertTrue(result['blocked_command'])
+                self.assertIn('`main`', result['reason'])
+                self.assertIn(str(self.repo), result['reason'])
+
+    def test_development_and_read_only_commands_remain_allowed(self):
+        for command in (
+            'python -B -m unittest tests.test_worktree_core', 'pytest -q', 'node --check web/build.mjs',
+            'make test', 'make test-js', 'make build', 'make build-check',
+            'node web/build.mjs --shell --out /tmp/tower-test',
+            'macos/scripts/build-release-dmg.sh --output-dir /tmp/pkg --keep-app',
+            'git add . && git commit -m "make deploy" && git merge main',
+            'make --directory deploy test', 'make test # ; make deploy',
+            '(cd /Applications; true); cp dist/Tower.app local/',
+            "cat <<'EOF'\nmake deploy\nEOF\nmake test",
+            'cp /Applications/Tower.app/Contents/Info.plist /tmp/check.plist',
+            'launchctl print gui/501/net.jofun.tower',
+            'scp root@jofun.net:/srv/tower/root/tower/index.html /tmp/index.html',
+            'rsync -a build/ staging:/tmp/tower-validation/',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.deploy(command, 'shell')['allow'])
+        self.assertTrue(self.deploy('make deploy', 'read_file')['allow'])
+
+    def test_transfer_target_is_resolved_after_options_and_option_values(self):
+        for command in (
+            'rsync -az build/shell-tower/ root@47.113.223.247:/srv/tower/root/tower/ --delete',
+            'rsync -a dist/Tower.app/ /Applications/Tower.app/ --delete',
+            'rsync -aze ssh --exclude "*.map" build/ jofun.net:/srv/tower/ --filter "merge /tmp/filter"',
+            'rsync -a build/ jofun.net:/srv/tower/ --exclude=*.map',
+            'scp -i /tmp/key build/index.html jofun.net:/srv/tower/index.html -P 2222',
+            'cp -R dist/Tower.app /Applications/ -f',
+            'mv dist/Tower.app /Applications/Tower.app -f',
+            'ditto dist/Tower.app /Applications/Tower.app --arch arm64 --norsrc',
+            'rsync --exclude "*.map" -- -build/ jofun.net:/srv/tower/',
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.deploy(command)['allow'])
+        for command in (
+            'scp -P 2222 root@jofun.net:/srv/tower/index.html /tmp/index.html -i /tmp/key',
+            'scp -P2222 root@jofun.net:/srv/tower/index.html /tmp/index.html',
+            'rsync -azvP root@jofun.net:/srv/tower/ /tmp/snapshot --exclude /srv/tower',
+            'rsync -aze"ssh -p 2222" root@jofun.net:/srv/tower/ /tmp/snapshot --delete',
+            'cp /Applications/Tower.app/Contents/Info.plist /tmp/check.plist -f',
+            'ditto build/ /tmp/snapshot --bom /Applications/Tower.app/Contents/files.bom',
+            'rsync --exclude "*.map" -- root@jofun.net:/srv/tower/ -snapshot',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.deploy(command)['allow'])
+
+    def test_shell_options_source_and_release_output_are_checked(self):
+        for command in (
+            'bash -euo pipefail -c "make macos-install"',
+            'bash -oc pipefail "make macos-install"',
+            'zsh -o pipefail -c "./macos/scripts/install-app.sh"',
+            'bash -o errexit ./macos/scripts/install-app.sh',
+            'sh +o xtrace -- ./macos/scripts/install-app.sh',
+            'source ./macos/scripts/install-app.sh',
+            '. ./macos/scripts/install-app.sh',
+            'source -- ./macos/scripts/install-app.sh',
+            './macos/scripts/build-release-dmg.sh --output-dir=/Applications',
+            'zsh -o pipefail ./macos/scripts/build-release-dmg.sh --keep-app --output-dir=/Applications',
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.deploy(command)['allow'])
+        for command in (
+            'bash -euo pipefail -c "make test"',
+            'bash -o errexit ./scripts/test.sh',
+            'bash -s ./macos/scripts/install-app.sh < ./scripts/test.sh',
+            'source ./scripts/setup.sh',
+            'bash ./macos/scripts/build-release-dmg.sh --output-dir=/tmp/pkg --keep-app',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.deploy(command)['allow'])
+
+    def test_executed_command_substitutions_are_checked(self):
+        for command in (
+            'echo "$(make macos-install)"',
+            'echo "\x60make macos-install\x60"',
+            'VERSION="$(make deploy)" printf "%s\\n" ready',
+            'echo $(make macos-install)',
+            'echo "\x60make macos-install\x60" > /tmp/result',
+            'echo "$(bash -euo pipefail -c "make macos-install")"',
+            'echo "$(printf "%s" "$(source ./macos/scripts/install-app.sh)")"',
+            r'bash -c "echo \"\$(make macos-install)\""',
+            'cat <<"$(echo END)"\nbody\n$(echo END)\nmake macos-install',
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.deploy(command)['allow'])
+        for command in (
+            'echo "$(git status --short)"',
+            'echo "\x60git rev-parse HEAD\x60"',
+            "echo '$(make deploy) \x60make deploy\x60'",
+            'echo "\\$(make deploy) \\\x60make deploy\\\x60"',
+            'echo "$(printf \'%s\' \'$(make deploy)\')"',
+            "cat <<'EOF'\n$(make deploy)\nEOF\nmake test",
+            'make test # "$(make deploy)"',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.deploy(command)['allow'])
+
+    def test_antigravity_checks_deployment_after_worktree_path_validation(self):
+        result = evaluate_antigravity_tool_call(
+            'run_command', {'command': 'make test && bash -c "make deploy"', 'cwd': str(self.worktree)},
+            repo_root=self.repo, worktree_path=self.worktree, branch_name='tower/test', target_branch='main',
+        )
+        self.assertEqual(result, self.deploy('make deploy'))
+        result = self.evaluate('Bash', {'command': 'make deploy', 'cwd': str(self.repo)})
+        self.assertEqual(result['category'], 'command')
+        self.assertFalse(result['allow'])
+        self.assertTrue(self.evaluate('Bash', {'command': 'make test', 'cwd': str(self.worktree)})['allow'])
 
     def test_file_tools_map_main_checkout_paths(self):
         for tool, inputs in (

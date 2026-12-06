@@ -147,6 +147,210 @@ class ConvergenceTrackerTests(unittest.TestCase):
             tracker.observe_wave([(role, retry, dispatch, result)], 0)
         self.assertEqual(tracker.should_pause(role)[:2], ('role_stall', 2))
 
+    def test_clean_revision_after_failure_resets_consecutive_stalls(self):
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        role = dict(id='operator', mention='operator', name='电脑操作员', permission_mode='read_only')
+        brief = '按照终验打回的范围返修并复核桌面交互'
+        for reply, productive, count, outcome in (
+            ('检查失败：夹具缺少初始化字段', False, 1, 'fail'),
+            ('已完成补测，全部通过', True, 0, 'pass'),
+            ('等待渲染超时，补测未完成', False, 1, 'fail'),
+        ):
+            self.assertEqual(tracker.observe_wave([(role, brief, {}, {'clean_reply': reply})], 0), productive)
+            self.assertEqual(tracker.role_stall_counts['operator'], count)
+            self.assertEqual(tracker.role_last_step['operator']['had_failure'], outcome == 'fail')
+            self.assertEqual(tracker.stall_trace_for(role, 'role_stall')[-1]['outcome'], outcome)
+            self.assertIsNone(tracker.should_pause(role))
+
+    def test_new_evidence_resets_stalls_and_reused_paths_still_repeat(self):
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        role = dict(id='qa', mention='qa', name='App 测试员', permission_mode='standard')
+
+        def observe(reply='验收通过。截图：`./.ui-audit/desktop.png`', **result):
+            return tracker.observe_wave([(role, '原样重测同一项验收', {}, {'clean_reply': reply, **result})], 0)
+
+        self.assertTrue(observe())
+        self.assertFalse(observe('验收通过。[桌面截图](.ui-audit/desktop.png)'))
+        evidence = '.ui-audit/移动端 截图.png'
+        self.assertTrue(observe(f'验收通过。[移动端截图](<{evidence}>)',
+                                reply_meta={'screenshot_paths': [evidence]},
+                                changed_files=['.ui-audit/desktop.png']))
+        self.assertEqual(tracker.role_stall_counts['qa'], 0)
+        self.assertEqual(set(tracker.role_last_step['qa']['evidence_keys']), {evidence, '.ui-audit/desktop.png'})
+        for _ in range(2):
+            self.assertFalse(observe(reply_meta={'artifact_paths': [evidence]}))
+        self.assertEqual(tracker.should_pause(role)[:2], ('role_stall', 2))
+        self.assertTrue(observe(changed_files=['.ui-audit/report.pdf']))
+        self.assertIsNone(tracker.should_pause(role))
+
+    def test_trace_is_bounded_and_round_trips_from_legacy_checkpoint(self):
+        legacy = {'role_stall_counts': {'reviewer': 1}, 'rework_loop_streak': 1, 'last_revise_mention': 'reviewer'}
+        tracker = team_orchestrator._ConvergenceTracker(3, resume_state=legacy)
+        role = dict(id='reviewer', mention='reviewer', name='审查', permission_mode='read_only', review_gate=True)
+        self.assertEqual(tracker.stall_trace_for(role, 'role_stall'), [])
+        self.assertEqual(tracker.stall_trace_for(role, 'rework_loop'), [])
+        result = {
+            'clean_reply': '<tower-test>无关标签正文</tower-test>\n  校验失败：  ' + '缺少证据' * 30,
+            'verdict': 'REVISE',
+            'changed_files': [f'.ui-audit/check-{index:02}.png' for index in range(20)],
+        }
+        for wave in range(1, 8):
+            tracker.observe_wave([(role, '复审', {'wave_number': wave}, result)], 1)
+        state = json.loads(json.dumps(tracker.checkpoint_state(), ensure_ascii=False))
+        restored = team_orchestrator._ConvergenceTracker(3, resume_state=state)
+        self.assertEqual(restored.checkpoint_state(), state)
+        self.assertEqual(len(restored.role_last_step['reviewer']['evidence_keys']), 16)
+        for stall_kind in ('role_stall', 'rework_loop'):
+            trace = restored.stall_trace_for(role, stall_kind)
+            self.assertEqual([entry['round'] for entry in trace], [3, 4, 5, 6, 7])
+            for entry in trace:
+                self.assertEqual((entry['role_id'], entry['role_mention'], entry['outcome']), ('reviewer', 'reviewer', 'fail'))
+                self.assertTrue(entry['summary'].startswith('校验失败： 缺少证据'))
+                self.assertEqual(len(entry['summary']), 88)
+        restored.reset_for_phase_transition('final_gate_reject')
+        self.assertEqual(restored.checkpoint_state(), {
+            'role_stall_counts': {}, 'role_last_step': {}, 'rework_loop_streak': 0, 'last_revise_mention': '',
+            'passed_acceptance_count': 1, 'role_traces': {}, 'rework_trace': [],
+        })
+
+    def test_evidence_window_closes_bypasses_diffs_unsliced_and_handles_none_legacy_state(self):
+        role = dict(id='qa', mention='qa', name='App 测试员', permission_mode='standard')
+        brief = '原样重测同一项验收'
+
+        def step(paths=(), step_brief=brief):
+            return [(role, step_brief, {}, {'clean_reply': '验收通过', 'reply_meta': {'artifact_paths': list(paths)}})]
+
+        # 1) Alternating subset bypass: a.png,b.png -> a.png -> b.png still triggers stall
+        tracker = team_orchestrator._ConvergenceTracker(2)
+        self.assertTrue(tracker.observe_wave(step(['.ui-audit/a.png', '.ui-audit/b.png']), 0))
+        self.assertFalse(tracker.observe_wave(step(['.ui-audit/a.png']), 0))
+        self.assertFalse(tracker.observe_wave(step(['.ui-audit/b.png']), 0))
+        self.assertEqual(tracker.should_pause(role)[:2], ('role_stall', 2))
+
+        # 2) Empty-spin bypass: a.png -> [] -> a.png still triggers stall
+        tracker_empty = team_orchestrator._ConvergenceTracker(2)
+        self.assertTrue(tracker_empty.observe_wave(step(['.ui-audit/a.png']), 0))
+        self.assertFalse(tracker_empty.observe_wave(step([]), 0))
+        self.assertFalse(tracker_empty.observe_wave(step(['.ui-audit/a.png']), 0))
+        self.assertEqual(tracker_empty.should_pause(role)[:2], ('role_stall', 2))
+
+        # 3) Alternating single-path bypass: a.png -> b.png -> a.png -> b.png still triggers stall
+        tracker_alt = team_orchestrator._ConvergenceTracker(2)
+        self.assertTrue(tracker_alt.observe_wave(step(['.ui-audit/a.png']), 0))
+        self.assertTrue(tracker_alt.observe_wave(step(['.ui-audit/b.png']), 0))
+        self.assertFalse(tracker_alt.observe_wave(step(['.ui-audit/a.png']), 0))
+        self.assertFalse(tracker_alt.observe_wave(step(['.ui-audit/b.png']), 0))
+        self.assertEqual(tracker_alt.should_pause(role)[:2], ('role_stall', 2))
+
+        # 4) >16 old keys + 1 new key (z-new.png) is recognized before slicing to _EVIDENCE_KEY_LIMIT
+        tracker_large = team_orchestrator._ConvergenceTracker(2)
+        old_16 = [f'.ui-audit/a-{idx:02}.png' for idx in range(16)]
+        self.assertTrue(tracker_large.observe_wave(step(old_16), 0))
+        self.assertFalse(tracker_large.observe_wave(step(old_16), 0))
+        self.assertEqual(tracker_large.role_stall_counts['qa'], 1)
+        old_17_plus_new = old_16 + ['.ui-audit/a-16.png', '.ui-audit/z-new.png']
+        self.assertTrue(tracker_large.observe_wave(step(old_17_plus_new), 0))
+        self.assertEqual(tracker_large.role_stall_counts['qa'], 0)
+        stored = tracker_large.role_last_step['qa']['evidence_keys']
+        self.assertEqual(len(stored), 16)
+        self.assertIn('.ui-audit/z-new.png', stored)
+
+        # 5) Legacy resume_state with 'evidence_keys': None is handled safely without TypeError
+        tracker_none = team_orchestrator._ConvergenceTracker(2, resume_state={
+            'role_last_step': {
+                'qa': {
+                    'brief_tokens': [], 'brief_length': 4, 'action_mode': '',
+                    'slice_label': None, 'scope_paths': [], 'changed_files': [],
+                    'had_failure': False, 'evidence_keys': None,
+                },
+            },
+        })
+        self.assertFalse(tracker_none.observe_wave(step([]), 0))
+        self.assertEqual(tracker_none.role_stall_counts['qa'], 1)
+        self.assertTrue(tracker_none.observe_wave(step(['.ui-audit/fresh.png']), 0))
+        self.assertEqual(tracker_none.role_last_step['qa']['evidence_keys'], ['.ui-audit/fresh.png'])
+
+    def test_evidence_extraction_rejects_bare_and_glued_prose_and_accepts_quoted_paths(self):
+        self.assertEqual(
+            team_orchestrator._step_evidence_keys({
+                'clean_reply': '只支持 .png 和 .webp 格式，检查了所有.png 以及核对了全部.webp，忽略 dir/.png 与 ..png',
+            }),
+            set(),
+        )
+        self.assertEqual(
+            team_orchestrator._step_evidence_keys({
+                'clean_reply': '已生成 "reports/audit.png" 和 \'reports/check.webp\'，以及"reports/tight.png"。',
+            }),
+            {'reports/audit.png', 'reports/check.webp', 'reports/tight.png'},
+        )
+        self.assertEqual(
+            team_orchestrator._step_evidence_keys({
+                'clean_reply': (
+                    '检查了所有.png，实际产物为 audit-01.png、`移动端 截图.png` 与 '
+                    '[桌面截图](<.ui-audit/桌面 截图.png>)'
+                ),
+                'reply_meta': {'screenshot_paths': ['"reports/meta.png"', '.png']},
+            }),
+            {'audit-01.png', '移动端 截图.png', '.ui-audit/桌面 截图.png', 'reports/meta.png'},
+        )
+
+    def test_stall_trace_prefers_verdict_reason_strips_markdown_and_guards_zero_wave_and_tag_fallbacks(self):
+        reviewer = dict(id='reviewer', mention='reviewer', name='审查', permission_mode='read_only', review_gate=True)
+        ops = dict(id='ops', mention='ops', name='运维', permission_mode='standard')
+
+        # 1) Reviewer REVISE prefers verdict_reason, strips markdown '**', and wave_number=0 produces round >= 1
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        tracker.observe_wave([(
+            reviewer, '复审改动', {'wave_number': 0},
+            {
+                'clean_reply': '**审查结论**：未通过\n请根据意见修复',
+                'verdict': 'REVISE',
+                'verdict_reason': '**缺少鉴权检查**：未校验 session 归属',
+            },
+        )], 0)
+        rework_entry = tracker.stall_trace_for(reviewer, 'rework_loop')[-1]
+        self.assertEqual(rework_entry['round'], 1)
+        self.assertEqual(rework_entry['outcome'], 'fail')
+        self.assertEqual(rework_entry['summary'], '缺少鉴权检查：未校验 session 归属')
+        self.assertNotIn('**', rework_entry['summary'])
+
+        # 2) Fallback round_number includes rework_trace when role_traces is empty & ignores bool/zero wave_number
+        tracker_rework_only = team_orchestrator._ConvergenceTracker(3, resume_state={
+            'rework_trace': [{'round': 5, 'role_id': 'reviewer', 'role_mention': 'reviewer', 'outcome': 'fail', 'summary': '旧打回'}],
+        })
+        tracker_rework_only.observe_wave([(
+            reviewer, '再次复审', {'wave_number': 0},
+            {
+                'clean_reply': '> **评审结论（REVISE）**：缺少回归单测',
+                'verdict': 'REVISE',
+                'verdict_reason': '   ',
+            },
+        )], 0)
+        next_entry = tracker_rework_only.stall_trace_for(reviewer, 'rework_loop')[-1]
+        self.assertEqual(next_entry['round'], 6)
+        self.assertEqual(next_entry['summary'], '评审结论（REVISE）：缺少回归单测')
+        self.assertNotIn('**', next_entry['summary'])
+
+        # 3) Tag-only error/reply never produces empty summary (post-normalization fallback)
+        fail_entry = team_orchestrator._stall_trace_entry(
+            1, ops, 'fail',
+            {
+                'clean_reply': '<tower-note>仅内部标签</tower-note>   ',
+                'verdict_reason': '<tower-meta>tag-only</tower-meta>',
+                'reply_meta': {'error': '<tower-meta>tag-only-error</tower-meta>   '},
+            },
+        )
+        self.assertEqual(fail_entry['summary'], '执行未通过或未返回有效回执')
+
+        pass_entry = team_orchestrator._stall_trace_entry(
+            2, ops, 'pass',
+            {'clean_reply': '<tower-note>仅内部标签</tower-note>   '},
+        )
+        self.assertEqual(pass_entry['summary'], '本轮执行通过')
+
+        repeat_entry = team_orchestrator._stall_trace_entry(3, ops, 'repeat', {'clean_reply': ''})
+        self.assertTrue(bool(repeat_entry['summary'].strip()))
+
 
 class TeamParallelAndLifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -925,14 +1129,20 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         sid = '1b000040-0000-4000-8000-000000000040'
         cfg = teams.daily_dev_preset()
         cfg['max_hops'] = 1
+        cfg['max_role_cycles'] = 2
         self._init_session(sid, cfg)
         budget_at_audit = []
 
         def worker(role, full_prompt, instruction):
             if role['id'] == 'ops':
+                if instruction == '补充实测耗时':
+                    return ('等待渲染超时，补测未完成', 'w-ops')
                 return ('回归失败：缺少耗时证据', 'w-ops')
             if '终验门禁驳回单' in instruction:
-                return ('<tower-delegate to="ops">补充实测耗时</tower-delegate>', sid)
+                return (
+                    '<tower-delegate to="ops" parallel="false">补充实测耗时</tower-delegate>'
+                    '<tower-delegate to="ops" parallel="false">重新采集实测耗时</tower-delegate>', sid,
+                )
             if '执行反馈' in instruction:
                 return ('已完成优化并验收', sid)
             return ('<tower-delegate to="ops">回测耗时</tower-delegate>', sid)
@@ -962,6 +1172,24 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         cp = pub['checkpoint']
         self.assertEqual((cp['kind'], cp['hop_count'], cp['hop_limit']), ('hop_limit_guard', 1, 1))
         self.assertEqual(cp['pending_instruction'], '补充实测耗时')
+        self.assertEqual(cp['dynamic_convergence_state']['role_stall_counts'], {})
+        self.assertEqual(cp['dynamic_convergence_state']['role_last_step'], {})
+        self.assertEqual(cp['dynamic_convergence_state']['role_traces'], {})
+
+        with patch.object(final_gate, 'evaluate', side_effect=audit):
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
+                worker_executor=worker,
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
+        self.assertEqual((cp['kind'], cp['pending_instruction']), ('hop_limit_guard', '重新采集实测耗时'))
+        convergence = cp['dynamic_convergence_state']
+        self.assertEqual(convergence['role_stall_counts'], {'ops': 1})
+        self.assertEqual(convergence['role_traces']['ops'], [{
+            'round': 2, 'role_id': 'ops', 'role_mention': 'ops', 'outcome': 'fail', 'summary': '等待渲染超时，补测未完成',
+        }])
 
     def test_post_reject_delegation_never_enters_final_gate_and_pauses_hop_limit_guard(self):
         # 1) Exact 89d58c1d invariant: max_hops=1, Wave 1 ops -> REJECT -> lead emits ops + coder
@@ -1037,29 +1265,10 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertEqual((cp['total_hop_count'], cp['dynamic_budget_hops']), (1, 1))
             self.assertEqual([d['role_id'] for d in cp['dynamic_remaining_delegations']], ['coder'])
 
-            # Resume 1 extends budget 1 -> 2, runs ops, then pauses cleanly for serial write role coder at 2/2
+            # The first clean verification in the new phase is productive. The remaining
+            # budget covers the serial coding wave, and both receipts reach the next gate.
             team_orchestrator.start_team_turn(
                 self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
-                worker_executor=worker,
-            )
-            self.assertTrue(_wait_until(
-                lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'paused_checkpoint'
-                and not team_orchestrator.is_team_run_active(sid)
-            ))
-            self.assertEqual(len(gate_calls), 1)
-            cp2 = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
-            self.assertEqual(cp2['kind'], 'hop_limit_guard')
-            self.assertEqual(cp2['next_role_id'], 'coder')
-            self.assertEqual(cp2['pending_count'], 1)
-            self.assertEqual(cp2['hop_count'], 2)
-            self.assertEqual(cp2['hop_limit'], 2)
-            self.assertEqual((cp2['total_hop_count'], cp2['dynamic_budget_hops']), (2, 2))
-            self.assertEqual(len(cp2['dynamic_feedback_blocks']), 1)
-            self.assertIn('@ops', cp2['dynamic_feedback_blocks'][0])
-
-            # Resume 2 extends budget 2 -> 3, runs coder, feeds both receipts to lead, and final_gate Round 2 PASSes
-            team_orchestrator.start_team_turn(
-                self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp2['checkpoint_id'],
                 worker_executor=worker,
             )
             self.assertTrue(_wait_until(
@@ -1075,7 +1284,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual({r['role'] for r in gate_calls[1]['receipts']}, {'ops', 'coder'})
         pub_done = teams.public_session_info(sid, data_dir=self.data)
         self.assertEqual(pub_done['status'], 'idle')
-        self.assertEqual((pub_done['hop_count'], pub_done['budget_hop_count']), (3, 3))
+        self.assertEqual((pub_done['hop_count'], pub_done['budget_hop_count']), (3, 2))
         self.assertEqual(pub_done['final_gate_state']['gate_verdict'], 'PASS')
         self.assertNotIn('emergency_hop', pub_done['final_gate_state'])
 
@@ -1578,6 +1787,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 self.assertEqual(cp['kind'], 'harness_unavailable')
                 self.assertEqual(cp['dynamic_hops'], 2 if paused_step == 'coordinator' else 3)
                 self.assertEqual(cp['dynamic_convergence_state']['role_stall_counts']['ops'], 2)
+                saved_trace = cp['dynamic_convergence_state']['role_traces']['ops']
+                self.assertEqual([entry['round'] for entry in saved_trace], [1, 2])
                 self.assertEqual(len(ops_calls), 2)
 
                 connected = True
@@ -1589,6 +1800,14 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 cp = teams.public_session_info(sid, data_dir=self.data)['checkpoint']
                 self.assertEqual((cp['kind'], cp['stall_kind'], cp['stall_count']),
                                  ('convergence_guard', 'role_stall', 3))
+                self.assertEqual(cp['stall_trace'][:2], saved_trace)
+                self.assertEqual(cp['stall_trace'][-1], {
+                    'round': cp['dynamic_hops'], 'role_id': 'ops', 'role_mention': 'ops',
+                    'outcome': 'fail', 'summary': '检查失败：服务无法连接',
+                })
+                ledger_checkpoint = teams.list_ledger_entries(sid)[-1]
+                self.assertEqual(ledger_checkpoint['entry_kind'], 'checkpoint')
+                self.assertEqual(ledger_checkpoint['meta']['stall_trace'], cp['stall_trace'])
                 self.assertEqual(len(ops_calls), 3)
 
     def test_initial_coordinator_harness_resume_receives_zero_hop_state(self):

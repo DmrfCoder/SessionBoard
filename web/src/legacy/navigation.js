@@ -90,10 +90,17 @@ function select(id,markAsRead=false,opts=null){
   quote=null;
   questionGroups=[];
   questionSignature="";
-  renderQuestions();
+  questionConnected=false;
   chosenModel='';
   chosenEffort='';
   settingsSignature='';
+  const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
+  const hasPreloadedQuestions=!!id&&typeof hydratePendingQuestionsFromTask==='function'&&hydratePendingQuestionsFromTask(id,task);
+  if(!hasPreloadedQuestions){
+    const notice=$('question-notice');
+    if(notice)notice.textContent='';
+    renderQuestions({preserveDismissal:true})
+  }
   listSignature='';
   const revealList=!wasListVisible&&isListVisible();
   renderList(revealList);
@@ -112,7 +119,6 @@ function select(id,markAsRead=false,opts=null){
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
       boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
     }
-    const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
     showCachedConversation(id,gen);
@@ -129,16 +135,15 @@ function select(id,markAsRead=false,opts=null){
       || task?.awaiting
       || task?.needs_approval
       || task?.needs_input
+      || hasPreloadedQuestions
       || (Array.isArray(task?.pending_outbox)&&task.pending_outbox.length>0)
     );
+    if(needInteractiveSync)refreshQuestions();
     if(!skipFresh||task?.status==='running'){
       if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
       refreshMessages();
     }else if(typeof showSync==='function')showSync();
-    if(needInteractiveSync){
-      refreshFollowup();
-      refreshQuestions();
-    }
+    if(needInteractiveSync)refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
       if(needInteractiveSync)refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);

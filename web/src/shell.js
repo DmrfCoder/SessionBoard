@@ -36,6 +36,7 @@ import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
+import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
 import { createTabBadge } from './tab-badge.js';
 
 const win = globalThis;
@@ -161,6 +162,7 @@ if (isShareRoute) {
   doc.body?.classList?.add('tatai-share-guest');
 }
 
+const mermaid = createMermaidRenderer({window: win, document: doc});
 win.Tatai = {
   capabilities,
   net,
@@ -172,10 +174,11 @@ win.Tatai = {
   },
   shareGuest: shareGuestState,
   i18n,
-  mermaid: createMermaidRenderer(),
+  mermaid,
   approvals,
   settings,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
+  teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
   quotaUsage: createQuotaUsage({net, document: doc}),
   tabBadge,
@@ -199,6 +202,7 @@ win.addEventListener('pagehide', (event) => {
   if (!event.persisted) {
     switcherMount?.dispose?.();
     approvals.dispose();
+    mermaid.dispose();
     if (pool) pool.dispose();
     else primaryTransport.dispose();
   }

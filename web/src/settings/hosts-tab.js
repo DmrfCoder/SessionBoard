@@ -5,8 +5,10 @@
 import {
   fetchAdminHealth,
   fetchAntigravityTransport,
+  getWorktrees,
   installHostHooks,
   repairHostHooks,
+  setWorktreeSettings,
   uninstallHostHooks,
   updateAntigravityTransport,
 } from './api.js';
@@ -23,6 +25,25 @@ import {
   versionStatusMeta,
 } from './dom.js';
 
+const WORKTREE_SETTINGS = [
+  {
+    key: 'auto_merge_on_complete',
+    section: 'worktree-auto-merge',
+    title: 'Git Worktree 自动合回原分支',
+    label: 'Worktree 自动合回默认设置',
+    groupLabel: 'Git Worktree 自动合回默认设置',
+    description: '新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。',
+  },
+  {
+    key: 'auto_commit_main_after_deploy',
+    section: 'worktree-auto-commit-deploy',
+    title: '全量部署后自动提交主干',
+    label: '全量部署后自动提交主干',
+    description: '全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净；若检测到疑似敏感文件、未忽略临时目录或超大文件将整次阻断提醒，暂不自动执行 git push。',
+    note: '不自动推送远端',
+  },
+];
+
 export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   let root = null;
   let health = null;
@@ -30,12 +51,99 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   let loading = false;
   let busyHost = null;
   let busyTransport = false;
+  let worktreeSettings = null;
+  let worktreePending = false;
+  let worktreeFeedback = null;
   let feedback = null;
   let traeWorkspace = '';
 
   function setFeedback(text, tone = 'info') {
     feedback = text ? {text, tone} : null;
     render();
+  }
+
+  async function loadWorktreeSettings() {
+    if (worktreePending) return;
+    worktreePending = true;
+    worktreeFeedback = null;
+    render();
+    const key = WORKTREE_SETTINGS[0].key;
+    const fallback = '无法读取全局 Worktree 设置，请刷新后重试';
+    try {
+      const res = await getWorktrees(net);
+      if (!res.ok || res.data.ok === false) {
+        worktreeFeedback = {key, text: errorMessage(res, fallback)};
+        return;
+      }
+      worktreeSettings = Object.fromEntries(WORKTREE_SETTINGS.map(({key}) => [
+        key, res.data.settings?.[key] !== false,
+      ]));
+    } catch {
+      worktreeFeedback = {key, text: fallback};
+    } finally {
+      worktreePending = false;
+      render();
+    }
+  }
+
+  async function saveWorktreeSetting({key, label}, enabled) {
+    if (worktreePending || !worktreeSettings || worktreeSettings[key] === enabled) return;
+    worktreePending = true;
+    worktreeFeedback = null;
+    render();
+    const fallback = `保存${label}失败，请重试`;
+    try {
+      const res = await setWorktreeSettings(net, {[key]: enabled});
+      if (res.ok && res.data.ok !== false && typeof res.data.settings?.[key] === 'boolean') {
+        worktreeSettings = {...worktreeSettings, ...res.data.settings};
+        if (root) onNotify?.(`已${worktreeSettings[key] ? '开启' : '关闭'} ${label}`, 'ok');
+      } else {
+        const text = res.status === 403
+          ? '当前设备无权修改全局 Worktree 设置，请在主机端修改或授权。'
+          : errorMessage(res, fallback);
+        worktreeFeedback = {key, text};
+      }
+    } catch {
+      worktreeFeedback = {key, text: fallback};
+    } finally {
+      worktreePending = false;
+      render();
+    }
+  }
+
+  function renderWorktreeCard(setting) {
+    const {key, section, title, groupLabel = title, description, note} = setting;
+    const value = worktreeSettings?.[key];
+    const feedback = worktreeFeedback?.key === key && noticeBox(doc, worktreeFeedback.text, 'error');
+    if (feedback) feedback.setAttribute('role', 'alert');
+    return el(
+      doc,
+      'div',
+      {className: 'cn-card', dataset: {section}},
+      el(doc, 'div', {className: 'cn-card-head'},
+        el(doc, 'div', {className: 'cn-card-title-group'},
+          el(doc, 'h4', {className: 'cn-card-title', text: title}),
+          value === undefined ? null : badge(doc, value ? '默认开启' : '默认关闭', value ? 'ok' : 'muted'),
+          note ? badge(doc, note, 'info') : null,
+        ),
+      ),
+      el(doc, 'p', {
+        className: 'cn-muted',
+        text: description,
+      }),
+      el(doc, 'div', {
+        className: 'cn-segmented worktree-default-controls',
+        attrs: {role: 'group', 'aria-label': groupLabel, 'aria-busy': worktreePending},
+      }, ...[true, false].map(enabled => el(doc, 'button', {
+        type: 'button',
+        className: `cn-seg-btn${value === enabled ? ' active' : ''}`,
+        text: enabled ? '开启（默认）' : '关闭',
+        attrs: {'aria-pressed': value === enabled},
+        disabled: worktreePending || value === undefined,
+        on: {click: () => saveWorktreeSetting(setting, enabled)},
+      }))),
+      feedback || null,
+    );
   }
 
   async function load({probe = true, refresh = false} = {}) {
@@ -281,6 +389,7 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   function render() {
     if (!root) return;
     clear(root);
+    const worktreeCards = WORKTREE_SETTINGS.map(renderWorktreeCard);
 
     if (feedback) {
       root.append(noticeBox(doc, feedback.text, feedback.tone));
@@ -290,6 +399,7 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
       root.append(
         noticeBox(doc, '宿主插件与钩子的安装、卸载和本地探测仅支持在电脑端本机浏览器中操作。', 'info'),
         renderAntigravityCard(),
+        ...worktreeCards,
       );
       return;
     }
@@ -325,24 +435,23 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     }
 
     if (loading && !health) {
-      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在探测本机已安装的宿主与版本…'}));
+      root.append(el(doc, 'div', {className: 'cn-loading', text: '正在探测本机已安装的宿主与版本…'}), ...worktreeCards);
       return;
     }
 
     for (const hostId of HOST_ORDER) {
       root.append(renderHostCard(hostId));
     }
-    root.append(renderAntigravityCard());
+    root.append(renderAntigravityCard(), ...worktreeCards);
   }
 
   return {
     mount(container) {
       root = container;
-      render();
-      return load({probe: true, refresh: false});
+      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false})]);
     },
     refresh() {
-      return load({probe: true, refresh: true});
+      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: true})]);
     },
     destroy() {
       root = null;

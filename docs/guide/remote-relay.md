@@ -170,7 +170,7 @@ server {
     index index.html;
 
     # 强制严格安全响应头（与 build/shell/csp.txt 一致，替换 <relay-host> 为真实域名）
-    set $tatai_csp "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' wss://relay.your-domain.cn; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests";
+    set $tatai_csp "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; frame-src 'self' blob:; connect-src 'self' wss://relay.your-domain.cn; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests";
 
     add_header Content-Security-Policy $tatai_csp always;
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
@@ -205,6 +205,21 @@ server {
         add_header Content-Security-Policy $tatai_csp always;
         add_header X-Content-Type-Options "nosniff" always;
         try_files $uri =404;
+
+        location ~ ^/assets/(?:vendor/mermaid-|mermaid-frame-)[0-9a-f]+\.(?:js|css)$ {
+            add_header Cache-Control "public, max-age=31536000, immutable" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Cross-Origin-Resource-Policy "cross-origin" always;
+            add_header Access-Control-Allow-Origin "*" always;
+            try_files $uri =404;
+        }
+    }
+
+    location ~ ^/(?:.+/)?mermaid-frame\.html$ {
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'none'; script-src https://relay.your-domain.cn; style-src 'unsafe-inline' https://relay.your-domain.cn; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://relay.your-domain.cn" always;
+        try_files /mermaid-frame.html =404;
     }
 
     # 3. 公开的构建校验清单与第三方许可证（便于用户独立验签）
@@ -224,6 +239,43 @@ server {
     }
 }
 ```
+
+部署在 `/tower` 时，用 `node web/build.mjs --shell --base-path /tower --out build/shell-tower` 构建。浏览器首次遇到 Mermaid 代码块时才加载 `/tower/mermaid-frame.html`。该帧在不透明沙箱中用匿名 CORS 请求三个带内容哈希的公开资源，浏览器直接校验实际使用的响应字节是否匹配标签中的 SHA-256 SRI。
+
+以下配置适用于 `https://jofun.net/tower/`，站点根目录为 `/srv/tower/root`。将 Mermaid 资源正则嵌套在现有的 `location ^~ /tower/assets/` 中，否则 Nginx 会跳过同级正则。两个预览帧路由与静态资源路由同级，使用各自的 CSP，且不下发 `X-Frame-Options`。Mermaid 帧的脚本、样式及父页面使用显式站点来源，兼容 Safari 与 iOS WKWebView。
+
+```nginx
+location ^~ /tower/assets/ {
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Cross-Origin-Resource-Policy "same-origin" always;
+    try_files $uri =404;
+
+    location ~ ^/tower/assets/(?:vendor/mermaid-|mermaid-frame-)[0-9a-f]+\.(?:js|css)$ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Cross-Origin-Resource-Policy "cross-origin" always;
+        add_header Access-Control-Allow-Origin "*" always;
+        try_files $uri =404;
+    }
+}
+
+location ~ ^/tower/(?:.+/)?preview-frame\.html$ {
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; style-src 'unsafe-inline' blob: data: https:; img-src data: blob: https: http:; font-src data: blob: https:; media-src data: blob: https:; connect-src 'none'; frame-ancestors https://jofun.net" always;
+    try_files /tower/preview-frame.html =404;
+}
+
+location ~ ^/tower/(?:.+/)?mermaid-frame\.html$ {
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Content-Security-Policy "default-src 'none'; script-src https://jofun.net; style-src 'unsafe-inline' https://jofun.net; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://jofun.net" always;
+    try_files /tower/mermaid-frame.html =404;
+}
+```
+
+发布后在 iOS Safari 和飞书内置浏览器打开含 Mermaid 图表的会话，确认预览成功、帧和三个资源均返回 HTTP 200，且主页面继续使用原有严格 CSP。
 
 ### 5.5 第 4 步：上线前校验与接入桌面端
 

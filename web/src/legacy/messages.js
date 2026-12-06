@@ -3,6 +3,8 @@
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
+const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
+const questionToolNames=new Set(['ask_question','askuserquestion','request_user_input','request_user_input_async']);
 
 function readFoldExpanded(key){
   return key&&foldExpandedByKey.has(key)?foldExpandedByKey.get(key):undefined
@@ -387,6 +389,20 @@ function isAutoToolSummaryText(item){
   return /^调用\s+`[^`]+`/.test(text)&&!text.includes('\n')
 }
 
+function hasQuestionToolStep(item){
+  return Array.isArray(item?.tool_steps)&&item.tool_steps.some(step=>
+    step?.kind==='question'||questionToolNames.has(String(step?.name||'').toLowerCase()));
+}
+
+function isQuestionPromptBubble(item){
+  if(item?.role!=='assistant'||!(item.asks_question===true||hasQuestionToolStep(item)))return false;
+  const kind=item.team_meta?.kind||item.kind;
+  if(teamEventCardKinds.has(kind)||['compaction','error','user_confirmation'].includes(kind)||
+    ['compaction','error','user_confirmation'].includes(item.kind))return false;
+  const hasText=String(item.text||'').trim()&&!isAutoToolSummaryText(item);
+  return Boolean(hasText||(Array.isArray(item.images)&&item.images.length));
+}
+
 function toolStepRow(step){
   const row=document.createElement('div');
   row.className='tool-step';
@@ -451,6 +467,19 @@ function toolStepsNode(steps,foldKey){
     wrap.append(extra,toggle)
   }
   return wrap
+}
+
+function toolStepsFoldNode(steps,foldPrefix){
+  const totalCalls=steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
+  const fold=document.createElement('details');
+  fold.className='tool-steps-fold';
+  const foldKey=foldPrefix+':toolsfold';
+  fold.open=readFoldExpanded(foldKey)===true;
+  fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
+  const summary=document.createElement('summary');
+  summary.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
+  fold.append(summary,toolStepsNode(steps,foldPrefix+':tools'));
+  return fold
 }
 
 function attachLongOutputFold(container,text,foldKey,lineThreshold,charThreshold){
@@ -530,16 +559,79 @@ function processEntry(item,entryKey=''){
   return line
 }
 
+function renderUserConfirmationCard(item){
+  const meta=item.team_meta;
+  const section=document.createElement('section');
+  section.className='message user-confirmation-card';
+  section.dataset.kind='user_confirmation';
+  const head=document.createElement('div');
+  head.className='message-head user-confirmation-head';
+  const title=document.createElement('strong');
+  title.textContent=uiText('conversation.confirmationSubmitted','已提交卡片回复');
+  head.append(title);
+  if(meta.source==='feishu'){
+    const source=document.createElement('span');
+    source.className='user-confirmation-source';
+    source.textContent=uiText('conversation.confirmationFeishu','飞书');
+    head.append(source);
+  }
+  const time=formatMessageTime(item.timestamp);
+  if(time){
+    const when=document.createElement('span');
+    when.className='user-confirmation-time';
+    when.textContent=time;
+    head.append(when);
+  }
+  head.append(copyButton(item));
+  const body=document.createElement('div');
+  body.className='user-confirmation-body';
+  if(Array.isArray(meta.qa_pairs)&&meta.qa_pairs.length){
+    const list=document.createElement('div');
+    list.className='user-confirmation-list';
+    for(const pair of meta.qa_pairs){
+      const row=document.createElement('div');
+      row.className='user-confirmation-row';
+      for(const [className,label,value] of [
+        ['user-confirmation-q',uiText('conversation.confirmationQuestion','问'),pair?.question],
+        ['user-confirmation-a',uiText('conversation.confirmationAnswer','答'),pair?.answer],
+      ]){
+        const field=document.createElement('div');
+        field.className=className;
+        const badge=document.createElement('span');
+        badge.className='user-confirmation-label';
+        badge.textContent=label;
+        const content=document.createElement('span');
+        content.textContent=String(value??'');
+        field.append(badge,content);
+        row.append(field);
+      }
+      list.append(row);
+    }
+    body.append(list);
+  }else{
+    const fallback=document.createElement('div');
+    fallback.className='user-confirmation-fallback';
+    fallback.textContent=String(item.text??'');
+    body.append(fallback);
+  }
+  section.append(head,body);
+  return section
+}
+
 function messageNode(item,msgKey=''){
   if(item.kind==='compaction')return compactionEventNode(item);
+  if(item.team_meta?.kind==='user_confirmation')return renderUserConfirmationCard(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
-  if(['handoff','checkpoint','plan','gate','mode_divider'].includes(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
+  if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
     return renderTeamEventCard(item,sid)
   }
-  const process=item.role==='assistant'&&item.phase!=='final_answer';
-  const teamIntermediate=!process&&item.role==='assistant'&&item.team_meta?.is_intermediate===true&&typeof decorateTeamStepSummary==='function';
+  const questionPrompt=isQuestionPromptBubble(item);
+  const questionCommentary=questionPrompt&&item.phase!=='final_answer';
+  const process=!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer';
+  const teamIntermediate=!process&&!questionPrompt&&item.role==='assistant'&&item.team_meta?.is_intermediate===true&&typeof decorateTeamStepSummary==='function';
   const section=document.createElement('section');
   section.className='message '+item.role+(process?' process':'')+(teamIntermediate?' team-step-folded':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
+  if(questionCommentary)section.classList.add('is-question-prompt');
   if(teamIntermediate){
     const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
     const details=document.createElement('details');
@@ -560,18 +652,7 @@ function messageNode(item,msgKey=''){
     actions.className='team-step-actions';
     actions.append(quoteButton(item),copyButton(item));
     body.append(actions);
-    if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
-      const totalCalls=item.tool_steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
-      const fold=document.createElement('details');
-      fold.className='tool-steps-fold';
-      const foldKey=foldPrefix+':toolsfold';
-      fold.open=readFoldExpanded(foldKey)===true;
-      fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
-      const tsum=document.createElement('summary');
-      tsum.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
-      fold.append(tsum,toolStepsNode(item.tool_steps,foldPrefix+':tools'));
-      body.append(fold);
-    }
+    if(Array.isArray(item.tool_steps)&&item.tool_steps.length)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
     const content=document.createElement('div');
     renderMarkdown(content,item.text||'',item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
@@ -612,7 +693,12 @@ function messageNode(item,msgKey=''){
     else label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
   }
   else if(!hasTeamHead)assistantLabel(label,selectedProvider(),process);
-  if(hasTeamHead)head.prepend(label);else head.append(label);
+  if(questionCommentary){
+    const badge=document.createElement('span');
+    badge.className='message-context question-prompt-badge';
+    badge.textContent=uiText('conversation.questionPrompt','待确认说明');
+    head.prepend(label,badge);
+  }else if(hasTeamHead)head.prepend(label);else head.append(label);
   if(guestParsed){
     const gbadge=document.createElement('span');
     gbadge.className='guest-msg-badge';
@@ -651,6 +737,7 @@ function messageNode(item,msgKey=''){
   const body=document.createElement('div');
   body.className='bubble markdown';
   const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
+  const hasToolSteps=Array.isArray(item.tool_steps)&&item.tool_steps.length>0;
   if(process){
     const details=document.createElement('details');
     details.className='process-details';
@@ -693,22 +780,13 @@ function messageNode(item,msgKey=''){
       cited.append(quoted);
       body.append(cited)
     }
-    if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
-      const totalCalls=item.tool_steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
-      const fold=document.createElement('details');
-      fold.className='tool-steps-fold';
-      const foldKey=foldPrefix+':toolsfold';
-      fold.open=readFoldExpanded(foldKey)===true;
-      fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
-      const summary=document.createElement('summary');
-      summary.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
-      fold.append(summary,toolStepsNode(item.tool_steps,foldPrefix+':tools'));
-      body.append(fold)
+    if(!questionCommentary&&hasToolSteps)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
+    if(!questionCommentary||!isAutoToolSummaryText(item)){
+      const content=document.createElement('div');
+      const displayBody=guestParsed?(guestParsed.body||item.text):item.text;
+      renderMarkdown(content,displayBody||'',item.inline_images||[],{foldPrefix,sessionId:sid});
+      body.append(content);
     }
-    const content=document.createElement('div');
-    const displayBody=guestParsed?(guestParsed.body||item.text):item.text;
-    renderMarkdown(content,displayBody,item.inline_images||[],{foldPrefix,sessionId:sid});
-    body.append(content);
     if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
       const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);
       if(fbar)body.append(fbar)
@@ -733,6 +811,7 @@ function messageNode(item,msgKey=''){
     }
     body.append(attachments)
   }
+  if(questionCommentary&&hasToolSteps)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
   if(item.next_step?.active)body.append(nextStepNode(item.next_step));
   section.append(head,body);
   return section

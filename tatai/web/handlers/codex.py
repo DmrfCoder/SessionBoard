@@ -27,7 +27,9 @@ from tatai.hosts.codex.app import CODEX_SUGGESTION_HEADER, codex_task
 from tatai.hosts.codex.projects import codex_project_for
 from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
-from tatai.web.handlers.worktree import WorktreeLaunch, WorktreeRequestError
+from tatai.web.handlers.worktree import (
+    WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, observe_main_deploy_hook, worktree_deploy_prompt,
+)
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
 
@@ -199,6 +201,8 @@ class CodexHandlers:
             now = time.time()
             paths = adopt_draft_images(images, session_id)
             question = image_prompt(prompt, paths)
+            if question and launch:
+                question = worktree_deploy_prompt(question, launch.record)
             session_row = {
                 'session_id': session_id,
                 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'),
@@ -251,8 +255,23 @@ class CodexHandlers:
             import board_hook_dispatch
             event = self.read_plugin_json()
             output = board_hook_dispatch.dispatch(event)
+            if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
+                import cli_continuations
+                sid = event['session_id']
+                root = event.get('root_session_id') or cli_continuations.root_for_child(sid, 'codex') or sid
+                denial = check_worktree_deploy_guard(
+                    self.server, root, event.get('tool_name'), event.get('tool_input'), native_id=sid,
+                )
+                if denial:
+                    self.send_json(200, {'output': {'hookSpecificOutput': {
+                        'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                        'permissionDecisionReason': denial['reason'],
+                    }}})
+                    return
             policy = hook_bridge.request_policy(self.server, event)
             output = hook_bridge.merge_output(event, output, policy)
+            if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
+                observe_main_deploy_hook(self.server, root, event, output)
             # Another host plugin may reject Stop. Only the host's actual
             # task_complete/turn_aborted stream (or our bridge) ends Codex work.
             if event['hook_event_name'] in {'UserPromptSubmit', 'Interrupt'}:

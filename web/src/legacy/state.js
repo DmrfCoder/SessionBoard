@@ -24,6 +24,6 @@ let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,ful
 
 let refreshBusy=null,refreshAgain=false,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null,prefetching=false;
 let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
-let questionGroups=[],questionSignature="",questionConnected=false,questionLoading=false;
+let questionGroups=[],questionSignature="",questionConnected=false;
 const questionDrafts=new Map(),questionSends=new Map();
 const numberFormat=new Intl.NumberFormat('zh-CN');

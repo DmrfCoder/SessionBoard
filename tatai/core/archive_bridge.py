@@ -1,12 +1,12 @@
-"""Best-effort fail-open HTTP bridge to the local LarkAI Problem Archive backend.
+"""Discover Tower extensions and send authenticated, fail-open loopback requests."""
+from __future__ import annotations
 
-Zero external dependencies (Python stdlib only). All requests are strictly loopback-only,
-short-timeout (`0.8s`), authenticated via `~/.codex/session-board/token` (`X-Board-Token`),
-and guaranteed fail-open so orchestration never fails or stalls if LarkAI is absent.
-"""
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
+from stat import S_ISREG
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import urlsplit
@@ -14,9 +14,38 @@ from urllib.parse import urlsplit
 DEFAULT_BACKEND_URL = 'http://127.0.0.1:50541'
 DEFAULT_TIMEOUT = 0.8
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
-_LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+_LOOPBACK_AUTHORITY = re.compile(r'(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?', re.IGNORECASE | re.ASCII)
 _RUNBOOK_NOTE_LIMIT = 768
 _RUNBOOK_TOTAL_LIMIT = 4096
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_POLICY_PATH = '/api/hooks/policy'
+_DEFAULT_POLICY_EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'PreInvocation', 'PreToolUse', 'Stop', 'Interrupt'})
+_ARCHIVE_PATHS = {
+    'delegation': '/api/sessions/delegation',
+    'runbook_notes': '/api/sessions/runbook-notes',
+    'delegation_summary': '/api/sessions/delegation-summary',
+}
+
+
+@dataclass(frozen=True)
+class HookExtension:
+    id: str | None
+    name: str
+    backend_url: str
+    token_file: Path | None
+    capabilities: frozenset[str]
+    enabled: bool = True
+    priority: int = 100
+    policy_path: str = _POLICY_PATH
+    archive_bridge_paths: dict[str, str] = field(default_factory=dict)
+    events: frozenset[str] | None = None
+
+    def handles(self, event):
+        events = _DEFAULT_POLICY_EVENTS if self.events is None else self.events
+        return 'hook_policy' in self.capabilities and event in events
+
+    def read_token(self):
+        return _read_token() if self.token_file is None else _read_token(self.token_file)
 
 
 def _is_disabled():
@@ -35,13 +64,114 @@ def _data_dir():
     return Path.home() / '.codex' / 'session-board'
 
 
-def _read_token():
-    """Read local LarkAI backend auth token; return None if unavailable."""
+def _read_token(token_file=None):
+    """Read the current token without allowing a special file to block the bridge."""
     try:
-        token = (_data_dir() / 'token').read_text(encoding='utf-8').strip()
-    except (OSError, UnicodeError, ValueError):
+        path = _data_dir() / 'token' if token_file is None else token_file
+        return _read_regular_file(path).strip() or None
+    except (OSError, ValueError, RuntimeError):
         return None
-    return token or None
+
+
+def _read_regular_file(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), encoding='utf-8') as stream:
+        if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('expected a regular file')
+        return stream.read()
+
+
+def _validate_backend_url(base):
+    if not isinstance(base, str) or any(
+        char.isspace() or ord(char) < 32 or char in '\\?#' for char in base
+    ):
+        return None
+    try:
+        parsed = urlsplit(base)
+        _ = parsed.port  # Reject malformed or out-of-range ports.
+        if parsed.scheme in {'http', 'https'} and _LOOPBACK_AUTHORITY.fullmatch(parsed.netloc):
+            return parsed
+    except ValueError:
+        pass
+    return None
+
+
+def _legacy_extension():
+    return HookExtension(
+        id=None, name='Legacy loopback endpoint', backend_url=_backend_url(),
+        token_file=None, capabilities=frozenset({'hook_policy', 'archive_bridge'}),
+    )
+
+
+def _extension_dirs():
+    override = os.environ.get('TOWER_HOOK_EXTENSIONS_DIR')
+    if override is not None:
+        return [Path(part) for part in override.split(os.pathsep) if part]
+    home = Path.home()
+    return [home / 'Library/Application Support/Tower/extensions',
+            home / '.codex/session-board-ui/extensions']
+
+
+def _valid_route(path):
+    return (isinstance(path, str) and path.startswith('/') and not path.startswith('//')
+            and not any(char.isspace() or ord(char) < 32 or char in '\\#' for char in path))
+
+
+def _read_extension(path):
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(_read_regular_file(path))
+        if not isinstance(data, dict) or type(data.get('v')) is not int or data['v'] != 1:
+            return None
+        extension_id = data.get('id')
+        if (not isinstance(extension_id, str) or not extension_id.strip()
+                or any(ord(char) < 32 or ord(char) == 127 for char in extension_id)):
+            return None
+        extension_id = extension_id.strip()
+        name = data.get('name', extension_id)
+        enabled = data.get('enabled', True)
+        priority = data.get('priority', 100)
+        backend = data.get('backend_url')
+        token = data.get('token_file')
+        policy_path = data.get('policy_path', _POLICY_PATH)
+        archive_paths = data.get('archive_bridge_paths', {})
+        capabilities = data.get('capabilities')
+        events = data.get('events', [])
+        if not (
+            isinstance(name, str) and type(enabled) is bool and type(priority) is int
+            and _validate_backend_url(backend) and isinstance(token, str) and token.strip()
+            and _valid_route(policy_path) and isinstance(archive_paths, dict)
+            and all(key in _ARCHIVE_PATHS and _valid_route(route) for key, route in archive_paths.items())
+            and isinstance(capabilities, list) and all(isinstance(item, str) for item in capabilities)
+            and isinstance(events, list) and all(isinstance(item, str) for item in events)
+        ):
+            return None
+        token_file = path.parent / Path(token).expanduser()
+        if not token_file.is_file():
+            return None
+        return HookExtension(
+            id=extension_id, name=name, enabled=enabled, priority=priority,
+            backend_url=backend.rstrip('/'), token_file=token_file, policy_path=policy_path,
+            capabilities=frozenset(capabilities), archive_bridge_paths=archive_paths,
+            events=frozenset(events) if 'events' in data else None,
+        )
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def hook_extensions():
+    """Return enabled extensions in routing order, or the legacy endpoint."""
+    found = {}
+    for directory in _extension_dirs():
+        try:
+            manifests = sorted(directory.expanduser().glob('*.json'))
+        except (OSError, ValueError, RuntimeError):
+            continue
+        for manifest in manifests:
+            if extension := _read_extension(manifest):
+                found.setdefault(extension.id, extension)
+    return sorted((extension for extension in found.values() if extension.enabled),
+                  key=lambda extension: (extension.priority, extension.id)) or [_legacy_extension()]
 
 
 class _NoRedirect(urllib_request.HTTPRedirectHandler):
@@ -50,48 +180,40 @@ class _NoRedirect(urllib_request.HTTPRedirectHandler):
         return None
 
 
-def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None):
-    """POST JSON to local LarkAI backend with strict fail-open semantics."""
+def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extension=None):
+    """POST JSON to the selected endpoint with strict fail-open semantics."""
     if disabled is None:
         disabled = _is_disabled()
     if disabled:
         return None
-    token = _read_token()
+    extension = extension or _legacy_extension()
+    parsed = _validate_backend_url(extension.backend_url)
+    if parsed is None or not isinstance(payload, dict):
+        return None
+    token = extension.read_token()
     if not token:
-        return None
-    base = _backend_url()
-    try:
-        parsed = urlsplit(base)
-    except ValueError:
-        return None
-    if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
-        return None
-    if (parsed.hostname or '').lower() not in _LOOPBACK_HOSTS:
-        return None
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        return None
-    if not isinstance(payload, dict):
         return None
 
     route = path if str(path).startswith('/') else '/' + str(path)
-    url = base + route
+    if not _valid_route(route):
+        return None
     try:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        headers = {
+            'Content-Type': 'application/json',
+            'X-Board-Token': token,
+            'Host': parsed.netloc,
+        }
+        if extension.id is not None:
+            headers['X-Tower-Extension-Id'] = extension.id.encode('utf-8')
         req = urllib_request.Request(
-            url,
-            data=body,
-            method='POST',
-            headers={
-                'Content-Type': 'application/json',
-                'X-Board-Token': token,
-                'Host': parsed.netloc,
-            },
+            extension.backend_url + route, data=body, method='POST', headers=headers,
         )
         opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect())
         eff_timeout = max(0.05, float(timeout))
         with opener.open(req, timeout=eff_timeout) as resp:
-            raw = resp.read(1024 * 1024 + 1)
-        if not raw or len(raw) > 1024 * 1024:
+            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        if not raw or len(raw) > _MAX_RESPONSE_BYTES:
             return None
         data = json.loads(raw.decode('utf-8'))
         return data if isinstance(data, dict) else None
@@ -102,6 +224,16 @@ def _post_json(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None):
         return None
     except Exception:
         return None
+
+
+def _notify_archive(operation, payload, timeout):
+    if _is_disabled():
+        return None
+    for extension in hook_extensions():
+        if 'archive_bridge' in extension.capabilities:
+            route = extension.archive_bridge_paths.get(operation, _ARCHIVE_PATHS[operation])
+            return _post_json(route, payload, timeout=timeout, extension=extension, disabled=False)
+    return None
 
 
 def notify_worker_delegation(
@@ -117,7 +249,7 @@ def notify_worker_delegation(
     workspace='',
     timeout=DEFAULT_TIMEOUT,
 ):
-    """Register an orchestrated worker session's delegation & archive policy with LarkAI."""
+    """Register an orchestrated worker session's delegation and archive policy."""
     wsid = str(worker_session_id or '').strip()
     rsid = str(root_session_id or '').strip()
     if not wsid or not rsid:
@@ -138,7 +270,7 @@ def notify_worker_delegation(
         'team_mode': str(team_mode or 'dynamic'),
         'workspace': str(workspace or ''),
     }
-    return _post_json('/api/sessions/delegation', payload, timeout=timeout)
+    return _notify_archive('delegation', payload, timeout)
 
 
 def _bounded_runbook_notes(notes):
@@ -188,7 +320,7 @@ def notify_turn_runbook_notes(
         'notes': clean_notes,
         'workspace': str(workspace or ''),
     }
-    return _post_json('/api/sessions/runbook-notes', payload, timeout=timeout)
+    return _notify_archive('runbook_notes', payload, timeout)
 
 
 def notify_pipeline_summary(
@@ -217,4 +349,4 @@ def notify_pipeline_summary(
     notes = _bounded_runbook_notes(runbook_notes)
     if notes:
         payload['runbook_notes'] = notes
-    return _post_json('/api/sessions/delegation-summary', payload, timeout=timeout)
+    return _notify_archive('delegation_summary', payload, timeout)

@@ -134,7 +134,7 @@
 .task-host-proj{order:1;display:inline-flex;align-items:center;gap:4.5px;min-width:0;flex:0 1 auto}
 .proj-tag{color:var(--text-secondary);font-weight:520;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:104px}
 .task-sep{order:2;opacity:.4;flex:none}
-.state-tag{order:3;flex:none;font-weight:560;white-space:nowrap}
+.state-tag{order:3;min-width:0;font-weight:560;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .state-tag.running{color:var(--status-run)}
 .state-tag.stalled{color:#B45309;background:#FFFBEB;border:1px solid #FDE68A;padding:0 5px;border-radius:4px;font-size:10px;font-weight:650}
 .state-tag.approval{color:var(--status-ask);background:var(--amber-50);border:1px solid #FDE68A;padding:0 5px;border-radius:4px;font-size:10px;font-weight:650}
@@ -147,6 +147,7 @@
 .row-actions{position:absolute;right:0;top:50%;transform:translateY(-50%);display:none;align-items:center;gap:3px;padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
 .task.selected .row-actions{background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
 .task:hover .row-actions,.task:focus-within .row-actions,.task.selected .row-actions{display:inline-flex}
+.task-bottom:has(+ .task-worktree-row):has(.state-tag[hidden]):not(:has(.task-meta-info)) .task-sep{display:none}
 .mark-read,.row-rename,.row-archive{flex:none;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);border-radius:6px;padding:1px 6px;font-size:10.5px;font-weight:600;line-height:1.45;cursor:pointer;box-shadow:0 1px 2px rgba(15,23,42,.04);transition:background .1s ease,color .1s ease,border-color .1s ease}
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
@@ -292,10 +293,29 @@
 .message.user:not(.optimistic):not(.has-preview-stage) .message-head strong,.message.user.optimistic:not(.has-send-status) .message-head strong{display:none}
 .message.user:not(.optimistic):not(.has-preview-stage) .message-head,.message.user.optimistic:not(.has-send-status) .message-head{min-height:0;margin-bottom:2px}
 
+.message.is-question-prompt .question-prompt-badge,.user-confirmation-source,.user-confirmation-label{width:max-content;padding:1px 6px;border-radius:5px;background:var(--bg-muted);color:var(--text-secondary);font-size:11px;line-height:1.5}
+.message.is-question-prompt .tool-steps-fold{margin:8px 0 0}
+.message.user-confirmation-card{align-self:flex-end;width:fit-content;max-width:min(88%,620px);padding:9px 12px 10px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--bg-canvas);color:var(--text-primary)}
+.user-confirmation-head{margin-bottom:6px;gap:4px 8px}
+.user-confirmation-time{font-variant-numeric:tabular-nums}
+.user-confirmation-head .copy-button{margin-inline-start:auto;opacity:1}
+.user-confirmation-head .copy-button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+.user-confirmation-body{min-width:0;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.user-confirmation-row{display:grid;gap:3px}
+.user-confirmation-row+.user-confirmation-row{margin-top:7px;padding-top:7px;border-top:1px solid var(--border-subtle)}
+.user-confirmation-q,.user-confirmation-a{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:7px;white-space:pre-wrap;overflow-wrap:anywhere}
+.user-confirmation-q{color:var(--text-secondary)}
+.user-confirmation-label{line-height:1.6}
+.user-confirmation-fallback{white-space:pre-wrap}
+
 /* User pill bubble vs borderless assistant editorial prose */
 .bubble{color:#1F2937;font-size:14.25px;line-height:1.74;white-space:pre-wrap;overflow-wrap:anywhere}
 .message.user .bubble{max-width:100%;min-width:0;background:#F3F4F6;border:1px solid rgba(15,23,42,.04);border-radius:18px 18px 4px 18px;padding:10px 15px;color:var(--text-primary);line-height:1.64}
 .message.assistant:not(.process) .bubble{max-width:100%;min-width:0;border:0;background:transparent;padding:0 0 0 21px}
+@media(max-width:720px){
+  .message.user-confirmation-card{max-width:100%;padding-inline:10px}
+  .message.assistant.is-question-prompt .bubble{padding-inline-start:0}
+}
 .message.process .bubble{border:0;background:transparent;padding:0;max-width:100%}
 .message.optimistic .bubble{opacity:1}
 .message.optimistic.is-muted .bubble{opacity:.8}
@@ -1130,6 +1150,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .code-block-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
 .code-block-wrap.has-mermaid-preview{--mermaid-control-bg:#222630;--mermaid-control-border:#42495B;--mermaid-control-hover:#2D3240;--mermaid-control-text:#E4E4E7;--mermaid-active-bg:#42495B;--mermaid-active-text:#fff;--mermaid-focus:#93C5FD}
 .has-mermaid-preview .code-block-bar{flex-wrap:wrap}
+.has-mermaid-preview .code-block-lang{text-transform:none}
 .has-mermaid-preview .code-block-actions .code-copy-btn{min-height:26px;white-space:nowrap}
 .code-block-wrap.is-mermaid-preview{--mermaid-control-bg:var(--bg-surface);--mermaid-control-border:var(--border-strong);--mermaid-control-hover:var(--bg-hover);--mermaid-control-text:var(--text-secondary);--mermaid-active-bg:var(--text-primary);--mermaid-active-text:#fff;--mermaid-focus:var(--status-run);background:var(--bg-surface);border-color:var(--border-default);border-radius:12px;box-shadow:var(--shadow-sm)}
 .is-mermaid-preview .code-block-bar{background:var(--bg-canvas);border-color:var(--border-default)}
@@ -1141,6 +1162,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .mermaid-view-btn.is-active{background:var(--mermaid-active-bg);color:var(--mermaid-active-text)}
 .is-mermaid-preview .code-copy-btn:not(.copied){background:var(--mermaid-control-bg);border-color:var(--mermaid-control-border);color:var(--mermaid-control-text)}
 .has-mermaid-preview button:focus-visible{outline:2px solid var(--mermaid-focus);outline-offset:2px}
+.mermaid-sandbox-frame{position:fixed;width:1px;height:1px;border:0;opacity:0;pointer-events:none;left:-9999px;top:-9999px}
+.mermaid-mobile-scroll-hint{display:none}
 .mermaid-preview-stage{padding:14px;overflow-x:auto;text-align:center;background:var(--bg-surface)}
 .mermaid-preview-trigger{display:inline-block;vertical-align:top;max-width:100%;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
 .mermaid-preview-img{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:8px}
@@ -1199,6 +1222,10 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .has-mermaid-preview .code-block-actions{gap:4px}
   .mermaid-view-btn,.mermaid-zoom-btn,.has-mermaid-preview .code-block-actions .code-copy-btn{padding-inline:6px}
   .mermaid-preview-stage{padding:8px}
+  .mermaid-mobile-scroll-hint{display:block;padding:6px 8px 0;font-size:11px;color:var(--text-secondary)}
+  .mermaid-preview-stage.is-wide-diagram{--mermaid-mobile-width:640px;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;text-align:left}
+  .mermaid-preview-stage.is-ultra-wide-diagram{--mermaid-mobile-width:880px}
+  .mermaid-preview-stage.is-wide-diagram :is(.mermaid-preview-trigger,.mermaid-preview-img){min-width:var(--mermaid-mobile-width)}
   .chat-search-bar{padding:8px 12px;flex-wrap:wrap}
   .chat-search-bar input{max-width:none;font-size:16px;height:34px}
   .tool-step{flex-wrap:wrap}
@@ -1725,7 +1752,7 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 
 /* Host icon & Sidebar Multi-Agent Badges */
 .host-icon.team-icon svg{width:15px;height:15px;display:block}
-.team-row-tag{display:inline-flex;align-items:center;gap:3px;background:var(--bg-muted,#F4F4F5);color:var(--text-secondary,#52525B);border:1px solid var(--border-default,#E4E4E7);border-radius:5px;padding:0 5px;font-size:10.5px;font-weight:620}
+.team-row-tag{display:inline-flex;align-items:center;gap:3px;flex:none;background:var(--bg-muted,#F4F4F5);color:var(--text-secondary,#52525B);border:1px solid var(--border-default,#E4E4E7);border-radius:5px;padding:0 5px;font-size:10.5px;font-weight:620;line-height:1.45;white-space:nowrap}
 
 /* Draft Inline Team Builder */
 .draft-team-box{box-sizing:border-box;container-type:inline-size;width:100%;min-width:0;max-width:820px;margin:10px auto 4px;text-align:left;background:var(--bg-surface,#FFFFFF);border:1px solid var(--border-subtle,#ECEEF2);border-radius:14px;padding:13px 15px;box-shadow:var(--shadow-sm,0 1px 2px rgba(9,9,11,.04))}
@@ -1898,6 +1925,14 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-checkpoint-card.is-warning{background:#FFFBEB;border-color:#FCD34D;color:#92400E}
 .team-checkpoint-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 240px;line-height:1.5;white-space:pre-line}
 .team-checkpoint-title{font-weight:700;font-size:13px}
+.team-checkpoint-trace{margin-top:4px;padding-top:6px;border-top:1px solid #FCD34D;white-space:normal}
+.team-checkpoint-trace-title{font-weight:600}
+.team-checkpoint-trace-list{display:grid;gap:3px;min-width:0;margin:4px 0 0;padding:0;list-style:none}
+.team-checkpoint-trace-row{display:flex;flex-wrap:wrap;min-width:0;gap:2px 8px;font-size:12px}
+.team-checkpoint-trace-status{font-weight:600}
+.team-checkpoint-trace-status.is-fail{color:#991B1B}
+.team-checkpoint-trace-status.is-pass{color:#166534}
+.team-checkpoint-trace-summary{flex:1 1 8rem;min-width:0;overflow-wrap:anywhere}
 .team-checkpoint-auto-resume{color:var(--text-secondary);font-size:12px}
 .team-checkpoint-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .team-checkpoint-feedback{flex-basis:100%;margin-top:8px;padding:7px 10px;border-radius:8px;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.22);color:#991B1B;font-size:12px;line-height:1.5}
@@ -2530,6 +2565,14 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .worktree-check input { flex: none; margin: 2px 0 0; accent-color: var(--accent-ink); }
 .worktree-create .worktree-check { margin-block: 0 6px; }
 .worktree-create .worktree-check:last-child { margin-bottom: 0; }
+.worktree-auto-merge-choice {
+  display: grid;
+  gap: 4px;
+  padding: 7px 0 7px 10px;
+  border-inline-start: 2px solid var(--border-default);
+}
+.worktree-auto-merge-choice .worktree-check { margin-block: 0; }
+.worktree-auto-merge-choice .worktree-hint { padding-inline-start: 21px; }
 .worktree-field { display: grid; gap: 5px; min-width: 0; }
 .worktree-field input:not([type="checkbox"]) {
   width: 100%;
@@ -2542,40 +2585,152 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 }
 .worktree-create select { width: 100%; }
 .worktree-hint { font-size: 12px; color: var(--text-secondary); line-height: 1.5; overflow-wrap: anywhere; }
+.task-worktree-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  margin-top: 1px;
+}
+.task-worktree-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 1 1 0;
+  gap: inherit;
+  min-width: min(100%, 100px);
+}
+.task .task-worktree-row .row-actions {
+  position: static;
+  transform: none;
+  flex: none;
+  padding: 0;
+  background: none;
+}
+.worktree-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 6px;
+  border: 1px solid #BFDBFE;
+  border-radius: 5px;
+  background: var(--blue-50);
+  color: #1D4ED8;
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1.45;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.worktree-badge-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.worktree-badge-branch::before, .task-worktree-row .worktree-badge-warning::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.worktree-badge-readonly {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+.worktree-alert, .worktree-badge-warning { background: #FFFBEB; border-color: #FDE68A; color: #B45309; }
+.task-worktree-row .worktree-badge-warning { flex: none; }
+.task-worktree-row .worktree-badge-warning::before { background: #D97706; }
 .worktree-alert {
-  border-inline-start: 2px solid var(--status-ask);
-  border-radius: 4px;
-  background: var(--amber-50);
+  border-width: 1px;
+  border-style: solid;
+  border-radius: 8px;
   padding: 7px 10px;
-  color: var(--text-primary);
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 .worktree-danger { color: var(--status-err); }
-.worktree-badge {
-  display: inline-block;
-  max-width: 11ch;
-  flex: 0 1 auto;
-  padding: 1px 5px;
-  border: 1px solid var(--border-default);
-  border-radius: 5px;
-  background: var(--bg-muted);
-  color: var(--text-secondary);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  white-space: nowrap;
+.worktree-detail {
+  flex: none;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
 }
-.worktree-badge-readonly { border-style: dashed; background: transparent; }
-.worktree-badge-warning { max-width: 13ch; background: var(--amber-50); color: var(--text-primary); }
-.worktree-detail { flex: none; padding: 7px 14px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-canvas); }
 .worktree-detail > * + * { margin-top: 6px; }
 .worktree-detail[data-waiting="true"] ~ #composer-area { display: none; }
-.worktree-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
-.worktree-row button { flex: none; }
-.worktree-detail .worktree-badge { max-width: min(100%, 48ch); font-size: 11px; }
+.worktree-status, .worktree-summary, .worktree-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.worktree-status {
+  gap: 8px 12px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.worktree-summary { flex: 1 1 280px; gap: 4px 8px; }
+.worktree-summary .worktree-hint { flex: 1 1 170px; min-width: 0; }
+.worktree-actions { gap: 5px; }
+.worktree-alert > .worktree-actions { margin-top: 7px; }
+.worktree-actions .subtle-button { padding: 4px 8px; border-radius: 6px; font-size: 11px; }
+.worktree-auto-merge-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.worktree-auto-merge-toggle:hover { background: var(--bg-hover); }
+.worktree-auto-merge-toggle input { margin: 0; accent-color: var(--status-run); }
+.worktree-auto-merge-toggle:has(input:disabled) { opacity: .65; cursor: wait; }
+.worktree-detail .worktree-badge { font-size: 11px; }
+.worktree-auto-merge-result { white-space: normal; overflow-wrap: anywhere; }
+.worktree-auto-merge-success { border-color: #BBF7D0; background: #ECFDF5; color: #166534; }
+.worktree-alert.worktree-lifecycle-neutral {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+.worktree-auto-merge-blocked, .worktree-deploy-handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.worktree-auto-merge-blocked > [role="alert"], .worktree-deploy-handoff > [role] { flex: 1 1 220px; min-width: 0; }
+.worktree-alert:is(.worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
+.worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
+.worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
+@media (prefers-color-scheme: dark) {
+  .worktree-badge { background: #192B43; border-color: #35547A; color: #B7D6FE; }
+  .worktree-badge-readonly { background: #242B36; border-color: #566276; color: #C4CEDC; }
+  .worktree-alert, .worktree-badge-warning { background: #332819; border-color: #71552E; color: #F5CF8C; }
+  .task-worktree-row .worktree-badge-warning::before { background: #E8A84D; }
+  .worktree-alert.worktree-danger { color: #FCA5A5; }
+  .worktree-auto-merge-success { border-color: #37654D; background: #1A3328; color: #A7F3CA; }
+  .worktree-detail {
+    --bg-canvas: #171C25;
+    --bg-surface: #202734;
+    --bg-muted: #293242;
+    --border-subtle: #303949;
+    --border-default: #3B465A;
+    --border-strong: #566276;
+    --text-primary: #EDF2FB;
+    --text-secondary: #BEC9DA;
+    --status-run: #93C5FD;
+  }
+}
 .worktree-dialog {
   width: min(540px, calc(100% - 24px));
   max-height: calc(100dvh - 28px);
@@ -2594,6 +2749,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .worktree-dialog-head h2 { margin: 0; }
 .worktree-dialog button:focus-visible, .worktree-create button:focus-visible, .worktree-detail button:focus-visible,
 .worktree-dialog input:focus-visible, .worktree-create input:focus-visible, .worktree-dialog textarea:focus-visible,
+.worktree-auto-merge-toggle input:focus-visible, .worktree-default-controls button:focus-visible,
 .worktree-dialog select:focus-visible, .worktree-create select:focus-visible, .worktree-patch:focus-visible {
   outline: 2px solid var(--status-run);
   outline-offset: 2px;
@@ -2610,7 +2766,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .worktree-sessions, .worktree-commits ul { padding-inline-start: 18px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .worktree-sessions { margin-block: 4px 0; }
 .worktree-reasons { display: flex; flex-wrap: wrap; gap: 5px; }
-.worktree-reasons .worktree-badge { max-width: 100%; white-space: normal; }
+.worktree-reasons .worktree-badge { white-space: normal; }
 .worktree-choices { display: grid; gap: 7px; }
 .worktree-choices > button { display: grid; gap: 2px; min-height: 44px; text-align: start; white-space: normal; }
 .worktree-choices small { font-weight: 400; }
@@ -2655,8 +2811,10 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .worktree-patch .wt-hunk { color: var(--status-run); background: var(--blue-50); }
 .worktree-patch .wt-meta { color: var(--text-secondary); background: var(--bg-muted); font-weight: 650; }
 @media (max-width: 600px) {
+  [data-section="worktree-auto-commit-deploy"] .cn-seg-btn { min-height: 44px; }
   .worktree-detail { padding-inline: 10px; }
   .worktree-detail button, #worktree-diff-files button { min-height: 36px; }
+  .worktree-auto-merge-toggle { min-height: 36px; }
   .worktree-dialog { padding: 13px; }
   .worktree-diff-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr) minmax(0,3fr); height: 64dvh; }
 }
@@ -4711,15 +4869,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     eventSource = () => globalThis.EventSource,
     images = null
   } = {}) {
-    const at2 = (path) => boardPath(base2, path);
+    const at = (path) => boardPath(base2, path);
     return {
       name: "direct",
       images,
-      request: (path, init) => fetch(at2(path), init),
-      upload: (path, body, type) => fetch(at2(path), { method: "POST", headers: { "Content-Type": type }, body }),
+      request: (path, init) => fetch(at(path), init),
+      upload: (path, body, type) => fetch(at(path), { method: "POST", headers: { "Content-Type": type }, body }),
       canStream: () => typeof eventSource() === "function",
-      events: (path) => new (eventSource())(at2(path)),
-      image: (path) => images && typeof path === "string" && /^\/api\//.test(path) ? images.get(path) : at2(path),
+      events: (path) => new (eventSource())(at(path)),
+      image: (path) => images && typeof path === "string" && /^\/api\//.test(path) ? images.get(path) : at(path),
       dispose: () => images?.dispose()
     };
   }
@@ -6562,10 +6720,10 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       doc2.body?.append(popoverBackdrop);
       const anchorEl = slot || triggerBtn;
       if (anchorEl?.getBoundingClientRect && win.innerWidth > 760) {
-        const rect2 = anchorEl.getBoundingClientRect();
-        if (rect2 && rect2.height > 0) {
-          popoverEl.style.top = `${Math.round(rect2.bottom + 8)}px`;
-          popoverEl.style.left = `${Math.max(12, Math.round(rect2.left))}px`;
+        const rect = anchorEl.getBoundingClientRect();
+        if (rect && rect.height > 0) {
+          popoverEl.style.top = `${Math.round(rect.bottom + 8)}px`;
+          popoverEl.style.left = `${Math.max(12, Math.round(rect.left))}px`;
         }
       }
     }
@@ -7004,6 +7162,12 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   }
   function updateAntigravityTransport(net2, mode) {
     return requestJson2(net2, "/api/antigravity-transport", { method: "POST", body: { mode } });
+  }
+  function getWorktrees(net2) {
+    return requestJson2(net2, "/api/worktrees", { method: "GET" });
+  }
+  function setWorktreeSettings(net2, payload) {
+    return requestJson2(net2, "/api/worktrees/settings", { method: "POST", body: payload });
   }
   function fetchRemoteStatus(net2) {
     return requestJson2(net2, "/api/remote/status", { method: "GET" });
@@ -7926,6 +8090,11 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       loadError: "暂时无法读取对话。",
       userLabel: "使用者",
       userPreviewLabel: "使用者 · 待确认",
+      confirmationSubmitted: "已提交卡片回复",
+      confirmationFeishu: "飞书",
+      confirmationQuestion: "问",
+      confirmationAnswer: "答",
+      questionPrompt: "待确认说明",
       processLog: "过程记录",
       finalReply: "最终回复",
       processSummary: "过程记录 · 点击展开或收起",
@@ -7957,13 +8126,14 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       copyAria: "复制代码块",
       expandLines: "展开全部（共 {count} 行）",
       collapseLines: "收起",
-      mermaidLang: "mermaid · 流程图",
+      mermaidLang: "mermaid · 图表",
       mermaidPreview: "预览",
       mermaidSource: "源码",
       mermaidZoom: "放大",
-      mermaidZoomAria: "放大查看流程图",
-      mermaidAlt: "Mermaid 流程图预览",
-      mermaidViewSwitchAria: "切换流程图预览与源码"
+      mermaidZoomAria: "放大查看图表",
+      mermaidAlt: "Mermaid 图表预览",
+      mermaidViewSwitchAria: "切换图表预览与源码",
+      mermaidScrollHint: "左右滑动查看 · 点图放大"
     },
     filePreview: {
       copyContent: "复制全文",
@@ -8181,1467 +8351,265 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     };
   }
 
-  // web/src/mermaid/parser.js
-  var MAX_SOURCE_LENGTH = 65536;
-  var MAX_NODES = 250;
-  var MAX_EDGES = 500;
-  var MAX_NESTING = 64;
-  var directions = /* @__PURE__ */ new Set(["TD", "TB", "BT", "LR", "RL"]);
-  var ignoredCommands = /* @__PURE__ */ new Set(["click", "linkStyle", "accTitle", "accDescr", "accTitle:", "accDescr:"]);
-  var identifierPattern = /[\p{L}\p{N}\p{M}_]+(?:[-.][\p{L}\p{N}\p{M}_]+)*/uy;
-  var headerPattern = /^(?:flowchart|graph)(?=\s|;|$)/i;
-  var delimiters = /* @__PURE__ */ new Map([["(", ")"], ["[", "]"], ["{", "}"]]);
-  var shapes = [
-    ["(((", ")))", "double-circle"],
-    ["([", "])", "stadium"],
-    ["[[", "]]", "subroutine"],
-    ["[(", ")]", "cylinder"],
-    ["((", "))", "circle"],
-    ["{{", "}}", "hexagon"],
-    ["[/", ["/]", "\\]"], ["parallelogram", "trapezoid"]],
-    ["[\\", ["\\]", "/]"], ["reverse-parallelogram", "inverted-trapezoid"]],
-    ["[", "]", "rectangle"],
-    ["(", ")", "rounded"],
-    ["{", "}", "diamond"],
-    [">", "]", "flag"]
-  ];
-  var colors = /* @__PURE__ */ new Set([
-    "none",
-    "transparent",
-    "black",
-    "white",
-    "gray",
-    "grey",
-    "silver",
-    "red",
-    "maroon",
-    "orangered",
-    "orange",
-    "gold",
-    "yellow",
-    "olive",
-    "lime",
-    "green",
-    "seagreen",
-    "teal",
-    "cyan",
-    "aqua",
-    "blue",
-    "navy",
-    "royalblue",
-    "skyblue",
-    "purple",
-    "indigo",
-    "violet",
-    "magenta",
-    "fuchsia",
-    "pink",
-    "coral",
-    "tomato",
-    "brown",
-    "beige",
-    "ivory",
-    "aliceblue",
-    "whitesmoke",
-    "lightgray",
-    "lightgrey",
-    "darkgray",
-    "darkgrey",
-    "lightblue",
-    "darkblue",
-    "lightgreen",
-    "darkgreen",
-    "lightyellow",
-    "lavender",
-    "slategray",
-    "slategrey",
-    "steelblue",
-    "rebeccapurple",
-    "darkred",
-    "darkorange"
-  ]);
-  var ParseError = class extends Error {
-    constructor(reason = "syntax") {
-      super(reason);
-      this.reason = reason;
-    }
-  };
-  function readQuoted(source, start) {
-    const quote = source[start];
-    let value = "";
-    for (let i = start + 1; i < source.length; i++) {
+  // web/src/mermaid/detect.js
+  var MAX_SOURCE_LENGTH = 4e4;
+  var diagrams = new Map([
+    ["flowchart", "流程图", "flowchart", "graph", "flowchart-elk"],
+    ["sequence", "时序图", "sequenceDiagram"],
+    ["state", "状态图", "stateDiagram", "stateDiagram-v2"],
+    ["class", "类图", "classDiagram", "classDiagram-v2"],
+    ["er", "ER 图", "erDiagram"],
+    ["gantt", "甘特图", "gantt"],
+    ["mindmap", "思维导图", "mindmap"],
+    ["pie", "饼图", "pie"],
+    ["xychart", "统计图", "xychart", "xychart-beta"],
+    ["gitGraph", "Git 分支图", "gitGraph"],
+    ["timeline", "时间轴", "timeline"],
+    ["journey", "用户旅程图", "journey"],
+    ["quadrantChart", "四象限图", "quadrantChart"],
+    ["sankey", "桑基图", "sankey", "sankey-beta"],
+    ["c4", "图表", "C4Context", "C4Container", "C4Component", "C4Dynamic", "C4Deployment"],
+    ["block", "图表", "block", "block-beta"],
+    ["architecture", "图表", "architecture", "architecture-beta"],
+    ["requirement", "图表", "requirementDiagram"],
+    ["kanban", "图表", "kanban"],
+    ["packet", "图表", "packet", "packet-beta"],
+    ["radar", "图表", "radar-beta"],
+    ["treemap", "图表", "treemap", "treemap-beta"],
+    ["zenuml", "图表", "zenuml"],
+    ["info", "图表", "info"],
+    ["treeView", "图表", "treeView-beta"],
+    ["eventmodeling", "图表", "eventmodeling"],
+    ["ishikawa", "图表", "ishikawa", "ishikawa-beta"],
+    ["venn", "图表", "venn-beta"],
+    ["wardley", "图表", "wardley-beta"],
+    ["cynefin", "图表", "cynefin-beta"],
+    ["railroad", "图表", "railroad-beta", "railroad-ebnf-beta", "railroad-abnf-beta", "railroad-peg-beta"],
+    ["swimlanes", "图表", "swimlanes", "swimlanes-beta"]
+  ].flatMap(([type, label, ...headers]) => headers.map((header) => [header.toLowerCase(), { type, label }])));
+  function directiveEnd(source) {
+    let quote = "";
+    for (let i = 3; i < source.length; i++) {
       const char = source[i];
-      if (char === quote) return { value, end: i + 1 };
-      if (char === "\\" && [quote, "\\", "n"].includes(source[i + 1])) {
-        const escaped = source[++i];
-        value += escaped === "n" ? "\n" : escaped;
+      if (quote) {
+        if (char === "\\") i++;
+        else if (char === quote) quote = "";
+      } else if (char === '"' || char === "'") {
+        quote = char;
+      } else if (source.startsWith("}%%", i)) {
+        return i + 3;
+      }
+    }
+    return -1;
+  }
+  function detectMermaidDiagram(source) {
+    if (typeof source !== "string") return null;
+    let body = source.trimStart();
+    while (body) {
+      if (/^---[\t ]*\r?\n/.test(body)) {
+        const frontmatter = /^---[\t ]*\r?\n[\s\S]*?^---[\t ]*(?:\r?\n|$)/m.exec(body);
+        if (!frontmatter) return null;
+        body = body.slice(frontmatter[0].length).trimStart();
+      } else if (body.startsWith("%%{")) {
+        const end = directiveEnd(body);
+        if (end < 0) return null;
+        body = body.slice(end).trimStart();
+      } else if (body.startsWith("%%")) {
+        const newline = body.indexOf("\n");
+        if (newline < 0) return null;
+        body = body.slice(newline + 1).trimStart();
       } else {
-        value += char;
+        const header = /^([a-z][a-z\d-]*)(?=$|[\s;:]|%%)/i.exec(body)?.[1];
+        const diagram = header && diagrams.get(header.toLowerCase());
+        return diagram ? { ...diagram } : null;
       }
-    }
-    throw new ParseError();
-  }
-  function skipDirective(source, start) {
-    for (let i = start + 3; i < source.length; i++) {
-      if (source.startsWith("}%%", i)) return i + 3;
-      if (source[i] === '"' || source[i] === "'") i = readQuoted(source, i).end - 1;
-    }
-    throw new ParseError();
-  }
-  function skipMetadata(source) {
-    let index = 0;
-    let frontmatter = false;
-    while (index < source.length) {
-      if (/\s/.test(source[index])) {
-        index++;
-      } else if (!frontmatter && /^---[^\S\r\n]*\r?\n/.test(source.slice(index))) {
-        const closing = /^[\t ]*---[\t ]*\r?$/gm;
-        closing.lastIndex = source.indexOf("\n", index) + 1;
-        const match = closing.exec(source);
-        if (!match) throw new ParseError();
-        index = closing.lastIndex;
-        frontmatter = true;
-      } else if (source.startsWith("%%{", index)) {
-        index = skipDirective(source, index);
-      } else if (source.startsWith("%%", index)) {
-        const newline = source.indexOf("\n", index);
-        index = newline === -1 ? source.length : newline + 1;
-      } else {
-        break;
-      }
-    }
-    return index;
-  }
-  function isMermaidFlowchart(source) {
-    if (typeof source !== "string" || source.length > MAX_SOURCE_LENGTH) return false;
-    try {
-      return headerPattern.test(source.slice(skipMetadata(source)));
-    } catch {
-      return false;
-    }
-  }
-  function* statements(source, offset) {
-    let start = offset;
-    let content = "";
-    let first = true;
-    const closes = [];
-    for (let i = offset; i < source.length; i++) {
-      const char = source[i];
-      if (char === '"') {
-        i = readQuoted(source, i).end - 1;
-      } else if (!closes.length && source.startsWith("%%", i)) {
-        content += source.slice(start, i);
-        if (!source.startsWith("%%{", i)) {
-          const newline = source.indexOf("\n", i);
-          i = (newline === -1 ? source.length : newline) - 1;
-        } else {
-          i = skipDirective(source, i) - 1;
-        }
-        start = i + 1;
-      } else if (char === closes.at(-1)) {
-        closes.pop();
-      } else if (closes.at(-1) !== "|" && delimiters.has(char)) {
-        closes.push(delimiters.get(char));
-      } else if (!closes.length && char === "|") {
-        closes.push("|");
-      } else if (!closes.length && char === ">" && source[i - 1] !== "-" && source[i - 1] !== "=" && source[i - 1] !== ".") {
-        closes.push("]");
-      } else if (!closes.length && (char === ";" || char === "\n" || char === "\r")) {
-        const statement2 = (content + source.slice(start, i)).trim();
-        if (first || statement2) yield statement2;
-        first = false;
-        start = i + 1;
-        content = "";
-      }
-    }
-    if (closes.length) throw new ParseError();
-    const statement = (content + source.slice(start)).trim();
-    if (first || statement) yield statement;
-  }
-  function labelText(value) {
-    return value.replace(/<br\s*\/?>/gi, "\n");
-  }
-  function plainLabel(value) {
-    return labelText(value.trim().replace(/\\n/g, "\n"));
-  }
-  var Scanner = class {
-    constructor(source) {
-      this.source = source;
-      this.index = 0;
-    }
-    space() {
-      while (/\s/.test(this.source[this.index] ?? "")) this.index++;
-    }
-    get done() {
-      this.space();
-      return this.index === this.source.length;
-    }
-    starts(token) {
-      return this.source.startsWith(token, this.index);
-    }
-    take(token) {
-      if (!this.starts(token)) return false;
-      this.index += token.length;
-      return true;
-    }
-    identifier() {
-      identifierPattern.lastIndex = this.index;
-      const match = identifierPattern.exec(this.source);
-      if (!match) throw new ParseError();
-      this.index = identifierPattern.lastIndex;
-      return match[0];
-    }
-    delimited(closes) {
-      this.space();
-      if (this.starts('"')) {
-        const { value, end } = readQuoted(this.source, this.index);
-        this.index = end;
-        this.space();
-        const closeIndex = closes.findIndex((token) => this.take(token));
-        if (closeIndex === -1) throw new ParseError();
-        return { label: labelText(value), closeIndex };
-      }
-      const start = this.index;
-      const nested = [];
-      for (; this.index < this.source.length; this.index++) {
-        if (!nested.length) {
-          const closeIndex = closes.findIndex((token) => this.starts(token));
-          if (closeIndex !== -1) {
-            const label = plainLabel(this.source.slice(start, this.index));
-            this.index += closes[closeIndex].length;
-            return { label, closeIndex };
-          }
-        }
-        const char = this.source[this.index];
-        if (char === nested.at(-1)) nested.pop();
-        else if (closes[0] !== "|" && delimiters.has(char)) nested.push(delimiters.get(char));
-      }
-      throw new ParseError();
-    }
-    node() {
-      this.space();
-      const id = this.identifier();
-      this.space();
-      let shape;
-      let label;
-      for (const [open, close, kind] of shapes) {
-        if (!this.take(open)) continue;
-        const { label: text, closeIndex } = this.delimited(Array.isArray(close) ? close : [close]);
-        shape = Array.isArray(kind) ? kind[closeIndex] : kind;
-        label = text;
-        break;
-      }
-      this.space();
-      const classes = [];
-      while (this.take(":::")) {
-        classes.push(this.identifier());
-        this.space();
-      }
-      return { id, shape, label, classes };
-    }
-    group() {
-      const refs = [this.node()];
-      while (this.take("&")) refs.push(this.node());
-      return refs;
-    }
-    edge() {
-      this.space();
-      const start = this.index;
-      const startMarker = this.take("<") ? "arrow" : null;
-      const stroke = this.starts("=") ? "thick" : this.starts("-.") ? "dotted" : "solid";
-      const symbol = stroke === "thick" ? "=" : stroke === "dotted" ? "." : "-";
-      if (stroke === "dotted") this.take("-");
-      while (this.take(symbol)) {
-      }
-      const count = this.index - start - Number(Boolean(startMarker)) - Number(stroke === "dotted");
-      const dottedTail = stroke === "dotted" && this.take("-");
-      let endMarker = null;
-      if (stroke !== "dotted" || dottedTail) {
-        if (this.take(">")) endMarker = "arrow";
-        else if (stroke === "solid" && this.take("o")) endMarker = "circle";
-        else if (stroke === "solid" && this.take("x")) endMarker = "cross";
-      }
-      const valid = stroke === "dotted" ? count >= 1 && dottedTail : count >= (endMarker ? 2 : 3);
-      let label = "";
-      if (!valid) {
-        const inlineStart = stroke === "dotted" ? "-." : symbol.repeat(2);
-        this.index = start + Number(Boolean(startMarker));
-        if (!this.take(inlineStart) || !/\s/.test(this.source[this.index] ?? "")) throw new ParseError();
-        this.space();
-        if (this.starts('"')) {
-          const { value, end } = readQuoted(this.source, this.index);
-          this.index = end;
-          this.space();
-          label = labelText(value);
-          const tail = inlineTail(this.source.slice(this.index), stroke);
-          if (!tail) throw new ParseError();
-          this.index += tail[0].length;
-          endMarker = tail[0].endsWith(">") ? "arrow" : null;
-        } else {
-          const remaining = this.source.slice(this.index);
-          const tail = (stroke === "dotted" ? /\s(\.+->?)/ : stroke === "thick" ? /\s(={2,}>|={3,})/ : /\s(-{2,}>|-{3,})/).exec(remaining);
-          if (!tail || tail.index === 0) throw new ParseError();
-          label = plainLabel(remaining.slice(0, tail.index));
-          this.index += tail.index + tail[0].length;
-          endMarker = tail[1].endsWith(">") ? "arrow" : null;
-        }
-      } else {
-        this.space();
-        if (this.take("|")) label = this.delimited(["|"]).label;
-      }
-      return { stroke, startMarker, endMarker, label };
-    }
-  };
-  function inlineTail(source, stroke) {
-    if (stroke === "dotted") return /^\.+->?/.exec(source);
-    if (stroke === "thick") return /^(?:={2,}>|={3,})/.exec(source);
-    return /^(?:-{2,}>|-{3,})/.exec(source);
-  }
-  function safeColor(value) {
-    const normalized = value.toLowerCase();
-    if (colors.has(normalized) || /^#(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/.test(normalized)) {
-      return normalized;
-    }
-    const rgb = /^rgb\(\s*(\d{1,3}%?)\s*,\s*(\d{1,3}%?)\s*,\s*(\d{1,3}%?)\s*\)$/.exec(normalized);
-    if (rgb && rgb.slice(1).every((channel) => parseInt(channel, 10) <= (channel.endsWith("%") ? 100 : 255))) {
-      return `rgb(${rgb.slice(1).join(", ")})`;
-    }
-    return void 0;
-  }
-  function parseStyle(source) {
-    const style = {};
-    const properties = source.match(/(?:\\,|\([^()]*\)|[^(),])+|[^,]/g) ?? [];
-    for (const property of properties) {
-      const separator = property.indexOf(":");
-      if (separator === -1) continue;
-      const name = property.slice(0, separator).trim().toLowerCase();
-      const value = property.slice(separator + 1).trim();
-      if (name === "fill" || name === "stroke" || name === "color") {
-        const color = safeColor(value);
-        if (color) style[name] = color;
-      } else if (name === "stroke-width" && /^\d+(?:\.\d+)?(?:px)?$/.test(value)) {
-        const width = parseFloat(value);
-        if (width <= 8) style.strokeWidth = width;
-      } else if (name === "stroke-dasharray" && /^\d+(?:\.\d+)?(?:(?:\s+|\\,)\d+(?:\.\d+)?){0,7}$/.test(value)) {
-        style.strokeDasharray = value.replace(/\\,/g, " ");
-      }
-    }
-    return style;
-  }
-  function parseSubgraph(source) {
-    const scanner = new Scanner(source);
-    if (scanner.starts('"')) {
-      const { value, end } = readQuoted(source, 0);
-      scanner.index = end;
-      if (!scanner.done) throw new ParseError();
-      return { id: null, title: labelText(value) };
-    }
-    if (!source) throw new ParseError();
-    if (/^[\p{L}\p{N}\p{M}_]/u.test(source)) {
-      const id = scanner.identifier();
-      if (scanner.done) return { id, title: id };
-      if (scanner.take("[")) {
-        const { label } = scanner.delimited(["]"]);
-        if (!scanner.done) throw new ParseError();
-        return { id, title: label };
-      }
-    }
-    return { id: null, title: plainLabel(source) };
-  }
-  function safeNames(source) {
-    return source.split(",").map((value) => value.trim()).filter((value) => /^[\p{L}\p{N}\p{M}_][\p{L}\p{N}\p{M}_.-]*$/u.test(value));
-  }
-  function readNamesAndRest(source) {
-    const match = /^([^\s,]+(?:\s*,\s*[^\s,]+)*)\s+([\s\S]+)$/.exec(source);
-    return match ? [safeNames(match[1]), match[2]] : [[], ""];
-  }
-  function parseMermaidFlowchart(source) {
-    if (source == null || source === "") return { ok: false, reason: "empty" };
-    if (typeof source !== "string") return { ok: false, reason: "unsupported" };
-    if (source.length > MAX_SOURCE_LENGTH) return { ok: false, reason: "limit" };
-    try {
-      return parse(source);
-    } catch (error) {
-      return { ok: false, reason: error instanceof ParseError ? error.reason : "syntax" };
-    }
-  }
-  function parse(source) {
-    const offset = skipMetadata(source);
-    if (offset === source.length) return { ok: false, reason: "empty" };
-    const header = headerPattern.exec(source.slice(offset));
-    if (!header) return { ok: false, reason: "unsupported" };
-    const program = statements(source, offset + header[0].length);
-    const headerRest = program.next().value;
-    let direction = "TD";
-    let firstStatement;
-    if (headerRest) {
-      const headerScanner = new Scanner(headerRest);
-      direction = headerScanner.identifier().toUpperCase();
-      if (!directions.has(direction)) throw new ParseError();
-      if (!headerScanner.done) firstStatement = headerScanner.source.slice(headerScanner.index);
-    }
-    const nodes = /* @__PURE__ */ new Map();
-    const edges = [];
-    const subgraphs = [];
-    const stack = [];
-    const classDefs = /* @__PURE__ */ new Map();
-    const nodeClasses = /* @__PURE__ */ new Map();
-    const nodeStyles = /* @__PURE__ */ new Map();
-    let order = 0;
-    function addClasses(id, classes) {
-      if (!classes.length) return;
-      if (!nodeClasses.has(id)) nodeClasses.set(id, /* @__PURE__ */ new Set());
-      const names = nodeClasses.get(id);
-      for (const name of classes) names.add(name);
-    }
-    function remember(ref, group) {
-      let node = nodes.get(ref.id);
-      if (!node) {
-        if (nodes.size >= 2 * MAX_NODES) throw new ParseError("limit");
-        node = { id: ref.id, label: ref.id, shape: "rectangle", group, order: order++, defined: false };
-        nodes.set(ref.id, node);
-      }
-      if (ref.shape) {
-        if (!node.defined && group !== null) node.group = group;
-        node.label = ref.label;
-        node.shape = ref.shape;
-        node.defined = true;
-      }
-      addClasses(ref.id, ref.classes);
-    }
-    function readStatement(statement) {
-      const current = stack.at(-1);
-      const command = /^(\S+)\s+([\s\S]*)$/.exec(statement);
-      if (statement === "end") {
-        if (!stack.length) throw new ParseError();
-        stack.pop();
-      } else if (statement === "subgraph" || command?.[1] === "subgraph") {
-        if (stack.length >= MAX_NESTING || subgraphs.length >= MAX_NODES) throw new ParseError("limit");
-        const group = parseSubgraph(command?.[2] ?? "");
-        group.key = subgraphs.length;
-        group.parent = current?.key ?? null;
-        group.direction = null;
-        group.order = order++;
-        subgraphs.push(group);
-        stack.push(group);
-      } else if (current && command?.[1] === "direction") {
-        const localDirection = command[2].trim().toUpperCase();
-        if (!directions.has(localDirection)) throw new ParseError();
-        current.direction = localDirection;
-      } else if (command?.[1] === "classDef") {
-        const [names, props] = readNamesAndRest(command[2]);
-        const style = parseStyle(props);
-        for (const name of names) classDefs.set(name, { ...classDefs.get(name), ...style });
-      } else if (command?.[1] === "class") {
-        const [ids, names] = readNamesAndRest(command[2]);
-        for (const id of ids) addClasses(id, safeNames(names));
-      } else if (command?.[1] === "style") {
-        const [ids, props] = readNamesAndRest(command[2]);
-        const style = parseStyle(props);
-        for (const id of ids) nodeStyles.set(id, { ...nodeStyles.get(id), ...style });
-      } else if (!ignoredCommands.has(command?.[1] ?? statement)) {
-        const scanner = new Scanner(statement);
-        const parent = current?.key ?? null;
-        let refs = scanner.group();
-        for (const ref of refs) remember(ref, parent);
-        while (!scanner.done) {
-          const edge = scanner.edge();
-          const next = scanner.group();
-          if (edges.length + refs.length * next.length > MAX_EDGES) throw new ParseError("limit");
-          for (const ref of next) remember(ref, parent);
-          for (const { id: from } of refs) {
-            for (const { id: to } of next) edges.push({ from, to, ...edge, order: edges.length });
-          }
-          refs = next;
-        }
-      }
-    }
-    if (firstStatement) readStatement(firstStatement);
-    for (const statement of program) readStatement(statement);
-    if (stack.length) throw new ParseError();
-    if (!nodes.size) return { ok: false, reason: "empty" };
-    const groupIds = new Set(subgraphs.map((group) => group.id).filter(Boolean));
-    const linkedIds = new Set(edges.flatMap((edge) => [edge.from, edge.to]));
-    const visibleNodes = [];
-    for (const { defined, ...node } of nodes.values()) {
-      if (!defined && groupIds.has(node.id) && linkedIds.has(node.id)) continue;
-      node.classes = [...nodeClasses.get(node.id) ?? []];
-      node.style = Object.assign({}, classDefs.get("default"), ...node.classes.map((name) => classDefs.get(name)), nodeStyles.get(node.id));
-      visibleNodes.push(node);
-      if (visibleNodes.length > MAX_NODES) throw new ParseError("limit");
-    }
-    if (!visibleNodes.length) return { ok: false, reason: "empty" };
-    return { ok: true, diagramType: "flowchart", direction, nodes: visibleNodes, edges, subgraphs };
-  }
-
-  // web/src/mermaid/layout.js
-  var NODE_FONT = 14;
-  var EDGE_FONT = 12;
-  var TITLE_FONT = 13;
-  var MARGIN = 28;
-  var COMPONENT_GAP = 56;
-  var COMPONENT_ROW_WIDTH = 1320;
-  var NODE_GAP = 38;
-  var LABEL_PADDING = 6;
-  var ROUTE_PADDING = 10;
-  var LOOP_REACH = 50;
-  var LOOP_SPACING = 18;
-  var LOOP_LABEL_GAP = 12;
-  var closingPunctuation = /[，。、；：！？）》」』】〕〉）,!?:;.)\]}]/u;
-  var openingPunctuation = /[（《「『【〔〈(\[{]/u;
-  var wideCharacter = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\u3000-\u303f\uff01-\uff60\uffe0-\uffe6]/u;
-  var chineseWords = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : null;
-  function glyphWidth(character, fontSize) {
-    if (/[\p{Mark}\u200d]/u.test(character)) return 0;
-    if (wideCharacter.test(character)) return fontSize;
-    if (/[\t ]/.test(character)) return fontSize * 0.34;
-    if (/[ilI1.,'`:;!|]/.test(character)) return fontSize * 0.3;
-    if (/[MW@%&#]/.test(character)) return fontSize * 0.9;
-    if (/[A-Z0-9]/.test(character)) return fontSize * 0.67;
-    return fontSize * 0.58;
-  }
-  function lineBreak(left, right) {
-    if (!right) return true;
-    if (openingPunctuation.test(left) || closingPunctuation.test(right)) return false;
-    return /\s/.test(left) || /[-/，、；：。]/u.test(left) || wideCharacter.test(left) || wideCharacter.test(right);
-  }
-  function measureText(text, fontSize, limit, balance = false) {
-    const lines = [];
-    let width = 0;
-    for (const paragraph of text.split(/\r\n?|\n/)) {
-      const characters = Array.from(paragraph);
-      const sizes = characters.map((character) => glyphWidth(character, fontSize));
-      const balanceParagraph = balance && /\p{Script=Han}/u.test(paragraph);
-      let remainingWidth = balanceParagraph ? sizes.reduce((sum, size) => sum + size, 0) : 0;
-      const wordBreaks = /* @__PURE__ */ new Set();
-      if (chineseWords && remainingWidth > limit) {
-        let index = 0;
-        for (const { segment } of chineseWords.segment(paragraph)) {
-          index += Array.from(segment).length;
-          wordBreaks.add(index);
-        }
-      }
-      if (!characters.length) lines.push("");
-      for (let start = 0; start < characters.length; ) {
-        let end = start;
-        let usedWidth = 0;
-        let breakAt = start;
-        let preferredAt = start;
-        let balancedAt = start;
-        let bestCost = Infinity;
-        const lineCount = Math.ceil(remainingWidth / limit);
-        while (end < characters.length && usedWidth + sizes[end] <= limit) {
-          usedWidth += sizes[end++];
-          const left = characters[end - 1];
-          const right = characters[end];
-          if (lineBreak(left, right)) {
-            breakAt = end;
-            const natural = /[，、；：。\s]/u.test(left) || openingPunctuation.test(right);
-            if (natural && usedWidth >= limit / 2) preferredAt = end;
-            if (lineCount > 1 && remainingWidth - usedWidth <= (lineCount - 1) * limit) {
-              const preference = natural ? 1.5 : wordBreaks.has(end) ? 1 : 0;
-              const cost = Math.abs(usedWidth - remainingWidth / lineCount) - preference * fontSize;
-              if (cost < bestCost) {
-                bestCost = cost;
-                balancedAt = end;
-              }
-            }
-          }
-        }
-        if (end < characters.length && breakAt > start) {
-          end = balancedAt > start ? balancedAt : preferredAt > start ? preferredAt : breakAt;
-        }
-        if (end < characters.length && closingPunctuation.test(characters[end]) && end - start > 1) end--;
-        if (end === start) end++;
-        const line = characters.slice(start, end).join("");
-        lines.push(line);
-        const lineWidth = sizes.slice(start, end).reduce((sum, size) => sum + size, 0);
-        width = Math.max(width, lineWidth);
-        if (balanceParagraph) remainingWidth -= lineWidth;
-        start = end;
-      }
-    }
-    const lineHeight = Math.ceil(fontSize * 1.34);
-    return { lines, width: Math.ceil(width), height: lines.length * lineHeight, fontSize, lineHeight };
-  }
-  function nodeDimensions(node) {
-    const text = measureText(node.label, NODE_FONT, 220);
-    let width = Math.max(62, text.width + 32);
-    let height = Math.max(42, text.height + 20);
-    if (node.shape === "diamond") {
-      width = Math.max(84, text.width * 1.66 + 28);
-      height = Math.max(60, text.height * 2.1 + 18);
-    } else if (node.shape === "circle" || node.shape === "double-circle") {
-      const inset = node.shape === "double-circle" ? 28 : 18;
-      width = height = Math.max(50, Math.ceil(Math.hypot(text.width, text.height) + inset));
-    } else if (node.shape === "cylinder") {
-      height += 16;
-    } else if (node.shape === "stadium") {
-      width = Math.max(width, text.width + height);
-    } else if (node.shape === "hexagon" || node.shape === "flag" || node.shape.includes("trapezoid") || node.shape.includes("parallelogram")) {
-      width += 16;
-    } else if (node.shape === "subroutine") {
-      width += 12;
-    }
-    return { ...node, text, width: Math.ceil(width), height: Math.ceil(height) };
-  }
-  function nodePolygon(node) {
-    const { shape, width: w, height: h } = node;
-    const inset = Math.min(17, w / 5);
-    switch (shape) {
-      case "diamond":
-        return [[w / 2, 0], [w, h / 2], [w / 2, h], [0, h / 2]];
-      case "hexagon":
-        return [[inset, 0], [w - inset, 0], [w, h / 2], [w - inset, h], [inset, h], [0, h / 2]];
-      case "flag":
-        return [[0, 0], [w - inset, 0], [w, h / 2], [w - inset, h], [0, h]];
-      case "parallelogram":
-        return [[inset, 0], [w, 0], [w - inset, h], [0, h]];
-      case "reverse-parallelogram":
-        return [[0, 0], [w - inset, 0], [w, h], [inset, h]];
-      case "trapezoid":
-        return [[inset, 0], [w - inset, 0], [w, h], [0, h]];
-      case "inverted-trapezoid":
-        return [[0, 0], [w, 0], [w - inset, h], [inset, h]];
-      default:
-        return null;
-    }
-  }
-  function edgeDimensions(edge) {
-    const text = edge.label ? measureText(edge.label, EDGE_FONT, 184, true) : null;
-    return {
-      ...edge,
-      text,
-      labelWidth: text ? text.width + 18 : 0,
-      labelHeight: text ? text.height + 8 : 0
-    };
-  }
-  function isVertical(direction) {
-    return direction === "TD" || direction === "TB" || direction === "BT";
-  }
-  function isReverse(direction) {
-    return direction === "BT" || direction === "RL";
-  }
-  function makeHierarchy(ast) {
-    const root = { key: null, direction: ast.direction, children: [], edges: [], parent: null };
-    const groups = /* @__PURE__ */ new Map([[null, root]]);
-    const endpoints = /* @__PURE__ */ new Map();
-    for (const group of ast.subgraphs) {
-      const parent = groups.get(group.parent);
-      const entry = { ...group, parent, direction: group.direction || parent.direction, children: [], edges: [] };
-      if (group.id !== null) endpoints.set(group.id, entry);
-      groups.set(group.key, entry);
-      parent.children.push(entry);
-    }
-    for (const node of ast.nodes) {
-      const parent = groups.get(node.group);
-      const entry = { ...nodeDimensions(node), parent };
-      parent.children.push(entry);
-      endpoints.set(node.id, entry);
-    }
-    for (const edge of ast.edges) {
-      const from = endpoints.get(edge.from);
-      const to = endpoints.get(edge.to);
-      const lineage = /* @__PURE__ */ new Map();
-      for (let child = from; child.parent; child = child.parent) lineage.set(child.parent, child);
-      let targetUnit = to;
-      while (!lineage.has(targetUnit.parent)) targetUnit = targetUnit.parent;
-      const common = targetUnit.parent;
-      common.edges.push({ ...edgeDimensions(edge), fromEntry: from, toEntry: to, fromUnit: lineage.get(common), toUnit: targetUnit });
-    }
-    return root;
-  }
-  function weakComponents(children, edges) {
-    const neighbors = new Map(children.map((unit) => [unit, []]));
-    for (const { fromUnit, toUnit } of edges) {
-      neighbors.get(fromUnit).push(toUnit);
-      neighbors.get(toUnit).push(fromUnit);
-    }
-    const seen = /* @__PURE__ */ new Set();
-    const components = [];
-    const componentByUnit = /* @__PURE__ */ new Map();
-    for (const child of children) {
-      if (seen.has(child)) continue;
-      const units = [child];
-      const component = { units, edges: [] };
-      seen.add(child);
-      for (const unit of units) {
-        componentByUnit.set(unit, component);
-        for (const neighbor of neighbors.get(unit)) {
-          if (seen.has(neighbor)) continue;
-          seen.add(neighbor);
-          units.push(neighbor);
-        }
-      }
-      units.sort((a, b) => a.order - b.order);
-      components.push(component);
-    }
-    for (const edge of edges) componentByUnit.get(edge.fromUnit).edges.push(edge);
-    return components;
-  }
-  function layerUnits({ units, edges }) {
-    const out = new Map(units.map((unit) => [unit, /* @__PURE__ */ new Set()]));
-    const incoming = new Map(units.map((unit) => [unit, /* @__PURE__ */ new Set()]));
-    for (const { fromUnit, toUnit } of edges) {
-      if (fromUnit === toUnit) continue;
-      out.get(fromUnit).add(toUnit);
-      incoming.get(toUnit).add(fromUnit);
-    }
-    const finished = [];
-    const state = /* @__PURE__ */ new Map();
-    const back = new Map(units.map((unit) => [unit, /* @__PURE__ */ new Set()]));
-    function visit(unit) {
-      state.set(unit, "active");
-      const targets = [...out.get(unit)].sort((a, b) => a.order - b.order);
-      for (const target of targets) {
-        if (state.get(target) === "active") back.get(unit).add(target);
-        else if (!state.has(target)) visit(target);
-      }
-      state.set(unit, "done");
-      finished.push(unit);
-    }
-    for (const unit of units) {
-      if (!state.has(unit) && !incoming.get(unit).size) visit(unit);
-    }
-    for (const unit of units) if (!state.has(unit)) visit(unit);
-    const ranks = new Map(units.map((unit) => [unit, 0]));
-    for (const unit of finished.reverse()) {
-      for (const target of out.get(unit)) {
-        if (back.get(unit).has(target)) continue;
-        ranks.set(target, Math.max(ranks.get(target), ranks.get(unit) + 1));
-      }
-    }
-    const layers = Array.from({ length: 1 + Math.max(...ranks.values()) }, () => []);
-    for (const unit of units) layers[ranks.get(unit)].push(unit);
-    const positions = /* @__PURE__ */ new Map();
-    function update(index) {
-      layers[index].forEach((unit, slot) => positions.set(unit, (slot + 0.5) / layers[index].length));
-    }
-    layers.forEach((_, index) => update(index));
-    function reorder(index, neighborLayers, forward) {
-      const scores = /* @__PURE__ */ new Map();
-      for (const unit of layers[index]) {
-        let points = 0;
-        let weight = 0;
-        for (const neighbor of neighborLayers.get(unit)) {
-          const distance = forward ? index - ranks.get(neighbor) : ranks.get(neighbor) - index;
-          if (distance <= 0) continue;
-          points += positions.get(neighbor) / distance;
-          weight += 1 / distance;
-        }
-        scores.set(unit, weight ? points / weight : positions.get(unit));
-      }
-      layers[index].sort((a, b) => scores.get(a) - scores.get(b));
-      update(index);
-    }
-    for (let sweep = 0; sweep < 4; sweep++) {
-      for (let i = 1; i < layers.length; i++) reorder(i, incoming, true);
-      for (let i = layers.length - 2; i >= 0; i--) reorder(i, out, false);
-    }
-    return { ranks, layers };
-  }
-  function pairEdges(edges) {
-    const pairs = /* @__PURE__ */ new Map();
-    for (const edge of edges) {
-      const a = Math.min(edge.fromEntry.order, edge.toEntry.order);
-      const b = Math.max(edge.fromEntry.order, edge.toEntry.order);
-      const key = `${a}/${b}`;
-      if (!pairs.has(key)) pairs.set(key, []);
-      pairs.get(key).push(edge);
-    }
-    return pairs.values();
-  }
-  function unitDimensions(component, layers, vertical) {
-    const dimensions = /* @__PURE__ */ new Map();
-    for (const row of layers) {
-      row.forEach((unit, index) => {
-        dimensions.set(unit, {
-          cross: vertical ? unit.width : unit.height,
-          depth: vertical ? unit.height : unit.width,
-          labelSpan: 0,
-          loopSpan: 0,
-          loopSide: index < (row.length - 1) / 2 ? -1 : 1
-        });
-      });
-    }
-    for (const pair of pairEdges(component.edges)) {
-      const first = pair[0];
-      const maxCross = Math.max(...pair.map((edge) => vertical ? edge.labelWidth : edge.labelHeight));
-      if (first.fromUnit === first.toUnit && first.fromEntry === first.toEntry) {
-        const outerReach = (LOOP_REACH + LOOP_SPACING * (pair.length - 1)) * 0.75;
-        dimensions.get(first.fromUnit).loopSpan = Math.ceil(outerReach + LOOP_LABEL_GAP + LABEL_PADDING + 2 + maxCross);
-      } else {
-        const maxSpan = maxCross + Math.min(55, 14 * (pair.length - 1));
-        for (const unit of [first.fromUnit, first.toUnit]) {
-          const item = dimensions.get(unit);
-          item.labelSpan = Math.max(item.labelSpan, maxSpan);
-        }
-      }
-    }
-    return dimensions;
-  }
-  function layerGaps(component, ranks, layerCount, vertical) {
-    const gaps = Array(Math.max(0, layerCount - 1)).fill(78);
-    const labeled = gaps.map(() => 0);
-    for (const pair of pairEdges(component.edges)) {
-      const { fromUnit, toUnit } = pair[0];
-      const from = ranks.get(fromUnit);
-      const to = ranks.get(toUnit);
-      if (from === to) continue;
-      const maxDepth = Math.max(...pair.map((edge) => vertical ? edge.labelHeight : edge.labelWidth));
-      const gap = maxDepth + 48 + Math.min(48, 12 * (pair.length - 1));
-      for (let rank = Math.min(from, to); rank < Math.max(from, to); rank++) {
-        gaps[rank] = Math.max(gaps[rank], gap);
-        if (maxDepth) labeled[rank]++;
-      }
-    }
-    return gaps.map((gap, rank) => gap + Math.min(42, Math.max(0, labeled[rank] - 1) * 21));
-  }
-  function emptyDiagram() {
-    return { nodes: [], edges: [], subgraphs: [] };
-  }
-  function merge(target, diagram) {
-    target.nodes.push(...diagram.nodes);
-    target.edges.push(...diagram.edges);
-    target.subgraphs.push(...diagram.subgraphs);
-  }
-  function placeUnits(component, direction) {
-    const vertical = isVertical(direction);
-    const reverse = isReverse(direction);
-    const { ranks, layers } = layerUnits(component);
-    const dimensions = unitDimensions(component, layers, vertical);
-    const gaps = layerGaps(component, ranks, layers.length, vertical);
-    const diagram = emptyDiagram();
-    let depth = 0;
-    for (let rank = 0; rank < layers.length; rank++) {
-      const row = layers[rank];
-      const depthSize = Math.max(...row.map((unit) => dimensions.get(unit).depth));
-      const spans = row.map((unit) => {
-        const item = dimensions.get(unit);
-        return Math.max(item.cross, item.labelSpan) + item.loopSpan;
-      });
-      let cross = -(spans.reduce((sum, span) => sum + span, 0) + NODE_GAP * (row.length - 1)) / 2;
-      for (let index = 0; index < row.length; index++) {
-        const unit = row[index];
-        const item = dimensions.get(unit);
-        const unitCross = cross + (spans[index] - item.cross - item.loopSide * item.loopSpan) / 2;
-        const unitDepth = reverse ? -depth - (depthSize + item.depth) / 2 : depth + (depthSize - item.depth) / 2;
-        const x = vertical ? unitCross : unitDepth;
-        const y = vertical ? unitDepth : unitCross;
-        if (unit.children) {
-          translateDiagram(unit.diagram, x, y);
-          merge(diagram, unit.diagram);
-          unit.frame.rank = rank;
-          unit.frame.loopSide = item.loopSide;
-        } else {
-          diagram.nodes.push({
-            id: unit.id,
-            label: unit.label,
-            text: unit.text,
-            style: unit.style,
-            shape: unit.shape,
-            order: unit.order,
-            rank,
-            loopSide: item.loopSide,
-            x,
-            y,
-            width: unit.width,
-            height: unit.height
-          });
-        }
-        cross += spans[index] + NODE_GAP;
-      }
-      depth += depthSize + (gaps[rank] ?? 0);
-    }
-    return diagram;
-  }
-  function center(rect2, axis) {
-    return axis === "x" ? rect2.x + rect2.width / 2 : rect2.y + rect2.height / 2;
-  }
-  function crossAxis(axis) {
-    return axis === "x" ? "y" : "x";
-  }
-  function extent(rect2, axis) {
-    return axis === "x" ? rect2.width : rect2.height;
-  }
-  function at(axis, depth, cross) {
-    return axis === "x" ? { x: depth, y: cross } : { x: cross, y: depth };
-  }
-  function port(node, axis, side, offset) {
-    const cross = crossAxis(axis);
-    const crossRadius = extent(node, cross) / 2;
-    const depthRadius = extent(node, axis) / 2;
-    const displacement = Math.max(-crossRadius * 0.71, Math.min(crossRadius * 0.71, offset));
-    let boundary = side * depthRadius;
-    const polygon = nodePolygon(node);
-    if (polygon) {
-      const depthIndex = axis === "x" ? 0 : 1;
-      const crossIndex = 1 - depthIndex;
-      const crossPosition = displacement + crossRadius;
-      const hits = [];
-      for (let i = 0; i < polygon.length; i++) {
-        const a = polygon[i];
-        const b = polygon[(i + 1) % polygon.length];
-        if (crossPosition < Math.min(a[crossIndex], b[crossIndex]) || crossPosition > Math.max(a[crossIndex], b[crossIndex])) continue;
-        const span = b[crossIndex] - a[crossIndex];
-        if (!span) hits.push(a[depthIndex] - depthRadius, b[depthIndex] - depthRadius);
-        else hits.push(a[depthIndex] - depthRadius + (b[depthIndex] - a[depthIndex]) * (crossPosition - a[crossIndex]) / span);
-      }
-      if (hits.length) boundary = side > 0 ? Math.max(...hits) : Math.min(...hits);
-    } else if (node.shape === "circle" || node.shape === "double-circle") {
-      boundary *= Math.sqrt(1 - (displacement / crossRadius) ** 2);
-    } else if (node.shape === "cylinder" && axis === "y") {
-      boundary -= side * 8 * (1 - Math.sqrt(1 - (displacement / crossRadius) ** 2));
-    } else if (node.shape === "rounded" || node.shape === "stadium") {
-      const radius = node.shape === "stadium" ? Math.min(crossRadius, depthRadius) : Math.min(12, crossRadius, depthRadius);
-      const corner = Math.max(0, Math.abs(displacement) - (crossRadius - radius));
-      boundary -= side * (radius - Math.sqrt(radius ** 2 - corner ** 2));
-    }
-    return at(axis, center(node, axis) + boundary + side * 2, center(node, cross) + displacement);
-  }
-  function curve(start, c1, c2, end) {
-    return { start, c1, c2, end };
-  }
-  function cubicPoint({ start, c1, c2, end }, t) {
-    const u = 1 - t;
-    return {
-      x: u ** 3 * start.x + 3 * u ** 2 * t * c1.x + 3 * u * t ** 2 * c2.x + t ** 3 * end.x,
-      y: u ** 3 * start.y + 3 * u ** 2 * t * c1.y + 3 * u * t ** 2 * c2.y + t ** 3 * end.y
-    };
-  }
-  function straight(start, end) {
-    const between = (t) => ({ x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t });
-    return curve(start, between(1 / 3), between(2 / 3), end);
-  }
-  function roundedWaypoints(points) {
-    const result = [];
-    let start = points[0];
-    for (let i = 1; i < points.length - 1; i++) {
-      const prev = points[i - 1];
-      const corner = points[i];
-      const next = points[i + 1];
-      const inLength = Math.hypot(prev.x - corner.x, prev.y - corner.y);
-      const outLength = Math.hypot(next.x - corner.x, next.y - corner.y);
-      if (!inLength || !outLength) continue;
-      const radius = Math.min(14, inLength / 2, outLength / 2);
-      const before = { x: corner.x + (prev.x - corner.x) * radius / inLength, y: corner.y + (prev.y - corner.y) * radius / inLength };
-      const after = { x: corner.x + (next.x - corner.x) * radius / outLength, y: corner.y + (next.y - corner.y) * radius / outLength };
-      result.push(straight(start, before), curve(before, corner, corner, after));
-      start = after;
-    }
-    result.push(straight(start, points.at(-1)));
-    return result;
-  }
-  function overlap(a, b, gap = 0) {
-    return a.x < b.x + b.width + gap && a.x + a.width + gap > b.x && a.y < b.y + b.height + gap && a.y + a.height + gap > b.y;
-  }
-  function padded(rect2, padding) {
-    return { x: rect2.x - padding, y: rect2.y - padding, width: rect2.width + 2 * padding, height: rect2.height + 2 * padding };
-  }
-  function limits(points) {
-    let x = Infinity;
-    let y = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    for (const point2 of points) {
-      x = Math.min(x, point2.x);
-      y = Math.min(y, point2.y);
-      right = Math.max(right, point2.x);
-      bottom = Math.max(bottom, point2.y);
-    }
-    return Number.isFinite(x) ? { x, y, width: right - x, height: bottom - y } : { x: 0, y: 0, width: 0, height: 0 };
-  }
-  function curveBox(segment) {
-    return limits([segment.start, segment.c1, segment.c2, segment.end]);
-  }
-  function lineHitsBox(start, end, rect2) {
-    let lower = 0;
-    let upper = 1;
-    for (const axis of ["x", "y"]) {
-      const min = rect2[axis];
-      const max = min + extent(rect2, axis);
-      const delta = end[axis] - start[axis];
-      if (delta === 0) {
-        if (start[axis] < min || start[axis] > max) return false;
-        continue;
-      }
-      const a = (min - start[axis]) / delta;
-      const b = (max - start[axis]) / delta;
-      lower = Math.max(lower, Math.min(a, b));
-      upper = Math.min(upper, Math.max(a, b));
-      if (lower > upper) return false;
-    }
-    return true;
-  }
-  function samplePath(segments) {
-    const samples = [];
-    for (const segment of segments) {
-      for (let step = 0; step < 12; step++) samples.push(cubicPoint(segment, step / 12));
-    }
-    samples.push(segments.at(-1).end);
-    const distances = [0];
-    for (let i = 1; i < samples.length; i++) {
-      distances.push(distances[i - 1] + Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y));
-    }
-    return { samples, distances, box: limits(samples) };
-  }
-  function routeHitsBox(route, rect2) {
-    if (!overlap(route.box, rect2)) return false;
-    return route.samples.some((point2, index) => index > 0 && lineHitsBox(route.samples[index - 1], point2, rect2));
-  }
-  function detour(start, end, axis, side, obstacles) {
-    const cross = crossAxis(axis);
-    const depthSpan = (end[axis] - start[axis]) * side;
-    if (depthSpan < 28) return null;
-    const midpoint = (start[cross] + end[cross]) / 2;
-    const near = Math.min(26, depthSpan / 4);
-    const channels = /* @__PURE__ */ new Set([midpoint]);
-    for (const box of obstacles) {
-      channels.add(box[cross] - 14);
-      channels.add(box[cross] + extent(box, cross) + 14);
-    }
-    const candidates = [...channels].sort((a, b) => Math.abs(a - midpoint) - Math.abs(b - midpoint));
-    for (const channel of candidates.slice(0, 36)) {
-      const path = roundedWaypoints([
-        start,
-        at(axis, start[axis] + side * near, start[cross]),
-        at(axis, start[axis] + side * near, channel),
-        at(axis, end[axis] - side * near, channel),
-        at(axis, end[axis] - side * near, end[cross]),
-        end
-      ]);
-      const sampled = samplePath(path);
-      if (obstacles.every((box) => !routeHitsBox(sampled, box))) return path;
     }
     return null;
   }
-  function routeLink({ start: from, end: to, axis, side, startOffset, endOffset, lane, startPeers, endPeers }, obstacles) {
-    const cross = crossAxis(axis);
-    const start = port(from, axis, side, startOffset);
-    const end = port(to, axis, -side, endOffset);
-    const depthSpan = Math.abs(end[axis] - start[axis]);
-    const reach = Math.max(20, depthSpan * 0.46);
-    const bulge = lane * 1.14;
-    const crossSpan = end[cross] - start[cross];
-    const fanOut = !lane && startPeers > endPeers ? crossSpan * 0.86 : 0;
-    const fanIn = !lane && endPeers > startPeers ? crossSpan * 0.86 : 0;
-    const path = [curve(
-      start,
-      at(axis, start[axis] + side * reach, start[cross] + bulge + fanOut),
-      at(axis, end[axis] - side * reach, end[cross] + bulge - fanIn),
-      end
-    )];
-    if (!obstacles.length) return path;
-    const sampled = samplePath(path);
-    if (obstacles.every((box) => !routeHitsBox(sampled, box))) return path;
-    return detour(start, end, axis, side, obstacles) ?? path;
-  }
-  function routeLoop(node, axis, side, index) {
-    const cross = crossAxis(axis);
-    const radius = extent(node, cross) / 2;
-    const separation = Math.min(14, radius * 0.45) + Math.min(6, index * 2);
-    const start = port(node, axis, side, -separation);
-    const end = port(node, axis, side, separation);
-    const reach = Math.max(start[axis] * side, end[axis] * side) + LOOP_REACH + LOOP_SPACING * index;
-    const spread = separation + 16 + 3 * index;
-    return [curve(start, at(axis, reach * side, center(node, cross) - spread), at(axis, reach * side, center(node, cross) + spread), end)];
-  }
-  function routeSpecs(edges, diagram, direction) {
-    const nodes = new Map([...diagram.nodes, ...diagram.subgraphs].map((node) => [node.order, node]));
-    const ports = /* @__PURE__ */ new Map();
-    const forwardAxis = isVertical(direction) ? "y" : "x";
-    const specs = [];
-    for (const pair of pairEdges(edges)) {
-      const from = nodes.get(pair[0].fromEntry.order);
-      const to = nodes.get(pair[0].toEntry.order);
-      const axis = Math.abs(center(from, forwardAxis) - center(to, forwardAxis)) > 2 ? forwardAxis : crossAxis(forwardAxis);
-      const labelCross = Math.max(...pair.map((edge) => axis === "x" ? edge.labelHeight : edge.labelWidth));
-      const spacing = Math.max(42, Math.min(114, labelCross * 0.53 + 17));
-      let ordered = pair;
-      if (from !== to && pair.some((edge) => edge.fromEntry !== pair[0].fromEntry)) {
-        ordered = [...pair].sort((a, b) => Number(a.fromEntry !== pair[0].fromEntry) - Number(b.fromEntry !== pair[0].fromEntry));
-      }
-      ordered.forEach((edge, index) => {
-        const start = nodes.get(edge.fromEntry.order);
-        const end = nodes.get(edge.toEntry.order);
-        if (start === end) {
-          const loopAxis = crossAxis(forwardAxis);
-          specs.push({ edge, start, end, axis: loopAxis, side: start.loopSide || 1, loopIndex: index, lane: 0 });
-          return;
-        }
-        const side = center(end, axis) >= center(start, axis) ? 1 : -1;
-        const lane = (index - (pair.length - 1) / 2) * (pair.length > 4 ? Math.min(26, spacing) : spacing);
-        const spec = { edge, start, end, axis, side, lane, startOffset: 0, endOffset: 0 };
-        specs.push(spec);
-        for (const [node, other, portSide, offset] of [[start, end, side, "startOffset"], [end, start, -side, "endOffset"]]) {
-          const key = `${node.order}/${axis}/${portSide}`;
-          if (!ports.has(key)) ports.set(key, []);
-          ports.get(key).push({ spec, offset, node, targetCross: center(other, crossAxis(axis)) + lane * 0.68 });
-        }
-      });
+
+  // web/src/mermaid/sandbox-client.js
+  function validateMermaidResult(result, diagram) {
+    if (result?.ok !== true) {
+      return { ok: false, reason: typeof result?.reason === "string" ? result.reason : "render" };
     }
-    for (const entries of ports.values()) {
-      entries.sort((a, b) => a.targetCross - b.targetCross || a.spec.edge.order - b.spec.edge.order);
-      const span = Math.min(15, extent(entries[0].node, crossAxis(entries[0].spec.axis)) * 0.66 / Math.max(1, entries.length - 1));
-      entries.forEach(({ spec, offset }, index) => {
-        spec[offset] = (index - (entries.length - 1) / 2) * span;
-        if (offset === "startOffset") spec.startPeers = entries.length;
-        else spec.endPeers = entries.length;
-      });
+    const { svg, width, height, diagramType } = result;
+    if (typeof svg !== "string" || !/^<svg[\s>/]/.test(svg.trimStart()) || /<(?:[\w.-]+:)?script[\s>/]/i.test(svg) || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) {
+      return { ok: false, reason: "invalid-svg" };
     }
-    return specs.sort((a, b) => a.edge.order - b.edge.order);
-  }
-  function pointOnPath(route, fraction) {
-    const { samples, distances } = route;
-    const distance = distances.at(-1) * fraction;
-    const index = Math.max(1, distances.findIndex((value) => value >= distance));
-    const a = samples[index - 1];
-    const b = samples[index];
-    const t = (distance - distances[index - 1]) / (distances[index] - distances[index - 1] || 1);
-    return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
-  }
-  function placeLabel(spec, occupied, routes) {
-    const { edge, route, axis, side, lane, loopIndex } = spec;
-    const loop = loopIndex !== void 0;
-    const labelAxis = loop ? axis : crossAxis(axis);
-    const labelSide = loop ? side : Math.sign(lane);
-    const label = { width: edge.labelWidth, height: edge.labelHeight, text: edge.text };
-    const ideal = pointOnPath(route, 0.5);
-    const offset = loop ? extent(label, labelAxis) / 2 + LOOP_LABEL_GAP : labelSide ? 11 : 0;
-    ideal[labelAxis] += labelSide * offset;
-    let free;
-    function tryPoint(x, y) {
-      const candidate = { ...label, x: x - label.width / 2, y: y - label.height / 2 };
-      if (occupied.some((box) => overlap(candidate, box, LABEL_PADDING))) return null;
-      const clearance = padded(candidate, 3);
-      if (loop && routeHitsBox(route, clearance)) return null;
-      free ?? (free = candidate);
-      if (routes.some((other) => other !== route && routeHitsBox(other, clearance))) return null;
-      return candidate;
-    }
-    const centered = tryPoint(ideal.x, ideal.y);
-    if (centered) return centered;
-    const nearby = [];
-    for (const fraction of [0.42, 0.58, 0.34, 0.66, 0.25, 0.75, 0.5, 0.17, 0.83]) {
-      const onPath = pointOnPath(route, fraction);
-      for (const adjustment of [0, 12, -12, 24, -24, 40, -40]) {
-        const point2 = { ...onPath };
-        point2[labelAxis] += labelSide * offset + adjustment;
-        nearby.push({ ...point2, cost: Math.hypot(point2.x - ideal.x, point2.y - ideal.y) + Math.abs(adjustment) * 0.4 });
-      }
-    }
-    nearby.sort((a, b) => a.cost - b.cost);
-    for (const point2 of nearby) {
-      const candidate = tryPoint(point2.x, point2.y);
-      if (candidate) return candidate;
-    }
-    if (free) return free;
-    for (const distance of [58, 86, 120, 164]) {
-      for (const [x, y] of [[0, -1], [0, 1], [1, 0], [-1, 0], [1, -1], [-1, -1], [1, 1], [-1, 1]]) {
-        const candidate = tryPoint(ideal.x + x * distance, ideal.y + y * distance);
-        if (candidate) return candidate;
-      }
-      if (free) return free;
-    }
-    const right = Math.max(ideal.x, ...occupied.map((box) => box.x + box.width));
-    return { ...label, x: right + 2 * LABEL_PADDING, y: ideal.y - label.height / 2 };
-  }
-  function routeEdges(edges, diagram, direction) {
-    const specs = routeSpecs(edges, diagram, direction);
-    const titles = diagram.subgraphs.map((group) => group.titleBox);
-    const occupied = [...diagram.nodes, ...titles, ...diagram.edges.flatMap((edge) => edge.labelBox ? [edge.labelBox] : [])];
-    const routes = diagram.edges.map((edge) => samplePath(edge.segments));
-    for (const spec of specs) {
-      const { start, end, axis, side, loopIndex } = spec;
-      if (loopIndex !== void 0) {
-        spec.segments = routeLoop(start, axis, side, loopIndex);
-      } else {
-        const obstacles = occupied.filter((box) => box !== start && box !== end).map((box) => padded(box, ROUTE_PADDING));
-        spec.segments = routeLink(spec, obstacles);
-      }
-      spec.route = samplePath(spec.segments);
-      routes.push(spec.route);
-    }
-    const labeled = specs.filter((spec) => spec.edge.text).sort((a, b) => Number(b.loopIndex !== void 0) - Number(a.loopIndex !== void 0));
-    for (const spec of labeled) {
-      spec.labelBox = placeLabel(spec, occupied, routes);
-      occupied.push(spec.labelBox);
-    }
-    for (const { edge, segments, labelBox } of specs) {
-      const { from, to, label, stroke, startMarker, endMarker, order } = edge;
-      diagram.edges.push({ from, to, label, stroke, startMarker, endMarker, order, segments, labelBox });
-    }
-  }
-  function translateDiagram(diagram, dx, dy) {
-    function translate(rect2) {
-      rect2.x += dx;
-      rect2.y += dy;
-    }
-    for (const node of diagram.nodes) translate(node);
-    for (const group of diagram.subgraphs) {
-      translate(group);
-      translate(group.titleBox);
-    }
-    for (const edge of diagram.edges) {
-      if (edge.labelBox) translate(edge.labelBox);
-      edge.segments = edge.segments.map((segment) => {
-        const moved = (point2) => ({ x: point2.x + dx, y: point2.y + dy });
-        return curve(moved(segment.start), moved(segment.c1), moved(segment.c2), moved(segment.end));
-      });
-    }
-  }
-  function diagramBounds(diagram) {
-    const boxes = [...diagram.nodes, ...diagram.subgraphs];
-    for (const edge of diagram.edges) {
-      if (edge.labelBox) boxes.push(edge.labelBox);
-      for (const segment of edge.segments) boxes.push(curveBox(segment));
-    }
-    return limits(boxes.flatMap((box) => [box, { x: box.x + box.width, y: box.y + box.height }]));
-  }
-  function arrangeContainer(container) {
-    const children = container.children.sort((a, b) => a.order - b.order);
-    for (const unit of children) {
-      if (!unit.children) continue;
-      unit.diagram = arrangeContainer(unit);
-      const bounds = diagramBounds(unit.diagram);
-      const text = measureText(unit.title, TITLE_FONT, 230);
-      const titleBox = { x: 18, y: 12, width: text.width, height: text.height, text };
-      const top = 24 + text.height;
-      translateDiagram(unit.diagram, 22 - bounds.x, top - bounds.y);
-      unit.width = Math.max(96, text.width + 36, bounds.width + 44);
-      unit.height = Math.max(66, bounds.height + top + 21);
-      unit.frame = {
-        id: unit.id,
-        key: unit.key,
-        parent: unit.parent.key,
-        title: unit.title,
-        order: unit.order,
-        direction: unit.direction,
-        titleBox,
-        x: 0,
-        y: 0,
-        width: unit.width,
-        height: unit.height
+    try {
+      return {
+        ok: true,
+        diagramType: diagramType || diagram?.type,
+        diagramLabel: diagram?.label || "图表",
+        svg,
+        width,
+        height,
+        dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg)
       };
-      unit.diagram.subgraphs.unshift(unit.frame);
+    } catch {
+      return { ok: false, reason: "invalid-svg" };
     }
-    const result = emptyDiagram();
-    const vertical = isVertical(container.direction);
-    let x = 0;
-    let y = 0;
-    let rowHeight = 0;
-    for (const component of weakComponents(children, container.edges)) {
-      const diagram = placeUnits(component, container.direction);
-      routeEdges(component.edges, diagram, container.direction);
-      const bounds = diagramBounds(diagram);
-      if (vertical && x && x + bounds.width > COMPONENT_ROW_WIDTH) {
-        x = 0;
-        y += rowHeight + COMPONENT_GAP;
-        rowHeight = 0;
-      }
-      translateDiagram(diagram, x - bounds.x, y - bounds.y);
-      merge(result, diagram);
-      if (vertical) {
-        x += bounds.width + COMPONENT_GAP;
-        rowHeight = Math.max(rowHeight, bounds.height);
-      } else {
-        y += bounds.height + COMPONENT_GAP;
-      }
-    }
-    return result;
   }
-  function layoutFlowchart(ast) {
-    if (!ast?.ok) return ast;
-    const root = makeHierarchy(ast);
-    const diagram = arrangeContainer(root);
-    const bounds = diagramBounds(diagram);
-    translateDiagram(diagram, MARGIN - bounds.x, MARGIN - bounds.y);
-    diagram.nodes.sort((a, b) => a.order - b.order);
-    diagram.edges.sort((a, b) => a.order - b.order);
-    diagram.subgraphs.sort((a, b) => a.order - b.order);
+  function createMermaidSandboxClient({
+    window: win = globalThis,
+    document: doc2 = win.document,
+    timeoutMs = 12e3
+  } = {}) {
+    const queue = [];
+    let frame = null;
+    let ready = false;
+    let active = null;
+    let sequence = 0;
+    let disposed = false;
+    function removeFrame() {
+      const previous = frame;
+      frame = null;
+      ready = false;
+      win.removeEventListener?.("message", receive);
+      previous?.remove();
+    }
+    function finish(result, reset = false) {
+      const job = active;
+      active = null;
+      if (reset) removeFrame();
+      if (job) {
+        win.clearTimeout(job.timer);
+        job.resolve(result);
+      }
+      next();
+    }
+    function failFrame() {
+      finish({ ok: false, reason: "timeout" }, true);
+    }
+    function send() {
+      if (!ready || !active || active.sent) return;
+      active.sent = true;
+      try {
+        frame.contentWindow.postMessage({
+          type: "tower-mermaid-render",
+          reqId: active.reqId,
+          source: active.source,
+          theme: "light"
+        }, "*");
+      } catch {
+        failFrame();
+      }
+    }
+    function receive(event) {
+      if (!frame?.contentWindow || event.source !== frame.contentWindow) return;
+      const message = event.data;
+      if (message?.type === "tower-mermaid-ready") {
+        ready = true;
+        send();
+      } else if (message?.type === "tower-mermaid-result" && active?.sent && message.reqId === active.reqId) {
+        const result = validateMermaidResult(message, active.diagram);
+        finish(result, result.reason === "invalid-svg");
+      }
+    }
+    function mountFrame(src) {
+      const element = doc2.createElement("iframe");
+      element.className = "mermaid-sandbox-frame";
+      element.setAttribute("sandbox", "allow-scripts");
+      element.setAttribute("aria-hidden", "true");
+      element.tabIndex = -1;
+      element.addEventListener("error", () => {
+        if (frame === element) failFrame();
+      });
+      frame = element;
+      win.addEventListener("message", receive);
+      element.src = src;
+      doc2.body.append(element);
+    }
+    function next() {
+      if (disposed || active || queue.length === 0) return;
+      active = queue.shift();
+      active.timer = win.setTimeout(failFrame, timeoutMs);
+      try {
+        if (!frame) {
+          const base2 = pageBase(doc2).trim().replace(/^\/+|\/+$/g, "");
+          mountFrame(`${base2 ? `/${base2}` : ""}/mermaid-frame.html`);
+        }
+        send();
+      } catch {
+        failFrame();
+      }
+    }
     return {
-      ...diagram,
-      ok: true,
-      direction: ast.direction,
-      width: Math.ceil(bounds.width + 2 * MARGIN),
-      height: Math.ceil(bounds.height + 2 * MARGIN)
+      render(source, diagram = detectMermaidDiagram(source)) {
+        if (disposed) return Promise.resolve({ ok: false, reason: "disposed" });
+        return new Promise((resolve) => {
+          queue.push({ reqId: `mermaid-${++sequence}`, source, diagram, resolve });
+          next();
+        });
+      },
+      dispose() {
+        disposed = true;
+        const result = { ok: false, reason: "disposed" };
+        finish(result, true);
+        for (const job of queue.splice(0)) job.resolve(result);
+      }
     };
   }
 
-  // web/src/mermaid/svg.js
-  var FONT = "-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Hiragino Sans GB, Microsoft YaHei, sans-serif";
-  var EDGE = "#64748B";
-  function xml(value) {
-    const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;", "=": "&#61;" };
-    return String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udfff\ufffe\uffff]/gu, "�").replace(/[&<>"'=]/g, (character) => entities[character]);
-  }
-  function number(value) {
-    return Math.round(value * 100) / 100;
-  }
-  function point({ x, y }) {
-    return `${number(x)} ${number(y)}`;
-  }
-  function rect({ x, y, width, height }, radius, attributes) {
-    return `<rect x="${number(x)}" y="${number(y)}" width="${number(width)}" height="${number(height)}" rx="${radius}" ${attributes}/>`;
-  }
-  function textLines(text, x, y, { fill, weight, align = "middle" }) {
-    const attributes = `fill="${xml(fill)}" font-family="${FONT}" font-size="${text.fontSize}" font-weight="${weight}" text-anchor="${align}" dominant-baseline="alphabetic" xml:space="preserve"`;
-    return text.lines.map((line, index) => {
-      const baseline = y + (index + 0.5) * text.lineHeight + text.fontSize * 0.34;
-      return `<text x="${number(x)}" y="${number(baseline)}" ${attributes}>${xml(line)}</text>`;
-    }).join("");
-  }
-  function nodeOutline(node, attributes) {
-    const { width, height, shape } = node;
-    const polygon = nodePolygon(node);
-    if (polygon) return `<polygon points="${polygon.map(([x, y]) => `${number(x)},${number(y)}`).join(" ")}" stroke-linejoin="round" ${attributes}/>`;
-    if (shape === "circle" || shape === "double-circle") {
-      return `<circle cx="${width / 2}" cy="${height / 2}" r="${width / 2}" ${attributes}/>`;
-    }
-    if (shape === "cylinder") {
-      return `<path d="M 0 8 A ${width / 2} 8 0 0 1 ${width} 8 V ${height - 8} A ${width / 2} 8 0 0 1 0 ${height - 8} Z" ${attributes}/>`;
-    }
-    const radius = shape === "stadium" ? number(Math.min(width, height) / 2) : shape === "rounded" ? 12 : 7;
-    return rect({ x: 0, y: 0, width, height }, radius, attributes);
-  }
-  function drawNode(node) {
-    const { width, height, shape, text, style } = node;
-    const decision = shape === "diamond";
-    const fill = style.fill ?? (decision ? "#EFF6FF" : "#FFFFFF");
-    const stroke = style.stroke ?? (decision ? "#3B82F6" : "#A9B9CE");
-    const strokeWidth = style.strokeWidth ?? 1.4;
-    const dash = style.strokeDasharray ? ` stroke-dasharray="${xml(style.strokeDasharray)}"` : "";
-    const detail = `fill="none" stroke="${xml(stroke)}" stroke-width="${strokeWidth}"${dash}`;
-    const body = nodeOutline(node, `fill="${xml(fill)}" stroke="${xml(stroke)}" stroke-width="${strokeWidth}"${dash}`);
-    const shadow = `<g transform="translate(0 3)">${nodeOutline(node, 'fill="#DCE5F1" fill-opacity="0.62"')}</g>`;
-    let decoration = "";
-    if (shape === "double-circle") {
-      decoration = `<circle cx="${width / 2}" cy="${height / 2}" r="${width / 2 - 5}" ${detail}/>`;
-    } else if (shape === "cylinder") {
-      decoration = `<path d="M 0 8 A ${width / 2} 8 0 0 0 ${width} 8" ${detail}/>`;
-    } else if (shape === "subroutine") {
-      decoration = `<path d="M 9 0 V ${height} M ${width - 9} 0 V ${height}" ${detail}/>`;
-    }
-    const inset = shape === "cylinder" ? 3 : 0;
-    const caption = textLines(text, width / 2, (height - text.height) / 2 + inset, { fill: style.color ?? "#25354A", weight: 550 });
-    return `<g data-node="${xml(node.id)}" transform="translate(${number(node.x)} ${number(node.y)})">${shadow}${body}${decoration}${caption}</g>`;
-  }
-  function edgeEndpoint(segment, pathSegment, position, kind, order) {
-    const tip = segment[position];
-    const [near, far, opposite] = position === "start" ? ["c1", "c2", "end"] : ["c2", "c1", "start"];
-    let tangent;
-    let tangentFrom;
-    for (const key of [near, far, opposite]) {
-      const dx = tip.x - segment[key].x;
-      const dy = tip.y - segment[key].y;
-      const length = Math.hypot(dx, dy);
-      if (length > 1e-6) {
-        tangent = { x: dx / length, y: dy / length };
-        tangentFrom = key;
-        break;
-      }
-    }
-    if (!tangent) return "";
-    const at2 = (back, across = 0) => ({
-      x: tip.x - back * tangent.x - across * tangent.y,
-      y: tip.y - back * tangent.y + across * tangent.x
-    });
-    const attribute = `data-edge-${position}="${order}"`;
-    const inset = { arrow: 4, circle: 8.1, cross: 4 }[kind];
-    const span = Math.hypot(tip.x - segment[opposite].x, tip.y - segment[opposite].y);
-    const trim = Math.min(inset, span * 0.8);
-    pathSegment[position] = at2(trim);
-    pathSegment[near] = { x: segment[near].x - trim * tangent.x, y: segment[near].y - trim * tangent.y };
-    if (tangentFrom === opposite) pathSegment[far] = pathSegment[position];
-    if (kind === "arrow") {
-      const points = [tip, at2(10, 4.5), at2(8), at2(10, -4.5)].map(point).join(" ");
-      return `<polygon ${attribute} points="${points}" fill="${EDGE}"/>`;
-    }
-    if (kind === "circle") {
-      const center2 = at2(4.4);
-      return `<circle ${attribute} cx="${number(center2.x)}" cy="${number(center2.y)}" r="3.6" fill="#FFFFFF" stroke="${EDGE}" stroke-width="1.6"/>`;
-    }
-    const cross = `M ${point(at2(7.5, -3.35))} L ${point(at2(0.8, 3.35))} M ${point(at2(7.5, 3.35))} L ${point(at2(0.8, -3.35))}`;
-    return `<path ${attribute} d="${cross}" fill="none" stroke="${EDGE}" stroke-width="1.6" stroke-linecap="round"/>`;
-  }
-  function drawEdge(edge) {
-    const segments = edge.segments.map((segment) => ({ ...segment }));
-    const start = edge.startMarker ? edgeEndpoint(edge.segments[0], segments[0], "start", edge.startMarker, edge.order) : "";
-    const end = edge.endMarker ? edgeEndpoint(edge.segments.at(-1), segments.at(-1), "end", edge.endMarker, edge.order) : "";
-    const path = `M ${point(segments[0].start)}${segments.map(({ c1, c2, end: end2 }) => ` C ${point(c1)} ${point(c2)} ${point(end2)}`).join("")}`;
-    const dash = edge.stroke === "dotted" ? ' stroke-dasharray="4 5"' : "";
-    return `<path data-edge="${edge.order}" d="${path}" fill="none" stroke="${EDGE}" stroke-width="${edge.stroke === "thick" ? 3 : 1.65}" stroke-linecap="round" stroke-linejoin="round"${dash}/>${start}${end}`;
-  }
-  function drawLabel({ labelBox: box, order }) {
-    if (!box) return "";
-    return `<g data-label="${order}">${rect(box, 6, 'fill="#FFFFFF" stroke="#D7E0EC" stroke-width="1"')}${textLines(box.text, box.x + box.width / 2, box.y + 4, { fill: "#475569", weight: 500 })}</g>`;
-  }
-  function drawFrame(group) {
-    return `<g data-subgraph="${group.key}">${rect(group, 13, 'fill="#F3F6FA" fill-opacity="0.72" stroke="#B8C6D7" stroke-width="1.2" stroke-dasharray="5 4"')}</g>`;
-  }
-  function drawGroupTitle({ titleBox: box }) {
-    return textLines(box.text, box.x, box.y, { fill: "#475569", weight: 650, align: "start" });
-  }
-  function renderFlowchartSvg(layout) {
-    const { width, height, nodes, edges, subgraphs } = layout;
-    const background = rect(
-      { x: 0.5, y: 0.5, width: width - 1, height: height - 1 },
-      12,
-      'fill="#FAFBFD" stroke="#E2E8F0" stroke-width="1"'
-    );
-    return [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">`,
-      background,
-      ...subgraphs.map(drawFrame),
-      ...nodes.map(drawNode),
-      ...edges.map(drawEdge),
-      ...subgraphs.map(drawGroupTitle),
-      ...edges.map(drawLabel),
-      "</svg>"
-    ].join("\n");
-  }
-
   // web/src/mermaid/index.js
-  function renderMermaidToSvg(source) {
-    try {
-      const ast = parseMermaidFlowchart(source);
-      if (!ast.ok) return ast;
-      const layout = layoutFlowchart(ast);
-      const svg = renderFlowchartSvg(layout);
-      return {
-        ok: true,
-        diagramType: "flowchart",
-        direction: ast.direction,
-        svg,
-        dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg),
-        width: layout.width,
-        height: layout.height,
-        nodeCount: layout.nodes.length,
-        edgeCount: layout.edges.length
-      };
-    } catch {
-      return { ok: false, reason: "syntax" };
-    }
+  function supportedDiagram(source) {
+    return typeof source === "string" && source.length <= MAX_SOURCE_LENGTH ? detectMermaidDiagram(source) : null;
   }
   function createMermaidRenderer(options = {}) {
-    const requested = options?.maxEntries;
+    const { maxEntries: requested, renderSvg } = options;
     const maxEntries = Number.isSafeInteger(requested) && requested >= 0 ? requested : 64;
+    const sandbox = renderSvg ? null : createMermaidSandboxClient(options);
     const cache = /* @__PURE__ */ new Map();
-    return {
-      render(source) {
-        if (!maxEntries || typeof source !== "string" || source.length > MAX_SOURCE_LENGTH) {
-          return renderMermaidToSvg(source);
-        }
-        let result = cache.get(source);
-        if (result) cache.delete(source);
-        else result = Object.freeze(renderMermaidToSvg(source));
-        cache.set(source, result);
+    const inFlight = /* @__PURE__ */ new Map();
+    let disposed = false;
+    function getCached(source) {
+      const cached = cache.get(source);
+      if (!cached) return null;
+      cache.delete(source);
+      cache.set(source, cached);
+      return cached;
+    }
+    function save(source, result) {
+      if (disposed) return { ok: false, reason: "disposed" };
+      if (!result.ok) return result;
+      const rendered = Object.freeze(result);
+      if (maxEntries) {
+        cache.set(source, rendered);
         if (cache.size > maxEntries) cache.delete(cache.keys().next().value);
-        return result;
-      },
-      isSupported: isMermaidFlowchart,
+      }
+      return rendered;
+    }
+    function render(source, opts) {
+      const diagram = supportedDiagram(source);
+      if (!diagram) return { ok: false, reason: "unsupported" };
+      if (disposed) return { ok: false, reason: "disposed" };
+      const cached = getCached(source);
+      if (cached) return cached;
+      if (inFlight.has(source)) return inFlight.get(source);
+      try {
+        const result = renderSvg ? renderSvg(source, opts) : sandbox.render(source, diagram);
+        const complete = (value) => save(source, renderSvg ? validateMermaidResult(value, diagram) : value);
+        if (typeof result?.then !== "function") return complete(result);
+        const pending = Promise.resolve(result).then(complete).catch(() => ({ ok: false, reason: "render" })).finally(() => inFlight.delete(source));
+        inFlight.set(source, pending);
+        return pending;
+      } catch {
+        return { ok: false, reason: "render" };
+      }
+    }
+    return {
+      render,
+      isSupported: (source) => Boolean(supportedDiagram(source)),
+      detectDiagramType: detectMermaidDiagram,
+      getCached,
       clearCache() {
         cache.clear();
+      },
+      dispose() {
+        disposed = true;
+        cache.clear();
+        inFlight.clear();
+        sandbox?.dispose();
       }
     };
   }
@@ -9655,10 +8623,10 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   var WEIGHT_HELP = "未缓存输入 × 1 + 缓存读取 × 0.1 + 缓存写入 × 1.25 + 输出 × 5。用于估算本机可统计的相对消耗。";
   var metricLabels = { weighted: "额度加权", tokens: "总 Token" };
   var windowLabels = { "7d": "过去 7 天", "24h": "过去 24 小时", "5h": "过去 5 小时" };
-  var number2 = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+  var number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
   var date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
   function percent(share) {
-    return share > 0 && share < 1e-4 ? "<0.01%" : number2.format(100 * (share || 0)) + "%";
+    return share > 0 && share < 1e-4 ? "<0.01%" : number.format(100 * (share || 0)) + "%";
   }
   function modelLabel(model) {
     return model === "unknown" ? "未标注模型" : model;
@@ -9669,7 +8637,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       ["缓存读", row.cacheReadTokens],
       ["缓存写", row.cacheWriteTokens],
       ["输出", row.outputTokens]
-    ].map(([label, count]) => label + " " + number2.format(count || 0)).join(" · ");
+    ].map(([label, count]) => label + " " + number.format(count || 0)).join(" · ");
   }
   function createQuotaUsage({ net: net2, document: doc2 }) {
     let host = "codex";
@@ -9859,7 +8827,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       }) : el(doc2, "span", { className: "quota-usage-session-name", text: row.title });
       const labels = row.models.map(modelLabel);
       if (showProject && row.projectId && row.projectId !== "unknown") labels.unshift(row.projectName);
-      if (row.mergedCount > 1) labels.push("已归并 " + number2.format(row.mergedCount - 1) + " 个子会话");
+      if (row.mergedCount > 1) labels.push("已归并 " + number.format(row.mergedCount - 1) + " 个子会话");
       return el(doc2, "li", { className: "quota-usage-row" }, rankCells(row, index, title, labels));
     }
     function rankCells(row, index, title, labels, location = null) {
@@ -9881,7 +8849,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
           "div",
           { className: "quota-usage-share" },
           el(doc2, "strong", { className: "quota-usage-percent", text: percent(share) }),
-          el(doc2, "span", { className: "quota-usage-amount", text: number2.format(row[metric]) }),
+          el(doc2, "span", { className: "quota-usage-amount", text: number.format(row[metric]) }),
           el(doc2, "progress", { className: "quota-usage-progress", attrs: { max: 1, value: share, "aria-hidden": "true" } })
         )
       ];
@@ -9912,7 +8880,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       const path = project.path;
       const shortPath = home && (path === home || path.startsWith(home + "/")) ? "~" + path.slice(home.length) : path;
       const location = path ? el(doc2, "p", { className: "quota-usage-session-meta", title: path, text: shortPath }) : null;
-      const labels = [number2.format(project.sessionCount) + " 个会话", ...project.models.map(modelLabel)];
+      const labels = [number.format(project.sessionCount) + " 个会话", ...project.models.map(modelLabel)];
       updateDisclosure();
       return el(
         doc2,
@@ -9947,7 +8915,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       const total = data.totals;
       const byProject = dimension === "projects";
       const projects = data.projects;
-      const countLabel = (byProject && projects ? number2.format(projects.length) + " 个项目 · " : "") + number2.format(total.sessionCount) + " 个会话";
+      const countLabel = (byProject && projects ? number.format(projects.length) + " 个项目 · " : "") + number.format(total.sessionCount) + " 个会话";
       const summary = el(
         doc2,
         "section",
@@ -9957,7 +8925,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
           "div",
           { className: "quota-usage-total" },
           el(doc2, "span", { text: "可统计总消耗 · 占比分母" }),
-          el(doc2, "strong", { text: number2.format(total[metric]) }),
+          el(doc2, "strong", { text: number.format(total[metric]) }),
           el(doc2, "span", { text: metricLabels[metric] + " · " + countLabel })
         ),
         el(
@@ -9987,7 +8955,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         { className: "quota-usage-ranking", attrs: { "aria-label": label + "消耗排名" } },
         rows.slice(0, expanded ? void 0 : INITIAL_ROWS).map((row, index) => byProject ? projectRow(row, index) : rankRow(row, index))
       );
-      const more = !expanded && rows.length > INITIAL_ROWS ? button("展开全部 " + number2.format(rows.length) + " 个" + label, () => {
+      const more = !expanded && rows.length > INITIAL_ROWS ? button("展开全部 " + number.format(rows.length) + " 个" + label, () => {
         expanded = true;
         render();
         const firstNew = get("quota-usage-results").querySelector(".quota-usage-ranking > li:nth-child(31) button");
@@ -13365,6 +12333,24 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   }
 
   // web/src/settings/hosts-tab.js
+  var WORKTREE_SETTINGS = [
+    {
+      key: "auto_merge_on_complete",
+      section: "worktree-auto-merge",
+      title: "Git Worktree 自动合回原分支",
+      label: "Worktree 自动合回默认设置",
+      groupLabel: "Git Worktree 自动合回默认设置",
+      description: "新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。"
+    },
+    {
+      key: "auto_commit_main_after_deploy",
+      section: "worktree-auto-commit-deploy",
+      title: "全量部署后自动提交主干",
+      label: "全量部署后自动提交主干",
+      description: "全量部署验收通过且主干无其他活跃写入会话时，自动对主干执行全量 add 与本地 commit 对齐线上并保持主干干净；若检测到疑似敏感文件、未忽略临时目录或超大文件将整次阻断提醒，暂不自动执行 git push。",
+      note: "不自动推送远端"
+    }
+  ];
   function createHostsTab({ net: net2, doc: doc2, isRelay, onNotify, onHealthChanged }) {
     let root = null;
     let health2 = null;
@@ -13372,11 +12358,100 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     let loading = false;
     let busyHost = null;
     let busyTransport = false;
+    let worktreeSettings = null;
+    let worktreePending = false;
+    let worktreeFeedback = null;
     let feedback = null;
     let traeWorkspace = "";
     function setFeedback(text, tone = "info") {
       feedback = text ? { text, tone } : null;
       render();
+    }
+    async function loadWorktreeSettings() {
+      if (worktreePending) return;
+      worktreePending = true;
+      worktreeFeedback = null;
+      render();
+      const key = WORKTREE_SETTINGS[0].key;
+      const fallback = "无法读取全局 Worktree 设置，请刷新后重试";
+      try {
+        const res = await getWorktrees(net2);
+        if (!res.ok || res.data.ok === false) {
+          worktreeFeedback = { key, text: errorMessage(res, fallback) };
+          return;
+        }
+        worktreeSettings = Object.fromEntries(WORKTREE_SETTINGS.map(({ key: key2 }) => [
+          key2,
+          res.data.settings?.[key2] !== false
+        ]));
+      } catch {
+        worktreeFeedback = { key, text: fallback };
+      } finally {
+        worktreePending = false;
+        render();
+      }
+    }
+    async function saveWorktreeSetting({ key, label }, enabled) {
+      if (worktreePending || !worktreeSettings || worktreeSettings[key] === enabled) return;
+      worktreePending = true;
+      worktreeFeedback = null;
+      render();
+      const fallback = `保存${label}失败，请重试`;
+      try {
+        const res = await setWorktreeSettings(net2, { [key]: enabled });
+        if (res.ok && res.data.ok !== false && typeof res.data.settings?.[key] === "boolean") {
+          worktreeSettings = { ...worktreeSettings, ...res.data.settings };
+          if (root) onNotify?.(`已${worktreeSettings[key] ? "开启" : "关闭"} ${label}`, "ok");
+        } else {
+          const text = res.status === 403 ? "当前设备无权修改全局 Worktree 设置，请在主机端修改或授权。" : errorMessage(res, fallback);
+          worktreeFeedback = { key, text };
+        }
+      } catch {
+        worktreeFeedback = { key, text: fallback };
+      } finally {
+        worktreePending = false;
+        render();
+      }
+    }
+    function renderWorktreeCard(setting) {
+      const { key, section, title, groupLabel = title, description, note } = setting;
+      const value = worktreeSettings?.[key];
+      const feedback2 = worktreeFeedback?.key === key && noticeBox(doc2, worktreeFeedback.text, "error");
+      if (feedback2) feedback2.setAttribute("role", "alert");
+      return el(
+        doc2,
+        "div",
+        { className: "cn-card", dataset: { section } },
+        el(
+          doc2,
+          "div",
+          { className: "cn-card-head" },
+          el(
+            doc2,
+            "div",
+            { className: "cn-card-title-group" },
+            el(doc2, "h4", { className: "cn-card-title", text: title }),
+            value === void 0 ? null : badge(doc2, value ? "默认开启" : "默认关闭", value ? "ok" : "muted"),
+            note ? badge(doc2, note, "info") : null
+          )
+        ),
+        el(doc2, "p", {
+          className: "cn-muted",
+          text: description
+        }),
+        el(doc2, "div", {
+          className: "cn-segmented worktree-default-controls",
+          attrs: { role: "group", "aria-label": groupLabel, "aria-busy": worktreePending }
+        }, ...[true, false].map((enabled) => el(doc2, "button", {
+          type: "button",
+          className: `cn-seg-btn${value === enabled ? " active" : ""}`,
+          text: enabled ? "开启（默认）" : "关闭",
+          attrs: { "aria-pressed": value === enabled },
+          disabled: worktreePending || value === void 0,
+          on: { click: () => saveWorktreeSetting(setting, enabled) }
+        }))),
+        feedback2 || null
+      );
     }
     async function load({ probe = true, refresh = false } = {}) {
       if (isRelay) {
@@ -13607,13 +12682,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     function render() {
       if (!root) return;
       clear(root);
+      const worktreeCards = WORKTREE_SETTINGS.map(renderWorktreeCard);
       if (feedback) {
         root.append(noticeBox(doc2, feedback.text, feedback.tone));
       }
       if (isRelay) {
         root.append(
           noticeBox(doc2, "宿主插件与钩子的安装、卸载和本地探测仅支持在电脑端本机浏览器中操作。", "info"),
-          renderAntigravityCard()
+          renderAntigravityCard(),
+          ...worktreeCards
         );
         return;
       }
@@ -13646,22 +12723,21 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         ));
       }
       if (loading && !health2) {
-        root.append(el(doc2, "div", { className: "cn-loading", text: "正在探测本机已安装的宿主与版本…" }));
+        root.append(el(doc2, "div", { className: "cn-loading", text: "正在探测本机已安装的宿主与版本…" }), ...worktreeCards);
         return;
       }
       for (const hostId of HOST_ORDER) {
         root.append(renderHostCard(hostId));
       }
-      root.append(renderAntigravityCard());
+      root.append(renderAntigravityCard(), ...worktreeCards);
     }
     return {
       mount(container) {
         root = container;
-        render();
-        return load({ probe: true, refresh: false });
+        return Promise.all([loadWorktreeSettings(), load({ probe: true, refresh: false })]);
       },
       refresh() {
-        return load({ probe: true, refresh: true });
+        return Promise.all([loadWorktreeSettings(), load({ probe: true, refresh: true })]);
       },
       destroy() {
         root = null;
@@ -15261,6 +14337,86 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     return wrap;
   }
 
+  // web/src/settings/research-route.js
+  var modeOptions = [
+    ["role", "跟随目标角色配置（不覆盖宿主与模型）"],
+    ["custom", "编队显性指定只读调研通道"]
+  ];
+  var hostOptions = [["antigravity", "Antigravity"], ["codex", "ChatGPT / Codex"]];
+  var harnessOptions = [["auto", "自动默认通道"], ["app", "桌面原生 Harness"], ["cli", "轻量极速 CLI"]];
+  var effortOptions = [["", "自动"], ["low", "低"], ["medium", "中（推荐）"], ["high", "高"], ["xhigh", "超高"]];
+  function defaultResearchRoute() {
+    return { mode: "role", host: "antigravity", harness: "auto", model: "", effort: "medium" };
+  }
+  function normalizeResearchRoute(raw) {
+    const defaults = defaultResearchRoute();
+    const includes = (options, value) => options.some(([key]) => key === value);
+    return {
+      mode: includes(modeOptions, raw?.mode) ? raw.mode : defaults.mode,
+      host: typeof raw?.host === "string" && raw.host.trim() ? raw.host : defaults.host,
+      harness: includes(harnessOptions, raw?.harness) ? raw.harness : defaults.harness,
+      model: typeof raw?.model === "string" ? Array.from(raw.model).slice(0, 120).join("").trim() : defaults.model,
+      effort: includes(effortOptions, raw?.effort) || raw?.effort === "max" ? raw.effort : defaults.effort
+    };
+  }
+  function renderResearchRouteEditor(doc2, team, onChange = () => {
+  }) {
+    const config = normalizeResearchRoute(team.research_route);
+    function node(tag, text = "", className = "") {
+      const element = doc2.createElement(tag);
+      element.textContent = text;
+      if (className) element.className = className;
+      return element;
+    }
+    function field(label, control) {
+      const element = node("label", "", "tm-field");
+      element.append(node("span", label, "tm-field-label"), control);
+      return element;
+    }
+    function select(key, options) {
+      const element = node("select", "", "cn-input");
+      element.name = "research-route-" + key;
+      const entries = options.some(([value]) => value === config[key]) ? options : [...options, [config[key], config[key]]];
+      for (const [value, label] of entries) {
+        const option = node("option", label);
+        option.value = value;
+        element.append(option);
+      }
+      element.value = config[key];
+      return element;
+    }
+    const wrap = node("fieldset", "", "tm-final-gate-editor");
+    wrap.dataset.researchRouteEditor = "1";
+    const mode = select("mode", modeOptions);
+    const host = select("host", hostOptions);
+    const harness = select("harness", harnessOptions);
+    const model = node("input", "", "cn-input");
+    model.type = "text";
+    model.name = "research-route-model";
+    model.value = config.model;
+    model.placeholder = "留空用宿主默认模型";
+    model.maxLength = 120;
+    const effort = select("effort", effortOptions);
+    const grid = node("div", "", "tm-grid-2");
+    grid.append(field("调研宿主", host), field("执行通道", harness), field("模型", model), field("思考深度", effort));
+    const hint = node("p", '显性控制 mode="research" 只读调研工单的执行宿主、模型与思考深度；选「跟随目标角色配置」时严格沿用被委派角色自身配置。若选 Antigravity 且其暂不可用，只读调研与审查将自动显性回退至本机 Codex CLI 兜底。', "tm-static-hint");
+    wrap.append(node("legend", '只读调研路由（mode="research"）'), field("路由模式", mode), grid, hint);
+    const details = { host, harness, model, effort };
+    function syncEnabled() {
+      for (const input of Object.values(details)) input.disabled = config.mode === "role";
+    }
+    for (const [key, input] of Object.entries({ mode, ...details })) {
+      input.addEventListener(key === "model" ? "input" : "change", () => {
+        config[key] = input.value;
+        team.research_route = normalizeResearchRoute(config);
+        syncEnabled();
+        onChange();
+      });
+    }
+    syncEnabled();
+    return wrap;
+  }
+
   // web/src/settings/teams-tab.js
   var COLOR_OPTIONS = [
     ["#2563eb", "皇家蓝"],
@@ -16018,6 +15174,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
                   max_revisions: 2,
                   max_role_cycles: 3,
                   final_gate: defaultFinalGate(),
+                  research_route: defaultResearchRoute(),
                   roles: [makeBlankRole(1), makeBlankRole(2)]
                 });
                 activePresetIdx = presets.length - 1;
@@ -16253,6 +15410,9 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
       );
       if (active.mode === "dynamic") {
         metaCard.append(renderFinalGateEditor(doc2, active, () => {
+          dirty = true;
+        }));
+        metaCard.append(renderResearchRouteEditor(doc2, active, () => {
           dirty = true;
         }));
       }
@@ -16847,6 +16007,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   var onboarding = createOnboarding({ net, i18n, isRelay: false });
   var tabBadge = createTabBadge({ document: doc, window: globalThis });
   tabBadge.mount();
+  var mermaid = createMermaidRenderer({ window: globalThis, document: doc });
   var switcher = mountComputerSwitcher({
     manager: computers,
     doc,
@@ -16865,6 +16026,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
         switcher?.dispose?.();
         computers.dispose();
         directImages?.dispose();
+        mermaid.dispose();
       }
     });
   }
@@ -16873,10 +16035,11 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
     net,
     computers,
     i18n,
-    mermaid: createMermaidRenderer(),
+    mermaid,
     approvals,
     settings,
     teamGate: { defaults: defaultFinalGate, renderEditor: renderFinalGateEditor },
+    teamResearchRoute: { defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor },
     health,
     quotaUsage: createQuotaUsage({ net, document: doc }),
     onboarding,
@@ -17239,7 +16402,7 @@ let shownStamp=null,messagesAbort=null,messagesBusy=null,messagesAgain=false,ful
 
 let refreshBusy=null,refreshAgain=false,liveEvents=false,pollTimer=null,kickTimer=null,eventSource=null,prefetching=false;
 let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
-let questionGroups=[],questionSignature="",questionConnected=false,questionLoading=false;
+let questionGroups=[],questionSignature="",questionConnected=false;
 const questionDrafts=new Map(),questionSends=new Map();
 const numberFormat=new Intl.NumberFormat('zh-CN');
 // Unsent follow-up text, kept per session.
@@ -17595,6 +16758,7 @@ const BOARD_SNAPSHOT_MAX_TASKS=120;
 
 function slimTaskForCache(t){
   if(!t||typeof t!=='object'||!t.session_id)return null;
+  // The list badge can be cached, while pending questions require fresh data.
   const out={
     session_id:t.session_id,
     provider:t.provider||'codex',
@@ -17727,8 +16891,13 @@ function createBoardSnapshotCache(storage){
       if(!raw)return null;
       const parsed=JSON.parse(raw);
       if(!parsed||!Array.isArray(parsed.tasks))return null;
+      const tasks=parsed.tasks.filter(x=>x&&x.session_id);
+      for(const task of tasks){
+        delete task.pending_questions;
+        delete task.questions_connected
+      }
       return {
-        tasks:parsed.tasks.filter(x=>x&&x.session_id),
+        tasks,
         selected:typeof parsed.selected==='string'?parsed.selected:null,
         installedHosts:parsed.installedHosts&&typeof parsed.installedHosts==='object'?parsed.installedHosts:null,
         savedAt:Number(parsed.savedAt)||0,
@@ -18972,6 +18141,13 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   if (showGate && teamCfg.mode === 'dynamic' && typeof Tatai !== 'undefined' && Tatai.teamGate) {
     wrap.append(Tatai.teamGate.renderEditor(document, teamCfg));
   }
+  const editingDraft = typeof draft !== 'undefined' && draft?.team === teamCfg;
+  if ((showGate || editingDraft) && teamCfg.mode === 'dynamic' && typeof Tatai !== 'undefined' && Tatai.teamResearchRoute) {
+    wrap.append(Tatai.teamResearchRoute.renderEditor(document, teamCfg, () => {
+      // Keep in-progress input in place and prevent catalog refresh from replacing the edited draft.
+      if (editingDraft && draft?.team === teamCfg) draft.teamCustomized = true;
+    }));
+  }
 
   // Quick toggle strip for optional roles (e.g., toggleable Code Review role in 日常开发)
   const optionalRoles = teamCfg.roles.filter((r) => r.optional);
@@ -19237,6 +18413,7 @@ async function openSessionTeamModal(sessionId) {
       max_role_cycles: task.team.max_role_cycles ?? 3,
       auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
+      research_route: task.team.research_route || (typeof Tatai !== 'undefined' ? Tatai.teamResearchRoute?.defaults() : undefined),
       roles: task.team.roles || [],
     })
     : cloneTeamData(task.team_resume_config || teamCatalog.presets[0] || defaultFallbackTeamConfig());
@@ -19944,6 +19121,10 @@ function renderTeamEventCard(item, sessionId) {
     const isServiceRestart = cpKind === 'service_restart';
     const isConvergencePause = cpKind === 'convergence_guard';
     const isHopLimitPause = cpKind === 'hop_limit_guard';
+    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+    const activeCp = task?.team?.checkpoint;
+    const isCurrentPause = task?.team?.status === 'paused_checkpoint'
+      && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     const card = document.createElement('section');
     card.className = 'team-checkpoint-card' + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
@@ -19977,6 +19158,39 @@ function renderTeamEventCard(item, sessionId) {
         ? '返修闭环连续多轮未收敛，已自动暂停。'
         : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
       textWrap.append(title, detail);
+      const activeTrace = isCurrentPause && activeCp?.kind === cpKind && Boolean(tm.checkpoint_id) && tm.checkpoint_id === activeCp.checkpoint_id
+        ? activeCp.stall_trace : null;
+      const trace = Array.isArray(tm.stall_trace) ? tm.stall_trace : activeTrace;
+      if (Array.isArray(trace)) {
+        const outcomes = new Map([['fail', '失败/阻塞'], ['pass', '已通过'], ['repeat', '重复空转']]);
+        const list = document.createElement('ul');
+        list.className = 'team-checkpoint-trace-list';
+        for (const entry of trace.slice(-5)) {
+          if (!Number.isInteger(entry?.round) || entry.round < 1 || !outcomes.has(entry.outcome)
+            || typeof entry.summary !== 'string' || !entry.summary.trim()) continue;
+          const row = document.createElement('li');
+          row.className = 'team-checkpoint-trace-row';
+          const round = document.createElement('span');
+          round.textContent = `第 ${entry.round} 轮`;
+          const status = document.createElement('span');
+          status.className = `team-checkpoint-trace-status is-${entry.outcome}`;
+          status.textContent = outcomes.get(entry.outcome);
+          const summary = document.createElement('span');
+          summary.className = 'team-checkpoint-trace-summary';
+          summary.textContent = entry.summary;
+          row.append(round, status, summary);
+          list.append(row);
+        }
+        if (list.children.length) {
+          const section = document.createElement('div');
+          section.className = 'team-checkpoint-trace';
+          const label = document.createElement('div');
+          label.className = 'team-checkpoint-trace-title';
+          label.textContent = '最近执行轨迹';
+          section.append(label, list);
+          textWrap.append(section);
+        }
+      }
     } else if (isHopLimitPause) {
       const ratio = formatTeamHopLimitRatio(tm);
       const isSafetyCap = tm.hop_limit_kind === 'safety_cap';
@@ -19998,10 +19212,6 @@ function renderTeamEventCard(item, sessionId) {
     }
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
-    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-    const activeCp = task?.team?.checkpoint;
-    const isCurrentPause = task?.team?.status === 'paused_checkpoint'
-      && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     if (isCurrentPause) {
       if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
@@ -20795,13 +20005,113 @@ function scrollToTeamMessageElement(container, target, highlight) {
   return false;
 }
 
-const pendingTeamGateRulings = new Set();
+const pendingTeamGateRulings = new Map();
+const TEAM_GATE_RULING_SETTLE_MS = 15000;
+const TEAM_GATE_FUSE_ERROR = '终验门禁熔断，待人工裁决。';
+
+function teamGateRulingKey(sid, epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '') {
+  return JSON.stringify([epoch, sid]);
+}
+
+function applyTeamGateRuling(task, ruling) {
+  task.team = ruling.team;
+  if (String(task.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete task.last_error;
+  if (ruling.team.status === 'running') task.status = 'running';
+}
+
+function applyPendingTeamGateRulings(list, epoch) {
+  if (!pendingTeamGateRulings.size) return list;
+  const now = Date.now();
+  for (const [key, ruling] of pendingTeamGateRulings) {
+    if (ruling.settled && now - ruling.at >= TEAM_GATE_RULING_SETTLE_MS) pendingTeamGateRulings.delete(key);
+  }
+  return list.map(task => {
+    if (!task) return task;
+    const key = teamGateRulingKey(task.session_id, epoch);
+    const ruling = pendingTeamGateRulings.get(key);
+    if (!ruling) return task;
+    const gate = task.team?.final_gate_state;
+    if (!task.team?.enabled || gate?.status !== 'fuse_warning' || gate.round !== ruling.round ||
+        (ruling.promptAt && Number(task.prompt_at) > ruling.promptAt)) {
+      pendingTeamGateRulings.delete(key);
+      return task;
+    }
+    // Keep the latest server fields for rollback and cache writes while the POST is pending.
+    if (!ruling.settled) ruling.previous = task;
+    const effective = {...task};
+    applyTeamGateRuling(effective, ruling);
+    return effective;
+  });
+}
+
+function teamGateSnapshotTasks(list) {
+  if (!pendingTeamGateRulings.size) return list;
+  return list.map(task => {
+    const ruling = task && pendingTeamGateRulings.get(teamGateRulingKey(task.session_id));
+    return ruling && !ruling.settled
+      ? {...task, team: ruling.previous.team, status: ruling.previous.status, last_error: ruling.previous.last_error}
+      : task;
+  });
+}
+
+function resolvedTeamGateFromMessages(task) {
+  const gate = task?.team?.final_gate_state;
+  if (!task?.team?.enabled || task.session_id !== selected || gate?.status !== 'fuse_warning' ||
+      typeof serverMessages === 'undefined') return null;
+  let resolved = null;
+  for (let i = serverMessages.length - 1; i >= 0; i--) {
+    const message = serverMessages[i];
+    const meta = message.team_meta;
+    const kind = meta?.kind || message.kind;
+    if (kind === 'mode_divider' || (message.role === 'user' && kind !== 'user_confirmation')) break;
+    if (kind !== 'gate') continue;
+    const verdict = meta?.gate_verdict ?? message.gate_verdict;
+    const round = meta?.round ?? message.round;
+    if (!resolved) {
+      if (verdict !== 'ACCEPTED' && verdict !== 'PASS') return null;
+      const at = typeof parseMessageTimeMs === 'function'
+        ? parseMessageTimeMs(message.timestamp || meta?.accepted_at) : 0;
+      // Round numbers can repeat after a new user turn.
+      if (at && task.prompt_at && at < Number(task.prompt_at) * 1000) return null;
+      resolved = {verdict, round, acceptedAt: meta?.accepted_at};
+      if (round != null && gate.round != null) return round >= gate.round ? resolved : null;
+    } else if (verdict === 'FUSE_WARNING' &&
+        (gate.round == null || round === gate.round) &&
+        (resolved.round == null || round == null || resolved.round >= round)) {
+      return resolved;
+    } else {
+      // A round-less resolution needs a preceding warning from this turn.
+      return null;
+    }
+  }
+  return null;
+}
+
+function reconcileTeamGateFromMessages(task) {
+  if (typeof isShareGuest === 'function' && isShareGuest()) return false;
+  const resolved = resolvedTeamGateFromMessages(task);
+  if (!resolved) return false;
+  const gate = task.team.final_gate_state;
+  const team = {...task.team, final_gate_state: {...gate,
+    round: resolved.round ?? gate.round, status: resolved.verdict.toLowerCase(), gate_verdict: resolved.verdict,
+    ...(resolved.acceptedAt != null && {accepted_at: resolved.acceptedAt}),
+  }};
+  const ruling = {round: gate.round, promptAt: Number(task.prompt_at), action: 'accept', team, at: Date.now(), settled: true};
+  pendingTeamGateRulings.set(teamGateRulingKey(task.session_id), ruling);
+  applyTeamGateRuling(task, ruling);
+  return true;
+}
+
+function renderTeamGateRulingState(sid) {
+  if (typeof renderList === 'function') renderList(false, true);
+  if (selected === sid) showTask();
+}
 
 function renderTeamGateRulingBar(task) {
   let bar = $('team-gate-ruling-bar');
   const gate = task?.team?.final_gate_state;
   if ((typeof isShareGuest === 'function' && isShareGuest()) || !task?.team?.enabled ||
-      task.team.status === 'running' || gate?.status !== 'fuse_warning') {
+      task.team.status === 'running' || gate?.status !== 'fuse_warning' || resolvedTeamGateFromMessages(task)) {
     if (bar) bar.hidden = true;
     return;
   }
@@ -20822,10 +20132,10 @@ function renderTeamGateRulingBar(task) {
 
   const sid = task.session_id;
   const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  const requestKey = JSON.stringify([epoch, sid, gate.round]);
+  const requestKey = teamGateRulingKey(sid, epoch);
   const issues = Array.isArray(gate.hard_issues) ? gate.hard_issues : [];
   const issueCount = Math.max(issues.length, Number(gate.hard_issue_count) || 0);
-  const signature = JSON.stringify([requestKey, gate.summary, issues.slice(0, 3), issueCount, gate.stagnation_stop_loss]);
+  const signature = JSON.stringify([requestKey, gate.round, task.prompt_at, gate.summary, issues.slice(0, 3), issueCount, gate.stagnation_stop_loss]);
   if (!bar.hidden && bar._rulingSignature === signature) return;
   bar._rulingSignature = signature;
   bar.hidden = false;
@@ -20869,12 +20179,7 @@ function renderTeamGateRulingBar(task) {
   error.setAttribute('role', 'alert');
   const setError = (message = '') => { error.textContent = message; error.hidden = !message; };
   setError();
-  const setPending = () => {
-    accept.disabled = rework.disabled = pendingTeamGateRulings.has(requestKey);
-    actions.setAttribute('aria-busy', String(accept.disabled));
-  };
-  setPending();
-  bar._syncRulingPending = setPending;
+  bar._setRulingError = setError;
   bar.replaceChildren(head, details, actions, error);
 
   locate.addEventListener('click', () => {
@@ -20893,40 +20198,66 @@ function renderTeamGateRulingBar(task) {
   });
 
   const submit = async (action) => {
-    if (pendingTeamGateRulings.has(requestKey)) return;
-    pendingTeamGateRulings.add(requestKey);
-    setPending();
-    setError();
-    const stillHere = () => selected === sid && !bar.hidden && bar._rulingSignature === signature;
     const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch);
+    const findTask = () => tasks.find(item => item.session_id === sid);
+    const current = findTask();
+    if (!sameComputer() || selected !== sid || bar.hidden || bar._rulingSignature !== signature ||
+        pendingTeamGateRulings.has(requestKey) || !current) return;
+    const optimisticTeam = {...current.team, final_gate_state: action === 'accept'
+      ? {...current.team.final_gate_state, status: 'accepted', gate_verdict: 'ACCEPTED'} : null};
+    if (String(optimisticTeam.last_error || '').startsWith(TEAM_GATE_FUSE_ERROR)) delete optimisticTeam.last_error;
+    if (action === 'rework') optimisticTeam.status = 'running';
+    const ruling = {round: gate.round, promptAt: Number(current.prompt_at), action, team: optimisticTeam,
+      at: Date.now(), settled: false, previous: {...current}};
+    pendingTeamGateRulings.set(requestKey, ruling);
+    applyTeamGateRuling(current, ruling);
+    accept.disabled = rework.disabled = true;
+    bar.hidden = true;
+    renderTeamGateRulingState(sid);
+
+    let data;
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/team`, {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({action: `gate_${action}`, gate_round: gate.round}),
       });
-      const data = await readJson(response);
+      data = await readJson(response);
       if (!response.ok || !data?.team) throw Error(data?.error || '提交裁决失败，请重试');
-      if (!sameComputer()) return;
-      const current = tasks.find(item => item.session_id === sid);
-      if (current) {
-        current.team = data.team;
-        if (String(current.last_error || '').startsWith('终验门禁熔断，待人工裁决。')) delete current.last_error;
-        if (data.team.status === 'running') current.status = 'running';
-        current.content_stamp = null;
-      }
-      if (stillHere()) bar.hidden = true;
-      if (typeof renderList === 'function') renderList(false, true);
-      if (selected === sid) {
-        showTask();
-        if (typeof refreshMessages === 'function') refreshMessages();
-      }
-      if (action === 'rework') refresh();
     } catch (err) {
-      if (sameComputer() && stillHere()) setError(err.message || '提交裁决失败，请重试');
-    } finally {
+      if (pendingTeamGateRulings.get(requestKey) !== ruling) return;
       pendingTeamGateRulings.delete(requestKey);
-      bar._syncRulingPending?.();
+      if (!sameComputer()) return;
+      const latest = findTask();
+      if (latest) {
+        const previous = ruling.previous;
+        latest.team = previous.team;
+        latest.status = previous.status;
+        if (Object.hasOwn(previous, 'last_error')) latest.last_error = previous.last_error;
+        else delete latest.last_error;
+        // A different tab may have resolved the gate while our request was in flight.
+        if (reconcileTeamGateFromMessages(latest) && typeof saveSessionListSnapshot === 'function') saveSessionListSnapshot();
+        renderTeamGateRulingState(sid);
+        if (selected === sid && !bar.hidden) bar._setRulingError(err.message || '提交裁决失败，请重试');
+      }
+      return;
     }
+    if (!sameComputer()) {
+      if (pendingTeamGateRulings.get(requestKey) === ruling) pendingTeamGateRulings.delete(requestKey);
+      return;
+    }
+    if (pendingTeamGateRulings.get(requestKey) === ruling) {
+      Object.assign(ruling, {settled: true, at: Date.now(), team: data.team});
+      delete ruling.previous;
+      const latest = findTask();
+      if (latest) {
+        applyTeamGateRuling(latest, ruling);
+        latest.content_stamp = null;
+      }
+      if (typeof saveSessionListSnapshot === 'function') saveSessionListSnapshot();
+      renderTeamGateRulingState(sid);
+    }
+    if (selected === sid && typeof refreshMessages === 'function') refreshMessages();
+    if (action === 'rework') refresh();
   };
   accept.addEventListener('click', () => submit('accept'));
   rework.addEventListener('click', () => submit('rework'));
@@ -23550,11 +22881,21 @@ function listRow(task){
     if(top&&typeof top.prepend==='function')top.prepend(pinMark)
   }
   const bottom=row.querySelector('.task-bottom');
+  let worktreeRow=null;
   if(bottom&&typeof worktreeRowBadges==='function'){
+    const badges=worktreeRowBadges(task);
     const waiting=task.worktree_wait?.status==='waiting';
     const status=waiting?bottom.querySelector('.state-tag'):null;
     if(status)status.hidden=true;
-    bottom.append(...worktreeRowBadges(task))
+    if(badges.length){
+      worktreeRow=document.createElement('div');
+      worktreeRow.className='task-worktree-row';
+      const badgeGroup=document.createElement('div');
+      badgeGroup.className='task-worktree-badges';
+      badgeGroup.append(...badges);
+      worktreeRow.append(badgeGroup);
+      row.insertBefore(worktreeRow,row.querySelector('.task-search-snippet')||null)
+    }
   }
   if(task.board_archived&&bottom){
     row.classList.add('archived');
@@ -23618,7 +22959,7 @@ function listRow(task){
       setArchived(task.session_id,!task.board_archived,archive)
     });
     actions.append(archive);
-    bottom.append(actions)
+    (worktreeRow||bottom).append(actions)
   }
   const time=row.querySelector('.task-time');
   const pt=promptTime(task);
@@ -25538,6 +24879,8 @@ async function forceStopCurrent(){
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
 const foldExpandedByKey=new Map();
 const TOOL_KIND_FALLBACKS={command:'命令',read:'读取',edit:'编辑',search:'搜索',web:'网页',agent:'代理',question:'提问',tool:'工具'};
+const teamEventCardKinds=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
+const questionToolNames=new Set(['ask_question','askuserquestion','request_user_input','request_user_input_async']);
 
 function readFoldExpanded(key){
   return key&&foldExpandedByKey.has(key)?foldExpandedByKey.get(key):undefined
@@ -25922,6 +25265,20 @@ function isAutoToolSummaryText(item){
   return /^调用\s+`[^`]+`/.test(text)&&!text.includes('\n')
 }
 
+function hasQuestionToolStep(item){
+  return Array.isArray(item?.tool_steps)&&item.tool_steps.some(step=>
+    step?.kind==='question'||questionToolNames.has(String(step?.name||'').toLowerCase()));
+}
+
+function isQuestionPromptBubble(item){
+  if(item?.role!=='assistant'||!(item.asks_question===true||hasQuestionToolStep(item)))return false;
+  const kind=item.team_meta?.kind||item.kind;
+  if(teamEventCardKinds.has(kind)||['compaction','error','user_confirmation'].includes(kind)||
+    ['compaction','error','user_confirmation'].includes(item.kind))return false;
+  const hasText=String(item.text||'').trim()&&!isAutoToolSummaryText(item);
+  return Boolean(hasText||(Array.isArray(item.images)&&item.images.length));
+}
+
 function toolStepRow(step){
   const row=document.createElement('div');
   row.className='tool-step';
@@ -25986,6 +25343,19 @@ function toolStepsNode(steps,foldKey){
     wrap.append(extra,toggle)
   }
   return wrap
+}
+
+function toolStepsFoldNode(steps,foldPrefix){
+  const totalCalls=steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
+  const fold=document.createElement('details');
+  fold.className='tool-steps-fold';
+  const foldKey=foldPrefix+':toolsfold';
+  fold.open=readFoldExpanded(foldKey)===true;
+  fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
+  const summary=document.createElement('summary');
+  summary.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
+  fold.append(summary,toolStepsNode(steps,foldPrefix+':tools'));
+  return fold
 }
 
 function attachLongOutputFold(container,text,foldKey,lineThreshold,charThreshold){
@@ -26065,16 +25435,79 @@ function processEntry(item,entryKey=''){
   return line
 }
 
+function renderUserConfirmationCard(item){
+  const meta=item.team_meta;
+  const section=document.createElement('section');
+  section.className='message user-confirmation-card';
+  section.dataset.kind='user_confirmation';
+  const head=document.createElement('div');
+  head.className='message-head user-confirmation-head';
+  const title=document.createElement('strong');
+  title.textContent=uiText('conversation.confirmationSubmitted','已提交卡片回复');
+  head.append(title);
+  if(meta.source==='feishu'){
+    const source=document.createElement('span');
+    source.className='user-confirmation-source';
+    source.textContent=uiText('conversation.confirmationFeishu','飞书');
+    head.append(source);
+  }
+  const time=formatMessageTime(item.timestamp);
+  if(time){
+    const when=document.createElement('span');
+    when.className='user-confirmation-time';
+    when.textContent=time;
+    head.append(when);
+  }
+  head.append(copyButton(item));
+  const body=document.createElement('div');
+  body.className='user-confirmation-body';
+  if(Array.isArray(meta.qa_pairs)&&meta.qa_pairs.length){
+    const list=document.createElement('div');
+    list.className='user-confirmation-list';
+    for(const pair of meta.qa_pairs){
+      const row=document.createElement('div');
+      row.className='user-confirmation-row';
+      for(const [className,label,value] of [
+        ['user-confirmation-q',uiText('conversation.confirmationQuestion','问'),pair?.question],
+        ['user-confirmation-a',uiText('conversation.confirmationAnswer','答'),pair?.answer],
+      ]){
+        const field=document.createElement('div');
+        field.className=className;
+        const badge=document.createElement('span');
+        badge.className='user-confirmation-label';
+        badge.textContent=label;
+        const content=document.createElement('span');
+        content.textContent=String(value??'');
+        field.append(badge,content);
+        row.append(field);
+      }
+      list.append(row);
+    }
+    body.append(list);
+  }else{
+    const fallback=document.createElement('div');
+    fallback.className='user-confirmation-fallback';
+    fallback.textContent=String(item.text??'');
+    body.append(fallback);
+  }
+  section.append(head,body);
+  return section
+}
+
 function messageNode(item,msgKey=''){
   if(item.kind==='compaction')return compactionEventNode(item);
+  if(item.team_meta?.kind==='user_confirmation')return renderUserConfirmationCard(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
-  if(['handoff','checkpoint','plan','gate','mode_divider'].includes(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
+  if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
     return renderTeamEventCard(item,sid)
   }
-  const process=item.role==='assistant'&&item.phase!=='final_answer';
-  const teamIntermediate=!process&&item.role==='assistant'&&item.team_meta?.is_intermediate===true&&typeof decorateTeamStepSummary==='function';
+  const questionPrompt=isQuestionPromptBubble(item);
+  const questionCommentary=questionPrompt&&item.phase!=='final_answer';
+  const process=!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer';
+  const teamIntermediate=!process&&!questionPrompt&&item.role==='assistant'&&item.team_meta?.is_intermediate===true&&typeof decorateTeamStepSummary==='function';
   const section=document.createElement('section');
   section.className='message '+item.role+(process?' process':'')+(teamIntermediate?' team-step-folded':'')+(item.role==='user'&&item.confirmation_stage==='preview'?' has-preview-stage':'');
+  if(questionCommentary)section.classList.add('is-question-prompt');
   if(teamIntermediate){
     const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
     const details=document.createElement('details');
@@ -26095,18 +25528,7 @@ function messageNode(item,msgKey=''){
     actions.className='team-step-actions';
     actions.append(quoteButton(item),copyButton(item));
     body.append(actions);
-    if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
-      const totalCalls=item.tool_steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
-      const fold=document.createElement('details');
-      fold.className='tool-steps-fold';
-      const foldKey=foldPrefix+':toolsfold';
-      fold.open=readFoldExpanded(foldKey)===true;
-      fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
-      const tsum=document.createElement('summary');
-      tsum.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
-      fold.append(tsum,toolStepsNode(item.tool_steps,foldPrefix+':tools'));
-      body.append(fold);
-    }
+    if(Array.isArray(item.tool_steps)&&item.tool_steps.length)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
     const content=document.createElement('div');
     renderMarkdown(content,item.text||'',item.inline_images||[],{foldPrefix,sessionId:sid});
     body.append(content);
@@ -26147,7 +25569,12 @@ function messageNode(item,msgKey=''){
     else label.textContent=item.confirmation_stage==='preview'?uiText('conversation.userPreviewLabel','使用者 · 待确认'):uiText('conversation.userLabel','使用者');
   }
   else if(!hasTeamHead)assistantLabel(label,selectedProvider(),process);
-  if(hasTeamHead)head.prepend(label);else head.append(label);
+  if(questionCommentary){
+    const badge=document.createElement('span');
+    badge.className='message-context question-prompt-badge';
+    badge.textContent=uiText('conversation.questionPrompt','待确认说明');
+    head.prepend(label,badge);
+  }else if(hasTeamHead)head.prepend(label);else head.append(label);
   if(guestParsed){
     const gbadge=document.createElement('span');
     gbadge.className='guest-msg-badge';
@@ -26186,6 +25613,7 @@ function messageNode(item,msgKey=''){
   const body=document.createElement('div');
   body.className='bubble markdown';
   const foldPrefix=sid+':msg:'+msgKey+':'+(item.timestamp||'')+':'+String(item.text||'').slice(0,32);
+  const hasToolSteps=Array.isArray(item.tool_steps)&&item.tool_steps.length>0;
   if(process){
     const details=document.createElement('details');
     details.className='process-details';
@@ -26228,22 +25656,13 @@ function messageNode(item,msgKey=''){
       cited.append(quoted);
       body.append(cited)
     }
-    if(Array.isArray(item.tool_steps)&&item.tool_steps.length){
-      const totalCalls=item.tool_steps.reduce((sum,s)=>sum+(Number(s.count)||1),0);
-      const fold=document.createElement('details');
-      fold.className='tool-steps-fold';
-      const foldKey=foldPrefix+':toolsfold';
-      fold.open=readFoldExpanded(foldKey)===true;
-      fold.addEventListener('toggle',()=>writeFoldExpanded(foldKey,fold.open));
-      const summary=document.createElement('summary');
-      summary.textContent=uiText('tools.foldSummary','已调用 {count} 项工具 · 点击展开或收起',{count:totalCalls});
-      fold.append(summary,toolStepsNode(item.tool_steps,foldPrefix+':tools'));
-      body.append(fold)
+    if(!questionCommentary&&hasToolSteps)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
+    if(!questionCommentary||!isAutoToolSummaryText(item)){
+      const content=document.createElement('div');
+      const displayBody=guestParsed?(guestParsed.body||item.text):item.text;
+      renderMarkdown(content,displayBody||'',item.inline_images||[],{foldPrefix,sessionId:sid});
+      body.append(content);
     }
-    const content=document.createElement('div');
-    const displayBody=guestParsed?(guestParsed.body||item.text):item.text;
-    renderMarkdown(content,displayBody,item.inline_images||[],{foldPrefix,sessionId:sid});
-    body.append(content);
     if(item.team_meta?.changed_files?.length&&typeof renderChangedFilesBar==='function'){
       const fbar=renderChangedFilesBar(item.team_meta.changed_files,sid);
       if(fbar)body.append(fbar)
@@ -26268,6 +25687,7 @@ function messageNode(item,msgKey=''){
     }
     body.append(attachments)
   }
+  if(questionCommentary&&hasToolSteps)body.append(toolStepsFoldNode(item.tool_steps,foldPrefix));
   if(item.next_step?.active)body.append(nextStepNode(item.next_step));
   section.append(head,body);
   return section
@@ -26525,7 +25945,7 @@ function renderMarkdown(element,source,inlineImages=[],options={}){
       }
     }
   }
-  enhanceMarkdownCodeBlocks(element,{inPreview,sessionId:previewSid,foldPrefix:options.foldPrefix||''});
+  enhanceMarkdownCodeBlocks(element,{inPreview,sessionId:previewSid,foldPrefix:options.foldPrefix||'',source});
   if(vis.visualizations.length)mountCodexVisualizations(element,vis.visualizations,previewSid);
 }
 
@@ -26940,12 +26360,24 @@ function mountCodexVisualizations(element,visualizations,sid){
 }
 
 const MERMAID_VIEW_CACHE_MAX=128;
+const MERMAID_STREAM_DELAY=180;
 const mermaidViewCache=new Map();
+const mermaidStreamTimers=new Map();
+
+function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
+  if(inPreview)return false;
+  if(!sessionId||typeof selected==='undefined'||selected!==sessionId||typeof serverMessages==='undefined'||
+    typeof tasks==='undefined'||typeof conversationIsRunning!=='function')return false;
+  const latest=serverMessages.findLast(item=>item.kind!=='compaction');
+  if(latest?.role!=='assistant'||latest.text!==source)return false;
+  const task=tasks.find(item=>item.session_id===sessionId);
+  return conversationIsRunning(task,typeof followup!=='undefined'?followup?.status:null);
+}
 
 function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey}){
-  const {dataUrl,width,height}=rendered;
-  const altText=uiText('codeBlock.mermaidAlt','Mermaid 流程图预览');
-  const zoomLabel=uiText('codeBlock.mermaidZoomAria','放大查看流程图');
+  const {dataUrl,width,height,diagramLabel}=rendered;
+  const altText=uiText('codeBlock.mermaidAlt','Mermaid 图表预览');
+  const zoomLabel=uiText('codeBlock.mermaidZoomAria','放大查看图表');
   const zoom=event=>{
     event.preventDefault();
     event.stopPropagation();
@@ -26953,6 +26385,16 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   };
   const stage=document.createElement('div');
   stage.className='mermaid-preview-stage';
+  const ratio=width/Math.max(1,height);
+  if(width>=720&&ratio>=1.7)stage.classList.add('is-wide-diagram');
+  let scrollHint;
+  if(width>=1200&&ratio>=2.2){
+    stage.classList.add('is-ultra-wide-diagram');
+    scrollHint=document.createElement('div');
+    scrollHint.className='mermaid-mobile-scroll-hint';
+    scrollHint.textContent=uiText('codeBlock.mermaidScrollHint','左右滑动查看 · 点图放大');
+    wrap.insertBefore(scrollHint,pre);
+  }
   const trigger=document.createElement('button');
   trigger.type='button';
   trigger.className='mermaid-preview-trigger';
@@ -26974,7 +26416,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   const viewSwitch=document.createElement('div');
   viewSwitch.className='mermaid-view-switch';
   viewSwitch.setAttribute('role','group');
-  viewSwitch.setAttribute('aria-label',uiText('codeBlock.mermaidViewSwitchAria','切换流程图预览与源码'));
+  viewSwitch.setAttribute('aria-label',uiText('codeBlock.mermaidViewSwitchAria','切换图表预览与源码'));
   const zoomBtn=document.createElement('button');
   zoomBtn.type='button';
   zoomBtn.className='mermaid-zoom-btn';
@@ -26983,7 +26425,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
   zoomBtn.addEventListener('click',zoom);
   actions.append(viewSwitch,zoomBtn,copyBtn);
   bar.append(actions);
-  langLabel.textContent=uiText('codeBlock.mermaidLang','mermaid · 流程图');
+  langLabel.textContent=diagramLabel?'mermaid · '+diagramLabel:uiText('codeBlock.mermaidLang','mermaid · 图表');
   wrap.classList.add('has-mermaid-preview');
 
   const viewButtons=new Map();
@@ -26992,6 +26434,7 @@ function mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendere
     wrap.classList.toggle('is-mermaid-preview',isPreview);
     wrap.dataset.mermaidView=view;
     stage.hidden=!isPreview;
+    if(scrollHint)scrollHint.hidden=!isPreview;
     pre.hidden=isPreview;
     zoomBtn.hidden=!isPreview;
     if(foldBtn)foldBtn.hidden=isPreview;
@@ -27026,6 +26469,8 @@ function enhanceMarkdownCodeBlocks(element,options={}){
   if(typeof document==='undefined'||typeof element?.querySelectorAll!=='function')return;
   const foldLimit=typeof CODE_FOLD_LINES==='number'?CODE_FOLD_LINES:28;
   const pres=[...element.querySelectorAll('pre')];
+  const delayedMermaidRenders=[];
+  let streaming;
   for(const [index,pre] of pres.entries()){
     if(!pre||pre.dataset?.codeEnhanced==='1')continue;
     const parent=pre.parentNode;
@@ -27093,17 +26538,38 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     }
     const language=lang.toLowerCase();
     if(language!=='mermaid'&&language!=='mmd')continue;
-    let rendered;
-    try{
-      if(typeof Tatai==='undefined'||typeof Tatai?.mermaid?.render!=='function')continue;
-      rendered=Tatai.mermaid.render(rawCode)
-    }catch{
-      continue
-    }
-    if(rendered?.ok&&rendered.dataUrl){
-      const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-      mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey})
-    }
+    const mermaid=typeof Tatai!=='undefined'?Tatai?.mermaid:null;
+    if(typeof mermaid?.render!=='function')continue;
+    const viewKey=(options.sessionId||'')+':mermaid:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
+    const mount=rendered=>{
+      if(rendered?.ok&&rendered.dataUrl&&!wrap.classList.contains('has-mermaid-preview')){
+        mountMermaidCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,rendered,viewKey});
+      }
+    };
+    const render=()=>{
+      try{
+        const rendered=mermaid.render(rawCode);
+        if(typeof rendered?.then==='function'){
+          Promise.resolve(rendered).then(result=>{
+            if(wrap.isConnected)mount(result);
+          }).catch(()=>{});
+        }else mount(rendered);
+      }catch{/* Keep the code visible if the diagram cannot be rendered. */}
+    };
+    const cached=mermaid.getCached?.(rawCode);
+    if(cached){mount(cached);continue}
+    streaming??=isStreamingMermaidMarkdown(options);
+    if(streaming)delayedMermaidRenders.push(()=>{if(wrap.isConnected)render()});
+    else render();
+  }
+  if(delayedMermaidRenders.length){
+    const messageKey=options.foldPrefix?.match(/:(?:msg|proc):server-\d+(?:-\d+)?:/)?.[0]||'';
+    const key=(options.sessionId||'')+messageKey;
+    clearTimeout(mermaidStreamTimers.get(key));
+    mermaidStreamTimers.set(key,setTimeout(()=>{
+      mermaidStreamTimers.delete(key);
+      for(const render of delayedMermaidRenders)render();
+    },MERMAID_STREAM_DELAY));
   }
 }
 
@@ -27530,7 +26996,8 @@ const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_
 const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
-function isTeamOrchestrationItem(item){
+function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
+  if(questionPrompt)return false;
   const meta=item.team_meta;
   const kind=meta?.kind||item.kind;
   if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
@@ -27634,7 +27101,9 @@ function renderTeamOrchestrationGroup(groups,nodes,inProgress,keep){
 function hasTeamFinalReplyAfter(groups,end){
   for(let i=end;i<groups.length;i++){
     const group=groups[i];
-    if(group.optimistic||group.items[0]?.role==='user')break;
+    const first=group.items?.[0];
+    if(first?.team_meta?.kind==='user_confirmation')continue;
+    if(group.optimistic||first?.role==='user')break;
     if(group.items.some(item=>{
       const kind=item.team_meta?.kind||item.kind;
       return item.role==='assistant'&&item.phase==='final_answer'&&item.team_meta?.is_intermediate!==true&&
@@ -27670,7 +27139,10 @@ function groupTeamOrchestration(groups,nodes,liveGroup,keep){
 function renderConversation(){
   if(!selected)return;
   const currentTask=tasks.find(x=>x.session_id===selected);
-  if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(currentTask);
+  if(typeof reconcileTeamGateFromMessages==='function'&&reconcileTeamGateFromMessages(currentTask)){
+    if(typeof saveSessionListSnapshot==='function')saveSessionListSnapshot();
+    renderTeamGateRulingState(selected);
+  }else if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(currentTask);
   const provider=selectedProvider();
   if(provider&&messageNodes.labelProvider!==provider){messageNodes.clear();messageNodes.labelProvider=provider}
   conversationScroller.beforeRender();
@@ -27680,6 +27152,7 @@ function renderConversation(){
     const kind=rawItem.team_meta?.kind||rawItem.kind;
     const isTeamCard=teamConversationCards.has(kind);
     const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
+    const questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(rawItem);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
       (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
@@ -27687,18 +27160,18 @@ function renderConversation(){
     }else if(!isTeamCard&&rawItem.role==='assistant'&&boundary){
       item={...rawItem,phase:'final_answer',team_meta:rawItem.team_meta?.is_intermediate
         ?{...rawItem.team_meta,is_intermediate:false}:rawItem.team_meta};
-    }else if(kind==='role_reply'&&rawItem.phase!=='final_answer'){
+    }else if(kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
       item={...rawItem,phase:'final_answer'};
     }
-    const orchestration=isTeamOrchestrationItem(item);
-    const process=!isTeamCard&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
+    const orchestration=isTeamOrchestrationItem(item,questionPrompt);
+    const process=!isTeamCard&&!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
     if(item.kind==='compaction'&&last?.process)last.items.push(item);
     else if(process&&last?.process&&last.replySource===replySource&&(last.teamRoleKey||'')===teamRoleKey){
       last.items.push(item);
       last.orchestration=last.orchestration||orchestration;
     }else{
-      const processLike=process||(!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
-      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,items:[item]});
+      const processLike=process||(!questionPrompt&&!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
+      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,items:[item]});
     }
   }
   const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
@@ -27732,7 +27205,7 @@ function renderConversation(){
   }
   let latestUserTimeSec=0;
   for(const m of serverMessages){
-    if(m?.role==='user'){
+    if(m?.role==='user'&&m.team_meta?.kind!=='user_confirmation'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
@@ -27847,7 +27320,12 @@ function renderConversation(){
     nodes.push(cached.node);
   }
   if(groups.some(group=>group.orchestration)){
-    const liveGroup=currentTask?.team?.enabled&&sessionRunning?lastServerGroup:null;
+    // An explanation or a submitted card reply can interrupt the stream while the team still runs.
+    const liveGroup=currentTask?.team?.enabled&&sessionRunning?groups.findLast(group=>{
+      const first=group.items?.[0];
+      return first&&first.kind!=='compaction'&&first.team_meta?.kind!=='user_confirmation'&&
+        (!group.questionPrompt||first.phase==='final_answer');
+    }):null;
     nodes=groupTeamOrchestration(groups,nodes,liveGroup,keep);
   }
   if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){
@@ -28146,28 +27624,52 @@ async function prefetchConversations(){
   }catch(e){}finally{prefetching=false}
 }
 
-async function refreshQuestions(){
+var questionLoading=false;
+let questionRequestSeq=0,questionInFlightCount=0;
+// Only the newest read can update the panel. Older reads still count until they settle.
+let questionLoadingSessionId=null,questionLoadingEpoch=null,questionLoadingPromise=null;
+
+function refreshQuestions(opts={}){
   const id=selected,myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
-  if(!id||questionLoading)return;
+  if(!id)return;
+  if(opts?.force!==true&&questionLoadingPromise&&questionLoadingSessionId===id&&questionLoadingEpoch===myEpoch)return questionLoadingPromise;
+  const reqSeq=++questionRequestSeq;
+  const isCurrent=()=>reqSeq===questionRequestSeq&&selected===id&&
+    (typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(myEpoch));
+  questionLoadingSessionId=id;
+  questionLoadingEpoch=myEpoch;
+  questionInFlightCount++;
   questionLoading=true;
-  try{
-    const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
-    if(selected!==id||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
-    questionConnected=!!data.connected;
-    if(data.connected){
-      const rawPending=Array.isArray(data.pending)?data.pending:[];
-      questionGroups=rawPending.filter(g=>!(g&&typeof isDesktopQuestionAnswered==='function'&&isDesktopQuestionAnswered(id,g.id)));
-      $('question-notice').textContent=''
-    }
-    renderQuestions();
-    if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
-  }catch(e){
-    if(selected===id&&!(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))&&questionGroups.length){
-      questionConnected=false;
+  const load=(async()=>{
+    try{
+      const data=await fetchBoardJson('/api/sessions/'+id+'/questions');
+      if(!isCurrent())return;
+      questionConnected=!!data.connected;
+      if(data.connected){
+        const pending=Array.isArray(data.pending)?data.pending:[];
+        questionGroups=pending.filter(g=>g&&!(typeof isQuestionAnsweredLocally==='function'&&isQuestionAnsweredLocally(id,g.id)));
+        $('question-notice').textContent=''
+      }
       renderQuestions();
-      $('question-notice').textContent='问题连接暂不可用，已保留填写内容'
+      if(!data.connected&&questionGroups.length)$('question-notice').textContent='问题连接暂不可用，已保留填写内容；连接恢复后可提交'
+    }catch(e){
+      if(isCurrent()&&questionGroups.length){
+        questionConnected=false;
+        renderQuestions();
+        $('question-notice').textContent='问题连接暂不可用，已保留填写内容'
+      }
     }
-  }finally{questionLoading=false}
+  })();
+  questionLoadingPromise=load.finally(()=>{
+    questionInFlightCount--;
+    questionLoading=questionInFlightCount>0;
+    if(reqSeq===questionRequestSeq){
+      questionLoadingSessionId=null;
+      questionLoadingEpoch=null;
+      questionLoadingPromise=null
+    }
+  });
+  return questionLoadingPromise
 }
 // Pushed change events and the fallback poll.
 
@@ -28377,10 +27879,76 @@ addEventListener('online',resume);
 
 var dismissedQuestionBySession;
 const answeredDesktopQuestionKeys=new Set();
+// A list or questions response already in flight may still contain a resolved question.
+const answeredQuestionAtByKey=new Map(),ANSWERED_QUESTION_TTL_MS=30000;
 
 function isDesktopQuestionAnswered(sessionId,groupId){
   if(!sessionId||!groupId)return false;
   return answeredDesktopQuestionKeys.has(sessionId+':'+groupId)
+}
+
+function isQuestionAnsweredLocally(sessionId,groupId){
+  if(!sessionId||!groupId)return false;
+  if(isDesktopQuestionAnswered(sessionId,groupId))return true;
+  const key=sessionId+':'+groupId,answeredAt=answeredQuestionAtByKey.get(key);
+  if(answeredAt===undefined)return false;
+  if(Date.now()-answeredAt<ANSWERED_QUESTION_TTL_MS)return true;
+  answeredQuestionAtByKey.delete(key);
+  return false
+}
+
+function rememberAnsweredQuestion(sessionId,groupId){
+  const key=sessionId+':'+groupId;
+  if(String(groupId).startsWith('desktop-')){
+    answeredDesktopQuestionKeys.add(key);
+    return
+  }
+  const now=Date.now();
+  for(const [oldKey,answeredAt] of answeredQuestionAtByKey){
+    if(now-answeredAt>=ANSWERED_QUESTION_TTL_MS)answeredQuestionAtByKey.delete(oldKey)
+  }
+  answeredQuestionAtByKey.set(key,now)
+}
+
+function pruneAnsweredQuestionsFromTask(task){
+  if(!task)return false;
+  const id=task.session_id,pending=task.pending_questions;
+  let changed=false;
+  if(Array.isArray(pending)){
+    const remaining=pending.filter(g=>!isQuestionAnsweredLocally(id,g?.id));
+    if(remaining.length!==pending.length){
+      changed=true;
+      if(remaining.length)task.pending_questions=remaining;
+      else{
+        delete task.pending_questions;
+        delete task.questions_connected
+      }
+    }
+  }
+  if(!task.pending_questions?.length&&task.awaiting==='question'&&isQuestionAnsweredLocally(id,task.awaiting_ticket)){
+    delete task.awaiting;
+    delete task.awaiting_ticket;
+    delete task.awaiting_deadline;
+    delete task.needs_input;
+    return true
+  }
+  return changed
+}
+
+function hydratePendingQuestionsFromTask(id,task,{fromListRefresh=false}={}){
+  if(!id||selected!==id||(typeof isShareGuest==='function'&&isShareGuest())||
+    (typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache))return false;
+  if(!Array.isArray(task?.pending_questions))return false;
+  const pending=task.pending_questions.filter(g=>g&&!isQuestionAnsweredLocally(id,g.id));
+  if(!pending.length)return false;
+  const connected=task.questions_connected!==false;
+  if(!fromListRefresh||questionConnected!==connected){
+    $('question-notice').textContent=connected?'':'问题连接暂不可用，已保留填写内容；连接恢复后可提交'
+  }
+  questionConnected=connected;
+  questionGroups=pending;
+  renderQuestions();
+  return true
 }
 
 function questionGroupKey(groups){
@@ -28404,9 +27972,9 @@ function reopenQuestionPanel(){
   renderQuestions()
 }
 
-function renderQuestions(){
+function renderQuestions({preserveDismissal=false}={}){
   const hasQuestions=questionGroups.length>0;
-  if(!hasQuestions&&selected)(dismissedQuestionBySession||=new Map()).delete(selected);
+  if(!hasQuestions&&selected&&!preserveDismissal)(dismissedQuestionBySession||=new Map()).delete(selected);
   const isDismissed=hasQuestions&&isQuestionDismissed();
   const panel=$('question-panel');
   if(panel)panel.hidden=!hasQuestions||isDismissed;
@@ -28424,13 +27992,15 @@ function renderQuestions(){
       }else delete reopenBtn.dataset.mode
     }
   }
-  const openAppVisible=!$('open-app')?.hidden;
-  const signature=JSON.stringify([selected,questionGroups,questionConnected,openAppVisible,isDismissed,questionGroups.map(g=>questionSends.get(selected+':'+g.id)?.state)]);
+  const hasReadOnlyDesktop=questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
+  const signatureFor=()=>JSON.stringify([selected,questionGroups,questionConnected,hasReadOnlyDesktop&&!$('open-app')?.hidden,isDismissed,questionGroups.map(g=>questionSends.get(selected+':'+g.id)?.state)]);
+  const signature=signatureFor();
   if(signature===questionSignature)return;
   questionSignature=signature;
   const forms=$('question-forms');
   forms.replaceChildren();
   renderComposer(tasks.find(task=>task.session_id===selected));
+  if(hasReadOnlyDesktop)questionSignature=signatureFor();
   const allDesktopOnly=questionGroups.length>0&&questionGroups.every(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
   const titleEl=$('question-title');
   if(titleEl&&questionGroups.length){
@@ -28440,10 +28010,11 @@ function renderQuestions(){
     else if(typeof providerName==='function')titleEl.textContent=providerName(tasks.find(task=>task.session_id===selected)?.provider)+' 正在等待你的回答'
   }
   for(const group of questionGroups){
+    const id=selected;
     const hostLabel=group.kind==='antigravity'?'Antigravity':group.kind==='claude'?'Claude App':'App';
     const readOnlyDesktop=group.desktop_only===true&&group.can_continue_from_board!==true;
     const continueFromDesktop=group.desktop_only===true&&group.can_continue_from_board===true;
-    const form=document.createElement('form'),sendKey=selected+':'+group.id,sending=questionSends.get(sendKey);
+    const form=document.createElement('form'),sendKey=id+':'+group.id,sending=questionSends.get(sendKey);
     form.dataset.questionId=group.id;
     if(readOnlyDesktop)form.dataset.desktopOnly='true';
     for(const question of group.questions){
@@ -28569,8 +28140,10 @@ function renderQuestions(){
       form.append(submit,notice);
       form.addEventListener('submit',async event=>{
         event.preventDefault();
-        const id=selected;
-        if(questionSends.has(sendKey))return;
+        if(selected!==id||questionSends.has(sendKey)||isQuestionAnsweredLocally(id,group.id))return;
+        const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+        const sameComputer=()=>typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch);
+        const stillSelected=()=>selected===id&&sameComputer();
         const answers={};
         for(const q of group.questions){
           const d=questionDrafts.get(sendKey+':'+q.id);
@@ -28607,26 +28180,29 @@ function renderQuestions(){
             if(!data.uncertain)questionSends.delete(sendKey);else questionSends.set(sendKey,{state:'uncertain',notice:data.error});
             throw Error(data.error||'答案提交失败')
           }
-          questionSends.set(sendKey,{state:'sent',notice:data.notice});
-          if(data.resolved&&String(group.id||'').startsWith('desktop-')){
-            answeredDesktopQuestionKeys.add(id+':'+group.id);
-          }
-          if(selected===id){
-            if(data.resolved){
+          const resolved=data.resolved===true;
+          if(resolved){
+            rememberAnsweredQuestion(id,group.id);
+            questionSends.delete(sendKey);
+            if(sameComputer()&&pruneAnsweredQuestionsFromTask(tasks.find(t=>t.session_id===id))&&typeof renderList==='function')renderList();
+          }else questionSends.set(sendKey,{state:'sent',notice:data.notice});
+          if(stillSelected()){
+            if(resolved){
               questionGroups=questionGroups.filter(g=>g&&g.id!==group.id);
               questionSignature='';
               renderQuestions();
               if(typeof showTask==='function')showTask();
             }
             $('question-notice').textContent=data.notice;
-            await refreshQuestions();
+            await refreshQuestions({force:resolved});
+            if(!stillSelected())return;
             await refreshMessages();
-            if(typeof refreshFollowup==='function')await refreshFollowup()
+            if(stillSelected()&&typeof refreshFollowup==='function')await refreshFollowup()
           }
         }
         catch(error){
           if(questionSends.get(sendKey)?.state==='sending')questionSends.set(sendKey,{state:'uncertain',notice:'提交结果待核对，请先在 '+hostLabel+' 查看，避免重复提交'});
-          if(selected===id){
+          if(stillSelected()){
             questionSignature='';
             renderQuestions();
             $('question-notice').textContent=error.message
@@ -28949,6 +28525,13 @@ function refresh(){
 
 let lastSelectedSyncSig='';
 
+function saveSessionListSnapshot(installedHosts=null){
+  if(typeof boardSnapshotCache==='undefined'||typeof boardSnapshotCache?.save!=='function')return;
+  let list=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
+  if(typeof archiveSnapshotTasks==='function')list=archiveSnapshotTasks(list);
+  boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
+}
+
 async function refreshOnce(expectedEpoch){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
@@ -28982,7 +28565,7 @@ async function refreshOnce(expectedEpoch){
       const cachedBehind=!!(cachedSel?.stamp&&current.content_stamp&&cachedSel.stamp!==current.content_stamp);
       const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
       if(outboxChanged)renderConversation();
-      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup()]);
       if(staleComputer())return;
       showSync();
     }catch(e){}
@@ -28992,12 +28575,19 @@ async function refreshOnce(expectedEpoch){
     const data=await fetchBoardJson('/api/sessions');
     if(staleComputer())return;
     tasks=typeof applyPendingArchiveOverrides==='function'?applyPendingArchiveOverrides(data.sessions):data.sessions;
+    if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);
     if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
     if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
-    if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'){
-      boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:data.sessions,selected,installedHosts:data.installed_hosts||null});
+    if(typeof pruneAnsweredQuestionsFromTask==='function'){
+      for(const task of tasks)pruneAnsweredQuestionsFromTask(task)
     }
+    const current=selected&&!draft?tasks.find(x=>x.session_id===selected):null;
+    if(current&&typeof reconcileTeamGateFromMessages==='function')reconcileTeamGateFromMessages(current);
+    if(current&&typeof hydratePendingQuestionsFromTask==='function'){
+      hydratePendingQuestionsFromTask(selected,current,{fromListRefresh:true})
+    }
+    saveSessionListSnapshot(data.installed_hosts||null);
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
@@ -29032,7 +28622,6 @@ async function refreshOnce(expectedEpoch){
       renderList();
       showTask();
       if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
-      const current=tasks.find(x=>x.session_id===selected);
       const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
       const syncSigChanged=!!(selected&&!draft&&lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig);
@@ -29048,7 +28637,7 @@ async function refreshOnce(expectedEpoch){
       if(selected&&!draft&&outboxChanged)renderConversation();
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents')||messageNodes?.has?.('live-thinking'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)||staleLiveDom))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
-      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
+      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
       if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
@@ -30138,6 +29727,7 @@ const WORKTREE_MODES={
 };
 const WORKTREE_PREFERENCES={worktree:'use_worktree',wait_main:'wait_main',direct:'direct_main'};
 const WORKTREE_TRUST_LABEL='同时授权 Claude 信任本次新建的隔离目录';
+const WORKTREE_AUTO_MERGE_HINT='任务干净完成、主仓干净且无冲突时自动提交并合回，保留隔离目录以便继续追问';
 
 function worktreeAbortController(){
   return typeof AbortController==='function'?new AbortController():{signal:undefined,abort(){}}
@@ -30201,6 +29791,13 @@ function worktreeSessionList(sessions){
   return list
 }
 
+function worktreeConflictList(files,limit=files.length){
+  const list=worktreeNode('ul','','worktree-sessions');
+  for(const file of files.slice(0,limit))list.append(worktreeNode('li','冲突文件 '+file));
+  if(files.length>limit)list.append(worktreeNode('li','另有 '+(files.length-limit)+' 个冲突文件'));
+  return list
+}
+
 function worktreePreference(preflight){
   if(preflight?.force_confirm_low_disk)return null;
   const pref=preflight?.repo_preference;
@@ -30233,7 +29830,9 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   const path=cwd&&cwd!=='__chat__'?cwd:'',epoch=worktreeEpoch();
   const transport=host==='antigravity'&&antigravityUsesCli()?'cli':'';
   const key=JSON.stringify([path,host,transport,epoch,newFolder]);
-  const choice=previous?.key===key?previous:{key,cwd:path,host,epoch,newFolder,enabled:null,baseRef:'',trust:false};
+  const choice=previous?.key===key?previous:{
+    key,cwd:path,host,epoch,newFolder,enabled:null,baseRef:'',trust:false,autoMerge:true,autoMergeManual:false
+  };
   if(choice!==previous)disposeWorktreeChoice(previous);
   choice.container=container;
   choice.needsTrust=choice.requiresTrust||worktreeUsesClaude(host,team);
@@ -30262,6 +29861,7 @@ function refreshWorktreeChoice(choice,{preserveDecision=false}={}){
         choice.preflight=preflight;
         choice.baseRef=baseRef||preflight.current_branch||preflight.base_ref||'';
         if(!choice.manual)choice.enabled=!!preflight.default_enable_worktree;
+        if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true;
         if(decision&&(!preflight.force_confirm_low_disk||(previous?.force_confirm_low_disk&&
           previous.estimated_checkout_bytes===preflight.estimated_checkout_bytes&&
           JSON.stringify(previous.confirm_reasons)===JSON.stringify(preflight.confirm_reasons))))choice.result=decision
@@ -30353,6 +29953,17 @@ function renderWorktreeChoice(choice){
     select.dataset.wtControl='base';
     select.addEventListener('change',()=>{choice.baseRef=select.value;refreshWorktreeChoice(choice)});
     if(select.options.length)box.append(worktreeField('基线分支',select));
+    const autoMerge=worktreeCheck('完成后自动合回原分支',choice.autoMerge,value=>{
+      choice.autoMerge=value;
+      choice.autoMergeManual=true
+    });
+    autoMerge.input.dataset.wtControl='auto-merge';
+    const autoMergeHint=worktreeNode('div',WORKTREE_AUTO_MERGE_HINT,'worktree-hint');
+    autoMergeHint.id=box.id+'-auto-merge-hint';
+    autoMerge.input.setAttribute('aria-describedby',autoMergeHint.id);
+    const autoMergeField=worktreeNode('div','','worktree-auto-merge-choice');
+    autoMergeField.append(autoMerge.wrapper,autoMergeHint);
+    box.append(autoMergeField);
     if(pf.main_dirty)box.append(worktreeNode('div','主仓未提交改动不会被带入隔离区。','worktree-hint'));
     if(pf.host_support?.mode==='antigravity_app_guard')box.append(worktreeNode('div','Gemini App 桌面端免 CLI 隔离。自动启用路径注入与工具调用前主仓防误改护栏。','worktree-hint'));
     if(choice.needsTrust&&mode==='worktree'){
@@ -30443,6 +30054,7 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
   if(choice.epoch!==worktreeEpoch())throw Error('连接的电脑已切换，请重试');
   if(forcedPreflight){
     choice.preflight=forcedPreflight;
+    if(!choice.autoMergeManual)choice.autoMerge=forcedPreflight.default_auto_merge_on_complete??true;
     choice.enabled=true;
     choice.result=null
   }
@@ -30463,6 +30075,7 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
   if(result.mode==='worktree'&&choice.needsTrust&&!choice.trust)throw Error('请先授权 Claude 信任本次创建的隔离目录');
   return {
     worktree_mode:result.mode,worktree_base_ref:choice.baseRef||pf?.base_ref||undefined,
+    ...(['worktree','wait_main'].includes(result.mode)?{worktree_auto_merge:Boolean(choice.autoMerge)}:{}),
     worktree_confirm_disk:!!result.confirmed,worktree_remember_pref:result.remember?WORKTREE_PREFERENCES[result.mode]:undefined,
     claude_trust_worktree:result.mode==='worktree'&&choice.trust
   }
@@ -30488,14 +30101,18 @@ const WORKTREE_BLOCKERS={
 };
 let worktreeDetailState=null;
 
+function worktreeBranchBadge(branch,managed){
+  const badge=worktreeNode('span','','worktree-badge worktree-badge-branch'+(managed?'':' worktree-badge-readonly'));
+  badge.append(worktreeNode('span','wt '+branch,'worktree-badge-text'));
+  badge.title=branch+(managed?' · 看板托管':' · 外部 Worktree（只读）');
+  return badge
+}
+
 function worktreeRowBadges(task){
   const wt=task.worktree;
   const badges=[];
   if(wt&&wt.status!=='cleaned'){
-    const branch=wt.branch_name||'分离 HEAD';
-    const badge=worktreeNode('span','wt '+branch,'worktree-badge'+(wt.managed_by_tower?'':' worktree-badge-readonly'));
-    badge.title=branch+(wt.managed_by_tower?' · 看板托管':' · 外部 Worktree（只读）');
-    badges.push(badge)
+    badges.push(worktreeBranchBadge(wt.branch_name||'分离 HEAD',wt.managed_by_tower))
   }
   if(task.worktree_wait?.status==='waiting'){
     badges.push(worktreeNode('span','等待主目录空闲','worktree-badge worktree-badge-warning'))
@@ -30528,7 +30145,7 @@ function renderWorktreeDetail(task){
   if(typeof isShareGuest==='function'&&isShareGuest())task=null;
   const epoch=worktreeEpoch();
   const id=task?.session_id;
-  if(!task||!(task.worktree||task.worktree_wait||task.main_concurrency_warning)){
+  if(!task||!(task.worktree||task.worktree_wait||task.main_concurrency_warning||task.post_deploy_commit)){
     if(worktreeDetailState&&worktreeDetailState.task.session_id===id&&worktreeDetailState.epoch===epoch&&worktreeDetailState.notice){
       worktreeDetailState.task=task;
       drawWorktreeDetail(worktreeDetailState);
@@ -30548,7 +30165,8 @@ function renderWorktreeDetail(task){
   const state=worktreeDetailState;
   state.task=task;
   const wt=task.worktree;
-  const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,task.status,task.team?.status]);
+  const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,
+    wt?.auto_merge?.state,wt?.auto_merge?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
     state.statusKey=statusKey;
     state.detail=null;
@@ -30559,6 +30177,7 @@ function renderWorktreeDetail(task){
 
 function closeWorktreeDetailDialogs(){
   worktreeDetailState?.statusAbort?.abort();
+  worktreeDetailState?.autoMergeRequest?.controller.abort();
   for(const id of ['worktree-diff-modal','worktree-merge-modal','worktree-action-modal']){
     const dialog=$(id);
     if(dialog?.open)dialog.close()
@@ -30583,12 +30202,155 @@ async function loadWorktreeStatus(state,key){
   }
 }
 
+async function changeWorktreeAutoMerge(state,checked){
+  if(state.autoMergeRequest||!worktreeStateCurrent(state))return;
+  const controller=worktreeAbortController();
+  state.autoMergeRequest={checked,controller};
+  state.notice='';
+  state.noticeError=false;
+  drawWorktreeDetail(state);
+  const timeout=setTimeout(()=>controller.abort(),20000);
+  try{
+    const data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/settings`,
+      {auto_merge_on_complete:checked},controller.signal);
+    if(!worktreeStateCurrent(state)||!state.task.worktree)return;
+    const enabled=data.worktree?.auto_merge_on_complete;
+    if(typeof enabled!=='boolean')throw Error('看板返回了无法识别的设置。');
+    // The session feed may have delivered a newer Git state while the settings request was in flight.
+    state.task.worktree.auto_merge_on_complete=enabled;
+    const task=tasks.find(item=>item.session_id===state.task.session_id);
+    if(task?.worktree)task.worktree.auto_merge_on_complete=enabled;
+    state.notice=enabled?'已开启本会话的自动合回。':'已关闭本会话的自动合回。'
+  }catch(error){
+    if(!worktreeStateCurrent(state))return;
+    state.notice=controller.signal?.aborted?'保存自动合回设置超时，请重试。':'保存自动合回设置失败。'+error.message;
+    state.noticeError=true
+  }finally{
+    clearTimeout(timeout);
+    state.autoMergeRequest=null;
+    if(worktreeStateCurrent(state))drawWorktreeDetail(state)
+  }
+}
+
+function worktreeAutoMergeProgress(autoMerge,targetBranch){
+  if(autoMerge.state==='queued'){
+    const retries=autoMerge.retry_count>0&&autoMerge.max_retries>0
+      ?'（已重试 '+autoMerge.retry_count+'/'+autoMerge.max_retries+' 次）':'';
+    const line=worktreeNode('div','主干忙碌，已排队等待自动合回 '+targetBranch+retries,
+      'worktree-alert worktree-lifecycle-neutral');
+    line.setAttribute('role','status');
+    return line
+  }
+  const attempt=autoMerge.attempt>0&&autoMerge.max_attempts>0
+    ?'（第 '+autoMerge.attempt+'/'+autoMerge.max_attempts+' 次）':'';
+  const line=worktreeNode('div','检测到与 '+targetBranch+' 冲突，已自动派发解冲突并复测'+attempt,
+    'worktree-alert worktree-lifecycle-neutral');
+  line.setAttribute('role','status');
+  const files=worktreeList(autoMerge.conflict_files);
+  if(files.length)line.append(worktreeConflictList(files,3));
+  return line
+}
+
+function worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId){
+  const branch=handoff.target_branch||targetBranch;
+  const merged='已合回 '+branch;
+  let message, tone;
+  switch(handoff.state){
+    case 'queued':
+      message=merged+'，等待主干空闲后在主干目录自动部署';
+      tone=' worktree-lifecycle-neutral';
+      break;
+    case 'started':
+      message=merged+'，并在主干目录发起部署';
+      tone=' worktree-auto-merge-success';
+      break;
+    case 'blocked':
+      message=merged+'，主干部署交接受阻。'+(handoff.message||'请检查主仓状态。');
+      tone='';
+      break;
+    default:
+      return null
+  }
+  const line=worktreeNode('div','','worktree-alert worktree-deploy-handoff'+tone);
+  const text=worktreeNode('div',message);
+  text.setAttribute('role',handoff.state==='blocked'?'alert':'status');
+  line.append(text);
+  if(deploySessionId){
+    const actions=worktreeNode('div','','worktree-actions');
+    actions.append(worktreeButton('查看主干部署会话',()=>{
+      if(worktreeStateCurrent(state)&&tasks.some(item=>item.session_id===deploySessionId))navigateToTask(deploySessionId)
+    }));
+    line.append(actions)
+  }
+  return line
+}
+
+function latestPostDeployCommit(...items){
+  let latest=null, latestAt=-Infinity;
+  for(const item of items){
+    if(!item)continue;
+    const at=Number.isFinite(item.at)?item.at:-Infinity;
+    if(!latest||at>latestAt){
+      latest=item;
+      latestAt=at
+    }
+  }
+  return latest
+}
+
+function worktreePostDeployCommit(postCommit){
+  const {state,branch,commit,message}=postCommit;
+  let label, tone;
+  switch(state){
+    case 'committing':
+      label='部署完成，正在自动全量提交主干…';
+      tone=' worktree-lifecycle-neutral';
+      break;
+    case 'committed': {
+      const shortCommit=commit?.slice(0,8);
+      label=message||'已自动全量提交主干'+(branch?' '+branch:'')+'（'+(shortCommit?shortCommit+'，':'')+'未自动推送远端）';
+      tone=' worktree-auto-merge-success';
+      break
+    }
+    case 'blocked': {
+      const blocker=postCommit.blocker||worktreeList(postCommit.blockers)[0];
+      label='部署后自动提交受阻。'+(message||(blocker?'阻断原因为 '+blocker+'。':'请检查主仓状态。'));
+      tone='';
+      break
+    }
+    default:
+      return null
+  }
+  const line=worktreeNode('div',label,'worktree-alert worktree-post-deploy-commit'+tone);
+  line.setAttribute('role',state==='blocked'?'alert':'status');
+  if(state==='blocked'){
+    const paths=worktreeList(postCommit.flagged_files)
+      .map(file=>typeof file==='string'?file:file?.path)
+      .filter(path=>typeof path==='string'&&path);
+    if(paths.length){
+      const list=worktreeNode('ul','','worktree-sessions worktree-post-deploy-files');
+      for(const path of paths)list.append(worktreeNode('li',path));
+      line.append(list,worktreeNode('div','请补充 .gitignore 或清理上述文件，再手动提交。'))
+    }
+  }
+  return line
+}
+
 function drawWorktreeDetail(state){
-  const {task,detail,notice,busy}=state;
+  const {task,detail,notice,busy,autoMergeRequest}=state;
   const waiting=task.worktree_wait,wt=task.worktree,warning=task.main_concurrency_warning;
   const bar=$('worktree-detail');
   const running=task.status==='running'||task.team?.status==='running';
-  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError]);
+  const autoMerge=wt?.managed_by_tower?wt.auto_merge:null;
+  const handoff=wt?.managed_by_tower?(autoMerge?.deploy_handoff||wt.deploy_handoff):null;
+  const postCommit=latestPostDeployCommit(
+    wt?.deploy_handoff?.post_deploy_commit,
+    handoff?.post_deploy_commit,
+    task.post_deploy_commit,
+  );
+  const deployId=['started','blocked'].includes(handoff?.state)&&handoff.deploy_session_id;
+  const deploySessionId=deployId&&tasks.some(item=>item.session_id===deployId)?deployId:null;
+  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError,autoMergeRequest?.checked,deploySessionId,postCommit]);
   if(state.drawn===signature)return;
   state.drawn=signature;
   bar.replaceChildren();
@@ -30599,7 +30361,7 @@ function drawWorktreeDetail(state){
     const blockers=worktreeList(waiting.waiting_for);
     if(blockers.length)banner.append(worktreeSessionList(blockers));
     if(waiting.status==='waiting'){
-      const actions=worktreeNode('div','','worktree-row');
+      const actions=worktreeNode('div','','worktree-actions');
       for(const [label,run] of [
         ['不等了，改用 Worktree 立即并行',()=>promoteWorktreeWait(state)],
         ['取消排队',()=>cancelWorktreeWait(state)]
@@ -30621,10 +30383,9 @@ function drawWorktreeDetail(state){
     bar.append(worktreeNode('div',peers?'主目录还有 '+peers+' 个会话正在并行执行。':'主目录存在并行会话。','worktree-alert'))
   }
   if(wt){
-    const row=worktreeNode('div','','worktree-row');
+    const row=worktreeNode('div','','worktree-status');
+    const summary=worktreeNode('div','','worktree-summary');
     const branch=detail?.branch_name||wt.branch_name||'分离 HEAD';
-    const badge=worktreeNode('span','wt '+branch,'worktree-badge'+(wt.managed_by_tower?'':' worktree-badge-readonly'));
-    badge.title=branch;
     const status=detail?.status||wt.status;
     const size=detail?.disk_bytes??wt.size_bytes;
     const bits=[wt.managed_by_tower?'看板托管':'外部 Worktree · 只读'];
@@ -30632,24 +30393,78 @@ function drawWorktreeDetail(state){
     if(Number.isFinite(size))bits.push((detail?.disk_bytes_estimated?'估算占用 ':'占用 ')+worktreeBytes(size));
     if(status)bits.push(WORKTREE_STATUS_LABELS[status]||status);
     if(detail?.has_uncommitted)bits.push('有未提交改动');
-    row.append(badge,worktreeNode('span',bits.join(' · '),'worktree-hint'));
-    if(!['creating','cleaned','orphaned'].includes(status)){
-      const diff=worktreeButton('查看 Diff',()=>openWorktreeDiff(state));
-      row.append(diff);
-      if(wt.managed_by_tower){
-        const actions=[];
-        if(['active','ready_to_merge'].includes(status))actions.push(['合并回主仓',()=>openWorktreeMerge(state)]);
-        actions.push(['清理隔离目录',()=>removeSessionWorktree(state)]);
-        for(const [label,run] of actions){
-          const button=worktreeButton(label,()=>runWorktreeAction(state,run));
-          button.disabled=busy||running;
-          if(running)button.title='请等待会话结束';
-          row.append(button)
-        }
-      }
+    summary.append(worktreeBranchBadge(branch,wt.managed_by_tower),worktreeNode('span',bits.join(' · '),'worktree-hint'));
+    const targetBranch=autoMerge?.target_branch||wt.meta?.default_target_branch||'原分支';
+    const merging=autoMerge?.state==='merging';
+    const merged=autoMerge?.state==='merged';
+    const blocked=autoMerge?.state==='blocked';
+    const inProgress=autoMerge?.state==='queued'||autoMerge?.state==='resolving_conflict';
+    if(merging||merged){
+      const result=worktreeNode('span',merging?'正在自动合回 '+targetBranch+'…':'已自动合回 '+targetBranch,
+        'worktree-badge worktree-auto-merge-result'+(merged?' worktree-auto-merge-success':''));
+      result.setAttribute('role','status');
+      summary.append(result)
     }
-    bar.append(row)
+    const manualMerge=()=>{
+      const button=worktreeButton('合并回主仓',()=>runWorktreeAction(state,()=>openWorktreeMerge(state)));
+      button.disabled=busy||running||merging||inProgress;
+      if(running)button.title='请等待会话结束';
+      else if(inProgress)button.title='请等待自动合回流程结束';
+      return button
+    };
+    row.append(summary);
+    const inactive=['creating','cleaned','orphaned'];
+    const live=!inactive.includes(wt.status)&&!inactive.includes(status);
+    if(live){
+      const controls=worktreeNode('div','','worktree-actions');
+      const diff=worktreeButton('查看 Diff',()=>openWorktreeDiff(state));
+      controls.append(diff);
+      if(wt.managed_by_tower){
+        if(!blocked&&(merged||['active','ready_to_merge'].includes(status)))controls.append(manualMerge());
+        const cleanup=worktreeButton('清理隔离目录',()=>runWorktreeAction(state,()=>removeSessionWorktree(state)));
+        cleanup.disabled=busy||running||merging||inProgress;
+        if(running)cleanup.title='请等待会话结束';
+        else if(inProgress)cleanup.title='请等待自动合回流程结束';
+        controls.append(cleanup);
+        const toggle=worktreeCheck('完成后自动合回',autoMergeRequest?.checked??(wt.auto_merge_on_complete!==false),
+          checked=>changeWorktreeAutoMerge(state,checked));
+        toggle.wrapper.classList.add('worktree-auto-merge-toggle');
+        toggle.input.disabled=!!autoMergeRequest;
+        controls.append(toggle.wrapper)
+      }
+      row.append(controls)
+    }
+    bar.append(row);
+    if(inProgress)bar.append(worktreeAutoMergeProgress(autoMerge,targetBranch));
+    if(blocked&&live){
+      const blocker=autoMerge.blocker||worktreeList(autoMerge.blockers)[0];
+      const reason=autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
+      const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked');
+      const explanation=worktreeNode('div','自动合回 '+targetBranch+' 受阻。'+reason);
+      explanation.setAttribute('role','alert');
+      const conflicts=worktreeList(autoMerge.conflict_files);
+      if(conflicts.length)explanation.append(worktreeConflictList(conflicts));
+      const actions=worktreeNode('div','','worktree-actions');
+      actions.append(manualMerge());
+      banner.append(explanation,actions);
+      bar.append(banner)
+    }
+    const deferred=wt.deferred_deploy;
+    const newerRequest=deferred?.requested&&handoff?.state!=='queued'&&(deferred.at||0)>(handoff?.at||0);
+    const deployNotice=!newerRequest&&handoff&&worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId);
+    if(deployNotice)bar.append(deployNotice);
+    else if(newerRequest||(deferred?.requested&&!merged&&wt.status!=='merged')){
+      const line=worktreeNode('div','已拦截隔离区直发，完成后将合回主干再触发部署',
+        'worktree-alert worktree-lifecycle-neutral');
+      line.setAttribute('role','status');
+      bar.append(line)
+    }
+    if(wt.status==='cleaned'&&wt.gc?.reason){
+      bar.append(worktreeNode('div','闲置副本已静默回收（改动已合入主干）','worktree-hint'))
+    }
   }
+  const commitNotice=postCommit&&worktreePostDeployCommit(postCommit);
+  if(commitNotice)bar.append(commitNotice);
   if(notice){
     const line=worktreeNode('div',notice,state.noticeError?'worktree-alert worktree-danger':'worktree-hint');
     line.setAttribute('role',state.noticeError?'alert':'status');
@@ -30709,7 +30524,10 @@ async function cancelWorktreeWait(state){
 
 async function promoteWorktreeWait(state){
   const waiter=state.task.worktree_wait;
-  const choice={needsTrust:worktreeUsesClaude(waiter.host||state.task.provider,state.task.team),trust:false};
+  const choice={
+    needsTrust:worktreeUsesClaude(waiter.host||state.task.provider,state.task.team),trust:false,
+    autoMerge:waiter.worktree_auto_merge
+  };
   const showTrust=()=>worktreeActionDecision('授权 Claude 信任隔离目录',(body,choose)=>{
     const trust=worktreeCheck(WORKTREE_TRUST_LABEL,false,value=>{button.disabled=!value});
     const button=worktreeButton('使用 Worktree 立即并行',()=>choose(true),'send');
@@ -30719,6 +30537,8 @@ async function promoteWorktreeWait(state){
   if(choice.needsTrust&&!await showTrust())return;
   choice.trust=choice.needsTrust;
   const payload={claude_trust_worktree:choice.trust,base_ref:waiter.base_ref||undefined};
+  // Older wait responses omit this value. The server retains the stored launch choice in that case.
+  if(typeof choice.autoMerge==='boolean')payload.worktree_auto_merge=choice.autoMerge;
   let data;
   // The server validates Claude trust and fresh disk usage before claiming the waiter.
   for(;;){
@@ -30825,7 +30645,7 @@ function openWorktreeMerge(state){
   target.type='text';
   target.spellcheck=false;
   target.autocomplete='off';
-  target.value=wt.meta?.default_target_branch||'';
+  target.value=(wt.auto_merge?.state==='blocked'&&wt.auto_merge.target_branch)||wt.meta?.default_target_branch||'';
   target.placeholder='主仓默认目标分支';
   const mode=document.createElement('select');
   mode.replaceChildren(...[['auto','自动'],['ff-only','Fast-Forward'],['squash','Squash'],['merge','Merge']].map(([value,label])=>new Option(label,value)));
@@ -32780,10 +32600,17 @@ function select(id,markAsRead=false,opts=null){
   quote=null;
   questionGroups=[];
   questionSignature="";
-  renderQuestions();
+  questionConnected=false;
   chosenModel='';
   chosenEffort='';
   settingsSignature='';
+  const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
+  const hasPreloadedQuestions=!!id&&typeof hydratePendingQuestionsFromTask==='function'&&hydratePendingQuestionsFromTask(id,task);
+  if(!hasPreloadedQuestions){
+    const notice=$('question-notice');
+    if(notice)notice.textContent='';
+    renderQuestions({preserveDismissal:true})
+  }
   listSignature='';
   const revealList=!wasListVisible&&isListVisible();
   renderList(revealList);
@@ -32802,7 +32629,6 @@ function select(id,markAsRead=false,opts=null){
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
       boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
     }
-    const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function')reconcileOutbox(id,task.pending_outbox);
     const gen=selectionGeneration;
     showCachedConversation(id,gen);
@@ -32819,16 +32645,15 @@ function select(id,markAsRead=false,opts=null){
       || task?.awaiting
       || task?.needs_approval
       || task?.needs_input
+      || hasPreloadedQuestions
       || (Array.isArray(task?.pending_outbox)&&task.pending_outbox.length>0)
     );
+    if(needInteractiveSync)refreshQuestions();
     if(!skipFresh||task?.status==='running'){
       if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
       refreshMessages();
     }else if(typeof showSync==='function')showSync();
-    if(needInteractiveSync){
-      refreshFollowup();
-      refreshQuestions();
-    }
+    if(needInteractiveSync)refreshFollowup();
     if(!(typeof isShareGuest==='function'&&isShareGuest())){
       if(needInteractiveSync)refreshConfirmation();
       if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.selectSession==='function')Tatai.approvals.selectSession(id,task);

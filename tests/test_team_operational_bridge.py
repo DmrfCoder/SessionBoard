@@ -20,6 +20,71 @@ def note_block(note):
 
 
 class RunbookNotesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.extensions = self.root / 'extensions'
+        env = patch.dict(os.environ, {'TOWER_HOOK_EXTENSIONS_DIR': str(self.extensions),
+                                      'LARKAI_BRIDGE_DISABLED': '0'})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_archive_operations_use_first_capable_extension_and_legacy_when_registry_is_empty(self):
+        def respond(path, body, headers):
+            if body.get('turn_id') == 'too-big':
+                return 200, b' ' * (1024 * 1024) + b'{}'
+            if body.get('turn_id') == 'unavailable':
+                return 503, {'error': 'unavailable'}
+            return 200, {'ok': True}
+
+        selected = archive_tests._MockLarkAIServer('selected-token', respond)
+        self.addCleanup(selected.close)
+        legacy = archive_tests._MockLarkAIServer('legacy-token')
+        self.addCleanup(legacy.close)
+        legacy_token = self.root / 'token'
+        legacy_token.write_text(legacy.expected_token, encoding='utf-8')
+        selected_token = self.root / 'selected-token'
+        selected_token.write_text('expired-token', encoding='utf-8')
+        hook_only = archive_tests._write_extension(self.extensions, 'hook-only', legacy.url, legacy_token, priority=1)
+        first = archive_tests._write_extension(
+            self.extensions, 'archive-first', selected.url, selected_token, priority=20,
+            capabilities=['archive_bridge'], archive_bridge_paths={
+                'delegation': '/custom/delegate', 'runbook_notes': '/custom/notes',
+                'delegation_summary': '/custom/summary',
+            },
+        )
+        second = archive_tests._write_extension(self.extensions, 'archive-second', legacy.url, legacy_token,
+                                                priority=30, capabilities=['hook_policy', 'archive_bridge'])
+        with patch.dict(os.environ, {'LARKAI_BACKEND_URL': legacy.url, 'LARKAI_DATA_DIR': str(self.root)}):
+            self.assertIsNone(archive_bridge.notify_turn_runbook_notes('root', turn_id='expired', notes=[NOTE]))
+            selected_token.write_text(selected.expected_token, encoding='utf-8')
+            self.assertEqual(archive_bridge.notify_worker_delegation(
+                'worker', root_session_id='root', role_spec={'id': 'review'}, archive_mode='read_only',
+            ), {'ok': True})
+            self.assertEqual(archive_bridge.notify_turn_runbook_notes('root', turn_id='turn', notes=[NOTE]), {'ok': True})
+            self.assertEqual(archive_bridge.notify_pipeline_summary(
+                'root', turn_id='turn', prompt='P', answer='A',
+            ), {'ok': True})
+            for turn_id in ('too-big', 'unavailable'):
+                self.assertIsNone(archive_bridge.notify_turn_runbook_notes('root', turn_id=turn_id, notes=[NOTE]))
+            self.assertEqual(legacy.requests, [])
+            self.assertEqual([req['path'] for req in selected.requests], [
+                '/custom/notes', '/custom/delegate', '/custom/notes', '/custom/summary', '/custom/notes', '/custom/notes',
+            ])
+            self.assertTrue(all(req['headers']['x-tower-extension-id'] == 'archive-first' for req in selected.requests))
+            self.assertEqual(selected.requests[0]['headers']['x-board-token'], 'expired-token')
+            self.assertEqual(selected.requests[1]['headers']['x-board-token'], selected.expected_token)
+            first.unlink()
+            second.unlink()
+            self.assertIsNone(archive_bridge.notify_turn_runbook_notes('root', turn_id='no-capability', notes=[NOTE]))
+            self.assertEqual(legacy.requests, [])
+            hook_only.unlink()
+            self.assertEqual(archive_bridge.notify_turn_runbook_notes('root', turn_id='legacy', notes=[NOTE]), {'ok': True})
+        record, = legacy.requests
+        self.assertEqual(record['path'], NOTE_ROUTE)
+        self.assertNotIn('x-tower-extension-id', record['headers'])
+
     def test_extract_bounded_notes_and_strip_from_display(self):
         raw = f'已验证\n\n{note_block(NOTE)}\n{note_block(NOTE.replace(chr(10), chr(13) + chr(10)))}\n{note_block(" ")}'
         self.assertEqual(teams.extract_runbook_notes(raw), [NOTE])

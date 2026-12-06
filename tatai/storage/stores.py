@@ -314,7 +314,11 @@ def get_kv(data_dir, key, default=None, *, extra_sources=None):
     if not _prepare_read(base, extra_sources=extra_sources):
         return default
     with open_db(base, readonly=True) as conn:
-        row = conn.execute('SELECT value_json FROM runtime_kv WHERE key=?', (key,)).fetchone()
+        return _read_kv(conn, key, default)
+
+
+def _read_kv(conn, key, default=None):
+    row = conn.execute('SELECT value_json FROM runtime_kv WHERE key=?', (key,)).fetchone()
     if row is None:
         return default
     try:
@@ -326,16 +330,18 @@ def get_kv(data_dir, key, default=None, *, extra_sources=None):
 def set_kv(data_dir, key, value, *, extra_sources=None):
     base = resolve_data_dir(data_dir)
     ensure_migrated(base, extra_sources=extra_sources)
-    now = time.time()
-    with open_db(base, readonly=False) as conn:
-        with write_transaction(conn):
-            conn.execute(
-                '''
-                INSERT INTO runtime_kv(key, value_json, updated_at) VALUES(?,?,?)
-                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-                ''',
-                (key, _json_dumps(value), now),
-            )
+    with open_db(base, readonly=False) as conn, write_transaction(conn):
+        _upsert_kv(conn, key, value)
+
+
+def _upsert_kv(conn, key, value):
+    conn.execute(
+        '''
+        INSERT INTO runtime_kv(key, value_json, updated_at) VALUES(?,?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+        ''',
+        (key, _json_dumps(value), time.time()),
+    )
 
 
 def delete_kv(data_dir, key):
@@ -657,6 +663,8 @@ def save_feishu_state(data_dir, state, *, extra_sources=None):
 class WorktreeStore:
     """Session worktrees, repository preferences, and durable FIFO launch reservations."""
 
+    _SETTINGS_KEY = 'worktree_settings'
+    _SETTINGS_DEFAULTS = {'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True}
     _WORKTREE_FIELDS = frozenset({
         'repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit',
         'host', 'channel', 'managed_by_tower', 'status', 'size_bytes', 'file_count',
@@ -668,6 +676,25 @@ class WorktreeStore:
 
     def __init__(self, data_dir=None):
         self.data_dir = resolve_data_dir(data_dir)
+
+    def _settings_with_defaults(self, saved):
+        saved = saved if isinstance(saved, dict) else {}
+        settings = self._SETTINGS_DEFAULTS.copy()
+        settings.update({key: saved[key] for key in settings if isinstance(saved.get(key), bool)})
+        return settings
+
+    def get_settings(self) -> dict:
+        return self._settings_with_defaults(get_kv(self.data_dir, self._SETTINGS_KEY))
+
+    def set_settings(self, updates: dict) -> dict:
+        if (not isinstance(updates, dict) or not updates or updates.keys() - self._SETTINGS_DEFAULTS.keys()
+                or any(not isinstance(value, bool) for value in updates.values())):
+            raise ValueError('请提供有效的 Worktree 设置键及对应布尔值')
+        with self._write() as conn:
+            settings = self._settings_with_defaults(_read_kv(conn, self._SETTINGS_KEY))
+            settings.update(updates)
+            _upsert_kv(conn, self._SETTINGS_KEY, settings)
+        return settings
 
     @staticmethod
     def _decode(row):
@@ -774,6 +801,20 @@ class WorktreeStore:
             return self._update_in_tx(
                 conn, 'session_worktrees', session_id,
                 self._encode(fields, self._WORKTREE_FIELDS), expected_status,
+            )
+
+    def update_worktree_meta(self, session_id, updates, *, allowed_statuses=None, **fields):
+        """Patch metadata without overwriting settings or merge results from another writer."""
+        with self._write() as conn:
+            row = self._decode(conn.execute(
+                'SELECT * FROM session_worktrees WHERE session_id=?', (session_id,),
+            ).fetchone())
+            if (not row or not row['managed_by_tower']
+                    or allowed_statuses is not None and row['status'] not in allowed_statuses):
+                return None
+            fields['meta'] = dict(row['meta'], **updates)
+            return self._update_in_tx(
+                conn, 'session_worktrees', session_id, self._encode(fields, self._WORKTREE_FIELDS), None,
             )
 
     def delete_worktree(self, session_id):

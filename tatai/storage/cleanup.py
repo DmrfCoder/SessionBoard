@@ -10,6 +10,7 @@ Covers:
 Never deletes files belonging to active/recent sessions, never follows symlinks,
 and supports ``dry_run=True`` for safe inspection.
 """
+import json
 import os
 from pathlib import Path
 import shutil
@@ -53,6 +54,31 @@ def _discover_active_sessions(base, age_cutoff):
     except Exception:
         pass
     return active
+
+
+def _prune_idle_worktrees(base, active_session_ids, now):
+    """Protect persisted activity for storage maintenance outside the live board."""
+    from tatai.core.followup_state import QUEUED_FOLLOWUPS_KV_KEY
+    from tatai.core.worktree import gc_idle_worktrees
+    from tatai.storage.stores import get_worktree_store
+
+    active = set(active_session_ids or ())
+    with open_db(base, readonly=True) as conn:
+        rows = conn.execute("""
+            SELECT session_id FROM observed_sessions
+             WHERE needs_input OR status_pending
+                OR status NOT IN ('completed', 'stopped', 'failed', 'cancelled', 'canceled', 'idle', 'archived')
+            UNION SELECT session_id FROM confirmation_pending
+            UNION SELECT session_id FROM worktree_wait_queue WHERE status IN ('waiting', 'dispatching')
+        """)
+        active.update(row['session_id'] for row in rows)
+        queued = conn.execute('SELECT value_json FROM runtime_kv WHERE key=?', (QUEUED_FOLLOWUPS_KV_KEY,)).fetchone()
+        if queued:
+            requests = json.loads(queued['value_json'])
+            if not isinstance(requests, dict):
+                raise ValueError('Queued follow-up metadata must be an object')
+            active.update(requests)
+    return gc_idle_worktrees(get_worktree_store(base), active_session_ids=active, now=now, data_dir=base)
 
 
 def _safe_lstat(path):
@@ -292,12 +318,7 @@ def prune_ephemeral_files(
     for item in remaining:
         categories[item['category']]['kept_bytes'] += item['size']
 
-    if not dry_run:
-        _prune_empty_dirs(uploads_dir)
-        for report_name in INSTALL_REPORT_DIRS:
-            _prune_empty_dirs(base / report_name)
-
-    return {
+    result = {
         'ok': True,
         'data_dir': str(base),
         'dry_run': bool(dry_run),
@@ -307,3 +328,13 @@ def prune_ephemeral_files(
         'skipped_active_files': skipped_active,
         'categories': categories,
     }
+    if not dry_run:
+        _prune_empty_dirs(uploads_dir)
+        for report_name in INSTALL_REPORT_DIRS:
+            _prune_empty_dirs(base / report_name)
+        try:
+            if (base / 'worktrees').is_dir() and db_exists(base):
+                result['worktree_gc'] = _prune_idle_worktrees(base, active_session_ids, now_ts)
+        except Exception as exc:
+            result['worktree_gc'] = {'cleaned': [], 'skipped': [], 'errors': {'storage': str(exc)}}
+    return result

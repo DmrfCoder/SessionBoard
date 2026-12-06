@@ -486,11 +486,21 @@ function listRow(task){
     if(top&&typeof top.prepend==='function')top.prepend(pinMark)
   }
   const bottom=row.querySelector('.task-bottom');
+  let worktreeRow=null;
   if(bottom&&typeof worktreeRowBadges==='function'){
+    const badges=worktreeRowBadges(task);
     const waiting=task.worktree_wait?.status==='waiting';
     const status=waiting?bottom.querySelector('.state-tag'):null;
     if(status)status.hidden=true;
-    bottom.append(...worktreeRowBadges(task))
+    if(badges.length){
+      worktreeRow=document.createElement('div');
+      worktreeRow.className='task-worktree-row';
+      const badgeGroup=document.createElement('div');
+      badgeGroup.className='task-worktree-badges';
+      badgeGroup.append(...badges);
+      worktreeRow.append(badgeGroup);
+      row.insertBefore(worktreeRow,row.querySelector('.task-search-snippet')||null)
+    }
   }
   if(task.board_archived&&bottom){
     row.classList.add('archived');
@@ -554,7 +564,7 @@ function listRow(task){
       setArchived(task.session_id,!task.board_archived,archive)
     });
     actions.append(archive);
-    bottom.append(actions)
+    (worktreeRow||bottom).append(actions)
   }
   const time=row.querySelector('.task-time');
   const pt=promptTime(task);

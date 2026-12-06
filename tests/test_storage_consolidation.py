@@ -45,6 +45,7 @@ from tatai import paths, storage
 from tatai.core import board as core_board
 from tatai.hosts.antigravity import state as antigravity_state
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
+from tatai.storage.stores import get_worktree_store
 from tatai.web import handler as web_handler
 import storage_admin
 
@@ -240,6 +241,20 @@ class StorageConsolidationTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.data = self.root / 'board-data'
         self.data.mkdir(mode=0o700)
+
+    def test_worktree_settings_keep_legacy_value_when_persisting_new_toggle(self):
+        merge = 'auto_merge_on_complete'
+        commit = 'auto_commit_main_after_deploy'
+        storage.set_kv(self.data, 'worktree_settings', {merge: False})
+        with storage.open_db(self.data, readonly=True) as conn:
+            schema_before = storage.read_schema_version(conn)
+
+        store = get_worktree_store(self.data)
+        self.assertEqual(store.get_settings(), {merge: False, commit: True})
+        self.assertEqual(store.set_settings({commit: False}), {merge: False, commit: False})
+        self.assertEqual(storage.get_kv(self.data, 'worktree_settings'), {merge: False, commit: False})
+        with storage.open_db(self.data, readonly=True) as conn:
+            self.assertEqual(storage.read_schema_version(conn), schema_before)
 
     def _patch_board_env(self):
         patches = [

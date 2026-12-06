@@ -22,6 +22,7 @@ import confirmation_gate
 import app_native_bridge
 import followup_outbox
 import session_hosts
+from read_session import concise_messages
 from tatai import paths
 from tatai.core import board as core_board
 from tatai.core import final_gate, team_orchestrator, teams
@@ -450,6 +451,80 @@ class MultiAgentTeamsTests(unittest.TestCase):
             self.assertFalse(team_orchestrator.check_native_harness_ready(self.board, 'codex')[0])
         with patch.object(team_orchestrator, 'relay_health', return_value={'status': 'ready', 'app_connected': True}):
             self.assertTrue(team_orchestrator.check_native_harness_ready(self.board, 'codex')[0])
+
+    def test_team_question_list_detail_and_answer_share_the_active_worker_order(self):
+        root_sid = '54d5a92f-a07d-48b0-8c61-73c79f4519ec'
+        agy_sid, codex_sid = 'agy-question-worker', 'codex-question-worker'
+        teams.enable_team_session(root_sid, teams.daily_dev_preset(), virtual_root=True)
+        teams.bind_worker_session(root_sid, 'lead', agy_sid, 'antigravity', agy_sid)
+        teams.bind_worker_session(root_sid, 'coder', codex_sid, 'codex', codex_sid)
+        teams.update_team_state(root_sid, status='running', active_worker_sid=agy_sid, active_roles=[
+            {'role_id': 'coder', 'worker_sid': codex_sid},
+            {'role_id': 'lead', 'worker_sid': agy_sid},
+        ])
+        for sid, provider in ((root_sid, 'codex'), (agy_sid, 'antigravity'), (codex_sid, 'codex')):
+            self.board.sessions[sid] = {
+                'session_id': sid, 'provider': provider, 'status': 'running', 'updated_at': 1,
+                'created_by_board': True,
+            }
+        question = {'id': 'q0', 'question': '是否继续？', 'options': [{'label': '继续', 'description': ''}]}
+        agy_waits = routes.antigravity_waits(self.board)
+        agy_ticket = agy_waits.open(agy_sid, 'question', 60, {'questions': [question]})
+        self.board.antigravity_transcripts[agy_sid] = self.root / 'transcript.jsonl'
+        bridge = Mock(spec=app_native_bridge.AppServerBridge)
+        bridge.pending_questions.return_value = [
+            {'id': 'bridge', 'kind': 'blocking', 'turn_id': 'codex-turn', 'questions': [question]},
+        ]
+        self.board.followups[codex_sid] = {'bridge': bridge}
+        handler = object.__new__(web_handler.Handler)
+        handler.server = self.board
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='browser', authenticated=True, is_local=True))
+        handler.from_local_browser = Mock(return_value=False)
+        handler.send_json = Mock()
+        handler.handle_question_answer = Mock()
+        match = Mock()
+        match.group.return_value = root_sid
+
+        def assert_question(worker_sid, ticket_id, *, desktop=False, deadline=None):
+            routes.get_sessions(handler, '/api/sessions', None)
+            status, payload = handler.send_json.call_args.args
+            self.assertEqual(status, 200)
+            row, = [item for item in payload['sessions'] if item['session_id'] == root_sid]
+            self.assertEqual(row['awaiting'], 'question')
+            self.assertTrue(row['needs_input'])
+            self.assertEqual(row['awaiting_ticket'], ticket_id)
+            self.assertEqual(row.get('awaiting_deadline'), deadline)
+            self.assertIs(bool(row.get('desktop_awaiting_question')), desktop)
+            routes.get_questions(handler, '', match)
+            status, data = handler.send_json.call_args.args
+            self.assertEqual(status, 200)
+            self.assertEqual(row['pending_questions'], data['pending'])
+            self.assertIs(row['questions_connected'], data['connected'])
+            routes.post_questions(handler, '', match)
+            handler.handle_question_answer.assert_called_with(worker_sid)
+            return data['pending'][0]
+
+        self.assertEqual(teams.question_session_id(root_sid), agy_sid)
+        with patch.object(routes, '_installed_hosts_map', return_value={}), \
+                patch.object(routes.antigravity_sessions, 'pending_desktop_question') as desktop, \
+                patch.object(routes.antigravity_launch, 'resolve_agy', return_value=None):
+            desktop.return_value = {'step_index': 3, 'questions': [question]}
+            assert_question(agy_sid, agy_ticket['id'], deadline=agy_ticket['deadline'])
+            desktop.assert_not_called()
+            agy_waits.close(agy_ticket['id'])
+            group = assert_question(agy_sid, 'desktop-3', desktop=True)
+            self.assertTrue(group['desktop_only'])
+            self.assertFalse(group['can_continue_from_board'])
+
+            desktop.return_value = None
+            assert_question(codex_sid, 'bridge')
+            bridge.pending_questions.return_value = []
+            native_group = {'id': 'native', 'kind': 'async', 'turn_id': 'native-turn', 'questions': [question]}
+            native_questions = {'connected': True, 'pending': [native_group]}
+            self.board.questions.cache[codex_sid] = (time.monotonic(), native_questions)
+            with patch.object(self.board.questions, 'get', return_value=native_questions) as native:
+                assert_question(codex_sid, 'native')
+                self.assertEqual([call.args for call in native.call_args_list], [(codex_sid,)] * 3)
 
     def test_per_delegation_cli_authorization_and_notice(self):
         sid = '54d5a92f-a07d-48b0-8c61-73c79f4519ec'
@@ -1084,7 +1159,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         handler.read_browser_json = Mock(return_value={'action': 'disable'})
         handler.send_json = Mock()
         handler.from_local_browser = Mock(return_value=False)
-        handler.current_principal = Mock(return_value=SimpleNamespace(kind='local_browser'))
+        handler.current_principal = Mock(return_value=SimpleNamespace(kind='local_browser', authenticated=True))
         return root_sid, worker_sid, cfg, native, handler
 
     def test_mode_switch_preserves_container_and_upgraded_session_history(self):
@@ -1868,6 +1943,125 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 self.assertIs(type(duration), int)
                 self.assertGreaterEqual(duration, 0)
                 self.assertEqual(reply['team_meta']['turn_metrics']['duration_ms'], duration)
+
+    def test_live_question_explanation_survives_draft_hold(self):
+        sid = 'team-question-explanation'
+        worker_sid = 'worker-question-explanation'
+        cfg = teams.daily_dev_preset()
+        self.board.sessions[sid] = {'provider': 'codex', 'status': 'running', 'is_team_root': True}
+        self.board.sessions[worker_sid] = {'provider': 'antigravity', 'status': 'running', 'needs_input': True}
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        teams.update_team_state(sid, status='running', active_worker_sid=worker_sid,
+                                active_role_id=teams.coordinator_role_id(cfg), hold_coordinator_draft=True)
+        images = [{'url': '/fixture.png'}]
+        explanation = {'role': 'assistant', 'phase': 'final_answer', 'text': '超时原因与恢复结果', 'images': images}
+        pending = team_orchestrator.antigravity_waits(self.board)
+
+        def project(*messages):
+            with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': messages}):
+                return team_orchestrator.read_team_transcript(self.board, sid)
+
+        question_fields = [{'tool_steps': [{'kind': 'question'}]}, {'asks_question': True}]
+        question_fields.extend(
+            {'tool_steps': [{'name': f' {name.upper()} '}]}
+            for name in ('ask_question', 'askuserquestion', 'request_user_input', 'request_user_input_async')
+        )
+        for fields in question_fields:
+            with self.subTest(fields=fields):
+                raw_message = dict(explanation, **fields)
+                messages = project(raw_message)['messages']
+                self.assertEqual(len(messages), 1)
+                reply = messages[0]
+                self.assertTrue(reply['asks_question'])
+                self.assertEqual((reply['text'], reply['images']), (explanation['text'], images))
+                self.assertEqual(reply['phase'], 'commentary')
+                self.assertEqual(concise_messages(messages), messages)
+                self.assertEqual(raw_message['phase'], 'final_answer')
+
+        pending.open(worker_sid, 'approval', 60)
+        self.assertEqual(project(explanation)['messages'], [])
+        ordinary_tool = dict(explanation, tool_steps=[{'kind': 'read'}])
+        held = project(ordinary_tool)
+        hidden = held['messages'][0]
+        self.assertEqual((hidden['text'], hidden['phase'], hidden['images']), ('', 'commentary', []))
+        self.assertNotIn('asks_question', hidden)
+
+        question = pending.open(worker_sid, 'question', 60)
+        draft = dict(explanation, text='另外一条待终验的结论')
+        reply, = project(draft, explanation)['messages']
+        self.assertEqual((reply['text'], reply['images'], reply['phase']), (explanation['text'], images, 'commentary'))
+        self.assertTrue(reply['asks_question'])
+        self.assertNotEqual(project(ordinary_tool)['revision'], held['revision'])
+        self.assertEqual(project(dict(explanation, text='<tower-delegate to="coder">派单</tower-delegate>'))['messages'], [])
+
+        pending.resolve(worker_sid, 'question', question['id'], {'answers': {'q': '继续'}})
+        self.assertEqual(project(explanation)['messages'], [])
+        self.board.sessions[worker_sid]['desktop_awaiting_question'] = True
+        self.assertTrue(project(explanation)['messages'][0]['asks_question'])
+
+        teams.update_team_state(sid, hold_coordinator_draft=False)
+        reply, = project(explanation)['messages']
+        self.assertTrue(reply['asks_question'])
+        self.assertEqual(reply['phase'], 'final_answer')
+
+    def test_split_live_question_explanation_survives_draft_hold(self):
+        sid = 'team-split-question'
+        worker_sid = 'worker-split-question'
+        cfg = teams.daily_dev_preset()
+        self.board.sessions[sid] = {'provider': 'codex', 'status': 'running', 'is_team_root': True}
+        self.board.sessions[worker_sid] = {'provider': 'antigravity', 'status': 'running'}
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        teams.update_team_state(sid, status='running', active_worker_sid=worker_sid,
+                                active_role_id=teams.coordinator_role_id(cfg), hold_coordinator_draft=True)
+        explanation = {
+            'role': 'assistant', 'phase': 'final_answer', 'text': '后台总结的三次超时均已恢复。',
+            'images': [{'url': '/fixture.png'}],
+        }
+        draft = {'role': 'assistant', 'phase': 'final_answer', 'text': '尚未终验的结单草稿'}
+        question_tool = {
+            'role': 'assistant', 'phase': 'commentary', 'text': '调用 `ask_question`：如何继续？',
+            'tool_steps': [{'kind': 'question', 'name': 'ask_question'}],
+        }
+        read_tool = {
+            'role': 'assistant', 'phase': 'commentary', 'text': '调用 `view_file`：查看记录',
+            'tool_steps': [{'kind': 'read', 'name': 'view_file'}],
+        }
+
+        def project(*messages):
+            with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': messages}):
+                return team_orchestrator.read_team_transcript(self.board, sid)['messages']
+
+        def assert_explanation(message):
+            self.assertEqual(message['text'], explanation['text'])
+            self.assertEqual(message['images'], explanation['images'])
+            self.assertEqual(message['phase'], 'commentary')
+            self.assertIs(message.get('asks_question'), True)
+
+        with self.subTest('split question tool'):
+            reply, tool = project(explanation, question_tool)
+            assert_explanation(reply)
+            self.assertEqual(tool['tool_steps'], question_tool['tool_steps'])
+            self.assertEqual(explanation['phase'], 'final_answer')
+
+        with self.subTest('two drafts without a question'):
+            self.assertEqual(project(dict(draft, text='较早的草稿'), draft), [])
+            tool, = project(draft, read_tool)
+            self.assertNotIn('asks_question', tool)
+
+        with self.subTest('an unrelated draft precedes the explanation and question tools'):
+            reply, _, _ = project(draft, explanation, read_tool, question_tool)
+            assert_explanation(reply)
+
+        with self.subTest('a delegation separates a draft from the question tool'):
+            delegation = dict(draft, text='<tower-delegate to="coder">核对记录</tower-delegate>')
+            tool, = project(draft, delegation, question_tool)
+            self.assertEqual(tool['tool_steps'], question_tool['tool_steps'])
+
+        with self.subTest('pending question after an ordinary tool'):
+            team_orchestrator.antigravity_waits(self.board).open(worker_sid, 'question', 60)
+            reply, tool = project(draft, explanation, read_tool)
+            assert_explanation(reply)
+            self.assertEqual(tool['tool_steps'], read_tool['tool_steps'])
 
     def test_parallel_role_replies_persist_duration_without_token_usage(self):
         sid = 'parallel-role-durations'

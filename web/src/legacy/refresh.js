@@ -18,6 +18,13 @@ function refresh(){
 
 let lastSelectedSyncSig='';
 
+function saveSessionListSnapshot(installedHosts=null){
+  if(typeof boardSnapshotCache==='undefined'||typeof boardSnapshotCache?.save!=='function')return;
+  let list=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
+  if(typeof archiveSnapshotTasks==='function')list=archiveSnapshotTasks(list);
+  boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
+}
+
 async function refreshOnce(expectedEpoch){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const staleComputer=()=>typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch);
@@ -51,7 +58,7 @@ async function refreshOnce(expectedEpoch){
       const cachedBehind=!!(cachedSel?.stamp&&current.content_stamp&&cachedSel.stamp!==current.content_stamp);
       const behind=!current.content_stamp||current.content_stamp!==shownStamp||cachedBehind||syncSigChanged||syncFailed||Date.now()-lastMessagesAt>10000;
       if(outboxChanged)renderConversation();
-      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions()]);
+      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup()]);
       if(staleComputer())return;
       showSync();
     }catch(e){}
@@ -61,12 +68,19 @@ async function refreshOnce(expectedEpoch){
     const data=await fetchBoardJson('/api/sessions');
     if(staleComputer())return;
     tasks=typeof applyPendingArchiveOverrides==='function'?applyPendingArchiveOverrides(data.sessions):data.sessions;
+    if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);
     if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=true;
     if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=false;
     if(typeof markTasksOwnedByActiveComputer==='function')markTasksOwnedByActiveComputer();
-    if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.save==='function'){
-      boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:data.sessions,selected,installedHosts:data.installed_hosts||null});
+    if(typeof pruneAnsweredQuestionsFromTask==='function'){
+      for(const task of tasks)pruneAnsweredQuestionsFromTask(task)
     }
+    const current=selected&&!draft?tasks.find(x=>x.session_id===selected):null;
+    if(current&&typeof reconcileTeamGateFromMessages==='function')reconcileTeamGateFromMessages(current);
+    if(current&&typeof hydratePendingQuestionsFromTask==='function'){
+      hydratePendingQuestionsFromTask(selected,current,{fromListRefresh:true})
+    }
+    saveSessionListSnapshot(data.installed_hosts||null);
     const outboxChanged=typeof reconcileTasksPendingOutbox==='function'?reconcileTasksPendingOutbox(tasks):false;
     if(typeof Tatai!=='undefined'&&Tatai.capabilities&&typeof Tatai.capabilities.detectFromSessions==='function')Tatai.capabilities.detectFromSessions(tasks);
     if(typeof readingIds!=='undefined'&&readingIds.size){
@@ -101,7 +115,6 @@ async function refreshOnce(expectedEpoch){
       renderList();
       showTask();
       if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
-      const current=tasks.find(x=>x.session_id===selected);
       const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
       const syncSigChanged=!!(selected&&!draft&&lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig);
@@ -117,7 +130,7 @@ async function refreshOnce(expectedEpoch){
       if(selected&&!draft&&outboxChanged)renderConversation();
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents')||messageNodes?.has?.('live-thinking'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)||staleLiveDom))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
-      await Promise.all([behind?refreshMessages():null,refreshFollowup(),refreshQuestions(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
+      await Promise.all([refreshQuestions(),behind?refreshMessages():null,refreshFollowup(),current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null]);
       if(staleComputer())return;
       showSync();
       if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);

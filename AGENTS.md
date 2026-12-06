@@ -14,4 +14,5 @@
 - **本机标准安装**：推荐使用 `make macos-install` 或 `macos/scripts/install-app.sh` 执行守卫、同卷暂存验签、替换、重启及失败回滚。需要等会话收尾时使用 `macos/scripts/install-app.sh --wait-idle --detach --log /tmp/tower-install.log`。
 - **云端网页构建与发布（`https://jofun.net/tower/`）**：构建云端静态壳时**必须显式传入 `--base-path /tower`**（`node web/build.mjs --shell --base-path /tower --out build/shell-tower`），严禁直接使用不带前缀的 `make build-shell` 产物同步到 `/srv/tower/root/tower/`，否则会导致静态资源路径全量 404。
 - **云端发布验收红线**：同步至 `root@47.113.223.247:/srv/tower/root/tower/` 后，除校验文件哈希一致外，必须在独立无头浏览器中完整加载 `https://jofun.net/tower/`，确认 `meta[name="board-base-path"]` 为 `/tower`、全部页面及 CSS/JS/图标子资源返回 HTTP 200（零 404 与 SRI 失败）、零控制台与页面异常，并实际打开截图确认界面正常渲染。
-- **多机代码同步**：完成本机与云端发布后，及时梳理提交并推送改动至远端仓库，避免线上代码领先仓库导致另一台电脑构建回退或冲突。
+- **全量部署后自动提交**。全量部署验收通过后，确认主目录无其他活跃写入会话，并扫描疑似敏感凭据、未忽略的临时或审计产物以及异常超大的未跟踪文件。检查通过后，对主干工作区自动执行全量 `git add -A` 和本地 `git commit`，使主干最新提交与线上版本一一对应，并保持主干干净以便后续 Worktree 自动合回。任一检查失败时跳过整次自动提交。
+- **多机代码同步**。本地自动提交与远端推送独立，暂不自动执行 `git push`。需要同步至其他机器时，手动推送已核对的提交。

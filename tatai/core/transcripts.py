@@ -113,12 +113,14 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     return read_raw_host_transcript(board, session_id)
 
 
-def read_transcript_image(board, session_id, message_index, image_index):
+def read_transcript_image(board, session_id, message_index, image_index, *, include_question_cards=False):
     from tatai.core import teams
     if teams.has_team_history(session_id):
         from tatai.core import team_orchestrator
         native_images = {}
-        team_orchestrator.read_team_transcript(board, session_id, native_images=native_images)
+        team_orchestrator.read_team_transcript(
+            board, session_id, native_images=native_images, include_question_cards=include_question_cards,
+        )
         entry = native_images.get((message_index, image_index))
         if entry is None:
             return None

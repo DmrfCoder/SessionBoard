@@ -5,4 +5,11 @@ export const EN_US = {
     searchMessageHit: 'Message',
     searchMessageHits: 'Messages · {count} matches',
   },
+  conversation: {
+    confirmationSubmitted: 'Card response submitted',
+    confirmationFeishu: 'Feishu',
+    confirmationQuestion: 'Q',
+    confirmationAnswer: 'A',
+    questionPrompt: 'Confirmation requested',
+  },
 };

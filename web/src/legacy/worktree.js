@@ -7,6 +7,7 @@ const WORKTREE_MODES={
 };
 const WORKTREE_PREFERENCES={worktree:'use_worktree',wait_main:'wait_main',direct:'direct_main'};
 const WORKTREE_TRUST_LABEL='同时授权 Claude 信任本次新建的隔离目录';
+const WORKTREE_AUTO_MERGE_HINT='任务干净完成、主仓干净且无冲突时自动提交并合回，保留隔离目录以便继续追问';
 
 function worktreeAbortController(){
   return typeof AbortController==='function'?new AbortController():{signal:undefined,abort(){}}
@@ -70,6 +71,13 @@ function worktreeSessionList(sessions){
   return list
 }
 
+function worktreeConflictList(files,limit=files.length){
+  const list=worktreeNode('ul','','worktree-sessions');
+  for(const file of files.slice(0,limit))list.append(worktreeNode('li','冲突文件 '+file));
+  if(files.length>limit)list.append(worktreeNode('li','另有 '+(files.length-limit)+' 个冲突文件'));
+  return list
+}
+
 function worktreePreference(preflight){
   if(preflight?.force_confirm_low_disk)return null;
   const pref=preflight?.repo_preference;
@@ -102,7 +110,9 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   const path=cwd&&cwd!=='__chat__'?cwd:'',epoch=worktreeEpoch();
   const transport=host==='antigravity'&&antigravityUsesCli()?'cli':'';
   const key=JSON.stringify([path,host,transport,epoch,newFolder]);
-  const choice=previous?.key===key?previous:{key,cwd:path,host,epoch,newFolder,enabled:null,baseRef:'',trust:false};
+  const choice=previous?.key===key?previous:{
+    key,cwd:path,host,epoch,newFolder,enabled:null,baseRef:'',trust:false,autoMerge:true,autoMergeManual:false
+  };
   if(choice!==previous)disposeWorktreeChoice(previous);
   choice.container=container;
   choice.needsTrust=choice.requiresTrust||worktreeUsesClaude(host,team);
@@ -131,6 +141,7 @@ function refreshWorktreeChoice(choice,{preserveDecision=false}={}){
         choice.preflight=preflight;
         choice.baseRef=baseRef||preflight.current_branch||preflight.base_ref||'';
         if(!choice.manual)choice.enabled=!!preflight.default_enable_worktree;
+        if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true;
         if(decision&&(!preflight.force_confirm_low_disk||(previous?.force_confirm_low_disk&&
           previous.estimated_checkout_bytes===preflight.estimated_checkout_bytes&&
           JSON.stringify(previous.confirm_reasons)===JSON.stringify(preflight.confirm_reasons))))choice.result=decision
@@ -222,6 +233,17 @@ function renderWorktreeChoice(choice){
     select.dataset.wtControl='base';
     select.addEventListener('change',()=>{choice.baseRef=select.value;refreshWorktreeChoice(choice)});
     if(select.options.length)box.append(worktreeField('基线分支',select));
+    const autoMerge=worktreeCheck('完成后自动合回原分支',choice.autoMerge,value=>{
+      choice.autoMerge=value;
+      choice.autoMergeManual=true
+    });
+    autoMerge.input.dataset.wtControl='auto-merge';
+    const autoMergeHint=worktreeNode('div',WORKTREE_AUTO_MERGE_HINT,'worktree-hint');
+    autoMergeHint.id=box.id+'-auto-merge-hint';
+    autoMerge.input.setAttribute('aria-describedby',autoMergeHint.id);
+    const autoMergeField=worktreeNode('div','','worktree-auto-merge-choice');
+    autoMergeField.append(autoMerge.wrapper,autoMergeHint);
+    box.append(autoMergeField);
     if(pf.main_dirty)box.append(worktreeNode('div','主仓未提交改动不会被带入隔离区。','worktree-hint'));
     if(pf.host_support?.mode==='antigravity_app_guard')box.append(worktreeNode('div','Gemini App 桌面端免 CLI 隔离。自动启用路径注入与工具调用前主仓防误改护栏。','worktree-hint'));
     if(choice.needsTrust&&mode==='worktree'){
@@ -312,6 +334,7 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
   if(choice.epoch!==worktreeEpoch())throw Error('连接的电脑已切换，请重试');
   if(forcedPreflight){
     choice.preflight=forcedPreflight;
+    if(!choice.autoMergeManual)choice.autoMerge=forcedPreflight.default_auto_merge_on_complete??true;
     choice.enabled=true;
     choice.result=null
   }
@@ -332,6 +355,7 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
   if(result.mode==='worktree'&&choice.needsTrust&&!choice.trust)throw Error('请先授权 Claude 信任本次创建的隔离目录');
   return {
     worktree_mode:result.mode,worktree_base_ref:choice.baseRef||pf?.base_ref||undefined,
+    ...(['worktree','wait_main'].includes(result.mode)?{worktree_auto_merge:Boolean(choice.autoMerge)}:{}),
     worktree_confirm_disk:!!result.confirmed,worktree_remember_pref:result.remember?WORKTREE_PREFERENCES[result.mode]:undefined,
     claude_trust_worktree:result.mode==='worktree'&&choice.trust
   }
@@ -357,14 +381,18 @@ const WORKTREE_BLOCKERS={
 };
 let worktreeDetailState=null;
 
+function worktreeBranchBadge(branch,managed){
+  const badge=worktreeNode('span','','worktree-badge worktree-badge-branch'+(managed?'':' worktree-badge-readonly'));
+  badge.append(worktreeNode('span','wt '+branch,'worktree-badge-text'));
+  badge.title=branch+(managed?' · 看板托管':' · 外部 Worktree（只读）');
+  return badge
+}
+
 function worktreeRowBadges(task){
   const wt=task.worktree;
   const badges=[];
   if(wt&&wt.status!=='cleaned'){
-    const branch=wt.branch_name||'分离 HEAD';
-    const badge=worktreeNode('span','wt '+branch,'worktree-badge'+(wt.managed_by_tower?'':' worktree-badge-readonly'));
-    badge.title=branch+(wt.managed_by_tower?' · 看板托管':' · 外部 Worktree（只读）');
-    badges.push(badge)
+    badges.push(worktreeBranchBadge(wt.branch_name||'分离 HEAD',wt.managed_by_tower))
   }
   if(task.worktree_wait?.status==='waiting'){
     badges.push(worktreeNode('span','等待主目录空闲','worktree-badge worktree-badge-warning'))
@@ -397,7 +425,7 @@ function renderWorktreeDetail(task){
   if(typeof isShareGuest==='function'&&isShareGuest())task=null;
   const epoch=worktreeEpoch();
   const id=task?.session_id;
-  if(!task||!(task.worktree||task.worktree_wait||task.main_concurrency_warning)){
+  if(!task||!(task.worktree||task.worktree_wait||task.main_concurrency_warning||task.post_deploy_commit)){
     if(worktreeDetailState&&worktreeDetailState.task.session_id===id&&worktreeDetailState.epoch===epoch&&worktreeDetailState.notice){
       worktreeDetailState.task=task;
       drawWorktreeDetail(worktreeDetailState);
@@ -417,7 +445,8 @@ function renderWorktreeDetail(task){
   const state=worktreeDetailState;
   state.task=task;
   const wt=task.worktree;
-  const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,task.status,task.team?.status]);
+  const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,
+    wt?.auto_merge?.state,wt?.auto_merge?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
     state.statusKey=statusKey;
     state.detail=null;
@@ -428,6 +457,7 @@ function renderWorktreeDetail(task){
 
 function closeWorktreeDetailDialogs(){
   worktreeDetailState?.statusAbort?.abort();
+  worktreeDetailState?.autoMergeRequest?.controller.abort();
   for(const id of ['worktree-diff-modal','worktree-merge-modal','worktree-action-modal']){
     const dialog=$(id);
     if(dialog?.open)dialog.close()
@@ -452,12 +482,155 @@ async function loadWorktreeStatus(state,key){
   }
 }
 
+async function changeWorktreeAutoMerge(state,checked){
+  if(state.autoMergeRequest||!worktreeStateCurrent(state))return;
+  const controller=worktreeAbortController();
+  state.autoMergeRequest={checked,controller};
+  state.notice='';
+  state.noticeError=false;
+  drawWorktreeDetail(state);
+  const timeout=setTimeout(()=>controller.abort(),20000);
+  try{
+    const data=await requestWorktreeJson(`/api/sessions/${worktreeSessionId(state)}/worktree/settings`,
+      {auto_merge_on_complete:checked},controller.signal);
+    if(!worktreeStateCurrent(state)||!state.task.worktree)return;
+    const enabled=data.worktree?.auto_merge_on_complete;
+    if(typeof enabled!=='boolean')throw Error('看板返回了无法识别的设置。');
+    // The session feed may have delivered a newer Git state while the settings request was in flight.
+    state.task.worktree.auto_merge_on_complete=enabled;
+    const task=tasks.find(item=>item.session_id===state.task.session_id);
+    if(task?.worktree)task.worktree.auto_merge_on_complete=enabled;
+    state.notice=enabled?'已开启本会话的自动合回。':'已关闭本会话的自动合回。'
+  }catch(error){
+    if(!worktreeStateCurrent(state))return;
+    state.notice=controller.signal?.aborted?'保存自动合回设置超时，请重试。':'保存自动合回设置失败。'+error.message;
+    state.noticeError=true
+  }finally{
+    clearTimeout(timeout);
+    state.autoMergeRequest=null;
+    if(worktreeStateCurrent(state))drawWorktreeDetail(state)
+  }
+}
+
+function worktreeAutoMergeProgress(autoMerge,targetBranch){
+  if(autoMerge.state==='queued'){
+    const retries=autoMerge.retry_count>0&&autoMerge.max_retries>0
+      ?'（已重试 '+autoMerge.retry_count+'/'+autoMerge.max_retries+' 次）':'';
+    const line=worktreeNode('div','主干忙碌，已排队等待自动合回 '+targetBranch+retries,
+      'worktree-alert worktree-lifecycle-neutral');
+    line.setAttribute('role','status');
+    return line
+  }
+  const attempt=autoMerge.attempt>0&&autoMerge.max_attempts>0
+    ?'（第 '+autoMerge.attempt+'/'+autoMerge.max_attempts+' 次）':'';
+  const line=worktreeNode('div','检测到与 '+targetBranch+' 冲突，已自动派发解冲突并复测'+attempt,
+    'worktree-alert worktree-lifecycle-neutral');
+  line.setAttribute('role','status');
+  const files=worktreeList(autoMerge.conflict_files);
+  if(files.length)line.append(worktreeConflictList(files,3));
+  return line
+}
+
+function worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId){
+  const branch=handoff.target_branch||targetBranch;
+  const merged='已合回 '+branch;
+  let message, tone;
+  switch(handoff.state){
+    case 'queued':
+      message=merged+'，等待主干空闲后在主干目录自动部署';
+      tone=' worktree-lifecycle-neutral';
+      break;
+    case 'started':
+      message=merged+'，并在主干目录发起部署';
+      tone=' worktree-auto-merge-success';
+      break;
+    case 'blocked':
+      message=merged+'，主干部署交接受阻。'+(handoff.message||'请检查主仓状态。');
+      tone='';
+      break;
+    default:
+      return null
+  }
+  const line=worktreeNode('div','','worktree-alert worktree-deploy-handoff'+tone);
+  const text=worktreeNode('div',message);
+  text.setAttribute('role',handoff.state==='blocked'?'alert':'status');
+  line.append(text);
+  if(deploySessionId){
+    const actions=worktreeNode('div','','worktree-actions');
+    actions.append(worktreeButton('查看主干部署会话',()=>{
+      if(worktreeStateCurrent(state)&&tasks.some(item=>item.session_id===deploySessionId))navigateToTask(deploySessionId)
+    }));
+    line.append(actions)
+  }
+  return line
+}
+
+function latestPostDeployCommit(...items){
+  let latest=null, latestAt=-Infinity;
+  for(const item of items){
+    if(!item)continue;
+    const at=Number.isFinite(item.at)?item.at:-Infinity;
+    if(!latest||at>latestAt){
+      latest=item;
+      latestAt=at
+    }
+  }
+  return latest
+}
+
+function worktreePostDeployCommit(postCommit){
+  const {state,branch,commit,message}=postCommit;
+  let label, tone;
+  switch(state){
+    case 'committing':
+      label='部署完成，正在自动全量提交主干…';
+      tone=' worktree-lifecycle-neutral';
+      break;
+    case 'committed': {
+      const shortCommit=commit?.slice(0,8);
+      label=message||'已自动全量提交主干'+(branch?' '+branch:'')+'（'+(shortCommit?shortCommit+'，':'')+'未自动推送远端）';
+      tone=' worktree-auto-merge-success';
+      break
+    }
+    case 'blocked': {
+      const blocker=postCommit.blocker||worktreeList(postCommit.blockers)[0];
+      label='部署后自动提交受阻。'+(message||(blocker?'阻断原因为 '+blocker+'。':'请检查主仓状态。'));
+      tone='';
+      break
+    }
+    default:
+      return null
+  }
+  const line=worktreeNode('div',label,'worktree-alert worktree-post-deploy-commit'+tone);
+  line.setAttribute('role',state==='blocked'?'alert':'status');
+  if(state==='blocked'){
+    const paths=worktreeList(postCommit.flagged_files)
+      .map(file=>typeof file==='string'?file:file?.path)
+      .filter(path=>typeof path==='string'&&path);
+    if(paths.length){
+      const list=worktreeNode('ul','','worktree-sessions worktree-post-deploy-files');
+      for(const path of paths)list.append(worktreeNode('li',path));
+      line.append(list,worktreeNode('div','请补充 .gitignore 或清理上述文件，再手动提交。'))
+    }
+  }
+  return line
+}
+
 function drawWorktreeDetail(state){
-  const {task,detail,notice,busy}=state;
+  const {task,detail,notice,busy,autoMergeRequest}=state;
   const waiting=task.worktree_wait,wt=task.worktree,warning=task.main_concurrency_warning;
   const bar=$('worktree-detail');
   const running=task.status==='running'||task.team?.status==='running';
-  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError]);
+  const autoMerge=wt?.managed_by_tower?wt.auto_merge:null;
+  const handoff=wt?.managed_by_tower?(autoMerge?.deploy_handoff||wt.deploy_handoff):null;
+  const postCommit=latestPostDeployCommit(
+    wt?.deploy_handoff?.post_deploy_commit,
+    handoff?.post_deploy_commit,
+    task.post_deploy_commit,
+  );
+  const deployId=['started','blocked'].includes(handoff?.state)&&handoff.deploy_session_id;
+  const deploySessionId=deployId&&tasks.some(item=>item.session_id===deployId)?deployId:null;
+  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError,autoMergeRequest?.checked,deploySessionId,postCommit]);
   if(state.drawn===signature)return;
   state.drawn=signature;
   bar.replaceChildren();
@@ -468,7 +641,7 @@ function drawWorktreeDetail(state){
     const blockers=worktreeList(waiting.waiting_for);
     if(blockers.length)banner.append(worktreeSessionList(blockers));
     if(waiting.status==='waiting'){
-      const actions=worktreeNode('div','','worktree-row');
+      const actions=worktreeNode('div','','worktree-actions');
       for(const [label,run] of [
         ['不等了，改用 Worktree 立即并行',()=>promoteWorktreeWait(state)],
         ['取消排队',()=>cancelWorktreeWait(state)]
@@ -490,10 +663,9 @@ function drawWorktreeDetail(state){
     bar.append(worktreeNode('div',peers?'主目录还有 '+peers+' 个会话正在并行执行。':'主目录存在并行会话。','worktree-alert'))
   }
   if(wt){
-    const row=worktreeNode('div','','worktree-row');
+    const row=worktreeNode('div','','worktree-status');
+    const summary=worktreeNode('div','','worktree-summary');
     const branch=detail?.branch_name||wt.branch_name||'分离 HEAD';
-    const badge=worktreeNode('span','wt '+branch,'worktree-badge'+(wt.managed_by_tower?'':' worktree-badge-readonly'));
-    badge.title=branch;
     const status=detail?.status||wt.status;
     const size=detail?.disk_bytes??wt.size_bytes;
     const bits=[wt.managed_by_tower?'看板托管':'外部 Worktree · 只读'];
@@ -501,24 +673,78 @@ function drawWorktreeDetail(state){
     if(Number.isFinite(size))bits.push((detail?.disk_bytes_estimated?'估算占用 ':'占用 ')+worktreeBytes(size));
     if(status)bits.push(WORKTREE_STATUS_LABELS[status]||status);
     if(detail?.has_uncommitted)bits.push('有未提交改动');
-    row.append(badge,worktreeNode('span',bits.join(' · '),'worktree-hint'));
-    if(!['creating','cleaned','orphaned'].includes(status)){
-      const diff=worktreeButton('查看 Diff',()=>openWorktreeDiff(state));
-      row.append(diff);
-      if(wt.managed_by_tower){
-        const actions=[];
-        if(['active','ready_to_merge'].includes(status))actions.push(['合并回主仓',()=>openWorktreeMerge(state)]);
-        actions.push(['清理隔离目录',()=>removeSessionWorktree(state)]);
-        for(const [label,run] of actions){
-          const button=worktreeButton(label,()=>runWorktreeAction(state,run));
-          button.disabled=busy||running;
-          if(running)button.title='请等待会话结束';
-          row.append(button)
-        }
-      }
+    summary.append(worktreeBranchBadge(branch,wt.managed_by_tower),worktreeNode('span',bits.join(' · '),'worktree-hint'));
+    const targetBranch=autoMerge?.target_branch||wt.meta?.default_target_branch||'原分支';
+    const merging=autoMerge?.state==='merging';
+    const merged=autoMerge?.state==='merged';
+    const blocked=autoMerge?.state==='blocked';
+    const inProgress=autoMerge?.state==='queued'||autoMerge?.state==='resolving_conflict';
+    if(merging||merged){
+      const result=worktreeNode('span',merging?'正在自动合回 '+targetBranch+'…':'已自动合回 '+targetBranch,
+        'worktree-badge worktree-auto-merge-result'+(merged?' worktree-auto-merge-success':''));
+      result.setAttribute('role','status');
+      summary.append(result)
     }
-    bar.append(row)
+    const manualMerge=()=>{
+      const button=worktreeButton('合并回主仓',()=>runWorktreeAction(state,()=>openWorktreeMerge(state)));
+      button.disabled=busy||running||merging||inProgress;
+      if(running)button.title='请等待会话结束';
+      else if(inProgress)button.title='请等待自动合回流程结束';
+      return button
+    };
+    row.append(summary);
+    const inactive=['creating','cleaned','orphaned'];
+    const live=!inactive.includes(wt.status)&&!inactive.includes(status);
+    if(live){
+      const controls=worktreeNode('div','','worktree-actions');
+      const diff=worktreeButton('查看 Diff',()=>openWorktreeDiff(state));
+      controls.append(diff);
+      if(wt.managed_by_tower){
+        if(!blocked&&(merged||['active','ready_to_merge'].includes(status)))controls.append(manualMerge());
+        const cleanup=worktreeButton('清理隔离目录',()=>runWorktreeAction(state,()=>removeSessionWorktree(state)));
+        cleanup.disabled=busy||running||merging||inProgress;
+        if(running)cleanup.title='请等待会话结束';
+        else if(inProgress)cleanup.title='请等待自动合回流程结束';
+        controls.append(cleanup);
+        const toggle=worktreeCheck('完成后自动合回',autoMergeRequest?.checked??(wt.auto_merge_on_complete!==false),
+          checked=>changeWorktreeAutoMerge(state,checked));
+        toggle.wrapper.classList.add('worktree-auto-merge-toggle');
+        toggle.input.disabled=!!autoMergeRequest;
+        controls.append(toggle.wrapper)
+      }
+      row.append(controls)
+    }
+    bar.append(row);
+    if(inProgress)bar.append(worktreeAutoMergeProgress(autoMerge,targetBranch));
+    if(blocked&&live){
+      const blocker=autoMerge.blocker||worktreeList(autoMerge.blockers)[0];
+      const reason=autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
+      const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked');
+      const explanation=worktreeNode('div','自动合回 '+targetBranch+' 受阻。'+reason);
+      explanation.setAttribute('role','alert');
+      const conflicts=worktreeList(autoMerge.conflict_files);
+      if(conflicts.length)explanation.append(worktreeConflictList(conflicts));
+      const actions=worktreeNode('div','','worktree-actions');
+      actions.append(manualMerge());
+      banner.append(explanation,actions);
+      bar.append(banner)
+    }
+    const deferred=wt.deferred_deploy;
+    const newerRequest=deferred?.requested&&handoff?.state!=='queued'&&(deferred.at||0)>(handoff?.at||0);
+    const deployNotice=!newerRequest&&handoff&&worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId);
+    if(deployNotice)bar.append(deployNotice);
+    else if(newerRequest||(deferred?.requested&&!merged&&wt.status!=='merged')){
+      const line=worktreeNode('div','已拦截隔离区直发，完成后将合回主干再触发部署',
+        'worktree-alert worktree-lifecycle-neutral');
+      line.setAttribute('role','status');
+      bar.append(line)
+    }
+    if(wt.status==='cleaned'&&wt.gc?.reason){
+      bar.append(worktreeNode('div','闲置副本已静默回收（改动已合入主干）','worktree-hint'))
+    }
   }
+  const commitNotice=postCommit&&worktreePostDeployCommit(postCommit);
+  if(commitNotice)bar.append(commitNotice);
   if(notice){
     const line=worktreeNode('div',notice,state.noticeError?'worktree-alert worktree-danger':'worktree-hint');
     line.setAttribute('role',state.noticeError?'alert':'status');
@@ -578,7 +804,10 @@ async function cancelWorktreeWait(state){
 
 async function promoteWorktreeWait(state){
   const waiter=state.task.worktree_wait;
-  const choice={needsTrust:worktreeUsesClaude(waiter.host||state.task.provider,state.task.team),trust:false};
+  const choice={
+    needsTrust:worktreeUsesClaude(waiter.host||state.task.provider,state.task.team),trust:false,
+    autoMerge:waiter.worktree_auto_merge
+  };
   const showTrust=()=>worktreeActionDecision('授权 Claude 信任隔离目录',(body,choose)=>{
     const trust=worktreeCheck(WORKTREE_TRUST_LABEL,false,value=>{button.disabled=!value});
     const button=worktreeButton('使用 Worktree 立即并行',()=>choose(true),'send');
@@ -588,6 +817,8 @@ async function promoteWorktreeWait(state){
   if(choice.needsTrust&&!await showTrust())return;
   choice.trust=choice.needsTrust;
   const payload={claude_trust_worktree:choice.trust,base_ref:waiter.base_ref||undefined};
+  // Older wait responses omit this value. The server retains the stored launch choice in that case.
+  if(typeof choice.autoMerge==='boolean')payload.worktree_auto_merge=choice.autoMerge;
   let data;
   // The server validates Claude trust and fresh disk usage before claiming the waiter.
   for(;;){
@@ -694,7 +925,7 @@ function openWorktreeMerge(state){
   target.type='text';
   target.spellcheck=false;
   target.autocomplete='off';
-  target.value=wt.meta?.default_target_branch||'';
+  target.value=(wt.auto_merge?.state==='blocked'&&wt.auto_merge.target_branch)||wt.meta?.default_target_branch||'';
   target.placeholder='主仓默认目标分支';
   const mode=document.createElement('select');
   mode.replaceChildren(...[['auto','自动'],['ff-only','Fast-Forward'],['squash','Squash'],['merge','Merge']].map(([value,label])=>new Option(label,value)));

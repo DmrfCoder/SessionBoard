@@ -166,6 +166,9 @@ _SERVER_ROUTE_SAMPLES = {
         ('/assets/vendor/marked.umd.js', False),
         ('/health', False),
         ('/preview-frame.html', False),
+        ('/mermaid-frame.html', False),
+        ('/assets/mermaid-frame.js', False),
+        ('/assets/mermaid-frame.css', False),
         ('/internal/service/activity', False),
         ('/internal/workflow/session-status', False),
         ('/api/summary', True),
@@ -232,11 +235,13 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/threads', True),
         ('/api/worktrees/preflight', True),
         ('/api/worktrees/preference', True),
+        ('/api/worktrees/settings', 'global_settings'),
         (f'/api/sessions/{SID}/worktree/merge-preview', True),
         (f'/api/sessions/{SID}/worktree/merge', True),
         (f'/api/sessions/{SID}/worktree/remove', True),
         (f'/api/sessions/{SID}/worktree/wait-promote', True),
         (f'/api/sessions/{SID}/worktree/wait-cancel', True),
+        (f'/api/sessions/{SID}/worktree/settings', True),
         (f'/api/sessions/{SID}/uploads', 'image'),
         (f'/api/drafts/{SID}/uploads', 'image'),
         (f'/api/sessions/{SID}/followup', True),
@@ -1476,6 +1481,10 @@ if DEPS:
             # PUT /api/permissions is 403 by default (GLOBAL_SETTINGS off).
             st, _, _ = dev.request('PUT', '/api/permissions', [('content-type', 'application/json')], b'{"tiers":{"codex_cli":"ask"}}')
             self.assertEqual(st, 403)
+            commit_setting = b'{"auto_commit_main_after_deploy":false}'
+            st, _, raw = dev.request('POST', '/api/worktrees/settings', [('content-type', 'application/json')],
+                                     commit_setting)
+            self.assertEqual(st, 403, raw)
 
             # Configure local permissions: codex_cli=ask, remote_cap=deny_only.
             st, _, perm_resp = self.stack.local_call(
@@ -1551,6 +1560,15 @@ if DEPS:
             # Verify PUT /api/permissions double-gating (connector GLOBAL_SETTINGS + board allow_remote_settings).
             st, _, _ = self.stack.local_call('PUT', '/api/remote/settings', body={'allow_global_settings': True}, write=True)
             self.assertEqual(st, 200)
+            st, _, raw = dev.request('POST', '/api/worktrees/settings', [('content-type', 'application/json')],
+                                     commit_setting)
+            self.assertEqual(st, 200, raw)
+            self.assertEqual(json.loads(raw)['settings'], {
+                'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': False,
+            })
+            st, _, raw = dev.request('GET', '/api/worktrees')
+            self.assertEqual(st, 200, raw)
+            self.assertFalse(json.loads(raw)['settings']['auto_commit_main_after_deploy'])
             # Board's allow_remote_settings is still False -> Board returns 403.
             st, _, _ = dev.request('PUT', '/api/permissions', [('content-type', 'application/json')], b'{"tiers":{"claude_cli":"ask"}}')
             self.assertEqual(st, 403)

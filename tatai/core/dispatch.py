@@ -256,7 +256,15 @@ def sticky_model_effort(provider, task, model, effort):
 
 def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     """Deliver a desktop follow-up with the isolated prompt and original App project."""
-    from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree
+    from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
+
+    with worktree_gc_admission(board, session_id):
+        restore_cleaned_worktree_cwd(board, session_id)
+        return _dispatch_antigravity_sidecar_followup(board, session_id, spec)
+
+
+def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
+    from tatai.web.handlers.worktree import antigravity_worktree_prompt, arm_worktree_auto_merge, bound_worktree
 
     record = bound_worktree(board, session_id)
     if not record:
@@ -265,7 +273,9 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     raw = spec.get('raw_prompt') or editable_prompt(spec['prompt']) or ''
     prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(raw, record), request_id)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
-        return dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
+        result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
+        arm_worktree_auto_merge(board, session_id, record=record)
+        return result
 
     # The App sender resolves the project ID from cwd. Keep the real session
     # cwd isolated, and use the main checkout only for addressing agentapi.
@@ -289,6 +299,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
                 'guest_tool_policy', 'workflow_read_only', 'guest_name', 'internal_team_step',
             ) if spec.get(key)},
         })
+        arm_worktree_auto_merge(board, session_id, record=record)
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     return start_direct_antigravity_send(
         board, job_id=job_id, session_id=session_id, native_session_id=native,
@@ -298,6 +309,14 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
 
 def launch_cli_followup_spec(board, session_id, spec):
     """Launch one Turbo CLI / AppServer continuation turn for Codex, Claude, or Antigravity."""
+    from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
+
+    with worktree_gc_admission(board, session_id):
+        restore_cleaned_worktree_cwd(board, session_id)
+        return _launch_cli_followup_spec(board, session_id, spec)
+
+
+def _launch_cli_followup_spec(board, session_id, spec):
     provider = spec['provider']
     request_id = spec['request_id']
     prompt = spec['prompt']
@@ -313,32 +332,58 @@ def launch_cli_followup_spec(board, session_id, spec):
         task = dict(board.sessions.get(session_id) or {})
     if not task:
         raise RuntimeError('任务未被看板收录')
-    from tatai.web.handlers.worktree import bound_worktree
+    from tatai.web.handlers.worktree import arm_worktree_auto_merge, bound_worktree, worktree_deploy_prompt
     record = bound_worktree(board, session_id)
     cwd = record['worktree_path'] if record else task.get('cwd')
+    prompt = worktree_deploy_prompt(prompt, record)
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
         model, effort = sticky_model_effort(provider, task, model, effort)
+    armed_at_admission = False
+    if record:
+        with board.lock:
+            followup = board.followups.get(session_id) or {}
+            if followup.get('client_request_id') == request_id and followup.get('status') == 'starting':
+                arm_worktree_auto_merge(board, session_id, record=record)
+                armed_at_admission = True
 
     if provider == 'codex':
-        return launch_codex_followup(
+        runner = launch_codex_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             prompt=prompt, read_only=read_only, request_id=request_id, stage=stage,
             guest_tool_policy=guest_tool_policy)
 
-    if provider == 'claude':
-        return launch_claude_followup(
+    elif provider == 'claude':
+        runner = launch_claude_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
             guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')))
 
-    if provider == 'antigravity':
-        return launch_antigravity_followup(
+    elif provider == 'antigravity':
+        runner = launch_antigravity_followup(
             board, session_id, clean_prompt=clean_prompt, cwd=cwd, effort=effort, image_paths=image_paths, model=model,
             native=native, prompt=prompt, read_only=read_only, request_id=request_id, stage=stage, task=task,
             guest_tool_policy=guest_tool_policy, workflow_read_only=bool(spec.get('workflow_read_only')))
 
-    raise ValueError(f'unsupported CLI continuation provider: {provider}')
+    else:
+        raise ValueError(f'unsupported CLI continuation provider: {provider}')
+    if record and not armed_at_admission:
+        arm_worktree_auto_merge(board, session_id, record=record)
+    return runner
+
+
+def dispatch_worktree_conflict_followup(board, sid, prompt, request_id):
+    """Run an internal repair turn through the session's existing host transport."""
+    with board.lock:
+        task = dict(board.sessions.get(sid) or {})
+        hint = getattr(board, 'antigravity_transcripts', {}).get(sid)
+    if not task:
+        raise RuntimeError('任务未被看板收录')
+    provider = task.get('provider') or 'codex'
+    spec = {'provider': provider, 'request_id': request_id, 'prompt': prompt, 'clean_prompt': prompt}
+    if provider == 'antigravity' and effective_antigravity_transport(task, transcript_hint=hint) == 'app':
+        return dispatch_antigravity_sidecar_followup(board, sid, spec)
+    return launch_cli_followup_spec(board, sid, spec)
 
 
 def _dispatch_ready_team_followup(board, sid, task, head):
@@ -387,11 +432,14 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None):
     """Auto-start the next queued follow-up for any session whose active turn has finished."""
     ready = []
     with board.lock:
+        dispatching = getattr(board, '_dispatching_cli_followups', None)
+        if dispatching is None:
+            dispatching = board._dispatching_cli_followups = set()
         queued = pending_cli_followups(board)
         pruned = False
         session_ids = list(queued) if team_session_id is None else [team_session_id]
         for sid in session_ids:
-            if sid not in queued:
+            if sid not in queued or sid in dispatching:
                 continue
             task = board.sessions.get(sid)
             if not task:
@@ -415,6 +463,7 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None):
             if task.get('status') == 'completed':
                 spec, _rest = pop_next_cli_followup(board, sid)
                 if spec is not None:
+                    dispatching.add(sid)
                     ready.append((sid, spec))
         if pruned:
             persist_queued_cli_followups(board)
@@ -438,13 +487,17 @@ def dispatch_ready_cli_followups(board, *, team_session_id=None):
                 board.update_followup(sid, status='failed', error=str(exc)[:500])
             except Exception:
                 pass
+        finally:
+            with board.lock:
+                dispatching.discard(sid)
 
 
 def dispatch_ready_worktree_waiters(board):
     """Wake one eligible FIFO reservation per checkout, isolated from follow-ups."""
     from tatai.core.worktree_queue import dispatch_ready_waiters
     from tatai.web.handlers.worktree import (
-        active_main_sessions, launch_waiter, reconcile_pending_antigravity_launches, settle_waiter, worktree_store,
+        dispatch_idle_worktree_gc, dispatch_ready_worktree_auto_merges, launch_waiter,
+        reconcile_pending_antigravity_launches, settle_waiter, worktree_main_dispatch_peers, worktree_store,
     )
 
     try:
@@ -453,9 +506,14 @@ def dispatch_ready_worktree_waiters(board):
         logging.getLogger(__name__).exception('Antigravity Worktree launch reconciliation failed')
 
     try:
+        dispatch_ready_worktree_auto_merges(board)
+    except Exception:
+        logging.getLogger(__name__).exception('Worktree automatic merge dispatch failed')
+
+    try:
         outcomes = dispatch_ready_waiters(
             worktree_store(board),
-            active_main_sessions_fn=lambda repo_root: active_main_sessions(board, repo_root),
+            active_main_sessions_fn=lambda repo_root: worktree_main_dispatch_peers(board, repo_root),
             launcher=lambda waiter: launch_waiter(board, waiter),
         )
         for outcome in outcomes:
@@ -467,6 +525,11 @@ def dispatch_ready_worktree_waiters(board):
     except Exception:
         logging.getLogger(__name__).exception('Worktree wait queue dispatch failed')
         return []
+    finally:
+        try:
+            dispatch_idle_worktree_gc(board)
+        except Exception:
+            logging.getLogger(__name__).exception('Worktree idle cleanup failed')
 
 
 def wake_worktree_waiters(board):

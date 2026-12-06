@@ -2,11 +2,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import socket
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +19,7 @@ import session_hosts
 from tatai import paths
 from tatai.core import hook_bridge, teams
 from tatai.web.handlers import antigravity as antigravity_handler
+from tests.test_team_archive_policy import _MockLarkAIServer, _write_extension
 
 ROOT = 'root-session'
 WORKER = 'reviewer-session'
@@ -31,7 +34,8 @@ class HookBridgeTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.board = SimpleNamespace(lock=threading.RLock(), sessions={}, followups={})
-        env = patch.dict('os.environ', {'LARKAI_HOOK_BRIDGE_DISABLED': '0'})
+        env = patch.dict('os.environ', {'LARKAI_HOOK_BRIDGE_DISABLED': '0', 'LARKAI_BRIDGE_DISABLED': '0',
+                                        'TOWER_HOOK_EXTENSIONS_DIR': str(self.data / 'extensions')})
         env.start()
         self.addCleanup(env.stop)
 
@@ -43,6 +47,156 @@ class HookBridgeTests(unittest.TestCase):
 
     def request(self, name, **fields):
         return hook_bridge.request_policy(self.board, self.event(name, **fields))
+
+    def register_extension(self, extension_id, server=None, **fields):
+        token = self.data / f'{extension_id}.token'
+        token.write_text(server.expected_token if server else 'test-token', encoding='utf-8')
+        _write_extension(self.data / 'extensions', extension_id,
+                         server.url if server else 'http://127.0.0.1:41000', token, **fields)
+        return token
+
+    def test_post_tool_use_requires_explicit_extension_subscription(self):
+        server = _MockLarkAIServer()
+        self.addCleanup(server.close)
+        self.register_extension('archive', server)
+        self.register_extension('workflow', server)
+
+        with patch.object(hook_bridge, 'ThreadPoolExecutor', wraps=hook_bridge.ThreadPoolExecutor) as pool:
+            self.assertEqual(self.request('PostToolUse'), {})
+            self.assertEqual(server.requests, [])
+            pool.assert_not_called()
+
+            self.register_extension('explicit', server, events=['PostToolUse'])
+            self.assertEqual(self.request('PostToolUse'), {})
+            request, = server.requests
+            self.assertEqual(request['headers']['x-tower-extension-id'], 'explicit')
+            self.assertEqual(request['body']['hook_event_name'], 'PostToolUse')
+            pool.assert_not_called()
+
+    def test_two_extensions_run_in_parallel_and_merge_in_priority_order(self):
+        def delayed(context):
+            def respond(path, payload, headers):
+                time.sleep(0.15)
+                return 200, context
+            return respond
+
+        first = _MockLarkAIServer('first-token', delayed({
+            'additionalContext': '甲', 'hookSpecificOutput': {'additionalContext': '共享'},
+        }))
+        self.addCleanup(first.close)
+        second = _MockLarkAIServer('second-token', delayed({
+            'output': {'additionalContext': '共享', 'hookSpecificOutput': {'additionalContext': '乙'},
+                       'decision': 'deny', 'reason': '乙拒绝'},
+        }))
+        self.addCleanup(second.close)
+        self.register_extension('alpha', second, priority=20, policy_path='/second')
+        self.register_extension('zeta', first, priority=10, policy_path='/first', events=['UserPromptSubmit'])
+
+        start = time.monotonic()
+        output = self.apply(self.event('UserPromptSubmit', prompt='合并'))
+        elapsed = time.monotonic() - start
+        print(f'双回环桩服务（各延迟 0.15s）并行耗时 {elapsed:.3f}s，阈值 0.250s', file=sys.stderr)
+        self.assertLess(elapsed, 0.25)
+        self.assertEqual(output, {'continue': False, 'stopReason': '乙拒绝', 'hookSpecificOutput': {
+            'hookEventName': 'UserPromptSubmit', 'additionalContext': '甲\n\n共享\n\n乙',
+        }})
+        for server, extension_id, route in ((first, 'zeta', '/first'), (second, 'alpha', '/second')):
+            record, = server.requests
+            self.assertEqual(record['path'], route)
+            self.assertEqual(record['headers']['x-tower-extension-id'], extension_id)
+            self.assertEqual(record['headers']['x-board-token'], server.expected_token)
+
+        with patch.object(hook_bridge, 'ThreadPoolExecutor') as pool:
+            self.assertEqual(self.request('PreToolUse')['block'], '乙拒绝')
+            pool.assert_not_called()
+        self.assertEqual(len(first.requests), 1)
+        self.assertEqual(len(second.requests), 2)
+        with patch.dict(os.environ, {'LARKAI_HOOK_BRIDGE_DISABLED': 'yes'}):
+            self.assertEqual(self.request('UserPromptSubmit'), {})
+        self.assertEqual(len(first.requests), 1)
+        self.assertEqual(len(second.requests), 2)
+
+    def test_extension_denials_merge_all_reason_shapes_and_keep_checkpoint_typed(self):
+        self.register_extension('b')
+        self.register_extension('a')
+        responses = {
+            'a': {'reason': '首因', 'permissionDecisionReason': '共享', 'additionalContext': '上下文 A',
+                  'hookSpecificOutput': {'permissionDecision': 'deny', 'permissionDecisionReason': '内层原因'}},
+            'b': {'continue': False, 'stopReason': '停止原因', 'reason': '共享', 'additionalContext': '上下文 B',
+                  'goal_archive_step': 7},
+        }
+        event = self.event('PreInvocation', provider='antigravity', goal_recovery={
+            'step': 7, 'snapshot': None, 'latest_goal_at': 10,
+        })
+        with patch.object(hook_bridge.archive_bridge, '_post_json',
+                          side_effect=lambda path, body, **kw: responses[kw['extension'].id]):
+            result = hook_bridge.request_policy(self.board, event)
+            self.assertEqual(result, {'block': '首因\n\n共享\n\n内层原因\n\n停止原因',
+                                      'context': '上下文 A\n\n上下文 B', 'goal_archive_step': 7})
+            rendered = hook_bridge.merge_output(event, {}, result)
+            self.assertEqual(rendered['terminationBehavior'], 'terminate')
+            self.assertEqual(rendered['injectSteps'][0]['errorMessage']['userMessage'], result['block'])
+            responses['a']['additionalContext'] = '甲' * 15999
+            result = hook_bridge.request_policy(self.board, event)
+            self.assertEqual(result['context'], '甲' * 15999 + '\n')
+            self.assertNotIn('goal_archive_step', result)
+            responses['a']['additionalContext'] = '短上下文'
+            responses['b']['goal_archive_step'] = True
+            self.assertNotIn('goal_archive_step', hook_bridge.request_policy(self.board, event))
+
+    def test_entry_timeout_preflight_and_read_only_are_isolated_per_extension(self):
+        release = threading.Event()
+
+        def slow_entry(path, payload, headers):
+            if payload['hook_event_name'] == 'UserPromptSubmit':
+                release.wait(1)
+                return 200, {}
+            return 200, {'decision': 'deny', 'reason': '慢扩展拒绝'}
+
+        slow = _MockLarkAIServer(handler_fn=slow_entry)
+        self.addCleanup(slow.close)
+        self.addCleanup(release.set)
+        fast = _MockLarkAIServer(handler_fn=lambda path, body, headers: (200, {
+            'decision': 'deny', 'reason': '健康扩展拒绝',
+        } if body['hook_event_name'] == 'PreToolUse' else {'additionalContext': '健康上下文'}))
+        self.addCleanup(fast.close)
+        self.register_extension('slow', slow)
+        self.register_extension('fast', fast)
+        # The archive switch has no effect on registered policy endpoints.
+        with patch.dict(os.environ, {'LARKAI_BRIDGE_DISABLED': '1'}), \
+                patch.object(hook_bridge, 'INITIAL_ENTRY_TIMEOUT', 0.09), patch('sys.stderr', StringIO()):
+            self.assertEqual(self.request('UserPromptSubmit'), {'context': '健康上下文'})
+            self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
+            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝'})
+            self.assertNotIn('entry_policy_degraded', fast.requests[-1]['body'])
+            self.assertTrue(slow.requests[-1]['body']['entry_policy_degraded'])
+            slow_token = self.data / 'slow.token'
+            slow_token.write_text('wrong-token', encoding='utf-8')
+            event = self.event('PreToolUse', tool_name='Bash', enforce_workflow_read_only=True)
+            result = hook_bridge.request_policy(self.board, event, require_response=True)
+            self.assertEqual(result['block'], '健康扩展拒绝\n\n' + hook_bridge._READONLY_REASON)
+            self.assertNotIn('entry_policy_degraded', slow.requests[-1]['body'])
+            self.assertEqual(hook_bridge.request_policy(self.board, event)['block'], result['block'])
+        (self.data / 'extensions' / 'slow.json').unlink()
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
+
+    def test_stop_fuse_releases_only_the_extension_that_repeats(self):
+        self.register_extension('a')
+        self.register_extension('b', events=['Stop'])
+        other_reasons = iter(['另一个原因一', '另一个原因二', '另一个原因三', '另一个原因四'])
+
+        def policy(path, payload, *, extension, **kwargs):
+            if extension.id == 'a':
+                return {'permissionDecision': 'deny', 'permissionDecisionReason': '同因'}
+            return {'continue': False, 'stopReason': next(other_reasons)}
+
+        with patch.object(hook_bridge.archive_bridge, '_post_json', side_effect=policy), \
+                patch('sys.stderr', new_callable=StringIO) as stderr:
+            for expected in ('同因\n\n另一个原因一', '同因\n\n另一个原因二', '另一个原因三'):
+                self.assertEqual(self.request('Stop'), {'block': expected})
+            self.assertEqual(self.request('Stop'), {})
+        self.assertIn("'a'", stderr.getvalue())
+        self.assertIn("'b'", stderr.getvalue())
 
     def enable_team(self):
         cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
@@ -92,7 +246,7 @@ class HookBridgeTests(unittest.TestCase):
 
                 allow = {'ok': True, 'output': {}}
                 request(1.2, allow, 'SessionStart')
-                guard = self.board._hook_policy_guard[(provider, ROOT)]
+                guard = self.board._hook_policy_guard[((provider, ROOT), None)]
                 self.assertFalse(guard.initial_prompt_entry_settled)
                 request(5.0, None)
                 self.assertTrue(guard.entry_degraded)
@@ -156,7 +310,7 @@ class HookBridgeTests(unittest.TestCase):
                         'archive_mode': 'coordinator_write', 'is_coordinator': True,
                         'cwd': '/workspace', 'prompt': '检查拓扑', 'model': 'test-model', 'client_timeout_ms': 5000,
                     })
-                    self.assertTrue(self.board._hook_policy_guard[(provider, WORKER)].initial_prompt_entry_settled)
+                    self.assertTrue(self.board._hook_policy_guard[((provider, WORKER), None)].initial_prompt_entry_settled)
 
     def test_pre_tool_union_and_offline_read_only(self):
         edit = self.event('PreToolUse', tool_name='functions.apply_patch')
@@ -220,6 +374,118 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertEqual(self.apply(shell)['hookSpecificOutput']['permissionDecision'], 'deny')
                 self.assertEqual(self.apply(edit)['hookSpecificOutput']['permissionDecision'], 'deny')
 
+    def test_worker_read_only_shell_commands(self):
+        mutates = hook_bridge._is_mutating_shell_command
+        for tool_input in (None, {}, {'cmd': []}, {'script': ' '}):
+            with self.subTest(tool_input=tool_input):
+                self.assertTrue(mutates(tool_input))
+        blocked = (
+            'cat report > copy', 'cat report 1>copy', 'cat report >>copy', 'cat report >|copy',
+            'cat report <>copy', 'cat report &>copy', 'git diff | tee copy',
+            'git status && touch copy', 'git status\nmkdir new-dir', 'rm file', 'cp file copy',
+            'sed -ni 1p file', 'sed --in-place s/a/b/ file', 'sed -n "w copy" file',
+            'perl -pi -e "s/a/b/" file', 'ruby -i -pe "gsub(/a/, %q(b))" file',
+            "awk -i inplace '{print}' file", "awk '{print}' --profile=copy file",
+            'git -C /tmp add file', 'git diff --output=copy', 'git stash apply', 'git branch -D old',
+            'git tag new', 'git push', 'git fetch', 'find . -delete', 'find . -exec cat {} +',
+            'find . -fprint copy', 'rg --pre filter pattern', 'make sync-team-catalog',
+            'npm ci', 'pip install package', 'brew uninstall package', 'wget https://example.com',
+            'curl -q -o copy https://example.com', 'curl -q -O https://example.com',
+            'curl -q --output=copy https://example.com',
+            """python3 -c "open('copy', 'w')" """, """python3 -c "open('copy', mode='a')" """,
+            """python3 -c "from pathlib import Path; Path('copy').write_text('data')" """,
+            """python3 -c "import os; os.rename('file','copy')" """,
+            """node -e "require('fs').writeFileSync('copy','data')" """,
+            'sqlite3 database "CREATE TABLE records(id)"',
+        )
+        allowed = (
+            'git status --short', 'git -C /tmp diff 2>&1 | head -30', 'git log 1>&2',
+            'git show HEAD >/dev/null', 'git grep needle 2>> /dev/null',
+            'git ls-files &> /dev/null', 'git rev-parse HEAD', 'git branch --show-current',
+            'ls -la && cat /tmp/outside.log | tail -10 | wc -l',
+            """rg 'a > b && c' file | grep 'quoted text'""",
+            """find . -name '*.py' | head -10""", "sed -n '1,30p' file",
+            "stat file; file file\ncat file | jq '.items[]'", 'cat </tmp/outside.log',
+            """python3 -B -c "import json; print(json.load(open('/tmp/a.json', 'r')))" """,
+            """python3 -c "from pathlib import Path; print(Path('/tmp/a.log').read_text())" """,
+            'curl -q -sS https://example.com',
+        )
+        for expected, commands in ((True, blocked), (False, allowed)):
+            for command in commands:
+                with self.subTest(command=command, blocked=expected):
+                    self.assertIs(mutates({'CommandLine': command}), expected)
+
+    def test_worker_read_only_permission_precedence_and_policy(self):
+        self._enable_tiered_team()
+        teams.update_team_state(ROOT, status='running')
+        cold = dict(session_id=WORKER, team_root_session_id=ROOT, team_role_id='2-1', is_coordinator=False)
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={'decision': 'allow'}) as post:
+            for tool in ('write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+                         'apply_patch', 'delete_file', 'create_file', 'NotebookEdit', 'MultiEdit', 'Write', 'Edit'):
+                with self.subTest(tool=tool):
+                    result = self.request(
+                        'PreToolUse', provider='antigravity', team_permission_mode='read_only', tool_name=tool, **cold,
+                    )
+                    self.assertIn('禁止修改', result['block'])
+                    self.assertTrue(post.call_args.args[1]['team_worker_read_only'])
+            for tool in ('run_command', 'Bash', 'shell', 'exec', 'terminal'):
+                result = self.request(
+                    'PreToolUse', provider='antigravity', team_permission_mode='read_only', tool_name=tool,
+                    tool_input={'CommandLine': 'git add file'}, **cold,
+                )
+                self.assertIn('禁止执行', result['block'])
+
+        teams.update_team_state(ROOT, active_roles=[{'role_id': '2-1', 'permission_mode': 'read_only'}])
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None) as post:
+            self.assertIn('block', self.request('PreToolUse', tool_name='Write', **cold))
+            self.assertNotIn('block', self.request(
+                'PreToolUse', tool_name='Write', team_permission_mode='write', **cold,
+            ))
+            self.assertFalse(post.call_args.args[1]['team_worker_read_only'])
+            for tool in ('read_file', 'grep_search', 'list_dir'):
+                self.assertEqual(self.request('PreToolUse', tool_name=tool, **cold), {})
+            for command in ('git diff', 'rg needle', 'cat /tmp/log', """python3 -c "print(open('/tmp/log').read())" """):
+                self.assertEqual(self.request(
+                    'PreToolUse', tool_name='run_command', tool_input={'commandLine': command}, **cold,
+                ), {})
+
+    def test_delegated_worker_and_nested_subagent_inherit_live_read_only_slot(self):
+        self._enable_tiered_team()
+        teams.bind_worker_session(ROOT, '2-2#review', WORKER, 'antigravity')
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None) as post:
+            for mode in ('review', 'plan'):
+                teams.update_team_state(ROOT, status='running', active_role_id='2-2', active_worker_sid=WORKER,
+                                        active_role_is_coordinator=False, active_roles=[
+                                            {'role_id': '2-2', 'worker_sid': WORKER, 'action_mode': mode,
+                                             'permission_mode': 'read_only'},
+                                            {'role_id': '2-2', 'worker_sid': 'another-worker', 'permission_mode': 'write'},
+                                        ])
+                for identity in ({'session_id': WORKER},
+                                 {'session_id': 'nested', 'root_board_sid': WORKER, 'subagent': True}):
+                    with self.subTest(mode=mode, identity=identity):
+                        self.assertIn('block', self.request('PreToolUse', provider='antigravity', tool_name='Write', **identity))
+                        payload = post.call_args.args[1]
+                        self.assertTrue(payload['team_worker_read_only'])
+                        self.assertFalse(payload['is_coordinator'])
+                        self.assertEqual(payload['host_session_id'], WORKER)
+            for role in ('2-2', '3-1'):
+                teams.update_team_state(ROOT, active_role_id=role, active_role_is_coordinator=True,
+                                        active_worker_sid=ROOT, active_roles=[
+                                            {'role_id': role, 'worker_sid': ROOT, 'permission_mode': 'write'},
+                                        ])
+                self.assertEqual(self.request('PreToolUse', provider='antigravity', tool_name='Write'), {})
+                self.assertFalse(post.call_args.args[1]['team_worker_read_only'])
+                self.assertTrue(post.call_args.args[1]['is_coordinator'])
+
+    def test_role_permission_fallback_for_worker_without_live_slot(self):
+        cfg = self._enable_tiered_team()
+        next(role for role in cfg['roles'] if role['id'] == '2-1')['permission_mode'] = 'read_only'
+        teams.update_team_session_config(ROOT, cfg)
+        teams.bind_worker_session(ROOT, '2-1', WORKER, 'antigravity')
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None) as post:
+            self.assertIn('block', self.request('PreToolUse', provider='antigravity', session_id=WORKER, tool_name='Write'))
+            self.assertTrue(post.call_args.args[1]['team_worker_read_only'])
+
     def test_native_runner_reuses_readonly_policy_and_fails_closed(self):
         self.board.sessions[ROOT] = {'provider': 'claude', 'native_session_id': ROOT}
         args = (self.board, ROOT, 'claude', ROOT, 'Bash', {'command': 'git status'})
@@ -258,6 +524,28 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(worker_payload['root_session_id'], ROOT)
             self.assertTrue(worker_payload['team_turn_read_only'])
             self.assertIsNone(self.apply(self.event('Stop', subagent=True)))
+
+    def test_registered_extension_stop_is_only_enforced_on_coordinator(self):
+        self.enable_team()
+        self.register_extension('workflow')
+        reason = '未提交'
+        cases = (
+            ({'session_id': 'standalone-subagent', 'subagent': True}, (True, False, False), None),
+            ({'session_id': WORKER}, (False, True, False), None),
+            ({}, (False, True, True), {'decision': 'block', 'reason': reason}),
+        )
+        for output in ({'continue': False, 'stopReason': reason}, {'decision': 'block', 'reason': reason}):
+            for fields, flags, expected in cases:
+                with self.subTest(output=output, fields=fields), patch.object(
+                    hook_bridge.archive_bridge, '_post_json', return_value={'ok': True, 'output': output},
+                ) as post:
+                    actual = self.apply(self.event('Stop', **fields))
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args.kwargs['extension'].id, 'workflow')
+                    payload = post.call_args.args[1]
+                    self.assertEqual((payload['subagent'], payload['is_team_session'], payload['is_coordinator']),
+                                     flags)
+                    self.assertEqual(actual, expected)
 
     def test_antigravity_entry_failure_survives_empty_invocation_until_context(self):
         agy = {'provider': 'antigravity', 'prompt': '检查 CPU'}
@@ -403,7 +691,7 @@ class HookBridgeTests(unittest.TestCase):
                     self.assertEqual(self.request(name), {})
                     if name == 'PostToolUse':
                         post.assert_not_called()
-                        self.assertTrue(self.board._hook_policy_guard[('codex', ROOT)].had_tool_progress)
+                        self.assertTrue(self.board._hook_policy_guard[(('codex', ROOT), None)].had_tool_progress)
                     post.return_value = stop_block
                     self.assertEqual(self.request('Stop'), {'block': '未完成'})
                     post.return_value = {'decision': 'allow'}
@@ -459,12 +747,12 @@ class HookBridgeTests(unittest.TestCase):
         self.request('PostToolUse', session_id='new')
         guards = self.board._hook_policy_guard
         self.assertEqual(len(guards), 512)
-        self.assertNotIn(('codex', '0'), guards)
-        self.assertIn(('codex', ROOT), guards)
+        self.assertNotIn((('codex', '0'), None), guards)
+        self.assertIn((('codex', ROOT), None), guards)
         other = SimpleNamespace(lock=threading.RLock(), sessions={}, followups={})
         hook_bridge.request_policy(other, self.event('PostToolUse'))
         self.assertEqual(len(other._hook_policy_guard), 1)
-        self.assertIsNot(other._hook_policy_guard[('codex', ROOT)], guards[('codex', ROOT)])
+        self.assertIsNot(other._hook_policy_guard[(('codex', ROOT), None)], guards[(('codex', ROOT), None)])
 
     def test_authenticated_transport_and_fail_open(self):
         records = []
@@ -588,14 +876,15 @@ class HookBridgeTests(unittest.TestCase):
     def test_antigravity_first_launch_hook_notifies_delegation_before_policy(self):
         cfg = self._enable_tiered_team()
         teams.update_team_state(ROOT, status='running')
-        role = next(role for role in cfg['roles'] if role['id'] == '2-2')
+        role = next(role for role in cfg['roles'] if role['id'] == '2-1')
         receipt = {'ok': True}
         self.board.lock = threading.Lock()
-        for name, response in (('SessionStart', receipt), ('PreInvocation', None), ('PreInvocation', TimeoutError())):
+        for name, response in (('SessionStart', receipt), ('PreToolUse', None), ('PreInvocation', TimeoutError())):
             with self.subTest(name=name, response=response):
                 launch = {
                     'session_id': WORKER, 'team_root_session_id': ROOT, 'team_role_id': role['id'],
                     'team_is_coordinator': response is receipt, 'team_archive_mode': 'skip_context',
+                    'team_permission_mode': 'write' if response is receipt else 'read_only',
                     'team_role_spec': role, 'team_mode': 'dynamic', 'model': 'launch-model', 'cwd': '/launch-workspace',
                 }
                 self.board.antigravity_launches = {'launch-id': launch}
@@ -621,6 +910,7 @@ class HookBridgeTests(unittest.TestCase):
                     self.assertEqual(payload['team_role_id'], role['id'])
                     self.assertIs(payload['is_coordinator'], launch['team_is_coordinator'])
                     self.assertEqual(payload['archive_mode'], launch['team_archive_mode'])
+                    self.assertIs(payload['team_worker_read_only'], launch['team_permission_mode'] == 'read_only')
                     return {'ok': True, 'output': {}}
 
                 with patch('antigravity_hook_dispatch.normalize') as normalize, \
@@ -630,9 +920,12 @@ class HookBridgeTests(unittest.TestCase):
                         patch.object(hook_bridge.archive_bridge, '_post_json', side_effect=policy):
                     for event_name, launch_id in ((name, 'launch-id'), ('PreInvocation', None)):
                         normalize.return_value = self.event(event_name, provider='antigravity', session_id=WORKER,
-                                                            native_session_id='native', launch_id=launch_id)
+                                                            native_session_id='native', launch_id=launch_id,
+                                                            tool_name='write_to_file' if event_name == 'PreToolUse' else None)
                         antigravity_handler.AntigravityHandlers.handle_antigravity_hook(handler)
                         self.assertEqual(handler.send_json.call_args.args[0], 200, handler.send_json.call_args)
+                        if event_name == 'PreToolUse':
+                            self.assertEqual(handler.send_json.call_args.args[1]['output']['decision'], 'deny')
 
                 self.assertEqual(calls, ['delegation', 'policy', 'policy'])
                 notify_mock.assert_called_once_with(
@@ -710,7 +1003,8 @@ class HookBridgeTests(unittest.TestCase):
         )
         launch = {
             'session_id': sid, 'team_root_session_id': ROOT, 'team_role_id': '3-1',
-            'team_is_coordinator': True, 'team_archive_mode': 'coordinator_write',
+            'team_is_coordinator': False, 'team_archive_mode': 'coordinator_write',
+            'team_permission_mode': 'read_only',
         }
         self.board.antigravity_launches = {launch_id: launch}
         self.board.lock = threading.Lock()
@@ -738,7 +1032,8 @@ class HookBridgeTests(unittest.TestCase):
                         antigravity_handler.AntigravityHandlers.handle_antigravity_hook(handler)
                         self.assertEqual(handler.send_json.call_args.args[0], 200, handler.send_json.call_args)
                         event = handler.antigravity_decide.call_args.args[0]
-                        self.assertTrue({'team_role_id', 'is_coordinator', 'archive_mode'}.isdisjoint(event))
+                        self.assertTrue({'team_role_id', 'is_coordinator', 'archive_mode',
+                                         'team_permission_mode'}.isdisjoint(event))
                         post.assert_called_once()
                         route, payload = post.call_args.args
                         self.assertEqual(route, '/api/hooks/policy')
@@ -746,6 +1041,22 @@ class HookBridgeTests(unittest.TestCase):
                         self.assertEqual(payload['team_role_id'], '2-2')
                         self.assertIs(payload['is_coordinator'], False)
                         self.assertEqual(payload['archive_mode'], mode)
+            teams.update_team_state(ROOT, active_role_is_coordinator=True, active_roles=[
+                {'role_id': '2-2', 'worker_sid': sid, 'permission_mode': 'write'},
+            ])
+            post.reset_mock()
+            handler.antigravity_decide.reset_mock()
+            handler.read_plugin_json.return_value = {
+                'hookEventName': 'PreToolUse', 'conversationId': native_id, 'launchId': launch_id,
+                'toolCall': {'name': 'write_to_file'},
+            }
+            antigravity_handler.AntigravityHandlers.handle_antigravity_hook(handler)
+            self.assertEqual(handler.send_json.call_args.args[0], 200, handler.send_json.call_args)
+            handler.antigravity_decide.assert_called_once()
+            self.assertNotIn('team_permission_mode', handler.antigravity_decide.call_args.args[0])
+            payload = post.call_args.args[1]
+            self.assertTrue(payload['is_coordinator'])
+            self.assertFalse(payload['team_worker_read_only'])
             notify.assert_not_called()
 
     def test_tiered_dev_entry_role_active_coordinator_and_stop_enforcement(self):

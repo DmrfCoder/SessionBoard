@@ -23,6 +23,7 @@ from tatai.core import hook_bridge
 from tatai import paths
 from tatai.core.approvals.policy import TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
+from tatai.web.handlers.worktree import check_worktree_deploy_guard, observe_main_deploy_hook, worktree_deploy_prompt
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
@@ -197,7 +198,7 @@ class ClaudeHandlers:
             if trust_now:
                 claude_launch.ensure_trusted_folder(root)
             paths = adopt_draft_images(images, session_id)
-            full_prompt = image_prompt(prompt, paths, tool='Read')
+            full_prompt = worktree_deploy_prompt(image_prompt(prompt, paths, tool='Read'), launch.record if launch else None)
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
             tier = perms.effective_tier_for('claude_cli')
@@ -483,6 +484,15 @@ class ClaudeHandlers:
                 )
             event['root_board_sid'] = root_sid
             event['is_child_continuation'] = is_child
+            if event['hook_event_name'] == 'PreToolUse':
+                denial = check_worktree_deploy_guard(
+                    self.server, event.get('root_session_id') or root_sid,
+                    event.get('tool_name'), event.get('tool_input'), native_id=root_sid,
+                )
+                if denial:
+                    self.send_json(200, {'output': claude_queue.deny_tool_output(denial['reason']),
+                                         'wait': None, 'session_id': root_sid})
+                    return
             with self.server.lock:
                 hook_bridge.mark_board_stop(self.server, event, claude_stops(self.server))
             policy = hook_bridge.request_policy(self.server, event)
@@ -510,6 +520,7 @@ class ClaudeHandlers:
                     and event['hook_event_name'] in {'Stop', 'StopFailure', 'SessionEnd'}
                     and root_sid in pending_cli_followups(self.server)
                 )
+            observe_main_deploy_hook(self.server, event.get('root_session_id') or root_sid, event, output, wait=wait)
             if wait is not None and wait.get('kind') == 'question':
                 svc = getattr(self.server, '_feishu_service', None)
                 if svc is not None:

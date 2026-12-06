@@ -2,10 +2,76 @@
 
 var dismissedQuestionBySession;
 const answeredDesktopQuestionKeys=new Set();
+// A list or questions response already in flight may still contain a resolved question.
+const answeredQuestionAtByKey=new Map(),ANSWERED_QUESTION_TTL_MS=30000;
 
 function isDesktopQuestionAnswered(sessionId,groupId){
   if(!sessionId||!groupId)return false;
   return answeredDesktopQuestionKeys.has(sessionId+':'+groupId)
+}
+
+function isQuestionAnsweredLocally(sessionId,groupId){
+  if(!sessionId||!groupId)return false;
+  if(isDesktopQuestionAnswered(sessionId,groupId))return true;
+  const key=sessionId+':'+groupId,answeredAt=answeredQuestionAtByKey.get(key);
+  if(answeredAt===undefined)return false;
+  if(Date.now()-answeredAt<ANSWERED_QUESTION_TTL_MS)return true;
+  answeredQuestionAtByKey.delete(key);
+  return false
+}
+
+function rememberAnsweredQuestion(sessionId,groupId){
+  const key=sessionId+':'+groupId;
+  if(String(groupId).startsWith('desktop-')){
+    answeredDesktopQuestionKeys.add(key);
+    return
+  }
+  const now=Date.now();
+  for(const [oldKey,answeredAt] of answeredQuestionAtByKey){
+    if(now-answeredAt>=ANSWERED_QUESTION_TTL_MS)answeredQuestionAtByKey.delete(oldKey)
+  }
+  answeredQuestionAtByKey.set(key,now)
+}
+
+function pruneAnsweredQuestionsFromTask(task){
+  if(!task)return false;
+  const id=task.session_id,pending=task.pending_questions;
+  let changed=false;
+  if(Array.isArray(pending)){
+    const remaining=pending.filter(g=>!isQuestionAnsweredLocally(id,g?.id));
+    if(remaining.length!==pending.length){
+      changed=true;
+      if(remaining.length)task.pending_questions=remaining;
+      else{
+        delete task.pending_questions;
+        delete task.questions_connected
+      }
+    }
+  }
+  if(!task.pending_questions?.length&&task.awaiting==='question'&&isQuestionAnsweredLocally(id,task.awaiting_ticket)){
+    delete task.awaiting;
+    delete task.awaiting_ticket;
+    delete task.awaiting_deadline;
+    delete task.needs_input;
+    return true
+  }
+  return changed
+}
+
+function hydratePendingQuestionsFromTask(id,task,{fromListRefresh=false}={}){
+  if(!id||selected!==id||(typeof isShareGuest==='function'&&isShareGuest())||
+    (typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache))return false;
+  if(!Array.isArray(task?.pending_questions))return false;
+  const pending=task.pending_questions.filter(g=>g&&!isQuestionAnsweredLocally(id,g.id));
+  if(!pending.length)return false;
+  const connected=task.questions_connected!==false;
+  if(!fromListRefresh||questionConnected!==connected){
+    $('question-notice').textContent=connected?'':'问题连接暂不可用，已保留填写内容；连接恢复后可提交'
+  }
+  questionConnected=connected;
+  questionGroups=pending;
+  renderQuestions();
+  return true
 }
 
 function questionGroupKey(groups){
@@ -29,9 +95,9 @@ function reopenQuestionPanel(){
   renderQuestions()
 }
 
-function renderQuestions(){
+function renderQuestions({preserveDismissal=false}={}){
   const hasQuestions=questionGroups.length>0;
-  if(!hasQuestions&&selected)(dismissedQuestionBySession||=new Map()).delete(selected);
+  if(!hasQuestions&&selected&&!preserveDismissal)(dismissedQuestionBySession||=new Map()).delete(selected);
   const isDismissed=hasQuestions&&isQuestionDismissed();
   const panel=$('question-panel');
   if(panel)panel.hidden=!hasQuestions||isDismissed;
@@ -49,13 +115,15 @@ function renderQuestions(){
       }else delete reopenBtn.dataset.mode
     }
   }
-  const openAppVisible=!$('open-app')?.hidden;
-  const signature=JSON.stringify([selected,questionGroups,questionConnected,openAppVisible,isDismissed,questionGroups.map(g=>questionSends.get(selected+':'+g.id)?.state)]);
+  const hasReadOnlyDesktop=questionGroups.some(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
+  const signatureFor=()=>JSON.stringify([selected,questionGroups,questionConnected,hasReadOnlyDesktop&&!$('open-app')?.hidden,isDismissed,questionGroups.map(g=>questionSends.get(selected+':'+g.id)?.state)]);
+  const signature=signatureFor();
   if(signature===questionSignature)return;
   questionSignature=signature;
   const forms=$('question-forms');
   forms.replaceChildren();
   renderComposer(tasks.find(task=>task.session_id===selected));
+  if(hasReadOnlyDesktop)questionSignature=signatureFor();
   const allDesktopOnly=questionGroups.length>0&&questionGroups.every(g=>g?.desktop_only===true&&g?.can_continue_from_board!==true);
   const titleEl=$('question-title');
   if(titleEl&&questionGroups.length){
@@ -65,10 +133,11 @@ function renderQuestions(){
     else if(typeof providerName==='function')titleEl.textContent=providerName(tasks.find(task=>task.session_id===selected)?.provider)+' 正在等待你的回答'
   }
   for(const group of questionGroups){
+    const id=selected;
     const hostLabel=group.kind==='antigravity'?'Antigravity':group.kind==='claude'?'Claude App':'App';
     const readOnlyDesktop=group.desktop_only===true&&group.can_continue_from_board!==true;
     const continueFromDesktop=group.desktop_only===true&&group.can_continue_from_board===true;
-    const form=document.createElement('form'),sendKey=selected+':'+group.id,sending=questionSends.get(sendKey);
+    const form=document.createElement('form'),sendKey=id+':'+group.id,sending=questionSends.get(sendKey);
     form.dataset.questionId=group.id;
     if(readOnlyDesktop)form.dataset.desktopOnly='true';
     for(const question of group.questions){
@@ -194,8 +263,10 @@ function renderQuestions(){
       form.append(submit,notice);
       form.addEventListener('submit',async event=>{
         event.preventDefault();
-        const id=selected;
-        if(questionSends.has(sendKey))return;
+        if(selected!==id||questionSends.has(sendKey)||isQuestionAnsweredLocally(id,group.id))return;
+        const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+        const sameComputer=()=>typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch);
+        const stillSelected=()=>selected===id&&sameComputer();
         const answers={};
         for(const q of group.questions){
           const d=questionDrafts.get(sendKey+':'+q.id);
@@ -232,26 +303,29 @@ function renderQuestions(){
             if(!data.uncertain)questionSends.delete(sendKey);else questionSends.set(sendKey,{state:'uncertain',notice:data.error});
             throw Error(data.error||'答案提交失败')
           }
-          questionSends.set(sendKey,{state:'sent',notice:data.notice});
-          if(data.resolved&&String(group.id||'').startsWith('desktop-')){
-            answeredDesktopQuestionKeys.add(id+':'+group.id);
-          }
-          if(selected===id){
-            if(data.resolved){
+          const resolved=data.resolved===true;
+          if(resolved){
+            rememberAnsweredQuestion(id,group.id);
+            questionSends.delete(sendKey);
+            if(sameComputer()&&pruneAnsweredQuestionsFromTask(tasks.find(t=>t.session_id===id))&&typeof renderList==='function')renderList();
+          }else questionSends.set(sendKey,{state:'sent',notice:data.notice});
+          if(stillSelected()){
+            if(resolved){
               questionGroups=questionGroups.filter(g=>g&&g.id!==group.id);
               questionSignature='';
               renderQuestions();
               if(typeof showTask==='function')showTask();
             }
             $('question-notice').textContent=data.notice;
-            await refreshQuestions();
+            await refreshQuestions({force:resolved});
+            if(!stillSelected())return;
             await refreshMessages();
-            if(typeof refreshFollowup==='function')await refreshFollowup()
+            if(stillSelected()&&typeof refreshFollowup==='function')await refreshFollowup()
           }
         }
         catch(error){
           if(questionSends.get(sendKey)?.state==='sending')questionSends.set(sendKey,{state:'uncertain',notice:'提交结果待核对，请先在 '+hostLabel+' 查看，避免重复提交'});
-          if(selected===id){
+          if(stillSelected()){
             questionSignature='';
             renderQuestions();
             $('question-notice').textContent=error.message
