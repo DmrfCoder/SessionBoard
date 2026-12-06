@@ -233,6 +233,14 @@ class PermissionSettingsAndHttpTests(_BoardTestBase):
         st_r_toggle, _ = self.req('PUT', '/api/permissions', {'allow_remote_settings': False}, principal='remote_device')
         self.assertEqual(st_r_toggle, 403)
 
+    def test_team_workers_run_turbo_even_when_the_board_asks(self):
+        codex_sid = self.register_session('33333333-3333-4333-8333-333333333333', provider='codex', origin='cli', endpoint='codex_cli')
+        self.req('PUT', '/api/permissions', {'tiers': {'codex_cli': 'ask'}})
+        self.assertEqual(effective_tier(self.board, codex_sid), 'ask')
+        from tatai.core import teams
+        with patch.object(teams, 'root_for_worker_session', return_value='root-session'):
+            self.assertEqual(effective_tier(self.board, codex_sid), 'turbo')
+
     def test_session_override_remote_cap_and_sessions_listing_fields(self):
         codex_sid = self.register_session('11111111-1111-4111-8111-111111111111', provider='codex', origin='cli', endpoint='codex_cli')
         trae_sid = self.register_session('22222222-2222-4222-8222-222222222222', provider='trae', native_id='a1b2c3d4e5f6a1b2c3d4e5f6', origin='app', endpoint='trae')

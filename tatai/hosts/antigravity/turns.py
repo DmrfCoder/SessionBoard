@@ -14,7 +14,7 @@ import session_hosts
 from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
-from tatai.core.permissions import board_approvals, board_permissions
+from tatai.core.permissions import board_approvals, board_permissions, effective_tier
 from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.state import antigravity_stops
@@ -187,7 +187,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
     else:
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        acp_tier = TIER_ASK if guest_tool_policy == 'owner_approval' else perms.effective_tier_for('antigravity_cli', session_id)
+        acp_tier = TIER_ASK if guest_tool_policy == 'owner_approval' else effective_tier(board, session_id, endpoint='antigravity_cli')
         def workflow_tool_denial(sid, native_id, tool_name, tool_input):
             from tatai.core.hook_bridge import runner_read_only_denial
             return runner_read_only_denial(board, sid, 'antigravity', native_id or native, tool_name, tool_input)

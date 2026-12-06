@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -481,6 +482,7 @@ class WorktreeAPITests(GitWorktreeFixture):
                 cli = Mock(task_id=worker_sid, thread_ready=ready, start_error=None)
                 with (
                     patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
+                    patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=True),
                     patch.object(team_orchestrator, 'codex_project_for', return_value=self.project_id) as project,
                     patch.object(team_orchestrator, 'start_named_thread',
                                  return_value={'id': worker_sid, 'path': '/tmp/rollout.jsonl'}) as app,
@@ -499,6 +501,47 @@ class WorktreeAPITests(GitWorktreeFixture):
                 else:
                     self.assertEqual(cli_start.call_args.kwargs['start_params'], params)
                 self.assertEqual(self.board.sessions[worker_sid]['cwd'], str(checkout))
+
+    def test_team_codex_app_role_runs_on_cli_when_the_app_would_ask_for_approval(self):
+        root_sid = str(uuid.uuid4())
+        _, checkout = self.create(session_id=root_sid, host='team')
+        worker_sid = str(uuid.uuid4())
+        ready = threading.Event()
+        ready.set()
+        cli = Mock(task_id=worker_sid, thread_ready=ready, start_error=None)
+        with (
+            patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=False),
+            patch.object(team_orchestrator, 'resolve_codex_cli', return_value='/usr/bin/codex'),
+            patch.object(team_orchestrator, 'check_native_harness_ready') as native,
+            patch.object(team_orchestrator, 'codex_project_for', return_value=self.project_id),
+            patch.object(team_orchestrator, 'start_named_thread') as app,
+            patch.object(team_orchestrator, 'AppServerBridge', return_value=cli) as cli_start,
+            patch.object(teams, 'bind_worker_session'),
+        ):
+            _, _, harness = team_orchestrator._launch_or_resume_codex_worker(
+                self.board, root_sid, {'id': 'operator', 'name': '电脑操作员', 'harness': 'app'},
+                str(checkout), '走查', '走查', [], None,
+            )
+        self.assertEqual(harness, 'cli')
+        native.assert_not_called()
+        app.assert_not_called()
+        self.assertEqual(cli_start.call_args.kwargs['permission_tier'], 'turbo')
+
+    def test_codex_app_unattended_reads_only_top_level_defaults(self):
+        cases = {
+            'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n[desktop]\nx = 1\n': True,
+            "approval_policy = 'never'  # unattended\nsandbox_mode='danger-full-access'\n": True,
+            'approval_policy = "never"\n': False,
+            'model = "x"\n[profiles.a]\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n': False,
+            'approval_policy = "on-request"\nsandbox_mode = "danger-full-access"\n': False,
+        }
+        for body, expected in cases.items():
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as home:
+                Path(home, 'config.toml').write_text(body, encoding='utf-8')
+                with patch.dict(os.environ, {'CODEX_HOME': home}):
+                    self.assertIs(team_orchestrator.codex_app_runs_unattended(), expected)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'CODEX_HOME': home}):
+            self.assertFalse(team_orchestrator.codex_app_runs_unattended())
 
     def test_status_diff_merge_preview_merge_and_force_remove(self):
         self.mock_codex()

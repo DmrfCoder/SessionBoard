@@ -82,6 +82,7 @@ _active_runs_lock = threading.Lock()
 _active_stop_events = {}  # root_session_id -> threading.Event
 _parallel_state_lock = threading.RLock()
 _LOG = logging.getLogger(__name__)
+_CODEX_TOP_LEVEL_KEY_RE = re.compile(r'''(approval_policy|sandbox_mode)\s*=\s*["']([^"']*)["']\s*(?:#.*)?$''')
 
 WORKER_STEP_TIMEOUT = 7200.0  # 2h hard ceiling for actively progressing coding/testing steps
 WORKER_IDLE_TIMEOUT = 1800.0  # 30m inactivity/stall timeout when zero activity heartbeats arrive
@@ -169,6 +170,30 @@ def is_team_run_active(session_id):
         return False
     with _active_runs_lock:
         return session_id in _active_stop_events
+
+
+def codex_app_runs_unattended():
+    """True when the Codex desktop App will run Tower-created threads without asking for approval.
+
+    The App resumes a thread created elsewhere with the top-level `approval_policy` / `sandbox_mode`
+    of ~/.codex/config.toml; per-thread `thread/start` settings and the App's own "Full access"
+    composer choice do not carry over (verified with Codex 0.171). Anything else makes the first
+    sandboxed command wait for a click in the App that the board never sees.
+    """
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    try:
+        text = (home / 'config.toml').read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return False
+    top = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('['):
+            break  # only top-level keys set the defaults
+        match = _CODEX_TOP_LEVEL_KEY_RE.match(stripped)
+        if match:
+            top[match.group(1)] = match.group(2)
+    return top.get('approval_policy') == 'never' and top.get('sandbox_mode') == 'danger-full-access'
 
 
 def check_native_harness_ready(board, host):
@@ -1543,6 +1568,12 @@ def _launch_or_resume_codex_worker(
     effective_harness = harness_override or role.get('harness') or 'auto'
     want_app = effective_harness == 'app'
     app_ready = False
+    if want_app and not codex_app_runs_unattended() and resolve_codex_cli():
+        # The desktop App would stop at its first sandboxed command for an approval the board cannot
+        # see, then time out with no output. Run the step approval-free on the Codex CLI instead.
+        _LOG.warning('Codex App does not run unattended (config.toml approval_policy/sandbox_mode); '
+                     'role %s runs on the Codex CLI', role.get('id'))
+        want_app = False
     if want_app:
         if read_only:
             raise RuntimeError('Codex 桌面原生通道无法强制执行只读权限，请为当前角色显式选择 CLI。')
@@ -1646,7 +1677,8 @@ def _launch_or_resume_codex_worker(
 
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        tier = perms.effective_tier_for('codex_cli')
+        # Team workers never stop for a human approval: the board's interactive tier does not apply here.
+        tier = TIER_TURBO
         bridge = AppServerBridge(
             None,
             prompt_with_imgs,
@@ -1792,7 +1824,8 @@ def _launch_or_resume_claude_worker(
         teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'claude', native)
         perms = board_permissions(board)
         approvals = board_approvals(board)
-        tier = TIER_ASK if (workflow_read_only or read_only_shell) else perms.effective_tier_for('claude_cli')
+        # Read-only roles get automatic allow/deny for a vetted Bash; every other team worker runs approval-free.
+        tier = TIER_ASK if (workflow_read_only or read_only_shell) else TIER_TURBO
         use_stdio = (tier != TIER_TURBO) or perms.configured
 
         def workflow_tool_denial(sid, native_id, tool_name, tool_input):
@@ -2168,7 +2201,7 @@ def _launch_or_resume_antigravity_worker(
         else:
             perms = board_permissions(board)
             approvals = board_approvals(board)
-            acp_tier = perms.effective_tier_for('antigravity_cli')
+            acp_tier = TIER_TURBO  # team workers never stop for a human approval
             def workflow_tool_denial(sid, native_id, tool_name, tool_input):
                 return hook_bridge.runner_read_only_denial(board, sid, 'antigravity', native_id, tool_name, tool_input)
 
