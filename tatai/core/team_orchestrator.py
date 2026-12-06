@@ -3037,7 +3037,155 @@ def _try_attach_inflight_worker(
     return None, None, 0, None, False
 
 
-def _execute_role_step(
+# --- Quota fallback -------------------------------------------------------------------------
+# A subscription limit (Claude 5-hour/weekly, Codex usage, Gemini quota) must not end the team run:
+# the same step reruns on another host, and later steps skip the exhausted host until it resets.
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"hit your (?:[\w-]+ )?(?:usage )?limit|usage limit (?:reached|exceeded)|out of (?:extra )?usage"
+    r"|RESOURCE_EXHAUSTED|quota (?:exceeded|exhausted)|exceeded your current quota|insufficient_quota",
+    re.IGNORECASE,
+)
+_QUOTA_RESET_RE = re.compile(
+    r"resets?\s+(?:at\s+)?(?:(?P<mon>[A-Za-z]{3,9})\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)\s*\((?P<tz>[A-Za-z_]+/[A-Za-z_/]+)\)",
+    re.IGNORECASE,
+)
+QUOTA_FALLBACK_DEFAULT_SECONDS = 3600
+QUOTA_FALLBACK_HOSTS = {
+    'claude': ('antigravity', 'codex'),
+    'codex': ('antigravity', 'claude'),
+    'antigravity': ('claude', 'codex'),
+}
+_quota_lock = threading.Lock()
+_quota_exhausted_until = {}
+
+
+def is_quota_exhausted_error(message):
+    """True when a worker error says the host's subscription quota is used up."""
+    return bool(message and _QUOTA_EXHAUSTED_RE.search(str(message)))
+
+
+def quota_reset_at(message, now=None):
+    """Epoch seconds when the quota named in `message` resets, or a default window from `now`."""
+    now = time.time() if now is None else now
+    match = _QUOTA_RESET_RE.search(str(message or ''))
+    if match:
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo(match.group('tz'))
+            local_now = datetime.fromtimestamp(now, zone)
+            hour = int(match.group('hour')) % 12 + (12 if match.group('ampm').lower() == 'pm' else 0)
+            minute = int(match.group('minute') or 0)
+            if match.group('mon'):
+                month = datetime.strptime(match.group('mon')[:3].title(), '%b').month
+                target = local_now.replace(month=month, day=int(match.group('day')), hour=hour,
+                                           minute=minute, second=0, microsecond=0)
+                if target.timestamp() < now - 86400:
+                    target = target.replace(year=target.year + 1)
+            else:
+                target = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if target.timestamp() <= now:
+                    target = datetime.fromtimestamp(target.timestamp() + 86400, zone)
+            if target.timestamp() > now:
+                return target.timestamp()
+        except Exception:
+            _LOG.debug('Unable to parse quota reset time from %r', message, exc_info=True)
+    return now + QUOTA_FALLBACK_DEFAULT_SECONDS
+
+
+def mark_host_quota_exhausted(host, message, now=None):
+    until = quota_reset_at(message, now)
+    with _quota_lock:
+        _quota_exhausted_until[host] = max(until, _quota_exhausted_until.get(host, 0))
+    return until
+
+
+def host_quota_exhausted(host, now=None):
+    now = time.time() if now is None else now
+    with _quota_lock:
+        until = _quota_exhausted_until.get(host)
+        if until is not None and until <= now:
+            _quota_exhausted_until.pop(host, None)
+            return False
+        return until is not None
+
+
+def _quota_fallback_role(team_cfg, role, now=None):
+    """`role` moved onto a host with quota left, keeping its identity and mandate; None if none is left.
+
+    A same-level role on another host in the team (e.g. a disabled "Gemini 备援" twin) supplies the
+    host, model, effort and harness; otherwise the host default model at the role's effort is used.
+    """
+    origin = role.get('quota_fallback_from') or role.get('host')
+    twins = [
+        r for r in (team_cfg.get('roles') or [])
+        if r.get('id') != role.get('id') and r.get('host') != origin
+        and role.get('level') and r.get('level') == role.get('level')
+    ]
+    twins.sort(key=lambda r: (not str(r.get('id') or '').startswith(f"{role.get('id')}-"), not r.get('enabled')))
+    candidates = [(r['host'], r) for r in twins]
+    candidates += [(h, None) for h in QUOTA_FALLBACK_HOSTS.get(origin, ())]
+    seen = set()
+    for host, twin in candidates:
+        if host in seen or host == origin or host not in QUOTA_FALLBACK_HOSTS or host_quota_exhausted(host, now):
+            continue
+        seen.add(host)
+        effort = (twin or {}).get('effort') or role.get('effort') or 'high'
+        if twin:
+            model, harness = twin.get('model') or '', twin.get('harness') or 'cli'
+        else:
+            model = f'gemini-4-neon-{effort}' if host == 'antigravity' else ''
+            harness = 'cli'
+        return dict(role, host=host, model=model, effort=effort, harness=harness, quota_fallback_from=origin)
+    return None
+
+
+def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
+    """Run one role step, moving it to another host when its host's subscription quota is used up."""
+    workflow_actor = bool(
+        str(kwargs.get('root_req_id') or '').startswith('workflow_')
+        and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
+    )
+    if not workflow_actor and host_quota_exhausted(role.get('host')):
+        fallback = _quota_fallback_role(team_cfg, role)
+        if fallback:
+            role = fallback
+    attempts = 0
+    while True:
+        try:
+            return _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+        except RuntimeError as exc:
+            stop_event = kwargs.get('stop_event')
+            if workflow_actor or attempts >= 2 or not is_quota_exhausted_error(exc) or (
+                stop_event is not None and stop_event.is_set()
+            ):
+                raise
+            until = mark_host_quota_exhausted(role.get('host'), str(exc))
+            fallback = _quota_fallback_role(team_cfg, role)
+            if not fallback:
+                raise
+            attempts += 1
+            reset_text = datetime.fromtimestamp(until).strftime('%m-%d %H:%M')
+            note = (
+                f"@{role['mention']} 所在的 {role.get('host')} 额度已用完（{str(exc)[:160]}），"
+                f"本步自动改用 {fallback['host']}"
+                f"{('（' + fallback['model'] + '）') if fallback.get('model') else ''} 继续；"
+                f"预计 {reset_text} 额度恢复前，后续步骤也直接走备用模型。"
+            )
+            _LOG.warning('Quota exhausted for role %s on %s; retrying on %s', role.get('id'), role.get('host'), fallback['host'])
+            try:
+                teams.append_ledger_entry(
+                    root_sid, 'system', note, role_id=role.get('id'),
+                    meta={'kind': 'quota_fallback', 'from_host': role.get('host'), 'to_host': fallback['host'],
+                          'to_model': fallback.get('model') or '', 'reset_at': until},
+                )
+                board.bump_event_seq()
+            except Exception:
+                _LOG.exception('Unable to record the quota fallback note')
+            role = fallback
+
+
+def _execute_role_step_once(
     board,
     root_sid,
     team_cfg,
