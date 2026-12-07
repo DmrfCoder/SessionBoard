@@ -651,6 +651,20 @@ def lost_deploy_children(board):
     }
 
 
+def inactive_deploy_children(board):
+    active_ids = set()
+    inactive_ids = set()
+    for row in _store(board).list_repo_integrators():
+        active_batch_id = row.get('active_batch_id')
+        for batch in _batches(row):
+            sids = [sid for sid in (batch['run_session_id'], *batch.get('run_session_ids', [])) if sid]
+            if active_batch_id and batch['batch_id'] == active_batch_id:
+                active_ids.update(sids)
+            elif batch.get('restart_lost') or batch.get('state') in {'blocked', 'settled'}:
+                inactive_ids.update(sids)
+    return inactive_ids - active_ids
+
+
 def reconcile_deployments(board, *, restarting=False):
     """Renew running leases and close completed, stopped or lost batches."""
     from tatai.core import teams

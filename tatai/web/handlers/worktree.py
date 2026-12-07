@@ -557,9 +557,7 @@ def _active_sessions(board):
                 followups=followups if isinstance(followups, dict) else {},
                 pending_cli_followups=pending_cli if isinstance(pending_cli, dict) else {},
             )
-        stale = worktree_integrator.lost_deploy_children(board) if any(
-            task.get('status_pending') for task in board.sessions.values()
-        ) else set()
+        stale_deploy = worktree_integrator.inactive_deploy_children(board)
         return [
             _peer(dict(task, session_id=task.get('session_id') or sid))
             for sid, task in board.sessions.items()
@@ -571,7 +569,7 @@ def _active_sessions(board):
             and not task.get('is_team_worker')
             and not teams.root_for_worker_session(sid)
             and not _inactive_main_team(sid)
-            and not (sid in stale and task.get('status_pending') and
+            and not (sid in stale_deploy and
                      (activity.followups.get(sid) or {}).get('status') not in _FOLLOWUP_RUNNING | {'needs_approval'})
             and session_busy(activity, sid)
         ]

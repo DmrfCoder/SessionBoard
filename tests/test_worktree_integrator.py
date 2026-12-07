@@ -191,6 +191,13 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(self.handoff(failed_source)['state'], 'blocked')
         self.assertIsNone(self.store.get_repo_lease(str(self.repo)))
 
+        # A closed/blocked deploy child that still lingers as running/status_pending must not deadlock future merges.
+        self.board.sessions[failed_child].update(status='running', status_pending=True)
+        self.assertEqual(handlers.active_main_sessions(self.board, str(self.repo)), [])
+        followup = self.add_merge('after-blocked-child', deploy=False)
+        self.dispatch()
+        self.assertEqual(self.store.get_latest_integration_job(followup)['state'], 'merged')
+
     def test_validation_rejects_a_main_head_that_no_longer_contains_the_batch(self):
         source = self.add_merge('rewound')
         self.dispatch()
