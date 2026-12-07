@@ -18,6 +18,7 @@ import {mountComputerSwitcher} from './computers/switcher.js';
 import {createHealth} from './health/index.js';
 import {createI18n} from './i18n/index.js';
 import { createMermaidRenderer } from './mermaid/index.js';
+import { createVisualRenderer } from './visual/index.js';
 import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, createIdbImageStore} from './net/index.js';
 import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
@@ -76,6 +77,7 @@ const onboarding = createOnboarding({net, i18n, isRelay: false, onNotify: toast.
 const tabBadge = createTabBadge({document: doc, window: globalThis});
 tabBadge.mount();
 const mermaid = createMermaidRenderer({window: globalThis, document: doc});
+const visual = createVisualRenderer({window: globalThis, document: doc, basePath: base});
 
 const switcher = mountComputerSwitcher({
   manager: computers,
@@ -97,6 +99,7 @@ if (typeof globalThis.addEventListener === 'function') {
       computers.dispose();
       directImages?.dispose();
       mermaid.dispose();
+      visual.dispose();
       settings.close();
       health.destroy();
       onboarding.close();
@@ -112,6 +115,7 @@ globalThis.Tatai = {
   computers,
   i18n,
   mermaid,
+  visual,
   approvals,
   settings,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},

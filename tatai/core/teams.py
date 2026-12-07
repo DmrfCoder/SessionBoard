@@ -4492,6 +4492,160 @@ def parse_user_mention(prompt, roles):
 
 
 MAX_DELTA_CHARS = 14000
+_ROLE_REPLY_DELTA_CHARS = 2400
+_DELTA_FENCE_RE = re.compile(r'(?:^|(?<=\r)) {0,3}(`{3,}|~{3,})([^\r\n]*)', re.MULTILINE)
+_DELTA_FENCE_LANGUAGE_RE = re.compile(r'[a-zA-Z0-9_+#.-]+')
+_HTML_DOCUMENT_START_RE = re.compile(
+    r'<(?:html(?=[ \t\n\f\r/>])|!doctype(?=[ \t\n\f\r]))', re.IGNORECASE | re.ASCII,
+)
+_HTML_DOCTYPE_NAME_RE = re.compile(r'html(?=[ \t\n\f\r>])', re.IGNORECASE | re.ASCII)
+_HTML_SPACE = ' \t\n\f\r'
+_JS_TRIM_SPACE = (
+    ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007'
+    '\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+)
+_HTML_TAG_NAME_RE = re.compile(r'[a-zA-Z][^ \t\n\f\r/>]*')
+_HTML_ATTR_NAME_RE = re.compile(r'[^ \t\n\f\r/>][^ \t\n\f\r/=>]*')
+_HTML_ATTR_VALUE_RE = re.compile(r'[^ \t\n\f\r>]+')
+_HTML_VISUAL_TAGS = {'style', 'svg', 'canvas', 'script'}
+_HTML_RAW_TEXT_TAGS = {'title', 'textarea', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'}
+_VISUAL_DELTA_LABELS = {'html-visual': '交互式 HTML 图表', 'svg': 'SVG 矢量图'}
+
+
+def _scan_html_tag_end(source, pos):
+    """Consume one tag's attributes, respecting quoted values and HTML whitespace."""
+    has_style = False
+    while pos < len(source):
+        if source[pos] == '>':
+            return pos + 1, has_style
+        attribute = _HTML_ATTR_NAME_RE.match(source, pos)
+        if not attribute:
+            pos += 1
+            continue
+        pos = attribute.end()
+        while pos < len(source) and source[pos] in _HTML_SPACE:
+            pos += 1
+        if pos == len(source) or source[pos] != '=':
+            continue
+        has_style |= attribute.group().lower() == 'style'
+        pos += 1
+        while pos < len(source) and source[pos] in _HTML_SPACE:
+            pos += 1
+        if pos < len(source) and source[pos] in ('"', "'"):
+            closing = source.find(source[pos], pos + 1)
+            pos = closing + 1 if closing >= 0 else len(source)
+        else:
+            value = _HTML_ATTR_VALUE_RE.match(source, pos)
+            if value:
+                pos = value.end()
+    return None
+
+
+def _is_visual_html_document(source):
+    """Mirror web/src/visual/detect.js without searching inside text or values."""
+    source = source.lstrip(_JS_TRIM_SPACE)
+    root = _HTML_DOCUMENT_START_RE.match(source)
+    if not root:
+        return False
+    if source[1] == '!':
+        name_start = root.end()
+        while name_start < len(source) and source[name_start] in _HTML_SPACE:
+            name_start += 1
+        if not _HTML_DOCTYPE_NAME_RE.match(source, name_start):
+            return False
+    pos = 0
+    raw_text = ''
+    while True:
+        start = source.find('<', pos)
+        if start < 0:
+            return False
+        pos = start + 1
+        closing = source.startswith('/', pos)
+        if raw_text and not closing:
+            continue
+        if not raw_text and source.startswith('<!--', start):
+            end = source.find('-->', start + 4)
+            if end < 0:
+                return False
+            pos = end + 3
+            continue
+        if not raw_text and source.startswith(('!', '?'), pos):
+            end = source.find('>', pos + 1)
+            if end < 0:
+                return False
+            pos = end + 1
+            continue
+        name = _HTML_TAG_NAME_RE.match(source, pos + int(closing))
+        if not name:
+            continue
+        tag = name.group().lower()
+        if raw_text and tag != raw_text:
+            continue
+        end = _scan_html_tag_end(source, name.end())
+        if not end:
+            return False
+        pos, has_style = end
+        if closing:
+            raw_text = ''
+        elif has_style or tag in _HTML_VISUAL_TAGS:
+            return True
+        elif tag == 'plaintext':
+            return False
+        elif tag in _HTML_RAW_TEXT_TAGS:
+            raw_text = tag
+
+
+def _iter_delta_html_fences(text):
+    """Yield HTML/SVG fence spans while consuming every other Markdown fence as code."""
+    opening = None
+    for match in _DELTA_FENCE_RE.finditer(text):
+        marker, info = match.groups()
+        if opening:
+            start, delimiter, language, body_start = opening
+            if marker.startswith(delimiter) and not info.rstrip(' ').strip('`~'):
+                if language:
+                    yield start, match.end(), language, body_start, match.start()
+                opening = None
+        elif marker[0] == '~' or '`' not in info:
+            token = _DELTA_FENCE_LANGUAGE_RE.match(info.lstrip(_JS_TRIM_SPACE))
+            language = token.group().lower() if token else ''
+            if language != 'html' and language not in _VISUAL_DELTA_LABELS:
+                language = ''
+            opening = match.start(), marker, language, match.end()
+    if opening:
+        start, _, language, body_start = opening
+        if language:
+            yield start, len(text), language, body_start, len(text)
+
+
+def _summarize_role_reply(text):
+    source = clean_display_reply(text)
+    # Preserve ordinary HTML examples atomically. The per-reply limit still applies
+    # to prose and compacted visuals, and the ledger budget can omit older replies.
+    chunks = []
+    remaining = _ROLE_REPLY_DELTA_CHARS
+    truncated = False
+    pos = 0
+    for start, end, language, body_start, body_end in _iter_delta_html_fences(source):
+        body = source[body_start:body_end]
+        label = _VISUAL_DELTA_LABELS.get(language)
+        if language == 'html' and _is_visual_html_document(body):
+            label = _VISUAL_DELTA_LABELS['html-visual']
+        elif label and not body.strip(_JS_TRIM_SPACE):
+            label = None
+        excerpt = source[pos:start]
+        if label:
+            excerpt += f'（{label}，源码已省略）'
+        chunks.append(excerpt[:remaining])
+        truncated |= len(excerpt) > remaining
+        remaining = max(0, remaining - len(excerpt))
+        if not label:
+            chunks.append(source[start:end])
+        pos = end
+    chunks.append(source[pos:pos + remaining])
+    if truncated or len(source) - pos > remaining:
+        chunks.append('…（完整产物请直接在本地工作区目录查看）')
+    return ''.join(chunks)
 
 
 def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_CHARS):
@@ -4516,9 +4670,7 @@ def _summarize_delta_entries(entries, exclude_role_id=None, max_chars=MAX_DELTA_
             meta = e.get('meta') or {}
             rname = meta.get('role_name') or e['role_id'] or '协作者'
             rmodel = meta.get('model') or meta.get('host') or ''
-            snippet = clean_display_reply(e['text'])
-            if len(snippet) > 2400:
-                snippet = snippet[:2400] + '…（完整产物请直接在本地工作区目录查看）'
+            snippet = _summarize_role_reply(e['text'])
             files = meta.get('changed_files') or []
             file_note = f"\n  变更/产出文件：{', '.join(files[:20])}" if files else ''
             formatted.append(f"[#{e['seq']} @{meta.get('mention') or e['role_id']} {rname} ({rmodel})]：\n{snippet}{file_note}")
@@ -4557,6 +4709,24 @@ _ACTION_DISCIPLINES = {
         '输出严格收口：PASS 仅用 3–5 行确认已查范围与结论；REVISE 仅按严重程度列真实阻塞缺陷（文件行号 + 触发条件 + 最小改点），禁止代码复述或非阻塞风格挑刺。'
     ),
 }
+
+
+def _worker_visual_guidance(role_spec):
+    model = (role_spec.get('model') or '').strip().lower().rsplit('/', 1)[-1]
+    host = (role_spec.get('host') or '').strip().lower()
+    family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
+    name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
+    preference = {
+        'gemini': '优先用 `html-visual`，可用标签页、点击展开详情或图例高亮。',
+        'claude': '优先用 `html-visual` 交互图或精排 `svg`。',
+    }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
+    return (
+        '需要图解时，Tower 支持 `html-visual` 交互图和 `svg` 矢量图围栏。'
+        + preference
+        + '仅在用户明确要求或极简直线流程（≤10 节点）时使用 `mermaid`。'
+        '图表须单文件 100% 自包含，禁用外部 CDN、远程字体、外链图片等外部资源。'
+        '禁用 `100vh`（含 `min-height: 100vh`）。'
+    )
 
 
 def build_worker_prompt_with_delta(
@@ -4672,6 +4842,7 @@ def build_worker_prompt_with_delta(
         parts.append(f"职级纪律（{role_level}）：{_LEVEL_DISCIPLINES[role_level]}")
     if action in _ACTION_DISCIPLINES:
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
+    parts.append(_worker_visual_guidance(role_spec))
     if not is_coordinator:
         parts.append(
             "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"

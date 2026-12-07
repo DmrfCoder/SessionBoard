@@ -422,6 +422,15 @@ def is_mermaid_frame_path(path):
     )
 
 
+def is_visual_sandbox_path(path):
+    return (
+        isinstance(path, str)
+        and path.startswith('/')
+        and not path.startswith(('/api/', '/internal/'))
+        and path.endswith('/visual-sandbox.html')
+    )
+
+
 def header_values(headers, name):
     """Return all header values matching ``name`` case-insensitively (works for HTTPMessage and dict)."""
     if headers is None:
@@ -715,6 +724,9 @@ def authorize_request(method, path, principal, enforce):
         return None
 
     # Public static assets and sandbox frames contain no user data.
+    if method in {'GET', 'HEAD'} and is_visual_sandbox_path(path):
+        return None
+
     if method == 'GET' and (
         path.startswith('/assets/') or path in {'/favicon.ico', '/apple-touch-icon.png'}
         or is_preview_frame_path(path) or is_mermaid_frame_path(path)

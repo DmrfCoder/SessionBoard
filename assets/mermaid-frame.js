@@ -16,7 +16,25 @@
     theme: 'base',
     fontFamily,
     fontSize: 14,
-    secure: [...mermaid.mermaidAPI.defaultConfig.secure, 'htmlLabels', 'flowchart', 'arrowMarkerAbsolute'],
+    secure: [...mermaid.mermaidAPI.defaultConfig.secure, 'htmlLabels', 'flowchart', 'arrowMarkerAbsolute', 'themeCSS'],
+    // The scratch stylesheet stays in the frame. themeCSS travels with the exported SVG.
+    themeCSS: `
+      .edgeLabel rect, .edgeLabel .label rect, .edgeLabel .labelBkg, .labelBkg {
+        background-color: #ffffff !important;
+        fill: #ffffff !important;
+        fill-opacity: 1 !important;
+        opacity: 1 !important;
+      }
+      .edgeLabel rect, .edgeLabel .label rect {
+        stroke: #ffffff !important;
+        stroke-width: 6px !important;
+        stroke-opacity: 1 !important;
+        stroke-linejoin: round;
+      }
+      .edgeLabel .labelBkg, .labelBkg {
+        padding: 2px 3px;
+      }
+    `,
     themeVariables: {
       fontFamily,
       fontSize: '14px',
@@ -33,8 +51,8 @@
       htmlLabels: false,
       useMaxWidth: false,
       curve: 'basis',
-      nodeSpacing: 44,
-      rankSpacing: 52,
+      nodeSpacing: 52,
+      rankSpacing: 60,
       padding: 14,
       subGraphTitleMargin: {top: 8, bottom: 10},
     },

@@ -1,4 +1,4 @@
-// Event wiring of the image lightbox.
+// Event wiring of the preview lightbox.
 
 document.addEventListener('click',event=>{
   if(typeof shouldSwallowPopoverClick==='function'&&shouldSwallowPopoverClick(event)){
@@ -22,7 +22,7 @@ function lightboxCenter(){
 
 $('lightbox').addEventListener('click',event=>{
   if(Date.now()<lightboxSuppressClickUntil)return;
-  if(isLightboxControl(event.target))return;
+  if(isLightboxControl(event.target)||event.target?.closest?.('#lightbox-visual'))return;
   closeLightbox()
 });
 
@@ -52,6 +52,7 @@ function startLightboxPinch(touches){
 
 $('lightbox')?.addEventListener?.('touchstart',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   const touches=event.touches;
   const count=touches?.length||0;
@@ -246,6 +247,7 @@ $('lightbox')?.addEventListener?.('touchend',event=>finishLightboxTouch(event,fa
 $('lightbox')?.addEventListener?.('touchcancel',event=>finishLightboxTouch(event,true),{passive:true});
 $('lightbox')?.addEventListener?.('gesturestart',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(lightboxTouch){lightboxSafariGesture=null;return}
@@ -262,6 +264,7 @@ $('lightbox')?.addEventListener?.('gesturestart',event=>{
 
 $('lightbox')?.addEventListener?.('gesturechange',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(lightboxTouch){lightboxSafariGesture=null;return}
@@ -282,6 +285,7 @@ $('lightbox')?.addEventListener?.('gesturechange',event=>{
 
 $('lightbox')?.addEventListener?.('gestureend',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden){lightboxSafariGesture=null;return}
   event.preventDefault?.();
   const g=lightboxSafariGesture;
@@ -297,6 +301,7 @@ $('lightbox')?.addEventListener?.('gestureend',event=>{
 
 $('lightbox')?.addEventListener?.('wheel',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(event.ctrlKey&&lightboxSafariGesture)return;
@@ -323,6 +328,7 @@ $('lightbox')?.addEventListener?.('wheel',event=>{
 let lightboxMouseDrag=null;
 $('lightbox')?.addEventListener?.('mousedown',event=>{
   const box=$('lightbox');
+  if(box?.classList?.contains('is-visual'))return;
   if(!box||box.hidden)return;
   if((event.button??0)!==0)return;
   if(isLightboxControl(event.target))return;
