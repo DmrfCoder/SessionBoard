@@ -1042,9 +1042,13 @@ def _refresh_cache(data_dir=None):
                     continue
             hidden = {}
             try:
-                for r in conn.execute('SELECT root_session_id, worker_session_id FROM team_worker_history'):
-                    if r['worker_session_id'] and r['worker_session_id'] != r['root_session_id']:
-                        hidden[r['worker_session_id']] = r['root_session_id']
+                for r in conn.execute('SELECT root_session_id, worker_session_id, role_id FROM team_worker_history'):
+                    if not r['worker_session_id'] or r['worker_session_id'] == r['root_session_id']:
+                        continue
+                    # Ignore legacy bogus entries recovered from non-team tags (e.g. deploy skip_context).
+                    if not (r['role_id'] or '').strip() and r['root_session_id'] not in history_ids:
+                        continue
+                    hidden[r['worker_session_id']] = r['root_session_id']
             except sqlite3.OperationalError as exc:
                 if str(exc) != 'no such table: team_worker_history':
                     raise
@@ -3880,7 +3884,7 @@ def recover_worker_from_transcript_file(
                     break
     except OSError:
         return None
-    if not isinstance(policy, dict):
+    if not isinstance(policy, dict) or policy.get('worktree_deploy'):
         return None
     root_sid = str(policy.get('root_session_id') or '').strip()
     if not root_sid or root_sid == session_id:
@@ -3888,6 +3892,8 @@ def recover_worker_from_transcript_file(
     if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', root_sid):
         return None
     role_id = str(policy.get('role_id') or '').strip() or None
+    if not role_id:
+        return None
     record_worker_history(
         root_sid,
         session_id,

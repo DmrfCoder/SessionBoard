@@ -69,7 +69,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             'acceptance_items': [],
         }), 'full')
 
-    def test_heavy_delivery_activates_light_gate_when_reviewed_and_verified(self):
+    def test_heavy_delivery_requires_full_gate_when_reviewed_and_verified(self):
         base = {
             'executed_roles': ['2-1', '2-2', '1-2'],
             'changed_files': [f'tatai/core/mod_{i}.py' for i in range(6)],
@@ -83,7 +83,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             'explicit_full_verification': False,
             'acceptance_items': [],
         }
-        self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'light')
+        self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'full')
 
         for blocker in (
             {'has_independent_review': False},
@@ -108,11 +108,11 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
         self.assertEqual(final_gate.classify_gate_mode(self.cfg, base), 'skip')
         self.assertEqual(
             final_gate.classify_gate_mode(self.cfg, dict(base, turn_committed=True, heavy_delivery=True)),
-            'light',
+            'full',
         )
         self.assertEqual(
             final_gate.classify_gate_mode(self.cfg, dict(base, heavy_delivery=True)),
-            'light',
+            'full',
         )
         for fallback_trigger in (
             {'has_failure_signal': True},

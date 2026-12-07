@@ -1,6 +1,7 @@
 // Rendering a draft and its composer.
 
 function renderDraft(){
+  if(typeof renderDetailArchiveBinding==='function')renderDetailArchiveBinding(null);
   if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
   if(typeof cancelTitleEdit==='function')cancelTitleEdit(false);
   $('detail-head').hidden=false;

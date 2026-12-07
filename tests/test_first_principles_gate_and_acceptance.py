@@ -53,6 +53,24 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
                 })
                 self.assertEqual(mode, 'skip', prompt)
 
+    def test_discussion_bypasses_historical_wording_but_preserves_fail_up(self):
+        context = {
+            'discussion_or_planning': True,
+            'heavy_delivery_request': False,
+            'heavy_delivery': True,
+            'prior_tree_verified': True,
+        }
+        self.assertEqual(final_gate.explain_gate_mode(self.cfg, context), ('skip', 'discussion_or_planning'))
+        for signal, reason in (
+            ('heavy_delivery_request', 'fail_up_heavy_delivery'),
+            ('has_evidenced_heavy_delivery', 'fail_up_heavy_delivery'),
+            ('has_unbacked_heavy_claim', 'fail_up_unbacked_heavy_claim'),
+            ('has_skip_or_warning_signal', 'fail_up_skip_or_warning'),
+            ('has_failure_signal', 'fail_up_failure'),
+        ):
+            with self.subTest(signal=signal):
+                self.assertEqual(final_gate.explain_gate_mode(self.cfg, {**context, signal: True}), ('full', reason))
+
     def test_real_delivery_and_execution_requests_remain_strict(self):
         execution_prompts = (
             '请修复并部署',
@@ -158,19 +176,22 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
         self.assertLessEqual(len(milestones[0]['model']), 40)
         self.assertNotIn('model', milestones[1])
 
-        prompt = final_gate._build_prompt(
-            '使用 Claude Opus 执行重构',
-            [],
-            [enriched],
-            [],
-            '重构完成并已自检。',
-            turn_user_prompt='请按指定模型完成实现',
-        )
-        self.assertIn('host', prompt)
-        self.assertIn('effective_level', prompt)
-        self.assertIn('不得仅因回执正文未重复写出模型名而驳回', prompt)
-        evidence = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertEqual(evidence['original_role_receipts'][0]['host'], 'claude')
+        for tier in ('light', 'full'):
+            with self.subTest(tier=tier):
+                prompt = final_gate._build_prompt(
+                    '使用 Claude Opus 执行重构',
+                    [],
+                    [enriched],
+                    [],
+                    '重构完成并已自检。',
+                    turn_user_prompt='请按指定模型完成实现',
+                    gate_tier=tier,
+                )
+                guidance, raw_evidence = prompt.split('\n\n', 1)
+                self.assertIn('不得仅因回执正文未重复写出模型名而驳回', guidance)
+                evidence = json.loads(raw_evidence)
+                self.assertEqual(evidence['original_role_receipts'][0]['host'], 'claude')
+                self.assertEqual(evidence['original_role_receipts'][0]['effective_level'], '2-1')
 
     def test_superseded_goal_acceptance_isolation(self):
         items = [

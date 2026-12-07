@@ -465,6 +465,7 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
             'seq': 12,
             'reply': '已修复',
             'changed_files': ['app.py'],
+            'meta': {'action_mode': 'code'},
             'host': 'codex',
             'model': 'gpt-6.2-sol',
             'effort': 'high',

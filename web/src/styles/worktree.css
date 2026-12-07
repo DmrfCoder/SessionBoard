@@ -327,7 +327,11 @@
 .task-integrator-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .worktree-integrator-overview {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--border-default);
   border-inline-start: 3px solid var(--accent-ink);
   border-radius: 8px;
@@ -358,10 +362,12 @@
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
-.worktree-deploy-event { display: grid; gap: 4px; align-self: stretch; }
+.worktree-deploy-event { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-self: stretch; min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-event-meta { font-variant-numeric: tabular-nums; }
 .worktree-deploy-event > .worktree-post-deploy-commit { margin-top: 3px; }
-.worktree-deploy-process-body { display: grid; gap: 6px; }
+.worktree-deploy-process { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.worktree-deploy-process-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.worktree-deploy-process-body > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
 .worktree-deploy-process > summary.process-summary {
   display: list-item;
   width: fit-content;

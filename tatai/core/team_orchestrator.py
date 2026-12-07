@@ -34,7 +34,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, goal_anchor, hook_bridge, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, teams
 from tatai.core.dispatch import dispatch_antigravity_sidecar_followup
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -6262,7 +6262,7 @@ def _audit_closing_reply(
             executed_roles.append(role_id)
             last_executed_seq = entry['seq']
         receipt_entries.append(entry)
-        receipts.append(_gate_receipt(entry))
+        receipts.append(_gate_receipt(entry, roles.get(entry['role_id'])))
         last_receipt_seq = max(last_receipt_seq, entry['seq'])
 
     attributed_changed_files = list(dict.fromkeys(changed_files))
@@ -6282,7 +6282,19 @@ def _audit_closing_reply(
         cwd, initial_workspace, workspace, attributed_changed_files, include_snapshot_diff=False,
     )
     latest_write_seq = _latest_write_receipt_seq(receipt_entries, roles)
+    signals = final_gate_evidence.extract_receipt_signals(receipts, latest_write_seq=latest_write_seq, roles=roles)
+    unbacked_heavy_claims = set(final_gate_evidence.detect_heavy_ops(draft)).difference(signals['heavy_ops_evidenced'])
     has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles)
+    if not has_failure_signal and signals['has_failure_signal']:
+        # Preserve the latest-write boundary for tiering. The prompt still
+        # carries earlier adverse evidence for checking the scope of the retest.
+        if any(row['kind'] == 'failure' and row['seq'] < latest_write_seq for row in signals['negative_excerpts']):
+            current_receipts = [receipt for receipt in receipts if receipt['seq'] >= latest_write_seq]
+            has_failure_signal = final_gate_evidence.extract_receipt_signals(
+                current_receipts, latest_write_seq=latest_write_seq, roles=roles,
+            )['has_failure_signal']
+        else:
+            has_failure_signal = True
     explicit_full_verification = bool(
         _FULL_VERIFY_DEMAND_RE.search(turn_user_text or '') or _FULL_VERIFY_DEMAND_RE.search(user_goal or '')
     )
@@ -6396,9 +6408,12 @@ def _audit_closing_reply(
         'pure_query': pure_query,
         'discussion_or_planning': discussion_or_planning,
         'heavy_delivery_request': heavy_delivery_request,
+        'has_evidenced_heavy_delivery': bool(signals['heavy_ops_evidenced']),
         'heavy_delivery': final_gate.has_heavy_delivery_signal(
             turn_user_prompt=stripped_turn_text, user_goal=user_goal, draft=draft, pure_query=pure_query,
         ),
+        'has_skip_or_warning_signal': signals['has_skip_or_warning_signal'],
+        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims),
         'explicit_closing_request': explicit_closing_request,
         'claims_completion': bool(_COMPLETION_CLAIM_RE.search(_UNFINISHED_CLAIM_RE.sub('', draft))),
         'changed_file_count': changed_file_count,
@@ -6415,6 +6430,12 @@ def _audit_closing_reply(
     if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
         return None
 
+    tier_reason = gate_mode
+    if hasattr(final_gate, 'explain_gate_mode'):
+        explained_mode, reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
+        if explained_mode == gate_mode:
+            tier_reason = reason
+
     # A direct @role turn may have produced the evidence before the closing turn.
     # Recover it only after the current-turn trigger decision.
     if not receipts and any(item['required'] and item['status'] in ('pending', 'failed') for item in active_items):
@@ -6425,7 +6446,7 @@ def _audit_closing_reply(
             if (entry['entry_kind'] == 'role_reply' and entry['role_id'] is not None
                     and not is_coordinator_planning_reply(entry['role_id'], meta)
                     and not meta.get('imported_baseline')):
-                receipts.append(_gate_receipt(entry))
+                receipts.append(_gate_receipt(entry, roles.get(entry['role_id'])))
                 if len(receipts) == 6:
                     break
         receipts.reverse()
@@ -6434,13 +6455,12 @@ def _audit_closing_reply(
                 stripped_turn_text, user_goal, executed_delivery=True,
             )
 
-    target = final_gate.resolve_gate_target(
-        team_cfg, cwd, coordinator_host=result['reply_meta'].get('host'), gate_mode=gate_mode,
-    )
+    coordinator_host = result['reply_meta'].get('host')
+    target = final_gate.resolve_gate_target(team_cfg, cwd, coordinator_host=coordinator_host, gate_mode=gate_mode)
     audit_meta = {
         'round': round_number, 'max_rejections': gate_cfg['max_rejections'],
         'model': target['model'], 'effort': target['effort'], 'host': target['host'],
-        'gate_tier': target.get('gate_tier', gate_mode),
+        'gate_tier': target.get('gate_tier', gate_mode), 'tier_reason': tier_reason,
         'same_family_fallback': target['same_family_fallback'],
     }
     teams.update_team_state(
@@ -6451,37 +6471,43 @@ def _audit_closing_reply(
     )
     board.bump_event_seq()
     evaluate = final_gate.evaluate
-    params = inspect.signature(evaluate).parameters
-    accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
-    gate_options = {}
-    if 'prior_gate_anchors' in params or accepts_kwargs:
-        gate_options['prior_gate_anchors'] = prior_gate_anchors
-    if 'worktree_deploy_deferred' in params or accepts_kwargs:
-        from tatai.web.handlers.worktree import bound_worktree
+    gate_diagnostics = {}
+    gate_options = {
+        key: value for key, value in {
+            'gate_tier': gate_mode,
+            'coordinator_host': coordinator_host,
+            'diagnostics': gate_diagnostics,
+            'prior_gate_anchors': prior_gate_anchors,
+        }.items()
+        if _accepts_kwarg(evaluate, key)
+    }
+    from tatai.web.handlers.worktree import bound_worktree
 
-        checkout = bound_worktree(board, root_sid)
-        if checkout and checkout['managed_by_tower'] and cwd and (
-            Path(cwd).resolve().is_relative_to(Path(checkout['worktree_path']).resolve())
-            and checkout['worktree_path'] != checkout['repo_root']
-        ):
-            gate_options.update(worktree_deploy_deferred=True, worktree_context={
+    checkout = bound_worktree(board, root_sid)
+    worktree_deferred = bool(
+        checkout and checkout['managed_by_tower'] and cwd
+        and Path(cwd).resolve().is_relative_to(Path(checkout['worktree_path']).resolve())
+        and checkout['worktree_path'] != checkout['repo_root']
+    )
+    if worktree_deferred:
+        if _accepts_kwarg(evaluate, 'worktree_deploy_deferred'):
+            gate_options['worktree_deploy_deferred'] = True
+        if _accepts_kwarg(evaluate, 'worktree_context'):
+            gate_options['worktree_context'] = {
                 'branch': checkout['branch_name'], 'worktree_path': checkout['worktree_path'],
                 'target_branch': checkout['meta'].get('default_target_branch'), 'repo_root': checkout['repo_root'],
-            })
-    if ('prior_verified_tree_snapshot' in params or accepts_kwargs) and _accepts_kwarg(
-        evaluate, 'prior_verified_tree_snapshot',
-    ):
-        if prior_snap_matches:
-            gate_options['prior_verified_tree_snapshot'] = {
-                'head_sha': last_snap.get('head_sha') or '',
-                'tree_sha': last_snap.get('tree_sha') or '',
-                'passed_gate_seq': last_snap.get('passed_gate_seq'),
-                'passed_summary': last_snap.get('passed_summary') or '',
-                'passed_receipts': list(last_snap.get('passed_receipts') or ()),
-                'commit_only_closeout': turn_committed,
-                'accepted_by_user': bool(last_snap.get('accepted_by_user')),
-                'accept_note': last_snap.get('accept_note') or '',
             }
+    if prior_snap_matches and _accepts_kwarg(evaluate, 'prior_verified_tree_snapshot'):
+        gate_options['prior_verified_tree_snapshot'] = {
+            'head_sha': last_snap.get('head_sha') or '',
+            'tree_sha': last_snap.get('tree_sha') or '',
+            'passed_gate_seq': last_snap.get('passed_gate_seq'),
+            'passed_summary': last_snap.get('passed_summary') or '',
+            'passed_receipts': list(last_snap.get('passed_receipts') or ()),
+            'commit_only_closeout': turn_committed,
+            'accepted_by_user': bool(last_snap.get('accepted_by_user')),
+            'accept_note': last_snap.get('accept_note') or '',
+        }
     audit = evaluate(
         target, cwd, user_goal=user_goal, items=active_items, receipts=receipts,
         workspace_status=[
@@ -6494,6 +6520,18 @@ def _audit_closing_reply(
     )
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
+    audit_meta.update({
+        key: gate_diagnostics[key] for key in (
+            'duration_ms', 'prompt_chars', 'guidance_chars', 'ledger_chars', 'active_rule_packs',
+            'attempt_count', 'fallback_used', 'fallback_target', 'timed_out', 'error_detail_tail',
+        ) if key in gate_diagnostics
+    })
+    audit_meta['eval_snapshot'] = {
+        'draft_excerpt': final_gate._clip_head_tail(draft, 1200),
+        'receipt_count': len(receipts),
+        'changed_file_count': changed_file_count if changed_file_count is not None else len(attributed_changed_files),
+        'worktree_deploy_deferred': worktree_deferred,
+    }
     last_rejection = next((
         entry for entry in reversed(entries) if entry['entry_kind'] == 'gate'
         and entry['meta'].get('gate_verdict') == 'REJECT'
@@ -6660,14 +6698,22 @@ def _audit_closing_reply(
     return audit_meta
 
 
-def _gate_receipt(entry):
+def _gate_receipt(entry, role=None):
     meta = entry.get('meta') or {}
+    receipt_meta = {key: meta[key] for key in (
+        'action_mode', 'permission_mode', 'review_gate', 'worker_error', 'verdict', 'step_status',
+    ) if key in meta}
+    for key in ('permission_mode', 'review_gate'):
+        if key not in receipt_meta and key in (role or {}):
+            receipt_meta[key] = role[key]
     receipt = {
         'role': entry['role_id'],
         'seq': entry['seq'],
         'reply': entry['text'],
         'changed_files': _step_changed_files(meta),
     }
+    if receipt_meta:
+        receipt['meta'] = receipt_meta
     for out_key, candidates in (
         ('host', ('to_host', 'host')),
         ('model', ('effective_model', 'model')),
@@ -9005,6 +9051,15 @@ def start_team_turn(
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
+            if ((user_meta or {}).get('internal_worktree_task') == 'resolve_conflict'
+                    or req_id.startswith('worktree_conflict_')):
+                cfg = deepcopy(cfg)
+                fg = cfg.get('final_gate')
+                cfg['final_gate'] = {**(fg if isinstance(fg, dict) else {}), 'enabled': False}
+                if isinstance(cfg.get('roles'), list):
+                    for r in cfg['roles']:
+                        if isinstance(r, dict):
+                            r['review_gate'] = False
             cur_roles = teams.active_roles(cfg) or roles
             st = fresh_info['state'] or {}
             mentioned_role, stripped_prompt = teams.parse_user_mention(clean_text, cur_roles)

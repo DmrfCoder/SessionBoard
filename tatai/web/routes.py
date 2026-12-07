@@ -31,7 +31,7 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import worktree_integrator
+from tatai.core import archive_bridge, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -72,6 +72,7 @@ _LOG = logging.getLogger(__name__)
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 MESSAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
 DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
@@ -989,6 +990,31 @@ def get_quota_usage(self, path, match):
     self.send_json(200, report)
 
 
+def get_archive_binding(self, path, match):
+    from tatai.core import teams
+
+    if self.current_principal().kind == 'share_guest':
+        self.send_json(403, {'error': 'forbidden'})
+        return
+
+    session_id = match.group(1)
+    with self.server.lock:
+        task = self.server.sessions.get(session_id)
+        if task is not None:
+            task = dict(task)
+    if (task and task.get('is_repo_integrator')) or worktree_integrator.integrator_row(self.server, session_id):
+        self.send_json(200, {'ok': True, 'bound': False, 'binding': None})
+        return
+    if task is None and not teams.has_team_history(session_id):
+        self.send_json(404, {'error': 'task not observed'})
+        return
+
+    aliases = (teams.resolve_single_model_target(session_id), (task or {}).get('native_session_id'))
+    candidates = tuple(dict.fromkeys(sid for sid in aliases if sid and sid != session_id))
+    binding = archive_bridge.fetch_session_binding(session_id, candidate_ids=candidates)
+    self.send_json(200, {'ok': True, 'bound': binding is not None, 'binding': binding})
+
+
 def get_messages(self, path, match):
     from tatai.core import teams
 
@@ -1861,6 +1887,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/aiden-usage-limits', get_aiden_usage_limits),
     (lambda path: path == '/api/quota-usage', get_quota_usage),
     (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
+    (lambda path: ARCHIVE_BINDING_PATH_RE.fullmatch(path), get_archive_binding),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),

@@ -404,8 +404,8 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_failure_signal=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, previous_rejection=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, explicit_full_verification=True)), 'full')
-        # Cleanly reviewed + verified heavy delivery downgrades to 'light' unless missing review or high-risk unmet items
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'light')
+        # Heavy delivery requires full review even with independent review and passing verification.
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'full')
         self.assertEqual(
             final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True, has_independent_review=False)),
             'full',
@@ -419,7 +419,7 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         )
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=three_unmet)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_failure_signal=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'light')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'full')
         self.assertEqual(
             final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True, has_passing_verification=False)),
             'full',
@@ -453,9 +453,9 @@ class LayeredVerifyUnitTests(unittest.TestCase):
             'full',
         )
 
-        # resolve_gate_target steps down effort to 'medium' on light tier and sets gate_tier
+        # Light gates use low effort on Codex and Claude, and medium on Antigravity.
         target_light = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
-        self.assertEqual(target_light['effort'], 'medium')
+        self.assertEqual(target_light['effort'], 'low')
         self.assertEqual(target_light['gate_tier'], 'light')
         self.assertEqual(target_light['model'], 'gpt-6.2-sol')
 
@@ -466,14 +466,25 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(target_agy_light['model'], 'gemini-4-neon-medium')
         self.assertEqual(target_agy_light['gate_tier'], 'light')
 
+        agy_cfg['final_gate']['model'] = 'gemini-4-neon-xhigh'
+        self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='light')['model'],
+                         'gemini-4-neon-medium')
+        self.assertEqual(final_gate.resolve_gate_target(agy_cfg, '/unused', gate_mode='full')['model'],
+                         'gemini-4-neon-xhigh')
+
+        claude_cfg = json.loads(json.dumps(cfg))
+        claude_cfg['final_gate'].update(host='claude', effort='high')
+        self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='light')['effort'], 'low')
+        self.assertEqual(final_gate.resolve_gate_target(claude_cfg, '/unused', gate_mode='full')['effort'], 'high')
+
         target_default_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
         self.assertEqual(target_default_full['effort'], 'medium')
         self.assertEqual(target_default_full['gate_tier'], 'full')
 
         xhigh_cfg = json.loads(json.dumps(cfg))
         xhigh_cfg['final_gate']['effort'] = 'xhigh'
-        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='light')['effort'], 'medium')
-        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode=large_mode)['effort'], 'medium')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='light')['effort'], 'low')
+        self.assertEqual(final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode=large_mode)['effort'], 'low')
         target_full = final_gate.resolve_gate_target(xhigh_cfg, '/unused', gate_mode='full')
         self.assertEqual(target_full['effort'], 'xhigh')
         self.assertEqual(target_full['gate_tier'], 'full')
@@ -967,7 +978,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         self.assertFalse(any(e['entry_kind'] == 'gate' for e in entries))
 
     def test_e2e_medium_fix_uses_light_gate_and_explicit_full_or_failure_uses_full_gate(self):
-        # 1) Medium 3-file edit -> light gate (effort='medium', gate_tier='light')
+        # 1) Medium 3-file edit -> light gate (effort='low', gate_tier='light')
         sid_med = '2b000011-0000-4000-8000-000000000011'
         self._init_session(sid_med)
         lead_calls_med = {'n': 0}
@@ -992,13 +1003,13 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
 
         gate_eval.assert_called_once()
         target_med = gate_eval.call_args.args[0]
-        self.assertEqual(target_med['effort'], 'medium')
+        self.assertEqual(target_med['effort'], 'low')
         self.assertEqual(target_med['gate_tier'], 'light')
         gate_entries_med = [e for e in teams.list_ledger_entries(sid_med) if e['entry_kind'] == 'gate']
         self.assertEqual(gate_entries_med[-1]['meta']['gate_tier'], 'light')
 
         # 2) Reset repo clean, then run trivial 1-file fix where worker receipt has failure signal -> full gate!
-        # With explicit xhigh config, full preserves xhigh while light caps to medium.
+        # With explicit xhigh config, full preserves xhigh while light uses low.
         _git(self.repo, 'checkout', '--', '.')
         sid_fail = '2b000012-0000-4000-8000-000000000012'
         cfg_fail = teams.daily_dev_preset()
@@ -1027,7 +1038,7 @@ class LayeredVerifyOrchestratorTests(unittest.TestCase):
         target_fail = gate_eval_fail.call_args.args[0]
         self.assertEqual(target_fail['effort'], 'xhigh')
         self.assertEqual(target_fail['gate_tier'], 'full')
-        self.assertEqual(final_gate.resolve_gate_target(cfg_fail, str(self.repo), gate_mode='light')['effort'], 'medium')
+        self.assertEqual(final_gate.resolve_gate_target(cfg_fail, str(self.repo), gate_mode='light')['effort'], 'low')
 
         # 3) Trivial 1-file fix where user explicitly demands full regression -> full gate with default medium effort!
         _git(self.repo, 'checkout', '--', '.')
@@ -2394,6 +2405,72 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
             )
         self.assertIsNotNone(meta_pre)
         self.assertEqual(meta_pre['gate_tier'], 'full')
+
+    def test_audit_closing_reply_persists_fail_up_diagnostics_and_eval_snapshot(self):
+        from tatai.web.handlers import worktree
+
+        cfg = teams.tiered_dev_preset()
+        lead = next(role for role in teams.active_roles(cfg) if role['id'] == cfg['coordinator_role'])
+        goal = '修复登录'
+        cases = (
+            ('2 skipped: 移动端用例未实测', '已完成修改。', 'fail_up_skip_or_warning'),
+            ('事后复检 /health 返回 HTTP 200', '已完成上线部署。', 'fail_up_unbacked_heavy_claim'),
+            ('专职回执：云端部署成功，退出码 0', '已完成修改。', 'fail_up_heavy_delivery'),
+        )
+        for index, (receipt, closing, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                sid = f'89d58c1d-0000-4000-8000-00000000028{index}'
+                self._init_session(sid, cfg)
+                start_seq = teams.append_ledger_entry(sid, 'user', goal)
+                teams.append_ledger_entry(
+                    sid, 'role_reply', receipt, role_id='1-2',
+                    meta={'action_mode': 'ops', 'permission_mode': 'standard', 'changed_files': ['mod0.py']},
+                )
+                draft = f'原稿开头。{closing}' + '详情' * 700 + '原稿结尾。'
+                checkout = {
+                    'managed_by_tower': True, 'worktree_path': str(self.repo),
+                    'repo_root': str(self.root / 'fictional-main'), 'branch_name': 'tower/test',
+                    'meta': {'default_target_branch': 'main'},
+                }
+
+                def command(target, cwd, temp, prompt):
+                    return ['cli'], prompt, None
+
+                def process(command, *, cwd, env, prompt, timeout, stop_event):
+                    self.assertEqual(timeout, final_gate.FULL_GATE_TIMEOUT)
+                    raise final_gate.GateProcessError('退出码 1', stderr_tail='终验诊断')
+
+                with patch.object(worktree, 'bound_worktree', return_value=checkout), \
+                        patch.object(team_orchestrator, '_measure_turn_change_scope', return_value=(1, 3)), \
+                        patch.object(final_gate, '_gate_command', side_effect=command), \
+                        patch.object(final_gate, '_run_process', side_effect=process), \
+                        patch.object(final_gate, 'evaluate', wraps=final_gate.evaluate) as evaluate:
+                    audit = team_orchestrator._audit_closing_reply(
+                        self.board, sid, cfg, lead, {'clean_reply': draft, 'reply_meta': {'host': 'antigravity'}},
+                        cfg['final_gate'], str(self.repo), user_goal=goal, turn_user_text=goal,
+                        turn_start_seq=start_seq, initial_workspace={}, round_number=1, stop_event=None,
+                    )
+
+                self.assertEqual(evaluate.call_args.kwargs['gate_tier'], 'full')
+                self.assertEqual(evaluate.call_args.kwargs['coordinator_host'], 'antigravity')
+                self.assertNotIn('timeout', evaluate.call_args.kwargs)
+                state = teams.get_team_session(sid)['state']['final_gate_state']
+                ledger, = [entry['meta'] for entry in teams.list_ledger_entries(sid) if entry['entry_kind'] == 'gate']
+                for persisted in (audit, state, ledger):
+                    self.assertEqual(persisted['gate_verdict'], 'ERROR')
+                    self.assertEqual(persisted['tier_reason'], reason)
+                    self.assertIsInstance(persisted['duration_ms'], int)
+                    self.assertIn('worktree_deferred', persisted['active_rule_packs'])
+                    self.assertIn('终验诊断', persisted['error_detail_tail'])
+                    self.assertEqual(persisted['attempt_count'], 1)
+                    self.assertFalse(persisted['timed_out'])
+                    snapshot = persisted['eval_snapshot']
+                    self.assertEqual(len(snapshot['draft_excerpt']), 1200)
+                    self.assertTrue(snapshot['draft_excerpt'].startswith('原稿开头。'))
+                    self.assertTrue(snapshot['draft_excerpt'].endswith('原稿结尾。'))
+                    self.assertEqual(snapshot['receipt_count'], 1)
+                    self.assertEqual(snapshot['changed_file_count'], 1)
+                    self.assertTrue(snapshot['worktree_deploy_deferred'])
 
     def test_audit_closing_reply_cross_turn_acceptance_isolation(self):
         cfg = teams.tiered_dev_preset()

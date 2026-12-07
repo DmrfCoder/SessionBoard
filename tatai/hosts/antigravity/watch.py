@@ -198,6 +198,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if not existing_row.get('is_team_worker'):
                     existing_row['is_team_worker'] = True
                     changed = True
+            elif existing_row is not None and existing_row.get('is_team_worker'):
+                from tatai.core import worktree_integrator
+
+                if existing_row.get('worktree_deploy_source') or worktree_integrator.integrator_parent(board, sid):
+                    existing_row.pop('is_team_worker', None)
+                    changed = True
             if observed_sessions.is_ignored_background_session(
                 existing_row,
                 title=item.get('title'),

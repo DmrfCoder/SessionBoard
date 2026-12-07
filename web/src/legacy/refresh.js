@@ -149,6 +149,7 @@ async function refreshOnce(expectedEpoch){
     }else{
       renderList();
       showTask();
+      if(selected&&!draft&&typeof refreshArchiveBinding==='function')void refreshArchiveBinding();
       if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
       const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
