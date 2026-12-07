@@ -221,7 +221,7 @@ class AntigravityHttpTests(unittest.TestCase):
         sys_msg = inject_steps[0]['systemMessage']
         self.assertIn('顺便补上单元测试', sys_msg['systemMessage'])
         self.assertIn('已完成单元测试补充与验证', sys_msg['systemMessage'])
-        self.assertIn('顺便补上单元测试', sys_msg['metadata']['user_markdown'])
+        self.assertNotIn('metadata', sys_msg)
 
         # Next Desktop App prompt has no duplicate injection
         next_app = self.hook('PreInvocation', invocationNum=3)

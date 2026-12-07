@@ -1360,18 +1360,10 @@ class AntigravityHandlers:
                     anchor = goal_anchor.consume_high_watermark_prompt(paths.DATA_DIR, sid, path)
             contexts = [value for value in (anchor, delta) if value and value['system_message']]
             if contexts:
-                user_markdown = '\n\n'.join(
-                    value['user_markdown']
-                    for value in contexts
-                    if isinstance(value.get('user_markdown'), str) and value['user_markdown'].strip()
-                )
-                sys_msg = {
-                    'systemMessage': '\n\n'.join(value['system_message'] for value in contexts),
-                }
-                if user_markdown:
-                    sys_msg['metadata'] = {'user_markdown': user_markdown}
+                # Antigravity's protobuf scrubber panics on systemMessage.metadata.
+                message = '\n\n'.join(value['system_message'] for value in contexts)
                 return ({
-                    'injectSteps': [{'systemMessage': sys_msg}],
+                    'injectSteps': [{'systemMessage': {'systemMessage': message}}],
                 }, None, False, None)
             return ({}, None, False, None)
         if name in {'PostInvocation', 'PostToolUse'}:

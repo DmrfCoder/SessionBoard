@@ -428,7 +428,7 @@ class GoalAnchorHookTests(unittest.TestCase):
             context = hook['output']['injectSteps'][0]['systemMessage']
             self.assertIn('CLI 增量', context['systemMessage'])
             self.assertIn('验收刘佳会话', context['systemMessage'])
-            self.assertIn('CLI 提示', context['metadata']['user_markdown'])
+            self.assertNotIn('metadata', context)
             self.assertNotIn('injectSteps', self.hook('PreInvocation', transcriptPath=str(transcript))['output'])
 
             sync_antigravity_sessions(self.board, gemini_home=gemini)
