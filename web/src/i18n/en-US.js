@@ -1,4 +1,15 @@
 export const EN_US = {
+  integratorDock: {
+    title: 'Integration & release',
+    expand: 'Expand integration and release',
+    collapse: 'Collapse integration and release',
+    blocked: 'Blocked · {count}',
+    deploying: 'Deploying · {count}',
+    queued: 'Queued · {count}',
+    pendingMerge: 'To merge · {count}',
+    pendingDeploy: 'To deploy · {count}',
+    idle: 'All idle',
+  },
   sidebar: {
     searchPlaceholder: 'Search title, messages, project, or ID (/)',
     searchMessagesLoading: 'Searching messages…',

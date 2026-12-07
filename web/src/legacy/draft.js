@@ -36,8 +36,9 @@ function applyPendingNewSessions(serverList,{scope=pendingNewSessionScope(),auth
 
 function renderPendingNewSessions(){
   const total=$('total'),running=$('running');
-  if(total)total.textContent=tasks.length;
-  if(running)running.textContent=tasks.filter(task=>task.status==='running'||task.status==='launching'||task.is_draft_creating).length;
+  const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
+  if(total)total.textContent=ordinary.length;
+  if(running)running.textContent=ordinary.filter(task=>task.status==='running'||task.status==='launching'||task.is_draft_creating).length;
   if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
   if(typeof renderList==='function')renderList(false,true)
 }

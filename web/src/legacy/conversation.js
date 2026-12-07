@@ -264,7 +264,8 @@ let pendingWorktreeBatch=null;
 
 function openWorktreeBatch(sessionId,batchId,batchSeq){
   pendingWorktreeBatch=batchId||batchSeq?{sessionId,batchId,batchSeq,epoch:worktreeEpoch()}:null;
-  navigateToTask(sessionId)
+  navigateToTask(sessionId);
+  if(typeof revealIntegratorDock==='function')revealIntegratorDock(sessionId)
 }
 
 function scrollToPendingWorktreeBatch(){

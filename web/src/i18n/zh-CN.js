@@ -3,6 +3,17 @@
 // (e.g. en-US) can drop in without touching rendering code.
 
 export const ZH_CN = {
+  integratorDock: {
+    title: '集成与发布',
+    expand: '展开集成与发布',
+    collapse: '收起集成与发布',
+    blocked: '{count} 个受阻',
+    deploying: '{count} 个发布中',
+    queued: '{count} 个排队',
+    pendingMerge: '待合回 {count}',
+    pendingDeploy: '待部署 {count}',
+    idle: '全部空闲',
+  },
   common: {
     all: '全部',
     close: '关闭',

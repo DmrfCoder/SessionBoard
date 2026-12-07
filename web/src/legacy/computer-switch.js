@@ -521,8 +521,9 @@ function handleComputerSwitched(detail){
       searchToggle.classList?.toggle?.('has-query',!!taskSearchQuery.trim());
     }
     const totalEl=$('total'),runEl=$('running');
-    if(totalEl)totalEl.textContent=String(tasks.length);
-    if(runEl)runEl.textContent=String(tasks.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
+    const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
+    if(totalEl)totalEl.textContent=String(ordinary.length);
+    if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
     selected=null;
     listSignature='';
     renderList();

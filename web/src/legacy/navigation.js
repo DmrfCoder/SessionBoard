@@ -160,7 +160,10 @@ function initNavigation(){
   const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
   if(!initialId&&!mobile&&Array.isArray(tasks)&&tasks.length){
     const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
-    initialId=(pref&&tasks.some(x=>x&&x.session_id===pref))?pref:(tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null);
+    initialId=pref&&tasks.some(x=>x&&x.session_id===pref)?pref:(
+      tasks.find(x=>x&&!x.board_archived&&x.is_repo_integrator!==true)?.session_id||
+      tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null
+    );
   }
   const detailUrl=location.pathname+location.search;
   if(initialId&&mobile&&!preservedFromList){
