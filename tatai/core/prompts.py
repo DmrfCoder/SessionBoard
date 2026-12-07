@@ -19,25 +19,34 @@ _WORKTREE_PREFIX_RE = re.compile(
     rf'|{re.escape(worktree_guard.MAIN_READONLY_REASON)}(?:。{_LINE_END}|(?=[ \t]*\r?\n))',
     re.DOTALL | re.MULTILINE,
 )
+_WORKTREE_TITLE_CONTEXT_RE = re.compile(
+    re.escape(worktree_guard.WORKTREE_CONTEXT_MARKER) + r'\s+' + re.escape(worktree_guard.WORKTREE_CONTEXT_INTRO)
+)
+
+
+def _strip_worktree_prefixes(text):
+    while prefix := _WORKTREE_PREFIX_RE.match(text.lstrip()):
+        text = prefix.string[prefix.end():].lstrip()
+    return text
 
 
 def strip_prompt_prefixes(text):
-    """Peel off Tower's leading Worktree blocks, then the desktop workspace wrapper."""
-    while prefix := _WORKTREE_PREFIX_RE.match(text.lstrip()):
-        text = prefix.string[prefix.end():].lstrip()
-    return WORKSPACE_PREFIX_RE.sub('', text, count=1)
+    """Peel off Tower's Worktree blocks on either side of the desktop workspace wrapper."""
+    text = _strip_worktree_prefixes(text)
+    if workspace := WORKSPACE_PREFIX_RE.match(text):
+        text = _strip_worktree_prefixes(text[workspace.end():])
+    return text
 
 
 def clean_automatic_title(title):
     """Clean host-generated labels, including historical titles clipped inside the injection."""
     if not isinstance(title, str):
         return ''
-    title = title.strip()
-    cleaned = strip_prompt_prefixes(title).strip()
-    context_start = worktree_guard.WORKTREE_CONTEXT_MARKER + '\n' + worktree_guard.WORKTREE_CONTEXT_INTRO
-    if (cleaned == worktree_guard.WORKTREE_CONTEXT_MARKER or cleaned.startswith(context_start)
-            or (cleaned.startswith(worktree_guard.WORKTREE_DEPLOY_NOTICE)
-                and worktree_guard.WORKTREE_DEPLOY_CONSTRAINT.startswith(cleaned))):
+    cleaned = strip_prompt_prefixes(title.strip()).strip()
+    probe = re.sub(r'(?:…|\.{3})$', '', cleaned).rstrip()
+    if (probe == worktree_guard.WORKTREE_CONTEXT_MARKER or _WORKTREE_TITLE_CONTEXT_RE.match(probe)
+            or (probe.startswith(worktree_guard.WORKTREE_DEPLOY_INTRO)
+                and worktree_guard.WORKTREE_DEPLOY_CONSTRAINT.startswith(probe))):
         return ''
     return cleaned
 

@@ -53,6 +53,20 @@ class WorktreePromptDisplayTest(unittest.TestCase):
         self.assertEqual(presented_prompt('  \n' + readonly + legacy + legacy + WORKSPACE + confirmation),
                          (USER_TEXT, None, 'preview', []))
 
+    def test_worktree_constraints_after_the_workspace_prefix_are_hidden(self):
+        deployment = worktree_deploy_prompt(USER_TEXT, RECORD)
+        for raw in (WORKSPACE + deployment, antigravity_worktree_prompt(WORKSPACE + deployment, RECORD)):
+            with self.subTest(raw=raw):
+                self.assertEqual(presented_prompt(raw), (USER_TEXT, None, None, []))
+                self.assertEqual(editable_prompt(raw), USER_TEXT)
+                self.assertEqual(antigravity_sessions._clean_board_title(raw), '修改筛选交互')
+
+    def test_workspace_prefix_is_removed_once_and_worktree_quotes_are_preserved(self):
+        quoted_notice = '请解释下面的规则\n\n' + worktree_guard.WORKTREE_DEPLOY_CONSTRAINT
+        body = WORKSPACE + quoted_notice
+        raw = WORKSPACE + worktree_guard.WORKTREE_DEPLOY_CONSTRAINT + '\n\n' + body
+        self.assertEqual(presented_prompt(raw), (body, None, None, []))
+
     def test_user_worktree_discussion_and_quoted_rules_remain_visible(self):
         outer = antigravity_worktree_prompt(USER_TEXT, RECORD).removesuffix(USER_TEXT)
         generated = outer.rstrip()
@@ -89,3 +103,22 @@ class WorktreePromptDisplayTest(unittest.TestCase):
             self.assertEqual(claude_sessions.desktop_metadata(temp)[native]['title'], USER_TEXT)
             path.write_text(json.dumps({'cliSessionId': native, 'title': raw[:120]}), encoding='utf-8')
             self.assertNotIn('title', claude_sessions.desktop_metadata(temp)[native])
+
+    def test_automatic_titles_hide_short_ellipsis_and_flattened_worktree_prefixes(self):
+        deployment = worktree_deploy_prompt(USER_TEXT, RECORD)
+        context = antigravity_worktree_prompt(USER_TEXT, RECORD)
+        for title in (deployment[:80], deployment[:95] + '…', deployment[:120] + '...',
+                      ' '.join(context.splitlines())[:120]):
+            with self.subTest(title=title):
+                self.assertEqual(clean_automatic_title(title), '')
+
+    def test_automatic_titles_preserve_worktree_discussion_and_ellipsis(self):
+        intro = '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
+        for title in (
+            intro + '这个解释对吗？…',
+            intro + '怎样核对这条规则...',
+            '讨论 <tower-worktree-context> 本会话在 Tower Git Worktree 隔离目录里执行吗？',
+            '<tower-worktree-context> 这个标签会出现在哪里？',
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(clean_automatic_title(title), title)

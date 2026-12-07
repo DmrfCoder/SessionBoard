@@ -14,8 +14,8 @@ DEPLOY_HANDOFF_GUIDANCE = (
     f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
     '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
 )
-WORKTREE_DEPLOY_NOTICE = (
-    '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
+WORKTREE_DEPLOY_INTRO = '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
+WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
     '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
     '部署由 Tower 在合回后基于主仓目录接力。'
 )
