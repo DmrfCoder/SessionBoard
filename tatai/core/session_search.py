@@ -35,11 +35,17 @@ _PROTOCOL_TAG = re.compile(
 )
 
 
-def is_visible_session(board, task, continuation_ids, hidden_workers):
+def is_visible_session(board, task, continuation_ids, hidden_workers, hidden_deploys=None):
+    if hidden_deploys is None:
+        from tatai.web.handlers.worktree import hidden_deploy_session_ids
+        hidden_deploys = hidden_deploy_session_ids(board)
     sid = task['session_id']
     return (
         sid not in continuation_ids
         and sid not in hidden_workers
+        and sid not in hidden_deploys
+        and task.get('launch_id') not in hidden_deploys
+        and not task.get('worktree_deploy_source')
         and not task.get('is_team_worker')
         and not observed_sessions.is_ignored_background_session(task)
         and (task.get('observed_by_board') or task.get('created_by_board')
@@ -48,12 +54,15 @@ def is_visible_session(board, task, continuation_ids, hidden_workers):
 
 
 def _visible_sessions(board, include_archived):
+    from tatai.web.handlers.worktree import hidden_deploy_session_ids
+
     continuation_ids = cli_continuations.all_child_ids()
     hidden_workers = teams.all_hidden_worker_session_ids()
     with board.lock:
+        hidden_deploys = hidden_deploy_session_ids(board)
         snapshot = SimpleNamespace(sessions={sid: dict(task) for sid, task in board.sessions.items()})
         candidates = [task for task in snapshot.sessions.values()
-                      if is_visible_session(board, task, continuation_ids, hidden_workers)]
+                      if is_visible_session(board, task, continuation_ids, hidden_workers, hidden_deploys)]
         archives = dict(board.archived_sessions)
     visible = []
     for task in candidates:

@@ -29,6 +29,11 @@ class Element {
   }
 
   get childNodes() { return this.children; }
+  get firstChild() { return this.children[0] || null; }
+  get nextSibling() {
+    const siblings = this.parentNode?.children;
+    return siblings?.[siblings.indexOf(this) + 1] || null;
+  }
   get options() { return this.children; }
   get textContent() { return this.text + this.children.map(node => node.textContent).join(''); }
   set textContent(text) { this.text = String(text); this.children = []; }
@@ -38,11 +43,29 @@ class Element {
     this.attributes[name] = String(value);
   }
   addEventListener(name, handler) { this.listeners[name] = handler; }
-  append(...nodes) { this.children.push(...nodes); }
+  append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+  prepend(...nodes) { const first = this.firstChild; for (const node of nodes) this.insertBefore(node, first); }
+  insertBefore(node, reference) {
+    node.remove();
+    node.parentNode = this;
+    this.children.splice(reference ? this.children.indexOf(reference) : this.children.length, 0, node);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const siblings = this.parentNode.children;
+    const index = siblings.indexOf(this);
+    if (index !== -1) siblings.splice(index, 1);
+    this.parentNode = null;
+  }
   add(option) { this.append(option); }
-  replaceChildren(...nodes) { this.children = nodes; this.text = ''; }
+  replaceChildren(...nodes) {
+    for (const child of [...this.children]) child.remove();
+    this.text = '';
+    this.append(...nodes);
+  }
   contains(element) { return this === element || this.children.some(node => node.contains(element)); }
   fire(event) { return this.listeners[event](); }
+  querySelector(selector) { return this.findAll(matchesClass(selector.slice(1)))[0] || null; }
 
   findAll(predicate) {
     return this.children.flatMap(node => [
@@ -189,7 +212,7 @@ test('a running session saves its own switch, disables it in flight, and rolls b
   assert.equal(checkbox().checked, false);
   assert.equal(checkbox().disabled, false);
   assert.match(detail.textContent, /已关闭本会话的自动合回/);
-  assert.match(detail.textContent, /已自动合回 main/);
+  assert.match(detail.textContent, /已合回 main/);
 
   checkbox().checked = true;
   const failed = checkbox().fire('change');
@@ -215,8 +238,9 @@ test('managed Worktree shows merging, merged, and blocked results, with literal 
   assert.match(detail.textContent, /正在自动合回 main…/);
   assert.equal(detail.findAll(withText('button', '合并回主仓'))[0].disabled, true);
   render('merged');
-  assert.match(detail.textContent, /已自动合回 main/);
-  for (const label of ['查看 Diff', '合并回主仓', '清理隔离目录']) {
+  assert.match(detail.textContent, /已合回 main/);
+  assert.equal(detail.findAll(withText('button', '合并回主仓')).length, 0);
+  for (const label of ['查看 Diff', '基于主分支部署', '清理隔离目录']) {
     assert.equal(detail.findAll(withText('button', label))[0].disabled, false);
   }
   const filename = '<img src=x onerror=alert(1)>.js';
@@ -279,6 +303,42 @@ test('auto-merge queue and automatic conflict resolution show progress without d
   assert.equal(withoutCount.textContent, '检测到与 release/current 冲突，已自动派发解冲突并复测');
 });
 
+test('busy auto-merge banners name the first peer and only link to a visible session', () => {
+  const parent = {session_id: 'deploy-parent', title: '<img src=x onerror=alert(1)>'};
+  const task = {
+    session_id: 'waiting-worktree',
+    worktree: {managed_by_tower: true, status: 'active'},
+  };
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  const selections = [];
+  context.select = (...args) => selections.push(args);
+  const buttons = () => detail.findAll(withText('button', '查看占用会话'));
+  for (const state of ['queued', 'blocked']) {
+    const role = state === 'queued' ? 'status' : 'alert';
+    task.worktree.auto_merge = {
+      state, blocker: 'main_checkout_busy', target_branch: 'main',
+      message: '主干忙碌（占用会话「' + parent.title + '」）',
+      busy_sessions: [{...parent, status: 'running'}],
+    };
+    context.renderWorktreeDetail(task);
+    const explanation = detail.findAll(node => node.attributes.role === role)[0];
+    assert.equal(explanation.textContent.split(parent.title).length, 2);
+    assert.equal(explanation.findAll(node => node.tagName === 'img').length, 0);
+    assert.equal(buttons().length, 0);
+
+    context.tasks.push(parent);
+    context.renderWorktreeDetail(task);
+    assert.equal(buttons().length, 1);
+    const button = buttons()[0];
+    button.fire('click');
+    context.tasks.pop();
+    button.fire('click');
+    context.renderWorktreeDetail(task);
+    assert.equal(buttons().length, 0);
+  }
+  assert.deepEqual(selections, [[parent.session_id, true], [parent.session_id, true]]);
+});
+
 test('deferred deployment is explained before merge and replaced by the handoff result', () => {
   const command = 'make deploy TOKEN=<sensitive>';
   const task = {
@@ -292,7 +352,7 @@ test('deferred deployment is explained before merge and replaced by the handoff 
   assert.ok(!detail.textContent.includes(command));
   const autoMerge = task.worktree.auto_merge = {state: 'merged', target_branch: 'main'};
   render();
-  assert.match(detail.textContent, /已自动合回 main/);
+  assert.match(detail.textContent, /已合回 main/);
   assert.doesNotMatch(detail.textContent, /已拦截隔离区直发/);
 
   autoMerge.deploy_handoff = {state: 'queued', target_branch: 'release/current'};
@@ -302,9 +362,9 @@ test('deferred deployment is explained before merge and replaced by the handoff 
   autoMerge.deploy_handoff = {state: 'blocked', message: blockedMessage};
   render();
   const warning = detail.findAll(node => node.attributes.role === 'alert')[0];
-  assert.equal(warning.textContent, '已合回 main，主干部署交接受阻。' + blockedMessage);
+  assert.equal(warning.textContent, '已合回 main，主干部署受阻。' + blockedMessage);
   assert.equal(warning.children.length, 0);
-  assert.equal(detail.findAll(withText('button', '合并回主仓'))[0].disabled, false);
+  assert.equal(detail.findAll(withText('button', '重试主干部署'))[0].disabled, false);
 });
 
 test('a started handoff opens its deployment session when it appears in the current list', () => {
@@ -378,11 +438,184 @@ test('a blocked deployment handoff retains the link to the deployment session', 
   context.navigateToTask = id => navigateCalls.push(id);
   context.renderWorktreeDetail(task);
 
-  assert.match(detail.textContent, /主干部署交接受阻。部署会话异常结束/);
+  assert.match(detail.textContent, /主干部署受阻。部署会话异常结束/);
   const button = detail.findAll(withText('button', '查看主干部署会话'))[0];
   assert.ok(button);
   button.fire('click');
   assert.deepEqual(navigateCalls, [deploySessionId]);
+});
+
+test('a no-changes merge at the recorded HEAD offers redeployment until Git reports new work', async () => {
+  const task = {session_id: 'no-changes', worktree: {
+    managed_by_tower: true, status: 'active',
+    meta: {merged_head: 'worktree-head', merged_target: 'release/current', deploy_session_ids: [{session_id: 'prior-deploy'}]},
+    auto_merge: {state: 'skipped', reason: 'no_changes', merged_commit: 'main-head'},
+  }};
+  const status = {head_commit: 'worktree-head', has_uncommitted: false, has_unmerged_unpushed: false};
+  const {context, detail} = setup(() => reply({ok: true, status_detail: status}), task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  const render = async () => {
+    context.renderWorktreeDetail(task);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await render();
+  const badge = detail.findAll(matchesClass('worktree-auto-merge-success'))[0];
+  assert.equal(badge.textContent, '已合回 release/current');
+  assert.equal(button('合并回主仓'), undefined);
+  assert.ok(matchesClass('subtle-button')(button('基于主分支重新部署')));
+
+  for (const change of [
+    {has_uncommitted: true}, {has_unmerged_unpushed: true}, {head_commit: 'new-head'},
+  ]) {
+    Object.assign(status, {head_commit: 'worktree-head', has_uncommitted: false, has_unmerged_unpushed: false}, change);
+    task.worktree.auto_merge.at = (task.worktree.auto_merge.at || 0) + 1;
+    await render();
+    assert.equal(detail.findAll(matchesClass('worktree-auto-merge-success')).length, 0);
+    assert.equal(button('合并回主仓').disabled, false);
+    assert.equal(button('合回并部署').disabled, false);
+  }
+});
+
+test('hidden deployment shows the live phase, locks Git actions, and can retry when blocked', async () => {
+  const handoff = {state: 'queued', target_branch: 'main'};
+  const task = {session_id: 'hidden-origin', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'active', auto_merge: {state: 'merged'}, deploy_handoff: handoff,
+  }};
+  const {context, detail, requests} = setup(({method}) => reply(method === 'POST'
+    ? {ok: true, deploy_handoff: {state: 'queued', target_branch: 'main'}} : {ok: true}), task);
+  const render = () => context.renderWorktreeDetail(task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  render();
+  assert.match(detail.textContent, /已合回 main，等待主干空闲后在主干目录自动部署/);
+  assert.equal(button('基于主分支部署').disabled, true);
+  assert.match(button('清理隔离目录').title, /已排队/);
+
+  Object.assign(handoff, {state: 'started', deploy_session_id: 'hidden-child'});
+  task.worktree_deploy_running = true;
+  render();
+  assert.match(detail.textContent, /已合回 main，正在主干目录执行部署…/);
+  assert.equal(button('查看主干部署会话'), undefined);
+  assert.equal(button('基于主分支重新部署').disabled, true);
+  assert.equal(button('清理隔离目录').disabled, true);
+
+  task.worktree.auto_merge.state = 'skipped';
+  render();
+  assert.equal(button('合并回主仓').disabled, true);
+  assert.equal(button('合回并部署').disabled, true);
+
+  task.worktree.auto_merge.state = 'merged';
+  task.worktree_deploy_running = false;
+  task.worktree.deploy_completed = true;
+  render();
+  assert.match(detail.textContent, /已合回 main，主干部署已完成/);
+  assert.equal(button('基于主分支重新部署').disabled, false);
+  assert.equal(button('清理隔离目录').disabled, false);
+
+  task.worktree.deploy_completed = false;
+  Object.assign(handoff, {state: 'blocked', message: '主仓受阻，请查看部署会话'});
+  render();
+  assert.match(detail.textContent, /主干部署受阻。主仓受阻，请查看当前对话中的部署过程/);
+  await button('重试主干部署').fire('click');
+  assert.deepEqual(requests.find(request => request.method === 'POST'), {
+    url: '/api/sessions/hidden-origin/worktree/merge', method: 'POST',
+    body: {commit_dirty: true, cleanup_after: false, deploy_after_merge: true},
+  });
+  assert.match(detail.textContent, /等待主干空闲后在主干目录自动部署/);
+});
+
+test('deployment milestones and conclusions stay visible while child steps fold by deployment', () => {
+  const task = {session_id: 'parent', status: 'completed', team: {enabled: true, status: 'idle'}};
+  const {context} = setup(() => reply({ok: true}), task);
+  const messages = new Element('div');
+  const cardSessions = [];
+  Object.assign(context, {
+    messages, messageNodes: new Map(), finalOnly: true, selectedProvider: () => 'codex',
+    conversationScroller: {beforeRender() {}, afterRender() {}}, optimisticItems: () => [],
+    assistantLabel: (label, host) => { label.textContent = host; },
+    renderMarkdown: (node, text) => { node.textContent = text; },
+    renderTeamEventCard: (item, sid) => {
+      cardSessions.push(sid);
+      return Object.assign(new Element('div'), {textContent: item.text});
+    },
+  });
+  vm.runInContext(['i18n.js', 'messages.js', 'conversation.js'].map(legacy).join('\n'), context);
+  const mergeEvent = {role: 'event', kind: 'worktree_deploy_event', phase: 'event', event_state: 'running',
+    target_branch: 'release/current', merged_commit: '1234567890abcdef', title: '已合回',
+    text: '<img src=x onerror=alert(1)>'};
+  const child = (group, text, fields) => ({
+    role: 'assistant', worktree_deploy_child: true, worktree_deploy_branch: 'release/current',
+    worktree_deploy_group: 'deploy:' + group, worktree_deploy_session_id: group, text, ...fields,
+  });
+  const final = child('first', '部署通过', {phase: 'final_answer', team_meta: {kind: 'role_live'}});
+  assert.equal(context.isTeamOrchestrationItem(final), false);
+  const complete = {...mergeEvent, event_state: 'completed', post_deploy_commit: {state: 'committed', commit: 'a1b2c3d4e5f6'}};
+  context.serverMessages = [
+    {role: 'assistant', phase: 'final_answer', text: '原会话编排', team_meta: {kind: 'handoff'}},
+    mergeEvent,
+    child('first', '构建', {phase: 'commentary'}),
+    child('first', '发布', {phase: 'commentary'}),
+    child('first', '子会话分工', {phase: 'final_answer', team_meta: {kind: 'plan'}}),
+    final,
+    child('second', '再次构建', {phase: 'commentary'}),
+    complete,
+  ];
+  context.renderConversation();
+  assert.deepEqual(cardSessions, ['parent', 'first']);
+  const [orchestration, milestone, process, conclusion, repeated, receipt] = messages.children;
+  assert.equal(orchestration.className, 'team-orchestration-group');
+  assert.match(milestone.textContent, /主干部署中… · 已合回 release\/current · 12345678/);
+  assert.ok(milestone.textContent.includes(mergeEvent.text));
+  assert.equal(milestone.findAll(node => node.tagName === 'img').length, 0);
+  assert.equal(messages.findAll(matchesClass('worktree-deploy-process')).length, 2);
+  assert.equal(process.tagName, 'details');
+  assert.equal(process.open, false);
+  assert.equal(process.firstChild.textContent, '主干部署过程');
+  assert.match(process.textContent, /构建.*发布.*子会话分工/);
+  assert.doesNotMatch(process.textContent, /部署通过|再次构建/);
+  assert.match(repeated.textContent, /再次构建/);
+  assert.equal(conclusion.querySelector('.worktree-deploy-reply-badge').textContent, '主干部署 · release/current');
+  assert.match(conclusion.textContent, /部署通过/);
+  assert.match(receipt.textContent, /部署完成.*a1b2c3d4/);
+  const cleanReceipt = context.messageNode({...complete, post_deploy_commit: {state: 'skipped', message: '主仓干净'}});
+  assert.match(cleanReceipt.textContent, /部署完成.*主仓干净/);
+  process.open = true;
+  context.renderConversation();
+  assert.equal(messages.children[2], process);
+  assert.equal(process.open, true);
+});
+
+test('an active deployment extends conversation timing and allows stopping through the original session', async () => {
+  const now = Date.now();
+  const task = {session_id: 'timed-parent', status: 'completed', provider: 'codex',
+    team: {enabled: true, status: 'idle'}, worktree_deploy_running: true,
+    turn_started_at: (now - 6000) / 1000,
+  };
+  const {context, requests} = setup(() => reply({ok: true, status: 'stopped'}), task);
+  const usage = new Element('span');
+  let tick, cleared;
+  Object.assign(context, {
+    $: id => id === 'detail-usage' ? usage : null, followup: null, showTask() {},
+    hookQueuedProvider: () => false, setInterval: callback => { tick = callback; return 1; },
+    clearInterval: timer => { cleared = timer; },
+  });
+  vm.runInContext(['usage.js', 'conversation.js', 'composer.js'].map(legacy).join('\n'), context);
+  assert.equal(context.conversationIsRunning(task), true);
+  const oldMetrics = {started_at: (now - 86000) / 1000, tokens: 3500};
+  assert.equal(context.liveTurnMetricsInfo(task, now, oldMetrics).elapsedMs, 6000);
+  context.renderDetailUsage(task, now);
+  assert.equal(usage.textContent, '已用时 6秒');
+  assert.ok(matchesClass('is-live')(usage));
+  task.turn_started_at = (now - 26000) / 1000;
+  tick();
+  assert.equal(usage.textContent, context.usageText(task));
+  assert.notEqual(usage.textContent, '已用时 6秒');
+  delete task.team;
+  await context.runStopAction('stop');
+  assert.deepEqual(requests[0], {url: '/api/sessions/timed-parent/interrupt', method: 'POST', body: {}});
+  task.worktree_deploy_running = false;
+  assert.equal(context.conversationIsRunning(task), false);
+  tick();
+  assert.equal(cleared, 1);
 });
 
 for (const source of ['handoff', 'direct']) {
@@ -589,8 +822,8 @@ test('toolbar deploys through merge with immediate progress and prevents duplica
   task.status = 'completed';
   for (const [status, autoMerge, label] of [
     ['active', null, '合回并部署'],
-    ['merged', null, '基于主分支部署'],
-    ['active', {state: 'merged'}, '基于主分支部署'],
+    ['merged', null, '基于主分支重新部署'],
+    ['active', {state: 'merged'}, '基于主分支重新部署'],
   ]) {
     Object.assign(task.worktree, {status, auto_merge: autoMerge});
     render();

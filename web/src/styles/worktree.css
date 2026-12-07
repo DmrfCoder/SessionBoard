@@ -163,17 +163,38 @@
   border-color: var(--border-default);
   color: var(--text-secondary);
 }
-.worktree-auto-merge-blocked, .worktree-deploy-handoff {
+.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
 }
-.worktree-auto-merge-blocked > [role="alert"], .worktree-deploy-handoff > [role] { flex: 1 1 220px; min-width: 0; }
-.worktree-alert:is(.worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
+:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff) > [role] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.worktree-alert:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
+.worktree-actions .worktree-busy-session-button { min-height: 28px; }
+@media (pointer: coarse) {
+  .worktree-actions .worktree-busy-session-button { min-height: 44px; }
+}
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
+.worktree-deploy-event { display: grid; gap: 4px; align-self: stretch; }
+.worktree-deploy-event-meta { font-variant-numeric: tabular-nums; }
+.worktree-deploy-event > .worktree-post-deploy-commit { margin-top: 3px; }
+.worktree-deploy-process-body { display: grid; gap: 6px; }
+.worktree-deploy-process > summary.process-summary {
+  display: list-item;
+  width: fit-content;
+  list-style: revert;
+}
+.worktree-deploy-process > summary.process-summary::marker { content: revert; }
+.worktree-deploy-process > summary.process-summary::-webkit-details-marker { display: revert; }
+.worktree-deploy-process > summary:focus-visible { outline: 2px solid var(--status-run); outline-offset: 2px; }
+.worktree-deploy-reply-badge { white-space: normal; overflow-wrap: anywhere; }
+.final-only-mode .worktree-deploy-process .message.process { display: block; }
 @media (prefers-color-scheme: dark) {
   .worktree-badge { background: #192B43; border-color: #35547A; color: #B7D6FE; }
   .worktree-badge-readonly { background: #242B36; border-color: #566276; color: #C4CEDC; }

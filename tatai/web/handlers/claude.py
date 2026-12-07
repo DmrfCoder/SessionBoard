@@ -64,6 +64,20 @@ def _summarize_claude_tool(tool_name, tool_input):
     return text[:99].rstrip() + '…' if len(text) > 100 else text
 
 
+def _claude_hook_questions(event):
+    inputs = event.get('tool_input')
+    if event.get('tool_name') != 'AskUserQuestion' or not isinstance(inputs, dict):
+        return []
+    questions = inputs.get('questions')
+    if not isinstance(questions, list):
+        return []
+    return [
+        question for question in questions
+        if isinstance(question, dict) and isinstance(question.get('question'), str)
+        and question['question'].strip()
+    ]
+
+
 def _extract_claude_context_updates(detail):
     """Extract non-empty context watermark fields from `claude_sessions.turn_metrics_summary`."""
     if not isinstance(detail, dict):
@@ -497,8 +511,10 @@ class ClaudeHandlers:
                 hook_bridge.mark_board_stop(self.server, event, claude_stops(self.server))
             policy = hook_bridge.request_policy(self.server, event)
             policy_block = bool(policy.get('block'))
+            pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
+            soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
             with self.server.lock:
-                if policy_block and event['hook_event_name'] == 'PreToolUse':
+                if pretool_block and not soft_question:
                     output, wait, continuing, standby_until = None, None, False, None
                 else:
                     (output, wait, continuing, standby_until) = self.claude_decide(event)
@@ -598,9 +614,10 @@ class ClaudeHandlers:
                         None, False, None)
             active_bridge = fstate.get('bridge') if isinstance(fstate, dict) else None
             stdio_active = bool(getattr(active_bridge, 'stdio_control', False)) and fstate.get('status') in {'starting', 'running'}
-            if cli_runner and not stdio_active and event.get('tool_name') == 'AskUserQuestion' and isinstance(event.get('tool_input'), dict):
-                questions = event['tool_input'].get('questions')
-                if isinstance(questions, list) and questions:
+            guest_managed = fstate.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+            if cli_runner and not stdio_active and not guest_managed:
+                questions = _claude_hook_questions(event)
+                if questions:
                     ticket = waits.open(root_sid, 'question', claude_queue.HEADLESS_DECISION_TIMEOUT,
                                         {'questions': questions, 'tool_input': event['tool_input']})
                     return (None, {'ticket': ticket['id'], 'kind': 'question'}, False, None)

@@ -925,6 +925,10 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
     tasks[index] = attempt.displayed;
   }
   card?.classList?.add('is-optimistic-pending');
+  const clearedTerminalFollowup = (body?.action === 'retry' || body?.action === 'continue_checkpoint')
+    && sameView() && typeof followup !== 'undefined' && followup && ['failed', 'canceled'].includes(followup.status);
+  const previousFollowup = clearedTerminalFollowup ? followup : undefined;
+  if (clearedTerminalFollowup) followup = null;
   if (sameView()) {
     if (card && typeof showTask === 'function') showTask();
     else if (attempt.displayed && typeof $ === 'function' && $('team-flow-bar')) renderTeamFlowBar(attempt.displayed);
@@ -967,6 +971,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
     toast?.show?.(message, 'error');
     if (!toast?.show && !sameView() && typeof showListNotice === 'function') showListNotice(message);
     if (sameView()) {
+      if (clearedTerminalFollowup && followup === null) followup = previousFollowup;
       _showCheckpointFeedback(card, message);
       if (!toast?.show && !card?.isConnected && typeof followup !== 'undefined') followup = {...(followup || {}), notice: message};
       if (typeof showTask === 'function') showTask();
@@ -2142,7 +2147,11 @@ function renderTeamMentionBar(task) {
 function teamStateSummaryText(task) {
   const tm = task?.team;
   if (!tm?.enabled) return '';
-  if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
+  const term = (typeof selected !== 'undefined' && task?.session_id === selected && typeof followup !== 'undefined' && typeof teamFollowupTerminalState === 'function')
+    ? teamFollowupTerminalState(task, followup)
+    : null;
+  const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
+  if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
     if (cp.kind === 'hop_limit_guard') {
       const ratio = formatTeamHopLimitRatio(cp);
@@ -2178,19 +2187,19 @@ function teamStateSummaryText(task) {
     }
     return `阶段「${cp.completed_role_name || ''}」已完成，可点击上方「确认并继续」交由 @${cp.next_role_mention || '下一角色'}，或在下方补充说明。`;
   }
-  if (tm.status === 'failed') {
-    const errText = tm.last_error || '协同编排发生异常';
-    const tail = task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
+  if (effectiveStatus === 'failed') {
+    const errText = tm.last_error || (term === 'failed' ? followup?.error : '') || '协同编排发生异常';
+    const tail = !term && task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
     return `多模型协同异常：${errText}${tail}`;
   }
-  if (tm.status === 'stopped') {
+  if (effectiveStatus === 'stopped') {
     return '已停止本轮多模型协同，可点击「重试」或直接输入新指令继续。';
   }
-  if (tm.status === 'running' && tm.final_gate_state?.status === 'reject') {
+  if (effectiveStatus === 'running' && tm.final_gate_state?.status === 'reject') {
     const gate = tm.final_gate_state;
     return `终验第 ${gate.round || 1}/${gate.max_rejections ?? 2} 次打回返修中`;
   }
-  if (tm.status === 'running') {
+  if (effectiveStatus === 'running') {
     const parallelRoles = activeParallelTeamRoles(tm);
     if (parallelRoles.length > 1) {
       const multiInstance = hasDuplicateTeamRoles(parallelRoles);
@@ -2202,10 +2211,10 @@ function teamStateSummaryText(task) {
       return `并行执行中（${unitLabel}）${revPart}：${labels}`;
     }
   }
-  if (tm.phase_label && tm.status === 'running') {
+  if (tm.phase_label && effectiveStatus === 'running') {
     return [tm.phase_label, tm.active_task_brief].filter(Boolean).join(' · ');
   }
-  if (tm.status === 'running') {
+  if (effectiveStatus === 'running') {
     const stepPart = tm.stage_index && tm.total_stages ? `（第 ${tm.stage_index}/${tm.total_stages} 步）` : '';
     const revPart = tm.revision_count > 0 ? ` · 第 ${tm.revision_count} 次返修` : '';
     const matchedRole = (Array.isArray(tm.roles) ? tm.roles : []).find((r) => r.id === tm.active_role_id);
@@ -2217,7 +2226,7 @@ function teamStateSummaryText(task) {
     }
     return `正在协调多模型任务${stepPart}${revPart}…`;
   }
-  if (task.status === 'running') {
+  if (task.status === 'running' && !term) {
     return '底层会话正在收尾中，完成后可继续发起多模型协同。';
   }
   if (tm.last_error) {
@@ -2873,11 +2882,25 @@ function buildTeamFlowModel(task, msgs) {
     });
   }
 
+  let effectiveTeamStatus = tm.status;
+  let effectiveLastError = tm.last_error;
+  if (effectiveTeamStatus === 'running') {
+    const term = (typeof selected !== 'undefined' && task?.session_id === selected && typeof followup !== 'undefined' && typeof teamFollowupTerminalState === 'function')
+      ? teamFollowupTerminalState(task, followup)
+      : null;
+    if (term === 'failed') {
+      effectiveTeamStatus = 'failed';
+      effectiveLastError = followup?.error || tm.last_error;
+    } else if (term === 'stopped') {
+      effectiveTeamStatus = 'stopped';
+    }
+  }
+
   // Active running or paused node
   const activeBrief = String(tm.active_task_brief || liveInfo || '').trim();
   let activeRoleObj = null;
   let activeParallelRoles = [];
-  if (tm.status === 'running') {
+  if (effectiveTeamStatus === 'running') {
     const parallelSlots = activeParallelTeamRoles(tm);
     if (parallelSlots.length > 1) {
       activeParallelRoles = parallelSlots;
@@ -3005,9 +3028,9 @@ function buildTeamFlowModel(task, msgs) {
     : null);
 
   if (effectivePlan?.length) {
-    const startUpcoming = tm.status === 'running'
+    const startUpcoming = effectiveTeamStatus === 'running'
       ? Math.max(executed.length + 1, Number(tm.stage_index || 0))
-      : tm.status === 'paused_checkpoint'
+      : effectiveTeamStatus === 'paused_checkpoint'
         ? (Number(tm.checkpoint?.next_stage_index ?? executed.length) + 1)
         : executed.length === 0 ? 0 : effectivePlan.length;
     for (let j = startUpcoming; j < effectivePlan.length; j++) {
@@ -3031,7 +3054,7 @@ function buildTeamFlowModel(task, msgs) {
     }
   }
 
-  const gate = teamGateFlowStatus(tm, latestGate);
+  const gate = teamGateFlowStatus(effectiveTeamStatus === tm.status ? tm : {...tm, status: effectiveTeamStatus}, latestGate);
   if (gate) {
     if (nodes.length) nodes.push({type: 'arrow', title: '结单前复核'});
     nodes.push({
@@ -3080,7 +3103,7 @@ function buildTeamFlowModel(task, msgs) {
   // Summary headline
   let tone = 'idle';
   let headline = `${tm.name || '多模型协同'} · 就绪`;
-  if (tm.status === 'running') {
+  if (effectiveTeamStatus === 'running') {
     tone = 'running';
     if (gate?.status === 'reject') {
       headline = gate.label;
@@ -3099,7 +3122,7 @@ function buildTeamFlowModel(task, msgs) {
       const hostPart = [activeRoleObj?.host ? providerName(activeRoleObj.host) : '', chan].filter(Boolean).join(' · ');
       headline = tm.phase_label || `当前执行：${who}${hostPart ? `（${hostPart}）` : ''}${activeBrief ? ` — ${activeBrief}` : ''}`;
     }
-  } else if (tm.status === 'paused_checkpoint') {
+  } else if (effectiveTeamStatus === 'paused_checkpoint') {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
@@ -3115,10 +3138,10 @@ function buildTeamFlowModel(task, msgs) {
     } else {
       headline = `已暂停：等待「${who}」确认或连接桌面端`;
     }
-  } else if (tm.status === 'failed') {
+  } else if (effectiveTeamStatus === 'failed') {
     tone = 'failed';
-    headline = `协同异常：${tm.last_error || '执行中断'}`;
-  } else if (tm.status === 'stopped') {
+    headline = `协同异常：${effectiveLastError || '执行中断'}`;
+  } else if (effectiveTeamStatus === 'stopped') {
     tone = 'stopped';
     headline = '已停止本轮协同';
   } else if (gate?.status === 'fuse_warning') {
@@ -3136,12 +3159,12 @@ function buildTeamFlowModel(task, msgs) {
   }
 
   let progressText = '';
-  if (tm.status === 'running' && activeParallelRoles.length > 1) {
+  if (effectiveTeamStatus === 'running' && activeParallelRoles.length > 1) {
     const multiInstance = hasDuplicateTeamRoles(activeParallelRoles);
     progressText = tm.stage_index && tm.total_stages
       ? `第 ${tm.stage_index}/${tm.total_stages} 步 · ${activeParallelRoles.length} ${multiInstance ? '路并发' : '并行'}`
       : (multiInstance ? `${activeParallelRoles.length} 路并发` : `${activeParallelRoles.length} 角色并行`);
-  } else if (tm.stage_index && tm.total_stages && tm.status === 'running') {
+  } else if (tm.stage_index && tm.total_stages && effectiveTeamStatus === 'running') {
     progressText = `第 ${tm.stage_index}/${tm.total_stages} 步`;
   } else if (executed.length > 0) {
     progressText = `已流转 ${executed.length} 棒`;

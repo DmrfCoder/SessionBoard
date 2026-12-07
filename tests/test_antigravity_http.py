@@ -19,6 +19,7 @@ import server
 from tatai.core import board as core_board
 from tatai.core import archive_bridge
 from tatai.web import handler as web_handler
+from tatai.web.handlers import antigravity as antigravity_handler
 import claude_statusline
 import antigravity_statusline
 from tatai.hosts.antigravity import state as antigravity_state
@@ -297,6 +298,43 @@ class AntigravityHttpTests(unittest.TestCase):
             })
             self.hook('Stop', executionNum=1, terminationReason='NO_TOOL_CALL', fullyIdle=True)
             self.assertTrue(started.wait(timeout=2.0))
+
+    def test_question_survives_soft_external_policy_only_after_local_checks(self):
+        sid = self.hook('PreInvocation', invocationNum=1)['session_id']
+        question = {'name': 'ask_question',
+                    'args': {'questions': [{'question': '采用哪种方案？', 'options': ['方案 A', '方案 B']}]}}
+        soft = {'block': '扩展正在等待登记', 'enforced': False}
+        with patch.object(antigravity_handler.hook_bridge, 'request_policy', return_value=soft) as policy:
+            local = self.hook('PreToolUse', toolCall=question)
+            self.assertIsNone(local['wait'])
+            self.assertEqual(local['output']['reason'], soft['block'])
+            invalid = self.hook('PreToolUse', cliRunner=True,
+                                toolCall={'name': 'ask_question', 'args': {'questions': [{}]}})
+            self.assertIsNone(invalid['wait'])
+            self.assertEqual(invalid['output']['decision'], 'deny')
+            with patch.object(antigravity_handler, 'check_worktree_deploy_guard',
+                              return_value={'reason': 'Worktree 本地拒绝'}):
+                rejected = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+            self.assertIsNone(rejected['wait'])
+            self.assertEqual(rejected['output']['reason'], 'Worktree 本地拒绝')
+            with self.board.lock:
+                self.board.followups[sid] = {'status': 'running', 'guest_tool_policy': 'owner_approval'}
+            # Exercise the existing guest approval branch with a question not on its allowlist.
+            with patch.object(antigravity_handler, '_ANTIGRAVITY_READONLY_TOOLS', frozenset()), \
+                    patch.object(web_handler.Handler, '_open_guest_antigravity_approval') as approval:
+                guest = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+                self.assertEqual(guest['wait']['kind'], 'permission')
+                approval.assert_called_once()
+            with self.board.lock:
+                self.board.followups.pop(sid)
+            policy.return_value = {**soft, 'enforced': True}
+            forced = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+            self.assertIsNone(forced['wait'])
+            self.assertEqual(forced['output']['reason'], soft['block'])
+            policy.return_value = soft
+            allowed = self.hook('PreToolUse', cliRunner=True, toolCall=question)
+            self.assertEqual(allowed['wait']['kind'], 'question')
+            self.assertIsNone(allowed['output'])
 
     def test_child_cli_question_routes_to_root_session_while_desktop_passes_through(self):
         sid = self.hook('PreInvocation', invocationNum=1)['session_id']

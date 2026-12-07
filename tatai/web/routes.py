@@ -54,7 +54,7 @@ from tatai.remote.routes import UI_PREFERENCES_MAX_BODY
 from tatai.web.auth import DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path, validate_next_path
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
-from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences
+from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_ui_preferences, save_ui_preferences, set_custom_session_title
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.static import (
     APPLE_TOUCH_ICON_PNG, FAVICON_ICO, MERMAID_FRAME_CSS, MERMAID_FRAME_HTML, MERMAID_FRAME_JS, PAGE, VENDOR_SCRIPTS,
@@ -397,6 +397,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     visibility = SimpleNamespace(rollout_paths=rollout_paths)
     question_views = []
     with server.lock:
+        deployments = worktree.deployment_records(server)
+        hidden_deploys = worktree.hidden_deploy_session_ids(server, records=deployments)
         if prune_children:
             for cid in child_ids:
                 server.sessions.pop(cid, None)
@@ -404,7 +406,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             (
                 single_model_task_view(server, item, single_targets=single_targets)[1]
                 for item in server.sessions.values()
-                if is_visible_session(visibility, item, child_ids, hidden_team_workers)
+                if is_visible_session(visibility, item, child_ids, hidden_team_workers, hidden_deploys)
             ),
             key=lambda task: (task.get('last_activity_at', task.get('updated_at', 0)), task['session_id']),
             reverse=True,
@@ -443,16 +445,13 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             pcount = pending_counts.get(native_sid, 0)
             task['pending_approvals'] = pcount
             task['effective_transport'] = effective_session_transport(task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint)
-            seen_at = read_markers.get(sid, 0)
-            task['unread'] = task.get('status') == 'completed' and task.get('app_unread', False) and (task.get('last_activity_at', task.get('updated_at', 0)) > seen_at)
-            task['board_archived'] = board_archived(task, archived_sessions.get(sid))
             pinned_at = pinned_map.get(sid)
             task['pinned'] = isinstance(pinned_at, (int, float))
             if task['pinned']:
                 task['pinned_at'] = pinned_at
-            task.pop('app_unread', None)
             task['content_stamp'] = content_stamp(
                 server, task, continuations=continuations_map, outbox_stamps=outbox_stamps, team_flags=team_flags,
+                deploy_records=deployments,
             )
             pending_outbox = pending_outbox_map.get(native_sid)
             if pending_outbox:
@@ -551,6 +550,14 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         _, data, deadline = _find_session_questions(server, question_sids, question_sources)
         _apply_session_questions(task, data, deadline, include_questions=include_questions)
     worktree.annotate_sessions(server, sessions)
+    for task in summaries:
+        sid = task['session_id']
+        has_unread = task.pop('app_unread', False)
+        task['unread'] = (task.get('status') == 'completed' and has_unread
+                          and (task.get('last_activity_at') or task.get('updated_at') or 0) > read_markers.get(sid, 0))
+        task['board_archived'] = board_archived(task, archived_sessions.get(sid))
+    summaries.sort(key=lambda task: (task.get('last_activity_at') or task.get('updated_at') or 0, task['session_id']),
+                   reverse=True)
     # A Codex session can supply the project name for other sessions in its group.
     grouping = [
         dict(task, cwd=task['worktree']['repo_root']) if task['worktree'] else task
@@ -1015,9 +1022,9 @@ def get_messages(self, path, match):
     raw_messages = raw.get('messages') or []
     followup, outbox, queued = None, [], []
     if task is not None:
-        landed = raw_messages
+        landed = [m for m in raw_messages if not m.get('worktree_deploy_child')]
         if include_question_cards:
-            landed = [m for m in raw_messages if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
+            landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
         queued = self._public_queued_messages(session_id)
 
@@ -1378,7 +1385,30 @@ def post_questions(self, path, match):
 
 
 def post_read(self, path, match):
-    self.handle_read(match.group(1))
+    sid = match.group(1)
+    try:
+        payload = self.read_browser_json(1024)
+        if isinstance(payload, dict) and 'custom_title' in payload:
+            known, custom_title, auto_title = set_custom_session_title(self.server, sid, payload['custom_title'])
+            if not known:
+                self.send_json(404, {'error': 'task not observed'})
+                return
+            if payload.get('mark_read', True) is not False:
+                self.server.mark_read(sid)
+                worktree.mark_deploy_children_read(self.server, sid)
+            self.send_json(200, {'ok': True, 'title': custom_title or auto_title,
+                                 'custom_title': custom_title, 'auto_title': auto_title})
+            return
+        known = self.server.mark_read(sid)
+        if known:
+            worktree.mark_deploy_children_read(self.server, sid)
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        self.send_json(400, {'error': 'invalid request'})
+        return
+    self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
 
 
 def post_archive(self, path, match):

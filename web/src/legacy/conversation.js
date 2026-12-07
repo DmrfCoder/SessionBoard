@@ -99,15 +99,20 @@ function showCachedConversation(id,generation=selectionGeneration){
 }
 
 function conversationIsRunning(task,status){
-  return task?.team?.enabled?task.team.status==='running':task?.status==='running'||['starting','running'].includes(status)
+  if(task?.worktree_deploy_running===true)return true;
+  if(task?.team?.enabled){
+    if(['failed','canceled'].includes(status))return false;
+    return task.team.status==='running'
+  }
+  return task?.status==='running'||['starting','running'].includes(status)
 }
 
 const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
-  if(questionPrompt)return false;
+  if(questionPrompt||item.worktree_deploy_child===true)return false;
   const meta=item.team_meta;
   const kind=meta?.kind||item.kind;
   if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
@@ -224,7 +229,7 @@ function hasTeamFinalReplyAfter(groups,end){
   return false
 }
 
-function groupTeamOrchestration(groups,nodes,liveGroup,keep){
+function groupConversationFolds(groups,nodes,liveGroup,keep){
   const result=[];
   let start=0;
   while(start<groups.length){
@@ -235,15 +240,42 @@ function groupTeamOrchestration(groups,nodes,liveGroup,keep){
       end++;
     }
     if(end===start)end++;
-    const children=nodes.slice(start,end);
-    if(team){
+    if(groups[start].deployProcess){
+      const deployGroup=groups[start].deployProcess;
+      while(groups[end]?.deployProcess===deployGroup)end++;
+      result.push(renderWorktreeDeployProcess(groups[start],nodes.slice(start,end),keep));
+    }else if(team){
       const steps=groups.slice(start,end);
       const live=steps.at(-1)===liveGroup;
-      result.push(renderTeamOrchestrationGroup(steps,children,live&&!hasTeamFinalReplyAfter(groups,end),keep));
-    }else result.push(...children);
+      result.push(renderTeamOrchestrationGroup(steps,nodes.slice(start,end),live&&!hasTeamFinalReplyAfter(groups,end),keep));
+    }else result.push(...nodes.slice(start,end));
     start=end;
   }
   return result
+}
+
+function renderWorktreeDeployProcess(group,nodes,keep){
+  const foldKey=selected+':'+group.deployProcess+':'+group.start;
+  keep.add(foldKey);
+  let cached=messageNodes.get(foldKey);
+  if(!cached){
+    const node=document.createElement('details');
+    node.className='worktree-deploy-process process-details';
+    node.dataset.foldKey=foldKey;
+    node.dataset.scrollKey=foldKey;
+    node.open=readFoldExpanded(foldKey)===true;
+    node.addEventListener('toggle',()=>writeFoldExpanded(foldKey,node.open));
+    const summary=document.createElement('summary');
+    summary.className='process-summary';
+    summary.textContent='主干部署过程';
+    const body=document.createElement('div');
+    body.className='worktree-deploy-process-body process-list';
+    node.append(summary,body);
+    cached={node,body};
+    messageNodes.set(foldKey,cached)
+  }
+  syncConversationChildren(cached.body,nodes);
+  return cached.node
 }
 
 function renderConversation(){
@@ -263,6 +295,9 @@ function renderConversation(){
     const isTeamCard=teamConversationCards.has(kind);
     const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
     const questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(rawItem);
+    const deployChild=rawItem.worktree_deploy_child===true;
+    const deployProcess=deployChild&&!isWorktreeDeployFinal(rawItem)&&
+      (rawItem.worktree_deploy_group||'deploy:'+rawItem.worktree_deploy_session_id);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
       (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
@@ -270,8 +305,15 @@ function renderConversation(){
     }else if(!isTeamCard&&rawItem.role==='assistant'&&boundary){
       item={...rawItem,phase:'final_answer',team_meta:rawItem.team_meta?.is_intermediate
         ?{...rawItem.team_meta,is_intermediate:false}:rawItem.team_meta};
-    }else if(kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
+    }else if(!deployChild&&kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
       item={...rawItem,phase:'final_answer'};
+    }
+    if(deployChild){
+      const processEntryOnly=!!deployProcess&&!isTeamCard&&!boundary&&!questionPrompt&&
+        item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
+        !item.team_meta?.changed_files?.length&&!item.next_step?.active;
+      groups.push({key:'server-'+index,start:index,deployProcess,processEntryOnly,items:[item]});
+      continue
     }
     const orchestration=isTeamOrchestrationItem(item,questionPrompt);
     const process=!isTeamCard&&!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
@@ -285,7 +327,8 @@ function renderConversation(){
     }
   }
   const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
-  const sessionRunning=conversationIsRunning(currentTask,typeof followup!=='undefined'?followup?.status:null);
+  const activeFollowupForConv=(typeof followup!=='undefined'&&followup&&!(typeof isStaleFollowup==='function'&&isStaleFollowup(currentTask,followup)))?followup:null;
+  const sessionRunning=conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
   const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
   const parseMsgTimeSec=ts=>{
     if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;
@@ -315,7 +358,7 @@ function renderConversation(){
   }
   let latestUserTimeSec=0;
   for(const m of serverMessages){
-    if(m?.role==='user'&&m.team_meta?.kind!=='user_confirmation'){
+    if(m?.role==='user'&&m.worktree_deploy_child!==true&&m.team_meta?.kind!=='user_confirmation'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
@@ -403,7 +446,8 @@ function renderConversation(){
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
-      const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0],group.key);
+      const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
+        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
@@ -429,14 +473,14 @@ function renderConversation(){
     }
     nodes.push(cached.node);
   }
-  if(groups.some(group=>group.orchestration)){
+  if(groups.some(group=>group.orchestration||group.deployProcess)){
     // An explanation or a submitted card reply can interrupt the stream while the team still runs.
-    const liveGroup=currentTask?.team?.enabled&&sessionRunning?groups.findLast(group=>{
+    const liveGroup=currentTask?.team?.enabled&&sessionRunning&&currentTask.team.status==='running'?groups.findLast(group=>{
       const first=group.items?.[0];
       return first&&first.kind!=='compaction'&&first.team_meta?.kind!=='user_confirmation'&&
         (!group.questionPrompt||first.phase==='final_answer');
     }):null;
-    nodes=groupTeamOrchestration(groups,nodes,liveGroup,keep);
+    nodes=groupConversationFolds(groups,nodes,liveGroup,keep);
   }
   if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){
     const subKey='live-subagents';

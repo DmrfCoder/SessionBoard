@@ -5,6 +5,7 @@ adapter interface exists (M1-4) this module imports them directly.
 """
 import base64
 import binascii
+import hashlib
 import json
 from pathlib import Path
 from queue import Full, Queue
@@ -18,9 +19,11 @@ from inline_images import read_saved_image
 import session_hosts
 
 from tatai.core.events import content_stamp, raw_transcript_cache_stamp
+from tatai.core.prompts import editable_prompt
 from tatai.core.transcript_cache import (
     _session_transcript_lock, _transcript_lock, get_transcript_snapshot, put_transcript_snapshot,
 )
+from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
@@ -54,6 +57,8 @@ def transcript_since(data, since):
     earlier CLI continuation splice).
     """
     messages = data.get('messages') or []
+    if any(message.get('kind') == 'worktree_deploy_event' for message in messages):
+        return data
     try:
         since = int(since)
     except (TypeError, ValueError):
@@ -142,7 +147,7 @@ def read_raw_host_transcript(board, session_id):
     return result
 
 
-def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False):
+def _read_session_transcript(board, session_id, *, ledger_only, include_question_cards):
     from tatai.core import teams
     if ledger_only or teams.has_team_history(session_id):
         from tatai.core import team_orchestrator
@@ -152,8 +157,127 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
     return read_raw_host_transcript(board, session_id)
 
 
+def _deployment_event(entry, state, task, post_deploy):
+    title, text = {
+        'queued': ('主干部署排队中', '已合回主干，等待主仓空闲后启动部署。'),
+        'running': ('主干部署中', '已合回主干，正在主仓执行部署。'),
+        'completed': ('主干部署完成', '主干部署会话已结束。'),
+        'blocked': ('主干部署受阻', '主干部署未完成，请核对部署结果。'),
+    }[state]
+    stamp = (post_deploy or {}).get('at')
+    if state in {'completed', 'blocked'}:
+        stamp = max(stamp or 0, entry.get('at') or 0, task.get('completed_at') or 0,
+                    task.get('last_activity_at') or task.get('updated_at') or 0)
+    if not stamp:
+        stamp = entry.get('request_at') if state == 'queued' else entry.get('started_at')
+    return {
+        'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event', 'event_state': state,
+        'target_branch': entry.get('target_branch'), 'merged_commit': entry.get('merged_commit'),
+        'deploy_session_id': entry.get('session_id') or entry.get('deploy_session_id'),
+        'title': title, 'text': (entry.get('message') or text) if state == 'blocked' else text,
+        'post_deploy_commit': post_deploy, 'timestamp': stamp or entry.get('at') or entry.get('request_at'),
+    }
+
+
+def _timestamped_messages(messages, sid, *, since=0):
+    stamp = since
+    for message in messages:
+        stamp = parse_timestamp_seconds(message.get('timestamp')) or stamp
+        yield stamp, sid, message
+
+
+def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False,
+                    _visited=None, _image_sources=None):
+    from tatai.core import teams
+    from tatai.web.handlers import worktree
+
+    visited = set() if _visited is None else _visited
+    if session_id in visited:
+        return {'messages': [], 'revision': 0}
+    visited.add(session_id)
+    result = _read_session_transcript(
+        board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+    )
+    record = worktree.deployment_records(board).get(session_id)
+    if not record:
+        return result
+    with board.lock:
+        handoff = record['meta'].get('deploy_handoff') or {}
+        children = worktree._record_children(board, record)
+        child_tasks = {entry['session_id']: dict(board.sessions.get(entry['session_id']) or {}) for entry in children}
+        active_sid = worktree._active_deploy_child(board, children)
+        state = worktree._deploy_status(board, handoff, active_sid)
+
+    rows = list(_timestamped_messages(result.get('messages') or [], session_id))
+    revisions = [result.get('revision')]
+    events = []
+    live_metrics = None
+    handoff_sid = handoff.get('deploy_session_id')
+    if not handoff_sid and (launch_id := handoff.get('launch_id')):
+        handoff_sid = next((entry['session_id'] for entry in children if entry.get('launch_id') == launch_id), None)
+    for entry in children:
+        sid = entry['session_id']
+        if sid in visited:
+            continue
+        task = child_tasks[sid]
+        child_state = state if sid == handoff_sid else (
+            'running' if sid == active_sid else 'blocked' if entry.get('state') == 'blocked' else 'completed'
+        )
+        post_deploy = entry.get('post_deploy_commit')
+        if sid == handoff_sid:
+            post_deploy = post_deploy or record['meta'].get('post_deploy_commit')
+        events.append(_deployment_event(entry, child_state, task, post_deploy))
+        if not task and not teams.has_team_history(sid):
+            continue
+        child = read_transcript(board, sid, ledger_only=not task,
+                                include_question_cards=include_question_cards, _visited=visited)
+        revisions.append((sid, child.get('revision'), len(child.get('messages') or [])))
+        if sid == active_sid:
+            live_metrics = child.get('current_turn_metrics')
+        first_user = True
+        for stamp, source, message in _timestamped_messages(
+            child.get('messages') or [], sid, since=entry.get('started_at') or entry.get('request_at') or 0,
+        ):
+            if first_user and message.get('role') == 'user':
+                first_user = False
+                prompt = editable_prompt(message.get('text') or '').lstrip()
+                if prompt.startswith('【Tower 主干部署】'):
+                    continue
+            rows.append((stamp, source, {
+                **message, 'worktree_deploy_child': True, 'worktree_deploy_branch': entry.get('target_branch'),
+                'worktree_deploy_session_id': sid, 'worktree_deploy_group': f'deploy:{sid}',
+            }))
+    if handoff and not handoff_sid:
+        events.append(_deployment_event(handoff, state, {}, handoff.get('post_deploy_commit')))
+    rows.extend(_timestamped_messages(events, session_id))
+    messages = []
+    for index, (_, source, message) in enumerate(sorted(rows, key=lambda row: row[0])):
+        images = []
+        for image_index, image in enumerate(message.get('images') or []):
+            match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', image.get('url', ''))
+            if match and match[1] == source:
+                if _image_sources is not None:
+                    _image_sources[index, image_index] = (source, int(match[2]), int(match[3]))
+                image = dict(image, url=f'/api/sessions/{session_id}/images/{index}/{image_index}')
+            images.append(image)
+        messages.append(dict(message, images=images) if images else message)
+    revision = int(hashlib.sha1(repr((revisions, events)).encode('utf-8')).hexdigest()[:12], 16)
+    result = dict(result, messages=messages, revision=revision)
+    parent_running = _session_task(board, session_id, single_model=True).get('status') == 'running'
+    if state in {'queued', 'running'} and not parent_running:
+        result.pop('current_turn_metrics', None)
+        if live_metrics:
+            result['current_turn_metrics'] = live_metrics
+    return result
+
+
 def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False, include_question_cards=False):
     """Look up response metadata without reading native logs or the team ledger."""
+    from tatai.web.handlers.worktree import deployment_records
+
+    # Host and team snapshots do not include deployment timelines.
+    if session_id in deployment_records(board):
+        return None
     if has_history or ledger_only:
         from tatai.core.team_orchestrator import cached_team_transcript
         return cached_team_transcript(
@@ -209,7 +333,22 @@ def _run_transcript_prewarm(board, jobs, pending):
             jobs.task_done()
 
 
-def read_transcript_image(board, session_id, message_index, image_index, *, include_question_cards=False):
+def read_transcript_image(board, session_id, message_index, image_index, *, include_question_cards=False,
+                          _visited=frozenset()):
+    from tatai.web.handlers.worktree import deployment_records
+
+    if session_id in _visited:
+        return None
+    if session_id in deployment_records(board):
+        sources = {}
+        read_transcript(board, session_id, include_question_cards=include_question_cards, _image_sources=sources)
+        source = sources.get((message_index, image_index))
+        if source is None:
+            return None
+        if source[0] != session_id:
+            return read_transcript_image(board, *source, include_question_cards=include_question_cards,
+                                         _visited=_visited | {session_id})
+        _, message_index, image_index = source
     from tatai.core import teams
     if teams.has_team_history(session_id):
         from tatai.core import team_orchestrator

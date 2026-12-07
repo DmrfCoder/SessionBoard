@@ -132,7 +132,7 @@ class HookBridgeTests(unittest.TestCase):
                           side_effect=lambda path, body, **kw: responses[kw['extension'].id]):
             result = hook_bridge.request_policy(self.board, event)
             self.assertEqual(result, {'block': '首因\n\n共享\n\n内层原因\n\n停止原因',
-                                      'context': '上下文 A\n\n上下文 B', 'goal_archive_step': 7})
+                                      'context': '上下文 A\n\n上下文 B', 'goal_archive_step': 7, 'enforced': False})
             rendered = hook_bridge.merge_output(event, {}, result)
             self.assertEqual(rendered['terminationBehavior'], 'terminate')
             self.assertEqual(rendered['injectSteps'][0]['errorMessage']['userMessage'], result['block'])
@@ -167,7 +167,7 @@ class HookBridgeTests(unittest.TestCase):
                 patch.object(hook_bridge, 'INITIAL_ENTRY_TIMEOUT', 0.09), patch('sys.stderr', StringIO()):
             self.assertEqual(self.request('UserPromptSubmit'), {'context': '健康上下文'})
             self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
-            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝'})
+            self.assertEqual(self.request('PreToolUse'), {'block': '健康扩展拒绝', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', fast.requests[-1]['body'])
             self.assertTrue(slow.requests[-1]['body']['entry_policy_degraded'])
             slow_token = self.data / 'slow.token'
@@ -179,6 +179,31 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(hook_bridge.request_policy(self.board, event)['block'], result['block'])
         (self.data / 'extensions' / 'slow.json').unlink()
         self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', ROOT))
+
+    def test_extension_http_request_preserves_enforcement_after_entry_degrades(self):
+        def respond(path, body, headers):
+            if body['hook_event_name'] == 'UserPromptSubmit':
+                return 503, {}
+            return 200, {'decision': 'deny', 'reason': '扩展拒绝'}
+
+        server = _MockLarkAIServer(handler_fn=respond)
+        self.addCleanup(server.close)
+        self.register_extension('archive', server)
+
+        self.request('UserPromptSubmit')
+        for fields in ({'enforce': True}, {'team_turn_read_only': True}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.request('PreToolUse', **fields),
+                                 {'block': '扩展拒绝', 'enforced': True})
+                body = server.requests[-1]['body']
+                self.assertIs(body.get('enforce'), True)
+                self.assertNotIn('entry_policy_degraded', body)
+
+        with patch('sys.stderr', new_callable=StringIO):
+            self.assertEqual(self.request('PreToolUse', enforce=False), {})
+        body = server.requests[-1]['body']
+        self.assertNotIn('enforce', body)
+        self.assertIs(body.get('entry_policy_degraded'), True)
 
     def test_stop_fuse_releases_only_the_extension_that_repeats(self):
         self.register_extension('a')
@@ -193,10 +218,122 @@ class HookBridgeTests(unittest.TestCase):
         with patch.object(hook_bridge.archive_bridge, '_post_json', side_effect=policy), \
                 patch('sys.stderr', new_callable=StringIO) as stderr:
             for expected in ('同因\n\n另一个原因一', '同因\n\n另一个原因二', '另一个原因三'):
-                self.assertEqual(self.request('Stop'), {'block': expected})
+                self.assertEqual(self.request('Stop'), {'block': expected, 'enforced': False})
             self.assertEqual(self.request('Stop'), {})
         self.assertIn("'a'", stderr.getvalue())
         self.assertIn("'b'", stderr.getvalue())
+        for field in (f"session_id={ROOT!r}", f"root_session_id={ROOT!r}", "extension.id='a'",
+                      "provider=codex", "hook_event_name=Stop", "reason='同因'"):
+            self.assertIn(field, stderr.getvalue())
+        records = hook_bridge.get_policy_diagnostics(self.board, session_id=ROOT, root_session_id=ROOT)
+        self.assertEqual({row['extension_id'] for row in records if row['fused']}, {'a', 'b'})
+
+    def test_pretool_fuse_is_per_extension_and_latched_until_next_turn(self):
+        self.register_extension('a')
+        self.register_extension('b')
+        reasons = iter(('异因一', '异因二', '异因三', '异因四', '异因五', '新轮乙'))
+
+        def respond(path, payload, *, extension, **kwargs):
+            if payload['hook_event_name'] != 'PreToolUse':
+                return {'ok': True, 'output': {}}
+            reason = '同因' if extension.id == 'a' else next(reasons)
+            return {'decision': 'deny', 'reason': reason}
+
+        with patch.object(hook_bridge.archive_bridge, '_post_json', side_effect=respond), \
+                patch('sys.stderr', new_callable=StringIO) as stderr:
+            expected = ('同因\n\n异因一', '同因\n\n异因二', '异因三', None)
+            for block in expected:
+                self.assertEqual(self.request('PreToolUse', turn_id='turn-1').get('block'), block)
+            self.request('PostToolUse')
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-1'), {})
+            self.assertEqual(self.request('PreToolUse', turn_id='turn-2'),
+                             {'block': '同因\n\n新轮乙', 'enforced': False})
+        self.assertEqual(stderr.getvalue().count('released PreToolUse'), 2)
+        for field in (f"session_id={ROOT!r}", f"root_session_id={ROOT!r}", "extension.id='a'",
+                      "provider=codex", "hook_event_name=PreToolUse", "reason='同因'"):
+            self.assertIn(field, stderr.getvalue())
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, session_id='other', clear=True), [])
+        rows = hook_bridge.get_policy_diagnostics(self.board, session_id=ROOT, root_session_id=ROOT, clear=True)
+        fused = [(row['extension_id'], row['consecutive_denials']) for row in rows if row['fused']]
+        self.assertEqual(fused, [('a', 3), ('b', 4)])
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board), [])
+
+    def test_pretool_progress_and_new_context_reset_only_the_rejection_streak(self):
+        denied = {'decision': 'deny', 'reason': '入口仍未完成'}
+        for progress, reply in (('PostToolUse', None), ('UserPromptSubmit', {'additionalContext': '继续方式'}),
+                                ('PreToolUse', {'decision': 'allow'})):
+            with self.subTest(progress=progress), patch.object(hook_bridge.archive_bridge, '_post_json') as post:
+                post.return_value = denied
+                for _ in range(2):
+                    self.assertIn('block', self.request('PreToolUse'))
+                post.return_value = reply
+                self.request(progress)
+                post.return_value = denied
+                self.assertIn('block', self.request('PreToolUse'))
+                self.request('Interrupt')
+
+    def test_antigravity_fuse_resets_on_new_execution_without_a_stop(self):
+        with patch.object(hook_bridge.archive_bridge, '_post_json',
+                          return_value={'ok': True, 'output': {}}) as post, \
+                patch('sys.stderr', new_callable=StringIO):
+            agy = {'provider': 'antigravity', 'prompt': '检查'}
+            self.request('PreInvocation', execution_num=1, invocation_num=1, **agy)
+            post.return_value = {'decision': 'deny', 'reason': '等待登记'}
+            for _ in range(3):
+                self.request('PreToolUse', provider='antigravity')
+            post.return_value = {'ok': True, 'output': {}}
+            self.request('PreInvocation', execution_num=1, invocation_num=2, **agy)
+            post.return_value = {'decision': 'deny', 'reason': '等待登记'}
+            self.assertEqual(self.request('PreToolUse', provider='antigravity'), {})
+            post.return_value = {'ok': True, 'output': {}}
+            self.request('PreInvocation', execution_num=2, invocation_num=1, **agy)
+            post.return_value = {'decision': 'deny', 'reason': '等待登记'}
+            self.assertIn('block', self.request('PreToolUse', provider='antigravity'))
+
+    def test_soft_fuse_never_suppresses_enforced_or_local_policy(self):
+        with patch.object(hook_bridge.archive_bridge, '_post_json', return_value={
+            'decision': 'deny', 'reason': '强制检查',
+        }), patch('sys.stderr', new_callable=StringIO):
+            for _ in range(3):
+                policy = self.request('PreToolUse', tool_name='read_file')
+            self.assertEqual(policy, {})
+            for flag in ('enforce', 'workflow_read_only', 'team_turn_read_only',
+                         'team_worker_read_only', 'team_role_read_only'):
+                with self.subTest(flag=flag):
+                    for _ in range(4):
+                        policy = self.request('PreToolUse', tool_name='read_file', **{flag: True})
+                        self.assertEqual(policy, {'block': '强制检查', 'enforced': True})
+                    policy = self.request('PreToolUse', tool_name='Edit', **{flag: True})
+                    self.assertTrue(policy.get('enforced'))
+            event = self.event('PreToolUse', tool_name='Bash')
+            with patch.object(hook_bridge.archive_bridge, '_post_json', return_value=None):
+                self.assertEqual(hook_bridge.request_policy(self.board, event, require_response=True),
+                                 {'block': hook_bridge._READONLY_REASON, 'enforced': True})
+
+    def test_diagnostics_are_bounded_and_filter_cli_continuations_by_host_session(self):
+        self.enable_team()
+        teams.update_team_state(ROOT, turn_read_only=False)
+        with patch.object(hook_bridge, '_DIAGNOSTIC_LIMIT', 3), \
+                patch.object(hook_bridge.cli_continuations, 'root_for_child',
+                             side_effect=lambda sid, provider: WORKER if sid == 'child' else None), \
+                patch.object(hook_bridge.archive_bridge, '_post_json',
+                             return_value={'decision': 'deny', 'reason': '扩展拒绝'}), \
+                patch('sys.stderr', new_callable=StringIO):
+            for sid in ('other', 'child', 'child'):
+                self.request('Interrupt', session_id=sid)
+                for _ in range(3):
+                    self.request('PreToolUse', session_id=sid, team_permission_mode='write')
+            all_rows = hook_bridge.get_policy_diagnostics(self.board)
+            self.assertEqual(len(all_rows), 3)
+            all_rows[0]['reason'] = 'mutation outside the lock'
+            self.assertEqual(hook_bridge.get_policy_diagnostics(self.board)[0]['reason'], '扩展拒绝')
+            self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, session_id=WORKER,
+                                                               root_session_id='other', clear=True), [])
+            rows = hook_bridge.get_policy_diagnostics(self.board, session_id=WORKER,
+                                                       root_session_id=ROOT, clear=True)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(row['session_id'] == 'child' for row in rows))
+        self.assertEqual(hook_bridge.get_policy_diagnostics(self.board), [])
 
     def enable_team(self):
         cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'smart-hub')
@@ -617,7 +754,7 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(self.request('PreInvocation', invocation_num=3, **agy), {'context': '登记步骤'})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'decision': 'deny', 'reason': '请先登记'}
-            self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy), {'block': '请先登记'})
+            self.assertEqual(self.request('PreToolUse', tool_name='read_file', **agy), {'block': '请先登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
     def test_user_prompt_failure_recovers_on_a_new_prompt_or_after_stop(self):
@@ -632,7 +769,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
-            self.assertEqual(self.request('Stop'), {'block': '未登记'})
+            self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
             post.return_value = None
@@ -643,7 +780,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('UserPromptSubmit', prompt='第二条'), {})
             post.return_value = {'decision': 'block', 'reason': '未登记'}
-            self.assertEqual(self.request('Stop'), {'block': '未登记'})
+            self.assertEqual(self.request('Stop'), {'block': '未登记', 'enforced': False})
 
     def test_antigravity_empty_invocation_requires_a_new_turn_after_stop(self):
         agy = {'provider': 'antigravity', 'prompt': '继续'}
@@ -656,7 +793,7 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(self.request('PreInvocation', execution_num=2, invocation_num=1, **agy), {})
             self.assertTrue(post.call_args.args[1]['entry_policy_degraded'])
             post.return_value = {'decision': 'continue', 'reason': '未登记'}
-            self.assertEqual(self.request('Stop', **agy), {'block': '未登记'})
+            self.assertEqual(self.request('Stop', **agy), {'block': '未登记', 'enforced': False})
             self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
     def test_session_start_recovers_policy_and_disabled_bridge_does_not_degrade(self):
@@ -666,7 +803,7 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertEqual(self.request('SessionStart'), {})
             post.assert_not_called()
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
-            self.assertEqual(self.request('PreToolUse'), {'block': '未登记'})
+            self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
             post.return_value = None
             self.assertEqual(self.request('SessionStart'), {})
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
@@ -674,7 +811,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'ok': True, 'output': {}}
             self.assertEqual(self.request('SessionStart'), {})
             post.return_value = {'decision': 'deny', 'reason': '未登记'}
-            self.assertEqual(self.request('PreToolUse'), {'block': '未登记'})
+            self.assertEqual(self.request('PreToolUse'), {'block': '未登记', 'enforced': False})
 
     def test_degraded_guard_preserves_local_and_required_read_only_enforcement(self):
         local_reason = hook_bridge._READONLY_REASON
@@ -689,7 +826,7 @@ class HookBridgeTests(unittest.TestCase):
             post.return_value = {'decision': 'block', 'reason': '必须结束校验'}
             for _ in range(4):
                 result = hook_bridge.request_policy(self.board, self.event('Stop'), require_response=True)
-                self.assertEqual(result, {'block': '必须结束校验'})
+                self.assertEqual(result, {'block': '必须结束校验', 'enforced': True})
                 self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
             for flag in ('workflow_read_only', 'team_turn_read_only'):
                 with self.subTest(flag=flag):
@@ -699,14 +836,14 @@ class HookBridgeTests(unittest.TestCase):
                         self.board.followups.clear()
                         self.enable_team()
                     post.return_value = {'decision': 'allow'}
-                    self.assertEqual(self.request('PreToolUse', tool_name='Edit'), {'block': local_reason})
+                    self.assertEqual(self.request('PreToolUse', tool_name='Edit'), {'block': local_reason, 'enforced': True})
                     self.assertTrue(post.call_args.args[1][flag])
                     self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
                     post.return_value = None
-                    self.assertEqual(self.request('PreToolUse', tool_name='Bash'), {'block': local_reason})
+                    self.assertEqual(self.request('PreToolUse', tool_name='Bash'), {'block': local_reason, 'enforced': True})
                     post.return_value = {'decision': 'block', 'reason': '只读校验未完成'}
                     for _ in range(4):
-                        self.assertEqual(self.request('Stop'), {'block': '只读校验未完成'})
+                        self.assertEqual(self.request('Stop'), {'block': '只读校验未完成', 'enforced': True})
                         self.assertNotIn('entry_policy_degraded', post.call_args.args[1])
 
     def test_stop_fuses_on_third_same_reason_or_fourth_changed_reason(self):
@@ -716,7 +853,7 @@ class HookBridgeTests(unittest.TestCase):
                 with self.subTest(reasons=reasons):
                     for reason in reasons[:-1]:
                         post.return_value = {'decision': 'block', 'reason': reason}
-                        self.assertEqual(self.request('Stop'), {'block': reason})
+                        self.assertEqual(self.request('Stop'), {'block': reason, 'enforced': False})
                     post.return_value = {'decision': 'block', 'reason': reasons[-1]}
                     self.assertEqual(self.request('Stop'), {})
             self.assertEqual(stderr.getvalue().count('released Stop after repeated external blocks'), 2)
@@ -734,7 +871,7 @@ class HookBridgeTests(unittest.TestCase):
                 with self.subTest(progress=name):
                     post.return_value = stop_block
                     for _ in range(2):
-                        self.assertEqual(self.request('Stop'), {'block': '未完成'})
+                        self.assertEqual(self.request('Stop'), {'block': '未完成', 'enforced': False})
                     post.reset_mock()
                     post.return_value = response
                     self.assertEqual(self.request(name), {})
@@ -742,16 +879,16 @@ class HookBridgeTests(unittest.TestCase):
                         post.assert_not_called()
                         self.assertTrue(self.board._hook_policy_guard[(('codex', ROOT), None)].had_tool_progress)
                     post.return_value = stop_block
-                    self.assertEqual(self.request('Stop'), {'block': '未完成'})
+                    self.assertEqual(self.request('Stop'), {'block': '未完成', 'enforced': False})
                     post.return_value = {'decision': 'allow'}
                     self.assertEqual(self.request('Stop'), {})
 
     def test_tool_and_stop_deadlock_fuses_on_second_stop_without_progress(self):
         with patch.object(hook_bridge.archive_bridge, '_post_json') as post, \
                 patch('sys.stderr', new_callable=StringIO) as stderr:
-            for expected in ({'block': '暂不能结束'}, {}):
+            for expected in ({'block': '暂不能结束', 'enforced': False}, {}):
                 post.return_value = {'decision': 'deny', 'reason': '工具被拒'}
-                self.assertEqual(self.request('PreToolUse'), {'block': '工具被拒'})
+                self.assertEqual(self.request('PreToolUse'), {'block': '工具被拒', 'enforced': False})
                 post.return_value = {'decision': 'block', 'reason': '暂不能结束'}
                 self.assertEqual(self.request('Stop'), expected)
             self.assertIn('released Stop after repeated tool/Stop denial', stderr.getvalue())
@@ -760,14 +897,14 @@ class HookBridgeTests(unittest.TestCase):
         for name, provider in (('UserPromptSubmit', 'claude'), ('PreInvocation', 'antigravity')):
             with self.subTest(name=name), patch.object(hook_bridge.archive_bridge, '_post_json') as post:
                 post.return_value = {'decision': 'deny', 'reason': '工具被拒'}
-                self.assertEqual(self.request('PreToolUse', provider=provider), {'block': '工具被拒'})
+                self.assertEqual(self.request('PreToolUse', provider=provider), {'block': '工具被拒', 'enforced': False})
                 post.return_value = {'decision': 'block', 'reason': '暂不能结束'}
-                self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束'})
+                self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束', 'enforced': False})
                 post.return_value = {'additionalContext': '可执行的解锁步骤'}
                 self.assertEqual(self.request(name, provider=provider), {'context': '可执行的解锁步骤'})
                 post.return_value = {'decision': 'block', 'reason': '暂不能结束'}
                 for _ in range(2):
-                    self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束'})
+                    self.assertEqual(self.request('Stop', provider=provider), {'block': '暂不能结束', 'enforced': False})
 
     def test_continuations_share_guard_and_background_and_subagents_are_isolated(self):
         def resolve(sid, provider):
@@ -777,8 +914,8 @@ class HookBridgeTests(unittest.TestCase):
                 patch.object(hook_bridge.archive_bridge, '_post_json', return_value={
                     'decision': 'block', 'reason': '未完成',
                 }) as post, patch('sys.stderr', new_callable=StringIO):
-            self.assertEqual(self.request('Stop'), {'block': '未完成'})
-            self.assertEqual(self.request('Stop', session_id='cli-child'), {'block': '未完成'})
+            self.assertEqual(self.request('Stop'), {'block': '未完成', 'enforced': False})
+            self.assertEqual(self.request('Stop', session_id='cli-child'), {'block': '未完成', 'enforced': False})
             self.assertEqual(post.call_args.args[1]['host_session_id'], ROOT)
             post.reset_mock()
             for flag in ('async_rewake', 'isolated_background', 'ephemeral'):

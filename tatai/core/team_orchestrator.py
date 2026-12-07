@@ -104,6 +104,11 @@ CLI_FALLBACK_NOTICE = '桌面原生未连接，已按主控授权改用命令行
 READONLY_CODEX_FAILOVER_NOTICE = 'Antigravity 不可用，已切换至 Codex CLI'
 WORKSPACE_PROBE_TIMEOUT = 3.0
 WORKSPACE_WAIT_INTERVAL = 3.0
+ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT = 45.0
+ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE = 12.0
+ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL = 0.5
+ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL = 2.0
+ANTIGRAVITY_EMPTY_REPLY_CONFIRM_IDLE_POLLS = 3
 _workspace_probes = {}  # path -> {'done': Event, 'ok': bool, 'reason': str}
 _workspace_probe_lock = threading.Lock()
 
@@ -156,6 +161,12 @@ MAX_PARALLEL_NONWRITE_BATCH = 4
 MAX_PARALLEL_WRITE_BATCH = 3
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.65
 INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
+COORDINATOR_COLD_ROTATE_MIN_TOKENS = 180_000
+COORDINATOR_COLD_CACHE_TTL_SECS = 1800.0  # 30m KV cache expiry threshold
+COORDINATOR_HARD_ROTATE_TOKENS = 300_000
+COORDINATOR_MAX_COMPACTIONS = 2
+PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
+RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
 STAGE_SOFT_GATE_DURATION_SECS = 90 * 60
 STAGE_SOFT_GATE_UNCACHED_TOKENS = 3_500_000
 
@@ -2093,12 +2104,11 @@ def _worker_has_pending_question(board, worker_sid):
     return False
 
 
-def _worker_waiting_on_human(board, worker_sid):
-    """True while the worker is paused waiting for user approval or structured question input."""
+def _has_active_human_wait(board, worker_sid):
+    """True while the worker has an active Tower approval or structured question ticket."""
     if not worker_sid:
         return False
-    approvals = board_approvals(board)
-    if approvals.pending_count(worker_sid) > 0:
+    if board_approvals(board).pending_count(worker_sid) > 0:
         return True
     if claude_waits(board).pending(worker_sid, 'question'):
         return True
@@ -2109,13 +2119,19 @@ def _worker_waiting_on_human(board, worker_sid):
         if fstate.get('status') == 'needs_approval':
             return True
         bridge = fstate.get('bridge')
-        wtask = board.sessions.get(worker_sid) or {}
-        if wtask.get('desktop_awaiting_question'):
-            return True
     pqs = getattr(bridge, 'pending_questions', None)
-    if callable(pqs) and pqs():
+    return bool(callable(pqs) and pqs())
+
+
+def _worker_waiting_on_human(board, worker_sid):
+    """True while the worker is paused waiting for user approval or structured question input."""
+    if not worker_sid:
+        return False
+    if _has_active_human_wait(board, worker_sid):
         return True
-    return False
+    with board.lock:
+        wtask = board.sessions.get(worker_sid) or {}
+        return bool(wtask.get('desktop_awaiting_question'))
 
 
 def _extract_latest_assistant_reply(
@@ -3036,6 +3052,8 @@ def _await_worker_completion(
     active_elapsed = 0.0
     idle_elapsed = 0.0
     human_wait_secs = 0.0
+    passive_human_wait_secs = 0.0
+    next_passive_probe_secs = PASSIVE_HUMAN_WAIT_PROBE_INTERVAL
     last_activity_marker = None
     last_tick = time.monotonic()
     waiting_relay_since = None
@@ -3057,6 +3075,9 @@ def _await_worker_completion(
                 f_status = fstate.get('status')
                 f_err = fstate.get('error')
                 f_stopped = fstate.get('stopped')
+                w_provider = wtask.get('provider')
+                desktop_question = bool(wtask.get('desktop_awaiting_question'))
+                w_native_id = str(wtask.get('native_session_id') or '').strip()
                 activity_marker = (
                     wtask.get('last_activity_at'),
                     wtask.get('updated_at'),
@@ -3066,6 +3087,32 @@ def _await_worker_completion(
             if activity_marker != last_activity_marker:
                 last_activity_marker = activity_marker
                 idle_elapsed = 0.0
+            if waiting_human and desktop_question and not _has_active_human_wait(board, worker_sid):
+                passive_human_wait_secs += dt
+                if w_provider == 'antigravity' and passive_human_wait_secs >= next_passive_probe_secs:
+                    next_passive_probe_secs = passive_human_wait_secs + PASSIVE_HUMAN_WAIT_PROBE_INTERVAL
+                    transcripts = getattr(board, 'antigravity_transcripts', None) or {}
+                    transcript_hint = transcripts.get(worker_sid) or (
+                        transcripts.get(w_native_id) if w_native_id else None
+                    )
+                    probe = _probe_antigravity_worker_status(board, worker_sid, w_native_id, transcript_hint)
+                    if (
+                        probe.get('known')
+                        and probe.get('idle')
+                        and not probe.get('running')
+                        and not probe.get('tail_awaiting_reply')
+                    ):
+                        with board.lock:
+                            sess = board.sessions.get(worker_sid)
+                            if isinstance(sess, dict):
+                                sess['desktop_awaiting_question'] = False
+                                sess['status'] = 'completed'
+                                sess['last_event'] = 'passive_question_stale_cleared'
+                        t_status = 'completed'
+                        waiting_human = False
+            else:
+                passive_human_wait_secs = 0.0
+                next_passive_probe_secs = PASSIVE_HUMAN_WAIT_PROBE_INTERVAL
             if waiting_human:
                 human_wait_secs += dt
             else:
@@ -3122,6 +3169,8 @@ def _role_routing_metadata(role, phase_label=''):
         **({'action_mode': role['action_mode']} if role.get('action_mode') else {}),
         **({'phase_label': phase} if phase else {}),
         **({'ops_demoted_from': role['ops_demoted_from']} if role.get('ops_demoted_from') else {}),
+        **({'review_routed_from': role['review_routed_from']} if role.get('review_routed_from') else {}),
+        **({'code_demoted_from': role['code_demoted_from']} if role.get('code_demoted_from') else {}),
         **({'research_route_applied': dict(research_route)} if research_route else {}),
         **({'failover': {
             'from_host': failover_from, 'to_host': role['host'], 'reason': role['failover_reason'],
@@ -3260,6 +3309,149 @@ def _update_parallel_role_slot(
         return teams.update_team_state(root_sid, **updates)
 
 
+def _probe_antigravity_worker_status(board, worker_sid, native_id, transcript_hint=None):
+    """Probe live Antigravity Desktop App conversation status for empty-reply re-verification."""
+    try:
+        import antigravity_sessions
+    except Exception:
+        return {}
+    probe_fn = getattr(antigravity_sessions, 'probe_conversation_status', None)
+    if not callable(probe_fn):
+        return {}
+    try:
+        result = probe_fn(native_id, transcript_path=transcript_hint)
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        _LOG.debug('Antigravity status probe failed for worker %s (%s)', worker_sid, native_id, exc_info=True)
+        return {}
+
+
+def _reverify_empty_antigravity_reply(
+    board,
+    worker_sid,
+    baseline,
+    stop_event,
+    *,
+    is_root_worker=False,
+    deadline=None,
+    wait_stats=None,
+):
+    """Guard against premature Antigravity App completion before the reply flushes to disk."""
+    if stop_event is not None and stop_event.is_set():
+        return '', baseline
+    with board.lock:
+        wtask = dict((getattr(board, 'sessions', None) or {}).get(worker_sid) or {})
+        fstate = dict((getattr(board, 'followups', None) or {}).get(worker_sid) or {})
+    if wtask.get('provider') != 'antigravity':
+        return '', baseline
+    if not (fstate.get('transport') == 'app_sidecar' or wtask.get('endpoint') == 'antigravity_app'):
+        return '', baseline
+    if (
+        fstate.get('stopped')
+        or fstate.get('error')
+        or wtask.get('last_error')
+        or fstate.get('status') in {'failed', 'canceled'}
+    ):
+        return '', baseline
+    native_id = wtask.get('native_session_id')
+    if not isinstance(native_id, str) or not native_id.strip():
+        return '', baseline
+    native_id = native_id.strip()
+    transcripts = getattr(board, 'antigravity_transcripts', None) or {}
+    transcript_hint = transcripts.get(worker_sid) or transcripts.get(native_id)
+
+    probe = _probe_antigravity_worker_status(board, worker_sid, native_id, transcript_hint)
+    if not probe.get('known') and not probe.get('has_transcript') and not probe.get('status_unknown'):
+        return '', baseline
+
+    now_m = time.monotonic()
+    step_deadline = deadline if deadline is not None else (now_m + WORKER_STEP_TIMEOUT)
+    if (
+        wtask.get('last_event') == 'Stop'
+        and not probe.get('running')
+        and not probe.get('tail_awaiting_reply')
+        and not probe.get('status_unknown')
+    ):
+        grace_secs = ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE
+    else:
+        grace_secs = ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT
+    grace_deadline = min(step_deadline, now_m + max(0.0, float(grace_secs)))
+    last_probe_at = now_m
+    confirmed_idle_polls = 0
+    completion_kw = {'wait_stats': wait_stats} if _accepts_kwarg(_await_worker_completion, 'wait_stats') else {}
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return '', baseline
+        reply, cursor = _extract_latest_assistant_reply(
+            board, worker_sid, baseline, flush_wait=0.0, with_cursor=True,
+        )
+        if (reply or '').strip():
+            return reply, cursor
+
+        with board.lock:
+            cur_wtask = dict((getattr(board, 'sessions', None) or {}).get(worker_sid) or {})
+            cur_fstate = dict((getattr(board, 'followups', None) or {}).get(worker_sid) or {})
+        if (
+            cur_fstate.get('stopped')
+            or cur_fstate.get('error')
+            or cur_wtask.get('last_error')
+            or cur_fstate.get('status') in {'failed', 'canceled'}
+        ):
+            break
+        if cur_wtask.get('status') == 'running' or cur_fstate.get('status') in {'starting', 'running'}:
+            _await_worker_completion(
+                board, worker_sid, stop_event, is_root_worker=is_root_worker,
+                deadline=deadline, **completion_kw,
+            )
+            reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
+            if (reply or '').strip():
+                return reply, cursor
+            now_m = time.monotonic()
+            grace_deadline = min(step_deadline, max(grace_deadline, now_m + ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE))
+
+        now_m = time.monotonic()
+        if not probe.get('running') and now_m >= grace_deadline:
+            break
+        if now_m >= step_deadline:
+            break
+
+        if now_m - last_probe_at >= ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL:
+            last_probe_at = now_m
+            transcripts = getattr(board, 'antigravity_transcripts', None) or {}
+            transcript_hint = transcripts.get(worker_sid) or transcripts.get(native_id) or transcript_hint
+            probe = _probe_antigravity_worker_status(board, worker_sid, native_id, transcript_hint)
+            if probe.get('running'):
+                confirmed_idle_polls = 0
+                grace_deadline = min(step_deadline, now_m + ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT)
+            elif probe.get('status_unknown') or probe.get('tail_awaiting_reply'):
+                confirmed_idle_polls = 0
+            elif probe.get('known') and probe.get('idle') and not probe.get('running'):
+                confirmed_idle_polls += 1
+                if (
+                    confirmed_idle_polls >= ANTIGRAVITY_EMPTY_REPLY_CONFIRM_IDLE_POLLS
+                    and not probe.get('tail_awaiting_reply')
+                ):
+                    break
+
+        remaining = (step_deadline - now_m) if probe.get('running') else (min(step_deadline, grace_deadline) - now_m)
+        if remaining <= 0:
+            break
+        wait_secs = min(max(0.0, float(ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL)), remaining)
+        if stop_event is not None:
+            stop_event.wait(wait_secs)
+        else:
+            time.sleep(wait_secs)
+
+    if stop_event is None or not stop_event.is_set():
+        reply, cursor = _extract_latest_assistant_reply(
+            board, worker_sid, baseline, flush_wait=0.0, with_cursor=True,
+        )
+        if (reply or '').strip():
+            return reply, cursor
+    return '', baseline
+
+
 def _await_worker_reply(
     board,
     root_sid,
@@ -3273,15 +3465,22 @@ def _await_worker_reply(
     state_lock=None,
     allow_wait=True,
     wait_stats=None,
+    deadline=None,
 ):
     """Collect the reply for one role, including any explicit pauses before its final result."""
-    deadline = time.monotonic() + WORKER_STEP_TIMEOUT
+    deadline = deadline if deadline is not None else (time.monotonic() + WORKER_STEP_TIMEOUT)
     is_root_worker = worker_sid == root_sid
     completion_kw = {'wait_stats': wait_stats} if _accepts_kwarg(_await_worker_completion, 'wait_stats') else {}
+    deadline_kw = {'deadline': deadline} if _accepts_kwarg(_await_worker_completion, 'deadline') else {}
     _await_worker_completion(
-        board, worker_sid, stop_event, is_root_worker=is_root_worker, **completion_kw,
+        board, worker_sid, stop_event, is_root_worker=is_root_worker, **deadline_kw, **completion_kw,
     )
     reply, cursor = _extract_latest_assistant_reply(board, worker_sid, baseline, with_cursor=True)
+    if not (reply or '').strip():
+        reply, cursor = _reverify_empty_antigravity_reply(
+            board, worker_sid, baseline, stop_event,
+            is_root_worker=is_root_worker, deadline=deadline, wait_stats=wait_stats,
+        )
     if not allow_wait:
         brief = teams.parse_wait_directive(reply)
         if brief is None:
@@ -3406,6 +3605,30 @@ def _notify_role_delegation(
         return None
     _record_archive_isolation_warning(board, root_sid, role, worker_sid, eff_harness, resp)
     return resp
+
+
+def _record_worker_hook_diagnostics(board, root_sid, role, worker_sid):
+    try:
+        records = hook_bridge.get_policy_diagnostics(board, session_id=worker_sid, root_session_id=root_sid, clear=True)
+        latest = {}
+        for record in records:
+            key = (record['extension_id'], record['hook_event_name'])
+            if key not in latest or record['fused'] or not latest[key]['fused']:
+                latest[key] = record
+        for (extension_id, event_name), record in latest.items():
+            state = '已熔断' if record['fused'] else '未熔断'
+            extension = extension_id or '旧版 Hook 扩展'
+            teams.append_ledger_entry(
+                root_sid, 'system',
+                f"@{role['mention']} 的 {event_name} 被扩展 {extension} 连续拦截"
+                f"（{record['consecutive_denials']} 次，{state}）。原因：{record['reason']}",
+                role_id=role['id'],
+                meta={'event': 'hook_policy_diagnostic', 'worker_session_id': worker_sid, **record},
+            )
+        if latest:
+            board.bump_event_seq()
+    except Exception:
+        _LOG.exception('Failed to record hook policy diagnostics for worker %s', worker_sid)
 
 
 def _record_archive_isolation_warning(board, root_sid, role, worker_sid, actual_harness, resp):
@@ -3691,6 +3914,33 @@ def _try_attach_inflight_worker(
         if (finished_reply or '').strip():
             return finished_reply, worker_sid, baseline, attach_harness, True
         return None, None, 0, None, False
+    # 1b. Pre-restart `running` status on an Antigravity App worker may be stale if the desktop conversation is already idle.
+    if attach_host == 'antigravity' and attach_harness == 'app':
+        native_id = str(wtask.get('native_session_id') or '').strip()
+        transcripts = getattr(board, 'antigravity_transcripts', None) or {}
+        transcript_hint = transcripts.get(worker_sid) or (transcripts.get(native_id) if native_id else None)
+        probe = _probe_antigravity_worker_status(board, worker_sid, native_id, transcript_hint)
+        if (
+            probe.get('known')
+            and probe.get('idle')
+            and not probe.get('running')
+            and not probe.get('tail_awaiting_reply')
+        ):
+            try:
+                finished_reply = _extract_latest_assistant_reply(
+                    board, worker_sid, baseline, flush_wait=0.0, final_only=True,
+                )
+            except Exception:
+                finished_reply = ''
+            if (finished_reply or '').strip():
+                return finished_reply, worker_sid, baseline, attach_harness, True
+            with board.lock:
+                sess = board.sessions.get(worker_sid)
+                if isinstance(sess, dict):
+                    sess['status'] = 'completed'
+                    sess['desktop_awaiting_question'] = False
+                    sess['last_event'] = 'restart_stale_cleared'
+            return None, None, 0, None, False
     # 2. If a desktop-native worker is still running in its host app, attach and wait instead of re-sending.
     if attach_harness != 'app' and attach_host != 'trae':
         return None, None, 0, None, False
@@ -3731,6 +3981,15 @@ def _try_attach_inflight_worker(
         attach_harness,
         antigravity_transport_mode=get_antigravity_transport_mode(),
     )
+    attach_deadline = (
+        time.monotonic() + max(30.0, WORKER_STEP_TIMEOUT - max(0.0, time.time() - dispatched_at))
+        if dispatched_at > 0 else None
+    )
+    deadline_kw = (
+        {'deadline': attach_deadline}
+        if attach_deadline is not None and _accepts_kwarg(_await_worker_reply, 'deadline')
+        else {}
+    )
     try:
         if parallel_group:
             raw_reply = _await_worker_reply(
@@ -3744,11 +4003,14 @@ def _try_attach_inflight_worker(
                 parallel_group=True,
                 state_lock=state_lock,
                 **({} if wait_supported else {'allow_wait': False}),
+                **deadline_kw,
             )
         elif wait_supported:
-            raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline, stop_event)
+            raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline, stop_event, **deadline_kw)
         else:
-            raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline, stop_event, allow_wait=False)
+            raw_reply = _await_worker_reply(
+                board, root_sid, worker_sid, baseline, stop_event, allow_wait=False, **deadline_kw,
+            )
     except InterruptedError:
         raise
     except Exception:
@@ -4040,6 +4302,8 @@ def _execute_role_attempt(
     inflight_attach_key=None,
     review_diff_context=None,
     review_warm_reuse=False,
+    review_round=1,
+    prior_review_findings=None,
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
     if stop_event is not None and stop_event.is_set():
@@ -4173,6 +4437,38 @@ def _execute_role_attempt(
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'intra_turn_high_context'
+    elif (
+        is_coordinator
+        and not is_root_worker
+        and not coordinated_workflow
+        and existing_worker is not None
+        and isinstance(turn_start_seq, int)
+        and not isinstance(turn_start_seq, bool)
+        and turn_start_seq > 0
+        and _safe_nonneg_int(existing_worker.get('cursor_seq')) < turn_start_seq
+    ):
+        with board.lock:
+            wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
+        ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
+        compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
+        last_active = max(
+            _timestamp_epoch(wsession.get('last_activity_at')),
+            _timestamp_epoch(wsession.get('updated_at')),
+            _timestamp_epoch(existing_worker.get('updated_at')),
+        )
+        idle_age = max(0.0, time.time() - last_active) if last_active > 0 else 0.0
+        if ctx_tokens >= COORDINATOR_COLD_ROTATE_MIN_TOKENS and idle_age >= COORDINATOR_COLD_CACHE_TTL_SECS:
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'coordinator_cold_cache_expired'
+        elif ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'coordinator_new_turn_high_context'
+        elif compaction_cnt >= COORDINATOR_MAX_COMPACTIONS:
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'coordinator_compaction_limit'
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
     planned_harness = harness_override or role.get('harness') or 'auto'
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
@@ -4257,6 +4553,11 @@ def _execute_role_attempt(
         or role.get('review_gate')
     ):
         turn_spec = teams.latest_turn_spec(root_sid, after_seq=effective_turn_start_seq)
+    review_prompt_kw = {}
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_round'):
+        review_prompt_kw['review_round'] = review_round
+    if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'prior_review_findings'):
+        review_prompt_kw['prior_review_findings'] = prior_review_findings or None
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -4281,6 +4582,7 @@ def _execute_role_attempt(
         turn_spec=turn_spec or None,
         review_diff_context=review_diff_context or None,
         review_warm_reuse=bool(review_warm_reuse),
+        **review_prompt_kw,
     )
     full_prompt = worktree_deploy_prompt(full_prompt, checkout)
 
@@ -4374,6 +4676,7 @@ def _execute_role_attempt(
     attach_key = inflight_attach_key or _worker_attach_key(role['id'], slice_label=clean_slice_label, slot_id=clean_slot_id)
     failover = _role_routing_metadata(role).get('failover')
     attach_failover = {'failover': failover, 'worker_binding_role_id': binding_role_id} if failover else {}
+    worker_sid = pre_worker_sid
     try:
         attached = False
         if isinstance(resume_attach, dict):
@@ -4595,6 +4898,8 @@ def _execute_role_attempt(
             raise _ReadonlyCodexFailover(dict(role, phase_label=phase_label), str(exc)) from exc
         raise
     finally:
+        if worker_sid:
+            _record_worker_hook_diagnostics(board, root_sid, role, worker_sid)
         if parallel_group:
             _update_parallel_role_slot(root_sid, role['id'], state_lock, slot_id=clean_slot_id, remove=True)
             board.bump_event_seq()
@@ -4747,6 +5052,7 @@ def _execute_role_attempt(
         **({'verify_source': effective_verify_source} if effective_verify and effective_verify_source else {}),
         **({'session_rotated': True, 'rotation_reason': rotation_reason} if session_rotated else {}),
         **({'review_warm_reuse': True} if review_warm_reuse else {}),
+        **({'review_round': review_round} if (role.get('action_mode') == 'review' or role.get('review_gate')) else {}),
         **({'slot_id': clean_slot_id} if clean_slot_id else {}),
         **({'instance_index': valid_instance_index} if valid_instance_index else {}),
         **({'slice_label': clean_slice_label} if clean_slice_label else {}),
@@ -5471,6 +5777,50 @@ def _format_workspace_status(initial_workspace, workspace, *, allowed_paths=None
     return lines
 
 
+def capture_accepted_tree_snapshot(board, root_sid, cwd, *, note=''):
+    """Capture a verified repo tree snapshot + recent receipts when the user accepts current code."""
+    if not cwd and board is not None and root_sid:
+        with board.lock:
+            cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
+    snap = _capture_verified_repo_snapshot(cwd)
+    if snap is None:
+        return None
+    recent_receipts = []
+    for entry in reversed(teams.list_ledger_entries(root_sid) or ()):
+        meta = entry.get('meta') or {}
+        if entry.get('entry_kind') == 'gate' and meta.get('gate_verdict') == 'PASS':
+            break
+        if entry.get('entry_kind') != 'role_reply' or not entry.get('role_id'):
+            continue
+        if meta.get('delegated_to') or meta.get('is_coordinator') or meta.get('imported_baseline'):
+            continue
+        recent_receipts.append({
+            'role': entry.get('role_id') or '',
+            'seq': entry.get('seq'),
+            'changed_files': list(_step_changed_files(meta))[:10],
+            'reply_excerpt': str(entry.get('text') or '').strip()[:160],
+        })
+        if len(recent_receipts) == 6:
+            break
+    recent_receipts.reverse()
+    team_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    last_snap = team_state.get('last_verified_snapshot')
+    prior_receipts = []
+    if isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap):
+        prior_receipts = [r for r in (last_snap.get('passed_receipts') or ()) if isinstance(r, dict)]
+    seen_seqs = {r.get('seq') for r in prior_receipts if r.get('seq') is not None}
+    dedup_recent = [r for r in recent_receipts if r.get('seq') not in seen_seqs]
+    merged_receipts = (prior_receipts + dedup_recent)[-6:]
+    return {
+        **snap,
+        'passed_gate_seq': None,
+        'accepted_by_user': True,
+        'accept_note': (note or '').strip()[:300],
+        'passed_summary': (note or '用户已明确采纳当前代码与验收结果').strip()[:400],
+        'passed_receipts': merged_receipts,
+    }
+
+
 def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
     turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None,
@@ -5597,6 +5947,24 @@ def _audit_closing_reply(
         last_closed_seq=last_closed_seq,
         last_closed_at=last_closed_at,
     )
+    def _is_readonly_investigation_entry(entry):
+        meta = entry.get('meta') or {}
+        action_mode = teams.normalize_action_mode(meta.get('action_mode'))
+        perm_mode = meta.get('permission_mode') or roles.get(entry.get('role_id'), {}).get('permission_mode')
+        if action_mode in {'research', 'plan', 'review'} or perm_mode == 'read_only':
+            return True
+        if action_mode == 'ops' and not _step_changed_files(meta) and pure_query:
+            return True
+        return False
+
+    read_only_investigation_only = bool(
+        receipt_entries
+        and not attributed_changed_files
+        and not turn_committed
+        and all(_is_readonly_investigation_entry(entry) for entry in receipt_entries)
+    )
+    last_snap = team_state.get('last_verified_snapshot')
+    prior_snap_matches = isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap)
     turn_ctx = {
         'turn_read_only': turn_read_only,
         'executed_roles': executed_roles,
@@ -5617,6 +5985,8 @@ def _audit_closing_reply(
         'has_passing_verification': has_passing_verification,
         'has_independent_review': _receipts_have_clean_independent_review(receipt_entries, roles),
         'turn_committed': turn_committed,
+        'read_only_investigation_only': read_only_investigation_only,
+        'prior_tree_verified': prior_snap_matches,
     }
     gate_mode = final_gate.classify_gate_mode(team_cfg, turn_ctx)
     if gate_mode == 'skip' or not final_gate.should_run_final_gate(team_cfg, turn_ctx):
@@ -5678,8 +6048,7 @@ def _audit_closing_reply(
     if ('prior_verified_tree_snapshot' in params or accepts_kwargs) and _accepts_kwarg(
         evaluate, 'prior_verified_tree_snapshot',
     ):
-        last_snap = team_state.get('last_verified_snapshot')
-        if isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap):
+        if prior_snap_matches:
             gate_options['prior_verified_tree_snapshot'] = {
                 'head_sha': last_snap.get('head_sha') or '',
                 'tree_sha': last_snap.get('tree_sha') or '',
@@ -5687,6 +6056,8 @@ def _audit_closing_reply(
                 'passed_summary': last_snap.get('passed_summary') or '',
                 'passed_receipts': list(last_snap.get('passed_receipts') or ()),
                 'commit_only_closeout': turn_committed,
+                'accepted_by_user': bool(last_snap.get('accepted_by_user')),
+                'accept_note': last_snap.get('accept_note') or '',
             }
     audit = evaluate(
         target, cwd, user_goal=user_goal, items=active_items, receipts=receipts,
@@ -5842,6 +6213,8 @@ def _audit_closing_reply(
         'phase_label': None,
         'final_gate_state': {'status': verdict.lower(), **audit_meta},
     }
+    if verdict == 'PASS':
+        state_updates['recent_review_history'] = {}
     if verdict == 'PASS' and (receipts or audit_meta.get('passed_items')):
         snap = _capture_verified_repo_snapshot(cwd)
         if snap is not None:
@@ -5875,6 +6248,127 @@ def _gate_receipt(entry):
         'seq': entry['seq'],
         'reply': entry['text'],
         'changed_files': _step_changed_files(entry['meta']),
+    }
+
+
+def _entry_coordinator_missing_review_bounce(
+    root_sid,
+    team_cfg,
+    current_role,
+    *,
+    entry_id,
+    coord_id,
+    turn_start_seq,
+    write_role_ids,
+    last_bounced_review_seq=None,
+):
+    """Enforce an independent read-only review before an entry coordinator closes out delegated code edits."""
+    if not current_role or current_role.get('id') != entry_id or entry_id == coord_id:
+        return None
+    roles = {r['id']: r for r in teams.active_roles(team_cfg)}
+    entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+    receipt_entries = []
+    delegated_write_seq = 0
+    latest_review_seq = 0
+    delegated_changed_files = []
+    last_user_confirm_seq = 0
+    for entry in entries:
+        kind = entry.get('entry_kind')
+        if kind == 'user_confirmation':
+            last_user_confirm_seq = max(last_user_confirm_seq, int(entry.get('seq') or 0))
+            continue
+        if kind != 'role_reply':
+            continue
+        rid = entry.get('role_id') or ''
+        meta = entry.get('meta') or {}
+        if meta.get('delegated_to'):
+            continue
+        is_coord_flag = meta.get('is_coordinator')
+        if is_coord_flag is True:
+            continue
+        if is_coord_flag is None:
+            is_sub = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
+            if rid == current_role['id'] and not is_sub:
+                continue
+        receipt_entries.append(entry)
+        _, _, perm, action_mode, is_reviewer = _receipt_role_flags(entry, roles)
+        seq = int(entry.get('seq') or 0)
+        if is_reviewer and perm == 'read_only':
+            latest_review_seq = max(latest_review_seq, seq)
+        step_files = _step_changed_files(meta)
+        if (
+            rid != current_role['id']
+            and not (is_reviewer and perm == 'read_only')
+            and (perm == 'write' or action_mode == 'code' or step_files)
+            and step_files
+        ):
+            non_doc_files = [f for f in step_files if not final_gate._is_pure_doc_changes([f])]
+            if non_doc_files:
+                if seq >= delegated_write_seq:
+                    delegated_write_seq = seq
+                for f in non_doc_files:
+                    if f not in delegated_changed_files:
+                        delegated_changed_files.append(f)
+
+    if delegated_write_seq <= 0 or not delegated_changed_files:
+        return None
+    if last_bounced_review_seq is not None and latest_review_seq <= last_bounced_review_seq:
+        return None
+    if last_user_confirm_seq > delegated_write_seq:
+        return None
+    if _receipts_have_clean_independent_review(receipt_entries, roles):
+        return None
+
+    writers = set(write_role_ids or ())
+    scope_files = [f for f in delegated_changed_files if not f.endswith(' (已删除/还原)')][:10]
+    scope_attr = f' scope="{",".join(scope_files)}"' if scope_files else ''
+    if current_role['id'] not in writers:
+        delegate_tag = (
+            f'<tower-delegate to="{current_role["mention"]}" mode="review"{scope_attr}>'
+            '独立只读审查本轮改动及直接关联测试，核验边界一致性与回归风险</tower-delegate>'
+        )
+        reviewer_hint = f'@{current_role["mention"]}（系统会自动启动独立的只读审查分身，不会与主控冲突）'
+    else:
+        alt_reviewer = next(
+            (
+                r for r in teams.active_roles(team_cfg)
+                if r['id'] not in writers and r['id'] != coord_id and r.get('enabled', True)
+                and r['id'] in {'reviewer', 'code-reviewer', '1-2', '2-1'}
+            ),
+            None,
+        )
+        if alt_reviewer is not None:
+            delegate_tag = (
+                f'<tower-delegate to="{alt_reviewer["mention"]}" mode="review"{scope_attr}>'
+                '独立只读审查本轮改动及直接关联测试</tower-delegate>'
+            )
+            reviewer_hint = f'@{alt_reviewer["mention"]}'
+        else:
+            coord_role = roles.get(coord_id)
+            if coord_role is None:
+                return None
+            delegate_tag = (
+                f'<tower-delegate to="{coord_role["mention"]}" escalate="true">'
+                '本轮已发生跨角色改动且缺少未写码的独立审查角色，请接管独立审查并收口</tower-delegate>'
+            )
+            reviewer_hint = f'升级 @{coord_role["mention"]}'
+
+    files_preview = ', '.join(delegated_changed_files[:8])
+    if len(delegated_changed_files) > 8:
+        files_preview += f' 等共 {len(delegated_changed_files)} 个文件'
+    instruction = (
+        f'结单前审查拦截：本轮已委派子角色修改代码（{files_preview}），'
+        '但最新写码后尚无独立的只读代码审查回执。'
+        '作为主控，你的口头复核不会作为独立审查回执进入终验门禁，请先派出独立只读审查'
+        f'（{reviewer_hint}），待审查返回 PASS 后再结单收口。\n'
+        f'推荐直接输出：\n{delegate_tag}'
+    )
+    return {
+        'latest_write_seq': delegated_write_seq,
+        'latest_review_seq': latest_review_seq,
+        'changed_files': delegated_changed_files,
+        'delegate_tag': delegate_tag,
+        'instruction': instruction,
     }
 
 
@@ -6038,14 +6532,73 @@ def _apply_level_and_mode_routing(
     return role
 
 
-def _route_dynamic_delegation(item, coordinator_id, entry_id, *, team_cfg=None):
-    role, _, _, effort_override, _, _, _, routing = item
+_MICRO_CODE_LOW_RISK_EXTS = (
+    '.test.js', '.test.ts', '.test.tsx', '.spec.ts',
+    '.cjs', '.mjs', '.md', '.css',
+)
+_MICRO_CODE_PATH_RE = re.compile(
+    r'^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:'
+    r'py|js|ts|tsx|jsx|cjs|mjs|css|scss|less|html?|md|txt|json|ya?ml|toml|ini|cfg|sh|sql|go|rs|java|kt|swift|c|cpp|h|hpp'
+    r')$',
+    re.IGNORECASE,
+)
+
+
+def _is_low_risk_micro_code_path(path):
+    clean = str(path or '').strip().removesuffix(_DELETION_SUFFIX).replace('\\', '/').lstrip('./')
+    if not clean:
+        return False
+    lower = clean.lower()
+    if lower.startswith('tests/') or '/tests/' in lower:
+        return True
+    basename = lower.rsplit('/', 1)[-1]
+    if basename.startswith('test_'):
+        return True
+    return lower.endswith(_MICRO_CODE_LOW_RISK_EXTS)
+
+
+def _extract_micro_code_scope_paths(parallel_meta, brief):
+    explicit_scope = teams.normalize_delegate_scope((parallel_meta or {}).get('scope'))
+    if explicit_scope:
+        return explicit_scope
+    found = []
+    seen = set()
+    for match in _EVIDENCE_CANDIDATE_RE.finditer(str(brief or '')):
+        raw = match.group(1) or match.group(2) or match.group(3) or ''
+        if not raw or '://' in raw or _TOWER_TRACE_TAG_RE.search(raw):
+            continue
+        cleaned = raw.strip(' <>`*"\'“”‘’').rstrip('.,;:').strip(' <>`*"\'“”‘’')
+        path = re.sub(r'(?::\d+|#L\d+)(?::\d+)?$', '', cleaned).replace('\\', '/').lstrip('./')
+        if not path or not _MICRO_CODE_PATH_RE.match(path):
+            continue
+        for norm in teams.normalize_delegate_scope([path]):
+            if norm and norm not in {'.', '*'} and norm not in seen:
+                seen.add(norm)
+                found.append(norm)
+    return found
+
+
+def _route_dynamic_delegation(
+    item,
+    coordinator_id,
+    entry_id,
+    *,
+    team_cfg=None,
+    write_role_ids=None,
+    is_revision=False,
+    batch_review_role_ids=None,
+    batch_write_role_ids=None,
+):
+    role, brief, _, effort_override, _, explicit_verify, parallel_meta, routing = item
     action = routing.get('action_mode')
     if not action and role['id'] == entry_id and entry_id != coordinator_id:
         action = 'plan'
     ops_demoted_from = None
+    code_demoted_from = None
+    review_routed_from = None
     explicit_effort = teams.normalize_delegate_effort(effort_override)
     explicit_level = teams.normalize_role_level(routing.get('level'))
+    explicit_verify_norm = teams.normalize_verify_mode(explicit_verify)
     if (
         action == 'ops'
         and role['id'] == '2-1'
@@ -6060,16 +6613,66 @@ def _route_dynamic_delegation(item, coordinator_id, entry_id, *, team_cfg=None):
         if demoted_role is not None:
             ops_demoted_from = '2-1'
             role = demoted_role
+    elif (
+        action == 'review'
+        and role['id'] == '1-2'
+        and explicit_level != '1-2'
+        and team_cfg
+        and '1-2' not in (write_role_ids or ())
+        and '2-2' not in (write_role_ids or ())
+        and '2-2' not in (batch_review_role_ids or ())
+        and '1-2' not in (batch_write_role_ids or ())
+    ):
+        review_role = next(
+            (r for r in teams.active_roles(team_cfg) if r['id'] == '2-2' and r.get('enabled', True)),
+            None,
+        )
+        if review_role is not None:
+            review_routed_from = '1-2'
+            role = review_role
+    elif (
+        action == 'code'
+        and role['id'] == '2-1'
+        and explicit_effort not in {'high', 'xhigh', 'max'}
+        and explicit_level != '2-1'
+        and team_cfg
+    ):
+        scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
+        if (
+            1 <= len(scope_paths) <= 2
+            and not final_gate.has_high_risk_changed_files(scope_paths)
+            and (
+                all(_is_low_risk_micro_code_path(path) for path in scope_paths)
+                or (
+                    bool(is_revision)
+                    and explicit_verify_norm != 'full'
+                    and len((brief or '').strip()) <= 600
+                )
+            )
+        ):
+            demoted_role = next(
+                (r for r in teams.active_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
+                None,
+            )
+            if demoted_role is not None:
+                code_demoted_from = '2-1'
+                role = demoted_role
     routed = _apply_level_and_mode_routing(
         role, level_override=routing.get('level'), action_mode=action,
         effort_override=effort_override, team_cfg=team_cfg,
     )
-    if ops_demoted_from:
+    if ops_demoted_from or code_demoted_from:
         if not explicit_effort:
             routed = apply_step_effort_override(routed, 'medium')
             if routed.get('host') == 'antigravity' and routed.get('model') != role.get('model'):
                 routed['level_model_override'] = True
-        routed['ops_demoted_from'] = ops_demoted_from
+        if ops_demoted_from:
+            routed['ops_demoted_from'] = ops_demoted_from
+        if code_demoted_from:
+            routed['code_demoted_from'] = code_demoted_from
+    if review_routed_from:
+        routed['worker_binding_role_id'] = '2-2#review'
+        routed['review_routed_from'] = review_routed_from
     if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
     return routed
@@ -6208,6 +6811,8 @@ def _prepare_review_step_context(
             'warm_reuse': False,
             'warm_binding_id': None,
             'reviewed_files': [],
+            'review_round': 1,
+            'prior_review_findings': '',
         }
     rkey = _review_slice_key(slice_label, scope_paths)
     matched_rkey = rkey
@@ -6266,6 +6871,13 @@ def _prepare_review_step_context(
             prev_rev = best_entry
             matched_rkey = best_key
 
+    if isinstance(prev_rev, dict) and str(prev_rev.get('verdict') or '').strip().upper() == 'REVISE':
+        review_round = max(2, _safe_nonneg_int(prev_rev.get('review_count')) + 1)
+        prior_review_findings = str(prev_rev.get('last_findings') or '').strip()[:700]
+    else:
+        review_round = 1
+        prior_review_findings = ''
+
     warm_eligible = bool(prev_rev is not None and not force_fresh and prev_rev.get('verdict') == 'REVISE')
     candidate_binding = None
     if warm_eligible:
@@ -6317,6 +6929,8 @@ def _prepare_review_step_context(
             'reviewed_files': _normalize_review_rel_paths(
                 [*(scope_paths or ()), *(inc_files or ())], cwd=gate_cwd,
             ),
+            'review_round': review_round,
+            'prior_review_findings': prior_review_findings,
         }
 
     rev_files = _turn_changed_files_since(
@@ -6333,6 +6947,8 @@ def _prepare_review_step_context(
         'reviewed_files': _normalize_review_rel_paths(
             [*(scope_paths or ()), *(rev_files or ())], cwd=gate_cwd,
         ),
+        'review_round': review_round,
+        'prior_review_findings': prior_review_findings,
     }
 
 
@@ -6365,6 +6981,7 @@ def _record_review_history_entry(
         else (_git_head_sha(cwd) if cwd else '')
     )
     merged_files = _normalize_review_rel_paths([*(scope_paths or ()), *(reviewed_files or ())], cwd=cwd)
+    last_findings = str(sub_res.get('clean_reply') or '').strip()[:700] if verdict == 'REVISE' else ''
     if warm_reuse and rkey in review_history:
         existing_files = _normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd)
         combined_files = list(dict.fromkeys([*existing_files, *merged_files]))
@@ -6376,6 +6993,8 @@ def _record_review_history_entry(
         review_history[rkey]['review_count'] = int(review_history[rkey].get('review_count') or 0) + 1
         review_history[rkey]['verdict'] = verdict
         review_history[rkey]['reviewed_files'] = combined_files
+        review_history[rkey]['last_findings'] = last_findings
+        review_history[rkey]['recorded_at'] = time.time()
         if resolved_head:
             review_history[rkey]['head_sha'] = resolved_head
         else:
@@ -6388,7 +7007,23 @@ def _record_review_history_entry(
             'verdict': verdict,
             'reviewed_files': merged_files,
             'head_sha': resolved_head,
+            'last_findings': last_findings,
+            'recorded_at': time.time(),
         }
+
+
+def _persist_recent_review_history(root_sid, review_history):
+    """Persist up to 8 most recent review history entries into team state across retries."""
+    if not root_sid or not isinstance(review_history, dict):
+        return
+    valid_items = [
+        (str(k), dict(v))
+        for k, v in review_history.items()
+        if isinstance(v, dict)
+    ]
+    valid_items.sort(key=lambda item: _safe_nonneg_int(item[1].get('last_review_seq')), reverse=True)
+    recent = {k: v for k, v in valid_items[:8]}
+    teams.update_team_state(root_sid, recent_review_history=recent)
 
 
 def _run_dynamic_flow(
@@ -6449,11 +7084,27 @@ def _run_dynamic_flow(
     wave_budget_charged = bool((frame or {}).get('wave_budget_charged'))
     stage_exec_secs = float((frame or {}).get('stage_exec_secs', 0.0))
     stage_uncached_tokens = int((frame or {}).get('stage_uncached_tokens', 0))
+    initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
     review_history = {
         str(k): dict(v)
         for k, v in ((frame or {}).get('review_history') or {}).items()
         if isinstance(v, dict)
     }
+    if not review_history:
+        now_ts = time.time()
+        for k, v in (initial_state.get('recent_review_history') or {}).items():
+            if not (
+                isinstance(v, dict)
+                and str(v.get('verdict') or '').strip().upper() == 'REVISE'
+                and isinstance(v.get('binding_role_id'), str)
+                and v.get('binding_role_id').strip()
+                and isinstance(v.get('reviewed_files'), list)
+            ):
+                continue
+            recorded_at = _timestamp_epoch(v.get('recorded_at'))
+            if recorded_at > 0 and (now_ts - recorded_at) > RECENT_REVIEW_HISTORY_TTL_SECS:
+                continue
+            review_history[str(k)] = dict(v)
     archive_preflight_retried = False
     role_total_calls = {}
 
@@ -6529,7 +7180,6 @@ def _run_dynamic_flow(
         }
 
     state_lock = threading.RLock()
-    initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
     gate_state = initial_state.get('final_gate_state') or {}
     write_role_ids = set()
 
@@ -6566,6 +7216,7 @@ def _run_dynamic_flow(
             )
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
+    last_bounced_review_seq = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
     initial_workspace = _snapshot_workspace_files(gate_cwd) if gate_enabled else {}
@@ -6673,6 +7324,34 @@ def _run_dynamic_flow(
             if not delegations:
                 if res['seq'] is not None:
                     return 'completed'
+                if gate_enabled and budget_hops < hop_budget and not _stage_budget_reached():
+                    missing_review = _entry_coordinator_missing_review_bounce(
+                        root_sid,
+                        team_cfg,
+                        current_role,
+                        entry_id=entry_id,
+                        coord_id=coord_id,
+                        turn_start_seq=turn_start_seq,
+                        write_role_ids=write_role_ids,
+                        last_bounced_review_seq=last_bounced_review_seq,
+                    )
+                    if missing_review is not None:
+                        last_bounced_review_seq = missing_review['latest_review_seq']
+                        teams.append_ledger_entry(
+                            root_sid,
+                            'system',
+                            '结单前检测到委派改码尚无独立只读审查回执，已退回主控先派发独立审查。',
+                            role_id=current_role['id'],
+                            meta={
+                                'missing_independent_review_guard': True,
+                                'latest_write_seq': missing_review['latest_write_seq'],
+                                'changed_files': missing_review['changed_files'][:12],
+                            },
+                        )
+                        board.bump_event_seq()
+                        pending_coordinator_summary = True
+                        current_prompt = missing_review['instruction']
+                        continue
                 audit = _audit_closing_reply(
                     board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
@@ -6810,12 +7489,41 @@ def _run_dynamic_flow(
             resumed_first_override = None
             res_changed_files = res['changed_files']
 
-        routed_roles = [_route_dynamic_delegation(item, coord_id, entry_id, team_cfg=team_cfg) for item in delegations]
+        batch_review_role_ids = {
+            item[0]['id'] for item in delegations
+            if (item[7] or {}).get('action_mode') == 'review'
+        }
+        batch_write_role_ids = {
+            item[0]['id'] for item in delegations
+            if (item[7] or {}).get('action_mode') in {'code', 'ops'}
+            or (
+                not (item[7] or {}).get('action_mode')
+                and item[0].get('permission_mode') in {'write', 'standard'}
+            )
+        }
+
+        def _route_item(idx):
+            item = delegations[idx]
+            return _route_dynamic_delegation(
+                item,
+                coord_id,
+                entry_id,
+                team_cfg=team_cfg,
+                write_role_ids=write_role_ids,
+                is_revision=bool(
+                    role_total_calls.get(item[0]['id'], 0) >= 1
+                    or gate_rejects > 0
+                    or _REVISION_BRIEF_RE.search(item[1] or '')
+                ),
+                batch_review_role_ids=batch_review_role_ids,
+                batch_write_role_ids=batch_write_role_ids,
+            )
+
         last_executed_role = None
         pos = 0
         while pos < len(delegations):
             target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = delegations[pos]
-            routed_role = routed_roles[pos]
+            routed_role = _route_item(pos)
             skip_handoff_log = pos in prelogged_indices
             budget_exhausted = budget_hops >= hop_budget
             prior_calls = role_total_calls.get(routed_role['id'], 0)
@@ -6964,6 +7672,7 @@ def _run_dynamic_flow(
                 and parallel_meta.get('parallel') is not False
             )
             batch_end = pos + 1
+            batch_routed = [routed_role]
             if can_batch_base:
                 if routed_role.get('permission_mode') != 'write':
                     batch_cap = MAX_PARALLEL_NONWRITE_BATCH
@@ -6972,7 +7681,7 @@ def _run_dynamic_flow(
                     while batch_end < len(delegations) and (batch_end - pos) < batch_cap:
                         if batch_end in prelogged_indices:
                             break
-                        cand_role = routed_roles[batch_end]
+                        cand_role = _route_item(batch_end)
                         cand_meta = delegations[batch_end][6]
                         cand_rid = cand_role['id']
                         if cand_role.get('review_gate') and (cand_rid in write_role_ids or cand_rid in batch_writer_ids):
@@ -6988,6 +7697,7 @@ def _run_dynamic_flow(
                         batch_role_counts[cand_rid] = batch_role_counts.get(cand_rid, 0) + 1
                         if cand_role.get('permission_mode') == 'standard':
                             batch_writer_ids.add(cand_rid)
+                        batch_routed.append(cand_role)
                         batch_end += 1
                 else:
                     head_scope = parallel_meta.get('scope') or []
@@ -6997,7 +7707,7 @@ def _run_dynamic_flow(
                         while batch_end < len(delegations) and (batch_end - pos) < batch_cap:
                             if batch_end in prelogged_indices:
                                 break
-                            cand_role = routed_roles[batch_end]
+                            cand_role = _route_item(batch_end)
                             cand_meta = delegations[batch_end][6]
                             if cand_role.get('permission_mode') != 'write' or cand_role.get('review_gate'):
                                 break
@@ -7011,6 +7721,7 @@ def _run_dynamic_flow(
                             if tracker.should_pause(cand_role):
                                 break
                             batch_scopes.append(cand_scope)
+                            batch_routed.append(cand_role)
                             batch_end += 1
 
             batch = delegations[pos:batch_end]
@@ -7112,6 +7823,8 @@ def _run_dynamic_flow(
                         inflight_attach_key=_worker_attach_key(step_role['id'], slice_label=single_slice),
                         review_diff_context=rev_ctx['diff_context'],
                         review_warm_reuse=rev_ctx['warm_reuse'],
+                        review_round=rev_ctx['review_round'],
+                        prior_review_findings=rev_ctx['prior_review_findings'],
                     )
                 except _HarnessUnavailablePause as pause:
                     remaining_ser = [
@@ -7147,6 +7860,8 @@ def _run_dynamic_flow(
                     reviewed_files=rev_ctx.get('reviewed_files'),
                     cwd=gate_cwd,
                 )
+                if rev_ctx['rkey'] is not None:
+                    _persist_recent_review_history(root_sid, review_history)
                 track_step_writer(step_role, sub_res)
                 last_executed_role = step_role
                 role_total_calls[step_role['id']] = prior_calls + 1
@@ -7159,7 +7874,7 @@ def _run_dynamic_flow(
             batch_size = len(batch)
             is_parallel_write_batch = routed_role.get('permission_mode') == 'write'
             prepared = [
-                _prepare_dynamic_step_role(board, routed_roles[pos + b_idx], item[3], worker_executor)
+                _prepare_dynamic_step_role(board, batch_routed[b_idx], item[3], worker_executor)
                 for b_idx, item in enumerate(batch)
             ]
             used_warm_bindings = set()
@@ -7368,6 +8083,8 @@ def _run_dynamic_flow(
                         inflight_attach_key=item_attach_key,
                         review_diff_context=rev_ctx['diff_context'],
                         review_warm_reuse=rev_ctx['warm_reuse'],
+                        review_round=rev_ctx['review_round'],
+                        prior_review_findings=rev_ctx['prior_review_findings'],
                     )
                     return (b_idx, sub_res, None, None)
                 except _HarnessUnavailablePause as pause_exc:
@@ -7387,6 +8104,7 @@ def _run_dynamic_flow(
             paused_items = []
             fatal_errors = []
             wave_steps = []
+            review_updated = False
             for b_idx, sub_res, pause_exc, err_exc in outcomes:
                 b_role = prepared[b_idx][0]
                 s_info = batch_slot_infos[b_idx]
@@ -7416,6 +8134,8 @@ def _run_dynamic_flow(
                         reviewed_files=rev_ctx.get('reviewed_files'),
                         cwd=gate_cwd,
                     )
+                    if rev_ctx['rkey'] is not None and not reply_meta.get('worker_error'):
+                        review_updated = True
                     track_step_writer(b_role, sub_res)
                     last_executed_role = b_role
                     wave_steps.append((b_role, batch[b_idx][1], batch[b_idx][6], sub_res))
@@ -7426,6 +8146,8 @@ def _run_dynamic_flow(
                     paused_items.append((b_idx, pause_exc))
                 elif err_exc is not None:
                     fatal_errors.append((b_idx, err_exc))
+            if review_updated:
+                _persist_recent_review_history(root_sid, review_history)
 
             if fatal_errors:
                 intr = next((err for _, err in fatal_errors if isinstance(err, InterruptedError)), None)
@@ -7563,10 +8285,31 @@ def _run_dynamic_flow(
                 "若仍需继续推进下一阶段或委派专职角色，请按 <tower-delegate> 发出委派，系统将自动暂停等待用户确认继续。）"
             )
         else:
-            closing_hint = (
-                "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
-                "若全部任务已达成，请直接输出给用户的最终总结。"
+            pending_review = (
+                _entry_coordinator_missing_review_bounce(
+                    root_sid,
+                    team_cfg,
+                    current_role,
+                    entry_id=entry_id,
+                    coord_id=coord_id,
+                    turn_start_seq=turn_start_seq,
+                    write_role_ids=write_role_ids,
+                    last_bounced_review_seq=None,
+                )
+                if gate_enabled else None
             )
+            if pending_review is not None:
+                closing_hint = (
+                    "\n\n请检查上述结果：本轮委派改码尚未经过独立只读代码审查，"
+                    "结单前请先派出独立只读审查（推荐：\n"
+                    f"{pending_review['delegate_tag']}\n"
+                    "），收到 PASS 后再输出给用户的最终总结；若还需继续修改或补测请按协议继续。"
+                )
+            else:
+                closing_hint = (
+                    "\n\n请检查上述结果：若还需要继续修改、补测或委派其他角色请按协议继续；"
+                    "若全部任务已达成，请直接输出给用户的最终总结。"
+                )
         current_prompt = (
             "你委派的专职角色已完成执行，结果如下：\n\n"
             + "\n\n---\n\n".join(feedback_blocks)
@@ -8065,54 +8808,14 @@ def start_team_turn(
                     detail = last_gate.get('summary') or '必检项仍需核对'
                     gate_warning = f'终验门禁熔断，待人工裁决。{detail}'[:400]
             done_at = time.time()
-            with board.lock:
-                task = board.sessions.get(root_session_id)
-                actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
-                claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
-                if task:
-                    started = task.pop('turn_started_at', None)
-                    task.pop('current_turn_tokens', None)
-                    task.pop('current_turn_usage', None)
-                    task.pop('worker_status', None)
-                    if isinstance(started, (int, float)):
-                        task['last_turn_duration_ms'] = max(0, round((done_at - started) * 1000))
-                    task.update(
-                        status='completed',
-                        status_pending=False,
-                        updated_at=done_at,
-                        completed_at=done_at,
-                        last_activity_at=done_at,
-                        last_event='team_turn_done',
-                        app_unread=(outcome in {'completed', 'paused_checkpoint'}),
-                        last_error=err_msg if outcome == 'failed' else gate_warning,
-                    )
-                fstate = board.followups.get(root_session_id)
-                if fstate:
-                    fstate.update(
-                        status='failed' if outcome in {'failed', 'stopped'} else 'completed',
-                        stopped=(outcome == 'stopped'),
-                        error=err_msg,
-                        updated_at=done_at,
-                    )
-            for claim_cwd in claim_workspaces:
-                ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
+            claim_workspaces = set()
+            # Settle durable team state before updating board.sessions/board.followups so UI polls
+            # never observe followup.status == 'failed' while team.status is still 'running'.
             try:
-                followup_outbox.sync_from_followup(
-                    root_session_id,
-                    req_id,
-                    status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
-                    error=err_msg,
-                )
-            except Exception:
-                pass
-            try:
-                persist_observed(board)
-            except Exception:
-                pass
-            with _active_runs_lock:
                 try:
                     if stop_event.is_set():
                         outcome = 'stopped'
+                        gate_warning = None
                     updates = {
                         'status': 'idle' if outcome == 'completed' else outcome,
                         'last_turn_outcome': 'fuse_warning' if gate_warning and outcome == 'completed' else outcome,
@@ -8151,11 +8854,58 @@ def start_team_turn(
                             if (current_state.get('final_gate_state') or {}).get('status') == 'running':
                                 updates['final_gate_state'] = None
                     teams.update_team_state(root_session_id, **updates)
-                finally:
+                except Exception:
+                    _LOG.exception('Failed to settle team state for %s', root_session_id)
+                with board.lock:
+                    task = board.sessions.get(root_session_id)
+                    actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
+                    claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
+                    if task:
+                        started = task.pop('turn_started_at', None)
+                        task.pop('current_turn_tokens', None)
+                        task.pop('current_turn_usage', None)
+                        task.pop('worker_status', None)
+                        if isinstance(started, (int, float)):
+                            task['last_turn_duration_ms'] = max(0, round((done_at - started) * 1000))
+                        task.update(
+                            status='completed',
+                            status_pending=False,
+                            updated_at=done_at,
+                            completed_at=done_at,
+                            last_activity_at=done_at,
+                            last_event='team_turn_done',
+                            app_unread=(outcome in {'completed', 'paused_checkpoint'}),
+                            last_error=err_msg if outcome == 'failed' else gate_warning,
+                        )
+                    fstate = board.followups.get(root_session_id)
+                    if fstate:
+                        fstate.update(
+                            status='failed' if outcome in {'failed', 'stopped'} else 'completed',
+                            stopped=(outcome == 'stopped'),
+                            error=err_msg,
+                            updated_at=done_at,
+                        )
+            finally:
+                with _active_runs_lock:
                     antigravity_stops(board).pop(root_session_id, None)
                     claude_stops(board).pop(root_session_id, None)
                     if _active_stop_events.get(root_session_id) is stop_event:
                         _active_stop_events.pop(root_session_id, None)
+            for claim_cwd in claim_workspaces:
+                ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
+            try:
+                followup_outbox.sync_from_followup(
+                    root_session_id,
+                    req_id,
+                    status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
+                    error=err_msg,
+                )
+            except Exception:
+                pass
+            try:
+                persist_observed(board)
+            except Exception:
+                pass
             if outcome == 'paused_checkpoint':
                 paused_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
                 if _is_auto_resumable(paused_state, time.time()):

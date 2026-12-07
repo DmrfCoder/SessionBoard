@@ -2847,17 +2847,38 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   border-color: var(--border-default);
   color: var(--text-secondary);
 }
-.worktree-auto-merge-blocked, .worktree-deploy-handoff {
+.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
 }
-.worktree-auto-merge-blocked > [role="alert"], .worktree-deploy-handoff > [role] { flex: 1 1 220px; min-width: 0; }
-.worktree-alert:is(.worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
+:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff) > [role] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.worktree-alert:is(.worktree-auto-merge-queued, .worktree-auto-merge-blocked, .worktree-deploy-handoff) > .worktree-actions { margin-top: 0; }
+.worktree-actions .worktree-busy-session-button { min-height: 28px; }
+@media (pointer: coarse) {
+  .worktree-actions .worktree-busy-session-button { min-height: 44px; }
+}
 .worktree-default-controls { flex-wrap: wrap; max-width: 100%; }
 .worktree-detail .worktree-sessions { max-height: 8em; overflow: auto; }
 .worktree-post-deploy-files { margin-bottom: 4px; white-space: pre-wrap; }
+.worktree-deploy-event { display: grid; gap: 4px; align-self: stretch; }
+.worktree-deploy-event-meta { font-variant-numeric: tabular-nums; }
+.worktree-deploy-event > .worktree-post-deploy-commit { margin-top: 3px; }
+.worktree-deploy-process-body { display: grid; gap: 6px; }
+.worktree-deploy-process > summary.process-summary {
+  display: list-item;
+  width: fit-content;
+  list-style: revert;
+}
+.worktree-deploy-process > summary.process-summary::marker { content: revert; }
+.worktree-deploy-process > summary.process-summary::-webkit-details-marker { display: revert; }
+.worktree-deploy-process > summary:focus-visible { outline: 2px solid var(--status-run); outline-offset: 2px; }
+.worktree-deploy-reply-badge { white-space: normal; overflow-wrap: anywhere; }
+.final-only-mode .worktree-deploy-process .message.process { display: block; }
 @media (prefers-color-scheme: dark) {
   .worktree-badge { background: #192B43; border-color: #35547A; color: #B7D6FE; }
   .worktree-badge-readonly { background: #242B36; border-color: #566276; color: #C4CEDC; }
@@ -17726,9 +17747,13 @@ function syncQuotaVisibility(){
 function durationText(ms){
   if(!Number.isFinite(ms))return '';
   const seconds=Math.max(0,ms/1000);
-  if(seconds<60)return (seconds<10?seconds.toFixed(1):Math.round(seconds))+'秒';
-  const minutes=Math.floor(seconds/60);
-  return minutes<60?minutes+'分'+Math.round(seconds%60)+'秒':Math.floor(minutes/60)+'小时'+minutes%60+'分'
+  if(seconds<9.95)return seconds.toFixed(1)+'秒';
+  const totalSec=Math.round(seconds);
+  if(totalSec<60)return totalSec+'秒';
+  const minutes=Math.floor(totalSec/60);
+  const remSec=totalSec%60;
+  if(minutes<60)return minutes+'分'+remSec+'秒';
+  return Math.floor(minutes/60)+'小时'+(minutes%60)+'分'
 }
 
 function durationTextLive(ms){
@@ -17780,6 +17805,11 @@ function selectedTurnMetrics(task){
 }
 
 function liveTurnStartMs(task,liveMetrics){
+  if(task?.worktree_deploy_running===true&&task.team?.status!=='running'){
+    const handoff=task.worktree?.deploy_handoff||task.worktree?.auto_merge?.deploy_handoff;
+    return normalizeEpochMs(task.turn_started_at)||normalizeEpochMs(handoff?.started_at)||
+      normalizeEpochMs(handoff?.request_at)||normalizeEpochMs(handoff?.at)
+  }
   const m=liveMetrics||selectedTurnMetrics(task);
   const fromMetrics=normalizeEpochMs(m?.started_at);
   if(fromMetrics>0)return fromMetrics;
@@ -17846,9 +17876,10 @@ function turnMetricsBadgeText(metrics){
 
 function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
   if(!task)return null;
-  const running=task.team?(task.team.status==='running'):(task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
+  const deploying=task.worktree_deploy_running===true&&task.team?.status!=='running';
+  const running=deploying||(task.team?(task.team.status==='running'):(task.status==='running'||(typeof selected!=='undefined'&&selected===task.session_id&&typeof followup!=='undefined'&&['starting','running'].includes(followup?.status))));
   if(!running)return null;
-  const m=liveMetrics||selectedTurnMetrics(task);
+  const m=deploying?null:liveMetrics||selectedTurnMetrics(task);
   const startedMs=liveTurnStartMs(task,m);
   const elapsedMs=startedMs>0?Math.max(0,nowMs-startedMs):(Number.isFinite(m?.duration_ms)?m.duration_ms:null);
   let usageObj=null;
@@ -17864,9 +17895,13 @@ function liveTurnMetricsInfo(task,nowMs=Date.now(),liveMetrics=null){
   return {text:bits.join(' · '),title:tip,elapsedMs,tokens:tok}
 }
 
+function detailUsageIsRunning(task){
+  return task?.status==='running'||task?.worktree_deploy_running===true
+}
+
 function usageText(task,nowMs=Date.now(),liveMetrics=null){
   if(!task)return '';
-  if(task.status==='running'){
+  if(detailUsageIsRunning(task)){
     const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
     return live?live.text:''
   }
@@ -17883,7 +17918,7 @@ function usageText(task,nowMs=Date.now(),liveMetrics=null){
 
 function usageTooltip(task,nowMs=Date.now(),liveMetrics=null){
   if(!task)return '';
-  if(task.status==='running'){
+  if(detailUsageIsRunning(task)){
     const live=liveTurnMetricsInfo(task,nowMs,liveMetrics);
     return live?live.title:''
   }
@@ -17899,13 +17934,41 @@ function contextTokensShort(tokens){
   return tokens>=1000?Math.round(tokens/1000)+'K':exactTokensText(tokens)
 }
 
+let worktreeDeployUsageTimer=null;
+
+function syncWorktreeDeployUsageTimer(task){
+  // The regular timer follows the parent team status. Tick here while only its deployment is active.
+  const needsTick=current=>current?.worktree_deploy_running===true&&
+    (current.team?current.team.status!=='running':current.status!=='running');
+  if(!needsTick(task)){
+    if(worktreeDeployUsageTimer!==null)clearInterval(worktreeDeployUsageTimer);
+    worktreeDeployUsageTimer=null;
+    return
+  }
+  if(worktreeDeployUsageTimer!==null||typeof setInterval!=='function')return;
+  worktreeDeployUsageTimer=setInterval(()=>{
+    const current=typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)&&
+      typeof tasks!=='undefined'?tasks.find(item=>item.session_id===selected):null;
+    if(!needsTick(current)){syncWorktreeDeployUsageTimer(current);return}
+    if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+    renderDetailUsage(current);
+    const thinking=$('messages')?.querySelector?.('.live-thinking-card');
+    if(thinking&&typeof updateLiveThinkingCard==='function'){
+      const info=liveTurnMetricsInfo(current);
+      updateLiveThinkingCard(thinking,info?.text,info?.title)
+    }
+  },1000);
+  worktreeDeployUsageTimer?.unref?.()
+}
+
 function renderDetailUsage(task,nowMs=Date.now()){
   const el=typeof $==='function'?$('detail-usage'):null;
   if(!el)return;
   const text=usageText(task,nowMs);
   el.textContent=text;
   el.title=usageTooltip(task,nowMs);
-  el.classList?.toggle?.('is-live',!!(task&&task.status==='running'&&text));
+  el.classList?.toggle?.('is-live',!!(detailUsageIsRunning(task)&&text));
+  syncWorktreeDeployUsageTimer(task);
   const badge=$('detail-context-usage');
   if(!badge)return;
   const tokens=task?.context_tokens,limit=task?.context_limit;
@@ -19532,6 +19595,10 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
     tasks[index] = attempt.displayed;
   }
   card?.classList?.add('is-optimistic-pending');
+  const clearedTerminalFollowup = (body?.action === 'retry' || body?.action === 'continue_checkpoint')
+    && sameView() && typeof followup !== 'undefined' && followup && ['failed', 'canceled'].includes(followup.status);
+  const previousFollowup = clearedTerminalFollowup ? followup : undefined;
+  if (clearedTerminalFollowup) followup = null;
   if (sameView()) {
     if (card && typeof showTask === 'function') showTask();
     else if (attempt.displayed && typeof $ === 'function' && $('team-flow-bar')) renderTeamFlowBar(attempt.displayed);
@@ -19574,6 +19641,7 @@ async function runTeamAction(sessionId, body, {btn = null, card = null, label, f
     toast?.show?.(message, 'error');
     if (!toast?.show && !sameView() && typeof showListNotice === 'function') showListNotice(message);
     if (sameView()) {
+      if (clearedTerminalFollowup && followup === null) followup = previousFollowup;
       _showCheckpointFeedback(card, message);
       if (!toast?.show && !card?.isConnected && typeof followup !== 'undefined') followup = {...(followup || {}), notice: message};
       if (typeof showTask === 'function') showTask();
@@ -20749,7 +20817,11 @@ function renderTeamMentionBar(task) {
 function teamStateSummaryText(task) {
   const tm = task?.team;
   if (!tm?.enabled) return '';
-  if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
+  const term = (typeof selected !== 'undefined' && task?.session_id === selected && typeof followup !== 'undefined' && typeof teamFollowupTerminalState === 'function')
+    ? teamFollowupTerminalState(task, followup)
+    : null;
+  const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
+  if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
     if (cp.kind === 'hop_limit_guard') {
       const ratio = formatTeamHopLimitRatio(cp);
@@ -20785,19 +20857,19 @@ function teamStateSummaryText(task) {
     }
     return `阶段「${cp.completed_role_name || ''}」已完成，可点击上方「确认并继续」交由 @${cp.next_role_mention || '下一角色'}，或在下方补充说明。`;
   }
-  if (tm.status === 'failed') {
-    const errText = tm.last_error || '协同编排发生异常';
-    const tail = task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
+  if (effectiveStatus === 'failed') {
+    const errText = tm.last_error || (term === 'failed' ? followup?.error : '') || '协同编排发生异常';
+    const tail = !term && task.status === 'running' ? '（底层宿主仍在收尾中，稍后可点击重试）' : '（可点击右侧「重试」重新发起本轮协同）';
     return `多模型协同异常：${errText}${tail}`;
   }
-  if (tm.status === 'stopped') {
+  if (effectiveStatus === 'stopped') {
     return '已停止本轮多模型协同，可点击「重试」或直接输入新指令继续。';
   }
-  if (tm.status === 'running' && tm.final_gate_state?.status === 'reject') {
+  if (effectiveStatus === 'running' && tm.final_gate_state?.status === 'reject') {
     const gate = tm.final_gate_state;
     return `终验第 ${gate.round || 1}/${gate.max_rejections ?? 2} 次打回返修中`;
   }
-  if (tm.status === 'running') {
+  if (effectiveStatus === 'running') {
     const parallelRoles = activeParallelTeamRoles(tm);
     if (parallelRoles.length > 1) {
       const multiInstance = hasDuplicateTeamRoles(parallelRoles);
@@ -20809,10 +20881,10 @@ function teamStateSummaryText(task) {
       return `并行执行中（${unitLabel}）${revPart}：${labels}`;
     }
   }
-  if (tm.phase_label && tm.status === 'running') {
+  if (tm.phase_label && effectiveStatus === 'running') {
     return [tm.phase_label, tm.active_task_brief].filter(Boolean).join(' · ');
   }
-  if (tm.status === 'running') {
+  if (effectiveStatus === 'running') {
     const stepPart = tm.stage_index && tm.total_stages ? `（第 ${tm.stage_index}/${tm.total_stages} 步）` : '';
     const revPart = tm.revision_count > 0 ? ` · 第 ${tm.revision_count} 次返修` : '';
     const matchedRole = (Array.isArray(tm.roles) ? tm.roles : []).find((r) => r.id === tm.active_role_id);
@@ -20824,7 +20896,7 @@ function teamStateSummaryText(task) {
     }
     return `正在协调多模型任务${stepPart}${revPart}…`;
   }
-  if (task.status === 'running') {
+  if (task.status === 'running' && !term) {
     return '底层会话正在收尾中，完成后可继续发起多模型协同。';
   }
   if (tm.last_error) {
@@ -21480,11 +21552,25 @@ function buildTeamFlowModel(task, msgs) {
     });
   }
 
+  let effectiveTeamStatus = tm.status;
+  let effectiveLastError = tm.last_error;
+  if (effectiveTeamStatus === 'running') {
+    const term = (typeof selected !== 'undefined' && task?.session_id === selected && typeof followup !== 'undefined' && typeof teamFollowupTerminalState === 'function')
+      ? teamFollowupTerminalState(task, followup)
+      : null;
+    if (term === 'failed') {
+      effectiveTeamStatus = 'failed';
+      effectiveLastError = followup?.error || tm.last_error;
+    } else if (term === 'stopped') {
+      effectiveTeamStatus = 'stopped';
+    }
+  }
+
   // Active running or paused node
   const activeBrief = String(tm.active_task_brief || liveInfo || '').trim();
   let activeRoleObj = null;
   let activeParallelRoles = [];
-  if (tm.status === 'running') {
+  if (effectiveTeamStatus === 'running') {
     const parallelSlots = activeParallelTeamRoles(tm);
     if (parallelSlots.length > 1) {
       activeParallelRoles = parallelSlots;
@@ -21612,9 +21698,9 @@ function buildTeamFlowModel(task, msgs) {
     : null);
 
   if (effectivePlan?.length) {
-    const startUpcoming = tm.status === 'running'
+    const startUpcoming = effectiveTeamStatus === 'running'
       ? Math.max(executed.length + 1, Number(tm.stage_index || 0))
-      : tm.status === 'paused_checkpoint'
+      : effectiveTeamStatus === 'paused_checkpoint'
         ? (Number(tm.checkpoint?.next_stage_index ?? executed.length) + 1)
         : executed.length === 0 ? 0 : effectivePlan.length;
     for (let j = startUpcoming; j < effectivePlan.length; j++) {
@@ -21638,7 +21724,7 @@ function buildTeamFlowModel(task, msgs) {
     }
   }
 
-  const gate = teamGateFlowStatus(tm, latestGate);
+  const gate = teamGateFlowStatus(effectiveTeamStatus === tm.status ? tm : {...tm, status: effectiveTeamStatus}, latestGate);
   if (gate) {
     if (nodes.length) nodes.push({type: 'arrow', title: '结单前复核'});
     nodes.push({
@@ -21687,7 +21773,7 @@ function buildTeamFlowModel(task, msgs) {
   // Summary headline
   let tone = 'idle';
   let headline = `${tm.name || '多模型协同'} · 就绪`;
-  if (tm.status === 'running') {
+  if (effectiveTeamStatus === 'running') {
     tone = 'running';
     if (gate?.status === 'reject') {
       headline = gate.label;
@@ -21706,7 +21792,7 @@ function buildTeamFlowModel(task, msgs) {
       const hostPart = [activeRoleObj?.host ? providerName(activeRoleObj.host) : '', chan].filter(Boolean).join(' · ');
       headline = tm.phase_label || `当前执行：${who}${hostPart ? `（${hostPart}）` : ''}${activeBrief ? ` — ${activeBrief}` : ''}`;
     }
-  } else if (tm.status === 'paused_checkpoint') {
+  } else if (effectiveTeamStatus === 'paused_checkpoint') {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
@@ -21722,10 +21808,10 @@ function buildTeamFlowModel(task, msgs) {
     } else {
       headline = `已暂停：等待「${who}」确认或连接桌面端`;
     }
-  } else if (tm.status === 'failed') {
+  } else if (effectiveTeamStatus === 'failed') {
     tone = 'failed';
-    headline = `协同异常：${tm.last_error || '执行中断'}`;
-  } else if (tm.status === 'stopped') {
+    headline = `协同异常：${effectiveLastError || '执行中断'}`;
+  } else if (effectiveTeamStatus === 'stopped') {
     tone = 'stopped';
     headline = '已停止本轮协同';
   } else if (gate?.status === 'fuse_warning') {
@@ -21743,12 +21829,12 @@ function buildTeamFlowModel(task, msgs) {
   }
 
   let progressText = '';
-  if (tm.status === 'running' && activeParallelRoles.length > 1) {
+  if (effectiveTeamStatus === 'running' && activeParallelRoles.length > 1) {
     const multiInstance = hasDuplicateTeamRoles(activeParallelRoles);
     progressText = tm.stage_index && tm.total_stages
       ? `第 ${tm.stage_index}/${tm.total_stages} 步 · ${activeParallelRoles.length} ${multiInstance ? '路并发' : '并行'}`
       : (multiInstance ? `${activeParallelRoles.length} 路并发` : `${activeParallelRoles.length} 角色并行`);
-  } else if (tm.stage_index && tm.total_stages && tm.status === 'running') {
+  } else if (tm.stage_index && tm.total_stages && effectiveTeamStatus === 'running') {
     progressText = `第 ${tm.stage_index}/${tm.total_stages} 步`;
   } else if (executed.length > 0) {
     progressText = `已流转 ${executed.length} 棒`;
@@ -25054,6 +25140,14 @@ function isStaleFollowup(task,f){
   return !!(f&&['failed','canceled','completed'].includes(f.status)&&!f.confirmation_pending&&Number.isFinite(f.updated_at)&&Math.max(Number(task?.prompt_at||0),task?.status==='completed'?Number(task?.last_activity_at||0)-2:0)>f.updated_at+2)
 }
 
+function teamFollowupTerminalState(task,f){
+  if(!task?.team?.enabled||!f)return null;
+  if(typeof isStaleFollowup==='function'&&isStaleFollowup(task,f))return null;
+  if(f.status==='failed')return f.stopped?'stopped':'failed';
+  if(f.status==='canceled')return 'stopped';
+  return null;
+}
+
 const PROMISED_QUESTION_CARD_RE=/(?:请|先|待你)[^。\n]{0,36}(?:问题卡片|提问卡片|下方卡片|选项卡片)|在(?:下方)?(?:问题卡片|提问卡片|下方卡片|选项卡片)[^。\n]{0,24}(?:确认|选择|作答|勾选|拍板)|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$/;
 const NUDGE_MISSING_QUESTION_PROMPT='你上一条回复末尾提示在问题卡片确认，但未实际调用结构化提问工具；请不要重复输出上文已写过的方案正文，直接调用提问工具补发对应的问题卡片。';
 const RETRY_INTERRUPTED_TURN_PROMPT='上一轮执行因异常中断，请直接重试并继续完成上一条请求。';
@@ -25100,7 +25194,10 @@ function retryableTurnError(task){
   if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return null;
   const rawFollowup=typeof followup!=='undefined'?followup:null;
   const activeFollowup=isStaleFollowup(task,rawFollowup)?null:rawFollowup;
-  if(task.status==='running')return null;
+  const teamTerminal=teamFollowupTerminalState(task,activeFollowup);
+  const teamFailedFollowup=teamTerminal==='failed';
+  if(task.worktree_deploy_running===true)return null;
+  if(task.status==='running'&&!teamFailedFollowup)return null;
   if(['starting','running','waiting_relay','waiting_session','needs_approval'].includes(activeFollowup?.status))return null;
   if(activeFollowup?.confirmation_pending)return null;
   const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
@@ -25109,9 +25206,10 @@ function retryableTurnError(task){
   const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
 
   if(task.team?.enabled){
-    if(task.team.status==='running'||task.team.status==='paused_checkpoint')return null;
+    if(teamTerminal==='stopped')return null;
+    if(!teamFailedFollowup&&(task.team.status==='running'||task.team.status==='paused_checkpoint'))return null;
     const teamErr=typeof task.team.last_error==='string'?task.team.last_error.trim():'';
-    if(task.team.status==='failed'||teamErr||(activeFollowup?.status==='failed'&&!activeFollowup?.stopped)){
+    if(task.team.status==='failed'||teamErr||teamFailedFollowup){
       return {
         source:'team_failed',
         mode:'retry_team',
@@ -25692,7 +25790,8 @@ async function runQueuedAction(requestId,kind,body,errorLabel,editDraft=''){
   const hiddenIndex=kind==='delete'?optimistic.findIndex(item=>item.requestId===requestId):-1;
   const hiddenItem=hiddenIndex>=0?optimistic.splice(hiddenIndex,1)[0]:null;
   const action={kind,requestId,sessionKey:composerKey(id),text:body.prompt,until:0};
-  const promotionStopNeeded=!!(current?.status==='running'||current?.team?.status==='running'||['starting','running'].includes(followup?.status));
+  const promotionStopNeeded=!!(current?.status==='running'||current?.team?.status==='running'||
+    current?.worktree_deploy_running===true||['starting','running'].includes(followup?.status));
   action.stopping=promotionStopNeeded;
   queuedActions.set(key,action);
   if(typeof queuedEditingId!=='undefined'&&queuedEditingId===requestId){
@@ -25775,6 +25874,8 @@ function renderClaudeComposer(task,action){
   const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const stopAction=stopActionFor(task);
+  const activeF=isStaleFollowup(task,followup)?null:followup;
+  const teamTerminal=teamFollowupTerminalState(task,activeF);
   const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=!stopAction?.finished&&['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
   const confirmPending=confirmationPendingForComposer();
   const confirming=typeof confirmationResolutionFor==='function'&&confirmationResolutionFor(selected,followup)?.until===Infinity;
@@ -25788,7 +25889,8 @@ function renderClaudeComposer(task,action){
   const promotingStop=!!promotion?.stopping;
   const stopping=promotingStop||(stopAction?.requested??!!task?.stop_requested);
   const submitting=composerSubmitBusy(task?.session_id);
-  const runningNow=!stopAction?.finished&&(cliActive||task?.status==='running'||task?.team?.status==='running');
+  const runningNow=!stopAction?.finished&&(cliActive||(!teamTerminal&&(task?.status==='running'||task?.team?.status==='running'))||
+    task?.worktree_deploy_running===true);
   const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting||hasActiveQuestion);
   const showLegacyCancel=waiting&&!hasQueuedPanel&&!allowQueueSend;
   const cancelingQueue=showLegacyCancel&&queuedActions.has(composerKey(task?.session_id,'legacy-cancel'));
@@ -25939,9 +26041,12 @@ function renderComposer(task){
   $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const stopAction=stopActionFor(task);
-  const cliRunning=!stopAction?.finished&&['starting','running','needs_approval'].includes(followup?.status);
-  const running=!stopAction?.finished&&(task?.status==='running'||task?.team?.status==='running'||cliRunning);
-  const waiting=['waiting_relay','waiting_session'].includes(followup?.status);
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
+  const teamTerminal=teamFollowupTerminalState(task,activeFollowup);
+  const cliRunning=!stopAction?.finished&&['starting','running','needs_approval'].includes(activeFollowup?.status);
+  const running=!stopAction?.finished&&((!(isTeam&&teamTerminal)&&(task?.status==='running'||task?.team?.status==='running'))||
+    task?.worktree_deploy_running===true||cliRunning);
+  const waiting=['waiting_relay','waiting_session'].includes(activeFollowup?.status);
   // Model/effort apply per turn, so they stay adjustable while a turn runs or is queued; the pick takes effect on the next message.
   const settingsLocked=!task||confirmationPendingForComposer();
   const settingsHint=running||waiting?'（本轮执行中，调整将用于下一条消息）':'';
@@ -25949,7 +26054,6 @@ function renderComposer(task){
   $('photo-picker').disabled=!task;
   const action=$('send');
   const state=$('followup-state');
-  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   const isFollowupError=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
   if(task?.status==='completed'&&!running&&(interruptNotice.startsWith('已请求停止')||interruptNotice.startsWith('已取消停止')))interruptNotice='';
   const stopNotice=interruptNotice;
@@ -26083,7 +26187,8 @@ function stopActionFor(task){
   const key=composerKey(task?.session_id),action=stopActions.get(key);
   if(!action)return null;
   const newTurn=task?.turn_id&&action.turnId&&task.turn_id!==action.turnId;
-  const runEnded=task?.status==='completed'&&!['starting','running','needs_approval'].includes(followup?.status);
+  const runEnded=task?.status==='completed'&&task.worktree_deploy_running!==true&&
+    !['starting','running','needs_approval'].includes(followup?.status);
   if(action.until<=Date.now()||newTurn||(!action.busy&&runEnded)){
     stopActions.delete(key);
     return null
@@ -26099,7 +26204,8 @@ async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_i
   const key=composerKey(id),previous=stopActionFor(current),turnId=current?.turn_id;
   const visible=()=>selected===id&&composerEpoch()===epoch;
   if(!id||composerEpoch()!==epoch||previous?.busy)return;
-  if(mode==='stop'&&!turnId&&!current?.team?.enabled&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
+  if(mode==='stop'&&!turnId&&current?.worktree_deploy_running!==true&&!current?.team?.enabled&&
+    !hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
     reportComposerActionError('请刷新看板，获取当前运行轮次后再停止。',visible());
     return
   }
@@ -26652,6 +26758,54 @@ function compactionEventNode(item){
   return node
 }
 
+function worktreeDeployEventNode(item){
+  const states={
+    queued:['排队中','worktree-lifecycle-neutral'],
+    running:['主干部署中…','worktree-lifecycle-neutral'],
+    completed:['部署完成','worktree-auto-merge-success'],
+    blocked:['主干部署受阻',''],
+  };
+  const [stage,tone]=Object.hasOwn(states,item.event_state)?states[item.event_state]:['主干部署','worktree-lifecycle-neutral'];
+  const card=document.createElement('section');
+  card.className='worktree-alert worktree-deploy-event '+tone;
+  const heading=document.createElement('strong');
+  heading.textContent=item.title||stage;
+  card.append(heading);
+  const context=[
+    item.title&&item.title!==stage?stage:'',
+    item.target_branch?'已合回 '+item.target_branch:'',
+    item.merged_commit?String(item.merged_commit).slice(0,8):'',
+  ].filter(Boolean).join(' · ');
+  if(context){
+    const meta=document.createElement('div');
+    meta.className='worktree-deploy-event-meta';
+    meta.textContent=context;
+    card.append(meta)
+  }
+  if(item.text){
+    const text=document.createElement('div');
+    text.textContent=item.event_state==='blocked'?worktreeDeployBlockerText(item.text):item.text;
+    card.append(text)
+  }
+  const commit=item.post_deploy_commit;
+  if(commit){
+    const receipt=worktreePostDeployCommit(commit);
+    if(receipt)card.append(receipt)
+    else if(commit.state==='skipped'&&commit.message){
+      const note=document.createElement('div');
+      note.textContent=commit.message;
+      card.append(note)
+    }
+  }
+  return card
+}
+
+function isWorktreeDeployFinal(item){
+  const kind=item.team_meta?.kind||item.kind;
+  return item.worktree_deploy_child===true&&item.role==='assistant'&&item.phase==='final_answer'&&
+    !teamEventCardKinds.has(kind)&&!['system','user_confirmation'].includes(kind)&&item.team_meta?.is_intermediate!==true
+}
+
 function processEntry(item,entryKey=''){
   if(item.kind==='compaction')return compactionEventNode(item);
   const line=document.createElement('div');
@@ -26749,11 +26903,12 @@ function renderUserConfirmationCard(item){
 }
 
 function messageNode(item,msgKey=''){
+  if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
   if(item.kind==='compaction')return compactionEventNode(item);
   if(item.team_meta?.kind==='user_confirmation')return renderUserConfirmationCard(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
-    return renderTeamEventCard(item,sid)
+    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)
   }
   const questionPrompt=isQuestionPromptBubble(item);
   const questionCommentary=questionPrompt&&item.phase!=='final_answer';
@@ -26829,6 +26984,12 @@ function messageNode(item,msgKey=''){
     badge.textContent=uiText('conversation.questionPrompt','待确认说明');
     head.prepend(label,badge);
   }else if(hasTeamHead)head.prepend(label);else head.append(label);
+  if(isWorktreeDeployFinal(item)){
+    const badge=document.createElement('span');
+    badge.className='worktree-badge worktree-deploy-reply-badge';
+    badge.textContent='主干部署'+(item.worktree_deploy_branch?' · '+item.worktree_deploy_branch:'');
+    head.append(badge)
+  }
   if(guestParsed){
     const gbadge=document.createElement('span');
     gbadge.className='guest-msg-badge';
@@ -28341,15 +28502,20 @@ function showCachedConversation(id,generation=selectionGeneration){
 }
 
 function conversationIsRunning(task,status){
-  return task?.team?.enabled?task.team.status==='running':task?.status==='running'||['starting','running'].includes(status)
+  if(task?.worktree_deploy_running===true)return true;
+  if(task?.team?.enabled){
+    if(['failed','canceled'].includes(status))return false;
+    return task.team.status==='running'
+  }
+  return task?.status==='running'||['starting','running'].includes(status)
 }
 
 const teamConversationCards=new Set(['handoff','checkpoint','plan','gate','mode_divider']);
-const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error']);
+const teamOrchestrationBoundaries=new Set(['checkpoint','mode_divider','user_confirmation','error','worktree_deploy_event']);
 const teamProcessKinds=new Set(['process','thinking','tool']);
 
 function isTeamOrchestrationItem(item,questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(item)){
-  if(questionPrompt)return false;
+  if(questionPrompt||item.worktree_deploy_child===true)return false;
   const meta=item.team_meta;
   const kind=meta?.kind||item.kind;
   if(item.role==='user'||teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(item.kind))return false;
@@ -28466,7 +28632,7 @@ function hasTeamFinalReplyAfter(groups,end){
   return false
 }
 
-function groupTeamOrchestration(groups,nodes,liveGroup,keep){
+function groupConversationFolds(groups,nodes,liveGroup,keep){
   const result=[];
   let start=0;
   while(start<groups.length){
@@ -28477,15 +28643,42 @@ function groupTeamOrchestration(groups,nodes,liveGroup,keep){
       end++;
     }
     if(end===start)end++;
-    const children=nodes.slice(start,end);
-    if(team){
+    if(groups[start].deployProcess){
+      const deployGroup=groups[start].deployProcess;
+      while(groups[end]?.deployProcess===deployGroup)end++;
+      result.push(renderWorktreeDeployProcess(groups[start],nodes.slice(start,end),keep));
+    }else if(team){
       const steps=groups.slice(start,end);
       const live=steps.at(-1)===liveGroup;
-      result.push(renderTeamOrchestrationGroup(steps,children,live&&!hasTeamFinalReplyAfter(groups,end),keep));
-    }else result.push(...children);
+      result.push(renderTeamOrchestrationGroup(steps,nodes.slice(start,end),live&&!hasTeamFinalReplyAfter(groups,end),keep));
+    }else result.push(...nodes.slice(start,end));
     start=end;
   }
   return result
+}
+
+function renderWorktreeDeployProcess(group,nodes,keep){
+  const foldKey=selected+':'+group.deployProcess+':'+group.start;
+  keep.add(foldKey);
+  let cached=messageNodes.get(foldKey);
+  if(!cached){
+    const node=document.createElement('details');
+    node.className='worktree-deploy-process process-details';
+    node.dataset.foldKey=foldKey;
+    node.dataset.scrollKey=foldKey;
+    node.open=readFoldExpanded(foldKey)===true;
+    node.addEventListener('toggle',()=>writeFoldExpanded(foldKey,node.open));
+    const summary=document.createElement('summary');
+    summary.className='process-summary';
+    summary.textContent='主干部署过程';
+    const body=document.createElement('div');
+    body.className='worktree-deploy-process-body process-list';
+    node.append(summary,body);
+    cached={node,body};
+    messageNodes.set(foldKey,cached)
+  }
+  syncConversationChildren(cached.body,nodes);
+  return cached.node
 }
 
 function renderConversation(){
@@ -28505,6 +28698,9 @@ function renderConversation(){
     const isTeamCard=teamConversationCards.has(kind);
     const boundary=teamOrchestrationBoundaries.has(kind)||teamOrchestrationBoundaries.has(rawItem.kind);
     const questionPrompt=typeof isQuestionPromptBubble==='function'&&isQuestionPromptBubble(rawItem);
+    const deployChild=rawItem.worktree_deploy_child===true;
+    const deployProcess=deployChild&&!isWorktreeDeployFinal(rawItem)&&
+      (rawItem.worktree_deploy_group||'deploy:'+rawItem.worktree_deploy_session_id);
     let item=rawItem;
     if(isTeamCard&&(rawItem.team_meta?.kind!==kind||
       (kind==='gate'&&rawItem.team_meta?.gate_verdict==null&&rawItem.gate_verdict!=null))){
@@ -28512,8 +28708,15 @@ function renderConversation(){
     }else if(!isTeamCard&&rawItem.role==='assistant'&&boundary){
       item={...rawItem,phase:'final_answer',team_meta:rawItem.team_meta?.is_intermediate
         ?{...rawItem.team_meta,is_intermediate:false}:rawItem.team_meta};
-    }else if(kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
+    }else if(!deployChild&&kind==='role_reply'&&!questionPrompt&&rawItem.phase!=='final_answer'){
       item={...rawItem,phase:'final_answer'};
+    }
+    if(deployChild){
+      const processEntryOnly=!!deployProcess&&!isTeamCard&&!boundary&&!questionPrompt&&
+        item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
+        !item.team_meta?.changed_files?.length&&!item.next_step?.active;
+      groups.push({key:'server-'+index,start:index,deployProcess,processEntryOnly,items:[item]});
+      continue
     }
     const orchestration=isTeamOrchestrationItem(item,questionPrompt);
     const process=!isTeamCard&&!questionPrompt&&item.role==='assistant'&&item.phase!=='final_answer',replySource=process?((item.reply_source==='cli'||item.via_cli)?'cli':'app'):null,teamRoleKey=item.team_meta?.role_id||'',last=groups.at(-1);
@@ -28527,7 +28730,8 @@ function renderConversation(){
     }
   }
   const lastServerGroup=groups.findLast(group=>group.items[0]?.kind!=='compaction');
-  const sessionRunning=conversationIsRunning(currentTask,typeof followup!=='undefined'?followup?.status:null);
+  const activeFollowupForConv=(typeof followup!=='undefined'&&followup&&!(typeof isStaleFollowup==='function'&&isStaleFollowup(currentTask,followup)))?followup:null;
+  const sessionRunning=conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
   const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
   const parseMsgTimeSec=ts=>{
     if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;
@@ -28557,7 +28761,7 @@ function renderConversation(){
   }
   let latestUserTimeSec=0;
   for(const m of serverMessages){
-    if(m?.role==='user'&&m.team_meta?.kind!=='user_confirmation'){
+    if(m?.role==='user'&&m.worktree_deploy_child!==true&&m.team_meta?.kind!=='user_confirmation'){
       const ut=parseMsgTimeSec(m?.timestamp);
       if(ut>latestUserTimeSec)latestUserTimeSec=ut;
     }
@@ -28645,7 +28849,8 @@ function renderConversation(){
     }else{
       const open=cached?.node.querySelector('.process-details')?.open;
       const teamStepOpen=cached?.node.tagName==='DETAILS'?cached.node.open:cached?.node.querySelector('.team-step-details')?.open;
-      const node=group.optimistic?optimisticNode(group.optimistic):messageNode(group.items[0],group.key);
+      const node=group.optimistic?optimisticNode(group.optimistic):group.processEntryOnly
+        ?processEntry(group.items[0],group.key):messageNode(group.items[0],group.key);
       if(group.process){
         for(const [offset,item] of group.items.slice(1).entries())node.querySelector('.process-list').append(processEntry(item,group.key+'-'+(offset+1)));
         if(open!==undefined)node.querySelector('.process-details').open=open;
@@ -28671,14 +28876,14 @@ function renderConversation(){
     }
     nodes.push(cached.node);
   }
-  if(groups.some(group=>group.orchestration)){
+  if(groups.some(group=>group.orchestration||group.deployProcess)){
     // An explanation or a submitted card reply can interrupt the stream while the team still runs.
-    const liveGroup=currentTask?.team?.enabled&&sessionRunning?groups.findLast(group=>{
+    const liveGroup=currentTask?.team?.enabled&&sessionRunning&&currentTask.team.status==='running'?groups.findLast(group=>{
       const first=group.items?.[0];
       return first&&first.kind!=='compaction'&&first.team_meta?.kind!=='user_confirmation'&&
         (!group.questionPrompt||first.phase==='final_answer');
     }):null;
-    nodes=groupTeamOrchestration(groups,nodes,liveGroup,keep);
+    nodes=groupConversationFolds(groups,nodes,liveGroup,keep);
   }
   if(sessionRunning&&liveSubagents.length&&!attachedLiveSubagents&&typeof subagentLiveCardNode==='function'){
     const subKey='live-subagents';
@@ -32024,7 +32229,7 @@ function renderWorktreeDetail(task){
   const state=worktreeDetailState;
   state.task=task;
   const wt=task.worktree;
-  const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,
+  const statusKey=JSON.stringify([wt?.branch_name,wt?.base_ref,wt?.status,wt?.size_bytes,wt?.meta?.merged_head,
     wt?.auto_merge?.state,wt?.auto_merge?.at,wt?.deferred_deploy?.at,
     wt?.deploy_handoff?.state,wt?.deploy_handoff?.at,task.status,task.team?.status]);
   if(state.statusKey!==statusKey){
@@ -32092,17 +32297,28 @@ async function changeWorktreeAutoMerge(state,checked){
   }
 }
 
-function worktreeAutoMergeProgress(autoMerge,targetBranch){
+function worktreeBusyMergeReason(message,peer){
+  const title=peer?.title&&'「'+peer.title+'」';
+  return title&&!message.includes(title)?message+'（占用会话'+title+'）':message
+}
+
+function worktreeAutoMergeProgress(autoMerge,targetBranch,busyPeer,viewBusySession){
   if(autoMerge.state==='queued'){
     const retries=autoMerge.retry_count>0&&autoMerge.max_retries>0
       ?'（已重试 '+autoMerge.retry_count+'/'+autoMerge.max_retries+' 次）':'';
     const message=autoMerge.blocker==='main_repo_dirty'
       ?'主干目录有未提交改动，待主干干净后将自动合回 '+targetBranch
       :'主干忙碌，已排队等待自动合回 '+targetBranch+retries;
-    const line=worktreeNode('div',message,
-      'worktree-alert worktree-lifecycle-neutral');
+    const banner=worktreeNode('div','','worktree-alert worktree-lifecycle-neutral worktree-auto-merge-queued');
+    const line=worktreeNode('div',worktreeBusyMergeReason(message,busyPeer));
     line.setAttribute('role','status');
-    return line
+    banner.append(line);
+    if(viewBusySession){
+      const actions=worktreeNode('div','','worktree-actions');
+      actions.append(viewBusySession);
+      banner.append(actions)
+    }
+    return banner
   }
   const attempt=autoMerge.attempt>0&&autoMerge.max_attempts>0
     ?'（第 '+autoMerge.attempt+'/'+autoMerge.max_attempts+' 次）':'';
@@ -32114,7 +32330,12 @@ function worktreeAutoMergeProgress(autoMerge,targetBranch){
   return line
 }
 
-function worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId){
+function worktreeDeployBlockerText(message,deploySessionId){
+  const text=message||'请检查主仓状态。';
+  return deploySessionId?text:text.replace('请查看部署会话','请查看当前对话中的部署过程')
+}
+
+function worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId,deployRunning,deployCompleted,disabledReason){
   const branch=handoff.target_branch||targetBranch;
   const merged='已合回 '+branch;
   let message, tone;
@@ -32124,11 +32345,12 @@ function worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId){
       tone=' worktree-lifecycle-neutral';
       break;
     case 'started':
-      message=merged+'，并在主干目录发起部署';
-      tone=' worktree-auto-merge-success';
+      message=merged+(deployRunning?'，正在主干目录执行部署…':deployCompleted
+        ?'，主干部署已完成':'，并在主干目录发起部署');
+      tone=deployRunning?' worktree-lifecycle-neutral':' worktree-auto-merge-success';
       break;
     case 'blocked':
-      message=merged+'，主干部署交接受阻。'+(handoff.message||'请检查主仓状态。');
+      message=merged+'，主干部署受阻。'+worktreeDeployBlockerText(handoff.message,deploySessionId);
       tone='';
       break;
     default:
@@ -32138,14 +32360,40 @@ function worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId){
   const text=worktreeNode('div',message);
   text.setAttribute('role',handoff.state==='blocked'?'alert':'status');
   line.append(text);
-  if(deploySessionId){
+  if(deploySessionId||handoff.state==='blocked'){
     const actions=worktreeNode('div','','worktree-actions');
-    actions.append(worktreeButton('查看主干部署会话',()=>{
+    if(handoff.state==='blocked'){
+      const retry=worktreeButton('重试主干部署',()=>requestWorktreeDeploy(state,true));
+      retry.disabled=state.busy||!!disabledReason;
+      if(disabledReason)retry.title=disabledReason;
+      actions.append(retry)
+    }
+    if(deploySessionId)actions.append(worktreeButton('查看主干部署会话',()=>{
       if(worktreeStateCurrent(state)&&tasks.some(item=>item.session_id===deploySessionId))navigateToTask(deploySessionId)
     }));
     line.append(actions)
   }
   return line
+}
+
+function worktreeIsMerged(wt,detail,autoMerge){
+  if(!wt.managed_by_tower||detail?.has_uncommitted||detail?.has_unmerged_unpushed)return false;
+  const mergedHead=wt.meta?.merged_head||autoMerge?.merged_head;
+  if(mergedHead&&detail?.head_commit&&detail.head_commit!==mergedHead)return false;
+  return wt.status==='merged'||autoMerge?.state==='merged'||
+    (autoMerge?.state==='skipped'&&autoMerge.reason==='no_changes'&&!!(autoMerge.merged_commit||wt.meta?.merged_commit))||
+    !!(wt.meta?.merged_commit&&mergedHead&&detail?.head_commit===mergedHead)
+}
+
+function requestWorktreeDeploy(state,isMerged){
+  return runWorktreeAction(state,async()=>{
+    state.progress=isMerged?'正在请求主分支部署…':'正在合回并请求主分支部署…';
+    drawWorktreeDetail(state);
+    const data=await requestWorktreeAction(state,'merge',{
+      commit_dirty:true,cleanup_after:false,deploy_after_merge:true
+    });
+    await finishWorktreeMerge(state,data,true,isMerged)
+  })
 }
 
 function latestPostDeployCommit(...items){
@@ -32206,6 +32454,8 @@ function drawWorktreeDetail(state){
   const running=task.status==='running'||task.team?.status==='running';
   const autoMerge=wt?.managed_by_tower?wt.auto_merge:null;
   const handoff=wt?.managed_by_tower?(wt.deploy_handoff||autoMerge?.deploy_handoff):null;
+  const deployRunning=task.worktree_deploy_running===true||wt?.deploy_running===true||handoff?.deploy_running===true;
+  const deployCompleted=wt?.deploy_completed===true||handoff?.deploy_completed===true;
   const postCommit=latestPostDeployCommit(
     wt?.deploy_handoff?.post_deploy_commit,
     autoMerge?.deploy_handoff?.post_deploy_commit,
@@ -32213,7 +32463,11 @@ function drawWorktreeDetail(state){
   );
   const deployId=['started','blocked'].includes(handoff?.state)&&handoff.deploy_session_id;
   const deploySessionId=deployId&&tasks.some(item=>item.session_id===deployId)?deployId:null;
-  const signature=JSON.stringify([wt,waiting,warning,detail,running,notice,busy,state.noticeError,state.progress,autoMergeRequest?.checked,deploySessionId,postCommit]);
+  const mergeBlocker=autoMerge?.blocker||worktreeList(autoMerge?.blockers)[0];
+  const busyPeer=mergeBlocker==='main_checkout_busy'?worktreeList(autoMerge.busy_sessions)[0]:null;
+  const busySessionId=busyPeer?.session_id&&busyPeer.session_id!==task.session_id&&
+    tasks.some(item=>item.session_id===busyPeer.session_id)?busyPeer.session_id:null;
+  const signature=JSON.stringify([wt,waiting,warning,detail,running,deployRunning,notice,busy,state.noticeError,state.progress,autoMergeRequest?.checked,deploySessionId,postCommit,busySessionId]);
   if(state.drawn===signature)return;
   state.drawn=signature;
   bar.replaceChildren();
@@ -32257,25 +32511,27 @@ function drawWorktreeDetail(state){
     if(status)bits.push(WORKTREE_STATUS_LABELS[status]||status);
     if(detail?.has_uncommitted)bits.push('有未提交改动');
     summary.append(worktreeBranchBadge(branch,wt.managed_by_tower),worktreeNode('span',bits.join(' · '),'worktree-hint'));
-    const targetBranch=autoMerge?.target_branch||wt.meta?.default_target_branch||'原分支';
+    const isMerged=worktreeIsMerged(wt,detail,autoMerge);
+    const targetBranch=(isMerged&&wt.meta?.merged_target)||autoMerge?.target_branch||handoff?.target_branch||
+      wt.meta?.default_target_branch||'原分支';
     const merging=autoMerge?.state==='merging';
-    const merged=autoMerge?.state==='merged';
-    const alreadyMerged=merged||wt.status==='merged';
     const blocked=autoMerge?.state==='blocked';
     const inProgress=autoMerge?.state==='queued'||autoMerge?.state==='resolving_conflict';
-    if(merging||merged){
-      const result=worktreeNode('span',merging?'正在自动合回 '+targetBranch+'…':'已自动合回 '+targetBranch,
-        'worktree-badge worktree-auto-merge-result'+(merged?' worktree-auto-merge-success':''));
+    const disabledReason=handoff?.state==='queued'?'主干部署已排队，请等待部署结束':
+      deployRunning?'主干部署正在运行，请等待部署结束':
+      running?'请等待会话结束':merging||inProgress?'请等待自动合回流程结束':'';
+    const lockAction=button=>{
+      button.disabled=busy||!!disabledReason;
+      if(disabledReason)button.title=disabledReason;
+      return button
+    };
+    if(merging||isMerged){
+      const result=worktreeNode('span',merging?'正在自动合回 '+targetBranch+'…':'已合回 '+targetBranch,
+        'worktree-badge worktree-auto-merge-result'+(!merging&&isMerged?' worktree-auto-merge-success':''));
       result.setAttribute('role','status');
       summary.append(result)
     }
-    const manualMerge=()=>{
-      const button=worktreeButton('合并回主仓',()=>runWorktreeAction(state,()=>openWorktreeMerge(state)));
-      button.disabled=busy||running||merging||inProgress;
-      if(running)button.title='请等待会话结束';
-      else if(inProgress)button.title='请等待自动合回流程结束';
-      return button
-    };
+    const manualMerge=()=>lockAction(worktreeButton('合并回主仓',()=>runWorktreeAction(state,()=>openWorktreeMerge(state))));
     row.append(summary);
     const inactive=['creating','cleaned','orphaned'];
     const live=!inactive.includes(wt.status)&&!inactive.includes(status);
@@ -32284,25 +32540,15 @@ function drawWorktreeDetail(state){
       const diff=worktreeButton('查看 Diff',()=>openWorktreeDiff(state));
       controls.append(diff);
       if(wt.managed_by_tower){
-        if(!blocked&&(merged||['active','ready_to_merge'].includes(status)))controls.append(manualMerge());
-        if(alreadyMerged||['active','ready_to_merge'].includes(status)){
-          const deploy=worktreeButton(alreadyMerged?'基于主分支部署':'合回并部署',
-            ()=>runWorktreeAction(state,async()=>{
-              state.progress=alreadyMerged?'正在请求主分支部署…':'正在合回并请求主分支部署…';
-              drawWorktreeDetail(state);
-              const data=await requestWorktreeAction(state,'merge',{
-                commit_dirty:true,cleanup_after:false,deploy_after_merge:true
-              });
-              await finishWorktreeMerge(state,data,true,alreadyMerged)
-            }));
-          deploy.disabled=busy||running||merging||inProgress;
-          controls.append(deploy)
+        const canMerge=['active','ready_to_merge','merged'].includes(status);
+        if(canMerge&&!blocked&&!isMerged)controls.append(manualMerge());
+        if(canMerge||isMerged){
+          const hasDeployed=handoff?.state==='started'||!!handoff?.deploy_session_id||
+            worktreeList(wt.meta?.deploy_session_ids).length>0;
+          const label=isMerged?(hasDeployed?'基于主分支重新部署':'基于主分支部署'):'合回并部署';
+          controls.append(lockAction(worktreeButton(label,()=>requestWorktreeDeploy(state,isMerged))))
         }
-        const cleanup=worktreeButton('清理隔离目录',()=>runWorktreeAction(state,()=>removeSessionWorktree(state)));
-        cleanup.disabled=busy||running||merging||inProgress;
-        if(running)cleanup.title='请等待会话结束';
-        else if(inProgress)cleanup.title='请等待自动合回流程结束';
-        controls.append(cleanup);
+        controls.append(lockAction(worktreeButton('清理隔离目录',()=>runWorktreeAction(state,()=>removeSessionWorktree(state)))));
         const toggle=worktreeCheck('完成后自动合回',autoMergeRequest?.checked??(wt.auto_merge_on_complete!==false),
           checked=>changeWorktreeAutoMerge(state,checked));
         toggle.wrapper.classList.add('worktree-auto-merge-toggle');
@@ -32312,25 +32558,30 @@ function drawWorktreeDetail(state){
       row.append(controls)
     }
     bar.append(row);
-    if(inProgress)bar.append(worktreeAutoMergeProgress(autoMerge,targetBranch));
-    if(blocked&&live){
-      const blocker=autoMerge.blocker||worktreeList(autoMerge.blockers)[0];
-      const reason=autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
+    const viewBusySession=busySessionId&&worktreeButton('查看占用会话',()=>{
+      if(worktreeStateCurrent(state)&&tasks.some(item=>item.session_id===busySessionId))select(busySessionId,true)
+    },'subtle-button worktree-busy-session-button');
+    if(inProgress)bar.append(worktreeAutoMergeProgress(autoMerge,targetBranch,busyPeer,viewBusySession));
+    if(blocked&&live&&!isMerged){
+      const reason=worktreeBusyMergeReason(
+        autoMerge.message||WORKTREE_BLOCKERS[mergeBlocker]||'请检查主仓状态后手动合并。',busyPeer);
       const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked');
       const explanation=worktreeNode('div','自动合回 '+targetBranch+' 受阻。'+reason);
       explanation.setAttribute('role','alert');
       const conflicts=worktreeList(autoMerge.conflict_files);
       if(conflicts.length)explanation.append(worktreeConflictList(conflicts));
       const actions=worktreeNode('div','','worktree-actions');
+      if(viewBusySession)actions.append(viewBusySession);
       actions.append(manualMerge());
       banner.append(explanation,actions);
       bar.append(banner)
     }
     const deferred=wt.deferred_deploy;
-    const newerRequest=deferred?.requested&&handoff?.state!=='queued'&&(deferred.at||0)>(handoff?.at||0);
-    const deployNotice=!newerRequest&&handoff&&worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId);
+    const newerRequest=deferred?.requested&&!deployRunning&&handoff?.state!=='queued'&&(deferred.at||0)>(handoff?.at||0);
+    const deployNotice=!newerRequest&&handoff&&
+      worktreeDeployHandoff(state,handoff,targetBranch,deploySessionId,deployRunning,deployCompleted,disabledReason);
     if(deployNotice)bar.append(deployNotice);
-    else if(newerRequest||(deferred?.requested&&!merged&&wt.status!=='merged')){
+    else if(newerRequest||(deferred?.requested&&!isMerged)){
       const intercepted=deferred.source==='guard_blocked'||(!deferred.source&&deferred.blocked_command);
       const message=intercepted?'已拦截隔离区直发，完成后将合回主干再触发部署'
         :'已登记主分支部署，本轮合回 '+targetBranch+' 后将基于主干自动部署';

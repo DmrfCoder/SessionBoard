@@ -108,6 +108,19 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return float(ordered[lo] * (hi - idx) + ordered[hi] * (idx - lo))
 
 
+def _parse_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _safe_div(num: float, den: float) -> float | None:
     if den <= 0:
         return None
@@ -387,6 +400,10 @@ def evaluate_window(
     ops_1_2_calls = 0
     ops_2_1_calls = 0
     ops_demoted_count = 0
+    code_demoted_from_count = 0
+    review_routed_from_count = 0
+    coordinator_rotations_count = 0
+    review_round_ge2_revise_count = 0
 
     review_pass_count = 0
     review_revise_count = 0
@@ -513,6 +530,14 @@ def evaluate_window(
 
             if meta.get('ops_demoted_from'):
                 ops_demoted_count += 1
+            if meta.get('code_demoted_from'):
+                code_demoted_from_count += 1
+            if meta.get('review_routed_from'):
+                review_routed_from_count += 1
+
+            rot_reason = str(meta.get('rotation_reason') or '').strip()
+            if meta.get('session_rotated') and rot_reason.startswith('coordinator_'):
+                coordinator_rotations_count += 1
 
             verdict = str(meta.get('verdict') or '').strip().upper()
             if verdict in REVIEW_PASS_VERDICTS:
@@ -520,13 +545,16 @@ def evaluate_window(
             elif verdict in REVIEW_REVISE_VERDICTS:
                 review_revise_count += 1
 
-            if action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS):
+            is_review_step = action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
+            if is_review_step:
                 review_uncached_all.append(unc)
-                if 'review_warm_reuse' in meta and meta.get('review_warm_reuse') is not None:
-                    if bool(meta.get('review_warm_reuse')):
-                        warm_rereview_uncached.append(unc)
-                    else:
-                        first_review_uncached.append(unc)
+                if bool(meta.get('review_warm_reuse')):
+                    warm_rereview_uncached.append(unc)
+                else:
+                    first_review_uncached.append(unc)
+                rev_round = _parse_int(meta.get('review_round'))
+                if rev_round is not None and rev_round >= 2 and verdict in REVIEW_REVISE_VERDICTS:
+                    review_round_ge2_revise_count += 1
 
             if str(meta.get('host') or '').strip().lower() == 'antigravity':
                 ag_in += metrics['input_tokens']
@@ -553,6 +581,8 @@ def evaluate_window(
         'ops_1_2_calls': ops_1_2_calls,
         'ops_2_1_calls': ops_2_1_calls,
         'ops_demoted_count': ops_demoted_count,
+        'code_demoted_from_count': code_demoted_from_count,
+        'review_routed_from_count': review_routed_from_count,
     }
 
     layer2 = {
@@ -569,6 +599,8 @@ def evaluate_window(
         'escalated_p90_handoffs': _percentile(escalated_handoffs, 90.0),
         'light_gate_hit_rate': _safe_div(light_gates, total_gates),
         'pure_query_gate_misfires': pure_query_gate_misfires,
+        'coordinator_rotations_count': coordinator_rotations_count,
+        'review_round_ge2_revise_count': review_round_ge2_revise_count,
     }
 
     layer3 = {
@@ -933,8 +965,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         ['high_tier_duration_share', 'high_tier_uncached_share', 'low_tier_code_share', 'high_tier_ops_share'],
     )
     l1 = report['current']['layer1_pyramid']
-    if l1['ops_demoted_count']:
-        lines.append(f"\n> ℹ️ 运维自动降阶记录 (`ops_demoted_from`): {l1['ops_demoted_count']} 次")
+    lines.append(
+        f"\n> ℹ️ 角色降阶/分流记录: 运维降阶 (`ops_demoted_from`) {l1['ops_demoted_count']} 次 | "
+        f"编码降阶 (`code_demoted_from`) {l1['code_demoted_from_count']} 次 | "
+        f"Review 分流 (`review_routed_from`) {l1['review_routed_from_count']} 次"
+    )
 
     _append_section(
         'Layer 2 — 效率与四支柱指标',
@@ -955,12 +990,16 @@ def render_markdown(report: dict[str, Any]) -> str:
     l2 = report['current']['layer2_efficiency']
     if l2['first_review_avg_uncached_tokens'] is not None or l2['warm_rereview_avg_uncached_tokens'] is not None:
         lines.append(
-            f"\n> Review 拆分 (`review_warm_reuse`): 首次 Review 均值 "
+            f"\n> Review 拆分 (`review_warm_reuse`): 首次冷审均值 "
             f"`{_fmt_val(l2['first_review_avg_uncached_tokens'], 'int')}` "
             f"({cur_cnt['first_reviews']} 次) vs 热复用重审均值 "
             f"`{_fmt_val(l2['warm_rereview_avg_uncached_tokens'], 'int')}` "
             f"({cur_cnt['warm_rereviews']} 次)"
         )
+    lines.append(
+        f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次 | "
+        f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"
+    )
 
     _append_section(
         'Layer 3 — 质量防放水红线',

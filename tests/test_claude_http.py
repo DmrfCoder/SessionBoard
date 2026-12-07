@@ -17,6 +17,7 @@ import claude_sessions
 import observed_sessions
 import server
 from tatai.web import handler as web_handler
+from tatai.web.handlers import claude as claude_handler
 import claude_statusline
 from tatai.core import events as core_events
 from tatai.hosts.claude import state as claude_state
@@ -304,6 +305,39 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertEqual(self.board.sessions[self.sid]['title'], '新')
         self.assertEqual(observed_sessions.metadata(self.board.sessions[self.sid])['desktop_local_id'], 'local_x1')
         self.assertFalse(claude_metadata.apply_claude_metadata(self.board, {NATIVE: {'title': '新'}}))
+
+    def test_question_survives_soft_external_policy_only_after_local_checks(self):
+        self.hook('UserPromptSubmit', prompt='检查项目')
+        question = {'tool_name': 'AskUserQuestion', 'cliRunner': True, 'tool_input': {
+            'questions': [{'question': '选哪种方案？', 'options': [{'label': 'A'}, {'label': 'B'}]}],
+        }}
+        soft = {'block': '扩展正在等待登记', 'enforced': False}
+        with patch.object(claude_handler.hook_bridge, 'request_policy', return_value=soft) as policy:
+            status, invalid = self.hook('PreToolUse', **{**question, 'tool_input': {'questions': [{}]}})
+            self.assertEqual(status, 200)
+            self.assertIsNone(invalid['wait'])
+            self.assertEqual(invalid['output']['hookSpecificOutput']['permissionDecision'], 'deny')
+            with patch.object(claude_handler, 'check_worktree_deploy_guard',
+                              return_value={'reason': 'Worktree 本地拒绝'}):
+                _, rejected = self.hook('PreToolUse', **question)
+            self.assertIsNone(rejected['wait'])
+            self.assertEqual(rejected['output']['hookSpecificOutput']['permissionDecisionReason'], 'Worktree 本地拒绝')
+            for guest_policy in ('readonly', 'owner_approval'):
+                with self.subTest(guest_policy=guest_policy), self.board.lock:
+                    self.board.followups[self.sid] = {'status': 'running', 'guest_tool_policy': guest_policy}
+                _, guest = self.hook('PreToolUse', **question)
+                self.assertIsNone(guest['wait'])
+                self.assertEqual(guest['output']['hookSpecificOutput']['permissionDecision'], 'deny')
+            with self.board.lock:
+                self.board.followups.pop(self.sid)
+            policy.return_value = {**soft, 'enforced': True}
+            _, forced = self.hook('PreToolUse', **question)
+            self.assertIsNone(forced['wait'])
+            self.assertEqual(forced['output']['hookSpecificOutput']['permissionDecisionReason'], soft['block'])
+            policy.return_value = soft
+            _, allowed = self.hook('PreToolUse', **question)
+            self.assertEqual(allowed['wait']['kind'], 'question')
+            self.assertIsNone(allowed['output'])
 
     def test_native_turn_and_question_answer_clear_settled_followup(self):
         self.hook('UserPromptSubmit', prompt='第一轮')

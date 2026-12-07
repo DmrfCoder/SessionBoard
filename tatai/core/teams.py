@@ -533,6 +533,12 @@ _FIRST_LINE_SMALL_TASK_SCOPE = (
     '只有边界明确、局限于既有单一模块且只需单路编码的小型需求，才由你制定子方案并按需委派实施与验证。'
     '派出写码工单后保持只读审查并收口，写过的代码由其他角色复核。'
 )
+_FIRST_LINE_LIVE_SMALL_TASK_SCOPE = (
+    '只有边界明确、局限于既有单一模块且只需单路编码的小型需求，才由你制定子方案并按需委派实施与验证。'
+    '一旦向下委派了非纯文档代码修改，结单前必须显式派出独立只读审查'
+    '（优先 <tower-delegate to="2-2" mode="review">，系统会自动启动独立只读审查分身；'
+    '主控口头复核不计入独立审查回执，也严禁把复杂代码审查改派给 @1-2），收到 PASS 后再收口。写过的代码由其他角色复核。'
+)
 _FIRST_LINE_ESCALATION_POLICY = (
     '④ 可并行写码或高风险跨模块契约（新增独立模块、跨模块接口契约或架构选型、多路并行编码、多方向并行拆分、高风险不确定需求，'
     '以及先调研定方案再拆分为核心实现与入口接入等多路编码并分别审查验收）均须一次性升级。'
@@ -3111,7 +3117,7 @@ def update_team_state(root_session_id, data_dir=None, **updates):
             conn.close()
 
 
-def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, data_dir=None):
+def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, verified_snapshot=None, data_dir=None):
     """Record the human ruling and its ledger event in the same transaction."""
     clean_note = note.strip()
     with _lock:
@@ -3145,6 +3151,9 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, dat
                     if clean_note:
                         accepted['accept_note'] = clean_note
                     state['final_gate_state'] = accepted
+                    if isinstance(verified_snapshot, dict) and verified_snapshot:
+                        state['last_verified_snapshot'] = dict(verified_snapshot)
+                    state.pop('recent_review_history', None)
                     conn.execute(
                         'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
                         (json.dumps(state, ensure_ascii=False), now, root_session_id),
@@ -4308,6 +4317,8 @@ def build_worker_prompt_with_delta(
     turn_spec=None,
     review_diff_context=None,
     review_warm_reuse=False,
+    review_round=1,
+    prior_review_findings=None,
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -4413,11 +4424,13 @@ def build_worker_prompt_with_delta(
         parts.append("本轮为研发工作流只读阶段。主控和所有受委派角色仅可只读查证与分析，严禁修改文件或执行写操作。")
     elif role_spec.get('permission_mode') == 'read_only':
         parts.append("权限边界：当前角色处于【只读核查】模式，请仅读取分析文件与输出方案/评审结论，严禁修改、新建或删除业务代码文件。")
-    if (
+    is_review_step = (
         action == 'review'
+        or (not action and bool(role_spec.get('review_gate')))
         or (role_spec.get('permission_mode') == 'read_only'
             and (role_spec.get('review_gate') or role_spec.get('id') in {'reviewer', 'code-reviewer'}))
-    ):
+    )
+    if is_review_step:
         parts.append(
             "审查聚焦与去重纪律：优先基于本轮变更差异审查，勿机械重复执行编码刚跑通的常规测试套件；"
             "切片审查只检查工单所列 scope 的差异与关联测试，严格锚定 git diff 改动块与直接关联用例，严禁读取无关大文件或扫全仓，"
@@ -4425,6 +4438,16 @@ def build_worker_prompt_with_delta(
             "仅针对新发现的疑似漏洞或边界风险执行最小针对性复现验证。"
             "结论强制极简：PASS 仅用 3–5 行确认核查范围与通过结论；REVISE 仅列真实阻塞缺陷（路径行号 + 触发条件 + 最小改点），严禁冗长代码复述或非阻塞风格吹毛求疵。"
         )
+        if isinstance(review_round, int) and not isinstance(review_round, bool) and review_round >= 2:
+            monotone_lines = [
+                f'当前为第 {review_round} 轮复审，严格遵循单调收敛原则：'
+                '只核验上一轮阻塞缺陷是否已闭合，以及本次返修增量 diff 自身是否引入新的确定性崩溃、安全漏洞或核心功能回归；'
+                '严禁对未改动代码或极端理论叠加边界继续发散挑刺。'
+                '若上一轮阻塞缺陷均已闭合且增量无新回归，必须直接给出 PASS 放行。'
+            ]
+            if isinstance(prior_review_findings, str) and prior_review_findings.strip():
+                monotone_lines.append(f'上一轮待闭合阻塞缺陷摘要：\n{prior_review_findings.strip()[:900]}')
+            parts.append('\n'.join(monotone_lines))
     if review_warm_reuse:
         parts.append(
             "同轮热复审纪律：当前沿用上轮审查热会话，仅核对返修后的增量差异是否彻底修复此前阻塞缺陷且未引入新回归，严禁从头重读未改动文件。"
@@ -4513,7 +4536,7 @@ def build_worker_prompt_with_delta(
             ]
             heavy_mentions = ' / '.join(heavy_list[:3]) if heavy_list else f"@{researcher['mention']}"
             first_line_protocol += _first_line_research_policy(researcher['mention'], heavy_mentions=heavy_mentions)
-        first_line_protocol += _FIRST_LINE_SMALL_TASK_SCOPE
+        first_line_protocol += _FIRST_LINE_LIVE_SMALL_TASK_SCOPE
         coord = next((r for r in roles if r['id'] == coord_id), None)
         if allow_delegation and coord:
             first_line_protocol += (
@@ -4575,6 +4598,7 @@ def build_worker_prompt_with_delta(
                     '用 mode="research|plan|code|ops|review" 明确执行动作，依次对应只读调研、只读方案规划、编码、部署回测和独立只读审查。'
                     '写过本轮代码的角色须由其他角色复核。'
                     '只读调研（mode="research"）仅做静态读代码、查文档或看日志；凡需运行脚本、探测线上接口或启动无头浏览器复现的动态取证任务，直接派低阶执行模式（mode="ops"，注明不改业务源码），避免在只读沙箱内受阻返工。'
+                    '1–2 文件局部小修与纯测试补充优先派给 @1-2（mode="code"）；复杂架构代码审查派给 @2-2（mode="review"，只要 @2-2 未写本轮代码则严禁改派 @1-2 代审）。'
                 )
             coder_role = other_by_id.get('coder') or next(
                 (r for r in downward_roles if r.get('permission_mode') == 'write'

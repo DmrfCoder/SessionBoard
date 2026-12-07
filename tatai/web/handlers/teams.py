@@ -1,5 +1,6 @@
 """HTTP handlers for Multi-Agent Team Presets, Role Library, new Team Sessions,
 in-place single-session upgrades, runtime roster edits, and checkpoint continuations."""
+import inspect
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,39 @@ def _resolve_team_workspace_root(payload):
             if root and os.path.isdir(root):
                 return root, proj.get('name') or Path(root).name or '本地任务'
     raise ValueError('请选择有效的项目或工作区文件夹')
+
+
+def _capture_accepted_snapshot(server, session_id, *, note=''):
+    """Resolve active checkout cwd and capture a git tree snapshot outside `server.lock`."""
+    capture_fn = getattr(team_orchestrator, 'capture_accepted_tree_snapshot', None)
+    if not callable(capture_fn):
+        return None
+    try:
+        from tatai.web.handlers.worktree import bound_worktree
+        checkout = bound_worktree(server, session_id)
+    except Exception:
+        checkout = None
+    cwd = None
+    if isinstance(checkout, dict) and checkout.get('managed_by_tower') and checkout.get('worktree_path'):
+        cwd = str(checkout['worktree_path'])
+    if not cwd:
+        with server.lock:
+            task = server.sessions.get(session_id)
+            cwd = task.get('cwd') if isinstance(task, dict) else None
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    try:
+        params = inspect.signature(capture_fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs = {}
+        if 'note' in params or has_var_kw:
+            kwargs['note'] = note
+        elif 'accept_note' in params:
+            kwargs['accept_note'] = note
+        snap = capture_fn(server, session_id, cwd, **kwargs)
+        return snap if isinstance(snap, dict) and snap else None
+    except Exception:
+        return None
 
 
 class TeamHandlers:
@@ -426,6 +460,11 @@ class TeamHandlers:
         if gate_round is not None and (type(gate_round) is not int or gate_round <= 0):
             raise ValueError('终验轮次须为正整数')
 
+        verified_snapshot = (
+            _capture_accepted_snapshot(self.server, session_id, note=note)
+            if action == 'gate_accept' else None
+        )
+
         # Serialize rulings with the orchestrator's turn reservation on the same board.
         with self.server.lock:
             if not teams.is_team_session(session_id):
@@ -435,7 +474,12 @@ class TeamHandlers:
                 raise RuntimeError('当前协同任务正在运行，请等待结束后再裁决')
             if action == 'gate_accept':
                 try:
-                    info, changed = teams.accept_final_gate_fuse(session_id, note=note, expected_round=gate_round)
+                    info, changed = teams.accept_final_gate_fuse(
+                        session_id,
+                        note=note,
+                        expected_round=gate_round,
+                        verified_snapshot=verified_snapshot,
+                    )
                 except KeyError:
                     self.send_json(404, {'error': '会话不存在'})
                     return

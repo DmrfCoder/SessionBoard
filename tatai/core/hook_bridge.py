@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ast
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
@@ -26,6 +26,7 @@ _ENTRY_EVENTS = _PROMPT_ENTRY_EVENTS | {'SessionStart'}
 _BLOCKING = frozenset({'PreToolUse', 'Stop'})
 _EVENTS = _ENTRY_EVENTS | _BLOCKING | {'PostToolUse', 'Interrupt'}
 _GUARD_LIMIT = 512
+_DIAGNOSTIC_LIMIT = 512
 _CONTEXT_LIMIT = 16000
 _FIELDS = (
     'cwd', 'prompt', 'tool_name', 'tool_input', 'last_assistant_message',
@@ -326,7 +327,9 @@ def _payload(board, event, provider, host_root):
             followup.get('workflow_read_only')
             and followup.get('status') in {'starting', 'running', 'needs_approval'}
         )
-    workflow_read_only = workflow_read_only or event.get('enforce_workflow_read_only') is True
+    workflow_read_only = workflow_read_only or any(
+        event.get(flag) is True for flag in ('enforce_workflow_read_only', 'workflow_read_only')
+    )
     payload.update(
         provider=provider, hook_event_name=event['hook_event_name'], session_id=sid,
         root_session_id=team_root if team else host_root, native_session_id=native_id,
@@ -334,11 +337,14 @@ def _payload(board, event, provider, host_root):
         host_session_id=host_root, workflow_read_only=bool(workflow_read_only),
         workflow_request_id=workflow_id if isinstance(workflow_id, str) and workflow_id.startswith('workflow_') else None,
         turn_id=turn_id, is_team_session=bool(team), team_role_id=role_id,
-        is_coordinator=coordinator, team_turn_read_only=bool(state.get('turn_read_only')),
-        team_worker_read_only=permission == 'read_only',
-        team_role_read_only=provider == 'antigravity' and (
-            _is_app_final_gate(event, sid, host_root)
-            or (bool(team) and _team_role_read_only(event, config, role_id, role_key, slot_for_worker))
+        is_coordinator=coordinator,
+        team_turn_read_only=bool(state.get('turn_read_only')) or event.get('team_turn_read_only') is True,
+        team_worker_read_only=permission == 'read_only' or event.get('team_worker_read_only') is True,
+        team_role_read_only=event.get('team_role_read_only') is True or (
+            provider == 'antigravity' and (
+                _is_app_final_gate(event, sid, host_root)
+                or (bool(team) and _team_role_read_only(event, config, role_id, role_key, slot_for_worker))
+            )
         ),
     )
     if team and subagent:
@@ -389,6 +395,10 @@ class _PolicyGuard:
     same_reason_stop_blocks: int = 0
     last_stop_reason: str | None = None
     consecutive_pretool_denies: int = 0
+    same_reason_pretool_denies: int = 0
+    last_pretool_reason: str | None = None
+    pretool_fused: bool = False
+    pretool_turn: str | int | None = None
     stop_blocked_after_tool_deny: bool = False
     had_tool_progress: bool = False
     context_injected_since_block: bool = False
@@ -399,21 +409,44 @@ class _PolicyGuard:
         self.last_stop_reason = None
         self.stop_blocked_after_tool_deny = False
 
+    def reset_pretool_denies(self):
+        self.consecutive_pretool_denies = 0
+        self.same_reason_pretool_denies = 0
+        self.last_pretool_reason = None
+
     def reset_blocks(self):
         self.reset_stop_blocks()
-        self.consecutive_pretool_denies = 0
+        self.reset_pretool_denies()
 
     def tool_progress(self):
         self.reset_blocks()
         self.had_tool_progress = True
 
-    def tool_denied(self):
+    def observe_pretool_turn(self, turn):
+        if turn is not None:
+            if self.pretool_turn is not None and turn != self.pretool_turn:
+                self.pretool_fused = False
+                self.reset_blocks()
+            self.pretool_turn = turn
+
+    def pretool_block_warning(self, reason):
+        reason_key = _fingerprint(' '.join(reason.split()))
         self.consecutive_pretool_denies += 1
+        if self.last_pretool_reason == reason_key:
+            self.same_reason_pretool_denies += 1
+        else:
+            self.last_pretool_reason = reason_key
+            self.same_reason_pretool_denies = 1
         self.had_tool_progress = False
         self.context_injected_since_block = False
+        if self.same_reason_pretool_denies >= 3 or self.consecutive_pretool_denies >= 4:
+            self.pretool_fused = True
+            return 'released PreToolUse after repeated external blocks without progress'
+        return None
 
     def finish_turn(self):
         self.reset_blocks()
+        self.pretool_fused = False
         self.had_tool_progress = False
         self.context_injected_since_block = False
         self.awaiting_new_turn_after_stop = True
@@ -428,6 +461,8 @@ class _PolicyGuard:
         if name == 'SessionStart':
             if available:
                 self.entry_degraded = False
+                self.pretool_fused = False
+                self.reset_pretool_denies()
             return
         if available and name in _PROMPT_ENTRY_EVENTS:
             self.initial_prompt_entry_settled = True
@@ -439,6 +474,11 @@ class _PolicyGuard:
         prompt = _fingerprint(prompt.strip()) if isinstance(prompt, str) and prompt.strip() else None
         new_input = ((turn is not None and turn != self.entry_turn)
                      or (prompt is not None and prompt != self.entry_prompt))
+        stable_turn_changed = (
+            turn is not None and self.entry_turn is not None
+            and turn[0] == self.entry_turn[0] and turn[0] in {'turn_id', 'prompt_id', 'execution_num'}
+            and turn != self.entry_turn
+        )
         if turn is not None:
             self.entry_turn = turn
         if prompt is not None:
@@ -446,6 +486,9 @@ class _PolicyGuard:
         new_turn = (new_input or self.awaiting_new_turn_after_stop) if name == 'UserPromptSubmit' else (
             new_input and self.awaiting_new_turn_after_stop
         )
+        if new_turn or stable_turn_changed:
+            self.pretool_fused = False
+            self.reset_pretool_denies()
         if available and (context or new_turn):
             self.entry_degraded = False
             self.awaiting_new_turn_after_stop = False
@@ -483,6 +526,42 @@ def _policy_guard(board, key):
     else:
         guards.move_to_end(key)
     return guard
+
+
+def get_policy_diagnostics(board, *, session_id=None, root_session_id=None, clear=False) -> list[dict]:
+    """Return matching hook records. A session filter also matches CLI continuations."""
+    with board.lock:
+        records = getattr(board, '_hook_policy_diagnostics', ())
+        if not records:
+            return []
+        matches = []
+        retained = deque(maxlen=_DIAGNOSTIC_LIMIT) if clear else None
+        for record in records:
+            if (session_id is None or session_id in (record['session_id'], record['host_session_id'])) and (
+                root_session_id is None or root_session_id == record['root_session_id']
+            ):
+                matches.append(dict(record))
+            elif retained is not None:
+                retained.append(record)
+        if retained is not None:
+            board._hook_policy_diagnostics = retained
+        return matches
+
+
+def _record_policy_diagnostic(board, extension_id, payload, reply):
+    # Called while board.lock is held, after the extension result has been evaluated.
+    records = getattr(board, '_hook_policy_diagnostics', None)
+    if records is None:
+        records = board._hook_policy_diagnostics = deque(maxlen=_DIAGNOSTIC_LIMIT)
+    records.append({
+        **{key: payload[key] for key in (
+            'session_id', 'host_session_id', 'root_session_id', 'provider', 'hook_event_name',
+        )},
+        'extension_id': extension_id,
+        'reason': reply.reason_summary,
+        'consecutive_denials': reply.consecutive_denials,
+        'fused': reply.fused,
+    })
 
 
 def _hook_bridge_disabled():
@@ -610,9 +689,12 @@ class _ExtensionResult:
     reasons: list[str]
     stop_reason: str | None = None
     warning: str | None = None
+    reason_summary: str = ''
+    consecutive_denials: int = 0
+    fused: bool = False
 
 
-def _extension_result(response, payload, event, guard, *, legacy, require_response, local_block, fail_closed):
+def _extension_result(response, payload, event, guard, *, legacy, enforce, require_response, local_block, fail_closed):
     name = event['hook_event_name']
     response = _dictionary(response)
     output = response.get('output', response)
@@ -630,6 +712,9 @@ def _extension_result(response, payload, event, guard, *, legacy, require_respon
         or permission in ('allow', 'deny') or nested_permission in ('allow', 'deny')
         or isinstance(context or nested, str) or (not legacy and (bool(contexts) or halt))
     )
+    if name in _PROMPT_ENTRY_EVENTS or name == 'PreToolUse':
+        # A host's explicit turn ID is stable across invocations of the same turn.
+        guard.observe_pretool_turn(event.get('turn_id'))
     if name in _ENTRY_EVENTS:
         guard.update_entry(event, available, require_response, contexts)
     recovery = payload.get('goal_recovery')
@@ -641,7 +726,7 @@ def _extension_result(response, payload, event, guard, *, legacy, require_respon
     if legacy and halt and (
         name in _ENTRY_EVENTS or (name == 'PreToolUse' and payload['provider'] == 'antigravity')
     ):
-        stop_reason = policy.get('stopReason') or '工作流上下文恢复失败'
+        stop_reason = next(iter(_ordered_text((policy.get('stopReason'),))), '工作流上下文恢复失败')
     if legacy:
         denied = _blocked(policy, name)
     else:
@@ -653,20 +738,36 @@ def _extension_result(response, payload, event, guard, *, legacy, require_respon
     if legacy and (reasons or local_block):
         return _ExtensionResult(contexts, receipt, reasons or [local_block], stop_reason)
     warning = None
-    if denied:
-        enforce = require_response or payload['workflow_read_only'] or payload['team_turn_read_only']
-        if guard.entry_degraded and not enforce:
+    reason_summary = ''
+    consecutive_denials = 0
+    fused = False
+    if denied or (name == 'PreToolUse' and stop_reason):
+        external_reasons = _reason(policy, legacy=legacy) if denied else [stop_reason]
+        reason = '\n\n'.join(external_reasons)[:_CONTEXT_LIMIT]
+        reason_summary = ' '.join(reason.split())[:240]
+        if not enforce:
+            if guard.entry_degraded:
+                warning = 'suppressed external block after entry policy failure'
+            elif name == 'PreToolUse':
+                if guard.pretool_fused:
+                    return _ExtensionResult(contexts, receipt, reasons)
+                warning = guard.pretool_block_warning(reason)
+                consecutive_denials = guard.consecutive_pretool_denies
+                fused = bool(warning)
+            elif name == 'Stop':
+                warning = guard.stop_block_warning(reason)
+                consecutive_denials = guard.consecutive_stop_blocks
+                fused = bool(warning)
+        if warning:
             stop_reason = None
-            warning = 'suppressed external block after entry policy failure'
-        else:
-            external_reasons = _reason(policy, legacy=legacy)
-            if name == 'Stop' and not enforce:
-                warning = guard.stop_block_warning('\n\n'.join(external_reasons)[:_CONTEXT_LIMIT])
-            if not warning:
-                reasons.extend(external_reasons)
+        elif denied:
+            reasons.extend(external_reasons)
     elif name == 'Stop' and available and not reasons:
         guard.reset_stop_blocks()
-    return _ExtensionResult(contexts, receipt, reasons, stop_reason, warning)
+    elif name == 'PreToolUse' and not enforce:
+        guard.reset_pretool_denies()
+    return _ExtensionResult(contexts, receipt, reasons, stop_reason, warning,
+                            reason_summary, consecutive_denials, fused)
 
 
 def _merge_policy_results(results, local_block, fail_closed):
@@ -728,7 +829,7 @@ def request_policy(board, event, *, require_response=False):
     payload = _payload(board, event, *key[:2])
     read_only = payload['workflow_read_only'] or payload['team_turn_read_only']
     worker_read_only = payload['team_worker_read_only'] or payload['team_role_read_only']
-    enforce = require_response or read_only or worker_read_only
+    enforce = require_response or read_only or worker_read_only or event.get('enforce') is True
     tool_name = re.split(r'__|\.', str(payload['tool_name'] or ''))[-1].lower()
     tool = re.sub(r'[^a-z0-9]', '', tool_name)
     local_block = None
@@ -742,6 +843,7 @@ def request_policy(board, event, *, require_response=False):
         ):
             local_block = _WORKER_SHELL_REASON
     fail_closed = require_response or (name == 'PreToolUse' and read_only and tool in _SHELL_TOOLS)
+    enforce = bool(enforce or local_block or fail_closed)
     targets = [extension for extension in extensions if extension.handles(name)]
     requests = []
     with board.lock:
@@ -751,7 +853,9 @@ def request_policy(board, event, *, require_response=False):
             if name in _PROMPT_ENTRY_EVENTS and (not guard.initial_prompt_entry_settled or guard.entry_degraded):
                 timeout = INITIAL_ENTRY_TIMEOUT
             request = dict(payload, client_timeout_ms=int(round(timeout * 1000)))
-            if not enforce and (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded:
+            if enforce:
+                request['enforce'] = True
+            elif (name in _BLOCKING or name == 'PreInvocation') and guard.entry_degraded:
                 request['entry_policy_degraded'] = True
             requests.append(request)
     if len(targets) > 1:
@@ -766,29 +870,33 @@ def request_policy(board, event, *, require_response=False):
     with board.lock:
         for extension, response in zip(targets, responses):
             guard = _policy_guard(board, (key, extension.id))
-            results.append(_extension_result(
-                response, payload, event, guard, legacy=extension.id is None,
+            reply = _extension_result(
+                response, payload, event, guard, legacy=extension.id is None, enforce=enforce,
                 require_response=require_response, local_block=local_block, fail_closed=fail_closed,
-            ))
+            )
+            results.append(reply)
+            if reply.consecutive_denials >= 2 or reply.fused:
+                _record_policy_diagnostic(board, extension.id, payload, reply)
         # The legacy result already applies its established local-rule precedence.
         result = _merge_policy_results(results, None if targets and targets[0].id is None else local_block,
                                        fail_closed)
         blocked = result.get('block') or result.get('stop_reason')
-        if name == 'PreToolUse':
-            if not blocked:
-                for extension in extensions:
-                    _policy_guard(board, (key, extension.id)).tool_progress()
-            elif not enforce:
-                for extension, reply in zip(targets, results):
-                    if reply.reasons or reply.stop_reason:
-                        _policy_guard(board, (key, extension.id)).tool_denied()
+        if blocked:
+            result['enforced'] = enforce
+        if name == 'PreToolUse' and not blocked:
+            for extension in extensions:
+                _policy_guard(board, (key, extension.id)).tool_progress()
         elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
             for extension in extensions:
                 _policy_guard(board, (key, extension.id)).finish_turn()
     for extension, reply in zip(targets, results):
         if reply.warning:
-            print(f'[hook-policy] WARNING: {reply.warning} ({payload["provider"]} {name}, {extension.id!r})',
-                  file=sys.stderr)
+            print(
+                f'[hook-policy] WARNING: {reply.warning} session_id={payload["session_id"]!r} '
+                f'root_session_id={payload["root_session_id"]!r} extension.id={extension.id!r} '
+                f'provider={payload["provider"]} hook_event_name={name} reason={reply.reason_summary!r}',
+                file=sys.stderr,
+            )
     return result
 
 

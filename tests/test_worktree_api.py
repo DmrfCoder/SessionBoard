@@ -155,6 +155,39 @@ class WorktreeAPITests(GitWorktreeFixture):
         })
         worktree_handlers._finish_deploy_handoff(self.board, self.store, source, launch_id, sid=deploy_sid)
 
+    def test_parent_messages_refresh_when_hidden_deploy_replaces_same_length_reply(self):
+        from tatai.core import transcripts
+
+        parent = self.session(status='completed')
+        _, checkout = self.create(parent)
+        self.board.sessions[parent]['cwd'] = str(checkout)
+        child = self.session(status='running')
+        self.finish_deploy_handoff(parent, child)
+        at = time.time()
+        native = {
+            parent: {'revision': 1, 'messages': [{'role': 'user', 'text': '请部署', 'timestamp': at - 1}]},
+            child: {'revision': 2, 'messages': [
+                {'role': 'user', 'text': '【Tower 主干部署】系统交接', 'timestamp': at},
+                {'role': 'assistant', 'phase': 'commentary', 'text': '正在构建', 'timestamp': at + 1},
+            ]},
+        }
+        url = f'/api/sessions/{parent}/messages'
+        with patch.object(transcripts, 'read_raw_host_transcript', side_effect=lambda board, sid: native[sid]):
+            code, first = self.call(url)
+            self.assertEqual(code, 200, first)
+            old_url = f"{url}?since={len(first['messages'])}&rev={first['revision']}&stamp={first['stamp']}"
+            code, unchanged = self.call(old_url)
+            self.assertEqual(code, 200, unchanged)
+            self.assertTrue(unchanged['unchanged'])
+            native[child]['messages'][1].update(phase='final_answer', text='部署完成')
+            self.board.sessions[child].update(status='completed', completed_at=at + 2, last_activity_at=at + 2)
+            code, changed = self.call(old_url)
+        self.assertEqual(code, 200, changed)
+        self.assertFalse(changed.get('unchanged'))
+        self.assertNotEqual(first['stamp'], changed['stamp'])
+        self.assertIn('部署完成', [m['text'] for m in changed['messages'] if m.get('worktree_deploy_child')])
+        self.assertIn('completed', [m['event_state'] for m in changed['messages'] if m.get('kind') == 'worktree_deploy_event'])
+
     def deploy_hook(self, sid, host='codex', *, native=None, command='make macos-install', **tool_input):
         native = native or sid
         if host == 'antigravity':
@@ -257,7 +290,8 @@ class WorktreeAPITests(GitWorktreeFixture):
             self.assert_committed_release(receipt, previous_head=commit)
             self.assertEqual(self.git(self.repo, 'show', 'HEAD:release-receipt.txt').stdout, 'complete release')
             self.assertEqual(self.sessions()[sid]['worktree']['deploy_handoff']['post_deploy_commit'], receipt)
-            self.assertNotIn('post_deploy_commit', self.sessions()[deploy_sid])
+            self.assertNotIn(deploy_sid, self.sessions())
+            self.assertNotIn('post_deploy_commit', self.board.sessions[deploy_sid])
             self.assertIn(record['session_id'], worktree_handlers.dispatch_idle_worktree_gc(
                 self.board, force=True, idle_seconds=0,
             )['cleaned'])
@@ -1128,12 +1162,29 @@ class WorktreeAPITests(GitWorktreeFixture):
             checkout = Path(record['worktree_path'])
             self.assertEqual(record['meta']['deferred_deploy']['source'], 'user_prompt')
             (checkout / 'deploy.txt').write_text('feature\n')
+            parent_sid = self.session(status='completed')
+            _, parent_checkout = self.create(parent_sid)
+            self.board.sessions[parent_sid].update(cwd=str(parent_checkout), title='前一轮发布')
+            busy_sid = self.session()
+            self.store.update_worktree_meta(parent_sid, {'deploy_session_ids': [{'session_id': busy_sid}]})
             self.board.sessions[sid]['status'] = 'completed'
             self.board.followups[sid]['status'] = 'completed'
+            self.dispatch_auto_merges()
+            sessions = self.sessions()
+            busy = sessions[sid]['worktree']['auto_merge']
+            self.assertEqual((busy['state'], busy['blocker']), ('queued', 'main_checkout_busy'))
+            self.assertEqual(busy['busy_sessions'], [
+                {'session_id': parent_sid, 'title': '前一轮发布', 'status': 'running'},
+            ])
+            self.assertIn('前一轮发布', busy['message'])
+            self.assertNotIn(busy_sid, sessions)
+            self.assertFalse((self.repo / 'deploy.txt').exists())
+            self.board.sessions[busy_sid]['status'] = 'completed'
             self.dispatch_auto_merges()
             initial = self.store.get_worktree(record['session_id'])['meta']['deploy_handoff']
             self.assertEqual(initial['state'], 'started')
             self.assertEqual(launched, [str(checkout), str(self.repo)])
+            self.assertNotIn(initial['deploy_session_id'], self.sessions())
             self.board.sessions[initial['deploy_session_id']]['status'] = 'completed'
             self.board.followups[initial['deploy_session_id']]['status'] = 'completed'
             self.dispatch_auto_merges()

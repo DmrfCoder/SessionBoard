@@ -167,8 +167,11 @@ def build_summary(board):
 
     import observed_sessions
     from tatai.core import teams
+    from tatai.web.handlers import worktree
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     with board.lock:
+        deployments = worktree.deployment_records(board)
+        hidden_deploys = worktree.hidden_deploy_session_ids(board, records=deployments)
         rollout_paths = getattr(board, 'rollout_paths', {})
         read_markers = getattr(board, 'read_markers', {})
         archived_map = getattr(board, 'archived_sessions', {})
@@ -186,6 +189,9 @@ def build_summary(board):
                 not sid
                 or sid in child_ids
                 or sid in hidden_team_workers
+                or sid in hidden_deploys
+                or item.get('launch_id') in hidden_deploys
+                or item.get('worktree_deploy_source')
                 or item.get('is_team_worker')
                 or observed_sessions.is_ignored_background_session(item)
             ):
@@ -200,6 +206,9 @@ def build_summary(board):
             if not visible:
                 continue
 
+            if record := deployments.get(sid):
+                item = dict(item)
+                worktree.project_deploy_activity(board, item, record)
             status = item.get('status')
             is_running = status in RUNNING_SESSION_STATUSES
             if provider in host_sessions:

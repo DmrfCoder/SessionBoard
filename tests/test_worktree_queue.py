@@ -51,7 +51,10 @@ class WorktreeQueueTests(GitWorktreeFixture):
     def test_busy_merges_retry_in_order_before_waiting_new_sessions(self):
         board = self.board()
         root = str(self.repo)
-        board.sessions['main'] = {'session_id': 'main', 'cwd': root, 'status': 'running'}
+        peer_ids = ('main', 'next', 'third', 'fourth')
+        for peer in peer_ids:
+            board.sessions[peer] = {'session_id': peer, 'cwd': root, 'status': 'running', 'title': peer}
+        board.sessions['main']['title'] = '  主干\n\t部署 ' + 'x' * 100
         first = self.session_checkout(board, 'first-auto-merge')
         second = self.session_checkout(board, 'second-auto-merge')
         waiter = self.enqueue('new-session')
@@ -62,11 +65,25 @@ class WorktreeQueueTests(GitWorktreeFixture):
             second_queued = self.store.get_worktree(second['session_id'])['meta']['auto_merge']
             self.assertEqual([first_queued['state'], second_queued['state']], ['queued', 'queued'])
             self.assertLess(first_queued['queued_at'], second_queued['queued_at'])
+            peers = first_queued['busy_sessions']
+            self.assertEqual([peer['session_id'] for peer in peers], list(peer_ids[:3]))
+            self.assertEqual(peers[0], {
+                'session_id': 'main', 'title': '主干 部署 ' + 'x' * 89 + '…', 'status': 'running',
+            })
+            self.assertIn(peers[0]['title'], first_queued['message'])
             for _ in range(3):
                 self.dispatch(board)
             self.assertEqual(self.store.get_worktree(first['session_id'])['meta']['auto_merge']['retry_count'], 0)
 
             board.sessions['main']['status'] = 'completed'
+            self.dispatch(board)
+            updated = self.store.get_worktree(first['session_id'])['meta']['auto_merge']
+            self.assertEqual(updated['at'], first_queued['at'])
+            self.assertEqual(updated['busy_sessions'][0]['session_id'], 'next')
+            self.assertTrue(updated['message'].endswith('（占用会话「next」）'))
+            self.assertNotIn(peers[0]['title'], updated['message'])
+            for peer in peer_ids[1:]:
+                board.sessions[peer]['status'] = 'completed'
             self.dispatch(board)
             launch.assert_not_called()
             self.assertTrue((self.repo / 'first-auto-merge.txt').exists())
@@ -82,16 +99,20 @@ class WorktreeQueueTests(GitWorktreeFixture):
         board = self.board()
         sid = self.session_checkout(board, 'busy-race')['session_id']
         # Selection observes an idle main checkout. Git preflight sees a newly running task.
-        with patch.object(orchestration, 'active_main_sessions', return_value=[{'session_id': 'racer'}]):
+        peer = {'session_id': 'racer', 'title': '临时占用', 'status': 'running'}
+        with patch.object(orchestration, 'active_main_sessions', return_value=[peer]) as lookup:
             self.dispatch(board)
             for retry in range(orchestration.MAX_AUTO_MERGE_BUSY_RETRIES):
                 previous = self.store.get_worktree(sid)['meta']['auto_merge']
                 self.assertEqual((previous['state'], previous['retry_count']), ('queued', retry))
                 self.dispatch(board)
             self.dispatch(board)
+        lookup.assert_any_call(board, self.store.get_worktree(sid)['repo_root'], exclude_session_id=sid)
         state = self.store.get_worktree(sid)['meta']['auto_merge']
         self.assertEqual((state['state'], state['retry_count']), ('blocked', orchestration.MAX_AUTO_MERGE_BUSY_RETRIES))
         self.assertEqual(state['max_retries'], orchestration.MAX_AUTO_MERGE_BUSY_RETRIES)
+        self.assertEqual(state['busy_sessions'], [peer])
+        self.assertIn(peer['title'], state['message'])
         self.assertFalse(self.store.get_worktree(sid)['meta']['auto_merge_armed'])
         self.assertFalse((self.repo / 'busy-race.txt').exists())
 

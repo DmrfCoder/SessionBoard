@@ -650,6 +650,142 @@ class TestEvalTeamHealth(unittest.TestCase):
         md = eval_team_health.render_markdown(report)
         self.assertIn('人工等待 20.0m', md)
 
+    def test_review_cold_warm_split_and_governance_counters(self) -> None:
+        base_ts = eval_team_health.parse_timestamp('2026-12-06 10:00:00')
+        assert base_ts is not None
+
+        conn = sqlite3.connect(self.db_path)
+        _create_schema(conn)
+        b = _LedgerBuilder(conn)
+        b.add_session('s_gov', 'tiered-dev', base_ts)
+
+        # Turn 1: coordinator rotation (coordinator_cold_cache_expired) + code demotion +
+        # cold review (review_warm_reuse omitted) + non-coordinator rotation (must NOT count) +
+        # warm re-review round 2 REVISE + cold review (review_warm_reuse=None) round 3 PASS
+        t1 = base_ts
+        b.add_entry('s_gov', 'user', text='治理指标与冷热审测试1', created_at=t1)
+        b.add_entry(
+            's_gov', 'role_reply', role_id='3-1',
+            meta={
+                'action_mode': 'escalate',
+                'session_rotated': True,
+                'rotation_reason': 'coordinator_cold_cache_expired',
+                'turn_metrics': _tm(duration_ms=30_000, input_tokens=10_000, output_tokens=2_000),
+            },
+            created_at=t1 + 30,
+        )
+        # False-positive guard: coordinator_ reason with session_rotated=False must NOT count
+        b.add_entry(
+            's_gov', 'role_reply', role_id='3-1',
+            meta={
+                'action_mode': 'escalate',
+                'session_rotated': False,
+                'rotation_reason': 'coordinator_cold_cache_expired',
+                'turn_metrics': _tm(duration_ms=10_000, input_tokens=2_000, output_tokens=500),
+            },
+            created_at=t1 + 40,
+        )
+        # Non-coordinator rotation must NOT increment coordinator_rotations_count
+        b.add_entry(
+            's_gov', 'role_reply', role_id='1-2',
+            meta={
+                'action_mode': 'code',
+                'code_demoted_from': '2-1',
+                'session_rotated': True,
+                'rotation_reason': 'intra_turn_high_context',
+                'changed_files': ['gov.py'],
+                'turn_metrics': _tm(duration_ms=60_000, input_tokens=15_000, output_tokens=5_000),
+            },
+            created_at=t1 + 100,
+        )
+        # Cold review #1: review_warm_reuse omitted, review_round=1, REVISE (uncached = 80,000; round 1 must NOT count as round>=2)
+        b.add_entry(
+            's_gov', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review',
+                'verdict': 'REVISE',
+                'review_round': 1,
+                'turn_metrics': _tm(duration_ms=40_000, input_tokens=75_000, output_tokens=5_000),
+            },
+            created_at=t1 + 140,
+        )
+        # Warm re-review: review_warm_reuse=True, review_round=2, REVISE (uncached = 30,000; MUST count as round>=2 REVISE)
+        b.add_entry(
+            's_gov', 'role_reply', role_id='1-2',
+            meta={
+                'action_mode': 'review',
+                'verdict': 'REVISE',
+                'review_warm_reuse': True,
+                'review_routed_from': '2-2',
+                'review_round': 2,
+                'turn_metrics': _tm(duration_ms=30_000, input_tokens=27_000, output_tokens=3_000),
+            },
+            created_at=t1 + 170,
+        )
+        # Cold review #2: review_warm_reuse=None, review_round=3, PASS (uncached = 60,000; PASS must NOT count as round>=2 REVISE)
+        b.add_entry(
+            's_gov', 'role_reply', role_id='2-2',
+            meta={
+                'action_mode': 'review',
+                'verdict': 'PASS',
+                'review_warm_reuse': None,
+                'review_round': 3,
+                'turn_metrics': _tm(duration_ms=35_000, input_tokens=55_000, output_tokens=5_000),
+            },
+            created_at=t1 + 205,
+        )
+        # Cold review #3: review_warm_reuse=False, review_round=2, REVISE (uncached = 100,000; MUST count as round>=2 REVISE)
+        b.add_entry(
+            's_gov', 'role_reply', role_id='1-2',
+            meta={
+                'action_mode': 'review',
+                'verdict': 'REVISE',
+                'review_warm_reuse': False,
+                'review_routed_from': '2-2',
+                'review_round': 2,
+                'turn_metrics': _tm(duration_ms=45_000, input_tokens=95_000, output_tokens=5_000),
+            },
+            created_at=t1 + 250,
+        )
+        b.add_entry('s_gov', 'gate', meta={'gate_tier': 'full', 'gate_verdict': 'PASS'}, created_at=t1 + 280)
+        conn.commit()
+        conn.close()
+
+        report = eval_team_health.run_evaluation(
+            db_path=self.db_path,
+            preset='tiered-dev',
+            current_start_str='2026-12-06 09:50:00',
+            current_end_str='2026-12-06 11:00:00',
+            baseline_hours=0.0,
+        )
+        cur = report['current']
+        cnt = cur['counts']
+        l1 = cur['layer1_pyramid']
+        l2 = cur['layer2_efficiency']
+
+        # Cold reviews: omitted (80k) + None (60k) + False (100k) = 3 reviews, mean = 80,000
+        # Warm re-reviews: True (30k) = 1 review, mean = 30,000
+        self.assertEqual(cnt['reviews'], 4)
+        self.assertEqual(cnt['first_reviews'], 3)
+        self.assertEqual(cnt['warm_rereviews'], 1)
+        self.assertAlmostEqual(l2['first_review_avg_uncached_tokens'], 80_000.0, places=2)
+        self.assertAlmostEqual(l2['warm_rereview_avg_uncached_tokens'], 30_000.0, places=2)
+
+        # Governance counters in JSON
+        self.assertEqual(l1['ops_demoted_count'], 0)
+        self.assertEqual(l1['code_demoted_from_count'], 1)
+        self.assertEqual(l1['review_routed_from_count'], 2)
+        self.assertEqual(l2['coordinator_rotations_count'], 1)
+        self.assertEqual(l2['review_round_ge2_revise_count'], 2)
+
+        # Markdown output surfaces cold/warm split and all new governance counters
+        md = eval_team_health.render_markdown(report)
+        self.assertIn('首次冷审均值 `80,000` (3 次) vs 热复用重审均值 `30,000` (1 次)', md)
+        self.assertIn('编码降阶 (`code_demoted_from`) 1 次', md)
+        self.assertIn('Review 分流 (`review_routed_from`) 2 次', md)
+        self.assertIn('协调者轮换 (`coordinator_*`) 1 次', md)
+        self.assertIn('第 2+ 轮 Review 仍 REVISE (`review_round>=2`) 2 次', md)
+
 
 if __name__ == '__main__':
     unittest.main()

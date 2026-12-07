@@ -522,6 +522,54 @@ function compactionEventNode(item){
   return node
 }
 
+function worktreeDeployEventNode(item){
+  const states={
+    queued:['排队中','worktree-lifecycle-neutral'],
+    running:['主干部署中…','worktree-lifecycle-neutral'],
+    completed:['部署完成','worktree-auto-merge-success'],
+    blocked:['主干部署受阻',''],
+  };
+  const [stage,tone]=Object.hasOwn(states,item.event_state)?states[item.event_state]:['主干部署','worktree-lifecycle-neutral'];
+  const card=document.createElement('section');
+  card.className='worktree-alert worktree-deploy-event '+tone;
+  const heading=document.createElement('strong');
+  heading.textContent=item.title||stage;
+  card.append(heading);
+  const context=[
+    item.title&&item.title!==stage?stage:'',
+    item.target_branch?'已合回 '+item.target_branch:'',
+    item.merged_commit?String(item.merged_commit).slice(0,8):'',
+  ].filter(Boolean).join(' · ');
+  if(context){
+    const meta=document.createElement('div');
+    meta.className='worktree-deploy-event-meta';
+    meta.textContent=context;
+    card.append(meta)
+  }
+  if(item.text){
+    const text=document.createElement('div');
+    text.textContent=item.event_state==='blocked'?worktreeDeployBlockerText(item.text):item.text;
+    card.append(text)
+  }
+  const commit=item.post_deploy_commit;
+  if(commit){
+    const receipt=worktreePostDeployCommit(commit);
+    if(receipt)card.append(receipt)
+    else if(commit.state==='skipped'&&commit.message){
+      const note=document.createElement('div');
+      note.textContent=commit.message;
+      card.append(note)
+    }
+  }
+  return card
+}
+
+function isWorktreeDeployFinal(item){
+  const kind=item.team_meta?.kind||item.kind;
+  return item.worktree_deploy_child===true&&item.role==='assistant'&&item.phase==='final_answer'&&
+    !teamEventCardKinds.has(kind)&&!['system','user_confirmation'].includes(kind)&&item.team_meta?.is_intermediate!==true
+}
+
 function processEntry(item,entryKey=''){
   if(item.kind==='compaction')return compactionEventNode(item);
   const line=document.createElement('div');
@@ -619,11 +667,12 @@ function renderUserConfirmationCard(item){
 }
 
 function messageNode(item,msgKey=''){
+  if(item.kind==='worktree_deploy_event')return worktreeDeployEventNode(item);
   if(item.kind==='compaction')return compactionEventNode(item);
   if(item.team_meta?.kind==='user_confirmation')return renderUserConfirmationCard(item);
   const sid=typeof selected!=='undefined'&&selected?selected:'';
   if(teamEventCardKinds.has(item.team_meta?.kind)&&typeof renderTeamEventCard==='function'){
-    return renderTeamEventCard(item,sid)
+    return renderTeamEventCard(item,item.worktree_deploy_child===true?item.worktree_deploy_session_id:sid)
   }
   const questionPrompt=isQuestionPromptBubble(item);
   const questionCommentary=questionPrompt&&item.phase!=='final_answer';
@@ -699,6 +748,12 @@ function messageNode(item,msgKey=''){
     badge.textContent=uiText('conversation.questionPrompt','待确认说明');
     head.prepend(label,badge);
   }else if(hasTeamHead)head.prepend(label);else head.append(label);
+  if(isWorktreeDeployFinal(item)){
+    const badge=document.createElement('span');
+    badge.className='worktree-badge worktree-deploy-reply-badge';
+    badge.textContent='主干部署'+(item.worktree_deploy_branch?' · '+item.worktree_deploy_branch:'');
+    head.append(badge)
+  }
   if(guestParsed){
     const gbadge=document.createElement('span');
     gbadge.className='guest-msg-badge';

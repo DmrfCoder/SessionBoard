@@ -13,6 +13,14 @@ function isStaleFollowup(task,f){
   return !!(f&&['failed','canceled','completed'].includes(f.status)&&!f.confirmation_pending&&Number.isFinite(f.updated_at)&&Math.max(Number(task?.prompt_at||0),task?.status==='completed'?Number(task?.last_activity_at||0)-2:0)>f.updated_at+2)
 }
 
+function teamFollowupTerminalState(task,f){
+  if(!task?.team?.enabled||!f)return null;
+  if(typeof isStaleFollowup==='function'&&isStaleFollowup(task,f))return null;
+  if(f.status==='failed')return f.stopped?'stopped':'failed';
+  if(f.status==='canceled')return 'stopped';
+  return null;
+}
+
 const PROMISED_QUESTION_CARD_RE=/(?:请|先|待你)[^。\n]{0,36}(?:问题卡片|提问卡片|下方卡片|选项卡片)|在(?:下方)?(?:问题卡片|提问卡片|下方卡片|选项卡片)[^。\n]{0,24}(?:确认|选择|作答|勾选|拍板)|请(?:在下方)?[^。\n]{0,45}(?:确认|选择|拍板)[^。\n]{0,36}(?:细节|细节点|问题|选项|方案|事项)[：:]\s*$/;
 const NUDGE_MISSING_QUESTION_PROMPT='你上一条回复末尾提示在问题卡片确认，但未实际调用结构化提问工具；请不要重复输出上文已写过的方案正文，直接调用提问工具补发对应的问题卡片。';
 const RETRY_INTERRUPTED_TURN_PROMPT='上一轮执行因异常中断，请直接重试并继续完成上一条请求。';
@@ -59,7 +67,10 @@ function retryableTurnError(task){
   if(typeof isShareGuest==='function'&&isShareGuest()&&typeof shareGuestInfo==='function'&&shareGuestInfo()?.mode!=='chat')return null;
   const rawFollowup=typeof followup!=='undefined'?followup:null;
   const activeFollowup=isStaleFollowup(task,rawFollowup)?null:rawFollowup;
-  if(task.status==='running')return null;
+  const teamTerminal=teamFollowupTerminalState(task,activeFollowup);
+  const teamFailedFollowup=teamTerminal==='failed';
+  if(task.worktree_deploy_running===true)return null;
+  if(task.status==='running'&&!teamFailedFollowup)return null;
   if(['starting','running','waiting_relay','waiting_session','needs_approval'].includes(activeFollowup?.status))return null;
   if(activeFollowup?.confirmation_pending)return null;
   const optList=typeof optimisticItems==='function'?optimisticItems(sid):[];
@@ -68,9 +79,10 @@ function retryableTurnError(task){
   const msgs=typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages:[];
 
   if(task.team?.enabled){
-    if(task.team.status==='running'||task.team.status==='paused_checkpoint')return null;
+    if(teamTerminal==='stopped')return null;
+    if(!teamFailedFollowup&&(task.team.status==='running'||task.team.status==='paused_checkpoint'))return null;
     const teamErr=typeof task.team.last_error==='string'?task.team.last_error.trim():'';
-    if(task.team.status==='failed'||teamErr||(activeFollowup?.status==='failed'&&!activeFollowup?.stopped)){
+    if(task.team.status==='failed'||teamErr||teamFailedFollowup){
       return {
         source:'team_failed',
         mode:'retry_team',
@@ -651,7 +663,8 @@ async function runQueuedAction(requestId,kind,body,errorLabel,editDraft=''){
   const hiddenIndex=kind==='delete'?optimistic.findIndex(item=>item.requestId===requestId):-1;
   const hiddenItem=hiddenIndex>=0?optimistic.splice(hiddenIndex,1)[0]:null;
   const action={kind,requestId,sessionKey:composerKey(id),text:body.prompt,until:0};
-  const promotionStopNeeded=!!(current?.status==='running'||current?.team?.status==='running'||['starting','running'].includes(followup?.status));
+  const promotionStopNeeded=!!(current?.status==='running'||current?.team?.status==='running'||
+    current?.worktree_deploy_running===true||['starting','running'].includes(followup?.status));
   action.stopping=promotionStopNeeded;
   queuedActions.set(key,action);
   if(typeof queuedEditingId!=='undefined'&&queuedEditingId===requestId){
@@ -734,6 +747,8 @@ function renderClaudeComposer(task,action){
   const queuedCount=hasQueuedPanel?currentQueuedItems(task).length:0;
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const stopAction=stopActionFor(task);
+  const activeF=isStaleFollowup(task,followup)?null:followup;
+  const teamTerminal=teamFollowupTerminalState(task,activeF);
   const waiting=followup?.status==='waiting_session',relayWaiting=followup?.status==='waiting_relay',cliActive=!stopAction?.finished&&['starting','running','needs_approval','waiting_relay'].includes(followup?.status);
   const confirmPending=confirmationPendingForComposer();
   const confirming=typeof confirmationResolutionFor==='function'&&confirmationResolutionFor(selected,followup)?.until===Infinity;
@@ -747,7 +762,8 @@ function renderClaudeComposer(task,action){
   const promotingStop=!!promotion?.stopping;
   const stopping=promotingStop||(stopAction?.requested??!!task?.stop_requested);
   const submitting=composerSubmitBusy(task?.session_id);
-  const runningNow=!stopAction?.finished&&(cliActive||task?.status==='running'||task?.team?.status==='running');
+  const runningNow=!stopAction?.finished&&(cliActive||(!teamTerminal&&(task?.status==='running'||task?.team?.status==='running'))||
+    task?.worktree_deploy_running===true);
   const allowQueueSend=canQueueWhileBusy&&typed&&(runningNow||waiting||hasActiveQuestion);
   const showLegacyCancel=waiting&&!hasQueuedPanel&&!allowQueueSend;
   const cancelingQueue=showLegacyCancel&&queuedActions.has(composerKey(task?.session_id,'legacy-cancel'));
@@ -898,9 +914,12 @@ function renderComposer(task){
   $('detail-id').replaceChildren(hostIcon(isTeam?'team':task?.provider),document.createTextNode(isTeam?(task.team.name||'多 Agent 协同'):providerName(task?.provider)));
   if(trae){chosenModel='';chosenEffort=''}
   const stopAction=stopActionFor(task);
-  const cliRunning=!stopAction?.finished&&['starting','running','needs_approval'].includes(followup?.status);
-  const running=!stopAction?.finished&&(task?.status==='running'||task?.team?.status==='running'||cliRunning);
-  const waiting=['waiting_relay','waiting_session'].includes(followup?.status);
+  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
+  const teamTerminal=teamFollowupTerminalState(task,activeFollowup);
+  const cliRunning=!stopAction?.finished&&['starting','running','needs_approval'].includes(activeFollowup?.status);
+  const running=!stopAction?.finished&&((!(isTeam&&teamTerminal)&&(task?.status==='running'||task?.team?.status==='running'))||
+    task?.worktree_deploy_running===true||cliRunning);
+  const waiting=['waiting_relay','waiting_session'].includes(activeFollowup?.status);
   // Model/effort apply per turn, so they stay adjustable while a turn runs or is queued; the pick takes effect on the next message.
   const settingsLocked=!task||confirmationPendingForComposer();
   const settingsHint=running||waiting?'（本轮执行中，调整将用于下一条消息）':'';
@@ -908,7 +927,6 @@ function renderComposer(task){
   $('photo-picker').disabled=!task;
   const action=$('send');
   const state=$('followup-state');
-  const activeFollowup=isStaleFollowup(task,followup)?null:followup;
   const isFollowupError=activeFollowup?.status==='failed'&&!activeFollowup?.stopped;
   if(task?.status==='completed'&&!running&&(interruptNotice.startsWith('已请求停止')||interruptNotice.startsWith('已取消停止')))interruptNotice='';
   const stopNotice=interruptNotice;
@@ -1042,7 +1060,8 @@ function stopActionFor(task){
   const key=composerKey(task?.session_id),action=stopActions.get(key);
   if(!action)return null;
   const newTurn=task?.turn_id&&action.turnId&&task.turn_id!==action.turnId;
-  const runEnded=task?.status==='completed'&&!['starting','running','needs_approval'].includes(followup?.status);
+  const runEnded=task?.status==='completed'&&task.worktree_deploy_running!==true&&
+    !['starting','running','needs_approval'].includes(followup?.status);
   if(action.until<=Date.now()||newTurn||(!action.busy&&runEnded)){
     stopActions.delete(key);
     return null
@@ -1058,7 +1077,8 @@ async function runStopAction(mode,{id=selected,current=tasks.find(x=>x.session_i
   const key=composerKey(id),previous=stopActionFor(current),turnId=current?.turn_id;
   const visible=()=>selected===id&&composerEpoch()===epoch;
   if(!id||composerEpoch()!==epoch||previous?.busy)return;
-  if(mode==='stop'&&!turnId&&!current?.team?.enabled&&!hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
+  if(mode==='stop'&&!turnId&&current?.worktree_deploy_running!==true&&!current?.team?.enabled&&
+    !hookQueuedProvider(current?.provider)&&!['starting','running'].includes(followup?.status)){
     reportComposerActionError('请刷新看板，获取当前运行轮次后再停止。',visible());
     return
   }

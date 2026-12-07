@@ -1154,8 +1154,15 @@ class AntigravityHandlers:
                 policy_block = bool(policy.get('block') or (
                     event['hook_event_name'] == 'PreToolUse' and policy.get('stop_reason')
                 ))
+                pretool_block = policy_block and event['hook_event_name'] == 'PreToolUse'
+                tool_input = event.get('tool_input')
+                soft_question = (
+                    pretool_block and not policy.get('enforced') and event.get('tool_name') == 'ask_question'
+                    and isinstance(tool_input, dict)
+                    and antigravity_sessions._parse_ask_question_list(tool_input.get('questions'))
+                )
                 with self.server.lock:
-                    if policy_block and event['hook_event_name'] == 'PreToolUse':
+                    if pretool_block and not soft_question:
                         output, wait, continuing, standby_until = None, None, False, None
                     else:
                         (output, wait, continuing, standby_until) = self.antigravity_decide(event)

@@ -290,11 +290,34 @@ def classify_gate_mode(team_cfg, turn_ctx):
         turn_ctx.get(key)
         for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed', 'previous_rejection')
     )
-    if not has_activity and not unmet_required and turn_ctx.get('pure_query'):
+    if (
+        turn_ctx.get('pure_query')
+        and not unmet_required
+        and not turn_ctx.get('changed_files')
+        and not turn_ctx.get('workspace_changed')
+        and not turn_ctx.get('turn_committed')
+        and not turn_ctx.get('previous_rejection')
+        and (not has_activity or turn_ctx.get('read_only_investigation_only'))
+    ):
         return 'skip'
-    if turn_ctx.get('heavy_delivery'):
-        return 'full'
+    if (
+        turn_ctx.get('prior_tree_verified')
+        and not turn_ctx.get('changed_files')
+        and not turn_ctx.get('workspace_changed')
+        and not turn_ctx.get('has_failure_signal')
+        and not turn_ctx.get('previous_rejection')
+        and not turn_ctx.get('explicit_full_verification')
+    ):
+        if (
+            not unmet_required
+            and not turn_ctx.get('turn_committed')
+            and not turn_ctx.get('heavy_delivery')
+        ):
+            return 'skip'
+        return 'light'
     if not has_activity:
+        if turn_ctx.get('heavy_delivery'):
+            return 'full'
         if turn_ctx.get('pure_query'):
             return 'skip'
         if unmet_required and (turn_ctx.get('claims_completion') or turn_ctx.get('explicit_closing_request')):
@@ -316,6 +339,13 @@ def classify_gate_mode(team_cfg, turn_ctx):
         and has_passing_verification
         and len(unmet_required) <= 2
     )
+    if turn_ctx.get('heavy_delivery'):
+        if reviewed_light_eligible and (
+            len(unmet_required) == 0
+            or not (changed_file_count and changed_file_count > 0 and has_high_risk_changed_files(turn_ctx.get('changed_files')))
+        ):
+            return 'light'
+        return 'full'
 
     if changed_file_count is None or changed_lines is None:
         return 'light' if reviewed_light_eligible else 'full'
@@ -687,7 +717,7 @@ def _build_prompt(
     if isinstance(prior_verified_tree_snapshot, dict) and prior_verified_tree_snapshot:
         seq_val = prior_verified_tree_snapshot.get('passed_gate_seq')
         raw_receipts = prior_verified_tree_snapshot.get('passed_receipts')
-        evidence['prior_verified_tree_snapshot'] = {
+        snap_payload = {
             'head_sha': _clip_head_tail(str(prior_verified_tree_snapshot.get('head_sha') or ''), 128),
             'tree_sha': _clip_head_tail(str(prior_verified_tree_snapshot.get('tree_sha') or ''), 128),
             'passed_gate_seq': (
@@ -702,12 +732,19 @@ def _build_prompt(
             ],
             'commit_only_closeout': bool(prior_verified_tree_snapshot.get('commit_only_closeout')),
         }
+        if prior_verified_tree_snapshot.get('accepted_by_user'):
+            snap_payload['accepted_by_user'] = True
+        accept_note = _clip_head_tail(str(prior_verified_tree_snapshot.get('accept_note') or ''), 300)
+        if accept_note:
+            snap_payload['accept_note'] = accept_note
+        evidence['prior_verified_tree_snapshot'] = snap_payload
         guidance += (
             '【同代码快照跨轮零改码收口规则】\n'
-            '当前代码树指纹（`prior_verified_tree_snapshot`）与上一轮已通过终验的代码快照完全一致，'
-            '本轮未改动任何源码，仅作提交或收口处理。'
-            '严禁仅因本轮未重复跑同一套测试/浏览器实测而驳回上一轮已验证通过的结论。'
-            '但仍须严格核查本轮新动作（如提交、工作区清理）是否真实落地，'
+            '当前代码树指纹（`prior_verified_tree_snapshot`）与上一轮已通过终验或人工明确采纳（`accepted_by_user=true`）的代码快照完全一致，'
+            '本轮未改动任何源码，仅作合并、部署交棒或提交收口处理，该未改动代码树已属既定验证/用户采纳事实。'
+            '严禁仅因本轮未重复跑同一套测试/浏览器实测而驳回上一轮已验证通过的结论，'
+            '也严禁在合并/部署交棒/提交收口轮次要求对已通过或用户已采纳的测试与审查重新复跑。'
+            '但仍须严格核查本轮新动作（如提交、合并、工作区清理）是否真实落地，'
             '且严禁谎称未执行的部署已完成。\n\n'
         )
     # The protected sections have their own caps and never reduce the latest receipts.

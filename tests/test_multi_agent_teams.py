@@ -25,7 +25,7 @@ import session_hosts
 from read_session import concise_messages
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import final_gate, hook_bridge, team_orchestrator, teams
 from tatai.core.events import content_stamp
 from tatai.core.transcripts import read_transcript
 from tatai.hosts.antigravity import app as agy_app
@@ -1593,6 +1593,46 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(len(live_msgs), 1)
         self.assertEqual(live_msgs[0]['text'], '正在检查代码结构…')
         self.assertEqual(live_msgs[0]['team_meta']['actual_harness'], 'app')
+
+    def test_worker_attempt_surfaces_and_drains_hook_diagnostics_even_with_empty_reply(self):
+        cfg = next(p for p in teams.legacy_seed_presets() if p['id'] == 'fast-dev')
+        role = next(role for role in cfg['roles'] if role['id'] == cfg['coordinator_role'])
+        extension = hook_bridge.archive_bridge.HookExtension(
+            'test-archive', 'test archive', 'http://127.0.0.1:1', None, frozenset({'hook_policy'}),
+        )
+        for index, reply in enumerate(('处理完成', '')):
+            with self.subTest(reply=reply):
+                root_sid = f'aaaaaaaa-1111-4222-8333-44444444444{index}'
+                worker_sid = f'bbbbbbbb-1111-4222-8333-44444444444{index}'
+                self.board.sessions[root_sid] = {'cwd': str(self.workspace), 'provider': 'antigravity'}
+                teams.enable_team_session(root_sid, cfg, data_dir=self.data)
+
+                def worker(*_):
+                    for _ in range(3 if reply else 2):
+                        hook_bridge.request_policy(self.board, {
+                            'hook_event_name': 'PreToolUse', 'provider': 'antigravity', 'session_id': worker_sid,
+                            'team_root_session_id': root_sid, 'is_coordinator': True, 'tool_name': 'read_file',
+                        })
+                    return reply, worker_sid
+
+                with patch.object(hook_bridge, '_hook_bridge_disabled', return_value=False), \
+                        patch.object(hook_bridge.archive_bridge, 'hook_extensions', return_value=[extension]), \
+                        patch.object(hook_bridge, '_request_extension',
+                                     return_value={'permissionDecision': 'deny', 'reason': '等待入口登记'}):
+                    args = (self.board, root_sid, cfg, role, '运行测试')
+                    options = {'worker_executor': worker}
+                    if reply:
+                        team_orchestrator._execute_role_attempt(*args, **options)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '未返回任何有效内容'):
+                            team_orchestrator._execute_role_attempt(*args, **options)
+                rows = [row for row in teams.list_ledger_entries(root_sid)
+                        if row['meta'].get('event') == 'hook_policy_diagnostic']
+                self.assertEqual(len(rows), 1)
+                for detail in ('test-archive', '等待入口登记', '已熔断' if reply else '未熔断'):
+                    self.assertIn(detail, rows[0]['text'])
+                self.assertEqual(rows[0]['meta']['worker_session_id'], worker_sid)
+                self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, session_id=worker_sid), [])
 
     def test_verdict_parsing_empty_reply_guard_and_startup_recovery(self):
         # Verdict parsing: last tag wins + explicit unformatted failure line does NOT silently pass

@@ -1059,8 +1059,27 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, acceptance_items=two_unmet)), 'light')
         three_unmet = [{'item_key': f'k{i}', 'required': True, 'status': 'pending'} for i in range(3)]
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, acceptance_items=three_unmet)), 'full')
+        # Reviewed + verified heavy delivery with 0 unmet required items now cleanly downgrades to light.
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(base_ctx, heavy_delivery=True)), 'light')
+        # Heavy delivery still requires full gate when lacking independent review or touching high-risk files with unmet items.
+        self.assertEqual(
+            final_gate.classify_gate_mode(cfg, dict(base_ctx, heavy_delivery=True, has_independent_review=False)),
+            'full',
+        )
+        self.assertEqual(
+            final_gate.classify_gate_mode(
+                cfg,
+                dict(
+                    base_ctx,
+                    heavy_delivery=True,
+                    changed_files=['tatai/core/team_orchestrator.py'],
+                    changed_file_count=1,
+                    acceptance_items=[{'item_key': 'k1', 'required': True, 'status': 'pending'}],
+                ),
+            ),
+            'full',
+        )
         for blocker in (
-            {'heavy_delivery': True},
             {'previous_rejection': True},
             {'explicit_full_verification': True},
             {'has_failure_signal': True},

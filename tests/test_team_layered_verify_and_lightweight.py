@@ -404,10 +404,26 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, has_failure_signal=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, previous_rejection=True)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, explicit_full_verification=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'full')
+        # Cleanly reviewed + verified heavy delivery downgrades to 'light' unless missing review or high-risk unmet items
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True)), 'light')
+        self.assertEqual(
+            final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, heavy_delivery=True, has_independent_review=False)),
+            'full',
+        )
+        self.assertEqual(
+            final_gate.classify_gate_mode(
+                cfg,
+                dict(large_reviewed_ctx, heavy_delivery=True, changed_files=['tatai/core/auth.py'], acceptance_items=one_unmet),
+            ),
+            'full',
+        )
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(large_reviewed_ctx, acceptance_items=three_unmet)), 'full')
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, has_failure_signal=True)), 'full')
-        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'full')
+        self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True)), 'light')
+        self.assertEqual(
+            final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, heavy_delivery=True, has_passing_verification=False)),
+            'full',
+        )
         self.assertEqual(final_gate.classify_gate_mode(cfg, dict(non_git_reviewed_ctx, acceptance_items=three_unmet)), 'full')
 
         # Pure query with stale unmet items and claims_completion (no heavy delivery, zero execution) -> 'skip'
@@ -1936,7 +1952,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                             f'<tower-delegate to="2-2" mode="review" slice="核心">第 {round_number} 轮核心审查</tower-delegate>'
                             f'<tower-delegate to="2-2" mode="review" slice="入口">第 {round_number} 轮入口审查</tower-delegate>', None,
                         )
-                    if '执行反馈' in instruction:
+                    if '执行反馈' in instruction or '结单前审查拦截' in instruction:
                         return '已核对结果，交付完成。', None
                     return '<tower-delegate to="2-1" mode="code">实现变更</tower-delegate>', None
 
@@ -2001,7 +2017,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                         return second_summary, None
                     if '终验门禁驳回单' in instruction:
                         return '<tower-delegate to="3-1" escalate="true">请接管复核</tower-delegate>', None
-                    if '执行反馈' in instruction:
+                    if '执行反馈' in instruction or '结单前审查拦截' in instruction:
                         return '初版已交付。', None
                     return '<tower-delegate to="2-1" mode="code">实现初版接口</tower-delegate>', None
 
@@ -2023,7 +2039,7 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                     )
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '3-1'])
+                self.assertEqual(calls, ['2-2', '2-1', '2-2', '2-2', '2-2', '3-1'])
                 self.assertEqual(evaluate.call_count, 2)
                 entries = teams.list_ledger_entries(sid)
                 worker_reply, = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == '2-1']
