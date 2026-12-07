@@ -16960,7 +16960,7 @@ try{if(typeof idbPhotoDraftStore==='function')photoDraftStorage=idbPhotoDraftSto
 const photoDrafts=typeof createPhotoDraftStore==='function'?createPhotoDraftStore(photoDraftStorage):null;
 let conversationStore=null;
 try{conversationStore=idbConversationStore()}catch(e){}
-const messageCache=createMessageCache(conversationStore,60);
+const messageCache=createMessageCache(conversationStore,80);
 const boardSnapshotCache=typeof createBoardSnapshotCache==='function'?createBoardSnapshotCache(draftStorage):null;
 let initialTasksLoaded=false,tasksHydratedFromCache=false,hydratedSelectedId=null;
 
@@ -17202,46 +17202,183 @@ function computerCacheScope(compId){
   return 'pc:'+compId+':';
 }
 
+function activeConversationCacheScope(){
+  return typeof activeComputerScope==='function'?activeComputerScope():''
+}
+
+function isActiveConversation(task){
+  return task.status==='running'||task.status==='launching'||task.team?.status==='running'
+    ||task.status_pending||task.pending_outbox?.length||task.needs_approval||Number(task.pending_approvals)>0
+    ||task.awaiting||task.needs_input||task.pinned
+}
+
+function isProtectedMessageCacheEntry(entry){
+  return !!(entry.openedAt||entry.source==='user'||entry.source==='active')
+}
+
+// Order eviction candidates from ordinary, least recently used to protected, most recently used.
+function compareMessageCacheEntries(a,b){
+  return Number(isProtectedMessageCacheEntry(a))-Number(isProtectedMessageCacheEntry(b))
+    ||(a.accessedAt||a.savedAt||0)-(b.accessedAt||b.savedAt||0)
+}
+
+function effectiveMessageCacheSource(previous,source){
+  return previous==='user'?'user':source??previous
+}
+
+function mergeMessageCacheMeta(previous={},next={}){
+  return {
+    source:effectiveMessageCacheSource(previous.source,next.source),
+    openedAt:Math.max(previous.openedAt||0,next.openedAt||0),
+    accessedAt:Math.max(previous.accessedAt||0,next.accessedAt||0),
+  }
+}
+
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
   const reads=new Map();
-  const scopedKey=id=>(typeof activeComputerScope==='function'?activeComputerScope():'')+id;
+  const recentOpens=new Map();
+  let reservedPrefetchSlots=0;
+  const freeSlots=()=>Math.max(0,limit-memory.size);
+  const scopedKey=id=>activeConversationCacheScope()+id;
   const scopedKeyFor=(compId,id)=>computerCacheScope(compId)+id;
-  function remember(key,entry){
+  const belongsToScope=(key,scope)=>scope?key.startsWith(scope):!key.startsWith('pc:');
+  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&Tatai.computers;
+  function oldestEntry(){
+    let oldest=null;
+    for(const item of memory){
+      if(!oldest||compareMessageCacheEntries(item[1],oldest[1])<0)oldest=item;
+    }
+    return oldest
+  }
+  function canAdmitPrefetch(scope){
+    if(scope===undefined||freeSlots()>0)return true;
+    // Background polls may only use vacant slots for new ordinary entries.
+    if(scope===null)return false;
+    const oldest=oldestEntry();
+    if(!oldest||isProtectedMessageCacheEntry(oldest[1]))return false;
+    // Foreground prefetch can replace its own ordinary entry when it is next in line for eviction.
+    return belongsToScope(oldest[0],scope)
+  }
+  function remember(key,entry,prefetchScope){
+    if(!memory.has(key)&&!isProtectedMessageCacheEntry(entry)&&!canAdmitPrefetch(prefetchScope))return false;
     memory.delete(key);
     memory.set(key,entry);
-    while(memory.size>limit)memory.delete(memory.keys().next().value)
+    if(memory.size>limit)memory.delete(oldestEntry()[0]);
+    return true
   }
-  async function loadByKey(key){
-    if(memory.has(key))return memory.get(key);
-    if(reads.has(key))return reads.get(key);
+  function persistTouch(key,meta){
+    try{store?.touch?.(key,meta)?.catch?.(()=>{})}catch(e){}
+  }
+  function recordRecentOpen(key,openedAt){
+    recentOpens.delete(key);
+    recentOpens.set(key,openedAt);
+    if(recentOpens.size>limit)recentOpens.delete(recentOpens.keys().next().value)
+  }
+  function updateSource(key,entry,requestedSource,persist=true){
+    const source=effectiveMessageCacheSource(entry.source,requestedSource);
+    if(source===entry.source)return entry;
+    const updated={...entry,source};
+    if(memory.has(key))memory.set(key,updated);
+    if(persist)persistTouch(key,{source});
+    return updated
+  }
+  async function loadByKey(key,{source,prefetchScope}={}){
+    if(memory.has(key))return updateSource(key,memory.get(key),source);
+    if(reads.has(key)){
+      const read=reads.get(key);
+      if(source)read.source=source;
+      if(prefetchScope===undefined||read.prefetchScope===null)read.prefetchScope=prefetchScope;
+      return read
+    }
     const read=Promise.resolve().then(()=>store?.get(key)).then(entry=>{
-      if(Array.isArray(entry?.messages)&&reads.get(key)===read)remember(key,entry);
-      return memory.get(key)||null
+      if(reads.get(key)!==read||!Array.isArray(entry?.messages))return memory.get(key)||null;
+      const openedAt=recentOpens.get(key)||0;
+      const meta=mergeMessageCacheMeta(entry,{openedAt,accessedAt:openedAt});
+      const loaded=updateSource(key,{...entry,...mergeMessageCacheMeta(meta,read.touch)},read.source);
+      remember(key,loaded,read.prefetchScope);
+      return loaded
     },()=>memory.get(key)||null).finally(()=>{
       if(reads.get(key)===read)reads.delete(key)
     });
+    read.source=source;
+    read.prefetchScope=prefetchScope;
     reads.set(key,read);
     return read
   }
-  function saveByKey(key,messages,revision,stamp=null){
-    const entry={messages,revision,stamp,savedAt:Date.now()};
+  function saveByKey(key,messages,revision,stamp,{source,prefetchScope}={}){
+    const savedAt=Date.now(),previous=memory.get(key);
+    const openedAt=source==='user'?savedAt:(recentOpens.get(key)||previous?.openedAt||0);
+    const accessedAt=source==='user'||source==='active'?savedAt:openedAt;
+    const meta=mergeMessageCacheMeta(previous,{source,openedAt,accessedAt});
+    if(source==='user')recordRecentOpen(key,meta.openedAt);
+    const entry={messages,revision,stamp,savedAt,...meta};
+    if(!remember(key,entry,prefetchScope))return;
     reads.delete(key);
-    remember(key,entry);
     try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
   }
   return{
     peek(id){return memory.get(scopedKey(id))||null},
     peekFor(compId,id){return memory.get(scopedKeyFor(compId,id))||null},
-    load(id){return loadByKey(scopedKey(id))},
-    loadFor(compId,id){return loadByKey(scopedKeyFor(compId,id))},
-    save(id,messages,revision,stamp=null){
-      const scope=typeof activeComputerScope==='function'?activeComputerScope():'';
-      if(!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&Tatai.computers)return;
-      saveByKey(scope+id,messages,revision,stamp)
+    load(id,opts){return loadByKey(scopedKey(id),opts)},
+    loadFor(compId,id,opts){return loadByKey(scopedKeyFor(compId,id),opts)},
+    setSource(id,source){
+      const key=scopedKey(id),entry=memory.get(key);
+      if(entry)return updateSource(key,entry,source)
     },
-    saveFor(compId,id,messages,revision,stamp=null){saveByKey(scopedKeyFor(compId,id),messages,revision,stamp)},
+    async syncSources(sessionList,scope=activeConversationCacheScope()){
+      if(!Array.isArray(sessionList))return;
+      const updates=new Map(),batch=typeof store?.syncSources==='function';
+      for(const task of sessionList){
+        if(!task?.session_id)continue;
+        const key=scope+task.session_id,entry=memory.get(key),read=reads.get(key);
+        const source=isActiveConversation(task)?'active':'prefetch';
+        updates.set(key,source);
+        if(entry)updateSource(key,entry,source,!batch);
+        if(read)read.source=source;
+      }
+      if(batch&&updates.size){
+        try{await store.syncSources(updates)}catch(e){}
+      }
+    },
+    openedAt(id,scope=activeConversationCacheScope()){
+      const key=scope+id;
+      return recentOpens.get(key)||memory.get(key)?.openedAt||0
+    },
+    prefetchSlots(scope){
+      let available=limit;
+      for(const [key,entry] of memory){
+        if(isProtectedMessageCacheEntry(entry)||(scope!==undefined&&!belongsToScope(key,scope)))available--;
+      }
+      return available
+    },
+    freeSlots,
+    reservePrefetchSlot(scope){
+      if(!freeSlots())return canAdmitPrefetch(scope)?()=>{}:null;
+      if(freeSlots()<=reservedPrefetchSlots)return null;
+      reservedPrefetchSlots++;
+      return ()=>{reservedPrefetchSlots--};
+    },
+    touch(id,{opened=false}={}){
+      const scope=activeConversationCacheScope();
+      if(blockedUnscoped(scope))return;
+      const key=scope+id,accessedAt=Date.now();
+      const meta={accessedAt};
+      if(opened){
+        meta.openedAt=accessedAt;
+        recordRecentOpen(key,accessedAt)
+      }
+      const entry=memory.get(key),read=reads.get(key);
+      if(entry)remember(key,{...entry,...mergeMessageCacheMeta(entry,meta)});
+      if(read)read.touch=mergeMessageCacheMeta(read.touch,meta);
+      persistTouch(key,meta);
+    },
+    save(id,messages,revision,stamp=null,opts){
+      const scope=activeConversationCacheScope();
+      if(!blockedUnscoped(scope))saveByKey(scope+id,messages,revision,stamp,opts)
+    },
+    saveFor(compId,id,messages,revision,stamp=null,opts){saveByKey(scopedKeyFor(compId,id),messages,revision,stamp,opts)},
   }
 }
 
@@ -17298,28 +17435,49 @@ function idbConversationStore(){
     tx.onerror=tx.onabort=()=>reject(tx.error)
   }));
   return{
-    get:id=>run('conversations','readonly',(tx,done)=>{
-      const r=tx.objectStore('conversations').get(id);
-      r.onsuccess=()=>done(r.result||null)
+    get:id=>run(['conversations','meta'],'readonly',(tx,done)=>{
+      const entry=tx.objectStore('conversations').get(id);
+      const meta=tx.objectStore('meta').get(id);
+      meta.onsuccess=()=>done(entry.result?{...entry.result,...mergeMessageCacheMeta(entry.result,meta.result)}:null)
+    }),
+    touch:(id,changes)=>run('meta','readwrite',tx=>{
+      const meta=tx.objectStore('meta'),current=meta.get(id);
+      current.onsuccess=()=>{
+        if(current.result)meta.put({...current.result,...mergeMessageCacheMeta(current.result,changes)},id);
+      }
+    }),
+    syncSources:updates=>run('meta','readwrite',tx=>{
+      const meta=tx.objectStore('meta'),scan=meta.openCursor();
+      scan.onsuccess=()=>{
+        const cursor=scan.result;
+        if(!cursor)return;
+        const current=cursor.value;
+        const source=effectiveMessageCacheSource(current.source,updates.get(cursor.key));
+        if(source!==current.source)meta.put({...current,source},cursor.key);
+        cursor.continue();
+      }
     }),
     put:(id,entry,limit)=>run(['conversations','meta'],'readwrite',tx=>{
       const conv=tx.objectStore('conversations'),meta=tx.objectStore('meta');
       const savedAt=Number(entry?.savedAt)||Date.now();
-      conv.put(entry,id);
-      meta.put({savedAt},id);
-      const all=meta.openCursor(),seen=[];
-      all.onsuccess=()=>{
-        const cursor=all.result;
-        if(cursor){
-          seen.push([cursor.key,cursor.value?.savedAt||0]);
-          cursor.continue();
-          return
-        }
-        if(seen.length<=limit)return;
-        seen.sort((a,b)=>b[1]-a[1]);
-        for(const [key] of seen.slice(limit)){
-          meta.delete(key);
-          conv.delete(key)
+      const current=meta.get(id);
+      current.onsuccess=()=>{
+        conv.put(entry,id);
+        meta.put({savedAt,...mergeMessageCacheMeta(current.result,entry)},id);
+        const all=meta.openCursor(),seen=[];
+        all.onsuccess=()=>{
+          const cursor=all.result;
+          if(cursor){
+            seen.push([cursor.key,cursor.value]);
+            cursor.continue();
+            return
+          }
+          if(seen.length<=limit)return;
+          seen.sort((a,b)=>compareMessageCacheEntries(a[1],b[1])||Number(a[0]===id)-Number(b[0]===id));
+          for(const [key] of seen.slice(0,seen.length-limit)){
+            meta.delete(key);
+            conv.delete(key)
+          }
         }
       }
     })
@@ -28085,6 +28243,13 @@ function optimisticNode(item){
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
 let pendingCacheLoad=null;
+const CACHE_LOADING_GRACE_MS=100;
+let conversationLoadingTimer=null;
+
+function cancelConversationLoading(){
+  if(conversationLoadingTimer!==null)clearTimeout(conversationLoadingTimer);
+  conversationLoadingTimer=null
+}
 
 function loadingConversationNode(text){
   if(typeof document==='undefined'||typeof document.createElement!=='function')return empty(text||'正在加载对话内容…');
@@ -28119,6 +28284,8 @@ function loadingConversationNode(text){
 
 function applyCachedConversation(id,entry){
   if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
+  cancelConversationLoading();
+  if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
   serverMessages=entry.messages;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
@@ -28128,13 +28295,23 @@ function applyCachedConversation(id,entry){
 }
 
 function showCachedConversation(id,generation=selectionGeneration){
+  if(generation!==selectionGeneration||selected!==id)return Promise.resolve(false);
+  cancelConversationLoading();
   const peeked=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
   if(applyCachedConversation(id,peeked)){
     pendingCacheLoad=null;
     return Promise.resolve(true)
   }
   if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
-  else messages.replaceChildren(loadingConversationNode('正在加载对话内容…'));
+  else{
+    messages.replaceChildren();
+    conversationLoadingTimer=setTimeout(()=>{
+      conversationLoadingTimer=null;
+      if(generation!==selectionGeneration||selected!==id||shownRevision>=0||serverMessages.length
+        ||(typeof optimisticItems==='function'&&optimisticItems(id).length))return;
+      messages.replaceChildren(loadingConversationNode('正在加载对话内容…'))
+    },CACHE_LOADING_GRACE_MS);
+  }
   const loader=(async()=>{
     try{
       if(typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&typeof activeComputerScope==='function'&&!activeComputerScope()&&typeof Tatai.computers?.whenReady==='function'){
@@ -28785,6 +28962,7 @@ async function loadMessages(){
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     lastMessagesAt=Date.now();
     if(merged===null){fullReload=true;messagesAgain=true;return}
+    if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     let outboxChanged=false;
     let metricsChanged=false;
     let queuedChanged=false;
@@ -28810,7 +28988,7 @@ async function loadMessages(){
     if(data.stamp!==undefined)shownStamp=data.stamp;
     if(data.revision===shownRevision&&merged.length===serverMessages.length&&(!stampChanged||merged===serverMessages)){
       const pruned=pruneOptimisticForSelected(id);
-      if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp);
+      if(stampChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
       if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
       if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
       showSync();
@@ -28819,7 +28997,7 @@ async function loadMessages(){
     }
     shownRevision=data.revision;
     serverMessages=merged;
-    messageCache.save(id,serverMessages,data.revision,shownStamp);
+    messageCache.save(id,serverMessages,data.revision,shownStamp,{source:'user'});
     if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
     if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
     pruneOptimisticForSelected(id);
@@ -28829,6 +29007,7 @@ async function loadMessages(){
     maybeMarkSelectedRead(true)
   }catch(e){
     if(selected!==id||generation!==selectionGeneration)return;
+    if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
     if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
     syncFailed=true;
@@ -28869,6 +29048,8 @@ function showSync(){
 
 const inflightPrefetches=new Map();
 const pendingCompletedPrefetches=new Set();
+const CONVERSATION_PREFETCH_LIMIT=32;
+const RECENT_HISTORY_PREFETCH_LIMIT=24;
 let prefetchEpoch=null,prefetchAgain=false;
 
 function prefetchComputerEpoch(){
@@ -28884,19 +29065,24 @@ function findInflightPrefetch(id,stamp){
   return entry?.stamp===stamp&&entry?.epoch===prefetchComputerEpoch()?entry:null
 }
 
-function prefetchSession(task){
+function prefetchSession(task,{scheduled=false}={}){
   const id=task.session_id,stamp=task.content_stamp;
   const inflight=findInflightPrefetch(id,stamp);
   if(inflight)return inflight.promise;
+  const source=isActiveConversation(task)?'active':'prefetch';
   const peeked=messageCache.peek(id);
-  if(peeked?.stamp===stamp&&peeked.revision>=0)return;
+  if(peeked&&peeked.stamp===stamp&&peeked.revision>=0&&peeked.source===effectiveMessageCacheSource(peeked.source,source))return;
+  const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
+  const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
+  if(releaseSlot===null)return;
   const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
   const entry={epoch,stamp,promise:null};
   inflightPrefetches.set(key,entry);
   const isCurrent=()=>epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
   entry.promise=(async()=>{
     try{
-      const cached=peeked||await waitForMessageSource(messageCache.load(id),null,messageCacheWaitMs());
+      const cached=peeked?(messageCache.setSource?.(id,source)||peeked)
+        :await waitForMessageSource(messageCache.load(id,{source,prefetchScope}),null,messageCacheWaitMs());
       if(!isCurrent()||(cached?.stamp===stamp&&cached.revision>=0))return null;
       const old=cached?.messages||[];
       let data=await fetchBoardJson(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
@@ -28908,16 +29094,20 @@ function prefetchSession(task){
         merged=mergeMessages([],data)
       }
       if(merged===null)return null;
-      if(id!==selected&&tasks.find(t=>t.session_id===id)?.content_stamp===stamp){
+      const current=tasks.find(t=>t.session_id===id);
+      if(id!==selected&&current?.content_stamp===stamp&&!current.board_archived){
         const latest=messageCache.peek(id);
         if(!latest||latest===cached||latest.stamp!==stamp){
-          messageCache.save(id,merged,data.revision,data.stamp??null);
+          messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope});
           if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox)
         }
       }
       return {...data,start:undefined,messages:merged}
     }catch(e){return null}
-    finally{if(inflightPrefetches.get(key)===entry)inflightPrefetches.delete(key)}
+    finally{
+      releaseSlot?.();
+      if(inflightPrefetches.get(key)===entry)inflightPrefetches.delete(key)
+    }
   })();
   return entry.promise
 }
@@ -28929,12 +29119,14 @@ function prefetchSessionIntent(id){
   if(task?.content_stamp)return prefetchSession(task)
 }
 
-function prefetchPriority(task){
-  if(task.status==='completed'){
-    if(pendingCompletedPrefetches.has(task.session_id))return 0;
-    return task.unread?1:2
-  }
-  return task.pending_outbox?.length||task.status==='running'||task.status==='launching'?3:4
+function prefetchActivity(task){
+  return Number(task.last_activity_at||task.updated_at||0)
+}
+
+function prefetchPriority(task,completed=pendingCompletedPrefetches,scope=activeConversationCacheScope()){
+  if(messageCache.openedAt?.(task.session_id,scope)||isActiveConversation(task))return 1;
+  if(task.status==='completed'&&(task.unread||completed.has(task.session_id)||prefetchActivity(task)>Date.now()/1000-60))return 2;
+  return 3
 }
 
 async function prefetchConversations(completedIds=[]){
@@ -28945,7 +29137,10 @@ async function prefetchConversations(completedIds=[]){
     prefetching=false;
     pendingCompletedPrefetches.clear();
   }
-  for(const id of completedIds)pendingCompletedPrefetches.add(id);
+  for(const id of completedIds){
+    pendingCompletedPrefetches.add(id);
+    if(pendingCompletedPrefetches.size>CONVERSATION_PREFETCH_LIMIT)pendingCompletedPrefetches.delete(pendingCompletedPrefetches.values().next().value);
+  }
   if(document.visibilityState==='hidden')return;
   if(prefetching){prefetchAgain=true;return}
   prefetching=true;
@@ -28953,26 +29148,41 @@ async function prefetchConversations(completedIds=[]){
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
     do{
       prefetchAgain=false;
-      const candidates=tasks.filter(t=>{
-        if(!t?.session_id||t.session_id===selected||t.board_archived||!t.content_stamp)return false;
-        const cached=messageCache.peek(t.session_id);
-        return cached?.stamp!==t.content_stamp||!(cached.revision>=0)
-      }).sort((a,b)=>prefetchPriority(a)-prefetchPriority(b)
-        ||Number(b.last_activity_at||b.updated_at||0)-Number(a.last_activity_at||a.updated_at||0));
-      const remaining=candidates.slice(8).filter(t=>pendingCompletedPrefetches.has(t.session_id));
-      pendingCompletedPrefetches.clear();
-      for(const task of remaining)pendingCompletedPrefetches.add(task.session_id);
-      const batch=candidates.slice(0,8);
-      let next=0;
-      async function worker(){
-        while(next<batch.length&&canContinue()){
-          const candidate=batch[next++];
-          const task=tasks.find(t=>t.session_id===candidate.session_id);
-          if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived)await prefetchSession(task)
-        }
+      await messageCache.syncSources?.(tasks);
+      if(!canContinue())break;
+      if(prefetchAgain)continue;
+      const byPriority=[[],[],[]];
+      for(const task of tasks){
+        if(!task?.session_id||task.session_id===selected||task.board_archived||!task.content_stamp)continue;
+        const priority=prefetchPriority(task);
+        if(priority!==3||task.status==='completed')byPriority[priority-1].push(task);
       }
-      await Promise.all(Array.from({length:Math.min(3,batch.length)},worker));
-    }while(canContinue()&&(prefetchAgain||pendingCompletedPrefetches.size))
+      const priorityActivity=task=>Math.max(messageCache.openedAt?.(task.session_id)||0,prefetchActivity(task)*1000);
+      byPriority[0].sort((a,b)=>priorityActivity(b)-priorityActivity(a));
+      byPriority[1].sort((a,b)=>Number(pendingCompletedPrefetches.has(b.session_id))-Number(pendingCompletedPrefetches.has(a.session_id))
+        ||prefetchActivity(b)-prefetchActivity(a));
+      pendingCompletedPrefetches.clear();
+      const recentOrder=typeof promptTime==='function'?promptTime:prefetchActivity;
+      byPriority[2].sort((a,b)=>recentOrder(b)-recentOrder(a)||a.session_id.localeCompare(b.session_id));
+      byPriority[2].splice(RECENT_HISTORY_PREFETCH_LIMIT);
+      // Cap the window before checking freshness, so warm entries keep their slots across polls.
+      let remaining=CONVERSATION_PREFETCH_LIMIT;
+      for(const [priority,group] of byPriority.entries()){
+        if(priority===1)remaining=Math.min(remaining,messageCache.prefetchSlots?.(activeConversationCacheScope())??remaining);
+        if(!remaining||!canContinue())break;
+        const batch=group.slice(0,remaining);
+        remaining-=batch.length;
+        let next=0;
+        async function worker(){
+          while(next<batch.length&&canContinue()){
+            const candidate=batch[next++];
+            const task=tasks.find(t=>t.session_id===candidate.session_id);
+            if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived)await prefetchSession(task,{scheduled:true})
+          }
+        }
+        await Promise.all(Array.from({length:Math.min(3,batch.length)},worker));
+      }
+    }while(canContinue()&&prefetchAgain)
   }catch(e){}finally{if(prefetchEpoch===epoch)prefetching=false}
 }
 
@@ -34926,6 +35136,7 @@ function select(id,markAsRead=false,opts=null){
   staleSince=0;
   shownStamp=null;
   fullReload=false;
+  if(typeof cancelConversationLoading==='function')cancelConversationLoading();
   if(typeof pendingCacheLoad!=='undefined')pendingCacheLoad=null;
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
@@ -35019,6 +35230,7 @@ function select(id,markAsRead=false,opts=null){
     })
   }
   if(id){
+    if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
       boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
     }
@@ -35078,6 +35290,7 @@ function navigateToTask(id,markAsRead=true){
   clearTimeout(backFallbackTimer);
   const url=boardPath('/?task='+encodeURIComponent(id));
   if(selected===id&&!draft){
+    if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}
@@ -35978,30 +36191,36 @@ function stopAllBackgroundSync(){
 async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
   if(typeof messageCache==='undefined'||typeof messageCache?.saveFor!=='function')return;
   if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
-  const activeIdNow=typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.();
-  if(activeIdNow===compId)return;
+  const isNowActive=()=>currentActiveComputerId()===compId;
+  if(isNowActive())return;
   const visible=(Array.isArray(sessionList)?sessionList:[]).filter(t=>t&&t.session_id&&!t.board_archived);
-  if(!visible.length)return;
-  const wanted=[];
-  const preferredSid=snap?.selected&&visible.some(t=>t.session_id===snap.selected)?snap.selected:visible[0].session_id;
-  const prefTask=visible.find(t=>t.session_id===preferredSid);
-  if(prefTask)wanted.push(prefTask);
-  for(const t of visible){
-    if(wanted.length>=2)break;
-    if(t.session_id===preferredSid)continue;
-    if(t.status==='running'||t.unread||t.awaiting==='question'||t.needs_approval)wanted.push(t);
-  }
+  const scope=computerCacheScope(compId);
+  await messageCache.syncSources?.(sessionList,scope);
+  const priority=task=>{
+    if(isActiveConversation(task)||messageCache.openedAt?.(task.session_id,scope))return 0;
+    if(task.unread)return 1;
+    return task.session_id===snap?.selected?2:3
+  };
+  const wanted=visible.sort((a,b)=>priority(a)-priority(b)).slice(0,2);
+  let freeBudget=messageCache.freeSlots?.()??wanted.length;
   for(const task of wanted){
-    if(typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.()===compId)break;
+    if(isNowActive())break;
     const sid=task.session_id;
+    const source=isActiveConversation(task)?'active':'prefetch';
     let cached=typeof messageCache.peekFor==='function'?messageCache.peekFor(compId,sid):null;
-    if(!cached&&typeof messageCache.loadFor==='function'){
-      try{cached=await messageCache.loadFor(compId,sid)}catch(e){cached=null}
-    }
-    if(typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.()===compId)break;
-    if(cached&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
-    const old=Array.isArray(cached?.messages)?cached.messages:[];
+    const prefetchScope=source==='prefetch'&&!messageCache.openedAt?.(sid,scope)?null:undefined;
+    const needsSlot=prefetchScope===null&&!cached;
+    if(needsSlot&&freeBudget<=0)continue;
+    const releaseSlot=needsSlot?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
+    if(releaseSlot===null)continue;
+    if(needsSlot)freeBudget--;
     try{
+      if((!cached||cached.source!==effectiveMessageCacheSource(cached.source,source))&&typeof messageCache.loadFor==='function'){
+        try{cached=await messageCache.loadFor(compId,sid,{source,prefetchScope})}catch(e){cached=null}
+      }
+      if(isNowActive())break;
+      if(cached?.revision>=0&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
+      const old=Array.isArray(cached?.messages)?cached.messages:[];
       let url='/api/sessions/'+sid+'/messages';
       if(old.length){
         url+='?since='+old.length;
@@ -36018,10 +36237,11 @@ async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
         data=await fullRes.json();
         merged=typeof mergeMessages==='function'?mergeMessages([],data):(data.messages||[]);
       }
+      if(isNowActive())break;
       if(Array.isArray(merged)){
-        messageCache.saveFor(compId,sid,merged,data.revision,data.stamp??task.content_stamp??null);
+        messageCache.saveFor(compId,sid,merged,data.revision,data.stamp??task.content_stamp??null,{source,prefetchScope});
       }
-    }catch(e){}
+    }catch(e){}finally{releaseSlot?.()}
   }
 }
 
@@ -36246,6 +36466,7 @@ function handleComputerSwitched(detail){
 
   // Isolate per-computer DOM node caches so previous computer's bubbles/blob URLs never bleed over.
   selectionGeneration++;
+  if(typeof cancelConversationLoading==='function')cancelConversationLoading();
   messageNodes.clear();
   delete messageNodes.labelProvider;
   restoreComputerNodeCaches(nextId);

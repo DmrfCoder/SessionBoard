@@ -173,30 +173,36 @@ function stopAllBackgroundSync(){
 async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
   if(typeof messageCache==='undefined'||typeof messageCache?.saveFor!=='function')return;
   if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
-  const activeIdNow=typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.();
-  if(activeIdNow===compId)return;
+  const isNowActive=()=>currentActiveComputerId()===compId;
+  if(isNowActive())return;
   const visible=(Array.isArray(sessionList)?sessionList:[]).filter(t=>t&&t.session_id&&!t.board_archived);
-  if(!visible.length)return;
-  const wanted=[];
-  const preferredSid=snap?.selected&&visible.some(t=>t.session_id===snap.selected)?snap.selected:visible[0].session_id;
-  const prefTask=visible.find(t=>t.session_id===preferredSid);
-  if(prefTask)wanted.push(prefTask);
-  for(const t of visible){
-    if(wanted.length>=2)break;
-    if(t.session_id===preferredSid)continue;
-    if(t.status==='running'||t.unread||t.awaiting==='question'||t.needs_approval)wanted.push(t);
-  }
+  const scope=computerCacheScope(compId);
+  await messageCache.syncSources?.(sessionList,scope);
+  const priority=task=>{
+    if(isActiveConversation(task)||messageCache.openedAt?.(task.session_id,scope))return 0;
+    if(task.unread)return 1;
+    return task.session_id===snap?.selected?2:3
+  };
+  const wanted=visible.sort((a,b)=>priority(a)-priority(b)).slice(0,2);
+  let freeBudget=messageCache.freeSlots?.()??wanted.length;
   for(const task of wanted){
-    if(typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.()===compId)break;
+    if(isNowActive())break;
     const sid=task.session_id;
+    const source=isActiveConversation(task)?'active':'prefetch';
     let cached=typeof messageCache.peekFor==='function'?messageCache.peekFor(compId,sid):null;
-    if(!cached&&typeof messageCache.loadFor==='function'){
-      try{cached=await messageCache.loadFor(compId,sid)}catch(e){cached=null}
-    }
-    if(typeof Tatai!=='undefined'&&Tatai.computers?.activeId?.()===compId)break;
-    if(cached&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
-    const old=Array.isArray(cached?.messages)?cached.messages:[];
+    const prefetchScope=source==='prefetch'&&!messageCache.openedAt?.(sid,scope)?null:undefined;
+    const needsSlot=prefetchScope===null&&!cached;
+    if(needsSlot&&freeBudget<=0)continue;
+    const releaseSlot=needsSlot?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
+    if(releaseSlot===null)continue;
+    if(needsSlot)freeBudget--;
     try{
+      if((!cached||cached.source!==effectiveMessageCacheSource(cached.source,source))&&typeof messageCache.loadFor==='function'){
+        try{cached=await messageCache.loadFor(compId,sid,{source,prefetchScope})}catch(e){cached=null}
+      }
+      if(isNowActive())break;
+      if(cached?.revision>=0&&task.content_stamp&&cached.stamp===task.content_stamp)continue;
+      const old=Array.isArray(cached?.messages)?cached.messages:[];
       let url='/api/sessions/'+sid+'/messages';
       if(old.length){
         url+='?since='+old.length;
@@ -213,10 +219,11 @@ async function prefetchBackgroundMessages(compId,transport,sessionList,snap){
         data=await fullRes.json();
         merged=typeof mergeMessages==='function'?mergeMessages([],data):(data.messages||[]);
       }
+      if(isNowActive())break;
       if(Array.isArray(merged)){
-        messageCache.saveFor(compId,sid,merged,data.revision,data.stamp??task.content_stamp??null);
+        messageCache.saveFor(compId,sid,merged,data.revision,data.stamp??task.content_stamp??null,{source,prefetchScope});
       }
-    }catch(e){}
+    }catch(e){}finally{releaseSlot?.()}
   }
 }
 
@@ -441,6 +448,7 @@ function handleComputerSwitched(detail){
 
   // Isolate per-computer DOM node caches so previous computer's bubbles/blob URLs never bleed over.
   selectionGeneration++;
+  if(typeof cancelConversationLoading==='function')cancelConversationLoading();
   messageNodes.clear();
   delete messageNodes.labelProvider;
   restoreComputerNodeCaches(nextId);

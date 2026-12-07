@@ -47,6 +47,7 @@ function fixture(responses){
     assert.equal(scope.shownRevision,5);
     assert.equal(vm.runInContext('shownStamp',scope),'9:completed');
     assert.equal(saved.at(-1)[3],'9:completed','the cache remembers which board state it holds');
+    assert.equal(saved.at(-1)[4].source,'user','the foreground network response is protected');
   }
   {
     // Requests made while one is in flight run after it, one at a time: replies cannot cross.
@@ -196,6 +197,21 @@ function fixture(responses){
     vm.runInContext('shownStamp="done"',scope);
     await scope.refreshMessages();
     assert.equal(calls.length,0,'an empty conversation can have a fresh cache');
+  }
+  {
+    const {scope}=fixture([]);
+    scope.messageCache=scope.createMessageCache(null,80);
+    const done={session_id:'s1',status:'completed'};
+    assert.equal(scope.prefetchPriority(done),3);
+    assert.equal(scope.prefetchPriority({...done,unread:true}),2);
+    assert.equal(scope.prefetchPriority(done,new Set(['s1'])),2);
+    assert.equal(scope.prefetchPriority({...done,last_activity_at:Date.now()/1000-5}),2);
+    for(const fields of [{status:'running'},{status:'launching'},{team:{status:'running'}},
+      {pending_outbox:[{}]},{needs_approval:true},{pending_approvals:1},{awaiting:'question'},{needs_input:true},{pinned:true}]){
+      assert.equal(scope.prefetchPriority({...done,...fields}),1,JSON.stringify(fields));
+    }
+    scope.messageCache.touch('s1',{opened:true});
+    assert.equal(scope.prefetchPriority(done),1);
   }
   {
     const {scope,calls}=fixture([{messages:[{text:'previous computer'}],revision:2,stamp:'done',delay:20},

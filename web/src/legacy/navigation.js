@@ -25,6 +25,7 @@ function select(id,markAsRead=false,opts=null){
   staleSince=0;
   shownStamp=null;
   fullReload=false;
+  if(typeof cancelConversationLoading==='function')cancelConversationLoading();
   if(typeof pendingCacheLoad!=='undefined')pendingCacheLoad=null;
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
@@ -118,6 +119,7 @@ function select(id,markAsRead=false,opts=null){
     })
   }
   if(id){
+    if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.touchSelected==='function'){
       boardSnapshotCache.touchSelected(typeof activeComputerScope==='function'?activeComputerScope():'',id);
     }
@@ -177,6 +179,7 @@ function navigateToTask(id,markAsRead=true){
   clearTimeout(backFallbackTimer);
   const url=boardPath('/?task='+encodeURIComponent(id));
   if(selected===id&&!draft){
+    if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
     if(location.pathname+location.search!==url||history.state?.sbNav!=='detail')history.replaceState({sbNav:'detail',fromList:isMobileLayout()&&!!history.state?.fromList,taskId:id},'',url);
     if(isMobileLayout()){saveListScroll();$('shell').classList.add('mobile-detail')}

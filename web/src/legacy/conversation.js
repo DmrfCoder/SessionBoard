@@ -1,6 +1,13 @@
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
 let pendingCacheLoad=null;
+const CACHE_LOADING_GRACE_MS=100;
+let conversationLoadingTimer=null;
+
+function cancelConversationLoading(){
+  if(conversationLoadingTimer!==null)clearTimeout(conversationLoadingTimer);
+  conversationLoadingTimer=null
+}
 
 function loadingConversationNode(text){
   if(typeof document==='undefined'||typeof document.createElement!=='function')return empty(text||'正在加载对话内容…');
@@ -35,6 +42,8 @@ function loadingConversationNode(text){
 
 function applyCachedConversation(id,entry){
   if(!entry||selected!==id||shownRevision>=0||serverMessages.length>0)return false;
+  cancelConversationLoading();
+  if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
   serverMessages=entry.messages;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
@@ -44,13 +53,23 @@ function applyCachedConversation(id,entry){
 }
 
 function showCachedConversation(id,generation=selectionGeneration){
+  if(generation!==selectionGeneration||selected!==id)return Promise.resolve(false);
+  cancelConversationLoading();
   const peeked=typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(id):null;
   if(applyCachedConversation(id,peeked)){
     pendingCacheLoad=null;
     return Promise.resolve(true)
   }
   if(typeof optimisticItems==='function'&&optimisticItems(id).length)renderConversation();
-  else messages.replaceChildren(loadingConversationNode('正在加载对话内容…'));
+  else{
+    messages.replaceChildren();
+    conversationLoadingTimer=setTimeout(()=>{
+      conversationLoadingTimer=null;
+      if(generation!==selectionGeneration||selected!==id||shownRevision>=0||serverMessages.length
+        ||(typeof optimisticItems==='function'&&optimisticItems(id).length))return;
+      messages.replaceChildren(loadingConversationNode('正在加载对话内容…'))
+    },CACHE_LOADING_GRACE_MS);
+  }
   const loader=(async()=>{
     try{
       if(typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&typeof activeComputerScope==='function'&&!activeComputerScope()&&typeof Tatai.computers?.whenReady==='function'){
