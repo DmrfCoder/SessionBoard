@@ -52,6 +52,7 @@ from tatai.hosts.codex.app import codex_project_roots, relay_connected
 from tatai.hosts.origins import effective_session_transport, resolve_session_origin
 from tatai.hosts import registry as host_registry
 from tatai.remote.routes import UI_PREFERENCES_MAX_BODY
+from tatai.web import local_skins
 from tatai.web.auth import (
     DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path,
     is_visual_sandbox_path, validate_next_path,
@@ -113,16 +114,55 @@ ADMIN_HOST_REPAIR_RE = re.compile('^/api/admin/hosts/([a-z0-9_-]{1,32})/repair$'
 RUNTIME = None
 
 
-def get_page(self, path, match):
+def _send_dashboard_page(self, page):
     self.send_bytes(
         200,
-        PAGE.encode('utf-8'),
+        page.encode('utf-8'),
         'text/html; charset=utf-8',
         extra_headers={
             'X-Frame-Options': 'DENY',
             'Referrer-Policy': 'no-referrer',
         },
     )
+
+
+def get_page(self, path, match):
+    query = parse_qs(urlsplit(self.path).query)
+    skin_name = None if 'classic' in query.get('skin', ()) else local_skins.root_skin_name()
+    page = local_skins.render_skinned_page(PAGE, skin_name) if skin_name else None
+    _send_dashboard_page(self, page if page is not None else PAGE)
+
+
+def get_skin_page(self, path, match):
+    page = local_skins.render_skinned_page(PAGE, match.group(1), route_path=path)
+    if page is None:
+        self.send_error(404)
+        return
+    _send_dashboard_page(self, page)
+
+
+def get_skin_task_page(self, path, match):
+    name, task = match.groups()
+    if not local_skins.skin_exists(name):
+        self.send_error(404)
+        return
+    self.send_bytes(
+        302, b'', 'text/html; charset=utf-8',
+        extra_headers={'Location': f'/skin/{name}?task={task}'},
+    )
+
+
+def get_local_skin_asset(self, path, match):
+    asset = local_skins.read_skin_asset(*match.groups())
+    if asset is None:
+        self.send_error(404)
+        return
+    body, content_type = asset
+    self.send_bytes(200, body, content_type, cache='no-cache', extra_headers={'Referrer-Policy': 'no-referrer'})
+
+
+def get_unknown_local_skin_path(self, path, match):
+    self.send_error(404)
 
 
 MERMAID_ASSET_HEADERS = {
@@ -1651,6 +1691,8 @@ def post_auth_bootstrap_ticket(self, path, match):
             if not isinstance(payload, dict):
                 raise ValueError('payload')
         next_path = payload.get('next', payload.get('next_path', '/'))
+        if next_path == '/':
+            next_path = local_skins.default_open_path() or next_path
         ttl = payload.get('ttl', DEFAULT_BOOTSTRAP_TTL)
         ticket = auth.issue_bootstrap_ticket(ttl=ttl, next_path=next_path)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -1854,6 +1896,11 @@ GET_ROUTES = [
     (lambda path: path == '/api/worktrees', worktree.get_worktrees),
     (lambda path: WORKTREE_GET_PATH_RE.fullmatch(path), worktree.get_session_worktree),
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
+    (local_skins.SKIN_PAGE_RE.fullmatch, get_skin_page),
+    (local_skins.SKIN_TASK_PAGE_RE.fullmatch, get_skin_task_page),
+    (local_skins.LOCAL_SKIN_ASSET_RE.fullmatch, get_local_skin_asset),
+    # Keep malformed skin requests out of the suffix-matching frame routes.
+    (lambda path: path.startswith(('/skin/', '/local-skins/')), get_unknown_local_skin_path),
     (lambda path: path == '/favicon.ico', get_favicon_ico),
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
     (lambda path: is_preview_frame_path(path), get_preview_frame),
